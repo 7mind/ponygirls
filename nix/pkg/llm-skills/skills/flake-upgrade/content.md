@@ -5,6 +5,10 @@ directory**, research whether each entry can be upgraded or retired, and present
 a table report. **Do not apply any change until the user reviews the report and
 explicitly asks you to perform specific rows.**
 
+By default the report prints only the entries where the audit found a change.
+`verbose` — passed as an argument of the invocation, or asked for in words
+("full report", "all rows") — prints every entry. The rule is in Phase 3.
+
 ## Preconditions
 
 - CWD (or the path the user names) contains a `flake.nix`.
@@ -182,6 +186,54 @@ Use exactly these columns.
 |-------|-----|--------------------|----------------|-------|-----------|-------|
 | … | `github:…` | `abc1234`, 2026-… | rev/date | d | `pkg/…` | follows, FOD refresh |
 
+### Rows to print
+
+The mode decides what is printed, never what is audited: Phases 1 and 2 cover
+every entry either way.
+
+**Default — changed rows only.** Print a row when the audit found something
+that differs from what the flake has now:
+
+- Table A — a newer version exists (bump `yes`, or `no (pinned
+  intentionally)`), or an external alternative covers the needs (retire
+  `yes`).
+- Table B — something moved for the patch: upstream or nixpkgs fixed all or
+  part of what it does, a reason given for it no longer holds, or it no
+  longer applies or needs a rebase, on the current version or on the one a
+  printed row would bump to.
+- Table C — the tracked ref is ahead of the locked rev, or the input is fixed
+  to a tag or rev and a newer release exists.
+- Any table — another finding the user would act on, such as an archived or
+  renamed upstream, or a comment in the flake that the audit found outdated.
+
+Every other row is unchanged and stays out: already latest or at tip; in-tree
+code with no upstream channel; a current package whose alternative is `no` or
+`partial`; a patch that applies while upstream has fixed none of it; an input
+constrained by `follows`. A check that established nothing is not a finding:
+print a `maybe` only when a concrete sign backs it (a merged upstream change,
+a hunk that no longer applies, a base version that moved since the patch was
+written), not because removal was never tried. When a finding exists but you
+doubt that it counts, print the row.
+
+Below each table, account for the rows left out in one line. Name the entries
+that have an upstream and were found current (already latest, at tip), so
+that the verdict can be checked; count the others per reason (in-tree,
+patches still required per package, removal never tried, …):
+
+> Not shown: 14 unchanged — already latest: `foo`, `bar`; at tip: `baz`;
+> 8 in-tree; 3 follow nixpkgs.
+
+Only when the upstream of an entry could not be queried (`unknown`), add
+`Not checked: <entry> (<cause>)` to that line.
+
+A class with no changed row gets this line instead of a table. If a printed
+bump row's package has patches that are not printed, its Notes say how many
+and what a replay on the bump version showed (`<k> of <n> apply`), or that
+they were not replayed.
+
+**`verbose` — every row.** Print all rows of all three tables and no "Not
+shown" lines.
+
 ### Summary block (required)
 
 After the tables, write:
@@ -190,7 +242,9 @@ After the tables, write:
    low-risk first.
 2. **Needs decision** — `maybe` / `partial` rows and anything with intentional
    pins.
-3. **No action** — already latest / still required.
+3. **No action** — already latest / still required. A default report does not
+   print these rows, so items 1–2 draw on printed rows only and this item is
+   one line: how many entries are unchanged, and that `verbose` lists them.
 4. **Explicit stop** — one line:
 
    > No changes applied. Tell me which rows to execute (by package/input name),
@@ -255,6 +309,8 @@ When the user names rows (or "all actionable"):
 - **Quote intentional pins.** A comment like "pin 2.1.x until sandbox lands"
   makes bump = `no (pinned intentionally)`.
 - **Stay inside the target flake** unless the user names another path.
-- **Deterministic tables.** Same flake state should yield the same row set;
+- **Deterministic tables.** Same flake state should yield the same row set
+  (the `verbose` one; a default report prints the part of it that the Phase 3
+  rule selects);
   unstable "latest" versions are whatever the channel returned at audit time —
   stamp the report with the date.
