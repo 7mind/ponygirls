@@ -22,7 +22,8 @@ final case class Endpoint(uri: URI, database: String, user: String, passwordFile
     require(uri.getHost != null && uri.getUserInfo == null && uri.getRawQuery == null && uri.getRawFragment == null, "invalid ClickHouse URI")
     require(uri.getRawPath == null || uri.getRawPath.isEmpty || uri.getRawPath == "/", "invalid ClickHouse URI")
     require(database.matches(Endpoint.Identifier), "invalid database name")
-    require(user.nonEmpty && user.length <= 128 && !user.exists(_.isControl), "invalid ClickHouse user")
+    // The user travels as the value of an HTTP header: no control character and nothing beyond U+00FF.
+    require(user.nonEmpty && user.length <= 128 && !user.exists(c => c.isControl || c > 0xFF), "invalid ClickHouse user")
     require(passwordFile.forall(_.isAbsolute), "password file must be absolute")
   }
   override def toString: String = "Endpoint(<redacted>)"
@@ -47,7 +48,8 @@ object WireLost {
     case Deadline
     /** The connection failed, broke or was refused. */
     case Connection
-    /** The password file could not be read: the request was not sent. */
+    /** The password file could not be read, or its password cannot be the value of an HTTP header: the request was
+      * not sent. */
     case Credential
   }
 }
@@ -86,8 +88,9 @@ final class HttpWire private (endpoint: Endpoint, http: HttpClient, maxAnswerByt
     val builder = HttpRequest.newBuilder(URI.create(base + "/?" + query)).version(HttpClient.Version.HTTP_1_1)
       .method(method, new HttpWire.OnceBody(request.body)).header("X-ClickHouse-User", endpoint.user)
     endpoint.passwordFile.foreach { file =>
-      val password = try CredentialFile.read(file) catch { case _: RuntimeFailure => throw WireLost(WireLost.Reason.Credential) }
-      builder.header("X-ClickHouse-Key", password)
+      val password = HttpWire.password(file)
+      // The client's own refusal of a header value quotes the value: it never leaves this method.
+      try builder.header("X-ClickHouse-Key", password) catch { case _: IllegalArgumentException => throw WireLost(WireLost.Reason.Credential) }
     }
     request.contentType.foreach(builder.header("Content-Type", _))
     val pending = http.sendAsync(builder.build(), HttpResponse.BodyHandlers.limiting(HttpResponse.BodyHandlers.ofByteArray(), maxAnswerBytes))
@@ -126,6 +129,18 @@ object HttpWire {
   }
 
   private def encode(text: String): String = URLEncoder.encode(text, StandardCharsets.UTF_8)
+
+  /** Whether a character can be part of the value of an HTTP header as the JDK's client takes one: tab, and U+0020 to
+    * U+00FF without U+007F. */
+  private[clickhouse] def headerCharacter(c: Char): Boolean = c == '\t' || (c >= ' ' && c <= 0xFF && c != 0x7F)
+  /** The password of a request, read from its file at each request. A file that cannot be read, and a password that
+    * cannot travel as the value of a header, is a credential that cannot be used ([[WireLost.Reason.Credential]]): no
+    * request is built for it, and the failure holds no character of it. */
+  private[clickhouse] def password(file: java.nio.file.Path): String = {
+    val read = try CredentialFile.read(file) catch { case _: RuntimeFailure => throw WireLost(WireLost.Reason.Credential) }
+    if (!read.forall(headerCharacter)) throw WireLost(WireLost.Reason.Credential)
+    read
+  }
 
   /** A body that is sent once. The JDK client subscribes to a request's body each time it sends the request. */
   private[clickhouse] final class OnceBody(bytes: Array[Byte]) extends HttpRequest.BodyPublisher {

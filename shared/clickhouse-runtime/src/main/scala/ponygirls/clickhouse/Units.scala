@@ -168,11 +168,15 @@ private[clickhouse] object Pace {
 /** The fault of an engine (design 5.2 step 1: "a fault that stops the service"): once raised, every unit fails. */
 private[clickhouse] final class FaultLatch {
   @volatile private var raised = false
+  private val told = new CompletableFuture[Unit]()
   def raise(): ClickHouseFailure = {
     raised = true
+    told.complete(())
     ClickHouseFailure(ClickHouseFailure.Kind.Fault)
   }
   def check(): Unit = if (raised) throw ClickHouseFailure(ClickHouseFailure.Kind.Fault)
+  /** Completed when the fault is raised, and never otherwise. */
+  def whenRaised: CompletableFuture[Unit] = told
 }
 
 /** The opening read of a unit: the head, the server's stamp, the local reading before it was sent and the snapshot's

@@ -12,6 +12,34 @@ final class WireSuite extends munit.FunSuite {
   private def lost(send: => WireAnswer): Option[WireLost.Reason] = try { send; None } catch { case lost: WireLost => Some(lost.reason) }
   private def wire(server: FakeServer): HttpWire = HttpWire(Endpoint(server.uri, "d", "someone", None), 5.seconds, 1024)
 
+  test("the wire's rule for the characters of a password is the JDK client's rule for the value of a header, and a user it could not carry is no endpoint") {
+    val characters = (0 to 0x2FF).map(_.toChar)
+    val builder = HttpRequest.newBuilder(java.net.URI.create("http://127.0.0.1:1/"))
+    val refused = characters.filter(c => try { builder.header("X-Probe", s"a${c}b"); false } catch { case _: IllegalArgumentException => true })
+    assertEquals(characters.filterNot(HttpWire.headerCharacter).map(_.toInt), refused.map(_.toInt))
+    def user(name: String): Endpoint = Endpoint(java.net.URI.create("http://127.0.0.1:8123"), "d", name, None)
+    user("someone").validate()
+    Vector("пользователь", "some\u0001one", "some\tone", "some\u007fone").foreach(name => intercept[IllegalArgumentException](user(name).validate()))
+  }
+
+  test("a password that cannot be the value of an HTTP header is a credential that cannot be used: the statement is not sent, no connection is opened, and no text of the failure holds the password") {
+    Vector("synthetic-пароль-not-a-secret", "synthetic\u0001control-not-a-secret", "synthetic\u007fdelete-not-a-secret").foreach { password =>
+      val file = Files.createTempFile("clickhouse-wire-password", ".txt")
+      try {
+        Files.writeString(file, password)
+        val server = new FakeServer((_, _) => FakeServer.Reply.Close)
+        val http = HttpWire(Endpoint(server.uri, "d", "someone", Some(file)), 5.seconds, 1024)
+        val failure = try { http.send(request(5.seconds)); None } catch { case error: Throwable => Some(error) }
+        http.close()
+        server.close()
+        assertEquals(failure.collect { case lost: WireLost => lost.reason }, Some(WireLost.Reason.Credential))
+        val texts = Iterator.iterate(failure.get)(_.getCause).takeWhile(_ != null).take(16).flatMap(error => List(String.valueOf(error.getMessage), error.toString)).toList
+        assert(!texts.exists(_.contains(password)))
+        assertEquals((server.connections.get, server.calls.size), (0, 0))
+      } finally Files.delete(file)
+    }
+  }
+
   test("a statement whose connection closes without an answer is lost and was sent once") {
     val server = new FakeServer((_, _) => FakeServer.Reply.Close)
     val http = wire(server)

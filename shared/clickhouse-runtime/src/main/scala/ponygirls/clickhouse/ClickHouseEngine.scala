@@ -58,7 +58,13 @@ object EngineConfig {
   * not learn the outcome from this call.
   */
 final class ClickHouseEngine private (client: ClickHouseClient, config: EngineConfig, queue: WriteQueue, writer: Writer, reader: Reader,
-  stager: Staging, readers: Admission) {
+  stager: Staging, readers: Admission, fault: FaultLatch) {
+
+  /** Ends once the engine has met its fault, a log that contradicts an invariant of the design, and never otherwise.
+    * From then on every unit fails `store-fault` ([[ClickHouseFailure.Kind.Fault]]) and nothing is to be continued from
+    * what the engine reads: the service stops (design 5.2 step 1). The engine ends nothing itself; a service races this
+    * with its serving and ends with the failure, whichever unit met the fault, a request's or its own. */
+  def faulted: IO[Unit] = IO.fromCompletableFuture(IO(fault.whenRaised.thenApply[Unit](_ => ())))
 
   /** A unit of work that may write. `work` runs once, on a thread of the engine, after every writing unit that arrived
     * before it is resolved; it must not block on anything but this view and must end.
@@ -138,7 +144,7 @@ object ClickHouseEngine {
     val fault = new FaultLatch
     val staging = new Staging(client, ids)
     val writer = new Writer(client, config.statements, config.units, pace, ids, staging, fault, () => queue.closing)
-    new ClickHouseEngine(client, config, queue, writer, new Reader(client, config.units, pace, staging, fault), staging, readers)
+    new ClickHouseEngine(client, config, queue, writer, new Reader(client, config.units, pace, staging, fault), staging, readers, fault)
   }
 }
 

@@ -18,6 +18,7 @@ import io.circe.Json
 import ponygirls.auth.{AccountFailure,CallerReads,Captured,ClientAddress}
 import ponygirls.auth.boundary.{CredentialAccept,SecureAttribute}
 import ponygirls.auth.http4s.{AccountPlane,AccountPlaneSettings,ActorRule,CallerRoute,RequestAmbiguity,RouteCredential,ServiceCallerSettings,ServiceCallers}
+import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.concurrent.duration.*
 import java.nio.file.{Files,Path}
 
@@ -91,19 +92,18 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     case "unavailable"=>Status.ServiceUnavailable
     case _=>Status.BadRequest
   }
-  /** A failure of the store itself is `unavailable`, whatever its class ([[ponygirls.storage.StorageFailureClass]]) and
-    * whatever the backend names it: the answer does not say whether a write took effect. A client that wrote sends the
-    * same request again, under the same request id: it is answered with the recorded outcome if the write took effect
-    * (an unknown outcome) and is decided afresh if it did not (another writer committed first). A unit beyond a
-    * store's bounds (`unit-too-long`, `unit-too-large`) is answered the same although it fails again when it is sent
-    * again: no request of this service can reach those bounds, so no other answer was chosen for it. */
+  /** A failure of the store itself is answered by its class alone ([[Http.storeFailure]]), whatever the backend
+    * names it. `unavailable` does not say whether a write took effect: a client that wrote sends the same request
+    * again, under the same request id, and is answered with the recorded outcome if the write took effect (an
+    * unknown outcome) or is decided afresh if it did not (another writer committed first). A failure without a class
+    * (the JDBC runtime's, the ClickHouse engine's `store-unavailable`) is `unavailable` too. */
   private def failure(error:Throwable):Response[IO]={
     val (code,spans,current)=error match {
       case f:AccountFailure=>(if(f.code=="config")"unavailable"else f.code,List.empty[api.Span],None)
       case f:Fault if f.code=="config"=>("unavailable",List.empty[api.Span],None)
       case f:Fault=>(f.code,List.empty[api.Span],f.currentRevision.map(_.toInt))
       case _:ponygirls.retrieval.RetrievalError=>("unavailable",List.empty[api.Span],None)
-      case _:ponygirls.storage.StorageFailure=>("unavailable",List.empty[api.Span],None)
+      case f:StorageFailure=>(Http.storeFailure(f),List.empty[api.Span],None)
       case q:haystack.query.InvalidQuery=>("invalid-query",q.diagnostics.map(d=>api.Span(d.message,d.span.start,d.span.end)).toList,None)
       case _:haystack.query.InvalidCursor=>("invalid-cursor",List.empty[api.Span],None)
       case _=>("unavailable",List.empty[api.Span],None)
@@ -121,6 +121,7 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     val category=Refused.asFault(raw) match {
       case e:AccountFailure=>e.code
       case e:Fault=>e.code
+      case e:StorageFailure=>Http.storeFailure(e)
       case _=>"unavailable"
     }
     category match {
@@ -203,7 +204,7 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
         }
       }
     }.handleError { error=>
-      val code=error match{case f:AccountFailure=>f.code;case f:Fault if f.code=="config"=>"unavailable";case f:Fault=>f.code;case _=>"unavailable"}
+      val code=error match{case f:AccountFailure=>f.code;case f:Fault if f.code=="config"=>"unavailable";case f:Fault=>f.code;case f:StorageFailure=>Http.storeFailure(f);case _=>"unavailable"}
       json(status(code),Json.obj("jsonrpc"->Json.fromString("2.0"),"id"->Json.Null,"error"->Json.obj("code"->Json.fromInt(if(code=="unauthorized"||code=="ambiguous-credentials") -32001 else -32000),"message"->Json.fromString(code))))
     }
     case r if r.uri.path.renderString=="/mcp"=>IO.pure(json(Status.MethodNotAllowed,Json.Null).putHeaders(Header.Raw(CIString("Allow"),"POST")))
@@ -336,6 +337,32 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
   } yield (outgoing,incoming)
 }
 object Http {
+  /** The code of the answer to a failure of the store itself, by its class.
+    *
+    * `unit-too-large` is `too-large` (413), the reply the API has for a request beyond a size bound of the service:
+    * nothing of the unit exists, and the same request sent again is as large. The clients take a 4xx for a final
+    * answer (the CLI and the dashboard drop the write they kept for a replay). No request reaches the bound: with the
+    * ClickHouse engine's production bounds a unit is one block of 1 048 448 row versions and 256 MiB, and the largest
+    * unit a request makes is an item commit, six row versions of Haystack's and two of the index with a document of
+    * at most 1 MiB twice among them, about 2.1 MiB by the engine's measure (chunks are staged and do not count);
+    * a unit of start-up reads at most 32 items of 8 MiB together and writes only the index's rows for them.
+    *
+    * `unit-too-long` is `unavailable` (503), as every other failure of the store: what a statement that PostgreSQL
+    * ends at `statementTimeoutMs` and a wait for a connection beyond `queueTimeoutMs` are answered
+    * (`PostgresTimeBoundsHttpTest`). Nothing of the unit exists, so the request may be sent again, and it succeeds
+    * when the store was slow for a while: any request reaches the bound (60 s from a unit's opening read) while the
+    * statements of its unit take that long together. A read that is too slow by what it reads is answered so each
+    * time, as a statement that always times out is on PostgreSQL: `search`, `complete` and `values`, in the routes
+    * and in the MCP tool, on a store whose current items, with their history until old versions are collected, take
+    * the bound to read (every page is read in the one unit, at about 24 ms for 1 000 items of 940 bytes).
+    *
+    * `outcome-unknown` and `conflict-with-writer` are `unavailable` too. PostgreSQL raises none of the four classes,
+    * so its answers are as they were. The account plane answers the same codes, `unavailable` with `Retry-After`; an
+    * MCP tool answers them as a tool error, the `/mcp` route itself as a JSON-RPC error under the code's status. */
+  private[http] def storeFailure(failure:StorageFailure):String=failure.failureClass match {
+    case StorageFailureClass.UnitTooLarge=>"too-large"
+    case StorageFailureClass.UnitTooLong|StorageFailureClass.OutcomeUnknown|StorageFailureClass.ConflictWithWriter=>"unavailable"
+  }
   /** How long a request body may take to arrive. */
   private val BodyTimeout=30.seconds
   /** Bucket of requests without a socket peer: they share one client address, which is stricter, never weaker. */
