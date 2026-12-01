@@ -562,7 +562,7 @@ not in it are marked *assumed*.
 | Reports of a collector | 4 a cycle of 30 s: 0.133 a second | above |
 | Uploads of a collector `u` | 20 an hour: one session that pauses for a minute every three | *assumed* |
 | Units of an upload | 3 (one part) | above |
-| Busy lanes `L` | up to `indexing.annotationSessions` (4; at most 8) | `Core.scala:63, 85` |
+| Busy lanes `L` | up to `indexing.annotationSessions` (4; at most 8) | `Core.scala:64, 85` |
 | Units of a window | 4 (E = 1) | 4.1 |
 | Time of a window `t_w` | 10 s, 5 s for a fast model | *assumed*; `annotation.timeoutSeconds` is 60 in `chronicle/config.example.json` |
 | Users | at most 100 by default | `accounts.signup.maxUsers` (`Core.scala:41`) |
@@ -710,3 +710,124 @@ mix (9).
 | Validation instead of refusal `[D 5.4]` | not needed while one process writes | with groups, a commit of a second process fails every member of the group that was open. For `migrate` that is a handful of groups; for a `serve-standby` that writes it is a share of all units (Q-C2). The members' declared reads are what a validation would compare |
 | A cache of rows across units | not designed | sound in principle (the opening read says whether the head is this process's own last commit), and it would make a renewal's unit read nothing; group commit with declared reads already costs one statement a group |
 | A scope inside a unit | **needed** for `OwnerMutations.attempt`, and it is what drops a member's puts | 2.4 |
+
+## 5. Size
+
+### 5.1 What grows with what
+
+| For each | Rows of `control` (logical rows; versions until collected) | Staged rows |
+|---|---|---|
+| source | `ch.source`, `ch.src`, `ch.srcby`; a version of the last two for each head switch | |
+| revision | `ch.rev`, `ch.receipt`, one `ch.seg` for each append or part, a job with its four index rows | |
+| message | | one row of `ch_messages` (the message, its fold, its cost); one fragment for each 3 584 bytes of its fold (`ArchiveProjection.scala:16-17`) |
+| MiB of a raw file | | one row of `ch_raw`; one row of `ch_records` for a record with keys |
+| window of a job's run | 1 or 2 `ch.att`, 1 + E `ch.ckpt` with `ch.ckhash`; **4 versions of `ch.job` and of its index rows** (4.1), and one more each 30 s | 1 + E rows of `ch_values` |
+| generation | `ch.gen`, its `ch.lseg` (4 for a root), one `ch.batch` for each part, its tags | a row for each passage, span, context span, piece; a vector for each piece: 4 KiB at 1 024 dimensions |
+| collector | `ch.collector`; **11 520 versions a day** (4 each 30 s) | |
+| upload | `ch.upload` with three index rows, a `ch.part` for each part; a version of `ch.upload` for each part | the parts' rows, which the revision then holds |
+| block | one header | |
+
+The two that are marked are why collection comes first: the rows that are rewritten most are the ones every
+worker's unit and every Activity page read.
+
+### 5.2 Reads
+
+`[O 04]`: tables filled by the server itself; 100 owners; at "scale 1" 2 000 sessions of 200 messages (410 000
+messages, 676 MiB uncompressed), 200 000 pieces and as many vectors of 1 024 dimensions (793 MiB); at "scale 4" four
+times that (1.6 million messages, 2.65 GiB; 800 000 vectors, 3.1 GiB). One part a table, read from the page cache,
+one query at a time, `max_threads = 4` for each statement, load 22 to 47. Medians of 5 or 7.
+
+| Read | Scale 1 | Scale 4 | Grows with |
+|---|---|---|---|
+| The claim's candidates statement, queue index of 50 000 keys, 2 000 live | 106 to 115 ms | 117 ms | every key that was ever in the kind, until collected |
+| The same after collection (2 000 keys) | 18 to 19 ms | 17 ms | the unfinished jobs |
+| `statuses` for a reader of 5 owners, jobs keyed by id (50 000 keys read) | 90 to 100 ms | 113 ms | all jobs |
+| The same over `ch.jobby`, 5 prefixes (2 500 keys) | 29 to 35 ms | 27 ms | the jobs of the owners the reader may read |
+| Collection of that `control` (248 000 rows) | 0.3 s | 0.3 s | its rows |
+| A page's charge: `sum(cost)` of 100 messages | 4.0 to 4.7 ms | 4.1 ms | nothing: a range of the primary key |
+| The page: 100 messages, 81 KiB | 6.4 ms | 8.1 ms | the page |
+| Where a message stands, by its id in a session of 200 | 3.3 ms | 3.3 ms | the session |
+| Find in a session of 200 messages (300 KiB of fold) | 14 ms | 15 ms | the session; 10 000 messages were scanned in 3 ms for a needle that is not there |
+| A window of a raw file: 1 MiB; 4 MiB (five segments) | 8 to 11 ms; 24 to 36 ms | 9 ms; 28 ms | the window |
+
+Extrapolated by these slopes, not measured: a session read costs the same in an archive of any size, since
+`(source, stage, position)` is the primary key; what a reader pays for an archive's size is in the kinds of
+`control` it lists (M8) and in search.
+
+### 5.3 Search
+
+**Lexical: the pieces.** ClickHouse's `text` index over the column `words`, which holds the folded words of a
+piece's text, summary and tags, written by the adapter: the rule is the retrieval adapter's `words-v1` `[D 11 g]`
+(every word of the query, a word a run of letters and digits under the port's fold, no stemming, no syntax, score
+the number of matched words), named in Chronicle's cursors as its own rule so that a cursor of the PostgreSQL
+backend is refused (Q254). The scope is before every limit: the pieces of the published generations of the
+sources the reader may read, by the primary key, since the table is ordered by owner. Two words `[O 04]`:
+
+| Scope | Scale 1: index on / off | Scale 4: index on / off |
+|---|---|---|
+| one owner (1 % of the pieces) | 12 / 17 ms | 20 / 31 ms |
+| 10 owners | 42 / 42 ms | 71 / 127 ms |
+| all owners (200 000; 800 000 pieces) | 76 / 109 ms | 183 / 298 ms |
+
+**Literal: the archive index's text operands and Find.** The port fixes the rule (the fold of the operand occurs
+in a stored fragment; `TextFold.position`), so the store compares bytes: `position(value, needle) > 0` over the
+fragments of the heads in scope, or over one session's folds for Find. That is a scan. Measured over the messages'
+folds: one owner's 20 sessions 3 ms, 10 owners' 4 to 15 ms, all 14 ms at scale 1 (330 MiB of fold) and 55 ms at
+scale 4 (1.3 GiB), so about 40 ms for each GiB on four threads; the generated text has eleven distinct characters,
+and real text was not measured. *Which index:* a `text` index with `tokenizer = ngrams(3)` is used by the planner
+for `LIKE '%needle%'` and not for `position` (the plans are in the result files); with it the same queries took 80
+to 686 ms, slower than the scan in every case, and its build made the merge of 2.65 GiB take minutes. On text of
+eleven characters every trigram is in every granule, so this says that the index can be used, not what it saves.
+Recommended: no index; the scan under the reader's scope, with the port's deadline.
+
+**Semantic: an exact scan** (Q261), of the vectors of the pieces in scope. Nearest 20 sessions `[O 04]`:
+
+| Scope | Vectors, as numbers | 4 threads | 16 threads |
+|---|---|---|---|
+| one owner, scale 1 | 2 000, 7.8 MiB | 38 ms | 37 ms |
+| one owner, scale 4 | 8 000, 31 MiB | 81 ms | 81 ms |
+| 10 owners side by side, scale 1 | 20 000, 78 MiB | 183 ms | 181 ms |
+| 10 owners side by side, scale 4 | 80 000, 312 MiB | 183 ms | 192 ms |
+| 10 owners spread over the order, scale 1 / scale 4 | 78 / 312 MiB | 324 / 231 ms | 318 / 183 ms |
+| all owners, scale 1 | 200 000, 781 MiB | 699 ms | 259 ms |
+| all owners, scale 4 | 800 000, 3.1 GiB | 1 884 ms | 777 ms |
+
+So: 2.3 to 2.6 ms for each MiB of a scope that is one run of the primary key and below 240 MiB, read by one thread
+whatever the statement may use (`[D 2.6]` found the same); above that size the run is read in parallel (312 MiB in
+the time of 78); all vectors 0.6 to 0.9 s a GiB on four threads. Setting the two thresholds of concurrent reads to 1
+helped the spread scope at scale 1 (318 to 170 ms) and nothing else. This is why `ch_vectors_<d>` and `ch_pieces`
+are ordered by owner: a reader's scope is the owner and the owners who share a group with it, a few runs. By these
+rates, not measured: an owner with 50 000 pieces (195 MiB) about 0.5 s; a reader whose groups reach every owner of
+a 10 GiB table 6 to 9 s on four threads (Q-C6). The hybrid query, several queries at once, a table of many parts
+and cold reads were not measured.
+
+**Tags, facets, hints, the archive's browse, Activity** are statements over `ch.srcby`, `ch.gtag`, `ch.ltag`,
+`ch.jobby` and `ch.collector` under owner prefixes (M8): of the size of the `statuses` row above. Their folds and
+orders are the port's (inventory 4.12): keys are stored folded, and text orders by its bytes, which is code point
+order `[D 6.1]`.
+
+### 5.4 A start's checks
+
+The tables' statements are repeatable and cost milliseconds each when the tables exist. The first unit of a
+process checks the chain of headers from the floor: 1.0 s for a million headers
+`[R shared/clickhouse-runtime/README.md:189]`, so 0.6 s for the ten minutes above a floor at 1 000 blocks a second,
+and nothing that grows with the archive once collection runs. The first phase's unit reads `ch.jobq` (18 ms for
+2 000 unfinished jobs), the users, tokens and sessions.
+
+## 6. Experiments
+
+Run inside `nix develop .#chronicle` as `python3 nix/tests/with-owned-clickhouse.py [--child-timeout-seconds=N]
+python3 docs/drafts/20261201-1717-chronicle-clickhouse-design/<script> [arguments]`; each prints the load average
+at its parts. `lab.py` holds the engine's statements and settings and the two deletes of 3.2.
+
+| # | Script, arguments of the kept run | Result (`results/`) | What it shows |
+|---|---|---|---|
+| 01 | `01_unit_costs.py 100` | `01_unit_costs.txt` | Chronicle's six most frequent units on the engine's protocol, three forms of their reads; the statements' costs (4.3, 4.4) |
+| 02 | `02_group_commit.py 6 8` | `02_group_commit.txt` | several units in one block: throughput and latency (A), a short unit beside a busy queue (D), serial semantics (B), a second writer, an ended lease, a failing member, eight kills (C) (4.5) |
+| 03 | `03_collection.py` | `03_collection.txt` | the rule and its two deletes (A); tokens after a collector's operations (C); forms of the delete (B); staged rows (D); a kill (E); privileges (F) (3) |
+| 03b | `03b_kill_during_delete.py 6` | `03b_kill_during_delete.txt` | six kills at random moments of the first delete |
+| 03c | `03c_readers_beside_delete.py one`, `… two` | `03c_readers_beside_delete_one.txt`, `…_two.txt` | readers and a writer beside a pass: the one-statement rule gives wrong reads, the two deletes in order none (3.2) |
+| 04 | `04_sizes.py 1.0`, `04_sizes.py 4.0` | `04_sizes_scale1.txt`, `04_sizes_scale4.txt` | the reads of section 5 |
+
+Two things in the scripts are not what is designed: experiment 02 runs the members' work again after a refusal by
+`lease` (4.5), and experiment 01 stages inside the measured time (the table of 4.3 subtracts it).

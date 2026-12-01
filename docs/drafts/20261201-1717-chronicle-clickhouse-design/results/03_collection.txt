@@ -21,3 +21,6 @@ C. is a slot's token still used after ...; load ['26.05', '26.12', '29.61']
   a block stamped 61 s ago, as every block for a slot below a floor would be at the least: answered 500/469 (not_stale)
 
 B. forms of the delete; load ['26.05', '26.12', '29.61']
+  ALTER DELETE of listed versions: 650017 superseded versions in 14 statements of at most 50 000; listing 2762 ms, deleting 60676 ms; then the lone tombstones by ALTER DELETE 297 ms; heads from the floor on with the same state 11 of 11; heads whose state changed [25, 29]
+    before: 1000160 rows in 8 parts, 22.5 MiB; after: 345164 rows in 6 parts, 7.7 MiB, visible rows 345164; point read before: n=200 p50=9.7 ms p90=10.7 p99=13.3 mean=9.9; after: n=200 p50=9.0 ms p90=11.8 p99=14.3 mean=9.5
+    OPTIMIZE FINAL 179 ms: 345164 rows in 1 parts, 7.7 MiB; point read: n=200 p50=8.2 ms p90=9.4 p99=11.1 mean=8.4; states as before: True
