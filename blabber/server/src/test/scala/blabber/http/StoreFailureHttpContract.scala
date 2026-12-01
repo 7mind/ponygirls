@@ -26,14 +26,14 @@ object MemoryFailingRoutes extends FailingRoutes {
   def routes: Resource[IO, (Routes, FailingChatStore)] =
     Routes.over(Fixtures.limits, accounts => new FailingChatStore(Routes.memory(accounts)), Fixtures.live, AccountBackend.memory, told = true, SearchSetup.lexical, None)
 }
-/** The in-memory store behind a store that writes the acknowledgements of pulls later, in steps
-  * ([[blabber.support.BatchingPullStore]]), behind the store that fails. */
+/** The in-memory store behind the store that fails, behind a store that writes the acknowledgements of pulls later, in
+  * steps ([[blabber.support.BatchingPullStore]]): a failure the case arms for a pull meets the step. */
 object BatchingFailingRoutes extends FailingRoutes {
   val label = "batching"
   val store: StoreAdapter = BatchingAdapter
   def routes: Resource[IO, (Routes, FailingChatStore)] =
-    Routes.over(Fixtures.limits, accounts => new FailingChatStore(BatchingPullStore.over(Routes.memory(accounts))), Fixtures.live, AccountBackend.memory, told = true,
-      SearchSetup.lexical, None)
+    Routes.over(Fixtures.limits, accounts => BatchingPullStore.over(new FailingChatStore(Routes.memory(accounts))), Fixtures.live, AccountBackend.memory, told = true,
+      SearchSetup.lexical, None).map((routes, store) => (routes, store.inner))
 }
 object PostgresFailingRoutes extends FailingRoutes {
   val label = "postgres"

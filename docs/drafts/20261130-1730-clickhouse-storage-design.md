@@ -858,15 +858,21 @@ in one state (the participant, the judgement of the caller before anything is de
 that head); the acknowledgement is decided there (the larger of what the participant has when it is written and the
 smaller of the cursor and the answer's head, the sight, the activity where one is given) and may be written in a later
 state, together with those of other pulls; the pull answers only when its acknowledgement is recorded, so every later
-unit reads it; a participant ended in between is acknowledged nothing and its pull answers empty; pulls of one
-participant commute but for the sight and the activity, which are those of the one written last. The rule is written
+unit reads it; pulls of one participant commute but for the sight and the activity, which are those of the one
+written last. A pull is one step for its participant (the review's follow-up, section 9.9 of the record): a unit of
+work that names the participant reads the pull's acknowledgement, or the pull is decided wholly after it. A store that
+writes later keeps that in its writing unit (`PullRule.Decided.written`): the answer stands where the participant is
+as the snapshot had it in everything but what acknowledgements write and the head is the snapshot's; otherwise the
+pull is decided again there, its caller judged again. Between the snapshot and the block only acknowledgements, posts
+above the answer's head and retention can have taken effect, as on PostgreSQL between a pull's statements and its
+commit. The rule is written
 once (`blabber.storage.PullRule`, `Acknowledgement`); `PullRule.atSnapshot` is its form for this engine. What the
 adapter of section 5 runs:
 
 | | Before the port had the operation | With `ChatStore.pull` |
 |---|---|---|
 | One pull | a writing unit in the queue: the opening read, the participant, the standing, the acknowledgement's reads, the messages, the block, the read-back; the queue is held for all of it (E16's smallest unit, one read and one row, was 22 to 38 ms) | a unit that only reads, at a snapshot and outside the queue (the participant, the standing, the room, the messages: 4.7 to 7.3 ms a statement by 5.9), and one row in a block |
-| N pulls at once (a post in a room wakes every waiting pull of the room) | N writing units one after another: 26 to 45 a second for the whole service with nothing else in the queue | N reads at snapshots beside each other and beside the queue; one writing unit for all of them: the opening read, the N participants, one block of N rows and a header, the read-back. The queue is held once, for about what one pull held it |
+| N pulls at once (a post in a room wakes every waiting pull of the room) | N writing units one after another: 26 to 45 a second for the whole service with nothing else in the queue | N reads at snapshots beside each other and beside the queue; one writing unit for all of them: the opening read, the N participants and the heads of their rooms, one block of N rows and a header, the read-back. The queue is held once, for about what one pull held it, and longer by the reads of every pull that is decided again there (its participant changed, or a message was stored in its room since its snapshot: the standing and the messages once more) |
 | When a pull answers | at its commit | when the block that holds its acknowledgement is committed (`fsync` as for every block, P10) |
 | A block refused for another writer | the pull's unit fails `conflict-with-writer` | the adapter may read the participants again and send the block again (an acknowledgement commutes with every unit that does not end its participant), or fail the block's pulls `conflict-with-writer` |
 
