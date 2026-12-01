@@ -108,13 +108,13 @@ beside which `migrate`, `reseed-claim-order` and, if the owner wants it (Q-C2), 
   applying. Measured: 2 500 keys under five owner prefixes 25 to 28 ms, the same answer from 50 000 keys by id 89
   to 90 ms `[O 04]`.
 
-- **M9. A search's scope is one kind, read in the search's own statement.** Staged pieces and vectors are visible
-  only through the stages a published generation holds (I5), so every search first needs the stages of the
-  published generations of the sources its reader may read. They are kept as one small row for each published
-  source, keyed by owner (`ch.pub`), written by the switch and deleted by a purge and a retirement, and the search's
-  statement restricts the staged table to them. Measured `[O 04]`: 8 to 9 ms for one owner's 500 sources, 82 to 85 ms
-  for 50 000 sources under one prefix, and 46 to 49 ms for ten owners' 5 000, because each declared table costs about 5 ms
-  whatever it holds: a declared table of several prefixes belongs to X2.
+- **M9. A search's scope is one kind, read in the search's own statement.** Staged pieces and vectors are visible only
+  through the stages a published generation holds (I5), so every search first needs the stages of the published
+  generations of the sources its reader may read. They are kept as one small row for each published source, keyed by
+  owner (`ch.pub`), written by the switch and deleted by a purge and a retirement, and the search's statement restricts
+  the staged table to them. Measured `[O 04]`: 8 to 9 ms for one owner's 500 sources, 82 to 85 ms for 50 000 sources
+  under one prefix, and 46 to 49 ms for ten owners' 5 000, because each declared table costs about 5 ms whatever it
+  holds: a declared table of several prefixes belongs to X2.
 
 ### 2.2 Row kinds of `control`
 
@@ -252,11 +252,11 @@ of 64 MiB an answer (`shared/clickhouse-runtime/src/main/scala/ponygirls/clickho
 3. *The last phase* of the PostgreSQL adapter (search rows, `Database.scala:812-842`) has nothing to write: a piece
    is searchable through the text index of `ch_pieces` and its vector as soon as a published generation holds its
    stage, and not before.
-4. *The switch* (`Database.scala:847`): one unit reads the authority, `ch.sgen`, the generation's `ch.batch` rows,
-   the source and its published generation, the parent, the rebuild cohort; applies `PublicationRules.switch`; and
-   writes `ch.gen`, the lineage's segments (`since`, `until`), the tag counts, `ch.retire`, `ch.src.published`,
-   `ch.srcby`, `ch.pub` (M9), the cohort and the job, Complete. `valid_until` is the lease: a lease that ends inside the unit
-   leaves nothing of it, which is the sentence of `Core.scala:409-410`.
+4. *The switch* (`Database.scala:847`): one unit reads the authority, `ch.sgen`, the generation's `ch.batch` rows, the
+   source and its published generation, the parent, the rebuild cohort; applies `PublicationRules.switch`; and writes
+   `ch.gen`, the lineage's segments (`since`, `until`), the tag counts, `ch.retire`, `ch.src.published`, `ch.srcby`,
+   `ch.pub` (M9), the cohort and the job, Complete. `valid_until` is the lease: a lease that ends inside the unit leaves
+   nothing of it, which is the sentence of `Core.scala:409-410`.
 5. *What a generation holds* is `GenerationRows`' rule over rows instead of joins: the ranges of each origin's rows
    for the segments valid at its version (`GenerationRows.scala:7-12`); an origin's rows are those of its recorded
    stages. An incremental version writes its own stages and shares its parent's, never copied.
@@ -422,16 +422,15 @@ server's, as `[D 5.8]` has it; no reader registers anywhere.
 4. **Unnamed stages** of a staged table: a stage that no version left in `control` names, opened longer ago than
    the *staging horizon* (3.4).
 
-*The order of 1 and 2 is part of the rule.* My first version deleted both by one statement ("every version at or
-below `F` but the newest live one of its key"). Before and after such a statement every state from `F` on is the
-same `[O 03 A]`; **during it, it is not**: a mutation rewrites one part after another, and where a tombstone's part
-is rewritten before the part of an older version of its key, that version is the newest again and a deleted row is
-read. Four readers beside the collector met it: 1 wrong state of 482 (95 091 keys at head 32 where there were
-94 921) `[O 03c one]`, and 6 of 448 in the run that found it, whose output was replaced. With the two deletes in order, the second sent only when the
-first has ended, 789 reads were all right, and 389 units committed beside the pass `[O 03c two]`. The second
-delete protects itself: its condition is evaluated against what the table holds then ("the only version at or
-below `F`"), so a tombstone whose older versions are still there, after a crash of the first delete, stays for
-the next pass.
+*The order of 1 and 2 is part of the rule.* My first version deleted both by one statement ("every version at or below
+`F` but the newest live one of its key"). Before and after such a statement every state from `F` on is the same `[O 03
+A]`; **during it, it is not**: a mutation rewrites one part after another, and where a tombstone's part is rewritten
+before the part of an older version of its key, that version is the newest again and a deleted row is read. Four readers
+beside the collector met it: 1 wrong state of 482 (95 091 keys at head 32 where there were 94 921) `[O 03c one]`, and 6
+of 448 in the run that found it, whose output was replaced. With the two deletes in order, the second sent only when the
+first has ended, 789 reads were all right, and 389 units committed beside the pass `[O 03c two]`. The second delete
+protects itself: its condition is evaluated against what the table holds then ("the only version at or below `F`"), so a
+tombstone whose older versions are still there, after a crash of the first delete, stays for the next pass.
 
 *Observed of the rule* `[O 03]`, on a log of 1 000 160 versions in 60 slots with `F` = 30:
 
@@ -475,16 +474,16 @@ Why `ALTER … DELETE` with the rule as a subquery, and not the forms `[D 5.8]` 
 | lightweight `DELETE` of listed tuples, mode `lightweight_update` (patch parts) | 20 to 24 s | 28.8 MiB; a point read 15.5 ms instead of 10.6 until the patches are merged in |
 | lightweight `DELETE`, mode `lightweight_update`, the rule as a subquery | 0.35 s | rows masked, as the row above |
 
-The times of the listed forms are of the kept run and of earlier ones whose output was replaced. A listed statement of 50 000 tuples is
-also longer than the server's `max_query_size` (262 144 bytes), which the statement has to raise. The 4.1 ms of
-`[D 2.4]` for a lightweight delete is for one row.
+The times of the listed forms are of the kept run and of earlier ones whose output was replaced. A listed statement of
+50 000 tuples is also longer than the server's `max_query_size` (262 144 bytes), which the statement has to raise. The
+4.1 ms of `[D 2.4]` for a lightweight delete is for one row.
 
-**A crash in the middle.** Nothing of a pass needs another statement of it to be correct: step 3 removes only what
-is shadowed, step 4 checks its own condition, the headers are below a recorded floor. Killed at six random moments
-of step 3, the server started, every state from the floor on was what it had been, and the mutation went on by
-itself to its end `[O 03b]`; killed between two statements of the listed form, the pass was run again and ended
-where an uninterrupted one ends `[O 03 E]`. A start of the fixture's server failed after a kill (once in the kept run, twice in an earlier one), with the
-server's own words "Cannot lock file …/data/status. Another server instance in same directory is already
+**A crash in the middle.** Nothing of a pass needs another statement of it to be correct: step 3 removes only what is
+shadowed, step 4 checks its own condition, the headers are below a recorded floor. Killed at six random moments of step
+3, the server started, every state from the floor on was what it had been, and the mutation went on by itself to its end
+`[O 03b]`; killed between two statements of the listed form, the pass was run again and ended where an uninterrupted one
+ends `[O 03 E]`. A start of the fixture's server failed after a kill (once in the kept run, twice in an earlier one),
+with the server's own words "Cannot lock file …/data/status. Another server instance in same directory is already
 running": the killed process was not gone yet, and the second start succeeded `[O 03 E]`. (It also shows what the
 engine's design left unexamined: one server runs on a data directory at a time.)
 
@@ -811,11 +810,11 @@ Extrapolated by these slopes, not measured: a session read costs the same in an 
 | 10 owners, 5 000 sources, ten declared tables | 46 / 49 ms | 56 / 68 ms | 235 / 254 ms |
 | all owners, 50 000 sources, one declared table | 85 / 82 ms | 104 / 111 ms | 755 / 1 922 ms |
 
-So a scope costs about 2 ms for each 1 000 published sources and 5 ms for each declared table, on top of the
-search. Kept as 16 rows of arrays for each owner instead of a row for each source, all owners' scope was read in
-15 to 22 ms instead of 82 to 85; that form rewrites a row of some thirty sources at each switch and is not proposed while a
-row for each source costs this little. Not measured: a generation of several stages with ranges (a lineage's
-versions), which joins on the stage and compares the ordinal instead of testing membership.
+So a scope costs about 2 ms for each 1 000 published sources and 5 ms for each declared table, on top of the search.
+Kept as 16 rows of arrays for each owner instead of a row for each source, all owners' scope was read in 15 to 22 ms
+instead of 82 to 85; that form rewrites a row of some thirty sources at each switch and is not proposed while a row for
+each source costs this little. Not measured: a generation of several stages with ranges (a lineage's versions), which
+joins on the stage and compares the ordinal instead of testing membership.
 
 **Lexical: the pieces.** ClickHouse's `text` index over the column `words`, which holds the folded words of a
 piece's text, summary and tags, written by the adapter: the rule is the retrieval adapter's `words-v1` `[D 11 g]`
@@ -905,7 +904,7 @@ row in the README's "Settings it relies on"):
 | # | Slice | What it builds | Fault tests of its own | Size | After |
 |---|---|---|---|---|---|
 | X4 | A scope inside a unit | `view.attempt(work)`: the puts and deletes made inside are dropped when `work` throws, kept when it returns; stages recorded inside are abandoned with it | a unit with a dropped scope commits exactly the rest; read-your-writes across a dropped scope | S | — |
-| X2 | Reads in one statement | `view.getAll(keys, ranges)` (4.4); a time bound for one statement of an adapter (the admitted reads' 5 s) | held equal to `get` and `range`, with a unit's own rows, at heads of a randomised log; the bound refuses as `unit-too-long` does | S to M | — |
+| X2 | Reads in one statement | `view.getAll(keys, ranges)` (4.4); a declared table of several prefixes (M9); a numeric column of a staged table (2.3); a time bound for one statement of an adapter (the admitted reads' 5 s) | held equal to `get` and `range`, with a unit's own rows, at heads of a randomised log; the bound refuses as `unit-too-long` does | S to M | — |
 | X1 | Collection | the floor row and the chain check from it; the two deletes in order and the headers (3.3); staged tables declared with what names their stages; stage ids that begin with the server's clock, `record` refusing an old stage; the horizon recorded and checked against the configuration; `ALTER DELETE` in the provider's grants and its sandbox check (`nix/clickhouse`) | experiment 03c as a suite (readers and writers beside passes; the one-statement form as the mutation that must fail); kills at each step (03b); two passes at once; a stage recorded while a pass runs; an engine without the floor rule refused by the layout version; tokens after a pass | L | X2 (key ranges); Q-C3 |
 | X3 | Group commit | declared reads at submission; groups (4.5); a member's outcome; the block's `valid_until`; the margin for a lease; the bound on a group's work time; the retrieval, account and Haystack adapters unchanged (a unit that declares nothing still works) | every case of `FaultSuite` with a group in place of a unit (answer lost, repeat refused, void header, used-up token, restart exit, the held attempt); a member that throws; a refusal by `lease` with members that did and did not read the leaving member's puts; a second engine; `RandomisedSuite` with groups and the audit of experiment 02 (one version of a key in a slot) | L | X4, X2 |
 
