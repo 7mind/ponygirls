@@ -50,6 +50,7 @@ server.wait_for_unit('multi-user.target', timeout=600)
 up()
 limit = {name: server.succeed('systemctl show -P ' + name + ' ' + SERVER).strip() for name in ('StartLimitIntervalUSec', 'StartLimitBurst', 'RestartUSec', 'Restart')}
 assert limit == {'StartLimitIntervalUSec': '1min', 'StartLimitBurst': '20', 'RestartUSec': '5s', 'Restart': 'on-failure'}, limit
+assert server.succeed('systemctl show -P StartLimitIntervalUSec ' + KEY).strip() == '0'
 milestone('boot')
 
 # With the key's unit up, an end of the process is followed by a start whatever the end was: a kill, and an end that

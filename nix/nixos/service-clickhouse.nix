@@ -67,6 +67,10 @@ in {
         after = [ "ponygirls-clickhouse.service" ];
         requires = [ "ponygirls-clickhouse.service" ];
         wantedBy = [ "multi-user.target" ];
+        # No start limit of its own: a key's unit is restarted with every restart of the server, and the rounds of a
+        # server that keeps dying are bounded by the server's limit. systemd's default here (5 starts in 10 s) would
+        # end the key's unit first, with the server left running or still being restarted.
+        startLimitIntervalSec = 0;
         serviceConfig = {
           Type = "oneshot";
           User = owner;

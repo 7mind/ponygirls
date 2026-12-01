@@ -102,6 +102,8 @@ assert units.ponygirls-clickhouse.Service.RestartMode == "direct" && units.ponyg
 # dying right after it became ready. It lies above the retry of a failing start attempt, one request in RestartSec,
 # which is never to be ended: at most 60 / 5 + 1 = 13 requests in the interval.
 assert units.ponygirls-clickhouse.Unit.StartLimitIntervalSec == 60 && units.ponygirls-clickhouse.Unit.StartLimitBurst == 20;
+# A key's unit has none: it is restarted with the server's every round, and the server's limit bounds those.
+assert lib.all (name: units.${name}.Unit.StartLimitIntervalSec == 0) databaseUnits;
 assert units.ponygirls-clickhouse.Service.RestartSec == 5
   && units.ponygirls-clickhouse.Unit.StartLimitBurst > units.ponygirls-clickhouse.Unit.StartLimitIntervalSec / units.ponygirls-clickhouse.Service.RestartSec + 1;
 # The server's end restarts the keys' units that are up: named by a pattern, so that the server's unit names no key.
@@ -170,6 +172,7 @@ assert server.NoNewPrivileges && server.ProtectHome && server.PrivateTmp && serv
 assert server.Restart == "on-failure" && server.RestartMode == "direct" && server.RestartPreventExitStatus == 1;
 # The same start limit as under Home Manager, in the unit as systemd reads it.
 assert system.systemd.services.ponygirls-clickhouse.startLimitIntervalSec == 60 && system.systemd.services.ponygirls-clickhouse.startLimitBurst == 20 && server.RestartSec == 5;
+assert system.systemd.services.ponygirls-clickhouse-database-haystack.startLimitIntervalSec == 0 && lib.hasInfix "\nStartLimitIntervalSec=0\n" system.systemd.units."ponygirls-clickhouse-database-haystack.service".text;
 assert lib.hasInfix "\nStartLimitBurst=20\n" system.systemd.units."ponygirls-clickhouse.service".text && lib.hasInfix "\nStartLimitIntervalSec=60\n" system.systemd.units."ponygirls-clickhouse.service".text;
 assert server.ExecStopPost == "-+${system.systemd.package}/bin/systemctl --no-block try-restart ponygirls-clickhouse-database-*.service";
 assert system.systemd.services.ponygirls-clickhouse.wantedBy == [ "multi-user.target" ];
