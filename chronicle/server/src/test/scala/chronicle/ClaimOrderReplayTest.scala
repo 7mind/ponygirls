@@ -6,22 +6,32 @@ import java.util.UUID
 import scala.collection.mutable
 import scala.concurrent.duration.*
 
-/** T10 (claim-order DESIGN §8-§9; spec §8 T10, §3, §5.3 D-c): replays on PostgreSQL with a scripted provider and a controlled
-  * clock. The clock is a tick count (a virtual minute); the scripted provider gives each job its window count, and a lane
+/** T10 (claim-order DESIGN §8-§9; spec §8 T10, §3, §5.3 D-c): replays with a scripted provider and a controlled clock.
+  * The clock is a tick count (a virtual minute); the scripted provider gives each job its window count, and a lane
   * busy with a job of w windows is free again after ceil(w/30) ticks. Lanes act as the worker does: a class lane defers what
   * it sizes above LargeJobs.windows (archive.defer) and claims again; a finished job publishes (archive.publish). Every claim
-  * goes through the production claim and is checked against the independent model of its lane's order. */
-final class ClaimOrderReplayTest extends munit.FunSuite {
+  * goes through the archive's claim and is checked against the independent model of its lane's order.
+  *
+  * On both stores (slice F7): the replays arrange and read the queue through the store's hooks (QueueHooks; the bulk
+  * apply is ContractStore.retryFailed) and claim, defer, hold and publish through the archive's port, so the model is held
+  * against the PostgreSQL archive's statements and against the in-memory archive's use of the rule (ClaimRule) alike. No
+  * case of this suite needs a lock, a statement or a column. */
+abstract class ClaimOrderReplayContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ClaimOrderFixtures.*
   // The spec's queue: 892 sources ingested and a bulk apply, then a replay of 150 ticks.
   override val munitTimeout=5.minutes
-  private def ingestAll(a: PostgresArchive,owner: String,count: Int): List[IngestReceipt] =
+  private def ingestAll(a: SessionArchive,owner: String,count: Int): List[IngestReceipt] =
     withPool(8)(pool => (0 until count).map(_ => async(pool)(a.ingest(owner,Fixtures.snapshot()))).map(_.get).toList)
-  private def fail(db: Database,jobs: Iterable[UUID]): Unit = db.transaction { x =>
-    Sql.exec(x,s"UPDATE ch_jobs SET state='Failed',attempts=5,error='model-http' WHERE id IN(${jobs.map(id => s"'$id'").mkString(",")})"); ()
-  }
+  private def fail(s: ContractStore,jobs: Iterable[UUID]): Unit = jobs.foreach(id => s.plant(id)(_.copy(state=JobState.Failed,attempts=5,error=Some("model-http"))))
+  /** The store's time moves on by a moment, as PostgreSQL's does between any two units of work: for the 24 Nov replay (the
+    * other replays' orders are one apply's and planted ages). An in-memory store's clock stands still by itself: every job
+    * of that replay would wait since one instant (their order the sources' ids alone), and no head could be queued behind
+    * a running predecessor at a later time than it (D3a). On PostgreSQL every lease of the replay (300 seconds, never
+    * renewed) ends a moment sooner instead: a millisecond, 0.15 seconds over the 150 ticks. Not the tick's virtual minute,
+    * which would end those leases within five ticks. */
+  private def later(s: ContractStore): Unit = s.advance(1.milli)
   /** A live source of owner `owner`: each append adds one message. */
-  private final class Live(a: PostgresArchive,owner: String) {
+  private final class Live(a: SessionArchive,owner: String) {
     private var request=messages(1,"live")
     val first: IngestReceipt = a.ingest(owner,request)
     def append(): IngestReceipt = {
@@ -31,33 +41,37 @@ final class ClaimOrderReplayTest extends munit.FunSuite {
     }
   }
 
-  test("T10 (24 Nov shape): 3 owners; a live session of 1,013 windows (406 accepted) appended every 5 ticks; 47 bulk jobs above 100 windows (8 sized) and 845 small ones; fresh arrivals every 2 ticks; L=4, bulkLanes=1: every claim is its lane's minimum, lane 0 takes sized work oldest first and is never idle with a candidate, only lane 0 runs more than 100 windows, the live heads' ages follow D3a") { database { (c,db,a) =>
+  test("T10 (24 Nov shape): 3 owners; a live session of 1,013 windows (406 accepted) appended every 5 ticks; 47 bulk jobs above 100 windows (8 sized) and 845 small ones; fresh arrivals every 2 ticks; L=4, bulkLanes=1: every claim is its lane's minimum, lane 0 takes sized work oldest first and is never idle with a candidate, only lane 0 runs more than 100 windows, the live heads' ages follow D3a") { store(adapter) { s =>
+    val a=s.archive
     val random=new scala.util.Random(24L)
     val sizes=mutable.Map.empty[UUID,Int]
     val live=new Live(a,"a"); var accepted=406; var liveTotal=1013
     sizes(live.first.jobId)=liveTotal-accepted
     val liveTotals=mutable.Map(live.first.jobId -> liveTotal)
+    // The live session is older than the backlog's apply, and every tick is a later moment of the store than the one before.
+    later(s)
     val backlog=ingestAll(a,"a",892).map(_.jobId)
-    fail(db,backlog); assertEquals(bulkApply(db,"a"),892L)
+    fail(s,backlog); assertEquals(s.retryFailed("a"),892L)
     val largeJobs=random.shuffle(backlog).take(47).toSet
     backlog.foreach(id => sizes(id)=if(largeJobs.contains(id)) 101+random.nextInt(300) else 1+random.nextInt(30))
     // Eight of the large ones were sized by an earlier deferral.
-    largeJobs.take(8).foreach(id => set(db,id,s"total_windows=${sizes(id)}"))
+    largeJobs.take(8).foreach(id => s.plant(id)(_.copy(total=Some(sizes(id)))))
     val lanes=Vector(lane0,bulkLane,freshLane,freshLane2)
     val busy=mutable.Map.empty[ClaimLane,(Claim,Int)]
     var lane0Sized=List.empty[UUID]; var largeRuns=List.empty[(Int,Int)]; var claims=0; var appends=0; var inherited=0
     def duration(windows: Int): Int = (windows+29)/30
     for(tick <- 0 until 150) {
+      later(s)
       if(tick%2==0) { val id=a.ingest(if(tick%4==0) "b" else "c",Fixtures.snapshot()).jobId; sizes(id)=1+random.nextInt(20) }
       if(tick%5==0 && tick>0) {
-        val before=snapshot(db).rows.filter(r => r.source==live.first.sessionId && Set("Queued","Running").contains(r.state))
+        val before=snapshot(s).rows.filter(r => r.source==live.first.sessionId && Set("Queued","Running").contains(r.state))
         val receipt=live.append(); liveTotal+=2; appends+=1
         sizes(receipt.jobId)=liveTotal-accepted; liveTotals(receipt.jobId)=liveTotal
-        val head=row(db,receipt.jobId)
+        val head=s.queueRow(receipt.jobId)
         before.filter(_.state=="Queued").maxByOption(_.revision) match {
           case Some(queued) => assertEquals((head.waitingSince,head.bulk),(queued.waitingSince,queued.bulk),s"tick $tick: the append inherits the queued head's age"); inherited+=1
           case None =>
-            val switchedAt=db.transaction(x => Sql.one(x,"SELECT now()")(_.getObject(1,classOf[java.time.OffsetDateTime]).toInstant).get)
+            val switchedAt=s.now
             assert(head.waitingSince.exists(since => before.forall(_.waitingSince.forall(since.isAfter)) && !since.isAfter(switchedAt)),s"tick $tick: D3a, a new age behind a running predecessor")
             assertEquals(head.bulk,Some(false))
         }
@@ -70,7 +84,7 @@ final class ClaimOrderReplayTest extends munit.FunSuite {
       for(lane <- lanes if !busy.contains(lane)) {
         var looking=true
         while(looking) {
-          val before=snapshot(db)
+          val before=snapshot(s)
           val wanted=expected(lane,before)
           claim(a,lane) match {
             case ClaimOutcome.Claimed(taken) =>
@@ -94,13 +108,14 @@ final class ClaimOrderReplayTest extends munit.FunSuite {
     * apply waiting; 30 ticks; each job claimed in a tick is done within it. Flag on, lane 0 runs a sized job throughout, so only
     * the bulk lane can serve the bulk jobs; flag off, four lanes of today's claim. Returns the bulk jobs and, per tick, the
     * bulk lane's claim (flag on) or the bulk jobs claimed (flag off). */
-  private def starvation(c: Config,db: Database,a: PostgresArchive): (List[UUID],List[List[UUID]]) = {
+  private def starvation(s: ContractStore): (List[UUID],List[List[UUID]]) = {
+    val a=s.archive
     val requests=(0 until 24).map(i => (s"starvation $i",messages(1,s"starvation $i"))).toList
     val sources=withPool(8)(pool => requests.map(request => async(pool)(request -> a.ingest("a",request._2))).map(_.get)).sortBy(_._2.sessionId.toString)
     val (live,bulk)=(sources.take(4),sources.drop(4).map(_._2.jobId))
-    fail(db,bulk); assertEquals(bulkApply(db,"a"),20L)
-    val waiting=ClaimOrderMode.of(c)!=ClaimOrderMode.SourceId
-    val large=Option.when(waiting)(job(db,a,"b",0,false,Some(400)))
+    fail(s,bulk); assertEquals(s.retryFailed("a"),20L)
+    val waiting=ClaimOrderMode.of(s.config)!=ClaimOrderMode.SourceId
+    val large=Option.when(waiting)(job(s,"b",0,false,Some(400)))
     large.foreach(id => assertEquals(taken(a,lane0),id))
     var heads=live.map((request,_) => request)
     (bulk,(0 until 30).map { tick =>
@@ -114,20 +129,21 @@ final class ClaimOrderReplayTest extends munit.FunSuite {
       if(waiting) claims.filter(_.facts.exists(_.lane==bulkLane.index)).map(_.jobId) else claims.map(_.jobId).filter(bulk.contains)
     }.toList)
   }
-  test("T10 (25 Nov STARVATION), flag on: with lane 0 busy, the bulk lane serves the waiting high-id bulk jobs at its next claims, oldest first (one apply, so by session_id), while low-id sources are appended every tick") { database { (c,db,a) =>
-    val (bulk,perTick)=starvation(c,db,a)
+  test("T10 (25 Nov STARVATION), flag on: with lane 0 busy, the bulk lane serves the waiting high-id bulk jobs at its next claims, oldest first (one apply, so by session_id), while low-id sources are appended every tick") { store(adapter) { s =>
+    val (bulk,perTick)=starvation(s)
     assertEquals(perTick.take(20),bulk.map(List(_)),"the bulk lane's claim of each tick: the next bulk job")
     assert(perTick.drop(20).forall(_.size==1) && perTick.drop(20).flatten.forall(id => !bulk.contains(id)),"then it borrows fresh work")
   }}
-  test("T10 (25 Nov STARVATION), flag off: today's order serves the low-id appends at every claim; no bulk job is claimed in the run") { database(ClaimOrderPostgres.config()) { (c,db,a) =>
-    val (bulk,perTick)=starvation(c,db,a)
+  test("T10 (25 Nov STARVATION), flag off: today's order serves the low-id appends at every claim; no bulk job is claimed in the run") { store(adapter,Fixtures.config()) { s =>
+    val (bulk,perTick)=starvation(s)
     assertEquals(perTick.flatten,Nil)
-    assertEquals(bulk.map(row(db,_).state).distinct,List("Queued"))
+    assertEquals(bulk.map(s.queueRow(_).state).distinct,List(JobState.Queued))
   }}
 
-  test("T10 (D-c, the documented limit): two older bulk jobs alternate on the sole bulk lane — each attempt commits progress, then fails transiently and is held until the other's attempt ended — past the consecutive-failure limit, while lane 0 runs a large job and the fresh lanes take fresh work: a younger bulk job is never claimed") { database { (c,db,a) =>
-    val b1=job(db,a,"a",1,true); val b2=job(db,a,"b",2,true); val b3=job(db,a,"c",3,true)
-    val large=job(db,a,"a",0,false,Some(400))
+  test("T10 (D-c, the documented limit): two older bulk jobs alternate on the sole bulk lane — each attempt commits progress, then fails transiently and is held until the other's attempt ended — past the consecutive-failure limit, while lane 0 runs a large job and the fresh lanes take fresh work: a younger bulk job is never claimed") { store(adapter) { s =>
+    val a=s.archive
+    val b1=job(s,"a",1,true); val b2=job(s,"b",2,true); val b3=job(s,"c",3,true)
+    val large=job(s,"a",0,false,Some(400))
     assertEquals(taken(a,lane0),large)
     val rounds=2*(Jobs.transientBackoff.limit+2)
     var previous=Option.empty[UUID]
@@ -141,13 +157,17 @@ final class ClaimOrderReplayTest extends munit.FunSuite {
       // transiently: it is held, its streak restarted; the other job's hold has ended meanwhile.
       a.checkpoint(attempt,IndexCheckpoints.key(attempt,IndexingStage.Annotation,round,0,ProblemPassages.identity,io.circe.Json.fromString(s"window $round")),io.circe.Json.fromString("accepted"))
       assertEquals(a.holdTransient(attempt,Some(IndexingStage.Annotation),Deadline.now+30.seconds) match { case TransientOutcome.Held(consecutive,_) => consecutive; case other => fail(s"not held: $other") },1)
-      previous.foreach(id => db.transaction(x => Sql.exec(x,"UPDATE ch_jobs SET lease_until=clock_timestamp() WHERE id=? AND state='Queued'",id)))
+      // The hold of the job held a round earlier ends, and only its: ContractStore.advance would end every hold, this attempt's too.
+      previous.foreach { id => val now=s.now; s.plant(id)(row => if(row.state==JobState.Queued) row.copy(until=Some(now)) else row) }
       previous=Some(attempt.jobId)
       attempt.jobId
     }
     assertEquals(bulkClaims.toList,List.fill(rounds/2)(List(b1,b2)).flatten)
-    assertEquals(List(b1,b2).map(id => (row(db,id).state,row(db,id).attempts)),List.fill(2)(("Queued",0)),s"each held ${rounds/2} times, more than the limit of ${Jobs.transientBackoff.limit} consecutive failures")
-    assertEquals((row(db,b3).state,row(db,b3).attempts,row(db,b3).fence),("Queued",0,0L),"the younger bulk job waits as long as the alternation lasts")
-    assertEquals(row(db,large).state,"Running")
+    assertEquals(List(b1,b2).map(id => (s.queueRow(id).state,s.queueRow(id).attempts)),List.fill(2)((JobState.Queued,0)),s"each held ${rounds/2} times, more than the limit of ${Jobs.transientBackoff.limit} consecutive failures")
+    assertEquals((s.queueRow(b3).state,s.queueRow(b3).attempts,s.queueRow(b3).fence),(JobState.Queued,0,0L),"the younger bulk job waits as long as the alternation lasts")
+    assertEquals(s.queueRow(large).state,JobState.Running)
   }}
 }
+final class ClaimOrderReplayDummyTest extends ClaimOrderReplayContract(MemoryAdapter)
+/** The PostgreSQL leg; without the owned database of scripts/test-postgres.sh every case fails, as before the contract. */
+final class ClaimOrderReplayTest extends ClaimOrderReplayContract(PostgresAdapter) with ClaimOrderRequiresPostgres

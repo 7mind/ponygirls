@@ -11,8 +11,8 @@ import scala.concurrent.duration.*
   * Time is the store's: a case reads the store's clock and moves it forward (ContractStore.now, advance). Every case has one
   * claimer whose claims come one after another, so a claim that answers None says that no job of the owner is claimable (a
   * claim beside another claim may miss a claimable job: docs/drafts/20261130-1630-annotation-pool-p4-intermittent.md). The
-  * parking of a claim that its owner's indexing no longer admits is PostgreSQL-only (ProviderHoldPostgresTest, OwnerIndexingJobsTest):
-  * the in-memory archive has no owner's indexing choice. */
+  * parking of a claim that its owner's indexing no longer admits is ProviderHoldContract's, on both stores (the owner's
+  * choice turned off while a call runs: the worker's record parks the job), beside PostgreSQL's OwnerIndexingJobsTest. */
 abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
   private val lease=300
   /** What a case leaves of a hold when it states that the job is not claimable yet: PostgreSQL's clock runs on while the
@@ -269,6 +269,37 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
       assertEquals(held(record(archive,current)),(1,left.until.get)); assertEquals(f.job(id),left)
     }}
   }
+  test("a claim that its owner's indexing no longer admits is parked by `fail` and by a provider's record, whatever its lease: Queued at once under a new fence with the attempt given back, or ended superseded under a newer head; a transient record writes nothing for it; an owner whose indexing is off is claimed for by no one") { withStore { f =>
+    def row(id: UUID) = { val r=f.queueRow(id); (r.state,r.attempts,r.fence,r.until.nonEmpty,r.error) }
+    val request=Fixtures.snapshot(); val first=f.archive.ingest("a",request).jobId
+    val failed=claim(f).get
+    f.chooseIndexing("a",false)
+    f.archive.fail(failed,"model-timeout",IndexingStage.Annotation)
+    assertEquals(row(first),(JobState.Queued,0,failed.fence+1,false,None),"parked by fail: no failure is recorded")
+    assertEquals(claim(f),None)
+    f.chooseIndexing("a",true)
+    val refusedClaim=claim(f).get
+    assertEquals((refusedClaim.jobId,row(first)),(first,(JobState.Running,1,failed.fence+2,true,None)))
+    // The lease ends before the record: a parking needs none.
+    f.chooseIndexing("a",false); f.advance((lease+1).seconds)
+    assertEquals(f.archive.holdProvider(refusedClaim,refused,deadline),ProviderOutcome.Parked)
+    assertEquals(row(first),(JobState.Queued,0,refusedClaim.fence+1,false,None))
+    // The claim no longer holds the job: nothing is left to park.
+    assertEquals(f.archive.holdProvider(refusedClaim,charged,deadline),ProviderOutcome.Ended); f.archive.fail(refusedClaim,"model-timeout")
+    assertEquals(row(first),(JobState.Queued,0,refusedClaim.fence+1,false,None))
+    f.chooseIndexing("a",true)
+    val kept=claim(f).get
+    f.chooseIndexing("a",false)
+    assertEquals(f.archive.holdTransient(kept,Some(stage),deadline),TransientOutcome.Ended)
+    assertEquals(row(first),(JobState.Running,1,kept.fence,true,None),"a transient record writes nothing for a claim that is not admitted")
+    // A newer head: the parked job is of an older revision and is never queued again.
+    val head=f.archive.ingest("a",request.copy(requestId=UUID.randomUUID(),expectedRevision=1)).jobId
+    f.archive.fail(kept,"model-timeout")
+    assertEquals(row(first),(JobState.Failed,0,kept.fence+1,false,Some(Jobs.supersededRevision)))
+    assertEquals(claim(f),None)
+    f.chooseIndexing("a",true)
+    assertEquals(claim(f).map(_.jobId),Some(head))
+  }}
 }
 final class JobHoldsDummyTest extends JobHoldsContract(MemoryAdapter)
 final class JobHoldsPostgresTest extends JobHoldsContract(PostgresAdapter)

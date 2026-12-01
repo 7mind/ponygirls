@@ -459,7 +459,7 @@ object ClaimOrderSetting {
   * or the pieces an incremental version wrote again, searchable; and the content of generations that a rebuild's
   * publication retired. `retire` removes it, as the store's maintenance does for what `retire` left. Neither changes
   * the answer of any read. */
-trait SessionArchive extends IndexCheckpoints {
+trait SessionArchive extends IndexCheckpoints with JobClaims {
   def knownProfiles: Set[String]
   /** With each revision it stores, the archive stores the revision's lexical projection, which the archive index's
     * literal matching reads: of each message text and of each metadata value (ArchiveProjection.metadataValues), the
@@ -468,21 +468,6 @@ trait SessionArchive extends IndexCheckpoints {
   def ingest(owner: String, request: IngestRequest): IngestReceipt
   /** [[SessionReads.session]], which states it: here for a caller of this port that reads what a publication left. */
   def session(reader: String, id: UUID): SessionInfo
-  /** A claim of today's order (`indexing.claimOrder` "source-id"): the owners in `scope`, in the order of their ids, are each
-    * asked for a job the claim may take (claimable, of a profile in `profiles`, a large one as `large` says) until one is
-    * taken: Running under a new fence, leased for `leaseSeconds`. None when none is taken. A job the claim asked for and
-    * could not take, because another claim took it first or another transaction holds it, is passed: the claim asks the
-    * same owner for its next job. It leaves an owner for the next one only when the owner has no job left that it can
-    * take, or after passing ClaimOrder.maxProbes of that owner's jobs. So while an owner has a job the claim may take that
-    * stays free for the whole claim (no other claim takes it, no other transaction holds it or its source), the claim
-    * returns neither a later owner's job nor None, unless it passed ClaimOrder.maxProbes other jobs of that owner first.
-    * An in-memory archive claims one at a time, in its own order, and passes none. */
-  def claim(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int, large: LargeJobs): Option[Claim]
-  final def claim(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int): Option[Claim] = claim(profiles,scope,leaseSeconds,LargeJobs.Admitted)
-  /** A claim of the waiting order (ClaimOrder, `indexing.claimOrder` "waiting") for `lane`. An archive without that order
-    * (an in-memory one) claims in its own order, admitting large jobs on lane 0 only. */
-  def claimInLane(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int, lane: ClaimLane): ClaimOutcome =
-    ClaimOutcome.of(claim(profiles,scope,leaseSeconds,lane.large))
   /** Returns a claimed job to the queue without counting the attempt, recording its window count. A job whose source has
     * a newer revision ends superseded instead and false is returned. */
   def defer(claim: Claim, totalWindows: Int): Boolean

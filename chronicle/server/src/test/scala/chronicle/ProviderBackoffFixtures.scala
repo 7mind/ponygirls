@@ -110,10 +110,9 @@ final case class ProviderCase[+S <: ContractStore](store: S,stub: ProviderStub,c
   def ingest(owner: String,request: chronicle.api.IngestRequest=Fixtures.snapshot()): UUID = archive.ingest(owner,request).jobId
 }
 object ProviderBackoffFixtures {
-  /** The claim orders a leg's store has: the in-memory archive only today's (it claims in its own order whatever the lane;
-    * the waiting order in memory is slice F7), PostgreSQL both. A contract runs its cases of an order once per order of its leg. */
-  val memoryOrders: List[ClaimOrderSetting] = List(ClaimOrderSetting.SourceId)
-  val postgresOrders: List[ClaimOrderSetting] = List(ClaimOrderSetting.SourceId,ClaimOrderSetting.Waiting)
+  /** The claim orders (`indexing.claimOrder`): every store claims in both (JobClaims). A contract runs its cases of an order
+    * once per order, on each of its legs. */
+  val orders: List[ClaimOrderSetting] = List(ClaimOrderSetting.SourceId,ClaimOrderSetting.Waiting)
   /** The lease of a worker's claim, in seconds. */
   val leaseSeconds: Int = Worker.Leases.production.lease.toSeconds.toInt
   def configured(config: Config,order: ClaimOrderSetting,continuations: Boolean,backoff: Boolean): Config = {
