@@ -1,0 +1,161 @@
+package ponygirls.clickhouse
+
+import cats.effect.IO
+import cats.syntax.all.*
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import scala.concurrent.duration.*
+
+/** A session of the server, for the suites: every statement sent through this wire runs in it, and what the session
+  * sets holds for each statement that does not send the setting itself, as a setting of the user's profile does. */
+final class SessionWire(inner: Wire, database: String) extends Wire {
+  private val id = "session-" + java.util.UUID.randomUUID()
+  def send(request: WireRequest): WireAnswer = inner.send(request.copy(query = ("session_id" -> id) :: request.query))
+  /** `SET name = value` in the session, sent with nothing else; `value` is a literal as ClickHouse writes one. */
+  def set(name: String, value: String): Unit = {
+    val answer = send(WireRequest(List("database" -> database), s"SET $name = $value".getBytes(StandardCharsets.UTF_8), None, ServerSuite.Statements.deadline))
+    assert(answer.status == 200, s"SET $name = $value was refused: ${new String(answer.body, StandardCharsets.UTF_8).take(200)}")
+  }
+}
+
+/** The engine against settings that a profile or a session of the server carries (design section 11, f): each setting by
+  * which the server would answer one of the engine's statements otherwise, or write a block otherwise, is set in a
+  * session, and the engine's units read and write what they read and write without it. The settings and their other
+  * values are those the design's experiment 21 found on 26.10.4.207. */
+final class ProfileSuite extends ServerSuite {
+  import Engines.{row, await}
+
+  private def session(db: TestDatabase, settings: (String, String)*): SessionWire = {
+    val wire = new SessionWire(db.wire(), db.name)
+    settings.foreach(wire.set(_, _))
+    wire
+  }
+  private def all(kind: String): KeyRange = KeyRange(kind, "", None, 1000, reverse = false)
+  private def headers(db: TestDatabase): Vector[(Long, Long, Long)] =
+    db.rows("SELECT seq, prev, void FROM control WHERE kind = 'commit' ORDER BY seq").map(r => (r.whole("seq"), r.whole("prev"), r.whole("void")))
+  /** Per slot: its headers, its rows and the blocks they came in. */
+  private def slots(db: TestDatabase): Vector[(Long, Long, Long, Long)] =
+    db.rows("SELECT seq, countIf(kind = 'commit') AS headers, count() AS rows, uniqExact(_block_number) AS blocks FROM control GROUP BY seq ORDER BY seq")
+      .map(r => (r.whole("seq"), r.whole("headers"), r.whole("rows"), r.whole("blocks")))
+  private def now(db: TestDatabase): Long = db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS now").head.whole("now")
+
+  private val Items = SnapshotTable("items", "item", "")
+  /** Aggregates over no row: one row of zeros and empty values. */
+  private val OverNone = SnapshotQuery("SELECT count() AS items, sum(n1) AS total, max(body) AS last, groupArray(key) AS keys FROM items WHERE body = 'nothing'", List(Items), Nil)
+  private val Listing = SnapshotQuery("SELECT key, body, n1 FROM items ORDER BY key", List(Items), Nil)
+
+  private type Seen = (Long, Option[String], Option[Row], Vector[(String, String)], Vector[Row], Vector[(Long, Long, String, Vector[String])], Vector[(String, String, Long)])
+  /** Two writing units and what a reading unit finds after them, by every kind of read. */
+  private def story(engine: ClickHouseEngine): IO[Seen] = for {
+    _ <- engine.write(unit => List("a", "b", "c").foreach(key => unit.put(Row("item", key, key + "1", Columns.empty.copy(n1 = 7)))))
+    _ <- engine.write { unit => unit.put(row("item", "a", "a2")); unit.delete("item", "c") }
+    seen <- engine.read(unit => (unit.head, unit.get("item", "a").map(_.body), unit.get("item", "c"), unit.range(all("item")).map(found => found.key -> found.body), unit.range(all("none")),
+      unit.select(OverNone)(found => (found.whole("items"), found.whole("total"), found.text("last"), found.texts("keys"))),
+      unit.select(Listing)(found => (found.text("key"), found.text("body"), found.whole("n1")))))
+  } yield seen
+  private val Told: Seen = (2L, Some("a2"), None, Vector("a" -> "a2", "b" -> "b1"), Vector.empty, Vector((0L, 0L, "", Vector.empty)), Vector(("a", "a2", 0L), ("b", "b1", 7L)))
+
+  ProfileSuite.Otherwise.foreach { (setting, value) =>
+    store.test(s"$setting = $value in a session of the server: the engine's units read and write as without it") { db =>
+      val wire = session(db, setting -> value)
+      run(Engines.over(db, Engines.Units, wire, Pace.system).use(story).map { seen =>
+        assertEquals(seen, Told)
+        assertEquals((headers(db), slots(db)), (Vector((1L, 0L, 0L), (2L, 1L, 0L)), Vector((1L, 1L, 4L, 1L), (2L, 1L, 3L, 1L))))
+        assertEquals(db.rows("SELECT name, type FROM system.columns WHERE database = currentDatabase() AND table = 'incarnation' ORDER BY position").map(found => found.text("name") -> found.text("type")),
+          Vector("session" -> "String", "ok" -> "UInt8"))
+      })
+    }
+  }
+
+  // Real time: the unit's duration, given short through the engine's configuration, bounds the wait of a writer whose
+  // slot read is not answered.
+  store.test("empty_result_for_aggregation_by_empty_set in a session of the server: an empty slot is still answered by a row, and the unit after a used-up token commits in the next slot") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    val wire = new RecordingWire(session(db, "empty_result_for_aggregation_by_empty_set" -> "1"))
+    def slotReads: Int = wire.requests.count(request => new String(request.body, StandardCharsets.UTF_8).startsWith("SELECT groupArray(commit_id) AS holders FROM control"))
+    run(Engines.over(db, short, wire, Pace.system).use { engine =>
+      for {
+        _ <- engine.write(_.put(row("item", "a", "base")))
+        // A slot whose token is used up without a block, made as FaultSuite makes it.
+        _ <- IO.blocking {
+          ServerSuite.done(db.direct.execute(Statements.register("burner")))
+          ServerSuite.done(db.direct.execute(Statements.commit(2, Rows.block(Header(2, 1, "burnt", void = false, "burner", now(db), Rows.Forever), Nil))))
+          db.command("DELETE FROM control WHERE seq = 2")
+        }
+        before <- IO(slotReads)
+        answer <- Engines.code(engine.write(_.put(row("item", "a", "after the gap"))))
+        asked <- IO(slotReads - before)
+      } yield {
+        assertEquals((answer, asked), (Right(()), 2), "the read of the empty slot was not answered and was asked again")
+        assertEquals(headers(db), Vector((1L, 0L, 0L), (3L, 1L, 0L)))
+      }
+    })
+  }
+
+  store.test("deduplicate_insert = 'disable' in a session of the server: a slot still takes one block, and of two writers at one head one commits") { db =>
+    val wires = List.fill(2)(session(db, "deduplicate_insert" -> "'disable'"))
+    run((Engines.over(db, Engines.Units, wires(0), Pace.system), Engines.over(db, Engines.Units, wires(1), Pace.system)).tupled.use { (first, second) =>
+      val (opened, committed) = (new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        _ <- first.write(_.put(row("item", "a", "base")))
+        slow <- Engines.code(first.write { unit => unit.put(row("item", "a", "of the first")); opened.countDown(); await(committed) }).start
+        _ <- IO.blocking(await(opened))
+        fast <- Engines.code(second.write(_.put(row("item", "a", "of the second"))))
+        _ <- IO(committed.countDown())
+        lost <- slow.joinWithNever
+      } yield {
+        assertEquals(slots(db), Vector((1L, 1L, 2L, 1L), (2L, 1L, 2L, 1L)), "a slot holds the blocks of two units")
+        assertEquals((fast, lost), (Right(()), Left("conflict-with-writer")))
+      }
+    })
+  }
+
+  store.test("a staged INSERT delivered twice under its token is dropped with deduplicate_insert = 'disable' in a session of the server") { db =>
+    val chunks = StagedTable("head_chunks", List(StagedColumn.Text("body")))
+    val wire = new RecordingWire(session(db, "deduplicate_insert" -> "'disable'"))
+    run(ClickHouseEngine.over(wire, Engines.config(db, Engines.Units), Pace.system).evalTap(_.createTables(List(chunks))).use { engine =>
+      for {
+        stage <- engine.staging { staging => val stage = staging.open(chunks, "ns", "source"); stage.insert((0 until 5).map(ordinal => StagedRow(ordinal, List(StagedValue.Text("b"))))); stage }
+        // What a transport that repeats a request would do: the same request again.
+        again <- IO.blocking(wire.send(wire.requests.filter(_.query.contains("query" -> "INSERT INTO head_chunks FORMAT JSONEachRow")).head).status)
+      } yield assertEquals((again, db.rows("SELECT count() AS rows FROM head_chunks").map(_.whole("rows"))), (200, Vector(5L)), s"under stage ${stage.id}")
+    })
+  }
+
+  store.test("block-formation settings in a session of the server: a unit is still one block") { db =>
+    val wire = session(db, "min_insert_block_size_rows" -> "1", "min_insert_block_size_bytes" -> "1", "max_insert_block_size" -> "7", "max_insert_block_size_bytes" -> "500",
+      "use_strict_insert_block_limits" -> "1")
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      engine.write(unit => (1 to 40).foreach(index => unit.put(row("item", f"key-$index%02d", "x" * 50)))).map { _ =>
+        assertEquals(slots(db), Vector((1L, 1L, 41L, 1L)), "a unit's rows came in several blocks")
+      }
+    })
+  }
+
+  // With `use_query_cache` alone the server refuses the opening read (its clock is not a cacheable value), so the cache
+  // is met here as a profile would have to carry it to pass that read.
+  store.test("the query cache in a session of the server: a slot is read as it is, not as it was read before") { db =>
+    val wire = session(db, "use_query_cache" -> "1", "query_cache_nondeterministic_function_handling" -> "'ignore'")
+    val client = new ClickHouseClient(wire, db.name, ServerSuite.Statements, ServerSuite.queryIds)
+    db.command(ControlTable.incarnation)
+    db.command(ControlTable.control(db.name, ControlTable.StaleSeconds))
+    ServerSuite.done(db.direct.execute(Statements.register("w")))
+    def holders(): Answer[Vector[String]] = client.rows(Statements.slot(1))(_.texts("holders"))
+    val before = holders()
+    ServerSuite.done(db.direct.execute(Statements.commit(1, Rows.block(Header(1, 0, "landed", void = false, "w", now(db), Rows.Forever), Nil))))
+    assertEquals((before, holders()), (Answer.Done(Vector(Vector.empty)), Answer.Done(Vector(Vector("landed")))))
+  }
+}
+object ProfileSuite {
+  /** A setting the engine sends with every statement, and another value of it as `SET` takes one: with each of them
+    * the server answered a statement of the engine otherwise in the design's experiments 20 and 21.
+    * `run_query_in_background` is not here: no session can set it (experiment 21 set it in a user's profile). */
+  val Otherwise: List[(String, String)] = List(
+    "use_query_cache" -> "1", "http_response_headers" -> "$${'X-ClickHouse-Query-Id':'of-a-session'}$$",
+    "format" -> "'TSV'", "input_format" -> "'TSVWithNames'", "output_format" -> "'Null'", "output_format_json_array_of_rows" -> "1",
+    "framing_output_format" -> "'JSONEachPacketString'", "compression" -> "'gz'",
+    "empty_result_for_aggregation_by_empty_set" -> "1", "aggregate_functions_null_for_empty" -> "1",
+    "limit" -> "1", "offset" -> "1", "order" -> "'1 DESC'", "sort" -> "'-1'", "select" -> "'1 AS x'",
+    "additional_result_filter" -> "'0'", "additional_table_filters" -> "{'control':'0'}", "implicit_table_at_top_level" -> "'control'",
+    "data_type_default_nullable" -> "1")
+}
