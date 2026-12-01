@@ -8,7 +8,10 @@
 # databaseLimits (the example configurations' values, maxConnections = the role limit: queue 5 s, connect 5 s, statement
 # 30 s, lock 35/5/5 s, idle 60/30/30 s, socket 35/40/40 s; no claim of parity with the chart); Haystack authReloadMs 2000;
 # Chronicle's stub models (the STUB of chronicle/scripts/upload-bounds.py, read from the tree); synthetic data only;
-# loopback ports the run allocated. It refuses anything it does not own: a directory outside its root or under another
+# loopback ports the run chose: PostgreSQL, the stub models, every service and case 5's own listeners each get a number
+# that the kernel finds free on 127.0.0.1, on which no process listens on any address (the interlock's scan of
+# /proc/net/tcp and tcp6) and which this run did not hand out before; when none of 16 numbers the kernel offers is such a
+# number, the run ends (NoFreePort, below). It refuses anything it does not own: a directory outside its root or under another
 # run's marker, a data directory it did not initialize, a postmaster.pid naming another data directory or port, a
 # PostgreSQL port someone else listens on; it sends credentials and probes only to a port that the process it started
 # holds alone, checked from /proc right before each request; PostgreSQL tools and the provider run without inherited PG*
@@ -125,27 +128,47 @@
 #      a correlated hold — a fully parsed `job held` line of a cohort job, stage Publication, sqlState 57014, ≤ 30 s after
 #      its session's 57014 at 12 s under the 10 s publication timeout.
 # Case order: 1, 2b, 2, 5, 6, 4, 3a, 3b, 3 (6 before the 3s: idle workers). A named case outside the set's defaults runs
-# but does not count for that set. A harness error (an
-# unexpected answer of the run's own setup, e.g. an ingest refused) makes that case INVALID and the run continues.
+# but does not count for that set. A harness error that leaves a case as an AssertionError, Refused, OSError,
+# SubprocessError, ValueError, KeyError, TypeError or AttributeError (an unexpected answer of the run's own setup there,
+# e.g. an ingest refused or a port that the process it started no longer holds alone) makes that case INVALID and the run
+# continues. Any other harness error ends the run without a verdict: an error before the first case (the root, the
+# cluster and its provisioning, the password hash, the stub model server), an error of another class that leaves a case
+# (NoFreePort: a port choice that found no number), an error of the cleanup or of writing report.json. After the cleanup
+# (the same as at any end) such a run leaves no report.json and prints as its last line
+# `{"set": ..., "wallSeconds": ..., "ended": "without a verdict", "harnessError": "<class>: <message>", "judgedBefore":
+# {<case>: <verdict> of the cases that had ended}}`; exit 4. Python's traceback precedes that line, except for a
+# NoFreePort or a Refused that is the only error (its message says everything).
 #
-# From the repository root of the tree under test (a counted run runs all cases; the order is fixed):
+# From the repository root of the tree under test (a counted run runs all cases; the order is fixed; pipefail: the status
+# is the run's, not tee's):
 #
 #   nix develop .#chronicle --command bash -c '
+#     set -o pipefail
+#     export RESTART_ACC_OUT=/absolute/new/directory
 #     RESTART_ACC_CHRONICLE=$(nix build --no-link --print-out-paths .#chronicle) \
 #     RESTART_ACC_HAYSTACK=$(nix build --no-link --print-out-paths .#haystack) \
 #     RESTART_ACC_MANURE=$(nix build --no-link --print-out-paths .#manure) \
-#     RESTART_ACC_OUT=/absolute/new/directory \
 #     timeout --signal=TERM --kill-after=300 3600 scripts/restart-acceptance.sh SMALL|POOL [CASE...] 2>&1 | tee "$RESTART_ACC_OUT.log"'
 #
 # RESTART_ACC_CHRONICLE_CLAIM_ORDER=source-id|waiting (optional, test-tooling hook, no rule change) sets Chronicle's
 # indexing.claimOrder in every case's configuration; unset = the configuration as before; any other value: usage error (exit 2).
 # The mode, or `unset (server default)`, is always named in the run's first line, report.json (chronicleClaimOrder) and `reparse`
 # (a report of an older script: "not recorded"). The wrapper validates the variable right after the set and cases.
-# RESTART_ACC_OUT receives report.json (verdicts, checks, measurements), postgres.log, every service process's output
-# (case<id>-<service>.log, seconds since the run's start) and case 3's 1 s timeline. RESTART_ACC_CALIBRATION=<a SMALL
-# run's report.json, the file rule set r7 registered> gives a POOL run SMALL's T for case 6 (required there). Exit 0: every case PASS (or BASELINE);
-# 1: a case FAILed; 3: a case INVALID and none FAILed; 2: usage. `scripts/restart-acceptance.sh self-check` runs the
-# interlock refusals, the environment sanitizing, the set table, r7's enforcement (case 4 timing and reply shapes, case 6
+# RESTART_ACC_OUT receives report.json (verdicts, checks, measurements; none when the run ended without a verdict),
+# postgres.log, every service process's output (case<id>-<service>.log, seconds since the run's start) and case 3's 1 s
+# timeline. RESTART_ACC_CALIBRATION=<a SMALL run's report.json, the file rule set r7 registered> gives a POOL run SMALL's T
+# for case 6 (required there). Exit status of a run: 0: every case PASS (or BASELINE); 1: a case FAILed; 3: a case INVALID
+# and none FAILed (0, 1, 3: every case of the run has its verdict in report.json); 4: the run ended without a verdict (a
+# harness error that is no case's INVALID, above), whatever the cases before it; 2: usage; 128 + N: signal N (TERM, INT or
+# HUP) ended the run, after the cleanup (4 if that cleanup failed). Only before a run creates anything does 1 mean
+# something else: a variable this wrapper requires is unset or empty (the shell's message naming it), or a package or
+# output path cannot be used (Python's traceback). `scripts/restart-acceptance.sh self-check` (exit 0; 1 when a row is
+# `not ok`; TERM, INT or HUP ends it through its cleanups) runs the interlock
+# refusals, the port choice (a number on which another process listens on [::1] only is passed over; a number is handed
+# out at most once in a run; no candidate left: NoFreePort, not a port; the stub model server listens on the number it
+# was handed), the environment sanitizing, the set table, the end without a verdict (main() with test doubles: exit 4 and
+# the final line after the cleanup; a Refused inside a case stays its INVALID), the claim order variable, r7's
+# enforcement (case 4 timing and reply shapes, case 6
 # sampling coverage, the registered calibration; loopback stubs; rev 5/5.1: case 3b's eligibility, hold classes, verdicts,
 # completion from readiness and failed-before rule on a fake workload, FULL refused by this entry point whatever the
 # environment and by reparse, reparse by the report's revision) and the line patterns against the spec's formats and near misses (no
