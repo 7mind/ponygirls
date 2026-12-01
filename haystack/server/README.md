@@ -93,11 +93,55 @@ by writes or metadata browsing. Approved projections and durable shared index jo
 are written in the unit of work of the item write (in PostgreSQL the authoritative JDBC
 transaction); worker calls are outside it.
 
+### A start that the index refuses
+
+`serve` projects every current item again before it listens (stage `projection`), and a commit projects the revision
+it writes. Both are one function of the revision's canonical text, the text every store keeps
+(`ProjectionPolicy.project`): the chunks of an item's fields come in the order of that text, which has the members of
+every object in the order of their keys, whatever order and spelling the request had. A start therefore finds what
+the commits left and changes nothing.
+
+A server before this correction (owner decision Q274) projected a commit in the order of its request. Where such a
+server wrote, as an item's current revision, approved strings of `fields` in another order than their keys' (two or
+more of them, at any depth), the index holds that item's chunks in an order that no start projects, under the same
+version. An index holds one content under a version and refuses the other, so every start on such a store ends with
+
+    haystack failure stage=projection code=conflict error=RetrievalError message="conflict"
+
+and exit 1, on PostgreSQL and on ClickHouse alike (a server before the correction printed `code=internal
+error=RetrievalError message="unexpected failure"` on the same store). `migrate` succeeds, since it projects nothing.
+Items, their history and the recorded writes are untouched, and the refused start changes nothing that a query
+answers. A policy that approves no fields (`"approvedFieldPrefixes": []`, as in the example configuration) cannot
+have left such a store: title, description and tags have one order.
+
+**The way out is a corpus policy of another name.** Give `retrieval.policy` another name, leave the approvals and the
+chunk bound as they are, and start. The name is part of the policy's identity and the identity is part of every
+version, so start-up no longer meets the old heads' versions: it projects every current item afresh, the affected
+ones and all others. What it costs:
+
+- That start writes every item's head again: measured here on 200 items of about 940 bytes, 5.2 ms an item on
+  PostgreSQL (4.1 when nothing changes) and 65 ms an item on ClickHouse (20 when nothing changes).
+- With an embedding endpoint every item is embedded again, since the embedding profile is bound to the policy's
+  identity. Lexical queries find every item as soon as the server is ready. Semantic and hybrid queries find an item
+  once the worker has embedded it again and count the others as `pending` until then.
+- Hits name the new policy's identity (`policy` of a retrieved source).
+- On ClickHouse nothing that is replaced is collected yet (the engine does not collect: "Reads grow with history"
+  below). Each start under another name therefore adds, for good, one more copy of every item's index rows to what
+  the store holds and to what its reads cost.
+
+After one start under another name the earlier name may be configured again: by then it names another version of
+every head too, and no start refuses it; it costs the same once more, on ClickHouse another lasting copy, and is
+never needed. A store that only servers with the correction wrote never needs any of this.
+
+What the order of an item's chunks decides besides: the order in which the worker sends an item's texts to the
+embedding endpoint, and, on ClickHouse only, which of several chunks of one item that match a query equally a hit
+names (the first; PostgreSQL takes the first by chunk id, which no order of the fields changes).
+
 ## Storage ports
 
 The application (`haystack.application`), the routes (`haystack.http`), the account service
 (`haystack.auth.AccountService`) and the retrieval logic (`haystack.retrieval.HaystackRetrieval`, with the corpus
-policy `ProjectionPolicy` and its pure `project(item)`) reach storage through ports only: none of them names a
+policy `ProjectionPolicy` and its pure `project(item)`, a function of the item's canonical text) reach storage through ports only: none of them names a
 database, a connection or SQL. `haystack.storage.HaystackStorage` is the storage of one server, whatever keeps it:
 
 | Member | Port | Content |
@@ -154,7 +198,8 @@ What the ports say of a store that is not PostgreSQL, which PostgreSQL keeps as 
   admission. Only this package and `Main` name these classes; `Main` is the one place that chooses the backend.
 - **In memory**, `haystack.storage.MemoryStorage` over a `MemoryState` (test sources; tests only): `MemoryItemRepository`
   (main sources, beside the port), the shared `MemoryRetrieval` and the shared `MemoryAccountStorage` (main sources of
-  `shared/retrieval-core` and `shared/service-auth`). Its Scaladoc and those of its parts say where it differs from
+  `shared/retrieval-core` and `shared/service-auth`). It keeps of a revision what the other two keep, the canonical
+  text, and returns the item as that text reads. Its Scaladoc and those of its parts say where it differs from
   PostgreSQL: word matching without stemming and the lexical scores, the order among nearly equal semantic distances,
   no lock waits and no unknown outcomes, one capacity for queries and worker, nothing durable.
 
@@ -187,7 +232,10 @@ Scaladoc: migrations and legacy data (`MigrationsTest`, `LegacyFreeCheckTest`, `
 `AccountLockOrderTest`), the rows of its tables and its query plans (`ProjectionTransactionTest`,
 `TagCompletionProjectionTest`, `PostgresQueryResourceTest`), statements and pool (`HttpAccountReadsTest`,
 `PoolWiringTest`), and what the routes answer at PostgreSQL's time bounds (`PostgresTimeBoundsHttpTest`). `StartupConfigTest` starts `Main` from configurations of both stores, with PostgreSQL where a case
-needs a store; `ClickHouseMainTest` starts it on ClickHouse.
+needs a store; `ClickHouseMainTest` starts it on ClickHouse; `RefusedProjectionStart` starts it, on PostgreSQL and on
+ClickHouse, on a store whose index refuses start-up's projection ("A start that the index refuses"). What a commit
+and start-up project of one revision is held by `StorageContract` on the three stores, also for generated documents
+(`GeneratedDocuments`), and by `GeneratedProjectionTest` without a store.
 
 ## Storage on ClickHouse
 
@@ -196,8 +244,8 @@ are to run on ClickHouse behind the same ports, Haystack first). It is a package
 own, because `Main` is where a backend is chosen and it lives here: a module that held the storage would have to depend
 on the server for the ports, the domain and `Mutation.decide`, and `Main` could then not name it. Its code names no
 PostgreSQL class, `java.sql` type or SQL of PostgreSQL, and uses no reflection. The server's configuration selects it
-("Selecting it"), and the native executable, built from the same `Main`, serves on it ("The native executable"); the
-Nix modules do not know it yet ("What is not built").
+("Selecting it"), and so do the Nix modules ("From the Nix modules"); the native executable, built from the same
+`Main`, serves on it ("The native executable").
 
 ```scala
 ClickHouseEngine.resource(EngineConfig.production(Endpoint(uri, database, user, passwordFile)))   // one for a process and a database
@@ -233,6 +281,40 @@ beside the other keys of the configuration, where a PostgreSQL deployment has `"
   section, PostgreSQL without `database` and a section with a member missing or malformed are configuration faults
   (`stage=config code=config`), at `check-config` too, which reaches no store.
 
+**From the Nix modules.** `smind.services.haystack` (NixOS) and `smind.hm.services.agentic.haystack` (Home Manager)
+render both keys from the options `storage` and `clickhouse.*` (`nix/lib/service-clickhouse-options.nix`); `database`
+is optional there once ClickHouse is selected, and a section whose options are given is rendered whichever store is
+selected. `clickhouse` takes the connection of a key of the managed provider,
+`config.ponygirls.serviceClickhouse.connections.<key>` (`nix/clickhouse/README.md`), or the values of a server the
+host does not provision; the root README has an example for each module family ("Haystack on ClickHouse"). On NixOS
+the password is loaded as the credential `clickhouse-password` and the file names it as
+`$CREDENTIALS_DIRECTORY/clickhouse-password`; under Home Manager the file names the path.
+
+- The unit that runs `check-config` and `migrate` (`haystack-setup`, under Home Manager `<prefix>-haystack-migrate`) is
+  ordered after and requires `clickhouse.readinessUnit`, the provider's `ponygirls-clickhouse-database-<key>.service`:
+  the database exists and the user signs in before a start, so a start does not meet `clickhouse-81` or wait out
+  `startWaitMs` at boot. The server's unit requires that unit, as on PostgreSQL.
+- By that chain a restart of the ClickHouse server's unit, and a death of its process, restart the key's unit, the
+  set-up unit and the server process: under these units Haystack does not ride out a restart of ClickHouse as
+  "In operation" below describes it. What is described there is what the process does when the ClickHouse server
+  stops answering while its unit stays as it is (in the check `haystack-clickhouse-vm`, with the ClickHouse process
+  stopped by a signal: the same Haystack process answered `GET /api/v1/health` 200 and reads `503`, and served again
+  once the server went on).
+- No start timeout supervises the projection at start ("The native executable": 24 ms an item). The set-up unit
+  runs `check-config` and `migrate` only, which do not grow with the store (a oneshot: no start timeout on NixOS, 180 s
+  under Home Manager). The server's unit sets no `Type=` and has no readiness protocol: by systemd's default (`exec`
+  on the pinned NixOS's systemd 262, `simple` on older ones) it counts as started once its process runs, so a start
+  of minutes is neither killed nor marked failed, and the unit is `active` while the port is not yet bound
+  (the modules' proxies answer `503` `unavailable` meanwhile). Nothing bounds the executable's heap either.
+- The options refuse at evaluation what `check-config` would refuse at the unit's start: ClickHouse selected without
+  its options, PostgreSQL without `database`, a `url` outside the rule above, a database or user name the section
+  refuses (the options admit visible ASCII in a user's name; the server also admits U+00A0 to U+00FF), a start wait
+  out of range, a member the section does not have, a password file that is no absolute runtime path. The check
+  `haystack-module-config` gives every configuration the two families render, for either store and for both sections,
+  to the native `check-config`, and a table of admitted and refused values of each member to both sides.
+- PostgreSQL's backup units exist only while PostgreSQL is selected; the modules back up nothing of a ClickHouse
+  store and warn so (`nix/clickhouse/README.md`, "Backup": a cold copy).
+
 **What a deployment provides.** One self-hosted, non-replicated ClickHouse server (Q261; the suites run 26.10.4.207)
 reachable at its HTTP interface, a user that may create tables and read and write in the database, and **the
 database itself**: the engine makes tables, never a database, and a start against a server without it ends at once
@@ -250,7 +332,7 @@ robustness spec §3 and R-c); the codes are this store's.
 | `database-wait` | `ClickHouseWait` (`shared/clickhouse-runtime`): `SELECT 1` in the database, as the user, until the server answers or `startWaitMs` has passed, an attempt each second. Reports `haystack database-wait code=<code>` once and `haystack database-wait ready seconds=<n>` after a wait | at the bound `code=<what the last attempt met> … message="database-wait-timeout"`: `clickhouse-unreachable` (no answer), `clickhouse-unreadable` (an answer that is not the server's), `clickhouse-http-502`…`504`. At once, `message="database-unavailable"`, for what waiting does not change: `clickhouse-<exception code>` (516 a user the server does not know, 194 a wrong password, 81 no such database), `clickhouse-http-<status>`. At once too, with a line of its own, `haystack failure stage=database-wait code=credential-file error=RuntimeFailure message="credential-file"`: the password file cannot be read, or its password cannot be an HTTP header value |
 | `database` | the process's one engine is made (`ClickHouseEngine.resource(EngineConfig.production(endpoint))`); it sends nothing before its first statement, where PostgreSQL's pool opens its connections here | |
 | `migrate` | the engine's tables and the staged tables of the index, then one unit: the layout, the activity project, the account layout | `code=config` for a store of another layout or project; `store-unavailable`, `conflict-with-writer` (another process migrated at the same moment: start again) |
-| `accounts`, `projection`, `wiring`, `bind` | as for PostgreSQL, through the ports | the engine's codes (`store-unavailable`, `store-fault`), the four classes, the queue's (`admission-timeout`) |
+| `accounts`, `projection`, `wiring`, `bind` | as for PostgreSQL, through the ports | the engine's codes (`store-unavailable`, `store-fault`), the four classes, the queue's (`admission-timeout`); in `projection` also a refusal of the index by its code, as on PostgreSQL (`code=conflict`: "A start that the index refuses") |
 | `serve` | as for PostgreSQL, and the process ends by itself when the engine raises its fault (`ClickHouseEngine.faulted`), after which every unit fails and nothing is to be continued from this engine, whichever unit met it, a request's or the reload's. The fault has two causes: the log contradicts itself (a broken chain of headers, a head that moved back, two headers in a slot); or something was thrown inside the engine after a unit's block was sent, so that the engine cannot say what became of that unit (its caller was told `outcome-unknown`) and lets no unit follow it | `haystack failure stage=serve code=store-fault error=ClickHouseFailure message="store-fault"`, exit 1, for both causes. The supervisor starts the service again. After the second cause the new process serves: the unit is whole in the log or absent, as after a crash of the process, and a new engine reads the head and goes on. After the first the next start fails with the same code until the store is repaired |
 
 So `haystack failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure
@@ -258,10 +340,17 @@ message="database-wait-timeout"` is this store's `… code=jdbc-08001 error=Jdbc
 No line carries the URL, a name, a password or a text of the server. `Main`'s `StartFailure.Known` takes the engine's
 names from `ClickHouseStart.known`.
 
-Two start failures are `code=internal` on both stores, as they were before a store could be selected, and are the
-owner's to decide (naming them changes PostgreSQL's lines): an invalid `retrieval.embedding` ends a start
-`haystack failure stage=config code=internal error=RetrievalError message="unexpected failure"`, because
-`StartFailure.Known` does not name `RetrievalError`; and a `database` section that breaks `JdbcConfig.validate` (a URL
+A refusal of the index or of the embedding client (`RetrievalError`) is named by its own code on both stores, since
+owner decision Q274; before, such a start ended `code=internal error=RetrievalError message="unexpected failure"`.
+An invalid `retrieval.embedding` ends `check-config` and a start
+`haystack failure stage=config code=config error=RetrievalError message="config"`, and a projection that the index
+refuses ends `serve` `haystack failure stage=projection code=conflict error=RetrievalError message="conflict"`
+(`code=invalid` for a projection beyond the index's bounds, more than 100 000 chunks of one item; `code=config` on
+PostgreSQL for retrieval tables that another version of the index laid out). The text of such a refusal is never
+printed: it may hold a value.
+
+One start failure is still `code=internal` on both stores, as it was before a store could be selected, and is the
+owner's to decide (naming it changes PostgreSQL's line): a `database` section that breaks `JdbcConfig.validate` (a URL
 with credentials, a limit out of range) ends `check-config` and a start
 `… stage=config code=internal error=IllegalArgumentException message="unexpected failure"`, where the same fault of
 the `clickhouse` section is `code=config`.
@@ -640,10 +729,8 @@ the revision, the recorded write not read, the projection put in a unit after th
 
 Next, for Haystack:
 
-- **The Nix modules**: no option of the NixOS or Home Manager module writes `storage` or `clickhouse`, or passes
-  the password as a credential; a configuration that selects ClickHouse is written by hand today. A managed
-  single-node ClickHouse for the modules is slice S2-H3. Nothing gives the native executable a heap bound either
-  ("The native executable").
+- **A heap bound for the native executable**: nothing gives it one, and the modules have no option for it yet ("The
+  native executable").
 - **`https` to the ClickHouse server**: the configuration accepts the scheme and the native executable speaks it
   ("The native executable"), but nothing gives it a trust store or tests the path, and a certificate it does not
   trust reads as a server that is away.

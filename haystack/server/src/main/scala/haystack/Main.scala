@@ -6,7 +6,7 @@ import distage.*
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,EngineConfig}
 import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcPoolSizing,CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,staged,unstage}
-import ponygirls.retrieval.{EmbeddingClient,EmbeddingTelemetry,RetrievalProfile}
+import ponygirls.retrieval.{EmbeddingClient,EmbeddingTelemetry,RetrievalError,RetrievalProfile}
 import haystack.auth.{Auth,AccountService,ImperativeRuntime}
 import ponygirls.auth.{AccountFailure,PasswordHasher}
 import haystack.storage.{HaystackStorage,ItemRepository}
@@ -64,12 +64,15 @@ object Main extends IOApp {
   }
 
   /** Fault texts are fixed only for configuration faults; a migration refusal is fixed text and a row count. The
-    * ClickHouse engine's own failures and its start wait's are named by the engine's module. */
+    * ClickHouse engine's own failures and its start wait's are named by the engine's module. A refusal of the index
+    * or of the embedding client (`RetrievalError`) is named by its code, as a refusal of the accounts is, never by its
+    * text, which may hold a value: a start that the index refuses says `conflict`, `invalid` or `config`. */
   private val known:StartFailure.Known=ClickHouseStart.known.orElse {
     case refused:MigrationRefused=>("migration-refused",refused.getMessage)
     case fault:Fault if fault.code=="config"=>(fault.code,fault.message)
     case fault:Fault=>(fault.code,fault.code)
     case account:AccountFailure=>(account.code,account.code)
+    case retrieval:RetrievalError=>(retrieval.code,retrieval.code)
   }
   private def failure(error:Throwable):IO[ExitCode]={
     val (name,port,cause)=unstage(error)

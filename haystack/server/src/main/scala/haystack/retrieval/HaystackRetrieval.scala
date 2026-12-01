@@ -35,10 +35,20 @@ final case class ProjectionPolicy(name:String,includeMetadata:Boolean,approvedFi
   }
   /** What the index holds of the item under this policy: its approved text in chunks, its exact attributes, the one
     * audience of authenticated callers, the archive flag, and as owners its creator and the author of this revision.
-    * The version names the revision and the policy. Pure: every storage projects an item with it in the unit of work
-    * that writes the item. */
+    * The version names the revision and the policy, and an index holds one content under a version: it refuses the
+    * version again with other chunks, and with the same chunks in another order.
+    *
+    * Computed from the item's key, revision, metadata and canonical text, the text read as every store reads it
+    * (`DocumentCodec.decodeStored`), and from nothing else: never from `item.document`. A commit holds the document of
+    * its request, whose objects have their members in the order they were sent in; a store keeps the canonical text,
+    * which has them in the order of their keys, and start-up projects what it reads back. Projecting the text makes
+    * the two the same function of the same input: the chunks of `fields` are in the order of the stored text at a
+    * commit as at every later start, whatever the canonical encoding decides (the order of members at every depth,
+    * the spelling of a string, white space). It costs each projection one more reading of the text.
+    *
+    * Pure: every storage projects an item with it in the unit of work that writes the item. */
   def project(item:StoredItem):SourceProjection={
-    val d=item.document;val out=List.newBuilder[InputChunk]
+    val d=DocumentCodec.decodeStored(item.documentCanonical);val out=List.newBuilder[InputChunk]
     if(includeMetadata){
       out++=chunks("title","/title",d.title);out++=chunks("description","/description",d.description)
       d.tags.zipWithIndex.foreach((tag,i)=>out++=chunks("tags",s"/tags/$i",tag))
