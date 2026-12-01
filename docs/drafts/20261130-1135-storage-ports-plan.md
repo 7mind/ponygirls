@@ -15,7 +15,7 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-01 21:50 UTC)
+## State and how to resume (2026-12-01 21:40 UTC, host clock)
 
 - **Two histories exist; read this first.** On 2026-12-01 the owner asked for the local `main` to be rebased onto
   `origin/main` (`02d206d7`, six commits of another author in two pi-extension directories, which no local commit
@@ -26,7 +26,7 @@ until step 3.
   origin's change applied (`git merge-tree`); side branches that fork from older, already pushed history keep
   their ids. 323 commits were written and checked pair by pair (the same change against the first parent, the same
   tree outside the two directories). The map is `docs/drafts/20261201-2130-replant-onto-origin-map.tsv`.
-  **Every commit id written in this document before 21:30 UTC on 2026-12-01 names the old history**; the statements
+  **Every commit id written in this document before 21:17 UTC on 2026-12-01 names the old history**; the statements
   about verification there are about the old trees, which differ from their images in those two directories only.
   The old commits stay reachable in this clone under `refs/backup/pre-rebase-20261201/` and the frozen branch.
 - **`main` is on the new history since 21:38 UTC**: `5437f56a` (was `4e4c4527`), moved by `git reset --keep` in the
@@ -63,7 +63,7 @@ until step 3.
   Haystack on ClickHouse built on the corrected port).
 - **Running**: on the old history F8 (review round 2), S2-M (building; accounts on the present port), S2-H4
   (building); on the new history S2-AP2 (the account port's merge and four advisories) and X2+X4 (the engine:
-  several reads in one statement, a scope inside a unit). Ids are in the Log entries of 21:35 and 21:45 UTC.
+  several reads in one statement, a scope inside a unit). Ids are in the Log entries of 21:20 and 21:35 UTC.
 - **Owner decisions pending**: Q281 (the nine choices of U0's design, and the read-only production query of its
   section 4.6). Answered today and to be built: Q277 (group commit, X3), Q278 (collection with two grants and a
   daily pass, X1), Q279 (one writing process), Q280 (two corrections of the account library, G4). Not yet asked,
@@ -842,14 +842,14 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   group commit (measured with real blocks: about twenty times the units a second with declared reads). Round 1
   found that its literal-scan figures had measured ClickHouse's query-condition cache; corrected: 0.5 to 1 s per
   GiB of folded text on four threads, and a trigram index is put to the owner.
-- 2026-12-01 21:30 UTC: **the local history replanted onto `origin/main` `02d206d7`** at the owner's request (see
+- 2026-12-01 21:17 UTC: **the local history replanted onto `origin/main` `02d206d7`** at the owner's request (see
   the first bullet of "State and how to resume"): `main` `4e4c4527` -> `5437f56a` (not installed yet, Q276), the
   integration head `ae2c98df` -> `d397570e` as `agent/storage-ports-2`, S2-AP `4a89e500` -> `d772bba4`, S2-CD
   `09652bc5` -> `1046f32f`. Checked: 323 pairs; 266 commits and 38 merges from origin/main to the new `main`, as
   before; the difference between the old and the new `main` is origin's own change (15 files, the same patch).
   Two merges, `ff5e5fac` and `a4627c17`, sit where a side line that keeps its ids meets the new base, and so
   now also bring origin's change. From here on every id in this Log is of the new history unless it says "old".
-- 2026-12-01 21:45 UTC: running, with agent and task-run ids for `wait_agent`: F8
+- 2026-12-01 21:20 UTC: running, with agent and task-run ids for `wait_agent`: F8
   `0d76b0f5-9ac1-46cb-8083-f9d4c48fd029` / `b11187e2-3eff-410d-9e2c-77aa772c7769`; U0
   `63503fed-8da7-466b-b17c-41918aa3f290` / `828f032e-7fda-47c7-9bf3-209f6b0ced4c`; S2-M
   `9d62bc09-49f1-4036-bcbe-82a0ba9ef1b4` / `0dd231ec-816d-47da-9b5e-3aa7394d1723`; S2-H4
@@ -884,7 +884,7 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   old head stays under `refs/backup/pre-rebase-20261201/main`. The other session's branch
   `task/flake-upgrade-changes-only` is still on the old `main` (the owner: "the other session will figure out").
   Landings are possible again: the next one tests `agent/storage-ports-2`, which descends from `main`.
-- 2026-12-01 21:45 UTC: U0 approved after three rounds (old `b276dbef`, image `8dd59bb0`) and merged into
+- 2026-12-01 21:39 UTC: U0 approved after three rounds (old `b276dbef`, image `8dd59bb0`) and merged into
   `agent/storage-ports-2`; its last review's seven advisories are appended to the document as section 11, binding
   amendments (the body is not edited for them). The design: sessions, tokens and fingerprints in the shared tables
   inside Chronicle's database; `ch_users` stays as a projection; the library gains scopes (opaque), a session's
