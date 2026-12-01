@@ -54,18 +54,19 @@ final class PasswordDerivationsSuite extends munit.FunSuite {
     assertEquals(offered, 1)
   }
   test("an operation is given the bound's derivations; one that asks for another fails unavailable, with effects and blocking alike") {
-    def endless(recording: Recording): Derived => Boolean = {
+    /** A unit whose material is another one each time it runs, more often than the bound allows; then it needs nothing. */
+    def changing(recording: Recording): Derived => Boolean = {
       var asked = 0
       recording.unit { derived =>
         asked += 1
-        derived.verified(Secret, hashOf(s"synthetic material $asked"))
+        asked > PasswordDerivations.Maximum + 3 || derived.verified(Secret, hashOf(s"synthetic material $asked"))
       }
     }
     val blocking = new Recording
-    assertEquals(intercept[AccountFailure](blocking.derivations.blocking(endless(blocking))).code, "unavailable")
+    assertEquals(intercept[AccountFailure](blocking.derivations.blocking(changing(blocking))).code, "unavailable")
     assertEquals(blocking.checks.size, PasswordDerivations.Maximum)
     val effects = new Recording
-    val unit = endless(effects)
+    val unit = changing(effects)
     assertEquals(intercept[AccountFailure](effects.derivations.deriving(derived => IO(unit(derived))).unsafeRunSync()).code, "unavailable")
     assertEquals(effects.checks.size, PasswordDerivations.Maximum)
     // A password change's two derivations and two changes of the material under it fit.
