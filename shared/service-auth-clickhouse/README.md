@@ -141,8 +141,10 @@ row). What a caller can observe that it cannot on PostgreSQL:
   take the derivations made before them, and a sign-in is two short units with its PBKDF2 between them, where it
   held the queue of the whole service for one PBKDF2 until slice S2-AP ("Measured"). The first of the two ends
   without writing and takes no slot of the log. A lock that starts or ends between the two adds no unit and no
-  derivation; a third unit, after a second derivation, is entered only by a sign-in whose hash was replaced in
-  between, or whose password became or ceased to be a refused bearer secret.
+  derivation, nor does a password that ceases or comes to be a refused bearer secret between them; a third unit,
+  after a second derivation, is entered only by a sign-in whose hash was replaced in between (and, with imperative
+  accounts on, by one that a reload handed from the imperative core to the declared sign-in between its units:
+  recorded in `shared/service-auth`, not built).
 - **After a restart of the server, the first unit of each process that writes fails `store-unavailable`** (the
   engine's writer is registered with the server that died); nothing of it exists, and the next one runs. Units that
   only read are not affected.
