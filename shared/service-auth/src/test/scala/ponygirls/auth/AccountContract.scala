@@ -14,6 +14,28 @@ abstract class AccountContract extends munit.FunSuite {
   private def merged: Vector[AccountUser] =
     users :+ AccountUser("carol", "human", "Carol", Some("carol"), Some(passwordHash), true, AccountOrigin.Imperative)
 
+  /** Every password check these cases need, made once, before any of them opens its unit of work (owner decision
+    * Q266: nothing is derived while a unit is open, and a case runs inside the one `withRepository` holds): the right
+    * and a wrong password against the users' hash, and the right one against the dummy hash of a login that selects
+    * nobody. `Accounts` finds each by its material, or ends the case `DerivationRequired`. */
+  private lazy val derived: Derived = new PasswordDerivations(PasswordHasher.Pbkdf2).blocking { derived =>
+    derived.signIn("synthetic-account-password", passwordHash)
+    derived.signIn("wrong", passwordHash)
+    derived.signIn("synthetic-account-password", Password.dummyHash)
+    derived
+  }
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    derived
+    ()
+  }
+  /** The sign-ins of these cases, with the derivations made before their unit of work. */
+  extension (accounts: Accounts) {
+    private def login(users: Vector[AccountUser], login: String, password: String): AccountSession = accounts.login(users, login, password, derived)
+    private def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin =
+      accounts.loginReplacing(users, login, password, derived, previous)
+  }
+
   private def rejected(code: String)(body: => Any): Unit = assertEquals(intercept[AccountFailure](body).code, code)
 
   test("BG specified: password login creates a distinct durable browser-only credential") {

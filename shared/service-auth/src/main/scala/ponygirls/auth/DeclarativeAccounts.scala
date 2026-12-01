@@ -12,16 +12,20 @@ import scala.util.Using
 
 /** Long-lived parts of the accounts: the in-memory windows (the per-client sign-in window among them) and the
   * credential gate, which every password sign-in passes with imperative accounts on or off; the shared dispatcher over
-  * them; and the clock and password hasher of the imperative core. */
+  * them; the clock of the imperative core; and the password derivations, which hold the service's hasher and make every
+  * derivation outside the units of work of the account storage (`PasswordDerivations`). */
 final class ImperativeRuntime private (val api: ImperativeAccountApi, private[auth] val limiter: AttemptLimiter, private[auth] val gate: CredentialGate,
-  val clock: Clock, val hasher: PasswordHasher)
+  val clock: Clock, private[auth] val derivations: PasswordDerivations)
 object ImperativeRuntime {
   def resource(clock: Clock, hasher: PasswordHasher): Resource[IO, ImperativeRuntime] = resource(clock, hasher, CredentialGate.resource)
   /** With the gate `gate` builds, for tests of a saturated gate. */
   private[auth] def resource(clock: Clock, hasher: PasswordHasher, gate: Resource[IO, CredentialGate]): Resource[IO, ImperativeRuntime] =
+    resource(clock, new PasswordDerivations(hasher), gate)
+  /** With the derivations given, for tests that observe them. */
+  private[auth] def resource(clock: Clock, derivations: PasswordDerivations, gate: Resource[IO, CredentialGate]): Resource[IO, ImperativeRuntime] =
     gate.map { gate =>
       val limiter = new AttemptLimiter(AttemptLimiter.Capacity, AttemptLimiter.RequestsPerAddress, clock)
-      new ImperativeRuntime(new ImperativeAccountApi(limiter, gate), limiter, gate, clock, hasher)
+      new ImperativeRuntime(new ImperativeAccountApi(limiter, gate, derivations), limiter, gate, clock, derivations)
     }
 }
 
@@ -149,21 +153,40 @@ trait AccountReads {
 }
 /** One transaction's account storage: the shared tables of sessions, issued tokens, declared-directory fingerprints
   * and imperative users, and the indexing preferences. Every method runs in the caller's transaction. Its reads are
-  * [[AccountReads]]; what it adds writes, or excludes other units of work. */
+  * [[AccountReads]]; what it adds writes, or excludes other units of work.
+  *
+  * '''No password derivation in a unit of work''' (owner decision Q266). No call here verifies or hashes a password,
+  * and none takes a hasher: a password check costs a tenth of a second and more, and a unit of work that made one would
+  * hold the store's exclusion for it (on a store whose writing units run one at a time, every other write of the
+  * service). The two calls that depend on a derivation, `loginReplacing` and `imperative`, take [[Derived]] instead:
+  * the results of the derivations made before the unit began, each bound to the material it was computed against.
+  * They name the material themselves, from the rows as the unit reads them, and use a result only for exactly that
+  * material; otherwise they raise [[DerivationRequired]], which the caller must let end the unit, so that nothing of
+  * it is written ([[PasswordDerivations]] makes the derivation with no unit open and runs the operation in a new
+  * unit). Every decision other than the derivation's yes or no is taken inside the unit that completes, under its
+  * exclusion: the standing of the user, the lock schedules and their counters, the second factor's step, the
+  * sessions. */
 trait AccountStore extends AccountReads {
   /** Refuses a declared id or login of an existing imperative account, then reconciles `users`. It excludes every
     * other installation and every operation of the imperative core that takes the directory's exclusion
     * (`AccountRepository.lockDirectory`: the directory lock, where the store excludes by a lock): of two of them one
     * takes effect after the other, or one fails with the store's `conflict-with-writer`. */
   def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit
-  def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin
+  /** The declared sign-in: a session for the declared user `login` selects among `users`, when `derived` holds that
+    * `password` is the password of that user's hash, and the end of the presented session `previous` when it is valid.
+    * The material is the hash of the selected user in `users` (the dummy hash when the login selects none): a login
+    * that selects none, a wrong password and a missing result are decided before any lock and any write, the first two
+    * as `unauthorized`, the last as [[DerivationRequired]]. The user's standing is judged afterwards, under the
+    * owner's exclusion, against the fingerprint row. */
+  def loginReplacing(users: Vector[AccountUser], login: String, password: String, derived: Derived, previous: Option[String]): AccountLogin
   def logout(users: Vector[AccountUser], secret: String): Unit
   def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued
   def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit
   /** The imperative core in this transaction; `directory` reads the merged directory again on every call. What its
-    * operations end and change goes into `record`. */
+    * operations end and change goes into `record`. `derived` is all the core knows of password derivations: an
+    * operation that needs one it does not hold raises [[DerivationRequired]] (a sign-in before its first write). */
   def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
-    hasher: PasswordHasher, clock: Clock, record: LifecycleRecord): ImperativeAccounts
+    derived: Derived, clock: Clock, record: LifecycleRecord): ImperativeAccounts
   def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences
 }
 /** The account storage as units of work, one per call.
@@ -237,15 +260,15 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
   }
   private final class Store(c: Connection) extends Reads(c) with AccountStore {
     def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = ImperativeAccountSql.installDeclared(c, declared)(AccountSql.reconcile(c, users))
-    def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin =
-      AccountSql.loginReplacing(c, users, login, password, previous)
+    def loginReplacing(users: Vector[AccountUser], login: String, password: String, derived: Derived, previous: Option[String]): AccountLogin =
+      AccountSql.loginReplacing(c, users, login, password, derived, previous)
     def logout(users: Vector[AccountUser], secret: String): Unit = AccountSql.logout(c, users, secret)
     def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = AccountSql.issue(c, users, session, name)
     def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = AccountSql.revoke(c, users, session, id)
     def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
-        hasher: PasswordHasher, clock: Clock, record: LifecycleRecord): ImperativeAccounts = {
+        derived: Derived, clock: Clock, record: LifecycleRecord): ImperativeAccounts = {
       val sessions = new SharedAccountSessions(c, identity, directory)
-      ImperativeAccountSql.accounts(c, settings, declared, new RecordingSessions(sessions, record), history(c, sessions), hasher, clock)
+      ImperativeAccountSql.accounts(c, settings, declared, new RecordingSessions(sessions, record), history(c, sessions), derived, clock)
     }
     def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = IndexingPreferenceSql.store(c, service, policy)
   }
@@ -262,6 +285,11 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
   * reload announces. Everything else is a `transaction`: it writes, or it is a request of the imperative or indexing
   * dispatcher, of which none is known to only read before it runs: it may exclude the other units of work of its
   * owner or of the directory and write, also when it answers a read, or be refused before either.
+  *
+  * No password is verified or hashed while a unit of work is open (owner decision Q266): the runtime's
+  * `PasswordDerivations` make each derivation between the units of an operation. An operation that derives is
+  * therefore more than one transaction: each one that lacks a derivation ends without writing, and the one that
+  * lacks none decides and commits. The configuration is read in each of them, so the last reads it last.
   */
 final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountStorage, current: () => S, runtime: ImperativeRuntime,
     indexing: IndexingService, indexingPolicy: IndexingPolicy, passwords: BearerSecretPasswords, installation: DeclaredInstallation[S],
@@ -401,10 +429,6 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
   private def bearerSecret(store: AccountStore, s: S, users: => Vector[AccountUser], password: String): Boolean =
     passwords == BearerSecretPasswords.Refused && Secrets.canonical(password) &&
       (s.configured.configures(password) | store.bearer(users, password).nonEmpty)
-  /** The password to verify: a refused one is replaced by a fresh 256-bit random secret, which no stored hash verifies
-    * (except with probability 2^-256), so that it fails on the path and with the failure of a wrong password, before any
-    * session work. */
-  private def verifiable(refused: Boolean, password: String): String = if (refused) Secrets.generate() else password
   private def browser(store: AccountReads, s: S, captured: Captured): AccountCredential = {
     if (!captured.presented.cookie) refuse(AccountRefusal.BrowserSessionRequired)
     val found = store.browser(directory(store, s), captured.presented.secret).getOrElse(refuse(AccountRefusal.InvalidCredentials))
@@ -415,13 +439,21 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
   // ---- sign-in and the account operations ----
 
   /** The declarative password login; a refusal is raised, because it persists nothing (design D27). The session it
-    * replaced is the one `loginReplacing` deleted. */
-  private def signIn(login: String, password: String, previous: Option[String]): IO[SignedIn] = committed { (store, record) =>
-    val s = current()
-    val users = directory(store, s)
-    val result = store.loginReplacing(users, login, verifiable(bearerSecret(store, s, users, password), password), previous)
-    result.replaced.foreach(replaced => record.ended(replaced.tokenId))
-    SignedIn(user(users, result.session.credential.userId), result.session)
+    * replaced is the one `loginReplacing` deleted. The password is verified between two transactions: the first names
+    * the hash (of the declared user the login selects under the configuration it reads, or the dummy hash) and whether
+    * the password is refused as a bearer secret, and ends without a lock or a write; the second finds the result made
+    * for exactly that and decides. A refused password is checked as a fresh random secret in its place
+    * (`Derivation.SignIn`), so that it fails on the path and with the failure of a wrong password, before any session
+    * work. */
+  private def signIn(login: String, password: String, previous: Option[String]): IO[SignedIn] = runtime.derivations.deriving { derived =>
+    committed { (store, record) =>
+      val s = current()
+      val users = directory(store, s)
+      val refused = bearerSecret(store, s, users, password)
+      val result = store.loginReplacing(users, login, password, derived.refusing(_ => refused), previous)
+      result.replaced.foreach(replaced => record.ended(replaced.tokenId))
+      SignedIn(user(users, result.session.credential.userId), result.session)
+    }
   }
   private val declarativeLogin: DeclarativeLogin = (login, password, previous) => signIn(login, password, previous)
   /** One sign-in attempt of `clientAddress` in the per-client sign-in window (`AttemptLimiter.signIn`). */
@@ -431,41 +463,35 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
     * when the gate is full and nothing was verified; a refusal is raised. */
   def login(attempt: LoginAttempt, login: String, password: String, previous: Option[String]): IO[Option[SignedIn]] =
     IO(attempt.use()) *> runtime.gate.run(signIn(login, password, previous))
-  /** One database transaction per imperative operation; it commits whatever the operation returns, so rejections
-    * keep their failure counters (design D27). The configuration is read inside the transaction, never taken from
-    * the request: a reload published while the request waited (for its body or the credential gate) decides it —
-    * suspension, creation flags and admin flags take effect, and a failed reload fails it closed. With `Refused`, an
-    * operation that completed with a bearer secret as its new password is `weak-password` and rolls back; one refused
-    * for another reason keeps that reason (its checks that do not depend on the password come first). */
+  /** One database transaction per unit of an imperative operation; it commits whatever the operation returns, so
+    * rejections keep their failure counters (design D27), and rolls back when the operation lacks a derivation
+    * (`DerivationRequired`). The configuration is read inside the transaction, never taken from
+    * the request: a reload published while the request waited (for its body, the credential gate or a derivation)
+    * decides it — suspension, creation flags and admin flags take effect, and a failed reload fails it closed. With
+    * `Refused`, an operation that completed with a bearer secret as its new password is `weak-password` and rolls back;
+    * one refused for another reason keeps that reason (its checks that do not depend on the password come first). */
   private val transactions: ImperativeTransactions = new ImperativeTransactions {
-    def run[A](work: ImperativeAccounts => A): IO[A] = committed { (store, record) =>
+    def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] = committed { (store, record) =>
       val s = current()
       val bearerPassword = new AtomicBoolean(false)
-      val result = work(accountCore(store, s, () => directory(store, s), record, bearerPassword))
+      val result = work(accountCore(store, s, () => directory(store, s), record, derived, bearerPassword))
       (result: Any) match {
         case _: AccountOutcome.Completed[?] if bearerPassword.get => throw AccountFailure(WeakPassword)
         case _ => result
       }
     }
   }
-  private def accountCore(store: AccountStore, s: S, liveDirectory: () => Vector[AccountUser], record: LifecycleRecord,
+  private def accountCore(store: AccountStore, s: S, liveDirectory: () => Vector[AccountUser], record: LifecycleRecord, derived: Derived,
       bearerPassword: AtomicBoolean): ImperativeAccounts =
-    store.imperative(s.imperative, s.declared, liveDirectory, hasher(store, s, liveDirectory, bearerPassword), runtime.clock, record)
-  /** The runtime's hasher. With bearer secrets refused, a bearer secret verifies as a wrong password does, and one
-    * offered as a new password is marked in `bearerPassword` (and hashed like any other). */
-  private def hasher(store: AccountStore, s: S, liveDirectory: () => Vector[AccountUser], bearerPassword: AtomicBoolean): PasswordHasher =
+    store.imperative(s.imperative, s.declared, liveDirectory, refusing(store, s, liveDirectory, derived, bearerPassword), runtime.clock, record)
+  /** The derivations the core may use. With bearer secrets refused, a bearer secret is one the core asks about as
+    * refused: it verifies as a wrong password does (`Derivation.Check`), and one offered as a new password is marked
+    * in `bearerPassword` (and hashed like any other). Whether a password is a bearer secret is read in the transaction,
+    * each time the core asks. */
+  private def refusing(store: AccountStore, s: S, liveDirectory: () => Vector[AccountUser], derived: Derived, bearerPassword: AtomicBoolean): Derived =
     passwords match {
-      case BearerSecretPasswords.Accepted => runtime.hasher
-      case BearerSecretPasswords.Refused => new PasswordHasher {
-        def hash(chars: Array[Char]): String = {
-          if (bearerSecret(store, s, liveDirectory(), new String(chars))) bearerPassword.set(true)
-          runtime.hasher.hash(chars)
-        }
-        def verify(chars: Array[Char], encoded: String): Boolean = {
-          val refused = bearerSecret(store, s, liveDirectory(), new String(chars))
-          runtime.hasher.verify(if (refused) verifiable(refused, "").toCharArray else chars, encoded)
-        }
-      }
+      case BearerSecretPasswords.Accepted => derived
+      case BearerSecretPasswords.Refused => derived.refusing(password => bearerSecret(store, s, liveDirectory(), password), () => bearerPassword.set(true))
     }
   /** `POST /login` while the master switch is on: declared logins take `declarativeLogin`, every other login
     * the imperative decision; the reply is decided after commit. `s` is the snapshot taken after the body
@@ -504,7 +530,7 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
   def indexingRequest(s: S, method: String, path: String, body: Option[Json], actor: Vector[String], presented: Option[String],
       clientAddress: String): IO[AccountReply] = {
     val transactions = new IndexingAccountTransactions {
-      def run[A](work: (ImperativeAccounts, IndexingPreferences) => A): IO[A] = storage.transaction { store =>
+      def run[A](derived: Derived)(work: (ImperativeAccounts, IndexingPreferences) => A): IO[A] = storage.transaction { store =>
         // Called with the account owner locks held, after any wait for a proof slot or those locks. A
         // role-only reload need not change a session fingerprint, so check the admitted snapshot too.
         def liveDirectory(): Vector[AccountUser] = {
@@ -512,7 +538,7 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
           if (!s.unchangedIn(now)) throw AccountFailure("conflict")
           directory(store, now)
         }
-        work(accountCore(store, s, () => liveDirectory(), new LifecycleRecord, new AtomicBoolean(false)), store.indexing(indexing, indexingPolicy))
+        work(accountCore(store, s, () => liveDirectory(), new LifecycleRecord, derived, new AtomicBoolean(false)), store.indexing(indexing, indexingPolicy))
       }
     }
     presentedSession(s, presented).flatMap(found =>

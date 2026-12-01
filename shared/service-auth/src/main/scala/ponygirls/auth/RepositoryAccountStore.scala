@@ -13,7 +13,7 @@ private[auth] class RepositoryAccountReads(rows: AccountRepository, imperativeUs
   /** The imperative core for a read of the directory or of an administrator flag, which use none of its ports. */
   private def reading(settings: Option[ImperativeSettings], declared: DeclaredDirectory): ImperativeAccounts =
     new ImperativeAccounts(imperativeUsers, settings, declared, RepositoryAccountReads.Unused, RepositoryAccountReads.Unused,
-      RepositoryAccountReads.Unused, clock)
+      Derived.none, clock)
   def directory(settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser] = reading(settings, declared).directory
   def activeImperativeUsers(): Int = imperativeUsers.users.count(_.status == AccountStatus.Active)
   def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential] = accounts.browser(users, secret)
@@ -24,7 +24,7 @@ private[auth] class RepositoryAccountReads(rows: AccountRepository, imperativeUs
 }
 private[auth] object RepositoryAccountReads {
   /** The ports a read of the directory or of an administrator flag never uses. */
-  private object Unused extends AccountSessions with IdentityHistory with PasswordHasher {
+  private object Unused extends AccountSessions with IdentityHistory {
     private def unused: Nothing = throw new IllegalStateException("a directory read used an imperative-account port")
     def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = unused
     def sessionOwner(secret: String): Option[String] = unused
@@ -35,8 +35,6 @@ private[auth] object RepositoryAccountReads {
     def activated(user: AccountUser): Unit = unused
     def updated(user: AccountUser): Unit = unused
     def retained(username: String): Boolean = unused
-    def hash(chars: Array[Char]): String = unused
-    def verify(chars: Array[Char], encoded: String): Boolean = unused
   }
 }
 
@@ -80,15 +78,15 @@ private[auth] final class RepositoryAccountStore(rows: AccountRepository, impera
     check
     accounts.reconcile(users)
   }
-  def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin =
-    accounts.loginReplacing(users, login, password, previous)
+  def loginReplacing(users: Vector[AccountUser], login: String, password: String, derived: Derived, previous: Option[String]): AccountLogin =
+    accounts.loginReplacing(users, login, password, derived, previous)
   def logout(users: Vector[AccountUser], secret: String): Unit = accounts.logout(users, secret)
   def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = accounts.issue(users, session, name)
   def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = accounts.revoke(users, session, id)
   def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
-      hasher: PasswordHasher, clock: Clock, record: LifecycleRecord): ImperativeAccounts = {
+      derived: Derived, clock: Clock, record: LifecycleRecord): ImperativeAccounts = {
     val sessions = new Sessions(directory, record)
-    new ImperativeAccounts(imperativeUsers, settings, declared, sessions, history(sessions), hasher, clock)
+    new ImperativeAccounts(imperativeUsers, settings, declared, sessions, history(sessions), derived, clock)
   }
   def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = preferences(service, policy)
 }
