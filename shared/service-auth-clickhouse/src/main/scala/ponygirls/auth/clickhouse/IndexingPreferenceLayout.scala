@@ -11,8 +11,8 @@ import ponygirls.auth.{AccountFailure, IndexingService}
   * The rows. One row for each account whose preference was ever changed, under the key `prefix(service) + key(owner)`.
   * An account without a row has the inherited preference: the service's default decides, and its epoch is 0. A row
   * stays when both choices return to `inherit`, with the account's epoch. Its typed columns: `s1` the account's choice
-  * and `s2` the administrator's override, each `inherit`, `enabled` or `disabled`; `n1` the epoch. (The body holds the
-  * same three for this module's own reads; the two are written together.)
+  * and `s2` the administrator's override, each `inherit`, `enabled` or `disabled`; `n1` the epoch. The body is empty:
+  * these columns are the preference, for this module's own reads too.
   *
   * The rows change only through `IndexingPreferences` ([[PreferenceRows]]). A unit of the engine that read them and
   * commits has read the newest: a change that committed after its opening read refuses its commit

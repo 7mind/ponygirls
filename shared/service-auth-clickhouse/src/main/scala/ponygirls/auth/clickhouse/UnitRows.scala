@@ -37,8 +37,10 @@ private[clickhouse] final class UnitRows(reads: ReadView, writes: Option[WriteVi
 
   private def writer: WriteView = writes.getOrElse(throw new IllegalStateException("account rows: the unit of work only reads"))
 
-  /** The body of the row of `kind` under `key`. No row has an empty key. */
-  def get(kind: String, key: String): Option[String] = if (key.isEmpty) None else reads.get(kind, key).map(_.body)
+  /** The row of `kind` under `key`. No row has an empty key. */
+  def row(kind: String, key: String): Option[Row] = if (key.isEmpty) None else reads.get(kind, key)
+  /** The body of the row of `kind` under `key`. */
+  def get(kind: String, key: String): Option[String] = row(kind, key).map(_.body)
   /** The rows of `kind` whose keys start with `prefix`, in the order of the keys' UTF-8 bytes: key and body. Read page
     * by page; the pages are of one state. */
   def all(kind: String, prefix: String): Vector[(String, String)] = {

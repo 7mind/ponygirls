@@ -4,9 +4,11 @@ import io.circe.{Decoder, DecodingFailure, HCursor, Json}
 import java.time.Instant
 import java.util.Base64
 import ponygirls.auth.*
+import ponygirls.clickhouse.Columns
 import scala.util.Try
 
-/** The bodies of the account rows: each the whole row as one JSON object. A row is written with every field and read
+/** The bodies of the account rows: each the whole row as one JSON object (a preference row alone is its typed columns
+  * and has no body). A row is written with every field and read
   * strictly: a body that is no such object, or a field that is absent or of another type, is no row but a fault of the
   * store, never a default. Instants are the ISO-8601 texts `Instant` writes, kept as given (the tables keep
   * microseconds; the account logic truncates to them before it writes); byte strings are base64; an absent value is
@@ -92,18 +94,19 @@ private[clickhouse] object AccountCodecs {
     } yield StoredEnrollment(id, digest, username, label, createdBy, createdAt, expiresAt)
   }
 
-  /** A choice as the preference rows spell it, in the body and in the typed columns. */
+  /** A choice as the typed columns of a preference row spell it. */
   def choice(value: IndexingChoice): String = value match {
     case IndexingChoice.Inherit => "inherit"
     case IndexingChoice.Enable => "enabled"
     case IndexingChoice.Disable => "disabled"
   }
-  def encode(row: IndexingPreference): String = Json.obj("choice" -> Json.fromString(choice(row.choice)),
-    "override" -> Json.fromString(choice(row.overrideChoice)), "epoch" -> Json.fromLong(row.epoch)).noSpaces
-  def preference(kind: String, body: String): IndexingPreference = read(kind, body) { c =>
-    for {
-      chosen <- labelled(c, "choice", IndexingChoice.values, choice); overridden <- labelled(c, "override", IndexingChoice.values, choice)
-      epoch <- field[Long](c, "epoch").filterOrElse(_ >= 0, DecodingFailure("negative epoch", c.history))
-    } yield IndexingPreference(chosen, overridden, epoch)
+  /** A preference is its row's typed columns, and nothing else: `s1` the account's choice, `s2` the administrator's
+    * override, `n1` the epoch, which is what a statement of another adapter reads ([[IndexingPreferenceLayout]]). The
+    * body of the row is empty, so that the preference has one form in the store. */
+  def columns(row: IndexingPreference): Columns = Columns.empty.copy(s1 = choice(row.choice), s2 = choice(row.overrideChoice), n1 = row.epoch)
+  def preference(kind: String, columns: Columns): IndexingPreference = {
+    def chosen(word: String): IndexingChoice = IndexingChoice.values.find(choice(_) == word).getOrElse(RowChecks.refuse(s"an unreadable row of $kind"))
+    if (columns.n1 < 0) RowChecks.refuse(s"an unreadable row of $kind")
+    IndexingPreference(chosen(columns.s1), chosen(columns.s2), columns.n1)
   }
 }
