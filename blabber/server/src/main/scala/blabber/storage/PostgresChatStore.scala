@@ -41,7 +41,7 @@ private[storage] object Sql {
   }
 }
 
-/** How the PostgreSQL store judges a caller ([[ChatTransaction.standing]]): a credential's standing read from the
+/** How the PostgreSQL store judges a caller ([[ChatReads.standing]]): a credential's standing read from the
   * account tables of the chat database on `connection`, the connection of the chat transaction that asks, with every
   * call (no second connection, nothing kept from an earlier call). Empty once the credential no longer authenticates
   * the same account and credential, otherwise with the display name and the effective role now. */
@@ -51,17 +51,54 @@ trait ConnectionStanding {
 
 /** `index`: the shared retrieval library's index of the messages, whose rows are written in the transactions of this
   * store. `accounts`: the account system, whose tables are in the same database: a transaction judges a caller on its
-  * own connection, so the judgement and the operation are one PostgreSQL transaction. */
+  * own connection, so the judgement and the operation are one PostgreSQL transaction.
+  *
+  * How it keeps [[ChatStore]]: a unit of work is one transaction under READ COMMITTED. A statement that only reads
+  * (every call of [[ChatReads]] but `standing` is one) reads the state at its own start, so a later statement of a
+  * unit can see what ended after an earlier one. A statement that writes a row which another unit holds, or has
+  * changed since that start, waits for that unit and applies itself to the row's newest version, while whatever else
+  * it reads stays of its start: `seen`, `markRead`, `touch` and `withdraw` then write their participant in a later
+  * state than the one whose head of the room they use, unless the unit locked the participant before
+  * (`lockParticipants`), which makes the two one state. It excludes by row locks, which the later unit waits for: it
+  * never fails a unit `conflict-with-writer`. It bounds neither what a unit changes nor, by itself, how long a unit
+  * lasts (the role's statement and lock timeouts fail a unit with the JDBC runtime's failure, which carries no
+  * class), so `unit-too-long` and `unit-too-large` never occur, and it classifies none of its failures: each is the
+  * JDBC runtime's and is to be taken as an unknown outcome. */
 final class PostgresChatStore(database: JdbcDatabase, index: PostgresRetrieval, accounts: ConnectionStanding) extends ChatStore {
   def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction(connection => work(PostgresChatStore.on(connection, index, accounts)))
+  /** A transaction as `transaction`'s, over a view that has no statement that writes or locks: each call is one
+    * statement and so one state (the caller's standing is several); the unit waits for no row lock, and no unit that
+    * writes waits for it. */
+  def read[A](work: ChatReads => A): IO[A] = database.transaction(connection => work(PostgresChatStore.reads(connection, index, accounts)))
+  /** The rule in one transaction, the answer's state being that of the statement that writes the acknowledgement: the
+    * statements, their order and their transaction are those the service made of a pull before the port had the
+    * operation (the participant, the lock of its row, the caller's standing, the acknowledgement, the messages). A pull
+    * that answers empty rolls its transaction back, as its refusal did. */
+  def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)
 }
 
 object PostgresChatStore {
   import Sql.*
 
-  /** The primitives on a connection whose transaction the caller owns (READ COMMITTED: each statement is one state
-    * of the database, which is why every primitive that returns messages is one statement). */
+  /** The primitives on a connection whose transaction the caller owns (READ COMMITTED: each statement that only
+    * reads is one state of the database, which is why every primitive that returns messages is one statement; what
+    * a statement that writes does is in the class's note). */
   def on(connection: Connection, index: PostgresRetrieval, accounts: ConnectionStanding): ChatTransaction = new Transaction(connection, index, accounts)
+  /** The reading primitives alone on such a connection. */
+  def reads(connection: Connection, index: PostgresRetrieval, accounts: ConnectionStanding): ChatReads = new Reads(connection, index, accounts)
+
+  /** The rule of an acknowledgement ([[Acknowledgement]]) for the statements that decide it inside the database: its
+    * values are terms of the statement, and what it leaves is rendered into the statement's assignments. */
+  private type Term[A] = String
+  private given Acknowledgement.Values[Term] with {
+    def larger(left: String, right: String): String = s"GREATEST($left,$right)"
+    def smaller(left: String, right: String): String = s"LEAST($left,$right)"
+    def orKept[A](reported: String, kept: String): String = s"COALESCE($reported,$kept)"
+  }
+  /** What `seen` assigns: three parameters in this order, the acknowledged cursor, the sight and the activity. */
+  private val SeenLeaves = Acknowledgement.left[Term](stored = "p.acked_seq", kept = "p.activity", head = "room.last_seq", after = "?", at = "?", reported = "?")
+  /** What `markRead` assigns: one parameter, the mark. */
+  private val MarkLeaves = Acknowledgement.sequence[Term](stored = "p.acked_seq", after = "?", head = "(SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id)")
 
   /** A write that did not change exactly the row it names: the caller's view of the state is wrong. */
   private def refuse(invariant: String): Nothing = throw new IllegalStateException("store invariant: " + invariant)
@@ -133,19 +170,10 @@ object PostgresChatStore {
       Option(r.getString("event")).map(decode(Events, _)), recipients, r.getString("body"), replyTo, r.getTimestamp("created_at").toInstant)
   }
 
-  private final class Transaction(c: Connection, index: PostgresRetrieval, accounts: ConnectionStanding) extends ChatTransaction {
+  /** The reads on a connection: a view with no statement that writes or locks. */
+  private class Reads(c: Connection, index: PostgresRetrieval, accounts: ConnectionStanding) extends ChatReads {
     val standing: CallerStanding = captured => accounts.standing(c, captured)
     def room(id: String): Option[Room] = rows(c, s"SELECT $RoomColumns FROM rooms WHERE id=?", id)(PostgresChatStore.room).headOption
-    def lockRoom(id: String): Option[Room] = rows(c, s"SELECT $RoomColumns FROM rooms WHERE id=? FOR UPDATE", id)(PostgresChatStore.room).headOption
-    def lockParticipants(ids: Vector[Long]): Unit = ids.distinct.sorted.foreach { id =>
-      rows(c, "SELECT id FROM participants WHERE id=? FOR NO KEY UPDATE", id)(_ => ())
-    }
-    def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = {
-      // A concurrent creator's uncommitted row makes this insert wait for it; then it inserts nothing.
-      update(c, "INSERT INTO rooms(id,topic,retention_days,last_seq,created_by,created_at) VALUES(?,'',?,0,?,?) ON CONFLICT (id) DO NOTHING",
-        id, retentionDays, createdBy, createdAt)
-      lockRoom(id).getOrElse(refuse("created room is absent"))
-    }
     def roomIds: Vector[String] = rows(c, "SELECT id FROM rooms ORDER BY id COLLATE \"C\"")(_.getString("id"))
     def rooms(reader: Reader, onlineSince: Instant, unreadCap: Int): Vector[RoomSummary] = {
       // One statement: every entry and every count of the list are one state of the database.
@@ -175,77 +203,18 @@ object PostgresChatStore {
           Option(r.getTimestamp("last_visible_at")).map(_.toInstant), reading)
       }
     }
-    def setTopic(room: String, topic: String): Unit =
-      if (update(c, "UPDATE rooms SET topic=? WHERE id=?", topic, room) != 1) refuse("unknown room")
-    def setArchived(room: String, archived: Option[Archive]): Unit =
-      if (update(c, "UPDATE rooms SET archived_at=?,archived_by=? WHERE id=?", archived.map(_.at), archived.map(_.by), room) != 1) refuse("unknown room")
-
     def participants(room: String): Vector[Participant] =
       rows(c, s"SELECT $ParticipantColumns FROM participants WHERE room_id=? ORDER BY id", room)(participant)
     def participantBySession(room: String, owner: String, sessionKey: String): Option[Participant] =
       rows(c, s"SELECT $ParticipantColumns FROM participants WHERE room_id=? AND owner=? AND session_key=?", room, owner, sessionKey)(participant).headOption
     def person(room: String, owner: String): Option[Participant] =
       rows(c, s"SELECT $ParticipantColumns FROM participants WHERE room_id=? AND owner=? AND kind='human'", room, owner)(participant).headOption
-    def insertParticipant(p: NewParticipant): Participant = rows(c,
-      s"""INSERT INTO participants(room_id,owner,nick,kind,display_name,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,active_since,activity,left_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?,NULL) RETURNING $ParticipantColumns""",
-      (Seq[Any](p.room, p.owner, p.nick, Kinds(p.kind), p.displayName) ++ agentValues(p.agent) ++
-        Seq[Any](p.sessionKey, p.about, Accepts(p.accept), p.ackedSeq, p.lastSeenAt, p.activeSince, Activities(Activity.Unknown)))*)(participant).head
-    def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant =
-      rows(c,
-        s"""UPDATE participants SET nick=?,agent_username=?,agent_hostname=?,agent_harness=?,agent_session_id=?,agent_model=?,agent_effort=?,
-            about=?,accept=?,activity=COALESCE(?,activity),last_seen_at=?,active_since=?,state='active',left_at=NULL WHERE id=? AND kind='agent' RETURNING $ParticipantColumns""",
-        (Seq[Any](nick) ++ agentValues(Some(agent)) ++ Seq[Any](about, Accepts(accept), activity.map(Activities), seenAt, seenAt, id))*)(participant)
-        .headOption.getOrElse(refuse("unknown participant"))
-    def rejoin(id: Long, displayName: String, about: String, at: Instant): Participant =
-      rows(c,
-        s"""UPDATE participants SET display_name=?,about=?,active_since=?,state='active',left_at=NULL WHERE id=? AND kind='human' RETURNING $ParticipantColumns""",
-        displayName, about, at, id)(participant).headOption.getOrElse(refuse("unknown participant"))
-    def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int] =
-      rows(c,
-        """UPDATE participants p SET last_seen_at=?,reported_at=? WHERE p.id=? AND p.kind='human' AND p.state='active'
-            AND (p.reported_at IS NULL OR p.reported_at<=?) RETURNING (SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id) AS head""",
-        at, at, id, unlessAfter)(_.getInt("head")).headOption
-    def withdraw(id: Long): Option[Int] =
-      rows(c,
-        """UPDATE participants p SET reported_at=NULL WHERE p.id=? AND p.reported_at IS NOT NULL
-            RETURNING (SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id) AS head""", id)(_.getInt("head")).headOption
-    def leave(id: Long, at: Instant): Unit =
-      if (update(c, "UPDATE participants SET state='left',left_at=? WHERE id=?", at, id) != 1) refuse("unknown participant")
-    def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] =
-      // The update locks the participant's row until the transaction ends: an attach that would change it waits. The head
-      // is read once, by this statement, without a lock on the room: the acknowledgement and the answer's head agree.
-      rows(c,
-        s"""WITH room AS (SELECT r.last_seq FROM rooms r JOIN participants q ON q.room_id=r.id WHERE q.id=?)
-            UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,room.last_seq)),last_seen_at=?,activity=COALESCE(?,p.activity)
-            FROM room WHERE p.id=? AND p.state='active' RETURNING ${ParticipantColumns.split(',').map("p." + _).mkString(",")},room.last_seq AS head""",
-        id, after, at, activity.map(Activities), id)(r => Seen(participant(r), r.getInt("head"))).headOption
-    def markRead(id: Long, seq: Int): Option[Int] =
-      rows(c,
-        """UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,(SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id)))
-            WHERE p.id=? AND p.state='active' RETURNING p.acked_seq""", seq, id)(_.getInt("acked_seq")).headOption
-
     def message(room: String, seq: Int): Option[Message] =
       rows(c, s"SELECT $MessageColumns FROM messages m WHERE m.room_id=? AND m.seq=?", room, seq)(PostgresChatStore.message).headOption
     def postByRequest(senderId: Long, requestId: String): Option[StoredPost] =
       rows(c, s"SELECT $MessageColumns,m.outlook_handles,m.outlooks FROM messages m WHERE m.sender_id=? AND m.request_id=?", senderId, requestId) { r =>
         StoredPost(PostgresChatStore.message(r), texts(r, "outlook_handles").zip(texts(r, "outlooks")).map((handle, outlook) => RecipientOutlook(handle, decode(Outlooks, outlook))))
       }.headOption
-    def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit = {
-      if (update(c, "UPDATE rooms SET last_seq=? WHERE id=? AND last_seq=?-1", message.seq, message.room, message.seq) != 1)
-        refuse("sequence is not the head plus one")
-      update(c,
-        s"""INSERT INTO messages(room_id,seq,kind,event,sender_owner,sender_id,sender_handle,sender_kind,direct,body,reply_to,request_id,outlook_handles,outlooks,created_at,$AgentColumns)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (Seq[Any](message.room, message.seq, MessageKinds(message.kind), message.event.map(Events), message.actor, message.sender.map(_.participantId),
-          message.sender.map(_.handle), message.sender.map(s => Kinds(s.kind)), message.direct, message.body, message.replyTo, requestId,
-          TextArray(outlooks.map(_.handle)), TextArray(outlooks.map(o => Outlooks(o.outlook))), message.createdAt) ++
-          agentValues(message.agent))*)
-      message.to.zipWithIndex.foreach { case (recipient, position) =>
-        update(c, "INSERT INTO message_recipients(room_id,seq,position,participant_id,owner,handle) VALUES(?,?,?,?,?,?)",
-          message.room, message.seq, position, recipient.participantId, recipient.owner, recipient.handle)
-      }
-    }
     def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending] = {
       // One statement: the messages up to the given head (Message.deliverableTo, evaluated by the database), their
       // recipients and the count are one snapshot. A room without a deliverable message is one row without a message.
@@ -315,21 +284,95 @@ object PostgresChatStore {
       rows(c, s"SELECT $MessageColumns FROM messages m WHERE m.room_id=? AND m.kind='chat' AND m.seq>? AND (? OR m.sender_owner=?) ORDER BY m.seq LIMIT ?",
         room, after, sender.isEmpty, sender.getOrElse(""), limit)(PostgresChatStore.message)
 
-    def indexSource(source: SourceProjection): Unit = index.put(c, source)
-    def purgeSource(id: String): Unit = index.purge(c, id)
     def chatMessagesOf(bytes: Int): Vector[Message] =
       rows(c, s"SELECT $MessageColumns FROM messages m WHERE m.kind='chat' AND octet_length(m.body)>=?", bytes)(PostgresChatStore.message)
     def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = index.search(c, query, vector)
     def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean = index.visible(c, query, hit)
+  }
 
+  private final class Transaction(c: Connection, index: PostgresRetrieval, accounts: ConnectionStanding) extends Reads(c, index, accounts) with ChatTransaction {
+    def lockRoom(id: String): Option[Room] = rows(c, s"SELECT $RoomColumns FROM rooms WHERE id=? FOR UPDATE", id)(PostgresChatStore.room).headOption
+    def lockParticipants(ids: Vector[Long]): Unit = ids.distinct.sorted.foreach { id =>
+      rows(c, "SELECT id FROM participants WHERE id=? FOR NO KEY UPDATE", id)(_ => ())
+    }
+    def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = {
+      // A concurrent creator's uncommitted row makes this insert wait for it; then it inserts nothing.
+      update(c, "INSERT INTO rooms(id,topic,retention_days,last_seq,created_by,created_at) VALUES(?,'',?,0,?,?) ON CONFLICT (id) DO NOTHING",
+        id, retentionDays, createdBy, createdAt)
+      lockRoom(id).getOrElse(refuse("created room is absent"))
+    }
+    def setTopic(room: String, topic: String): Unit =
+      if (update(c, "UPDATE rooms SET topic=? WHERE id=?", topic, room) != 1) refuse("unknown room")
+    def setArchived(room: String, archived: Option[Archive]): Unit =
+      if (update(c, "UPDATE rooms SET archived_at=?,archived_by=? WHERE id=?", archived.map(_.at), archived.map(_.by), room) != 1) refuse("unknown room")
+
+    def insertParticipant(p: NewParticipant): Participant = rows(c,
+      s"""INSERT INTO participants(room_id,owner,nick,kind,display_name,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,active_since,activity,left_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?,NULL) RETURNING $ParticipantColumns""",
+      (Seq[Any](p.room, p.owner, p.nick, Kinds(p.kind), p.displayName) ++ agentValues(p.agent) ++
+        Seq[Any](p.sessionKey, p.about, Accepts(p.accept), p.ackedSeq, p.lastSeenAt, p.activeSince, Activities(Activity.Unknown)))*)(participant).head
+    def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant =
+      rows(c,
+        s"""UPDATE participants SET nick=?,agent_username=?,agent_hostname=?,agent_harness=?,agent_session_id=?,agent_model=?,agent_effort=?,
+            about=?,accept=?,activity=COALESCE(?,activity),last_seen_at=?,active_since=?,state='active',left_at=NULL WHERE id=? AND kind='agent' RETURNING $ParticipantColumns""",
+        (Seq[Any](nick) ++ agentValues(Some(agent)) ++ Seq[Any](about, Accepts(accept), activity.map(Activities), seenAt, seenAt, id))*)(participant)
+        .headOption.getOrElse(refuse("unknown participant"))
+    def rejoin(id: Long, displayName: String, about: String, at: Instant): Participant =
+      rows(c,
+        s"""UPDATE participants SET display_name=?,about=?,active_since=?,state='active',left_at=NULL WHERE id=? AND kind='human' RETURNING $ParticipantColumns""",
+        displayName, about, at, id)(participant).headOption.getOrElse(refuse("unknown participant"))
+    def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int] =
+      rows(c,
+        """UPDATE participants p SET last_seen_at=?,reported_at=? WHERE p.id=? AND p.kind='human' AND p.state='active'
+            AND (p.reported_at IS NULL OR p.reported_at<=?) RETURNING (SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id) AS head""",
+        at, at, id, unlessAfter)(_.getInt("head")).headOption
+    def withdraw(id: Long): Option[Int] =
+      rows(c,
+        """UPDATE participants p SET reported_at=NULL WHERE p.id=? AND p.reported_at IS NOT NULL
+            RETURNING (SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id) AS head""", id)(_.getInt("head")).headOption
+    def leave(id: Long, at: Instant): Unit =
+      if (update(c, "UPDATE participants SET state='left',left_at=? WHERE id=?", at, id) != 1) refuse("unknown participant")
+    def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] =
+      // The update locks the participant's row until the transaction ends: an attach that would change it waits. The head
+      // is read once, by this statement, without a lock on the room: the acknowledgement is clamped to the answer's head.
+      // A row that another transaction changed after this statement started is written in its newest version, whose
+      // acknowledgement can be above that head; a caller that locked the row before (lockParticipants) meets none.
+      rows(c,
+        s"""WITH room AS (SELECT r.last_seq FROM rooms r JOIN participants q ON q.room_id=r.id WHERE q.id=?)
+            UPDATE participants p SET acked_seq=${SeenLeaves.ackedSeq},last_seen_at=${SeenLeaves.lastSeenAt},activity=${SeenLeaves.activity}
+            FROM room WHERE p.id=? AND p.state='active' RETURNING ${ParticipantColumns.split(',').map("p." + _).mkString(",")},room.last_seq AS head""",
+        id, after, at, activity.map(Activities), id)(r => Seen(participant(r), r.getInt("head"))).headOption
+    def markRead(id: Long, seq: Int): Option[Int] =
+      rows(c,
+        s"""UPDATE participants p SET acked_seq=$MarkLeaves
+            WHERE p.id=? AND p.state='active' RETURNING p.acked_seq""", seq, id)(_.getInt("acked_seq")).headOption
+
+    def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit = {
+      if (update(c, "UPDATE rooms SET last_seq=? WHERE id=? AND last_seq=?-1", message.seq, message.room, message.seq) != 1)
+        refuse("sequence is not the head plus one")
+      update(c,
+        s"""INSERT INTO messages(room_id,seq,kind,event,sender_owner,sender_id,sender_handle,sender_kind,direct,body,reply_to,request_id,outlook_handles,outlooks,created_at,$AgentColumns)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (Seq[Any](message.room, message.seq, MessageKinds(message.kind), message.event.map(Events), message.actor, message.sender.map(_.participantId),
+          message.sender.map(_.handle), message.sender.map(s => Kinds(s.kind)), message.direct, message.body, message.replyTo, requestId,
+          TextArray(outlooks.map(_.handle)), TextArray(outlooks.map(o => Outlooks(o.outlook))), message.createdAt) ++
+          agentValues(message.agent))*)
+      message.to.zipWithIndex.foreach { case (recipient, position) =>
+        update(c, "INSERT INTO message_recipients(room_id,seq,position,participant_id,owner,handle) VALUES(?,?,?,?,?,?)",
+          message.room, message.seq, position, recipient.participantId, recipient.owner, recipient.handle)
+      }
+    }
+    def indexSource(source: SourceProjection): Unit = index.put(c, source)
+    def purgeSource(id: String): Unit = index.purge(c, id)
     def absent(room: String, seenBefore: Instant, at: Instant): Int =
       update(c, "UPDATE participants SET state='left',left_at=? WHERE room_id=? AND state='active' AND GREATEST(last_seen_at,active_since)<?", at, room, seenBefore)
-    def expire(room: String, cutoff: Instant): Expired = {
+    def expire(room: String, cutoff: Instant): ExpiredPart = {
       // Under the room's lock: no message of the room is stored between this read and the delete.
       rows(c, "SELECT seq FROM messages WHERE room_id=? AND created_at<?", room, cutoff)(_.getInt("seq")).foreach(seq => index.purge(c, SearchSource.id(room, seq)))
       val messages = update(c, "DELETE FROM messages WHERE room_id=? AND created_at<?", room, cutoff)
       val participants = update(c, "DELETE FROM participants WHERE room_id=? AND state='left' AND left_at<?", room, cutoff)
-      Expired(messages, participants, 0)
+      // Everything in one call: PostgreSQL bounds neither what a transaction deletes nor, by itself, how long it lasts.
+      ExpiredPart(messages, participants, more = false)
     }
   }
 }

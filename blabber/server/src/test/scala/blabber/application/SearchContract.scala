@@ -1,7 +1,7 @@
 package blabber.application
 
 import blabber.domain.*
-import blabber.storage.{ChatStore, ChatTransaction}
+import blabber.storage.{ChatReads, ChatStore, ChatTransaction, Pending, PullRule, SessionPull}
 import blabber.support.*
 import blabber.support.Fixtures.*
 import blabber.support.SearchScenario.*
@@ -185,6 +185,8 @@ trait SearchContract { self: ContractBase =>
         val result = work(transaction)
         if (failing.get) throw new IllegalStateException("synthetic commit failure, rolled back") else result
       }
+      def read[A](work: ChatReads => A): IO[A] = transaction(work)
+      def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)
     }
     for {
       rolling <- World.create(store, limits)

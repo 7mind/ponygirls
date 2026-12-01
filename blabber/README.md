@@ -629,6 +629,34 @@ replica), like the pull signals.
   head without locking the room; that row lock fences a concurrent attach and makes a concurrent archive wait for it.
   It then reads, in one statement, the messages up to that head that its row accepts, their recipients and the count. History, roster and the room list are each one statement that also decides
   membership. What commits meanwhile is either all in a read or not.
+- **The store behind a port.** The service, the routes and the live hub know the chat store as `ChatStore` only
+  (`server/src/main/scala/blabber/storage/ChatStore.scala`), whose sentences name guarantees and no mechanism: a unit of
+  work that may write (`transaction`), one that only reads (`read`, over a view without a write: history, the roster,
+  the room list, the live hints' reads, a search page and the reads of a retention pass and of the projection at start
+  run in it); exclusion as its effect (of two units that take one room, or name one participant, one takes effect
+  after the other); acknowledgements (a pull's, a read mark, a person's report), each a write of its own unit that
+  every later unit reads; `expire`, which a store may answer in parts. A pull is an operation of the port of its own
+  (`pull`), not a unit of work whose work the store cannot see: its rule (whose pull it is, the judgement of the
+  caller before anything is decided, what is acknowledged, what is delivered) is written once (`PullRule`,
+  `Acknowledgement`) and every store calls it. The port lets a store read the answer in one state and write the
+  acknowledgement in a later one, together with those of other pulls; a pull answers only when its acknowledgement is
+  recorded, so every later unit reads it. PostgreSQL and the in-memory store run a pull as one unit of work.
+  PostgreSQL keeps each sentence by the transactions, row locks and statements of "Order" above, unchanged. A store's
+  own failures have four classes
+  (`ponygirls.storage.StorageFailureClass`), none of which PostgreSQL raises:
+
+  | Class | What is left of the unit | A route | Retention | A person's report, the live hints' reads |
+  |---|---|---|---|---|
+  | `conflict-with-writer` | nothing | `503 unavailable`, `Retry-After: 1`, "the store was written by another process first; retry"; no failure line; a refused post is not counted by the limiter | the unit is made again at once, at most 3 times; then the room is left to the next pass (`sweep left rooms=N code=…`) | made again at once, at most 3 times; a report still refused is dropped and the socket stays open (the next ping reports again); a read still refused closes the socket with 1013 |
+  | `unit-too-long`, `unit-too-large` | nothing | an outage's `503` (`Retry-After: 5`) and `blabber failure route=… error=<code>`; a refused post is not counted | the room is left to the next pass, the others are swept | the socket closes with 1013, `blabber live failure step=… error=<code>` |
+  | `outcome-unknown`, and every failure without a class | the whole unit or nothing | an outage's `503` and the failure line; a post stays counted once, and the same request id sent again is stored or replayed | the pass ends (`sweep failed error=…`); the next pass goes on | as above |
+
+  No request changes more than its own bounds (an archive ends at most `participantsPerRoom` participants, a post
+  writes one message and its recipients), so only retention can exceed a store's bound on a unit, and `expire` then
+  proceeds in parts. At start the projection makes a unit again that the store refused for another writer, at most 3
+  times; a store that goes on refusing, and any other failure of the store, ends the process with one line naming the
+  stage and the code. An acknowledgement that the unit makes without naming its participant first (the end of a
+  person's report) can use a head of the room that is older than the participant it writes, never a higher one.
 - **Signals and the commit listener.** After a commit that stored a message or ended a participant the room's waiting
   pulls are woken (process-local, one replica). After every commit that changed a room (a message, the roster, a
   presence report, the topic, an archive) the service tells its `CommitListener` the room and its head, through which
@@ -865,6 +893,13 @@ nothing again; no answer depends on a hidden message; a change waits for no room
 visibility cases (`LiveContract`) run against both stores, with a stand-in for the account system's standing; the
 socket's protocol (`LiveSuite`) behind the Ember listener with real sessions, with a WebSocket client that answers
 nothing by itself. Time is injected (`ManualTime`): no case waits for a limit, a presence window or a retention period.
+What the port says of a pull is `ChatPullContract`, through the port alone on three stores: the in-memory store,
+PostgreSQL, and `BatchingPullStore` (test sources), which over the in-memory store does what the port allows and
+neither of the two does: it reads a pull's answer in one state and writes the acknowledgements that wait in one unit
+of work later, each pull answering when that unit has ended. The suites named `Batching…` are that third leg: the
+behavioural contract, the store's contracts, the contracts of a failing store, and the route, account and live suites
+run on it unchanged, which shows that no caller of a pull relies on more than the port says; `BatchingPullSuite` holds
+its steps back to place a post, a detach or a returning session between a pull's answer and its acknowledgement.
 The script gates the JUnit XML with `scripts/junit-gate.py` and prints the counts of the whole run, of the suites on
 PostgreSQL (class names containing `Postgres`) and of the others. Without the script's database environment the
 PostgreSQL suites fail; they never skip.

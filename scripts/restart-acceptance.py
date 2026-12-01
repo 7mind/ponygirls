@@ -4,7 +4,7 @@ by restart-acceptance.sh, whose header has the invocation, the pass rules and th
 one PostgreSQL cluster this run creates under its own short temporary root; loopback ports it allocated; every process it
 starts is stopped by PID on exit and the root is removed."""
 import ast, base64, contextlib, datetime, hashlib, http.client, http.server, json, os, pwd, random, re, secrets, select, shutil, signal, socket, subprocess, sys
-import io, tempfile, threading, time, uuid
+import io, tempfile, threading, time, traceback, uuid
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -171,7 +171,7 @@ class Refused(Exception):
 
 class NoFreePort(Exception):
     """The port choice found no number to hand out: the harness's own failure, which says nothing about a case. It is not
-    among the errors main turns into a case's INVALID: it ends the run (after the cleanup)."""
+    among the errors main turns into a case's INVALID: it ends the run without a verdict (after the cleanup; harness_end)."""
 
 
 # ---------------------------------------------------------------- ownership
@@ -201,17 +201,24 @@ def clean_env(**extra):
 
 
 # The port choice asks the kernel for at most this many numbers. The kernel's own choice is passed over only when a process
-# listens on that number on another address than 127.0.0.1, which is rare per choice: the kernel draws from thousands.
+# listens on that number on another address than 127.0.0.1 or when this run was handed the number before; both are rare per
+# choice: the kernel draws from thousands.
 PORT_CANDIDATES = 16
+# The numbers the port choice has handed out in this process, that is in this run: each at most once. A number looks free to
+# the kernel and to the scan until its listener is up and whenever that listener is down: for the services of a trio before
+# they bind, for PostgreSQL while a case keeps the cluster stopped.
+HANDED_OUT = set()
 
 
 def free_port(candidates=None):
-    """A loopback port number for a listener of this run (PostgreSQL, a service, case 5's own): the kernel finds it free on
-    127.0.0.1 and, by the interlock's own scan (`listeners`), no process listens on it on any address. The kernel's choice
-    alone is not enough: it also gives out a number on which another process listens on [::1] or another address, and the
-    interlock (`holds_listener`) then refuses every request to the service that got it. `candidates`: the numbers to ask
-    the kernel for in turn, 0 = its own choice; default: its own choice PORT_CANDIDATES times (the self-check names them).
-    None of them can be handed out: NoFreePort."""
+    """A loopback port number for a listener of this run (PostgreSQL, the stub model server, a service, case 5's own): the
+    kernel finds it free on 127.0.0.1, by the interlock's own scan (`listeners`) no process listens on it on any address, and
+    this run was not handed it before (HANDED_OUT). The kernel's choice alone is not enough: it also gives out a number on
+    which another process listens on [::1] or another address, and the interlock (`holds_listener`) then refuses every
+    request to the service that got it; and it gives a number out again while nothing listens on it (to the next service of
+    a trio; PostgreSQL's while the cluster is stopped). `candidates`: the numbers to ask the kernel for in turn, 0 = its own
+    choice; default: its own choice PORT_CANDIDATES times (the self-check names them). None of them can be handed out:
+    NoFreePort."""
     rejected = []
     for requested in (0,) * PORT_CANDIDATES if candidates is None else candidates:
         with socket.socket() as probe:
@@ -221,11 +228,15 @@ def free_port(candidates=None):
                 rejected.append(f'bind {requested}: {error.strerror}')
                 continue
             port = probe.getsockname()[1]
-            if not listeners(port):
+            if port in HANDED_OUT:
+                rejected.append(f'{port} was handed out before')
+            elif listeners(port):
+                rejected.append(f'{port} has a listener')
+            else:
+                HANDED_OUT.add(port)
                 return port
-            rejected.append(f'{port} has a listener')
-    raise NoFreePort(f'harness error, not a verdict: none of {len(rejected)} candidate port numbers is free on 127.0.0.1 and without a listener on any address '
-                     f'({"; ".join(rejected)})')
+    raise NoFreePort(f'harness error, not a verdict: none of {len(rejected)} candidate port numbers is free on 127.0.0.1, without a listener on any address and '
+                     f'not handed out before in this run ({"; ".join(rejected)})')
 
 
 def closed(port):
@@ -1092,20 +1103,24 @@ class Run:
         self.start_stub()
 
     def start_stub(self):
-        """Chronicle's stub models: the STUB server of chronicle/scripts/upload-bounds.py (read from the tree, not executed)."""
+        """Chronicle's stub models: the STUB server of chronicle/scripts/upload-bounds.py (read from the tree, not executed), on a
+        number of the port choice like every service of the run (the STUB's fifth argument; without it the STUB asks the kernel)."""
         tree = ast.parse((REPO / 'chronicle/scripts/upload-bounds.py').read_text())
         code = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign) and any(getattr(t, 'id', None) == 'STUB' for t in node.targets))
         stub = self.root.path / 'stub'
         stub.mkdir(mode=0o700)
         (stub / 'delay').write_text('0')
         (stub / 'shape').write_text('default')
-        self.stub = spawn([sys.executable, '-c', code, str(DIMENSIONS), str(stub / 'delay'), str(stub / 'port'), str(stub / 'shape')],
+        port = free_port()
+        self.stub = spawn([sys.executable, '-c', code, str(DIMENSIONS), str(stub / 'delay'), str(stub / 'port'), str(stub / 'shape'), str(port)],
                           stdin=subprocess.DEVNULL)
         deadline = now() + 30
         while not (stub / 'port').exists() or not (stub / 'port').read_text():
-            assert self.stub.poll() is None and now() < deadline, 'stub model server start'
+            assert self.stub.poll() is None and now() < deadline, f'stub model server start on port {port}: ' + (
+                'no port file within 30 s' if self.stub.poll() is None else f'it exited with status {self.stub.returncode} (its own error is on stderr)')
             time.sleep(0.1)
         self.stub_port = int((stub / 'port').read_text())
+        assert self.stub_port == port, f'the stub model server listens on {self.stub_port}, not on the number it was given ({port})'
         owned_listener(self.stub_port, self.stub.pid)
         note(f'stub models on port {self.stub_port}')
 
@@ -2342,7 +2357,8 @@ def enforcement_checks(m):
     detail)]. Case 4: elapsed time through the decoded outcome, compared unrounded; malformed replies are `other`
     outcomes. Case 6: samples carry their timing, coverage gaps are found. The calibration: only the registered file. Rev 5
     and 5.1: FULL refused by the shell entry point (whatever the environment) and by reparse; reparse by the stored
-    revision; case 3b at 45 s, its eligibility, hold classes, verdicts, completion from readiness, failed-before rule."""
+    revision; case 3b at 45 s, its eligibility, hold classes, verdicts, completion from readiness, failed-before rule.
+    Through main() with doubles (main_with): the end without a verdict (harness_end) and the claim order variable."""
     results = []
 
     def scenario(label, check):
@@ -2531,6 +2547,95 @@ def enforcement_checks(m):
         return result.returncode == 2, dict(exit=result.returncode, stderr=result.stderr.strip()[-200:])
     scenario(f'rev 5.1: the shell entry point refuses FULL with the usage error (exit 2) also with {SUPPLEMENT_3B_DOWN_VARIABLE}=not-a-number (no '
              'environment value is converted before the arguments are validated)', shell_full_supplement)
+
+    def main_with(argv, environment, cases, **doubles):
+        """m.main(argv) without services: `cases` are CASES's entries and `doubles` replace attributes of `m`; the packages are empty files in a
+        scratch directory, RESTART_ACC_OUT is a new directory there and no other RESTART_ACC_* variable is set than `environment`'s. (exit code,
+        stdout, stderr, report.json or None); the module, the environment and the signal handlers are restored."""
+        scratch = Path(tempfile.mkdtemp(prefix='restart-acc-main.', dir=SHORT_TMP))
+        saved = dict(doubles={name: getattr(m, name) for name in doubles}, CASES=dict(m.CASES), environ=dict(os.environ),
+                     handlers={n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)})
+        try:
+            for name in SERVICES:
+                (scratch / 'pkg' / name / 'bin').mkdir(parents=True)
+                (scratch / 'pkg' / name / 'bin' / f'{name}-server').write_text('')
+            for key in [k for k in os.environ if k.startswith('RESTART_ACC_')]:
+                del os.environ[key]
+            os.environ.update({f'RESTART_ACC_{name.upper()}': str(scratch / 'pkg' / name) for name in SERVICES}, RESTART_ACC_OUT=str(scratch / 'out'), **environment)
+            for name, double in doubles.items():
+                setattr(m, name, double)
+            m.CASES.clear()
+            m.CASES.update(cases)
+            printed, errors = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(errors):
+                code = m.main(argv)
+            report = scratch / 'out' / 'report.json'
+            return code, printed.getvalue(), errors.getvalue(), json.loads(report.read_text()) if report.exists() else None
+        finally:
+            for name, real in saved['doubles'].items():
+                setattr(m, name, real)
+            m.CASES.clear()
+            m.CASES.update(saved['CASES'])
+            os.environ.clear()
+            os.environ.update(saved['environ'])
+            shutil.rmtree(scratch)
+            for n, handler in saved['handlers'].items():  # last: main leaves the signals ignored, so a stop does not interrupt the lines above
+                signal.signal(n, handler)
+
+    def harness_ends():
+        """main() with doubles of Run (no cluster, no process) and of the cases 1 and 2b, both PASS unless told: Run(), its setup, a case or the
+        cleanup (after printing a line) raises the error given for it; a case given something else has that in its result (what json cannot
+        write). Where a harness error ends the run without a verdict, and where it is one case's INVALID."""
+        import types
+
+        def ended(start=None, setup=None, cleanup=None, **cases):
+            class EndingRun:
+                def __init__(self, set_name, out, packages, calibration):
+                    if start is not None:
+                        raise start
+                    self.t0, self.root, self.claim_order = m.now(), types.SimpleNamespace(path=out / 'root'), None
+
+                def setup(self):
+                    if setup is not None:
+                        raise setup
+
+                def cleanup(self):
+                    m.note('cleanup (self-check double)')
+                    if cleanup is not None:
+                        raise cleanup
+
+            def case(ident):
+                def judged(run):
+                    given = cases.get(f'case{ident}')
+                    if isinstance(given, Exception):
+                        raise given
+                    return dict(case=ident, verdict='PASS', measurements=given)
+                return judged
+            code, printed, errors, report = main_with(['POOL', '1', '2b'], {}, {'1': case('1'), '2b': case('2b')}, Run=EndingRun)
+            lines = printed.splitlines()
+            last = decoded(lines[-1])  # the final line: after the cleanup's
+            error = dig(last, 'harnessError')  # an error text that is not this self-check's: its class only
+            return dict(exit=code, ended=dig(last, 'ended'), harnessError=error if error is None or 'self-check' in error else error.split(':')[0],
+                        judgedBefore=dig(last, 'judgedBefore'), verdicts=dig(last, 'verdicts'), traceback='Traceback' in errors,
+                        cleanups=lines.count('# cleanup (self-check double)'), report=dig(report, 'verdicts'))
+
+        def end(error, before, traced, cleanups=1):
+            return dict(exit=4, ended='without a verdict', harnessError=error, judgedBefore=before, verdicts=None, traceback=traced, cleanups=cleanups, report=None)
+        none, one, both, invalid = {}, {'1': 'PASS'}, {'1': 'PASS', '2b': 'PASS'}, {'1': 'INVALID', '2b': 'PASS'}
+        number, refused = (lambda: m.NoFreePort('self-check: no number')), (lambda: m.Refused('self-check: refused'))  # a new error each time
+        got = dict(runStart=ended(start=number()), setup=ended(setup=refused()), case=ended(case2b=number()),
+                   caseOtherClass=ended(case2b=RuntimeError('self-check: uncovered')), cleanup=ended(cleanup=OSError('self-check: cleanup')),
+                   cleanupAfterCase=ended(case2b=number(), cleanup=refused()), report=ended(case2b=object()), caseInvalid=ended(case1=refused()))
+        return m.HARNESS_EXIT == 4 and got == dict(
+            runStart=end('NoFreePort: self-check: no number', none, False, cleanups=0), setup=end('Refused: self-check: refused', none, False),
+            case=end('NoFreePort: self-check: no number', one, False), caseOtherClass=end('RuntimeError: self-check: uncovered', one, True),
+            cleanup=end('OSError: self-check: cleanup', both, True), cleanupAfterCase=end('Refused: self-check: refused', one, True), report=end('TypeError', both, True),
+            caseInvalid=dict(exit=3, ended=None, harnessError=None, judgedBefore=None, verdicts=invalid, traceback=False, cleanups=1, report=invalid)), got
+    scenario('a harness error that is no case\'s INVALID ends the run without a verdict: one final line naming it after the cleanup, no report.json, exit 4 '
+             '(not 1: that is a case\'s FAIL). NoFreePort from Run() (no run to clean up) and from the second case after a PASS, Refused from the setup: no '
+             'traceback; with one: a class the INVALID does not name, an error of the cleanup (also a Refused, raised while a NoFreePort ends the run), a '
+             'result json cannot write. A Refused inside the first case stays that case\'s INVALID and the second case runs (exit 3)', harness_ends)
+
     def claim_order_entry():
         """main() with the doubles of Run (no cluster, no stub, no password hash), Service (records the serialized configuration it is
         given instead of starting a process) and started_trio (a Trio only: the real Trio, chronicle_config, Cohort/M1Cohort constructors);
@@ -2586,36 +2691,11 @@ def enforcement_checks(m):
         def drive(mode):
             """(exit code, first '#' line, report.json, {label: serialized Chronicle configuration}) of main(POOL ...) with the variable `mode` (None = unset)."""
             captured.clear()
-            scratch = Path(tempfile.mkdtemp(prefix='restart-acc-claim-order.', dir=SHORT_TMP))
-            saved = dict(Run=m.Run, Service=m.Service, started_trio=m.started_trio, CASES=dict(m.CASES), environ=dict(os.environ),
-                         handlers={n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)})
-            try:
-                for name in SERVICES:
-                    (scratch / 'pkg' / name / 'bin').mkdir(parents=True)
-                    (scratch / 'pkg' / name / 'bin' / f'{name}-server').write_text('')
-                for key in [k for k in os.environ if k.startswith('RESTART_ACC_')]:
-                    del os.environ[key]
-                os.environ.update({f'RESTART_ACC_{name.upper()}': str(scratch / 'pkg' / name) for name in SERVICES}, RESTART_ACC_OUT=str(scratch / 'out'))
-                if mode is not None:
-                    os.environ[m.CLAIM_ORDER_VARIABLE] = mode
-                m.Run, m.Service, m.started_trio = FakeRun, FakeService, lambda run, case, label, **options: (m.Trio(run, label, **options), None)
-                m.CASES.clear()
-                m.CASES.update(cases())
-                printed = io.StringIO()
-                with contextlib.redirect_stdout(printed):
-                    code = m.main(['POOL', '1', '2b', '3a', '3b', '3'])
-                report = json.loads((scratch / 'out' / 'report.json').read_text()) if (scratch / 'out' / 'report.json').exists() else None
-                header = next((line for line in printed.getvalue().splitlines() if line.startswith('# restart acceptance')), None)
-                return code, header, report, dict(captured)
-            finally:
-                m.Run, m.Service, m.started_trio = saved['Run'], saved['Service'], saved['started_trio']
-                m.CASES.clear()
-                m.CASES.update(saved['CASES'])
-                os.environ.clear()
-                os.environ.update(saved['environ'])
-                for n, handler in saved['handlers'].items():
-                    signal.signal(n, handler)
-                shutil.rmtree(scratch)
+            code, printed, errors, report = main_with(['POOL', '1', '2b', '3a', '3b', '3'], {} if mode is None else {m.CLAIM_ORDER_VARIABLE: mode}, cases(), Run=FakeRun,
+                                                      Service=FakeService, started_trio=lambda run, case, label, **options: (m.Trio(run, label, **options), None))
+            assert code != m.HARNESS_EXIT, f'main() ended without a verdict: {printed.splitlines()[-1]} {errors.splitlines()[-4:]}'  # an error of the doubles: named here
+            header = next((line for line in printed.splitlines() if line.startswith('# restart acceptance')), None)
+            return code, header, report, dict(captured)
 
         def indexing_of(serialized):
             return json.dumps(json.loads(serialized)['indexing'])
@@ -2778,10 +2858,21 @@ def enforcement_checks(m):
 
 def self_check():
     """The interlocks refuse what this run does not own, the port choice hands out no number on which another process
-    listens (on any address), PostgreSQL tools get no inherited override, the set table is rule set r7's, r7's enforcement
-    holds (enforcement_checks), and the line patterns take the spec's formats and nothing near them. No packages, no
-    cluster, loopback stubs only; seconds."""
-    failures = []
+    listens (on any address) and none twice, also to the stub model server, PostgreSQL tools get no inherited override, the
+    set table is rule set r7's, r7's enforcement holds and a harness error that is no case's ends the run without a verdict
+    (enforcement_checks), and the line patterns take the spec's formats and nothing near them. No packages, no cluster,
+    loopback stubs only; seconds."""
+    failures, stops = [], (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+    def stopped(signum, frame):
+        """TERM, INT or HUP ends the self-check as it ends a run: through the cleanups below, which stop the processes it started (the
+        stub model server has no end of its own) and remove its directories. Once: a second signal must not interrupt them, and
+        `timeout` signals its child and then the child's group."""
+        for each in stops:
+            signal.signal(each, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+    for signum in stops:
+        signal.signal(signum, stopped)
 
     def refused(label, action):
         try:
@@ -2793,6 +2884,8 @@ def self_check():
         print(f'not ok - accepted: {label}', flush=True)
 
     root, other, foreign, listener, loopback6 = Root(), Root(), Path(tempfile.mkdtemp(prefix='restart-acc-foreign.', dir=SHORT_TMP)), None, None
+    stubbed = object.__new__(Run)  # start_stub alone: no cluster
+    stubbed.stub = stubbed.stub_port = None
     try:
         refused('a directory outside this run\'s root', lambda: root.owned(foreign))
         refused('another run\'s root', lambda: root.owned(other.path / 'pg/data'))
@@ -2829,6 +2922,7 @@ def self_check():
         # The port choice (owner decision Q264). Another process listens on a number on [::1] only: the kernel still gives the
         # number out for 127.0.0.1, and the interlock refuses whoever listens there. So the choice must pass the number over.
         number = free_port()
+        HANDED_OUT.discard(number)  # taken back: below, the choice must pass the number over for its listener alone, not as one it handed out
         loopback6 = spawn([sys.executable, '-c', 'import socket,sys,time\ns=socket.socket(socket.AF_INET6);s.bind(("::1",int(sys.argv[1])));s.listen();'
                            'print(s.getsockname()[1],flush=True);time.sleep(60)', str(number)], stdout=subprocess.PIPE, text=True)
         assert loopback6.stdout.readline().strip() == str(number), 'the self-check\'s other process listens on [::1] on the number it was given'
@@ -2846,12 +2940,47 @@ def self_check():
         try:
             exhausted = False, f'handed out {free_port(candidates=(number, number))}'
         except NoFreePort as error:
-            exhausted = True, str(error)
+            exhausted = str(error).count(f'{number} has a listener') == 2, str(error)
         print(f'{"ok" if exhausted[0] else "not ok"} - port choice: with no other candidate than that number it ends in NoFreePort, not in a port '
               f'({exhausted[1]})', flush=True)
         if not exhausted[0]:
             failures.append('port choice: no candidate left')
-        stop_group(loopback6, KILL_WAIT_S)
+        # A number is handed out at most once in a run. While nothing listens on a number handed out (not yet, or its listener is
+        # down), the kernel offers it again and the scan finds no listener: two services of a trio could get the same number.
+        again = free_port(candidates=(chosen,) + (0,) * PORT_CANDIDATES)
+        try:
+            only = False, f'handed out {free_port(candidates=(chosen, chosen))}'
+        except NoFreePort as error:
+            only = str(error).count(f'{chosen} was handed out before') == 2, str(error)
+        once = again != chosen and only[0]
+        print(f'{"ok" if once else "not ok"} - port choice: a number is handed out at most once in a run (candidates: {chosen}, handed out before and '
+              f'without a listener, then the kernel\'s choices; handed out: {again}; with no other candidate than {chosen}: {only[1]})', flush=True)
+        if not once:
+            failures.append('port choice: a number handed out twice')
+        # The stub model server is a service this run starts: its number comes from the port choice too. Left to the stub, the kernel's
+        # choice can be a number on which another process listens on another address, and the run ends in its setup (Refused).
+        handed, real_choice, module = [], free_port, sys.modules[__name__]
+
+        def choosing():
+            handed.append(real_choice(candidates=(number,) + (0,) * PORT_CANDIDATES))
+            return handed[-1]
+        stubbed.root, module.free_port = root, choosing
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                stubbed.start_stub()
+            fault = ''
+        except (AssertionError, Refused) as error:
+            fault = f'; {type(error).__name__}: {error}'
+        finally:
+            module.free_port = real_choice
+        own = not fault and handed == [stubbed.stub_port] and stubbed.stub_port != number and holds_listener(stubbed.stub_port, stubbed.stub.pid)
+        print(f'{"ok" if own else "not ok"} - port choice: the stub model server listens on the number the port choice handed out for it, not on one of '
+              f'its own choice (candidates: {number}, then the kernel\'s choices; handed out: {handed}; the stub listens on: {stubbed.stub_port}{fault})', flush=True)
+        if not own:
+            failures.append('port choice: the stub model server')
+        for process in (stubbed.stub, loopback6):
+            if process is not None:
+                stop_group(process, KILL_WAIT_S)
         os.environ.update(PGHOSTADDR='192.0.2.1', PGSERVICE='elsewhere', PONYGIRLS_PASSWORD_FILE='/elsewhere')
         leaked = sorted(k for k in clean_env() if k.startswith(('PG', 'PONYGIRLS_')))
         print(f'{"not ok" if leaked else "ok"} - PostgreSQL tools and the provider get no PG*/PONYGIRLS_* override: {leaked}', flush=True)
@@ -2868,12 +2997,15 @@ def self_check():
         if not unsignalled:
             failures.append('forced stop without identity')
     finally:
-        for process in (listener, loopback6):
+        signal.pthread_sigmask(signal.SIG_BLOCK, stops)  # a stop that comes during this cleanup waits for its end
+        for process in (listener, loopback6, stubbed.stub):
             if process is not None:
                 stop_group(process, KILL_WAIT_S)
         shutil.rmtree(foreign)
         other.remove()
+        (root.path / MARKER).write_text(root.nonce + '\n')  # a stop may have come while the marker was another's (the row above)
         root.remove()
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, stops)
     small = ('1', '2b', '2', '5', '6', '4', '3a', '3b')
     for label, held in ((f'rule set {RULE_SET} = r7', RULE_SET == 'r7'),
                         (f'sets {SETS} = the set table\'s {tuple(CASES_OF)} (no FULL: rev 4)', SETS == tuple(CASES_OF) == ('SMALL', 'POOL')),
@@ -3098,6 +3230,23 @@ def terminated(signum, frame):
     raise SystemExit(128 + signum)
 
 
+# The exit status of a run that ended without a verdict, by the harness's own failure. Not 1: that is a case's FAIL.
+HARNESS_EXIT = 4
+
+
+def harness_end(set_name, results, error, seconds):
+    """A harness error that is no case's INVALID ended the run: its own start (the root, the cluster, the stub model server), a
+    port choice without a number, an error class a case's INVALID does not name, the cleanup or the writing of the report.
+    The run has no verdict; the cases judged before the end are named, not reported. One final line and HARNESS_EXIT (main
+    comes here after the cleanup). NoFreePort and Refused say everything in their message; any other error, and one raised
+    while another was being handled (the cleanup after a failure), first prints its traceback."""
+    if not isinstance(error, (NoFreePort, Refused)) or error.__context__ is not None:
+        traceback.print_exception(error)
+    print(json.dumps(dict(set=set_name, wallSeconds=round(seconds, 1), ended='without a verdict', harnessError=f'{type(error).__name__}: {str(error)[:2000]}',
+                          judgedBefore={r['case']: r['verdict'] for r in results})), flush=True)
+    return HARNESS_EXIT
+
+
 def refused_arguments(argv):
     """A run's arguments that name no live set (e.g. the retired FULL) or an unknown case: the usage printed, True."""
     if argv and argv[0] in SETS and all(case in CASES for case in argv[1:]):
@@ -3150,34 +3299,42 @@ def main(argv):
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, terminated)
-    started_at, results, run = datetime.datetime.now(datetime.UTC).isoformat(timespec='seconds'), [], None
+    started_at, results, run, began = datetime.datetime.now(datetime.UTC).isoformat(timespec='seconds'), [], None, now()
     try:
-        run = Run(set_name, out, packages, calibration)
-        run.calibration_source, run.supplement_3b_down = calibration_source, supplement_3b_down
-        run.claim_order = claim_order
-        note(f'restart acceptance, rule set {RULE_SET} rev {RULE_REVISION}, set {set_name}, cases {" ".join(selected)}, packages {json.dumps({k: str(v) for k, v in packages.items()})}, root {run.root.path}'
-             + (f', calibration {json.dumps(calibration_source)}' if calibration_source else '')
-             + f', chronicle indexing.claimOrder {claim_order or CLAIM_ORDER_UNSET}')
+        try:
+            run = Run(set_name, out, packages, calibration)
+            run.calibration_source, run.supplement_3b_down = calibration_source, supplement_3b_down
+            run.claim_order = claim_order
+            note(f'restart acceptance, rule set {RULE_SET} rev {RULE_REVISION}, set {set_name}, cases {" ".join(selected)}, packages {json.dumps({k: str(v) for k, v in packages.items()})}, root {run.root.path}'
+                 + (f', calibration {json.dumps(calibration_source)}' if calibration_source else '')
+                 + f', chronicle indexing.claimOrder {claim_order or CLAIM_ORDER_UNSET}')
+            if supplement_3b_down:
+                note(f'SUPPLEMENTARY run (not counted): case 3b keeps PostgreSQL down {supplement_3b_down} s')
+            run.setup()
+            for ident in selected:
+                try:
+                    results.append(CASES[ident](run))
+                except (AssertionError, Refused, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:  # not NoFreePort: it ends the run
+                    print(f'case {ident}: INVALID (harness: {type(error).__name__}: {str(error)[:1000]})', flush=True)
+                    results.append(dict(case=ident, verdict='INVALID', harnessError=f'{type(error).__name__}: {str(error)[:2000]}'))
+        finally:
+            for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(signum, signal.SIG_IGN)
+            if run is not None:
+                run.cleanup()
+        verdicts = {r['case']: r['verdict'] for r in results}
+        summary = dict(set=set_name, ruleSet=RULE_SET, ruleRevision=RULE_REVISION, calibration=calibration_source, startedAt=started_at, wallSeconds=round(now() - run.t0, 1), verdicts=verdicts, cases=results)
         if supplement_3b_down:
-            note(f'SUPPLEMENTARY run (not counted): case 3b keeps PostgreSQL down {supplement_3b_down} s')
-        run.setup()
-        for ident in selected:
-            try:
-                results.append(CASES[ident](run))
-            except (AssertionError, Refused, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:  # not NoFreePort: it ends the run
-                print(f'case {ident}: INVALID (harness: {type(error).__name__}: {str(error)[:1000]})', flush=True)
-                results.append(dict(case=ident, verdict='INVALID', harnessError=f'{type(error).__name__}: {str(error)[:2000]}'))
-    finally:
-        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(signum, signal.SIG_IGN)
-        if run is not None:
-            run.cleanup()
-    verdicts = {r['case']: r['verdict'] for r in results}
-    summary = dict(set=set_name, ruleSet=RULE_SET, ruleRevision=RULE_REVISION, calibration=calibration_source, startedAt=started_at, wallSeconds=round(now() - run.t0, 1), verdicts=verdicts, cases=results)
-    if supplement_3b_down:
-        summary['supplementary'] = dict(case3bDownSeconds=supplement_3b_down, counted=False)
-    summary['chronicleClaimOrder'] = claim_order or CLAIM_ORDER_UNSET
-    (out / 'report.json').write_text(json.dumps(summary, indent=1))
+            summary['supplementary'] = dict(case3bDownSeconds=supplement_3b_down, counted=False)
+        summary['chronicleClaimOrder'] = claim_order or CLAIM_ORDER_UNSET
+        unfinished = out / 'report.json.unfinished'  # report.json is there whole or not at all
+        try:
+            unfinished.write_text(json.dumps(summary, indent=1))
+            unfinished.replace(out / 'report.json')
+        finally:
+            unfinished.unlink(missing_ok=True)
+    except Exception as error:  # no case's INVALID (the run's own start, NoFreePort, another error class, the cleanup, the report): no verdict
+        return harness_end(set_name, results, error, now() - began)
     print(json.dumps(dict(set=set_name, wallSeconds=summary['wallSeconds'], verdicts=verdicts)), flush=True)
     values = set(verdicts.values())
     return 1 if 'FAIL' in values else 3 if 'INVALID' in values else 0

@@ -438,9 +438,10 @@ object ClaimOrderSetting {
   *    and switches nothing from then on, wherever it stands (at its start, at a part, at the switch): it answers false
   *    and leaves the job as it is, and the record of the attempt then parks the job (`fail`). What a publication staged
   *    stays staged and invisible for the job's run, a later claim of which continues it. A staged generation that no
-  *    run continues is removed and no reader notices: the job's own, of its other runs, at the start of the job's next
-  *    publication; one whose job ended, was retried as another run or is gone, by the store's maintenance; a source's,
-  *    with its purge.
+  *    run continues is removed, and no read of the archive's content tells: the job's own, of its other runs, at the
+  *    start of the job's next publication; one whose job ended or was retried as another run, by the store's
+  *    maintenance; a source's, with its purge. The removal is the deletion of a generation: it advances the security
+  *    epoch ([[AccessEpochs]]), so a caller that holds a reading of that epoch across it asks again.
   *  - ''Incremental generations.'' `publicationParent` names the published generation that a claim's publication may
   *    continue as the next ''version'' of its ''lineage''; a publication without a parent is a ''root'', version 0 of a
   *    lineage of its own. An incremental publication stages the rows from its parent's ''cut'' on (the parent's last
@@ -458,7 +459,8 @@ object ClaimOrderSetting {
   * '''Retirement.''' After a switch some of what the store keeps has no reader left: what made a replaced generation,
   * or the pieces an incremental version wrote again, searchable; and the content of generations that a rebuild's
   * publication retired. `retire` removes it, as the store's maintenance does for what `retire` left. Neither changes
-  * the answer of any read. */
+  * what a read of a session or of a raw file answers, nor a hit of a search; whether a semantic search is answered at
+  * all can depend on them ([[StorageMaintenance]], ''Search''). */
 trait SessionArchive extends IndexCheckpoints with JobClaims {
   def knownProfiles: Set[String]
   /** With each revision it stores, the archive stores the revision's lexical projection, which the archive index's

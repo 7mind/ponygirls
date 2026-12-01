@@ -4,7 +4,7 @@ import blabber.api
 import blabber.auth.{ChatIdentityHistory, DeclaredIds}
 import blabber.domain.{Caller, LiveLimits}
 import blabber.storage.ChatStore
-import blabber.support.{ChatSuite, Fixtures, HookedStore, PostgresAdapter, RawFrame, RawWebSocket, SearchSetup}
+import blabber.support.{BatchingPullStore, ChatSuite, Fixtures, HookedStore, PostgresAdapter, RawFrame, RawWebSocket, SearchSetup}
 import com.comcast.ip4s.{Host, Port}
 import fs2.io.net.Network
 import org.http4s.ember.server.EmberServerBuilder
@@ -31,11 +31,13 @@ trait AccountsWorld {
   def label: String
   def fixture(live: LiveLimits, told: Boolean): Resource[IO, AccountsFixture]
 }
-object MemoryAccountsWorld extends AccountsWorld {
-  val label = "memory"
+/** The in-memory chat store and the shared module's in-memory account store. `store`: the chat store the routes get,
+  * over the in-memory store with the barriers; `hooks`: those barriers. */
+class MemoryAccounts[S <: ChatStore](val label: String, store: HookedStore => S, hooked: S => HookedStore) extends AccountsWorld {
   def fixture(live: LiveLimits, told: Boolean): Resource[IO, AccountsFixture] =
-    Routes.over(Fixtures.limits, accounts => new HookedStore(Routes.memory(accounts)), live, AccountBackend.memory, told, SearchSetup.lexical, None)
-      .evalMap { (routes, hooks) =>
+    Routes.over(Fixtures.limits, accounts => store(new HookedStore(Routes.memory(accounts))), live, AccountBackend.memory, told, SearchSetup.lexical, None)
+      .evalMap { (routes, built) =>
+      val hooks = hooked(built)
       // The in-memory account store shows its rows through the account plane only: Alice's and Root's tokens (revoked
       // ones included) and Alice's indexing preference, read by sessions of their own.
       (routes.signIn("alice"), routes.signIn("root")).tupled.map { (alice, root) =>
@@ -45,6 +47,10 @@ object MemoryAccountsWorld extends AccountsWorld {
       }
     }
 }
+object MemoryAccountsWorld extends MemoryAccounts[HookedStore]("memory", identity, identity)
+/** The store with the barriers behind a store that writes the acknowledgements of pulls later, in steps: its reads
+  * and its steps pass the barriers. */
+object BatchingAccountsWorld extends MemoryAccounts[BatchingPullStore[HookedStore]]("batching", BatchingPullStore.over, _.inner)
 object PostgresAccountsWorld extends AccountsWorld {
   val label = "postgres"
   /** Every row of the shared account tables, as text. */
@@ -762,3 +768,4 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
 
 final class MemoryAccountsSuite extends AccountsContract(MemoryAccountsWorld)
 final class PostgresAccountsSuite extends AccountsContract(PostgresAccountsWorld)
+final class BatchingAccountsSuite extends AccountsContract(BatchingAccountsWorld)

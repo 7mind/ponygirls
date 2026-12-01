@@ -1,3 +1,4 @@
+chronicle.AccessEpochsDummyTest
 chronicle.ActivityClaimOrderDummyTest
 chronicle.ActivityDummyTest
 chronicle.ActivityExpressionTest
@@ -7,6 +8,7 @@ chronicle.ApiVersionCompatibilityTest
 chronicle.ArchiveDummyTest
 chronicle.ArchiveExpressionTest
 chronicle.ArchiveIndexDummyTest
+chronicle.ArchiveLifecycleDummyTest
 chronicle.ClaimFactsTest
 chronicle.ClaimOrderAnnotationContinuationDummyTest
 chronicle.ClaimOrderColumnsDummyTest
@@ -65,6 +67,7 @@ chronicle.SearchIndexDummyTest
 chronicle.SessionMessageSearchDummyTest
 chronicle.SessionReadsBoundaryDummyTest
 chronicle.SessionReadsDummyTest
+chronicle.StorageMaintenanceDummyTest
 chronicle.TextFoldTest
 chronicle.TimingDefaultsTest
 chronicle.TransientRecordDummyTest

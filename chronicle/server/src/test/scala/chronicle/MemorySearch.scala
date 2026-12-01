@@ -5,29 +5,26 @@ import io.circe.Json
 import java.util.UUID
 
 /** What is published of a session, as the in-memory indexes read it: the published view, the profile it was published
-  * under, whether an explicit rebuild retired it and whether it is in the current passage format, the published
-  * revision as it was stored, the generation's pieces in the order of their ordinals (those that have a search entry),
-  * and the tags of the generation's pieces. */
-final case class MemoryPublished(view: ContentView,profile: String,retired: Boolean,current: Boolean,request: IngestRequest,pieces: Vector[IndexedChunk],tags: List[String])
+  * under, whether an explicit rebuild retired it and whether it is in the current passage format, what a read of the
+  * session through the view is refused (the session reads' rule of views; none: it reads), the published revision as
+  * it was stored, the generation's pieces in the order of their ordinals (those that have a search entry), and the
+  * tags of the generation's pieces. */
+final case class MemoryPublished(view: ContentView,profile: String,retired: Boolean,current: Boolean,refusal: Option[DomainError],request: IngestRequest,pieces: Vector[IndexedChunk],tags: List[String])
 /** A session a reader may read, as the in-memory indexes read it in one reading of the archive: its head revision as
   * it was stored, every stored revision, whether its owner's indexing is on, the owner's target profile, what is
-  * published of it (whatever the owner's indexing) and the job of its head revision under the owner's target profile,
-  * shown as the status read shows a job. */
-final case class MemoryHead(id: UUID,owner: String,revision: Int,request: IngestRequest,revisions: Map[Int,IngestRequest],indexing: Boolean,target: String,published: Option[MemoryPublished],job: Option[JobInfo]) {
-  /** What a reader of the indexed content sees of the publication: nothing while the owner's indexing is off. */
-  def indexed: Option[MemoryPublished] = published.filter(_ => indexing)
-  /** The session's view as a read charges it ([[SessionReads]]). */
-  def viewBytes: Long = JsonUtf8Size(Json.obj("revision"->Json.fromInt(revision),"published"->indexed.flatMap(_.view.generationId).fold(Json.Null)(id => Json.fromString(id.toString)),
-    "indexed"->indexed.fold(Json.Null)(value => Json.fromInt(value.view.revision))))
-}
-/** One reading of the archive for one read of an index: whether the reader is an enabled user, the sessions the reader
-  * may read, and the count of the changes of owners' indexing so far. */
-final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean,heads: List[MemoryHead],indexingChanges: Long)
+  * published of it as a reader of indexed content finds it (`indexed`: nothing while the owner's indexing is off), the
+  * job of its head revision under the owner's target profile, shown as the status read shows a job, and the session's
+  * view as a read charges it (`viewBytes`: [[SessionReads]]). Each as the archive's session reads answer of it. */
+final case class MemoryHead(id: UUID,owner: String,revision: Int,request: IngestRequest,revisions: Map[Int,IngestRequest],indexing: Boolean,target: String,indexed: Option[MemoryPublished],job: Option[JobInfo],viewBytes: Long)
+/** One reading of the archive for one read of an index: whether the reader is an enabled user, the reader's target
+  * profile and whether its indexing is on, and the sessions the reader may read. */
+final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean,heads: List[MemoryHead])
 
 /** [[SearchIndex]] and [[ArchiveIndex]] over the in-memory archive ([[DummyArchive]] mixes it in: one object, one lock,
   * every port), strict and written by hand. A read takes one reading of the archive under its lock ([[reading]]) and
   * answers from that alone, so a write that the read's own budget makes while it is charged is not in its answer; a
-  * change of an owner's indexing during the read fails it, as the ports say.
+  * change of an owner's indexing during the read fails it, as the ports say: the read begins by reading the archive's
+  * indexing epoch and ends by requiring it unchanged ([[AccessEpochs.requireIndexing]]).
   *
   * What the ports fix is applied from the backend-neutral definitions: visibility and the corpus, the filters
   * (SearchPolicy.validate), the archive's fields, keys, orders and cursor positions ([[ArchiveRows]]), lexical
@@ -53,22 +50,21 @@ final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean
   *
   * What it charges for the page of `sourceSearch`, the rows a backend selects by its own layout, is the JSON of each
   * returned row and, for a cursor's anchor, the key read again; PostgreSQL charges the rows of its page relation. */
-trait MemorySearch extends SearchIndex with ArchiveIndex {
+trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   protected def searchConfig: Config
   protected def searchCatalog: IndexProfileCatalog
   /** One reading of the archive for `reader`. */
   protected def reading(reader: String): MemoryReading
-  /** The count of the changes of owners' indexing so far. */
-  protected def indexingChanges: Long
 
   import MemorySearch.*
   val ranking: ArchiveRanking = MemorySearch.ranking
 
-  /** A read over one reading; `unavailable` when an owner's indexing was switched while it ran (IndexedRead). */
+  /** A read over one reading; `unavailable` when an owner's indexing was switched while it ran (IndexedRead): when the
+    * archive's indexing epoch is no longer the one the read began with. */
   private def read[A](reader: String)(answer: MemoryReading => A): A = synchronized {
-    val state=reading(reader)
-    val result=answer(state)
-    Check(indexingChanges==state.indexingChanges,"unavailable","indexing policy changed during read; retry the request")
+    val observed=indexing()
+    val result=answer(reading(reader))
+    requireIndexing(observed)
     result
   }
   private def space: String = EmbeddingSpaceDescriptor.from(searchConfig.embedding).id
@@ -77,7 +73,7 @@ trait MemorySearch extends SearchIndex with ArchiveIndex {
   private def semantic(state: MemoryReading): Unit = {
     Check(state.enabled,"unauthorized","owner disabled")
     if(state.indexing) Check(searchCatalog.knownProfiles(state.target),"unavailable","index profile has no verified descriptor")
-    Check(state.heads.filter(_.indexing).forall(head => compatible(head.target) && head.published.forall(published => compatible(published.profile))),"unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")
+    Check(state.heads.filter(_.indexing).forall(head => compatible(head.target) && head.indexed.forall(published => compatible(published.profile))),"unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")
   }
   private def queryVector(vector: Option[List[Double]]): List[Double] = {
     val values=vector.getOrElse(throw DomainError("unavailable","query embedding unavailable"))
@@ -96,11 +92,8 @@ trait MemorySearch extends SearchIndex with ArchiveIndex {
   /** PassageStorage.requireCurrentPublications. */
   private def requireCurrent(state: MemoryReading): Unit =
     Check(corpus(state).forall((_,published) => published.retired || published.current),"unavailable","a visible publication is not in the current passage format")
-  /** What a reader of a publication's content is refused (the view's checks of the session reads). */
-  private def readable(published: MemoryPublished): Unit = {
-    Check(!published.retired,"indexed-view-retired","indexed content view was retired by an explicit rebuild")
-    Check(published.current,"unavailable","indexed content view is not in the current passage format")
-  }
+  /** What a reader of a publication's content is refused: what the session reads refuse of its view. */
+  private def readable(published: MemoryPublished): Unit = published.refusal.foreach(throw _)
   private def info(head: MemoryHead,view: ContentView,stored: IngestRequest): SessionInfo =
     SessionInfo(view,head.id,head.owner,head.revision,head.indexed.map(_.view.revision),stored.metadata,stored.source,stored.completion,stored.redacted)
   private def infoBytes(session: SessionInfo): Long = ReadBudget.bytes(Json.obj("owner"->Json.fromString(session.ownerId),"revision"->Json.fromInt(session.revision),

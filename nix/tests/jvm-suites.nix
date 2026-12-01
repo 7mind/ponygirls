@@ -1,6 +1,6 @@
 # Full JVM suites as exact-input checks (Tier F): each runs its suite runner on an owned PostgreSQL cluster in the sandbox
 # (clickhouse-runtime-jvm, service-auth-clickhouse-jvm, retrieval-clickhouse-jvm and haystack-clickhouse-jvm: on an owned
-# ClickHouse server).
+# ClickHouse server; haystack-clickhouse-provisioned-jvm: on one the managed provider made).
 { pkgs, squishLib }:
 let
   sources = pkgs.callPackage ../pkg/chronicle/source.nix { };
@@ -60,6 +60,17 @@ in {
     source = sources.haystackClickhouseJvmTests;
     nativeBuildInputs = [ ];
     runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash haystack/scripts/test-clickhouse.sh";
+    reports = [ "haystack/server/target/test-reports" ];
+  };
+  # The provisioned lane: the storage engine and Haystack's storage as the restricted user of a database that the managed
+  # ClickHouse provider made (nix/clickhouse), on a server started from the provider's written configuration by the
+  # provider's own script (the fixture's manifest: provisioned-clickhouse-fixture.nix). This is the check in which a
+  # privilege the provider does not grant shows as a refused statement.
+  haystack-clickhouse-provisioned-jvm = suite {
+    name = "haystack-clickhouse-provisioned-jvm";
+    source = sources.haystackClickhouseProvisionedJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env PONYGIRLS_CLICKHOUSE_MANIFEST=${(import ./provisioned-clickhouse-fixture.nix { inherit pkgs; }).manifest} bash haystack/scripts/test-clickhouse-provisioned.sh";
     reports = [ "haystack/server/target/test-reports" ];
   };
   # The server suites on the owned fixture's database `blabber`, as its role without superuser rights.

@@ -137,6 +137,47 @@ digraph G { alpha -> beta; }
 <a href="../bad%00name">Encoded null path</a>
 '''
 SVG = b'''<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" onload="window.__viewerExecuted=true"><script>window.__viewerExecuted=true</script><rect width="120" height="80" fill="orange"/></svg>'''
+MARKDOWN_EXPORT = ('''# Markdown PDF: café Привет
+
+Read the [export guide](https://example.com/export-guide) or [jump to the end](#last-section).
+[Inert link](javascript:void%280%29)
+
+- [x] checklist item
+
+| Mode | Output |
+| --- | ---: |
+| Rendered | PDF table cell |
+
+```diff
+-old code line
++new code line
+```
+
+![Local asset](../assets/picture.png)
+
+![Outside the artifact](https://viewer-attacker.invalid/remote.png)
+
+```dot
+digraph G { start -> end; }
+```
+
+<span data-manure-viewer-ui>Authored text is not viewer chrome</span>
+
+[Jump to logo](#section)
+
+# ![Logo](../assets/picture.png)
+
+<pre><code>Visible code <span hidden>Hidden code</span></code></pre>
+
+<table><tbody><tr><td>Visible cell</td></tr></tbody><tbody hidden><tr><td>Hidden cell</td></tr></tbody></table>
+
+<ol><li>one</li><li value="7">seven</li><li>eight</li></ol>
+
+| Wide | Fits |
+| --- | --- |
+| ''' + 'A&nbsp;' * 112 + ' | Right column marker |\n\n'
+    + 'A separate paragraph exercises pagination of ordinary selectable text.\n\n' * 64
+    + '## Last section\n\nLast paragraph sentinel.\n').encode()
 
 
 class ViewerBrowserTests(unittest.TestCase):
@@ -186,6 +227,10 @@ class ViewerBrowserTests(unittest.TestCase):
         upload("svg", {"drawing.svg": SVG})
         upload("png", {"picture.png": png_fixture()})
         upload("pdf", {"document.pdf": two_page_pdf()})
+        upload("pdf-export", {"docs/guide ü.MARKDOWN": MARKDOWN_EXPORT,
+                              "docs/unsupported.md": "# 会議録\n".encode(),
+                              "docs/rtl.md": "# مرحبا بالعالم\n".encode(),
+                              "assets/picture.png": png_fixture()}, kind="dir")
         cast_v2 = cast_fixture(2)
         upload("cast", {"recording.cast": cast_v2})
         upload("malformed", {"broken.dot": b"digraph { this -> is -> { not valid !!!"})
@@ -234,7 +279,7 @@ class ViewerBrowserTests(unittest.TestCase):
             output = output.replace(secret, "[REDACTED]")
         self.assertEqual(result.returncode, 0, output[-12000:])
         report = json.loads(result.stdout)
-        self.assertEqual(len(report), 19, report)
+        self.assertEqual(len(report), 20, report)
         self.assertTrue(all(item["ok"] for item in report), report)
         for item in report:
             print("ok - " + mode + " viewer: " + item["name"])

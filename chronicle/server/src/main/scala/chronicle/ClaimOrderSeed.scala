@@ -16,10 +16,10 @@ object ClaimOrderSeed {
     * `now()`. Returns the rows filled. */
   def startFill(c: Connection): Int =
     Sql.exec(c,s"UPDATE ch_jobs j SET waiting_since=coalesce(j.waiting_since,now()),bulk=coalesce(j.bulk,${bulkSql("j")}) WHERE $unfinished AND (j.waiting_since IS NULL OR j.bulk IS NULL)")
-  def startFillLine(rows: Int): String = s"claim order start fill rows=$rows"
-  final case class Reseeded(rows: Int,bulk: Int) {
-    def line: String = s"claim order reseed rows=$rows bulk=$bulk fresh=${rows-bulk}"
-  }
+  def startFillLine(rows: Int): String = ArchiveLifecycle.startFillLine(rows)
+  /** What the reseed did, as the port answers it. */
+  type Reseeded = ClaimOrderReseed
+  val Reseeded: ClaimOrderReseed.type = ClaimOrderReseed
   /** `chronicle-server reseed-claim-order` (server stopped): every unfinished job, NULL or not, waits from one `now()` with
     * the D-i class. Mandatory after any period in which an older release retried or rebuilt jobs on a migrated database:
     * its re-queues leave stale non-NULL values the start fill does not see. Under the start lock (71393721). */

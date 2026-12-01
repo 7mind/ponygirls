@@ -3,12 +3,14 @@ package haystack
 import cats.effect.{IO,IOApp,ExitCode,Resource}
 import cats.syntax.all.*
 import distage.*
+import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,EngineConfig}
 import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcPoolSizing,CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,staged,unstage}
 import ponygirls.retrieval.{EmbeddingClient,EmbeddingTelemetry,RetrievalProfile}
 import haystack.auth.{Auth,AccountService,ImperativeRuntime}
 import ponygirls.auth.{AccountFailure,PasswordHasher}
 import haystack.storage.{HaystackStorage,ItemRepository}
+import haystack.storage.clickhouse.ClickHouseStorage
 import haystack.storage.postgres.{MigrationRefused,PostgresStorage}
 import haystack.application.ItemService
 import haystack.http.{Http,LiveHub}
@@ -27,19 +29,43 @@ object Main extends IOApp {
     case List(command,path) if Set("serve","migrate","check-config").contains(command)=>
       stage("config",IO.blocking { val file=Path.of(path);val c=Config.load(file);Auth.load(c.auth);(file,c,Option.when(command=="serve")(listener(c))) }).flatMap { (file,config,address)=>
         if(command=="check-config")IO.unit
-        else stage("database-wait",IO.interruptibleMany(DatabaseWait.await(config.database,config.databaseStartWait,line=>System.err.println("haystack "+line)))) *>
-          JdbcDatabase.service(config.database,poolSizing(config,address.nonEmpty)).adaptError(staged("database")).use { database=>
-          // The one place that names the backend: everything after it knows the storage's ports only.
-          val storage=PostgresStorage(database,config.retrieval.policy,profile(config),config.indexingPolicy)
-          stage("migrate",storage.migrate(config.auth.activityProjectId)) *>
-          address.fold(IO.unit)(serve(config,file,storage,_))
+        else opened(config,address.nonEmpty).use { store=>
+          stage("migrate",store.storage.migrate(config.auth.activityProjectId)) *>
+          address.fold(IO.unit)(serve(config,file,store,_))
         }
       }.as(ExitCode.Success)
     case _=>IO.println("usage: haystack-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json").as(ExitCode.Error)
   })(failure)
 
-  /** Fault texts are fixed only for configuration faults; a migration refusal is fixed text and a row count. */
-  private val known:StartFailure.Known={
+  /** The one place that names a backend: the storage of the store the configuration selects, opened for the process;
+    * everything after it knows the storage's ports only. Either store is first waited for, bounded (stage
+    * `database-wait`, restart-robustness spec §3), and then opened (stage `database`): PostgreSQL as the process's one
+    * pool, ClickHouse as the process's one engine with production's bounds, which opens no connection of its own
+    * before its first statement. The report lines of the wait and the stages are the same for both; the codes are
+    * each store's. */
+  /** The storage of the selected store, and what ends a serving process from below the ports: `fault` fails when the
+    * store can no longer be continued from. The ClickHouse engine says so when its log contradicts itself
+    * (`store-fault`: every unit fails from then on, and the service must stop, design 5.2 step 1); PostgreSQL has no
+    * such state, and its `fault` never ends. */
+  private final class Opened(val storage:HaystackStorage,val fault:IO[Nothing])
+  private def opened(config:Config,serving:Boolean):Resource[IO,Opened]={
+    def waitLine(line:String):Unit=System.err.println("haystack "+line)
+    config.store match {
+      case StoreConfig.Postgresql(section)=>
+        Resource.eval(stage("database-wait",IO.interruptibleMany(DatabaseWait.await(section.database,section.startWait,waitLine)))) *>
+          JdbcDatabase.service(section.database,poolSizing(section,serving)).adaptError(staged("database"))
+            .map(database=>new Opened(PostgresStorage(database,config.retrieval.policy,profile(config),config.indexingPolicy),IO.never))
+      case StoreConfig.ClickHouse(section)=>
+        Resource.eval(stage("database-wait",IO.interruptibleMany(ClickHouseWait.await(section.endpoint,section.startWait,waitLine)))) *>
+          ClickHouseEngine.resource(EngineConfig.production(section.endpoint)).adaptError(staged("database"))
+            .map(engine=>new Opened(ClickHouseStorage(engine,config.retrieval.policy,profile(config),config.indexingPolicy),
+              engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault))))
+    }
+  }
+
+  /** Fault texts are fixed only for configuration faults; a migration refusal is fixed text and a row count. The
+    * ClickHouse engine's own failures and its start wait's are named by the engine's module. */
+  private val known:StartFailure.Known=ClickHouseStart.known.orElse {
     case refused:MigrationRefused=>("migration-refused",refused.getMessage)
     case fault:Fault if fault.code=="config"=>(fault.code,fault.message)
     case fault:Fault=>(fault.code,fault.code)
@@ -55,14 +81,15 @@ object Main extends IOApp {
 
   /** The process's one pool (restart-robustness spec §5): serving, the configured sizing; `migrate`, the compatible pool
     * opened on use (one connection), so a migration beside a serving process stays within the role's headroom. */
-  private def poolSizing(config:Config,serving:Boolean):JdbcPoolSizing=
-    if(serving)config.databasePool else JdbcPoolSizing.compatible(config.database.limits)
+  private def poolSizing(section:PostgresqlConfig,serving:Boolean):JdbcPoolSizing=
+    if(serving)section.pool else JdbcPoolSizing.compatible(section.database.limits)
   private def listener(config:Config):(Host,Port)=
     (Host.fromString(config.listenHost).getOrElse(throw Fault("config","invalid listen host")),Port.fromInt(config.listenPort).getOrElse(throw Fault("config","invalid port")))
   /** The embedding profile of the index: none without an embedding endpoint (a lexical-only server). */
   private def profile(config:Config):Option[RetrievalProfile]=config.retrieval.embedding.map(e=>RetrievalProfile(e.space,config.retrieval.policy.id))
-  private def serve(config:Config,file:Path,storage:HaystackStorage,address:(Host,Port)):IO[Unit]=GracefulShutdown.resource.use(stop=>serveOwned(config,file,storage,address).race(stop).void)
-  private def serveOwned(config:Config,file:Path,storage:HaystackStorage,address:(Host,Port)):IO[Unit]={
+  private def serve(config:Config,file:Path,store:Opened,address:(Host,Port)):IO[Unit]=GracefulShutdown.resource.use(stop=>serveOwned(config,file,store,address).race(stop).void)
+  private def serveOwned(config:Config,file:Path,store:Opened,address:(Host,Port)):IO[Unit]={
+    val storage=store.storage
     val client:Resource[IO,Option[EmbeddingClient]]=config.retrieval.embedding match{
       case None=>Resource.pure(None)
       case Some(endpoint)=>EmbeddingClient.resource(endpoint,config.retrieval.maxConcurrent,config.retrieval.maxQueued,EmbeddingTelemetry.noop).map(Some(_))
@@ -91,7 +118,7 @@ object Main extends IOApp {
       _<-stage("wiring",CatsIOInjector().produceGet[Services](graph).use { services=>
         stage("bind",EmberServerBuilder.default[IO].withHost(address._1).withPort(address._2)
           .withShutdownTimeout(2.seconds).withMaxConnections(128).withMaxHeaderSize(16384).withMaxWebSocketMessageSize(1024*1024).withHttpWebSocketApp(ws=>services.http.routes(ws).orNotFound).build.use { _=>
-            IO(unobserved.settle(None)) *> IO.println("haystack: ready") *> stage("serve",(reload,services.retrieval.run(event=>IO.println("haystack: "+event.line))).parTupled.void)
+            IO(unobserved.settle(None)) *> IO.println("haystack: ready") *> stage("serve",(reload,services.retrieval.run(event=>IO.println("haystack: "+event.line)),store.fault).parTupled.void)
           },Some(config.listenPort))
       })
     }yield()}

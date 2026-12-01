@@ -15,9 +15,14 @@ import scala.math.Ordering.Implicits.*
   * member is called under the archive's monitor.
   *
   * Since slice F8 it also keeps the search entries of the pieces (written by a publication's last phase, part by part,
-  * read by MemorySearch, removed by `retire`) and the tag counts of every lineage.
-  *
-  * Not kept: a sweep of the staged generations no run continues, and the queues of what is to be retired (slice F4). */
+  * read by MemorySearch) and the tag counts of every lineage. Since slice F4: the maintenance's sweep of the staged
+  * generations no run continues (`sweep`), a purge's removal of a source's staged generations, versions, references and
+  * revisions (`purged`), the owner's indexing choice at every part (`owned`), and the retirement a root's switch queues
+  * for the generation it replaces. The two meet where a generation or its rows go: its search entries and its own
+  * tags go with it (`dropped`: a staged generation deleted by a publication's start or by the sweep, a purge, the
+  * retirement an explicit rebuild's publication makes), a purged source's lineages take their tag counts with them, and
+  * a source's retirement removes the search entries its published generation does not hold and the tag counts of the
+  * lineages it replaced (`retire`). */
 final class MemoryPublications(config: Config,archive: MemoryPublications.Archive) {
   import MemoryPublications.*
 
@@ -102,9 +107,21 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     chunks.foreach(indexed => entries(indexed.chunk.id)=generation)
     ownTags(generation)=chunks.flatMap(_.chunk.tags).distinct
   }
-  /** The entries of the generations `origins` that are no piece in `kept` are removed (PostgresArchive.retire). */
-  def retire(origins: Set[UUID],kept: Set[UUID]): Unit = entries.filterInPlace((chunk,origin) => !origins(origin) || kept(chunk))
-  /** Every entry of a generation whose rows are dropped. */
+  /** The search entries a retirement of a source is to remove (PassageStorage.retire, retireRange): those of its
+    * generations `origins` that are no piece in `kept`, the pieces its published generation holds. */
+  private def superseded(origins: Set[UUID],kept: Set[UUID]): Set[UUID] = entries.collect { case (chunk,origin) if origins(origin) && !kept(chunk) => chunk }.toSet
+  /** How many search entries a retirement of the source would remove (ContractStore.retirements). */
+  def retiring(origins: Set[UUID],kept: Set[UUID]): Int = superseded(origins,kept).size
+  /** A source's retirement (PostgresArchive.retire): the superseded search entries of its generations go, and the tag
+    * counts of the lineages of `replaced`, the generations whose queued retirement this completes, unless `published`,
+    * the source's published generation, is a version of the lineage (PassageStorage.retireLineage). */
+  def retire(origins: Set[UUID],kept: Set[UUID],replaced: Set[UUID],published: Option[UUID]): Unit = {
+    entries--=superseded(origins,kept)
+    val current=published.flatMap(versions.get).map(_.lineage)
+    tagCounts--=replaced.flatMap(versions.get).map(_.lineage).filterNot(current.contains)
+  }
+  /** What goes with a generation, or with its rows: every search entry it wrote and its own tags (a staged generation
+    * deleted, a purge, the retirement an explicit rebuild's publication makes). */
   def dropped(generation: UUID): Unit = { entries.filterInPlace((_,origin) => origin!=generation); ownTags.remove(generation); () }
 
   // Revisions and their epochs (EpochWriter).
@@ -165,10 +182,35 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   /** The run's staged generation no longer belongs to it, or the claim's job is no longer Running under the claim with a
     * valid lease: the publication stops at the part (PostgresArchive.StaleStaging). */
   private final class Stale extends RuntimeException("stale staged generation",null,false,false)
-  /** What every part of a publication is written under (PostgresArchive.staging): the run owns the staged generation and
-    * the claim's job is Running under the claim's fence and run with the lease not ended. Not the claim's whole
-    * authority: that is the start's and the switch's. */
-  private def owned(claim: Claim,staging: Staging): Unit = if(!(staging.run.contains(claim.runId) && archive.leased(claim))) throw new Stale
+  /** What every part of a publication is written under (PostgresArchive.staging): the owner's indexing admits the
+    * claim, the run owns the staged generation and the claim's job is Running under the claim's fence and run with the
+    * lease not ended. Not the claim's whole authority: that is the start's and the switch's. */
+  private def owned(claim: Claim,staging: Staging): Unit = if(!(archive.admitted(claim) && staging.run.contains(claim.runId) && archive.leased(claim))) throw new Stale
+  /** Removes a staged generation with everything staged under it, the search entries its last phase wrote among it: the
+    * deletion of a generation. */
+  private def delete(generation: UUID): Unit = if(stagings.remove(generation).nonEmpty) { dropped(generation); archive.generationDeleted() }
+  /** The maintenance's sweep (PassageStorage.stale, abandonIfStale, deleteAbandoned): a staged generation whose job is
+    * not Queued or Running with the run that staged it (the job ended or was queued again as another run) is abandoned,
+    * and every abandoned one is deleted. One of a live run stays. */
+  def sweep(): Unit = {
+    stagings.values.foreach(staging => if(staging.run.exists(run => !archive.live(staging.job,run))) staging.run=None)
+    stagings.filter(_._2.run.isEmpty).keys.toList.foreach(delete)
+  }
+  /** A purge of `session`, whose jobs are `jobs`: its staged generations go (deletions the archive does not count again)
+    * with their search entries, and the lineage records of its generations with the lineages' tag counts, its jobs'
+    * references and content hashes, and its revisions. Returns the epochs that held its revisions' content and how
+    * many staged generations went. */
+  def purged(session: UUID,jobs: Set[UUID]): Purged = {
+    val staged=stagings.filter((_,staging) => jobs(staging.job)).keys.toList
+    stagings--=staged; staged.foreach(dropped)
+    tagCounts--=versions.valuesIterator.filter(_.session==session).map(_.lineage).toSet
+    versions.filterInPlace((_,version) => version.session!=session)
+    references.filterInPlace((referrer,reference) => !jobs(referrer._1) && !jobs(reference.source._1)); contents.filterInPlace((slot,_) => !jobs(slot._1))
+    val stored=revisions.keys.filter(_._1==session).toList
+    val epochs=stored.flatMap(key => revisions(key)._1).distinct.size
+    revisions--=stored
+    Purged(epochs,staged.size)
+  }
 
   /** PostgresArchive.publishProblems in memory: the start, the passages, the pieces, the search entries, the switch. */
   def publish(claim: Claim,rows: ProblemRows,attempt: MemoryAttempt): Boolean = try {
@@ -199,8 +241,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
       val created=new Staging(StagedGeneration(generation,StagedPhase.Passages,0,None,lineageTags=parent.isEmpty,parent=parent.map(_.generation),horizon=Some(horizon)),claim.jobId,Some(claim.runId))
       stagings(generation)=created; created
     }
-    val abandoned=stagings.collect { case (generation,value) if value.job==claim.jobId && value.run.isEmpty => generation }.toSet
-    stagings--=abandoned; entries.filterInPlace((_,origin) => !abandoned(origin))
+    stagings.filter((_,value) => value.job==claim.jobId && value.run.isEmpty).keys.toList.foreach(delete)
     (staging,resumed.nonEmpty)
   }
   /** The passages, their spans and the Context spans (PostgresArchive.writePassages): parts of consecutive steps, each
@@ -330,6 +371,8 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
           versions(generation)=Version(claim.sessionId,claim.runId,parent.fold(generation)(_.lineage),parent.fold(0)(_.version+1),staging.cut,rows.chunks.size)
           // A lineage's counts at its latest version: the tags of the pieces that version holds.
           tagCounts(parent.fold(generation)(_.lineage))=counts(rows.chunks)
+          // A root replaces what was published: the replaced generation is queued for retirement (PostgresArchive.switch).
+          if(parent.isEmpty) published.foreach(previous => archive.replaced(previous.generation))
           stagings.remove(generation); true
         }
       }
@@ -368,5 +411,15 @@ object MemoryPublications {
     def switch(claim: Claim,generation: UUID,rows: ProblemsPublication): Boolean
     /** Fails as the armed fault says when it is one of a publication's part that `part` accepts. */
     def refuse(part: StoreOperation => Boolean): Unit
+    /** The owner's indexing admits the claim: on, in the claim's indexing epoch. */
+    def admitted(claim: Claim): Boolean
+    /** The job is Queued or Running with `run`. */
+    def live(job: UUID,run: UUID): Boolean
+    /** A switch replaced `generation` as its source's published one: its retirement is due. */
+    def replaced(generation: UUID): Unit
+    /** A generation was deleted (a staged one, by a publication's start or by the sweep): of the security epoch's list. */
+    def generationDeleted(): Unit
   }
+  /** What a purge removed here: the epochs of the source's revisions and its staged generations. */
+  final case class Purged(epochs: Int,generations: Int)
 }

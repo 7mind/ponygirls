@@ -5,7 +5,7 @@
 `shared/clickhouse-runtime` (called "the engine" below; "the design" is
 `docs/drafts/20261130-1730-clickhouse-storage-design.md`, section numbers in brackets). It is the first adapter on the
 engine (owner decision Q261). Haystack's ClickHouse storage (`haystack.storage.clickhouse`) puts an item's projection
-through it in the unit that writes the item; no service is wired to that storage yet.
+through it in the unit that writes the item; Haystack's server selects that storage by configuration.
 
 ```scala
 import ponygirls.retrieval.clickhouse.*

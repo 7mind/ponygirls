@@ -453,6 +453,8 @@ STUB = r'''
 import hashlib, json, math, struct, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 dimensions, delay_file, port_file, shape_file = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+# A caller that chooses the port number itself gives it as a fifth argument (scripts/restart-acceptance.py); none: the kernel's choice.
+port = int(sys.argv[5]) if len(sys.argv) > 5 else 0
 counts = {"annotation": 0, "embedding": 0, "inputs": 0, "errors": 0}; lock = threading.Lock()
 def delay():
     try: return float(open(delay_file).read().strip() or "0")
@@ -504,7 +506,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             with lock: counts["errors"] += 1
             self.reply(500, {"error": "stub"})
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
 open(port_file, "w").write(str(server.server_address[1]))
 server.serve_forever()
 '''

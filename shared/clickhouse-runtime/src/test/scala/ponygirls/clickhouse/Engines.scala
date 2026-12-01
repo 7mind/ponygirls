@@ -24,6 +24,18 @@ object Engines {
   def over(db: TestDatabase, units: UnitLimits, wire: Wire): Resource[IO, ClickHouseEngine] = over(db, units, wire, Pace.system)
 
   def row(kind: String, key: String, body: String): Row = Row(kind, key, body, Columns.empty)
+  /** Breaks the chain of the test's log below the engines that use it: a header in the slot after the head that names
+    * the slot before the head as its `prev`, what a slot written twice or a lost token would leave. The log holds a
+    * unit already. The next unit of an engine that checked the chain up to the head meets it as its fault. */
+  def breakChain(db: TestDatabase): Unit = {
+    val writer = "intruder-" + java.util.UUID.randomUUID()
+    ServerSuite.done(db.direct.execute(Statements.register(writer)))
+    val read = db.rows("SELECT ifNull(max(seq), 0) AS head, toUnixTimestamp64Milli(now64(3)) AS stamp FROM control WHERE kind = 'commit'").head
+    val (head, now) = (read.whole("head"), read.whole("stamp"))
+    require(head >= 1, "the log holds no unit")
+    ServerSuite.done(db.direct.execute(Statements.commit(head + 1, Rows.block(Header(head + 1, head - 1, "intruding", void = false, writer, now, Rows.Forever), Nil))))
+    ()
+  }
   /** Starts a writing unit and ends when it has arrived in the queue (or failed to); the inner effect is its answer.
     * Units started one after another so run in that order. */
   def arriving[A](engine: ClickHouseEngine)(work: WriteView => A): IO[IO[A]] = for {

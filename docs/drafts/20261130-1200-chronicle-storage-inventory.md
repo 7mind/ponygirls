@@ -201,6 +201,12 @@ with SQL and both files with transactions but no SQL are in these tables.
 | `Application`: 5 transactions, no SQL of its own | `Application.scala:24, 34, 50, 53, 80` | 0 | security_epoch, sessions, users | it is the business logic: it opens transactions on `Database` to run other classes' SQL |
 | `Main`: 3 transactions, no SQL of its own | `Main.scala:29, 73, 76` | 0 | — | — |
 
+Since slice F4 the first two rows are behind ports: the statements of `EpochMaintenance` are `PostgresMaintenance`'s
+(`StorageMaintenance`), and `EpochMaintenance` keeps the loop, the interval and the logging; the start of
+`Database.initialize`, the reseed and the two diagnostics are `PostgresLifecycle`'s (`ArchiveLifecycle`), and
+`Database.initialize` remains as the fixtures' entry to that start. `Application` opens two transactions, the
+credential ones; its three epoch transactions are `PostgresEpochs`' (`AccessEpochs`). `Main` opens none.
+
 Two predicates exist twice, once in Scala and once as SQL text in a domain file: the agent kind
 (`ArchiveExpression.scala:17, 19`) and the
 recorded yolo profile (`RecordedYoloProfile.scala:5, 10`). The
@@ -249,19 +255,20 @@ leg and a PostgreSQL leg; its definitions run once on each. There are 14 such su
 |---|---|
 | PostgreSQL's case folding: the double lower-cases with `Locale.ROOT` | `test/ArchiveContract.scala:23`; `DummyActivity` says so itself (`test/ActivityTest.scala:529`) |
 | The byte accounting of reads is copied from PostgreSQL's `jsonb::text` by hand | `test/ArchiveContract.scala:28` |
-| The owner's indexing choice in the reads: no read fails `unavailable` for an owner's indexing switched off or on while it ran, no view is `indexed-view-disabled`, the default view never falls back to the head for an owner whose indexing is off, no Running job is shown as parked (its owner's indexing off, or switched off and on again since the claim) (slice F2) | `MemorySessionReads`; the cases stay in `IndexingReadPolicyTest`, and the switch during a read in the own case of `SessionReadsPostgresTest` |
+| The owner's indexing choice changing while a session read runs: no session read of the in-memory archive fails `unavailable` for an owner's indexing switched off or on while it ran, because it runs one operation at a time (F2). The reads of its indexes do: each begins by reading the indexing epoch and requires it unchanged at its end, and a case switches a choice from the read's own budget (F8, on F4's epoch). What a read answers of a choice that stands is in memory since F4 (the default view falls back to the head, a view with a generation is `indexed-view-disabled`, a Running attempt the choice no longer admits is shown parked) | the own case of `SessionReadsPostgresTest`; `MemorySearch.read`; `IndexingReadPolicyTest` |
 | Sharing is one way in memory and a group of the two on PostgreSQL (the owner reads the reader's sessions too); a contract shares towards a reader without sources of its own (F2) | `ContractStore.share` |
 | A stored partial answer's own hashes and profile: `loadPartial` answers with the key's and the claim's (F3b) | `DummyArchive.loadPartial` |
-| The queues of what is to be retired, and a search entry that exists while its piece is not searchable: since F8 the last phase of a publication writes the search entries of its pieces part by part, `retire` removes those of the source's generations that its published generation does not hold, and a lineage has its tag counts; in memory there is no retirement queue and no maintenance pass that would find one unfinished (F9, F8; for F4) | `MemoryPublications.writeSearchEntries`, `retire`, `DummyArchive.retire` |
+| Retirement as PostgreSQL queues and paces it. The in-memory archive keeps the search entries of pieces (a publication's last phase writes them part by part) and a lineage's tag counts (F8), and queues the generation a root's switch replaced and the generations a rebuild's publication retired (F4). `retire` (the worker's, one source) and `StorageMaintenance.retire` (all) complete a source's retirement: its queue entries go, with the search entries of its generations that its published generation does not hold and the tag counts of the lineages it replaced; a deleted staged generation and a purge take the entries, tag counts and own tags of their generations with them. Not as on PostgreSQL: the superseded pieces of an incremental version are not queued (their entries are found by what the published generation holds, where PostgreSQL keeps `ch_search_retirements`); the rows, entries and own tags of a generation that a rebuild's publication retires go at its switch, not at its retirement; a staged root has no tag counts before its switch; a step is one unit, not a sequence of bounded statements; and an entry that no published generation holds costs a search nothing, where PostgreSQL's semantic scan spends its budget on it (F9, F4, F8) | `MemoryPublications.writeSearchEntries`, `retire`, `dropped`; `DummyArchive.retireSource`, `retirementQueue` |
 | PostgreSQL's ranking and lexical language, an approximate candidate window that can come back short (`unavailable`), statement deadlines, and the rows its adapters charge for their own selections: the in-memory indexes rank by rules of their own (owner decision Q254), give every semantic leg its exact window, and charge the page of a source search as the rows they return (F8) | `MemorySearch`; `MemorySearchRulesTest`; PostgreSQL's in `IndexedSearchTest`, `SemanticLegBudgetTest`, `ArchiveRelevanceTest`, `ArchiveSearchTest` |
-| An expression hint store over the in-memory archive, and the owner's indexing choice in the session reads and `statuses` (the indexes read it since F8) | `ArchivePublishedFormatTest`, `IndexingReadPolicyTest` |
-| The owner's indexing choice in a publication: on PostgreSQL the start, every part and the switch also need the owner's indexing to admit the claim (indexing on, in the claim's indexing epoch; a publication of a claim it no longer admits answers false and the job is parked by the attempt's record). The port states it (`SessionArchive`, "A claim that is no longer current publishes nothing"); the in-memory archive has no indexing choice, so no case on both stores holds the rule until F4 adds one (F9) | `PostgresArchive.staging`, `head`; `OwnerIndexingJobsTest` |
-| The sweep of staged generations that no run continues (their job ended, was retried as another run or is gone): they stay in memory, invisible; only the start of the job's next publication removes its own. A purge keeps a source's jobs, checkpoints, references and staged generations (F9; for F4) | `MemoryPublications.stage`, `DummyArchive.purge` |
+| An expression hint store over the in-memory archive. (The owner's indexing choice is in the session reads and `statuses` since F4, and the indexes read it since F8 as those reads do) | `ArchivePublishedFormatTest`, `IndexingReadPolicyTest` |
+| What a start does beside the jobs, the users, the targets and the profiles: the sessions it deletes, the configured tokens it reconciles, the imperative accounts it enables and the two diagnostics that count them (the in-memory archive keeps none of them and answers the counts with 0), until the accounts are in memory (F4; for F5). The phases after the first, the migrations and the guards that refuse a start; a second process (the phases' exclusion is PostgreSQL's start lock; the in-memory archive is one object) | `DummyArchive.start`; `PersistentBrowserSessionTest`, `StaticTokenTest`, `AccountHttpTest`, `ClaimOrderMigrationTest` |
+| What the maintenance has to do for uploads, for the literal-search aids of replaced heads and for the trigram index: the in-memory archive has none of the three, and those steps do nothing there; how a step is bounded and how it passes a writer by (F4; uploads for F6) | `DummyArchive.sweepUploads`, `pruneCandidates`, `tune`; `EpochIngestTest`, `UploadBoundaryTest`, `StagedGenerationTest` |
+| By how much a change advances an epoch: one for each row on PostgreSQL (a share is two member rows), one for each change in memory but where it counts rows too (a purge's revisions and generations, a start's users); the port promises growth, and no case compares amounts (F4) | `DummyArchive.secured`; migrations 009 and 032 |
 | An earlier attempt of a job still writing staged parts (`LeftoverStaging`): the in-memory archive runs one operation at a time; only a wrapper raises that failure (F9) | `TransientRecordContract` |
 | A candidate that is not free: nothing holds a source or a job beside a claim of the in-memory archive, so its claims pass no candidate, never reach `ClaimRule.maxProbes`, never end `Contended`, and no candidate changes under a claim (F7) | `MemoryClaims`; the rule's part is pinned without a store (`ClaimRuleTest`), the archive's by `ClaimHeadConcurrencyTest`, `ClaimOrderConcurrencyTest`, `ClaimOrderAuthorityTest` and the lock cases of `ClaimOrderLaneTest` |
 | The admin's override of an owner's indexing choice: the in-memory archive keeps one effective choice and one epoch per owner (F7) | `DummyArchive.chooseIndexing`; `ProviderHoldPostgresTest`, `ClaimOrderColumnsTest` |
 | The order of the owners' ids in today's claim order: the order of Scala strings in memory, the database's collation on PostgreSQL; the suites' owners are a, b, c and d (F7) | `QueueSnapshot.pairs` |
-| Values an older release left without since when a job waits or its class (NULL), and their fill and reseed at a start: a job of the in-memory archive always has both, unless a case plants none (F7; the fill is slice F4's) | `DummyArchive.ingest`; `ClaimOrderMigrationTest` |
+| Values an older release left without since when a job waits or its class (NULL): a job of the in-memory archive always has both, unless a case plants none (F7). Their fill at a start and the reseed are in memory since F4 (`ArchiveLifecycleContract`); what an older release's own writes leave stays PostgreSQL's | `DummyArchive.ingest`, `start`, `reseedClaimOrder`; `ClaimOrderMigrationTest` |
 | The worker's lines that measure a store's time by this process's clock (`waitingSeconds` and `leaseEndedSeconds` of `job claimed`): in memory the store's clock is the cases' own, so the values mean nothing there, and a case that compares them between two runs cannot run in memory (F7; Q263) | `ClaimFacts.logLine`; `AnnotationContinuationContract` S7 under the waiting order |
 | What an earlier release left: a generation without a lineage, a root whose tag counts are incomplete, a staged generation without a metadata horizon; a second configuration on one store (another horizon, incremental publication off beside on) (F9) | `StagedGenerationTest`, `IncrementalPublicationDifferentialTest` |
 
@@ -332,6 +339,42 @@ planted, the queue's snapshot, an owner's target epoch and indexing choice, the 
 starts after every time the suites plant as a past one, and an in-memory operation judges the ends of leases and holds
 one nanosecond after its clock's reading, as a statement of PostgreSQL reads a clock that has run on (a lease of no
 seconds has ended for the next claim). The rows it added to the table say what the in-memory claim cannot produce.
+
+Slice F4 (2026-12-01) cut three ports and closed five rows. `AccessEpochs` (`security`, `indexing`), `StorageMaintenance`
+(`pruneCandidates`, `deletePurged`, `sweepUploads`, `tune`, `sweepStaged`, `retire`) and `ArchiveLifecycle` (`start` over
+an `ArchiveDeclaration`, `reseedClaimOrder`, two diagnostics) each have a PostgreSQL adapter (`PostgresEpochs`,
+`PostgresMaintenance`, `PostgresLifecycle`: the statements of `Application`'s epoch transactions, of `EpochMaintenance`
+and of `Database.initialize`, moved as they were; a statement trace of 1,224 statements in 126 transactions is
+identical before and after), an in-memory side in `DummyArchive` and one contract on both stores:
+`AccessEpochsContract` (8 cases), `StorageMaintenanceContract` (9), `ArchiveLifecycleContract` (9). The in-memory
+archive now keeps: the two epochs, advanced by hand at every write that the triggers of migrations 009, 014, 020 and
+032 advance them at (a membership, a user, a purge's tombstone, revisions and generations, a deleted staged
+generation, an owner's indexing choice); its users, targets and registered profiles as state that a start
+reconciles in one atomic phase, with the supersession of older unfinished jobs, the claim-order fill and the
+reseed; a purge that removes a source's jobs, accepted work, references, generations and staged generations and
+leaves the revisions' stored content for `deletePurged`; the sweep of staged generations no run continues; the
+retirement queue. The owner's indexing choice is honoured in the reads and at every part of a publication, with two
+more cases of `SessionReadsContract` and one of `PublicationContract` on both stores. Three facts the slice found,
+each now a sentence of a port. Every start advances the security epoch on PostgreSQL (it writes each enabled
+user's row twice), so "a repeated start changes nothing a port can observe" holds but for that epoch. The removal
+of a staged generation that no reader could select advances it as well (the trigger on deleted generations), by a
+publication's start and by the maintenance's `sweepStaged`: a maintenance pass is invisible to the reads of
+content, not to a caller that holds a reading of the security epoch across it (a context read that straddles such
+a pass is refused `authorization-changed`, an MCP run captured before it ends), which `StorageMaintenance`,
+`AccessEpochs` and `SessionArchive` now say alike and `StorageMaintenanceContract` asserts. And a start is not
+"phases, each atomic": the first and the last are one transaction each under the start lock, the backfill between
+them commits batch by batch under a lock of its own, so `ArchiveLifecycle` states the first phase as one atomic
+unit and a later phase as one unit or a sequence of them. Read from PostgreSQL's lock rules and not run: a reading
+of the epochs waits for the first phase of another process's start (migration 032's `ALTER TABLE` on the epochs'
+table). The follow-up of the slice's second review (2026-12-01) added two cases to `ArchiveLifecycleContract`,
+for a start refused after its users step: by a token that cannot be read (`config`), and by the store itself for a
+login that another user holds, declared with it or no longer declared. Both stores leave the owners' enabled flags,
+both epochs, the queue and a kept partial answer as they were; the next start ends the older jobs, removes the
+partial answers kept for them, fills, and writes the users. In the in-memory archive the registry of profiles and
+the targets are now written when the phase can no longer be refused, so nothing of them is put back; that a
+registered profile described otherwise is refused has no case on either store, because a profile's name is the
+hash of its description and no declaration a suite can build describes one otherwise. Waiting: the session, token and imperative-account cases of the three
+contracts (F5), the upload cases of `StorageMaintenanceContract` (F6), search in its invisibility case (F8).
 
 Slice F8 (2026-12-01) put search behind ports with an in-memory side. `SearchIndex` and `ArchiveIndex` state their
 guarantees; `MemorySearch` (mixed into `DummyArchive`) answers `search`, `facets`, `tags`, `browse` and `sourceSearch`
@@ -613,7 +656,7 @@ that no Scala code restates.
 | **A start supersedes older unfinished jobs** | `migrations/001.sql:20` | 4.9; it commits with the first start-up transaction even when the start fails later (4.1); `AnnotationPartials.supersededAtStart` cleans up after it (`AnnotationAttempts.scala:206`) |
 | **Layout invariants as `CHECK`**: a revision is either legacy or epoch, never mixed; an upload is Open exactly while it has no terminal time and Committed exactly while it has a receipt; a generation that is not retired is in a current format; progress bounds of a job; attempt numbers 1 to 10; the shape of a partial | `migrations/024_epoch_layout.sql:62`; `migrations/025_uploads.sql:42, 43`; `migrations/028_generation_lineage.sql:77`; `migrations/003_index_progress.sql:5`; `migrations/015_annotation_attempts.sql:7` | start-up refuses a database that would violate two of them (`Database.scala:69`); tests assert the refusals by SQLSTATE 23514 |
 | **Generated identities and defaults**: a job's `run_id`, a revision's `binding_id` | `migrations/010_index_checkpoints.sql:2`; `migrations/013_revision_bindings.sql:4` | claims return `run_id`; every fenced write compares the binding |
-| **Autovacuum tuning as a correctness input**: dead search rows "cost the ANN scan budget until vacuumed" | `migrations/026_staged_generations.sql:21` | the semantic leg's completeness (`SemanticLeg.scala:9`) |
+| **Autovacuum tuning as a correctness input**: dead search rows "cost the ANN scan budget until vacuumed" | `migrations/026_staged_generations.sql:21` | the semantic leg's completeness (`SemanticLeg.scala:9`). Since F4's follow-up `StorageMaintenance` states what follows for a maintenance pass: it changes no hit, and a semantic search may be refused `unavailable` until the pass has removed the entries of staged and of replaced generations and the store has reclaimed them |
 
 ### 4.12 PostgreSQL-defined results that are part of what callers observe
 
@@ -872,9 +915,12 @@ guarantees. R3: PostgreSQL adapter, strict in-memory implementation, one contrac
 
 | Trait | R1 | R2 | R3 | What has to change |
 |---|---|---|---|---|
-| `SessionArchive` (`Core.scala:347`) | signature clean. Leaks around it: `Application` took `PostgresArchive` (since F2 it takes `SessionReads`, and `PostgresArchive` for `GetRaw` alone); `ClaimOrder.claim` takes `PostgresArchive` and is the PostgreSQL adapter's own since F7: the worker's lanes claim through `JobClaims`, which the trait extends (the resume hint is opaque since F3b, the failure classes are the port's since F3a) | claims, failure records and holds since F3b; the claim of both orders with its rule since F7 (`JobClaims`: whom a claim asks, what it may take, what it ends on its way, what is free and what it passes, the bound, the take, the store's clock; `ClaimRule`); publications since F9 (invisible before the switch, the switch all or nothing, monotonic, resumable, a claim that is no longer current, incremental generations, retirement; `publicationParent`'s conditions; what the resume hint carries); `ingest` and the remaining write operations not yet | adapter and `DummyArchive` exist; the double lacks what 3.2 lists | `ingest`'s guarantees on the trait; what 3.2 leaves of a publication for F4 and F8 |
+| `AccessEpochs` (F4) | clean | stated: only grow, advance in the unit of the change, what advances each, what advances neither | yes: `PostgresEpochs`, `DummyArchive`, `AccessEpochsContract` (8) | the session cases (F5) |
+| `StorageMaintenance` (F4) | clean; each step is an effect (`IO`), so that the loop can be cancelled between two units of a step as before | stated: invisible to the readers of the archive's content, with the one thing a pass is told by (`sweepStaged` deletes staged generations, which advances the security epoch) and what it is to a search (no hit changes; on PostgreSQL a semantic search may be refused `unavailable` until the leftovers are removed and reclaimed); never removes committed content; bounded; idempotent and resumable; safe beside writers | yes: `PostgresMaintenance`, `DummyArchive`, `StorageMaintenanceContract` (9) | the upload cases (F6); search in the invisibility case (F8) |
+| `ArchiveLifecycle` (F4) | clean in its own signature. `ArchiveDeclaration.profiles` is an `IndexProfileCatalog`, a type that still has `register(c: Connection)` (F10); the adapter no longer calls it (it registers `profiles.profiles` by its own statements) | stated: the first phase one atomic unit, a later phase one unit or a sequence of them (the backfill's batches); which units exclude each other across processes; every unit idempotent; the first phase step by step; the reseed | yes: `PostgresLifecycle`, `DummyArchive`, `ArchiveLifecycleContract` (9) | the session, token and account cases with the diagnostics (F5) |
+| `SessionArchive` (`Core.scala:347`) | signature clean. Leaks around it: `Application` took `PostgresArchive` (since F2 it takes `SessionReads`, and `PostgresArchive` for `GetRaw` alone); `ClaimOrder.claim` takes `PostgresArchive` and is the PostgreSQL adapter's own since F7: the worker's lanes claim through `JobClaims`, which the trait extends (the resume hint is opaque since F3b, the failure classes are the port's since F3a) | claims, failure records and holds since F3b; the claim of both orders with its rule since F7 (`JobClaims`: whom a claim asks, what it may take, what it ends on its way, what is free and what it passes, the bound, the take, the store's clock; `ClaimRule`); publications since F9 (invisible before the switch, the switch all or nothing, monotonic, resumable, a claim that is no longer current, incremental generations, retirement; `publicationParent`'s conditions; what the resume hint carries); `ingest` and the remaining write operations not yet | adapter and `DummyArchive` exist; the double lacks what 3.2 lists | `ingest`'s guarantees on the trait; what 3.2 leaves of a publication for F8 |
 | `IndexCheckpoints` | clean | documented | yes (2 contracts, 12 definitions) | none beyond the shared in-memory archive |
-| `SessionReads` (F2) | clean | stated: one state, visibility, views, indexing choices, budget, pages, and each read's charges | yes: `MemorySessionReads`, `SessionReadsContract` (32), `SessionReadsBoundaryContract` (2) | the whole-file read `raw` (F6); the owner's indexing choice in memory (3.2); `Application` still takes `Database`, `Auth` and, for `GetRaw`, `PostgresArchive` (F4, F5, F6) |
+| `SessionReads` (F2) | clean | stated: one state, visibility, views, indexing choices, budget, pages, and each read's charges | yes: `MemorySessionReads`, `SessionReadsContract` (32), `SessionReadsBoundaryContract` (2) | the whole-file read `raw` (F6); `Application` still takes `Auth` and `Database` (for its two credential transactions) and, for `GetRaw`, `PostgresArchive` (F5, F6) |
 | `PassageReader` | clean | the general guarantees are `SessionReads`'s (F2); none of its own | yes | Scaladoc |
 | `MessageSearchReader`, `ContextReader` | clean since F1 (they take `ReadBudget`); before: both took `ReadMaterialization`, whose methods take a `Connection` and a SQL selection | their charges (F1); the general guarantees are `SessionReads`'s (F2) | yes (26 definitions) | none |
 | `SearchIndex`, `ArchiveIndex` | clean since F1 (they take `ReadBudget`); since F8 `searchLegacy`, the PostgreSQL adapter's exact oracle that no production code calls, is off the port, and `ArchiveIndex` has `ranking` (`ArchiveRanking`: the rule its relevance cursors name) | stated since F8: one state and the indexing fence, authorization before ranking, counting and limits, the count scope and the candidate window, every order and its ties, what a cursor is bound to, a semantic window complete or `unavailable`, the charges and where a backend charges selections of its own | yes since F8: `MemorySearch` in the shared in-memory archive; `SearchIndexContract` (25), `ArchiveIndexContract` (27) | the suites through `Application`, `Mcp` and the WebSocket on both stores (F5); an expression hint store over the in-memory archive; the Historian case of `ArchiveSearchTest`; the three orders of 4.12 that PostgreSQL leaves to the default collation (owner) |
@@ -1024,6 +1070,34 @@ in; the case references are the surveys' (section 0), not re-checked one by one.
 F4 is verified by these three suites on both stores and by the PostgreSQL-only suites that cover maintenance and
 start-up today, unchanged. The seed cases were chosen by their titles; their bodies were not re-read.
 
+**F4 as built (2026-12-01), where it differs from the text above.** (0) 6.3 words the two ports more strongly
+than PostgreSQL keeps them, and the ports as built say less: a maintenance step is invisible to the reads of
+content and, for `sweepStaged`, told by the security epoch; of a start only the first phase is one atomic unit,
+and the units that exclude each other across processes are the first phase, the last and the reseed (the start
+lock), and the backfill's batches among themselves. (1) `start` takes one `ArchiveDeclaration` (the
+profile catalog, the users, the master switch of the imperative accounts, the configured tokens) and a receiver of
+its progress lines; the start reads each member inside its first phase, where `Database.initialize` read the
+configuration, so the order of a start's refusals is unchanged. (2) A repeated start changes nothing a port can
+observe but the security epoch: every start advances it on PostgreSQL, and the port says so. (3) The steps of
+`StorageMaintenance` are effects, not blocking calls: a step is a sequence of bounded units, and the loop's
+cancellation takes effect between two of them as it did. (4) "A superseded job's staged work is removed and a retry
+publishes afresh" is two cases: the staged generation of a superseded job goes at the pass (the invisibility case),
+and a job that ended Failed is swept and its retry publishes afresh (a superseded job takes no retry). (5) The
+invisibility case reads the session reads, the passages, Find and raw; search joins it with F8. For that search
+leg, from the port: it compares hits, not whether a search is answered. On PostgreSQL the same semantic search can
+be refused `unavailable` before a pass and answered after it, and still refused after the pass until the store has
+reclaimed what the pass removed (`SemanticLegBudget`: the scan's budget is spent on staged, replaced and not yet
+vacuumed entries; 4.11, last row), so a case that expects an answer on both sides of a pass holds only while the
+visible set is ranked exactly (at most `SemanticLegBudget.exactScanChunks`) or the leftovers are fewer than the
+scan's budget. (6) Seeds used:
+the hook-driven cases of `RunAuthorizationContract` (sharing revoked and restored, a disabled reader, a purge, new
+source data) for `AccessEpochsContract`, with the epoch-delta case of `OwnerIndexingJobsTest` (a choice that
+switches nothing, off and on); `StagedGenerationTest`'s case of a superseded job's staged generation and
+`EpochIngestTest`'s of a purged source's epochs for `StorageMaintenanceContract`; `PostgresBehaviorTest`'s and
+`ClaimOrderRerunTest`'s start-up supersession and `ClaimOrderMigrationTest`'s D-i fill and reseed for
+`ArchiveLifecycleContract`. The originals stay whole where they are: each reads tables, rows per statement or a
+log line. Not used: `UploadBoundaryTest`'s two (F6), `PersistentBrowserSessionTest`'s and `StaticTokenTest`'s (F5).
+
 F3, F7, F8 and F9 need nothing from F4 to F6 for their own ports and can run beside them; the cases they add to
 F4's contracts wait for F4. What stays PostgreSQL-only by nature, in every
 ordering: plans and index use, catalogs, migrations and down scripts, lock waits and `SKIP LOCKED` under contention,
@@ -1158,6 +1232,17 @@ its place. Nothing here designs that layer.
 7. **Size.** 463 SQL call sites and 136 transaction sites, 673 PostgreSQL-only test definitions against 124 dual ones.
    The slices of 6.5 move perhaps a third of the PostgreSQL-only definitions to both stores (an estimate from the
    surveys' candidate lists, not a count); the rest stay PostgreSQL-only by nature.
+8. **What a maintenance pass is to a semantic search** (4.11, last row; `StorageMaintenance` since F4's follow-up).
+   PostgreSQL's semantic leg scans an approximate index under a budget of examined entries, and entries that
+   cannot be hits spend it: those of staged generations and of replaced ones until `sweepStaged` and `retire`
+   removed them, and after that until autovacuum reclaimed them (migration 026 tunes it for this). The port
+   therefore promises that a pass changes no hit, and allows a store to refuse a semantic search `unavailable`
+   while such entries fill its scan's budget. A second store has to choose: a semantic leg that examines every
+   entry it may answer (the exact scan under a filter that the ClickHouse design accepted with Q261) has no
+   budget, so neither a pass nor a reclaim decides whether a search is answered, and the search leg of
+   `StorageMaintenanceContract`'s invisibility case can expect an answer on both sides of a pass; a leg with a
+   bound on examined entries inherits PostgreSQL's dependency and needs its own rule for when removed entries stop
+   costing the scan (merged parts, a filter ahead of the scan).
 
 ### 8.2 In the tests
 

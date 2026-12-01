@@ -51,7 +51,16 @@ text. It never `JSON.parse`s arbitrary document numbers into JS numbers.
 invalid-document/query/cursor, bad-envelope, not-found, conflict/replay-conflict,
 unauthorized, forbidden, ambiguous-credentials, too-large, rate-limited,
 version-mismatch and unavailable. Messages never contain submitted values, SQL,
-paths or credentials. Query spans are half-open UTF16 offsets.
+paths or credentials. Query spans are half-open UTF16 offsets. `too-large` (413) is
+a request beyond a size bound of the service: its body, or the unit of work the
+store would have to make for it, where the store bounds one (on ClickHouse one
+block, which no request reaches). It is final: the same request sent again is as
+large. `unavailable` (503) may succeed later and is to be sent again, a write under
+its request id: the store was away, or did not finish in time (PostgreSQL's
+statement and queue timeouts; on ClickHouse a unit of work of 60 seconds). A read
+that is too slow for the store's time bound by what it reads (a `search`,
+`complete` or `values` over a very large store) is answered `unavailable` each
+time, as a statement that always times out is.
 
 ## Independent account API
 

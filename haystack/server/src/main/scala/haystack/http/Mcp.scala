@@ -58,7 +58,7 @@ final class Mcp(service:ItemService,retrieval:HaystackRetrieval) {
   }
   private def content(text:String,structured:Json):Json=obj("content"->Json.arr(obj("type"->str("text"),"text"->str(text))),"structuredContent"->structured)
   private def toolFailure(error:Throwable):Json={
-    val code=error match {case f:Fault=>f.code;case _:InvalidQuery=>"invalid-query";case _:InvalidCursor=>"invalid-cursor";case _=>"unavailable"}
+    val code=error match {case f:Fault=>f.code;case _:InvalidQuery=>"invalid-query";case _:InvalidCursor=>"invalid-cursor";case f:ponygirls.storage.StorageFailure=>Http.storeFailure(f);case _=>"unavailable"}
     // Only a typed retrieval reason has a client-visible text; never raw exception text.
     val message=error match {case RetrievalError(_,_,Some(reason))=>reason.text;case _=>code.replace('-',' ')}
     obj("isError"->bool(true),"structuredContent"->obj("code"->str(code),"message"->str(message)),"content"->Json.arr(obj("type"->str("text"),"text"->str("error "+code+": "+message))))
