@@ -800,13 +800,43 @@ database of the ICU locale `und`, with the two columns as the migrations declare
 a row without generated tags, and `TAG b B Tag tag` come out `B b TAG Tag tag`, where the default collation would
 give `b B tag Tag TAG`.
 
-One thing of the time filters the port does **not** fix, because PostgreSQL's answer depends on its plan: a *stored*
-`startedAt` that the cast refuses (an ingest admits every text `java.time.Instant.parse` accepts, so the year `0000`,
-a signed year, an offset of 16 hours or more). Measured through `PostgresSearch` on small tables: the statement that
-casts such a row fails (`StorageFailure` of class `Fault`), and only a statement with a time bound casts one.
-`search` failed for a session of the reader's corpus; `facets` and `tags` failed for a stored revision of any session,
-another owner's unreadable one included, so one such revision fails every reader's time-filtered facets and tag
-catalog. The in-memory index fails `projection` when it compares one in the reader's corpus. Not changed: for the owner.
+**A stored `startedAt` that the cast refuses** (an ingest admits every text `java.time.Instant.parse` accepts, so the
+year `0000`, a signed year, an offset of 16 hours or more, a second 60 with a fraction). Until the follow-up of F8's
+review (2026-12-01) the port left all of it to the backend, because PostgreSQL's answer depends on its plan. It now
+fixes one half (`SearchIndex`, *Times*):
+
+- *The start a session of the reader's corpus is filtered by* (its published revision's). A backend may refuse a
+  time-filtered read that has to compare it: the in-memory index refuses `projection`, PostgreSQL's statement fails
+  (`StorageFailure` of class `Fault`). The port fixes no more of it.
+- *Any other stored start*: of a session outside the reader's corpus (another owner's that the reader may not read,
+  one with nothing published, one whose owner's indexing is off) or of a revision that is not the published one. No
+  backend may fail a read for it. **PostgreSQL's `facets` and `tags` do: a known deviation**, stated on
+  `PostgresSearch`, recorded with the owner's pending question Q282, not corrected, and no statement changed for it.
+  Their corpus relation casts the start of every row of `ch_revision_info` that its plan scans, so while one such
+  revision is stored, one owner's upload takes the time-filtered facets and tag catalog from every reader, those who
+  may not read that session included. No other backend may share it.
+
+Reproduced on PostgreSQL 18.7 by two scratch suites that are not committed (sources and outputs:
+`.local/storage-ports/evidence/chronicle-search-followup/reproduction/` of the main checkout). Owner a uploads one
+session with such a start (`POST /api/ingest` answers 200 with a receipt); owner b has three published sessions and
+no right to a's. For each of the four kinds of text, b's `facets` and `tags` under `after`, under `before` and under
+both fail with `StorageFailure(Fault)`: state 22008 for the year `0000` and for a second 60 with a fraction, 22009
+for `+10000` and for an offset of 17 hours, 22007 for `-0001`. Through the HTTP layer her WebSocket answers
+`Operation.Facets` with `Error(unavailable, "operation failed")` and stays open, and `POST /mcp` answers `list_facets`
+and `search_tags` with HTTP 200 and a tool result marked `isError` that carries the same failure; neither path
+writes a log line (by reading `Http` and `Mcp`). Her reads without a time bound answer; so do her time-filtered
+`search` in every mode, and her time-filtered `facets` and `tags` under a project filter that a's revision does not
+pass. It is the same when a's session is published, and on tables of 300 and of 600 sessions with statistics, where
+a reader without a published session was answered under one bound and failed under two: the plan decides which reads
+fail. On the in-memory archive every read of b answers, and a's own time-filtered reads fail `projection` once her
+session is published.
+
+`MemorySearchRulesTest` holds the in-memory index to both halves: "a stored start outside the domain of the port's
+time rule fails `projection` the time-filtered reads that compare it ..." (the reader's own published session fails
+her reads; another reader, who may not read it, is answered) and, added with the rewording, "a stored start outside
+the domain that is not of the reader's corpus fails no read ..." (her own unpublished head, a head newer than her
+publication, a revision her publication replaced, a purged session, another owner's unpublished head, a shared
+session whose owner's indexing is off). No contract holds the second half on both stores while PostgreSQL deviates.
 
 Outside the search slice the default collation also orders collector reports (`PostgresCollectorProgressStore.status`,
 with a limit of 100), a group's members (`Auth.groups`) and the owners a claim asks in turn (`claimHead` of
