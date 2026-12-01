@@ -3,7 +3,7 @@ package blabber.storage
 import blabber.domain.*
 import cats.effect.IO
 import java.time.Instant
-import scala.util.control.NoStackTrace
+import scala.util.control.{NoStackTrace, NonFatal}
 
 /** What a pull records of its participant ([[ChatTransaction.seen]]): the sequence it acknowledges up to, the time of
   * the sight, and the activity where the pull reports one. What it leaves of the participant is written once, here
@@ -16,9 +16,6 @@ final case class Acknowledgement(participant: Long, after: Int, at: Instant, act
     val left = Acknowledgement.left[Acknowledgement.Read](participant.ackedSeq, participant.activity, head, after, at, activity)
     Seen(participant.copy(ackedSeq = left.ackedSeq, lastSeenAt = Some(left.lastSeenAt), activity = left.activity), head)
   }
-  /** This acknowledgement as it was decided against `head`: it reaches no further than that head, whatever the head
-    * is when it is written. What a store writes later ([[PullRule.Decided]]). */
-  def decidedAt(head: Int): Acknowledgement = copy(after = Acknowledgement.reach[Acknowledgement.Read](after, head))
 }
 object Acknowledgement {
   /** The values an acknowledgement is decided from, as a store has them: read out of its rows ([[Read]]), or the terms
@@ -36,6 +33,11 @@ object Acknowledgement {
     def smaller(left: Int, right: Int): Int = left.min(right)
     def orKept[A](reported: Option[A], kept: A): A = reported.getOrElse(kept)
   }
+
+  /** Whether `now` is `before` in everything but what an acknowledgement writes: the same participant of the same
+    * session, active or not as it was, accepting what it accepted, described as it was. */
+  def alone(before: Participant, now: Participant): Boolean =
+    now.copy(ackedSeq = before.ackedSeq, lastSeenAt = before.lastSeenAt, activity = before.activity) == before
 
   /** How far an acknowledgement of `after` reaches in a room whose head is `head`: never beyond the head. */
   def reach[V[_]](after: V[Int], head: V[Int])(using values: Values[V]): V[Int] = values.smaller(after, head)
@@ -55,7 +57,11 @@ object Acknowledgement {
   * what it acknowledges and what it delivers. No store decides any of it: a store supplies the steps as it can run
   * them ([[PullRule.Steps]]) and calls [[PullRule.pull]], through [[PullRule.asUnit]] where a pull is one unit of work
   * of the store, through [[PullRule.atSnapshot]] where the store reads the answer in one state and writes the
-  * acknowledgement in a later one. */
+  * acknowledgement in a later one. One part of what a pull delivers is not here: which of the messages in its window
+  * it returns (those [[blabber.domain.Message.deliverableTo]] its participant, the newest `limit`, the number of the
+  * others) is selected by [[ChatReads.pending]], each store's own query. The rule decides what that read is asked:
+  * the participant as acknowledged, the cursor, the answer's head, the limit. The stores' selections are held
+  * together by the cases that run on all of them (the store's contract of a pull), not by a call. */
 object PullRule {
   /** What the rule asks of a store, each step as the store can run it. */
   trait Steps {
@@ -110,19 +116,37 @@ object PullRule {
   def asUnit(transaction: (ChatTransaction => Pending) => IO[Pending])(pull: SessionPull, judgement: CallerStanding => Unit): IO[Option[Pending]] =
     transaction(unit => PullRule.pull(within(unit, judgement), pull).getOrElse(throw new Empty)).map(Option(_)).recover { case _: Empty => None }
 
-  /** A pull decided in one state of the store and not yet recorded: its answer, and the acknowledgement as it was
-    * decided there. The store writes it later, in a unit of work of its own making and with whatever else that unit
-    * writes, by [[written]]; the pull has its answer only when that unit has ended and `written` was true in it. */
-  final case class Decided(answer: Pending, acknowledgement: Acknowledgement) {
-    /** Writes the acknowledgement to the participant as it is in `unit`; false when the participant is not active any
-      * more: then nothing is written and the pull answers empty. */
-    def written(unit: ChatTransaction): Boolean = unit.seen(acknowledgement.participant, acknowledgement.after, acknowledgement.at, acknowledgement.activity).nonEmpty
+  /** A pull decided in one state of the store, the answer's, and not yet recorded: what it read there (`found`, its
+    * participant as that state had it; `answer`, with that state's head) and the acknowledgement it decided. The
+    * store writes it later, in a unit of work of its own making and with whatever else that unit writes, by
+    * [[written]], and the pull has ended only when that unit has. */
+  final case class Decided(pull: SessionPull, found: Participant, answer: Pending, acknowledgement: Acknowledgement) {
+    /** Records the pull in `unit`, the unit of work that writes its acknowledgement, so that the pull is one step for
+      * its participant ([[ChatStore.pull]]). Where the participant is as the answer's state had it in everything but
+      * what acknowledgements write, and the head of its room is that state's, the pull as it was decided is the pull
+      * this unit would decide: the acknowledgement is written and the answer stands. Otherwise a unit of work named
+      * the participant or stored a message since (a session that attaches again as it is changes nothing of its
+      * participant, so the head is asked too): the pull is decided again, here, as one unit of work decides it, with
+      * the judgement of its caller asked again. The outcome: the answer; nothing, when the participant is not active
+      * (any more), and then nothing was written; or what the judgement threw, and then nothing of this pull was
+      * written either and `unit` goes on with what else it writes. */
+    def written(unit: ChatTransaction, judgement: CallerStanding => Unit): Either[Throwable, Option[Pending]] = {
+      val now = unit.participantBySession(pull.room, pull.owner, pull.sessionKey)
+      if (now.exists(Acknowledgement.alone(found, _)) && unit.room(pull.room).exists(_.lastSeq == answer.head))
+        Right(unit.seen(acknowledgement.participant, acknowledgement.after, acknowledgement.at, acknowledgement.activity).map(_ => answer))
+      else {
+        var refused = Option.empty[Throwable]
+        val asked: CallerStanding => Unit = standing => try judgement(standing) catch { case NonFatal(error) => refused = Some(error); throw error }
+        // The rule judges before it decides or writes anything: what the judgement threw left nothing of this pull.
+        try Right(PullRule.pull(within(unit, asked), pull)) catch { case NonFatal(error) if refused.exists(_ eq error) => Left(error) }
+      }
+    }
   }
   /** A pull for a store that reads the answer in one state and writes the acknowledgement in a later one: `reads` is
     * a unit of work that only reads and answers every call from one state, the answer's. Nothing is written here.
-    * Empty when the pull answers empty. */
+    * Empty when the pull answers empty: such a pull is a unit that only read. */
   def atSnapshot(reads: ChatReads, pull: SessionPull, judgement: CallerStanding => Unit): Option[Decided] = {
-    var decided = Option.empty[Acknowledgement]
+    var decided = Option.empty[(Participant, Acknowledgement)]
     val steps = new Steps {
       def session(room: String, owner: String, sessionKey: String): Option[Participant] = reads.participantBySession(room, owner, sessionKey)
       def name(participant: Option[Long]): Unit = ()
@@ -130,9 +154,9 @@ object PullRule {
       def acknowledge(found: Participant, acknowledgement: Acknowledgement): Option[Seen] = for {
         room <- reads.room(found.room)
         seen <- acknowledgement.recorded(found, room.lastSeq)
-      } yield { decided = Some(acknowledgement.decidedAt(room.lastSeq)); seen }
+      } yield { decided = Some((found, acknowledgement)); seen }
       def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending] = reads.pending(participant, after, head, limit)
     }
-    for { answer <- PullRule.pull(steps, pull); acknowledgement <- decided } yield Decided(answer, acknowledgement)
+    for { answer <- PullRule.pull(steps, pull); (found, acknowledgement) <- decided } yield Decided(pull, found, answer, acknowledgement)
   }
 }

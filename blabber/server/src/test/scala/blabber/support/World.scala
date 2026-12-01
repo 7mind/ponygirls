@@ -144,6 +144,10 @@ trait StoreAdapter {
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore]
   /** The example configuration's policy: every account's messages found. */
   def store: Resource[IO, ChatStore] = store(IndexingPolicy.defaults)
+  /** For a case that puts a test store of its own on the adapter's (`inside`: one that fails where the case says):
+    * the store the case's service or pulls get, and that test store. Where the adapter's store is itself a store
+    * around another, `inside` goes under it, so that what it does meets the units the outer store makes. */
+  def around[S <: ChatStore](inside: ChatStore => S): Resource[IO, (ChatStore, S)] = store.map { plain => val made = inside(plain); (made, made) }
 }
 /** In place of the account system for a store of a test without one, whose callers are read as they were admitted
   * ([[CallerCheck.Admitted]]) and never judged: a judgement asked of such a store is a fault of the test's wiring. */
