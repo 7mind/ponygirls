@@ -94,6 +94,33 @@ final class ClickHouseWaitSuite extends ServerSuite {
     assertEquals((lines, moved, wire.requests.size, interrupted), (Nil, Duration.Zero, 1, false))
   }
 
+  test("a password that cannot be the value of an HTTP header ends the wait at once as the runtime's credential-file: no attempt is sent, nothing is reported, and no text of the failure holds the password") {
+    val password = "synthetic-пароль-not-a-secret"
+    val file = java.nio.file.Files.createTempFile("clickhouse-wait-password", ".txt")
+    try {
+      java.nio.file.Files.writeString(file, password)
+      val lines = mutable.ListBuffer.empty[String]
+      // Nothing listens at the endpoint: a wait that sent an attempt would report it and go on for its bound.
+      val endpoint = Endpoint(java.net.URI.create("http://127.0.0.1:1"), "service", "someone", Some(file))
+      val failure = try { ClickHouseWait.await(endpoint, 60.seconds, lines += _); None } catch { case error: Exception => Some(error) }
+      assertEquals((failure.collect { case RuntimeFailure(code) => code }, lines.toList), (Some("credential-file"), Nil))
+      assert(failure.forall(error => !List(String.valueOf(error.getMessage), error.toString, String.valueOf(error.getCause)).exists(_.contains(password))))
+    } finally java.nio.file.Files.delete(file)
+  }
+
+  test("a sleeper that wakes early does not end a timed-out wait before its bound") {
+    // Time as a sleeper gives it that cuts a pause to whole milliseconds, with attempts that take 0.4 ms each.
+    val clock = new java.util.concurrent.atomic.AtomicLong(0)
+    val early = new Pace {
+      def nanos(): Long = clock.get
+      def pause(duration: FiniteDuration): Unit = { clock.addAndGet(math.max(duration.toMillis.millis.toNanos, 1000L)); () }
+    }
+    val away: Wire = _ => { clock.addAndGet(400.micros.toNanos); throw WireLost(WireLost.Reason.Connection) }
+    val outcome = try Right(ClickHouseWait.await(away, "service", ServerSuite.Statements, 1.second, _ => (), early, ServerSuite.queryIds)) catch { case error: Exception => Left(error) }
+    assertEquals(outcome, Left(ClickHouseWaitFailure("clickhouse-unreachable", timedOut = true)))
+    assert(clock.get >= 1.second.toNanos, s"the wait ended ${(1.second.toNanos - clock.get).nanos} before its bound")
+  }
+
   test("a start names the wait's failure and the engine's own by their codes; without the module's names they are internal") {
     def line(error: Throwable, known: StartFailure.Known): String = StartFailure.line("service", "database-wait", StartFailure.classify(error, known), None)
     assertEquals(line(ClickHouseWaitFailure("clickhouse-unreachable", timedOut = true), ClickHouseStart.known),
