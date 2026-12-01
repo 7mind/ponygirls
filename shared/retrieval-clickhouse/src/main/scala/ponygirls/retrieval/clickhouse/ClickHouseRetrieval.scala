@@ -7,25 +7,45 @@ import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailure
 
 /** Where an account-controlled index finds the accounts' indexing preferences: rows of the service's `control` table
-  * that the service's account adapter writes, read by the index in its own statements, at the snapshot of the unit of
-  * work that asks. What `IndexingPreferenceSql` is to the PostgreSQL index.
+  * that the service's account adapter writes. What `IndexingPreferenceSql.allowsAllSql` and `epochSql` are to the
+  * PostgreSQL index. This type is all the index knows of the account adapter: the service that wires both gives it.
   *
-  * An account has at most one such row; an account without a row has made no choice and has epoch 0.
+  * '''The rows.''' One kind, keys that begin with `prefix`, at most one row for an account: the row of the account
+  * `owner` has the key `prefix + key(owner)`. '''A missing row''' is an account that has made no choice: the service's
+  * default (`defaultEnabled`) decides for it, and its epoch is 0. A deleted row is a missing row.
+  *
+  * '''How they are read.''' Never `control` by its name. The index declares the rows as a table of its own statements
+  * through the engine's entry point (`ReadView.select`, a `SnapshotTable(name, kind, prefix)`), in the unit of work
+  * that asks. So it reads of each key the newest version at that unit's snapshot, with the unit's own writes, and no
+  * deleted row: a preference committed before the unit opened decides, one committed later does not, and a unit that
+  * writes commits only if nothing was committed since its snapshot. Scope, counts, `pending`, the due job and every
+  * check of a claim read the preferences in the statement that answers, or in the same unit.
+  *
+  * '''The two expressions.''' `enabled` and `epoch` are ClickHouse expressions that the index evaluates on one
+  * preference row at a time, as `SELECT (enabled) AS setting, (epoch) AS epoch FROM <the rows>`. They may name the
+  * columns of such a table, without a qualifier, and nothing else: `key String`, `body String`, `s1 String`,
+  * `s2 String`, `n1 Int64`, `n2 Int64`, `t1 Int64` (microseconds since the epoch), `a1 Array(String)`,
+  * `a2 Array(String)`. No other table, no subquery, no parameter, no function of the server's clock or of chance.
+  *  - `enabled`: a number or `NULL`. 1: the account's row allows indexing. 0: it refuses. `NULL`: the row leaves the
+  *    choice to the service's default, exactly as a missing row does. An administrator's override is before the
+  *    account's own choice: over a row that keeps both, `coalesce(<override>, <choice>)`.
+  *  - `epoch`: an integer of at most 64 bits, 0 or more, that grows at each change of what the account effectively
+  *    allows and never falls (the account library's `IndexingPreference.epoch`). The fence of a claim is the sum of
+  *    its source's owners' epochs.
+  * They are part of the adapter's wiring, written by whoever writes the account adapter: they are spliced into
+  * statements and must never come from a request.
   *
   * @param kind the kind of the preference rows
-  * @param prefix the beginning of their keys: the row of an account has the key `prefix + key(account)`
-  * @param key the rest of an account's key: the same for the same account id, another for another, made of
-  *   `A-Z a-z 0-9 _ -` (a digest of the id, as `IndexingPreferenceSql.ownerKey` is). The index keeps these keys with a
-  *   source and with a publication, never the ids
-  * @param enabled a ClickHouse expression over the columns of a preference row (`key`, `body`, `s1`, `s2`, `n1`, `n2`,
-  *   `t1`, `a1`, `a2`): 1 when the account's own row allows indexing, 0 when it refuses, `NULL` when it leaves the
-  *   choice to the service's default (an administrator's override before the account's own choice)
-  * @param epoch such an expression for the row's epoch, an integer that grows at each change of what the account
-  *   effectively allows and never falls
-  * @param defaultEnabled the service's default for an account that has made no choice
-  *
-  * The two expressions are part of the adapter's wiring, written by whoever writes the account adapter: they are spliced
-  * into statements and never come from a request. */
+  * @param prefix the beginning of their keys
+  * @param key the rest of an account's key. It must be injective on account ids (two ids, two keys: the index keeps
+  *   these keys with a source and with a publication, never the ids, and decides by comparing them; with one key for
+  *   two accounts each would decide for the other's content), the same for the same id for ever (a key that changes
+  *   leaves what was attributed under the earlier one to nobody), and made of `A-Z a-z 0-9 _ -` (it travels in
+  *   parameters; a digest of the id does all three, as `IndexingPreferenceSql.ownerKey` is one)
+  * @param enabled see above
+  * @param epoch see above
+  * @param defaultEnabled the service's default for an account that has made no choice (`IndexingPolicy.defaultEnabled`)
+  */
 final case class PreferenceRows(kind: String, prefix: String, key: String => String, enabled: String, epoch: String, defaultEnabled: Boolean)
 
 /** The retrieval index of one namespace on the ClickHouse storage engine (`shared/clickhouse-runtime`): the whole of
@@ -35,8 +55,7 @@ final case class PreferenceRows(kind: String, prefix: String, key: String => Str
   * of their own: a service that commits its own rows with a projection puts both into one unit of the engine.
   * [[units]] is the index as a [[RetrievalStore]] for code with units of its own (the indexing worker). [[tables]]
   * are the staged tables the index reads and writes: the service creates them with the engine's `createTables`,
-  * which is repeatable. One view of a unit of work per namespace: what a second view of the same unit wrote is read
-  * through the engine like everything else, so two views do not disagree, but nothing is gained by them.
+  * which is repeatable; the index needs no other layout (its rows in `control` use the table's typed columns).
   *
   * '''What it stores''' ([[Names]] has the name space). In `control`, per source: its head and scope
   * (`retrieval.source`), the indexing job of its head (`retrieval.job`), one row for each `accept` of that job
