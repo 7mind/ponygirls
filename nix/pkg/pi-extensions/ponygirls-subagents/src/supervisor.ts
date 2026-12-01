@@ -1713,6 +1713,8 @@ export class Supervisor implements GateHost {
 
   private olderModelDenial(model: ModelIdentity): SubagentsError | undefined {
     if (!this.policy.latestModelsOnly || this.opts.availableModels === undefined) return undefined;
+    const rootModel = this.opts.governor().model;
+    if (rootModel !== null && rootModel.provider === model.provider && rootModel.id === model.id) return undefined;
     const newer = newerModelIn(this.opts.availableModels())(model);
     if (newer === undefined) return undefined;
     return err("POLICY_DENIED", `model ${model.provider}/${model.id} is an older generation; use ${newer.provider}/${newer.id} or another model allowed by root policy`);
