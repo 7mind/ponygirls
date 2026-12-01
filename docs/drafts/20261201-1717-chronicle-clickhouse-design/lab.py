@@ -64,7 +64,7 @@ class Lost(Exception):
 class Conn:
     """One kept connection to the owned server; every statement a POST under a query id of its own."""
     def __init__(self, timeout=120):
-        self.timeout, self.http = timeout, None
+        self.timeout, self.http, self.last = timeout, None, 0.0
 
     def send(self, params, body, content_type=None, user=None):
         query = '&'.join(urllib.parse.quote(name, safe='') + '=' + urllib.parse.quote(value, safe='') for name, value in params + [('query_id', uuid.uuid4().hex)])
@@ -72,6 +72,9 @@ class Conn:
         if PASSWORD_FILE and user is None:
             with open(PASSWORD_FILE) as password: headers['X-ClickHouse-Key'] = password.read().strip()
         if content_type: headers['Content-Type'] = content_type
+        # a connection that idled is opened anew before anything is sent (the server closes kept connections): not a repeat
+        if self.http is not None and time.monotonic() - self.last > 2.0: self.close()
+        self.last = time.monotonic()
         try:
             if self.http is None: self.http = http.client.HTTPConnection(URL.hostname, URL.port, timeout=self.timeout)
             self.http.request('POST', '/?' + query, body=body, headers=headers)

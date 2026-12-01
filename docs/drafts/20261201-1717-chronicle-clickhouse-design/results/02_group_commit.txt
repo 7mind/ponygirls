@@ -1,0 +1,61 @@
+warning: Git tree '/home/pavel/work/flakes/ponygirls/.worktrees/wt-ponygirls-chronicle-clickhouse-design' is dirty
+server 26.10.4.207 database ponygirls_cd_ee962474bdd44d2b load ['32.75', '24.64', '31.36']
+filled: 306604 rows of control
+
+A. closed loop, 6 s a cell; load ['32.45', '24.72', '31.34']
+| unit | reads | bound | read-back | submitters | units per second | members per block | statements per unit | latency p50 / p99 ms |
+|---|---|---|---|---|---|---|---|---|
+| report (1 row) | no read | 1 | its own statement | 1 | 38 | 1.0 | 3.00 | 24 / 48 |
+| report (1 row) | no read | 1 | its own statement | 4 | 41 | 1.0 | 3.00 | 95 / 137 |
+| report (1 row) | no read | 1 | its own statement | 16 | 41 | 1.0 | 3.00 | 383 / 476 |
+| report (1 row) | no read | 1 | its own statement | 64 | 43 | 1.0 | 3.00 | 1477 / 1548 |
+| report (1 row) | no read | 64 | its own statement | 1 | 35 | 1.0 | 3.00 | 26 / 60 |
+| report (1 row) | no read | 64 | its own statement | 4 | 72 | 2.0 | 1.50 | 51 / 122 |
+| report (1 row) | no read | 64 | its own statement | 16 | 302 | 8.0 | 0.38 | 51 / 85 |
+| report (1 row) | no read | 64 | its own statement | 64 | 1113 | 32.0 | 0.09 | 55 / 89 |
+| report (1 row) | no read | 64 | is the next opening read | 1 | 44 | 1.0 | 2.00 | 21 / 39 |
+| report (1 row) | no read | 64 | is the next opening read | 4 | 76 | 2.0 | 1.00 | 49 / 122 |
+| report (1 row) | no read | 64 | is the next opening read | 16 | 320 | 8.0 | 0.25 | 48 / 75 |
+| report (1 row) | no read | 64 | is the next opening read | 64 | 1050 | 32.0 | 0.06 | 59 / 93 |
+| renewal (6 rows read, 1 row) | member reads | 1 | its own statement | 1 | 26 | 1.0 | 4.00 | 34 / 85 |
+| renewal (6 rows read, 1 row) | member reads | 1 | its own statement | 4 | 27 | 1.0 | 4.00 | 144 / 235 |
+| renewal (6 rows read, 1 row) | member reads | 1 | its own statement | 16 | 30 | 1.0 | 4.00 | 536 / 600 |
+| renewal (6 rows read, 1 row) | member reads | 1 | its own statement | 64 | 28 | 1.0 | 4.00 | 2246 / 2338 |
+| renewal (6 rows read, 1 row) | member reads | 64 | its own statement | 1 | 30 | 1.0 | 4.00 | 32 / 60 |
+| renewal (6 rows read, 1 row) | member reads | 64 | its own statement | 4 | 43 | 2.0 | 2.51 | 88 / 164 |
+| renewal (6 rows read, 1 row) | member reads | 64 | its own statement | 16 | 77 | 7.9 | 1.38 | 201 / 305 |
+| renewal (6 rows read, 1 row) | member reads | 64 | its own statement | 64 | 103 | 30.5 | 1.10 | 603 / 694 |
+| renewal (6 rows read, 1 row) | member reads | 64 | is the next opening read | 1 | 29 | 1.0 | 3.01 | 32 / 68 |
+| renewal (6 rows read, 1 row) | member reads | 64 | is the next opening read | 4 | 46 | 2.0 | 2.01 | 83 / 132 |
+| renewal (6 rows read, 1 row) | member reads | 64 | is the next opening read | 16 | 88 | 8.0 | 1.25 | 178 / 221 |
+| renewal (6 rows read, 1 row) | member reads | 64 | is the next opening read | 64 | 112 | 30.7 | 1.07 | 566 / 612 |
+| renewal (6 rows read, 1 row) | declared | 64 | its own statement | 1 | 30 | 1.0 | 4.00 | 31 / 62 |
+| renewal (6 rows read, 1 row) | declared | 64 | its own statement | 4 | 57 | 2.0 | 2.01 | 67 / 120 |
+| renewal (6 rows read, 1 row) | declared | 64 | its own statement | 16 | 227 | 8.0 | 0.50 | 68 / 113 |
+| renewal (6 rows read, 1 row) | declared | 64 | its own statement | 64 | 685 | 31.8 | 0.13 | 91 / 116 |
+| renewal (6 rows read, 1 row) | declared | 64 | is the next opening read | 1 | 31 | 1.0 | 3.01 | 32 / 58 |
+| renewal (6 rows read, 1 row) | declared | 64 | is the next opening read | 4 | 58 | 2.0 | 1.50 | 66 / 164 |
+| renewal (6 rows read, 1 row) | declared | 64 | is the next opening read | 16 | 211 | 8.0 | 0.38 | 71 / 145 |
+| renewal (6 rows read, 1 row) | declared | 64 | is the next opening read | 64 | 717 | 32.0 | 0.09 | 88 / 119 |
+  audit after A: slots with two headers 0, slots of more than one block 0, breaks of the chain 0, keys with two versions in a slot 0, groups reported committed 5723 of which missing 0, groups reported absent 0 of which present 0
+
+D. a renewal every 100 ms beside 16 submitters of units that read (a renewal's shape, member reads); 6 s a row; load ['14.68', '21.31', '28.86']
+| bound | reads of the others | renewal latency p50 / p90 / p99 ms | renewals | others per second |
+|---|---|---|---|---|
+| 1 | member reads | 502 / 561 / 568 | 12 | 30 |
+| 64 | member reads | 81 / 91 / 98 | 34 | 87 |
+| 64 | declared | 54 / 70 / 86 | 40 | 229 |
+  audit after D: slots with two headers 0, slots of more than one block 0, breaks of the chain 0, keys with two versions in a slot 0, groups reported committed 6176 of which missing 0, groups reported absent 0 of which present 0
+
+B. serial semantics inside a block; load ['13.57', '20.62', '28.48']
+  500 increments of one counter submitted at once: answers 1..500 each once: True; the counter is 500; versions of the counter in the log 8 (one for each block: 8 blocks, sizes 52 to 64)
+  audit after B: slots with two headers 0, slots of more than one block 0, breaks of the chain 0, keys with two versions in a slot 0, groups reported committed 6184 of which missing 0, groups reported absent 0 of which present 0
+
+C. faults; load ['13.57', '20.62', '28.48']
+  C1 a second writer took the slot: outcomes of the 20 members ['conflict-with-writer']; the counter is 500, as many as were answered committed: 500
+  C2 the lease of member 3 of 6 ended before the block was evaluated: outcomes ['committed', 'committed', 'lease-ended', 'committed', 'committed', 'committed'], answers [501, 502, 503, 503, 504, 505]; the counter is 505 (was 500)
+  C3 the work of member 2 of 4 threw after a write: outcomes ['committed', 'work failed: refused by its port', 'committed', 'committed']; the counter is 508 (was 505)
+  audit after C1 to C3: slots with two headers 0, slots of more than one block 0, breaks of the chain 0, keys with two versions in a slot 0, groups reported committed 6187 of which missing 0, groups reported absent 2 of which present 0
+  C4 8 kills under 16 submitters: answers {'committed': 1508, 'store-unavailable': 46}; the counter is 2016, the count of the members answered committed gives 2016; slots found used up 0; read-backs that the kill cut and that were asked again 1
+  audit after C4: slots with two headers 0, slots of more than one block 0, breaks of the chain 0, keys with two versions in a slot 0, groups reported committed 6376 of which missing 0, groups reported absent 6 of which present 0
+load at the end ['15.51', '20.60', '28.30']
