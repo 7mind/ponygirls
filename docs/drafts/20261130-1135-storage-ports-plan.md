@@ -24,7 +24,8 @@ until step 3.
   (all six; Log, 01:34 UTC), without landing.
   None of it is landed: the last landing run (on `5e90aa4d`) ended with case 6 of the restart acceptance INVALID
   for a reason outside the tree, and the owner has been asked how to proceed (Q264).
-- Running when this was written: S2-E2 (`agent/clickhouse-runtime-answers`), with a review gate. F7 is merged. To integrate a
+- Running when this was written: S2-E2 (`agent/clickhouse-runtime-answers`), S2-R (`agent/retrieval-clickhouse`)
+  and S2-A (`agent/accounts-clickhouse`), each with a review gate. F7 is merged. To integrate a
   slice: read its report and its review, apply or schedule every advisory, `git merge --no-ff`, add a Log line.
 - Open decisions: Q263 (may one case's log comparison leave out `waitingSeconds`), Q264 (the INVALID case 6).
 - To land: `.local/storage-ports/land-storage-ports-2.sh WORKTREE SHORT_HEAD NEW_OUTDIR` on a clean detached
@@ -330,6 +331,13 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   `shared-jvm` 67 / 656; `clickhouse-runtime-jvm` 11 / 124 (a member of the aggregate); `manure-backend` 34 / 505;
   `blabber-jvm` 20 / 670; no failure. Log: `.local/storage-ports/verify-83282f25-1/` (untracked). Still missing
   for a landing of this tree: the restart acceptance (Q264) and the native indexing-recovery acceptance.
+- 2026-12-01 01:45 UTC: started the two shared ClickHouse adapters in parallel from `0800bd0e`: S2-R
+  (`agent/retrieval-clickhouse`, new module `shared/retrieval-clickhouse`) and S2-A
+  (`agent/accounts-clickhouse`, new module `shared/service-auth-clickhouse`). Each runs the port's contract suites
+  on three stores, gives its views over a caller-supplied engine view (so that Haystack can put its item commit,
+  the index projection and the account reads into one unit), and writes its failure mapping against the shared
+  vocabulary; both merge `agent/storage-ports` in once S2-E2 has landed there. Both edit `build.sbt`, `flake.nix`,
+  the Nix source lists and `shared/scripts/test.sh`: the second to be merged merges the integration branch first.
 
 ## Owner decisions
 
