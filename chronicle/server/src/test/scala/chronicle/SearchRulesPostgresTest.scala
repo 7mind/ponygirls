@@ -10,10 +10,12 @@ import scala.util.{Failure,Random,Success,Try,Using}
 
 /** PostgreSQL holds the rules of search and of the archive that the storage port fixes (owner decision Q254; slice F8 of
   * the storage ports): over generated inputs, what it computes in SQL is what the backend-neutral definitions say. Each
-  * case names its definition. The first three ask PostgreSQL the expressions as the adapters write them; the others ask
+  * case names its definition. The first four ask PostgreSQL the expressions as the adapters write them; the others ask
   * the production adapters ([[PostgresSearch]], [[PostgresArchiveIndex]]) over a store the case ingested and published,
-  * and apply the definition to what the case stored. PostgreSQL only: the in-memory indexes apply the definitions
-  * themselves, and what a page is beside these rules is the contracts' of both stores (SearchIndexContract).
+  * and apply the definition to what the case stored; the last two ask PostgresExpressionHintStore and
+  * [[PostgresActivity]], whose orders are the same text order, over rows their fixtures plant. PostgreSQL only: the
+  * in-memory indexes apply the definitions themselves, and what a page is beside these rules is the contracts' of both
+  * stores (SearchIndexContract).
   *
   * Every generator is seeded, so a case's inputs are the same in every run; the ids a store gives its sessions are not,
   * and no input is derived from one. A case compares every input before it fails: its failure says how many inputs it
@@ -184,6 +186,99 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     assert(same>compared.size/3 && compared.size-same>compared.size/3 && lowered>150 && ignored>1200,measured)
   }}
 
+  /** A text of the form `java.time.Instant.parse` reads, which a filter's bound and a stored start are: a year of four
+    * digits from 0001 to 9999 or, one in ten, the year 0000 or a year with a sign; every month and day; a time of the
+    * day, `24:00:00` or the second 60; no fraction, a point alone, one to nine digits, a half of a microsecond with
+    * and without zeros after it, a fraction a nanosecond from a half or from the next second; `Z` or an offset of at
+    * most 18 hours, with seconds or without. */
+  private def instantText(g: Generator): String = {
+    val year=g.random.nextInt(10) match {
+      case 0 => g.pick(Vector("0000","+10000","-0001","-0015","-0016","+00015","+09999","+0000002026","-2026","-4713","+294276","+294277","-10000","+999999999"))
+      case 1 => g.pick(Vector("0001","0002","0004","0100","0400","1582","1600","1900","1969","1970","2000","2024","9998","9999"))
+      case _ => f"${g.between(1,9999)}%04d"
+    }
+    val month=g.between(1,12); val day=g.between(1,java.time.YearMonth.of(year.toInt,month).lengthOfMonth)
+    val clock=g.random.nextInt(20) match {
+      case 0 => "24:00:00"
+      case 1 | 2 => "23:59:60"
+      case 3 => g.pick(Vector("00:00:00","23:59:59","00:00:59","23:59:00","12:00:00"))
+      case _ => f"${g.between(0,23)}%02d:${g.between(0,59)}%02d:${g.between(0,59)}%02d"
+    }
+    def digits(count: Int): String = List.fill(count)(('0'+g.random.nextInt(10)).toChar).mkString
+    // The JVM reads 24:00:00 only with a fraction of nothing.
+    val fraction=if(clock=="24:00:00") g.pick(Vector("",".",".0",".000000000")) else g.random.nextInt(20) match {
+      case 0 | 1 => ""
+      case 2 => "."
+      case 3 | 4 | 5 => "."+digits(g.between(1,6))
+      case 6 | 7 | 8 | 9 | 10 | 11 => "."+digits(6)+g.pick(Vector("5","50","500"))
+      case 12 | 13 => "."+digits(6)+g.pick(Vector("499","501","49","51","4","6"))
+      case 14 | 15 => g.pick(Vector(".9999995",".999999500",".999999499",".9999994",".999999501",".999999999",".0000005",".000000500",".000000499",".000000501",".0000004",".000000001",".0001265",".0001255",".000126500"))
+      case _ => "."+digits(g.between(7,9))
+    }
+    val zone=g.random.nextInt(20) match {
+      case 0 => "z"
+      case 1 | 2 | 3 | 4 | 5 | 6 =>
+        val hours=g.pick(Vector(0,0,1,5,9,12,14,15,15,15,16,16,17,18)); val whole=hours==18
+        f"${g.pick(Vector("+","-"))}$hours%02d:${if(whole) 0 else g.pick(Vector(0,0,30,45,59))}%02d"+(if(g.chance(3)) f":${if(whole) 0 else g.pick(Vector(0,1,30,59))}%02d" else "")
+      case _ => "Z"
+    }
+    f"$year-$month%02d-$day%02d${if(g.chance(25)) "t" else "T"}$clock$fraction$zone"
+  }
+  /** The fraction of a second at which the decimal rounding to the even microsecond places an instant: 0 to 1,000,000. */
+  private def evenMicrosecond(instant: Instant): Long = { val whole=instant.getNano/1000; val rest=instant.getNano%1000; if(rest>500 || (rest==500 && whole%2==1)) whole+1L else whole.toLong }
+
+  test("specified: PostgreSQL's cast of an instant's text to timestamptz is SearchPolicy.microsecond, for every half of a microsecond and for generated texts of every form the JVM reads") { connection { c =>
+    val differing=new Differences
+    // PostgresSearch.filter casts both sides of a time bound, a text, to timestamptz: its microseconds since the epoch.
+    def microseconds(text: String): String = s"(extract(epoch FROM ($text)::timestamptz)*1000000)::bigint"
+    // The definition's answer for a text against PostgreSQL's (None: the cast refuses it). A definition that fails for
+    // a text the JVM reads differs from PostgreSQL, which places the text or refuses it.
+    def compare(text: String,stored: Option[Long],refusal: String): Unit = Try(SearchPolicy.microsecond(text)) match {
+      case Success(defined) => if(defined!=stored) differing.add(s"$text: PostgreSQL ${stored.fold(refusal)(_.toString)}, definition ${defined.fold("none")(_.toString)}")
+      case Failure(error) => differing.add(s"$text: PostgreSQL ${stored.fold(refusal)(_.toString)}, the definition fails with $error")
+    }
+    // Every half of a microsecond there is: the 1,000,000 fractions of six digits and a 5.
+    val second=Instant.parse("2026-02-03T00:00:00Z").getEpochSecond*1000000L
+    var uneven=0; var above=0; var carried=0
+    val halves=scan(c,s"SELECT k,${microseconds("'2026-02-03T00:00:00.'||lpad(k::text,6,'0')||'5Z'")} FROM generate_series(0,999999) k") { row =>
+      val k=row.getInt(1); val stored=row.getLong(2)
+      compare(f"2026-02-03T00:00:00.$k%06d5Z",Some(stored),"refuses it")
+      val even=k+k%2
+      if(stored-second!=even) { uneven+=1; if(stored-second>even) above+=1 }
+      if(stored-second==1000000L) carried+=1
+    }
+    // Generated texts: whether the cast reads each, and where it places it.
+    val g=new Generator(20261209L)
+    val drawn=List.fill(240000)(instantText(g)).distinct
+    val read=drawn.filter(text => Try(Instant.parse(text)).isSuccess)
+    val observed=read.grouped(20000).flatMap { group =>
+      Sql.rows(c,s"SELECT pg_input_is_valid(value,'timestamptz'),CASE WHEN pg_input_is_valid(value,'timestamptz') THEN ${microseconds("value")} END,(pg_input_error_info(value,'timestamptz')).sql_error_code " +
+        "FROM jsonb_array_elements_text(?::jsonb) WITH ORDINALITY item(value,place) ORDER BY place",array(group))(r => if(r.getBoolean(1)) Right(r.getLong(2)) else Left(r.getString(3)))
+    }.toList
+    var refused=Map.empty[String,Int]; var another=0; var ties=0; var unevenTies=0; var next=0; var zoned=0
+    read.zip(observed).foreach { (text,stored) =>
+      compare(text,stored.toOption,stored.fold(state => s"refuses it with $state",_ => ""))
+      stored match {
+        case Left(state) => refused=refused.updated(state,refused.getOrElse(state,0)+1)
+        case Right(value) =>
+          val instant=Instant.parse(text); val fraction=value-instant.getEpochSecond*1000000L
+          // Only a second 60 is placed elsewhere than at the JVM's instant to the microsecond: a second later.
+          if((fraction-instant.getNano/1000).abs>1) another+=1 else {
+            if(instant.getNano%1000==500) { ties+=1; if(fraction!=evenMicrosecond(instant)) unevenTies+=1 }
+            if(fraction==1000000L) next+=1
+          }
+          if(!text.toUpperCase(Locale.ROOT).endsWith("Z")) zoned+=1
+      }
+    }
+    val measured=s"$halves halves of a microsecond: $uneven that PostgreSQL does not place at the even microsecond, $above of them above it, $carried in the next second; ${read.size} generated texts that the JVM reads, of ${drawn.size}: " +
+      s"PostgreSQL refuses ${refused.values.sum} (${refused.toList.sorted.map((state,count) => s"$count with $state").mkString(", ")}) and places ${read.size-refused.values.sum}, $another of them a second after the JVM's instant (a second 60), " +
+      s"$ties at a half of a microsecond ($unevenTies not at the even one), $next in the next second, $zoned with an offset"
+    assertEquals(differing.result,none,measured)
+    assertEquals((halves,uneven,above,carried),(1000000,11550,5776,1),measured)
+    assertEquals((observed.size,read.size),(read.size,drawn.size),measured)
+    assert(read.size>230000 && refused.keySet==Set("22007","22008","22009") && refused.values.forall(_>1000) && another>2000 && ties>40000 && unevenTies>300 && next>1500 && zoned>30000,measured)
+  }}
+
   /** A snapshot of the source `namespace` with one raw record a message; the messages' ids are `m0`, `m1` ... in their
     * order. A second snapshot of one namespace is the next revision of its source. */
   private def snapshot(namespace: String,metadata: Metadata,texts: List[String],times: List[Option[String]]=Nil,source: SourceIdentity => SourceIdentity=identity): IngestRequest = {
@@ -204,13 +299,16 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
   /** A published session as search reads it: the metadata of its published revision and its tags, the metadata's and
     * the generated ones. */
   private final case class Published(metadata: Metadata,tags: Set[String])
-  /** Whether a session passes a filter, as [[SearchIndex]] states the filters. */
+  /** Whether a session passes a filter, as [[SearchIndex]] states the filters: a start and a bound where
+    * [[SearchPolicy.microsecond]] places each. */
   private def passes(filter: SearchFilter,session: Published): Boolean = {
-    val started=session.metadata.startedAt.map(Instant.parse)
+    val started=session.metadata.startedAt.map(placed)
     filter.project.forall(session.metadata.project.contains) && filter.gitBranch.forall(session.metadata.gitBranch.contains) &&
-      filter.after.forall(bound => started.exists(!_.isBefore(Instant.parse(bound)))) && filter.before.forall(bound => started.exists(!_.isAfter(Instant.parse(bound)))) &&
+      filter.after.forall(bound => started.exists(_>=placed(bound))) && filter.before.forall(bound => started.exists(_<=placed(bound))) &&
       filter.tags.forall(session.tags)
   }
+  /** Where the definition places a text of its domain. */
+  private def placed(text: String): Long = SearchPolicy.microsecond(text).getOrElse(throw new AssertionError(s"$text is outside the domain of SearchPolicy.microsecond"))
   /** The values of one field with the count of distinct sessions that have each. */
   private def counted(values: Seq[(Int,String)]): List[Facet] = values.distinct.groupMapReduce(_._2)(_ => 1)(_+_).toList.map(Facet.apply)
   /** The first place where two lists of facets differ, with the entries of both from there. */
@@ -219,10 +317,11 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     def shown(values: List[Facet]): String = values.slice(place,place+3).map(facet => s"${show(facet.value)} in ${facet.count}").mkString("[","; ","]")
     s"${stored.size} entries and ${wanted.size}; from place $place PostgreSQL ${shown(stored)}, definition ${shown(wanted)}"
   }
-  /** The start times of the sessions a filter bounds, and the bounds. They are a microsecond or more apart: PostgreSQL
-    * compares a filter's times as `timestamptz`, which keeps microseconds, and what a filter makes of a smaller
-    * difference is no rule of this suite. */
-  private val starts=Vector("2026-01-01T00:00:00Z","2026-02-01T00:00:00Z","2026-02-01T00:00:00.000001Z","2026-03-01T12:30:00Z")
+  /** The start times of the sessions a filter of the next two cases bounds, and its bounds. The second and the third
+    * are half a microsecond apart, and PostgreSQL places both at 127 microseconds, as [[SearchPolicy.microsecond]]
+    * says: the decimal rounding to the even microsecond parts them, and so does a comparison of the instants. The time
+    * rule itself is held by its own cases. */
+  private val starts=Vector("2026-01-01T00:00:00Z","2026-02-01T00:00:00.0001265Z","2026-02-01T00:00:00.000127Z","2026-03-01T12:30:00Z")
 
   test("specified: the pages of the tag catalog are TagSearchPolicy.matches and TagSearchPolicy.order applied to the published tags, for generated queries, filters, limits and positions") { database { store =>
     val g=new Generator(20261203L)
@@ -357,6 +456,103 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     val measured=s"${sessions.size} sessions with ${all.map(_.size).mkString(", ")} projects, branches and tags, of which ${all.map(_.count(_.count==1)).mkString(", ")} in one session; ${filters.size} filters, $listed values listed"
     assertEquals(differing.result,none,measured)
     assert(shared && units && listed>4000,measured)
+  }}
+
+  test("specified: a time filter passes the sessions whose start SearchPolicy.microsecond places within its bounds, for generated starts and bounds less than a microsecond apart, through PostgresSearch; a bound the cast refuses fails the read") { database { store =>
+    val g=new Generator(20261219L)
+    // Times within a fifth of a millisecond, where PostgreSQL places six halves not at the even microsecond (.0001255,
+    // .0001265, .0002485, .0002505, .0002535, .0002555), and at the end of the same second.
+    def time(): String = {
+      val micro=f"000${g.between(100,299)}%03d"
+      val fraction=g.random.nextInt(20) match {
+        case 0 | 1 | 2 | 3 | 4 | 5 => micro+g.pick(Vector("5","50","500"))
+        case 6 | 7 | 8 => g.pick(Vector("0001255","0001265","0002485","0002505","0002535","0002555","000126500","00012550"))
+        case 9 | 10 | 11 | 12 => micro
+        case 13 | 14 | 15 => micro+g.pick(Vector("499","501","4","6","49","51","001","999"))
+        case 16 => g.pick(Vector("9999995","999999500","999999499","9999994","999999501"))
+        case _ => micro+List.fill(g.between(1,3))(('0'+g.random.nextInt(10)).toChar).mkString
+      }
+      // One instant written with `Z`, in small letters, and with an offset.
+      g.random.nextInt(10) match {
+        case 0 => s"2026-02-03t00:00:00.${fraction}z"
+        case 1 => s"2026-02-03T01:00:00.$fraction+01:00"
+        case 2 => s"2026-02-02T08:00:01.$fraction-15:59:59"
+        case _ => s"2026-02-03T00:00:00.${fraction}Z"
+      }
+    }
+    // The review's example and its like; the start of the second written as a second 60 and as 24:00:00; no start.
+    val chosen=List("2026-02-03T00:00:00.000127Z","2026-02-03T00:00:00.0001265Z","2026-02-03T00:00:00.0001255Z","2026-02-03T00:00:00.000126Z","2026-02-03T00:00:01Z","2026-02-02T23:59:60Z","2026-02-02T24:00:00Z")
+    val sessions=(chosen.map(Option(_))++List(None)++List.fill(88)(Option.when(!g.chance(15))(time()))).zipWithIndex.map { (started,index) =>
+      val tag=f"s$index%02d"
+      publish(store,"a",store.archive.ingest("a",snapshot(s"timed-$index",plain.copy(startedAt=started,tags=List(tag)),List("timed"))).sessionId,List(Nil))
+      tag -> started
+    }
+    // The sessions a filter passes when a text is placed at `at`: by the definition, and by the two rules it is not.
+    def passing[A](filter: SearchFilter,at: String => A)(using order: Ordering[A]): List[String] =
+      sessions.collect { case (tag,Some(started)) if filter.after.forall(bound => order.gteq(at(started),at(bound))) && filter.before.forall(bound => order.lteq(at(started),at(bound))) => tag }.sorted
+    def even(text: String): BigInt = { val instant=Instant.parse(text); BigInt(instant.getEpochSecond)*1000000+evenMicrosecond(instant) }
+    def instants(text: String): Instant = Instant.parse(text)
+    val differing=new Differences
+    var reads=0; var selections=0; var some=0; var decimal=0; var exact=0
+    // A definition that does not place a time of this case, each of which PostgreSQL places, differs from it.
+    def compare(filter: SearchFilter): Unit = Try(passing(filter,placed)) match {
+      case Failure(error) => differing.add(s"after ${filter.after.getOrElse("none")}, before ${filter.before.getOrElse("none")}: the definition fails: $error")
+      case Success(wanted) => compared(filter,wanted)
+    }
+    def compared(filter: SearchFilter,wanted: List[String]): Unit = {
+      selections+=wanted.size; if(wanted.nonEmpty && wanted.size<sessions.size-sessions.count(_._2.isEmpty)) some+=1
+      if(passing(filter,even)!=wanted) decimal+=1
+      if(passing(filter,instants)!=wanted) exact+=1
+      def place(read: String)=s"after ${filter.after.getOrElse("none")}, before ${filter.before.getOrElse("none")}, $read"
+      def starts(tags: Seq[String]): String = tags.take(4).map(tag => s"$tag at ${sessions.toMap.apply(tag).getOrElse("no start")}").mkString("[","; ","]")
+      def listed(read: String,found: => List[Facet]): Unit = { reads+=1; Try(found) match {
+        case Failure(error) => differing.add(s"${place(read)}: PostgreSQL failed with $error, definition ${wanted.size} sessions")
+        case Success(values) => if(values!=wanted.map(Facet(_,1))) differing.add(s"${place(read)}: PostgreSQL ${values.size} sessions, definition ${wanted.size}; only PostgreSQL ${starts(values.map(_.value).diff(wanted))}, only the definition ${starts(wanted.diff(values.map(_.value)))}")
+      }}
+      // Each session has a tag of its own, so the tag catalog and the facets name the sessions that pass.
+      listed("the tag catalog",store.search.tags("a",TagSearchQuery("",filter,None,100)))
+      if(reads%6==0) listed("the facets",store.search.facets("a",filter).tags.sortBy(_.value))
+      reads+=1
+      Try(store.search.search("a",SearchQuery("",SearchMode.Lexical,filter,3,0),None)) match {
+        case Failure(error) => differing.add(s"${place("search")}: PostgreSQL failed with $error, definition ${wanted.size} sessions")
+        case Success(result) =>
+          val tags=result.hits.flatMap(_.session.metadata.tags)
+          if(result.total!=wanted.size || tags.size!=math.min(3,wanted.size) || !tags.forall(wanted.contains)) differing.add(s"${place("search")}: PostgreSQL counts ${result.total} sessions with the hits $tags, definition ${wanted.size}")
+      }
+    }
+    val bounds=chosen++List("2026-02-03T00:00:00Z","2026-02-03T00:00:00.9999995Z","2026-02-03T00:00:00.000126500Z","2026-02-03T00:00:00.0002485Z","2026-02-03T00:00:00.0002535Z")
+    val filters=bounds.flatMap(bound => List(unfiltered.copy(before=Some(bound)),unfiltered.copy(after=Some(bound)),unfiltered.copy(after=Some(bound),before=Some(bound))))++List.fill(600)(g.random.nextInt(4) match {
+      case 0 => unfiltered.copy(after=Some(time()))
+      case 1 => unfiltered.copy(before=Some(time()))
+      case 2 => unfiltered.copy(after=Some(time()),before=Some(time()))
+      case _ => val at=time(); unfiltered.copy(after=Some(at),before=Some(time()).filter(_ => g.chance(3)).orElse(Some(at)))
+    })
+    filters.foreach(compare)
+    // Bounds of every form the JVM reads: the read fails with the cast's failure exactly where the definition has no
+    // place for the bound, and answers by the definition where it has one.
+    val outside=List("0000-01-01T00:00:00Z","0000-12-31T24:00:00Z","+10000-01-01T00:00:00Z","+09999-12-31T00:00:00Z","-0001-01-01T00:00:00Z","-0016-01-01T00:00:00Z","2026-02-03T00:00:00+16:00","2026-02-03T00:00:00-18:00","2026-02-03T23:59:60.5Z","2026-02-03T23:59:60.000000501Z")
+    val formed=outside++List.fill(150)(instantText(g)).filter(text => Try(Instant.parse(text)).isSuccess)
+    var refused=0
+    formed.zipWithIndex.foreach { (bound,index) =>
+      val filter=if(index%2==0) unfiltered.copy(after=Some(bound)) else unfiltered.copy(before=Some(bound))
+      Try(SearchPolicy.microsecond(bound)) match {
+        case Failure(error) => differing.add(s"the bound $bound: the definition fails with $error")
+        case Success(Some(_)) => compare(filter)
+        case Success(None) =>
+          refused+=1
+          val failures=List[(String,() => Any)]("the tag catalog" -> (() => store.search.tags("a",TagSearchQuery("",filter,None,100))),"the facets" -> (() => store.search.facets("a",filter)),"search" -> (() => store.search.search("a",SearchQuery("",SearchMode.Lexical,filter,3,0),None)))
+          failures.foreach { (read,run) => reads+=1; Try(run()) match {
+            case Failure(StorageFailure(StorageFailureClass.Fault,Some(state),_)) if Set("22007","22008","22009")(state) => ()
+            case other => differing.add(s"the bound $bound, which the definition does not place, $read: PostgreSQL $other, where the statement's failure of the class Fault is due")
+          }}
+      }
+    }
+    val started=sessions.flatMap(_._2)
+    val halves=started.count(text => Instant.parse(text).getNano%1000==500)
+    val measured=s"${sessions.size} sessions, ${started.size} with a start at ${started.flatMap(text => Try(placed(text)).toOption).distinct.size} microseconds ($halves starts at a half of a microsecond); ${filters.size} filters and ${formed.size} bounds of every form ($refused that the definition does not place) in $reads reads: " +
+      s"$selections selections, $some filters that pass some sessions and not all; the decimal rounding to the even microsecond answers $decimal filters otherwise, a comparison of the instants $exact"
+    assertEquals(differing.result,none,measured)
+    assert(sessions.size==96 && halves>25 && filters.size>630 && some>350 && decimal>60 && exact>100 && refused>25 && formed.size-refused>90,measured)
   }}
 
   /** A session of the archive as a case ingests it: by the layout before epochs or by epochs, and its revisions in
@@ -781,4 +977,78 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     assertEquals(rows.map(_.head.id).toSet,heads.keySet,measured)
     assert(states==5 && expressions.size>300 && some>170,measured)
   }}
+
+  test("specified: the values PostgresExpressionHintStore reads are in the order of their folds and then of themselves, both by TextOrder.codePoints, for generated tags") {
+    val g=new Generator(20261226L)
+    // Tags of the archive's values of mixed case (so many are of one fold) and generated ones; a head's own, and those of its publication.
+    def value(): String = if(g.chance(3)) g.pick(archiveValues) else g.text(orderAlphabet,1,4)
+    val heads=List.tabulate(12)(index => HintTestData.head(index+1,"a",s"hinted-$index",List("project"),List.fill(g.between(5,40))(value()),List.fill(g.between(0,20))(value()).distinct))
+    // Another owner's head, which the reader may not read, holds tags of its own.
+    val foreign=HintTestData.head(100,"b","hinted-private",List("project"),List("private only"),List("private generated"))
+    PostgresAdapter.hintsDatabase(HintTestData.seed.copy(heads=heads:+foreign,jobs=Nil,reports=Nil,disabled=Set.empty,shared=Set.empty)) { (_,db) =>
+      val store=new PostgresExpressionHintStore(db,new PostgresArchive(db,Fixtures.config()),java.time.Clock.fixed(HintTestData.now,java.time.ZoneOffset.UTC))
+      val stored=heads.flatMap(head => head.current.metadata.tags++head.publishedTags).distinct
+      // ExpressionHintStore.read: the candidates by their folds and then by themselves.
+      def defined(prefix: String): List[String] = stored.filter(tag => TextFold.fold(tag).startsWith(TextFold.fold(prefix))).sortBy(tag => (TextFold.fold(tag),tag))(using Ordering.Tuple2(using TextOrder.codePoints,TextOrder.codePoints))
+      val prefixes=""::List.fill(60)(g.slice(g.pick(stored.toVector),2)).distinct
+      val differing=new Differences
+      var listed=0
+      for(prefix <- prefixes; limit <- List(1000,5)) {
+        val wanted=defined(prefix).take(limit); listed+=wanted.size
+        Try(store.read("a",HintTestData.archive,Some(HintField.Tag),prefix,limit)) match {
+          case Failure(error) => differing.add(s"prefix ${show(prefix)}, limit $limit: PostgreSQL failed with $error")
+          case Success(found) => if(found.values!=wanted) {
+            val place=found.values.zip(wanted).indexWhere(_!=_) match { case -1 => math.min(found.values.size,wanted.size); case at => at }
+            differing.add(s"prefix ${show(prefix)}, limit $limit: ${found.values.size} values and ${wanted.size}; at place $place PostgreSQL ${found.values.lift(place).fold("nothing")(show)}, definition ${wanted.lift(place).fold("nothing")(show)}")
+          }
+        }
+      }
+      val all=defined("")
+      val folds=all.groupBy(TextFold.fold).values.count(_.size>1)
+      val units=all!=stored.sortBy(tag => (TextFold.fold(tag),tag))
+      val measured=s"${all.size} tags of ${heads.size} heads, $folds folds that several tags share; ${prefixes.size} prefixes under two limits, $listed values listed; the order of UTF-16 units ${if(units) "orders them otherwise" else "orders them alike"}"
+      assertEquals(differing.result,none,measured)
+      assert(all.size>200 && folds>8 && units && listed>400 && !all.exists(_.startsWith("private")),measured)
+    }
+  }
+
+  test("specified: PostgresActivity pages collectors by their ids, and jobs by the fold of a text sort key, in TextOrder.codePoints") {
+    val g=new Generator(20261236L)
+    val ids=Iterator.continually(g.text(orderAlphabet,1,4)).distinct.take(150).toList
+    // A job's reason is its sort key under the fold; one job in eight has none, and many share a fold.
+    val reasons=List.fill(70)(Option.when(!g.chance(8))(if(g.chance(3)) g.pick(archiveValues) else g.text(foldAlphabet,1,4)))
+    val heads=reasons.indices.toList.map(index => ActivityTestData.head(index+1,"a",1,s"job/$index",false))
+    val jobs=reasons.zipWithIndex.map { (reason,index) => val planted=ActivityTestData.job(index+1001,index+1,1,ActivityTestData.target,JobState.Failed,None); planted.copy(info=planted.info.copy(error=reason)) }
+    PostgresAdapter.activity(ActivityTestData.Seed(heads,jobs,ids.map(ActivityTestData.report("a",_,0)),Set.empty,ActivityTestData.now)) { index =>
+      val differing=new Differences
+      var pages=0
+      /** Every page of a read from its first, by its cursors. */
+      def paged[A](page: Option[String] => (List[A],Option[String])): List[A] = {
+        val out=List.newBuilder[A]; var cursor=Option.empty[String]; var more=true
+        while(more) { val (rows,next)=page(cursor); out++=rows; cursor=next; pages+=1; more=next.nonEmpty && pages<2000 }
+        out.result()
+      }
+      // A head's namespace is its collector where no report names one: these ids are collectors too.
+      val collectors=ids++heads.map(_.namespace)
+      for(direction <- SortDirection.all; limit <- List(100,7)) {
+        val order=if(direction==SortDirection.Asc) TextOrder.codePoints else TextOrder.codePoints.reverse
+        def place=s"$direction, pages of $limit"
+        Try(paged(cursor => { val page=index.summary(ActivityTestData.user,ActivityQuery("",ActivityCollectorSort.CollectorId,direction,cursor,limit)); (page.collectors.map(_.collectorId),page.nextCursor) })) match {
+          case Failure(error) => differing.add(s"collectors $place: PostgreSQL failed with $error")
+          case Success(found) => val wanted=collectors.sorted(using order); if(found!=wanted) differing.add(s"collectors $place: ${found.size} ids and ${wanted.size}; at place ${found.zip(wanted).indexWhere(_!=_)} PostgreSQL ${found.zip(wanted).find(_!=_).fold("the same")((stored,defined) => s"${show(stored)}, definition ${show(defined)}")}")
+        }
+        // The jobs by the folds of their reasons, a job without one last in both directions, jobs of one fold by their ids.
+        val wanted=jobs.sortBy(job => (job.info.error.map(TextFold.fold),job.info.id.toString))(using Ordering.Tuple2(using TextOrder.absentLast(order),Ordering.String)).map(_.info.id)
+        Try(paged(cursor => { val page=index.jobs("a",ActivityJobsQuery(None,ActivityJobScope.All,"",ActivityJobSort.Reason,direction,cursor,limit)); (page.jobs.map(_.job.id),page.nextCursor) })) match {
+          case Failure(error) => differing.add(s"jobs $place: PostgreSQL failed with $error")
+          case Success(found) => if(found!=wanted) differing.add(s"jobs $place: ${found.size} jobs and ${wanted.size}; from place ${found.zip(wanted).indexWhere(_!=_)} PostgreSQL and the definition differ")
+        }
+      }
+      val keys=reasons.flatten.map(TextFold.fold)
+      val units=collectors.sorted!=collectors.sorted(using TextOrder.codePoints) && keys.sorted!=keys.sorted(using TextOrder.codePoints)
+      val measured=s"${collectors.size} collectors and ${jobs.size} jobs (${reasons.count(_.isEmpty)} without a reason, ${keys.size-keys.distinct.size} with the fold of a job before them) in both directions, $pages pages; the order of UTF-16 units ${if(units) "orders both otherwise" else "orders one of them alike"}"
+      assertEquals(differing.result,none,measured)
+      assert(collectors.size==220 && reasons.count(_.isEmpty)>3 && keys.size-keys.distinct.size>8 && units && pages>80,measured)
+    }
+  }
 }

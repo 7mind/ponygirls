@@ -5,9 +5,10 @@ import java.util.UUID
 
 /** What the in-memory indexes define for themselves, as the ports leave it to a backend (owner decision Q254): the
   * lexical language `words` and the scores of search, and the archive's ranking with the name its cursors carry
-  * ([[MemorySearch]]). In memory only: PostgreSQL's language and ranking are another rule, held by its own suites
-  * (McpSearchGuidanceTest, IndexedSearchTest, ArchiveRelevanceTest). What both keep is SearchIndexContract's and
-  * ArchiveIndexContract's. */
+  * ([[MemorySearch]]); and what a time-filtered read does with a stored start that the port's time rule does not
+  * place, which [[SearchIndex]] leaves open. In memory only: PostgreSQL's language and ranking are another rule, held
+  * by its own suites (McpSearchGuidanceTest, IndexedSearchTest, ArchiveRelevanceTest). What both keep is
+  * SearchIndexContract's and ArchiveIndexContract's. */
 final class MemorySearchRulesTest extends munit.FunSuite {
   private def withStore(f: ContractStore => Unit): Unit = MemoryAdapter.store(Fixtures.config())(f)
   private val none=SearchFilter(None,None,None,None,Nil)
@@ -49,6 +50,32 @@ final class MemorySearchRulesTest extends munit.FunSuite {
     val hybrid=scored(SearchMode.Hybrid,"bridge").toMap
     assertEqualsDouble(hybrid(near),1.0/61,1e-15); assertEqualsDouble(hybrid(middle),1.0/62+1.0/61,1e-15); assertEqualsDouble(hybrid(far),1.0/63+1.0/62,1e-15)
     assertEquals(scored(SearchMode.Hybrid,"bridge").map(_._1),List(middle,far,near))
+  }}
+
+  test("a stored start outside the domain of the port's time rule fails `projection` the time-filtered reads that compare it, those of its corpus whose project and branch it passes, and no other read") { withStore { s =>
+    def stored(owner: String,started: String,project: String): UUID = {
+      val base=Fixtures.snapshot(); val receipt=s.archive.ingest(owner,base.copy(metadata=base.metadata.copy(startedAt=Some(started),project=Some(project),tags=List("t"))))
+      val claim=s.archive.claim(Set(s.config.profile),ClaimScope.Owner(owner),300).get
+      assert(s.archive.publish(claim,List(IndexedChunk(Fragments.split(claim.messages.decoded).head.copy(sessionId=receipt.sessionId),List(1.0,0.0,0.0)))))
+      receipt.sessionId
+    }
+    val placed=stored("a","2026-02-03T00:00:00Z","p")
+    // The year 0000, and the last instant the JVM has, whose microseconds no Long holds.
+    stored("a","0000-01-01T00:00:00Z","q"); stored("a","+1000000000-12-31T23:59:59.999999999Z","q")
+    val timed=none.copy(after=Some("2026-01-01T00:00:00Z"))
+    def reads(reader: String,filter: SearchFilter): List[() => Any] = SearchMode.all.map(mode => () => s.search.search(reader,SearchQuery("",mode,filter,10,0),Option.when(mode!=SearchMode.Lexical)(List(1.0,0.0,0.0))))++
+      List(() => s.search.facets(reader,filter),() => s.search.tags(reader,TagSearchQuery("",filter,None,10)))
+    List(timed,none.copy(before=Some("2026-12-31T00:00:00Z")),timed.copy(tags=List("absent"))).foreach(filter => reads("a",filter).foreach(read => assertEquals(intercept[DomainError](read()).code,"projection",filter.toString)))
+    // No time bound compares a start, and the filter's project is asked before its times.
+    assertEquals(s.search.search("a",SearchQuery("",SearchMode.Lexical,none,10,0),None).total,3)
+    assertEquals(s.search.search("a",SearchQuery("",SearchMode.Lexical,timed.copy(project=Some("p")),10,0),None).hits.map(_.session.id),List(placed))
+    assertEquals(s.search.facets("a",timed.copy(project=Some("p"))).projects,List(Facet("p",1))); assertEquals(s.search.tags("a",TagSearchQuery("",timed.copy(project=Some("p")),None,10)),List(Facet("t",1)))
+    // Another reader's corpus has no such start: its reads answer (PostgreSQL's facets and tags fail for these too).
+    val other=stored("b","2026-02-03T00:00:00Z","p")
+    assertEquals(s.search.search("b",SearchQuery("",SearchMode.Lexical,timed,10,0),None).hits.map(_.session.id),List(other))
+    assertEquals(s.search.facets("b",timed).projects,List(Facet("p",1))); assertEquals(s.search.tags("b",TagSearchQuery("",timed,None,10)),List(Facet("t",1)))
+    // A bound of that last instant is refused as every bound outside the domain is.
+    reads("b",none.copy(after=Some("+1000000000-12-31T23:59:59.999999999Z"))).foreach(read => assertEquals(intercept[DomainError](read()).code,"invalid"))
   }}
 
   test("the archive's ranking: a row's score is the number of pairs of a text operand that is not negated and a leg that selected it, before recency; a relevance cursor carries the score under the rule's name") { withStore { s =>

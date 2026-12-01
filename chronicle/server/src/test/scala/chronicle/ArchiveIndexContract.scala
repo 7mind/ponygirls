@@ -3,6 +3,7 @@ package chronicle
 import chronicle.api.*
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
+import java.time.{Clock,ZoneOffset}
 import java.util.{Base64,UUID}
 import scala.collection.mutable.ListBuffer
 
@@ -16,9 +17,10 @@ import scala.collection.mutable.ListBuffer
   * refused by any other. PostgreSQL's ranking is held by ArchiveRelevanceTest, the in-memory one by MemorySearchRulesTest.
   *
   * Whole from the PostgreSQL-only suites, their SQL arrangement replaced by the store's hooks: from ArchiveIndexTest the
-  * cases named "BG GoodCommunication ..."; from ArchiveSearchTest the six after them; from ArchivePublishedFormatTest
-  * the two named "Blackbox GoodCommunication ...". Each of those suites says of the cases it keeps why PostgreSQL
-  * alone has them. The last cases state the port's guarantees. */
+  * cases named "BG GoodCommunication ..."; from ArchiveSearchTest the seven after them (the last, of the Historian
+  * capsules, reads the store's Activity index beside the archive: ContractStore.activity); from
+  * ArchivePublishedFormatTest the two named "Blackbox GoodCommunication ...". Each of those suites says of the cases
+  * it keeps why PostgreSQL alone has them. The last cases state the port's guarantees. */
 abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuite {
   private def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   private val east=List(1.0,0.0,0.0)
@@ -329,6 +331,35 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(s.archive.session("a",id).view.revision,2)
     assertEquals(s.archive.messages("a",id,0,10,Some(pinned)).messages.head.text,"old immutable evidence")
   }}
+  test("Historian capsules use generic HEAD search, current publication, activity metadata and live ACL filtering") { withStore { s =>
+    val original=HistorianFixtures.snapshot(); val out=s.archive.ingest("a",original)
+    val privateSource=s.archive.ingest("b",original.copy(requestId=UUID.randomUUID()))
+    val expression="mode:lexical format:HiStOrIaN producer:Historian capsule"
+    val initial=cards(s,"a",card(expression))
+    assertEquals(initial.page.rows.map(_.head.id),List(out.sessionId)); assertEquals(initial.page.total,1L)
+    assertEquals(initial.page.rows.head.head.source,original.source)
+    assertEquals(initial.evidence.head.matches.head.span.messageId,"episode")
+    assertEquals(s.archive.messages("a",out.sessionId,0,100,Some(ContentView(1,None))).messages,original.messages)
+    val taken=claim(s,"a")
+    assert(s.archive.publishProblems(taken,ProblemPublicationFixtures.oneProblem(taken)))
+    val published=cards(s,"a",card("mode:semantic format:historian capsule"))
+    assertEquals(published.page.rows.map(_.head.id),List(out.sessionId))
+    assertEquals(published.evidence.head.matches.head.kind,ArchiveMatchKind.Semantic)
+    val revised=HistorianFixtures.next(original); val updated=s.archive.ingest("a",revised)
+    assertEquals(updated.sessionId,out.sessionId)
+    val head=cards(s,"a",card(expression+" succeeded"))
+    assertEquals(head.page.rows.map(_.head.id),List(out.sessionId)); assertEquals(head.page.rows.head.head.revision,2)
+    // The store's Activity index, its reads judged at the store's present.
+    val activity=s.activity(ActivityClaimOrderView.default,Clock.fixed(s.now,ZoneOffset.UTC))
+    val jobs=ActivityJobsQuery(None,ActivityJobScope.Current,"format:historian",ActivityJobSort.JobId,SortDirection.Asc,None,100)
+    assertEquals(activity.jobs("a",jobs).jobs.map(_.job.id),List(updated.jobId))
+    assertEquals(activity.jobs("b",jobs).jobs.map(_.job.id),List(privateSource.jobId))
+    s.share("b","a")
+    assertEquals(cards(s,"a",card(expression)).page.total,2L)
+    assertEquals(activity.jobs("a",jobs).jobs.map(_.job.id),List(updated.jobId))
+    s.revokeSharing("b","a")
+    assertEquals(cards(s,"a",card(expression)).page.total,1L)
+  }}
 
   private def format(s: ContractStore,reader: String): ArchiveResult = s.archiveIndex.browse(reader,ArchiveQuery("",ArchiveSort.Title,SortDirection.Asc,None,10,false),ArchiveExpression.parse(""),Nil)
   test("Blackbox GoodCommunication: published format survives queued running and failed same-revision replacement independently of job state") { withStore { s =>
@@ -518,6 +549,26 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     val heavy=snapshot(List("needle heavy")); s.archive.ingest("c",heavy.copy(metadata=heavy.metadata.copy(title="T"*70000)))
     assertEquals(intercept[DomainError](cards(s,"c",card(""))).code,"read-budget")
     assertEquals(browse(s,"c",card("")).total,1L)
+  }}
+  test("authorization precedes a text operand's candidate bound: more pieces than the bound, of an owner the reader may not read and all nearer to the operand's vector, take no place in the reader's window") { withStore { s =>
+    // The reader's one piece is far from the operand's vector (a cosine distance of 0.29); each of the other owner's is within 0.006 of it.
+    val own=publish(s,"a",source(List("own distant piece")),_ => List(1.0,1.0,0.0))
+    val foreign=s.archive.ingest("b",source(List("private pieces"))).sessionId
+    s.storePublication(claim(s,"b"),List.tabulate(SearchPolicy.candidatesPerLeg+1)(index => IndexedChunk(Chunk(UUID.randomUUID(),foreign,"synthetic piece","synthetic",Nil,Nil,0.0),List(1.0,(index+1)*0.0001,0.0))))
+    // Safe under an approximate vector index: one piece qualifies for the reader, fewer than the bound, and of such a
+    // set the port has all in the window, or the read failed. No head of the reader holds the operand literally.
+    for(mode <- List("semantic","hybrid")) {
+      val q=card(s"mode:$mode needle"); val page=browse(s,"a",q)
+      assertEquals((page.rows.map(_.head.id),page.total),(List(own),1L),mode)
+      assertEquals((page.textScope,page.annChunkLimitPerOperand),(ArchiveTextScope.BoundedCandidateSets,Some(SearchPolicy.candidatesPerLeg)),mode)
+      assertEquals(page.rows.head.matchedView,page.rows.head.publishedView,mode); assert(page.rows.head.matchedView.nonEmpty,mode)
+      val found=cards(s,"a",q)
+      assertEquals(found.page,page,mode); assertEquals(found.evidence.map(evidence => evidence.sessionId -> evidence.matches.map(_.kind)),List(own -> List(ArchiveMatchKind.Semantic)),mode)
+    }
+    // The other owner's pieces are in that owner's window, which they more than fill. Safe: whichever of them it
+    // holds, they are pieces of one session, and a window that came short would fail the read.
+    val theirs=browse(s,"b",card("mode:semantic needle"))
+    assertEquals((theirs.rows.map(_.head.id),theirs.total),(List(foreign),1L))
   }}
 }
 final class ArchiveIndexDummyTest extends ArchiveIndexContract(MemoryAdapter)

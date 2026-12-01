@@ -27,10 +27,10 @@ final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean
   * indexing epoch and ends by requiring it unchanged ([[AccessEpochs.requireIndexing]]).
   *
   * What the ports fix is applied from the backend-neutral definitions: visibility and the corpus, the filters
-  * (SearchPolicy.validate), the archive's fields, keys, orders and cursor positions ([[ArchiveRows]]), lexical
-  * membership ([[ArchiveProjection.holds]]), literal evidence ([[TextFold.position]], [[TextFold.occurrence]]), the tag
-  * catalog ([[TagSearchPolicy]]), facet and hit order ([[SearchPolicy]]), the cursor formats ([[ArchivePaging]]), the
-  * charges ([[ReadBudget.bytes]], [[JsonUtf8Size]]).
+  * (SearchPolicy.validate, and SearchPolicy.microsecond for their times), the archive's fields, keys, orders and
+  * cursor positions ([[ArchiveRows]]), lexical membership ([[ArchiveProjection.holds]]), literal evidence
+  * ([[TextFold.position]], [[TextFold.occurrence]]), the tag catalog ([[TagSearchPolicy]]), facet and hit order
+  * ([[SearchPolicy]]), the cursor formats ([[ArchivePaging]]), the charges ([[ReadBudget.bytes]], [[JsonUtf8Size]]).
   *
   * What a backend defines (owner decision Q254) is this index's own:
   *
@@ -47,6 +47,10 @@ final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean
   *    How near a piece is does not order rows.
   *  - '''A semantic window is exact.''' Every qualifying piece is compared with the vector; the window is the nearest
   *    ones, pieces of equal distance by session, ordinal and id. It is never short, so no read fails for it.
+  *  - '''A stored start that the port's time rule does not place''' ([[SearchPolicy.microsecond]]: outside its domain),
+  *    which [[SearchIndex]] leaves to the backend, fails a read `projection` when a time bound is compared with it: in
+  *    a session of the reader's corpus whose project and branch pass the filter. A read without a time bound compares
+  *    none. PostgreSQL fails in those cases too, with its statement's failure, and in others of its own.
   *
   * What it charges for the page of `sourceSearch`, the rows a backend selects by its own layout, is the JSON of each
   * returned row and, for a cursor's anchor, the key read again; PostgreSQL charges the rows of its page relation. */
@@ -82,11 +86,26 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   /** The corpus of search: the sessions of the reading whose owner's indexing is on and that have a publication. */
   private def corpus(state: MemoryReading): List[(MemoryHead,MemoryPublished)] = state.heads.flatMap(head => head.indexed.map(head -> _))
   private def sessionTags(published: MemoryPublished): List[String] = (published.request.metadata.tags++published.tags).distinct
-  private def passes(filter: SearchFilter,published: MemoryPublished): Boolean = {
+  /** A filter's time bounds, `after` and `before`, as the port compares them ([[SearchPolicy.microsecond]]). */
+  private final case class TimeBounds(after: Option[Long],before: Option[Long])
+  /** The time bounds of a filter that [[SearchPolicy.validate]] admitted; `invalid` for a bound outside the domain of
+    * the port's rule, in every read and whatever its corpus, where PostgreSQL's statement fails on its cast. Each read
+    * asks at the point where PostgreSQL executes its statement, after its other refusals. */
+  private def timeBounds(filter: SearchFilter): TimeBounds = {
+    def bound(text: Option[String]): Option[Long] = text.map(value => SearchPolicy.microsecond(value).getOrElse(throw DomainError("invalid","time filter outside the instants a store compares")))
+    TimeBounds(bound(filter.after),bound(filter.before))
+  }
+  /** Whether a session of the corpus passes `filter`, whose time bounds are `times`. A stored start outside the domain
+    * of the port's rule, which the port leaves to the backend, fails the read `projection` when a time bound is
+    * compared with it: for a session whose project and branch pass (PostgreSQL fails then too, and in other cases of
+    * its own: [[PostgresSearch]]). */
+  private def passes(filter: SearchFilter,times: TimeBounds,published: MemoryPublished): Boolean = {
     val metadata=published.request.metadata
-    val started=metadata.startedAt.flatMap(SearchPolicy.microsecond)
-    filter.project.forall(metadata.project.contains) && filter.gitBranch.forall(metadata.gitBranch.contains) &&
-      filter.after.forall(bound => started.exists(_>=SearchPolicy.microsecond(bound).get)) && filter.before.forall(bound => started.exists(_<=SearchPolicy.microsecond(bound).get)) &&
+    def timed: Boolean = (times.after.isEmpty && times.before.isEmpty) || {
+      val started=metadata.startedAt.map(text => SearchPolicy.microsecond(text).getOrElse(throw DomainError("projection","a stored start outside the instants a time filter compares")))
+      times.after.forall(bound => started.exists(_>=bound)) && times.before.forall(bound => started.exists(_<=bound))
+    }
+    filter.project.forall(metadata.project.contains) && filter.gitBranch.forall(metadata.gitBranch.contains) && timed &&
       { val tags=sessionTags(published).toSet; filter.tags.forall(tags) }
   }
   /** PassageStorage.requireCurrentPublications. */
@@ -109,8 +128,9 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
     if(!lexicalMode) semantic(state)
     SearchPolicy.validate(q.filter)
     val wanted=if(lexicalMode) Nil else queryVector(vector)
+    val times=timeBounds(q.filter)
     val text=Words.query(q.query)
-    val pieces=for { (head,published) <- corpus(state) if passes(q.filter,published); (piece,ordinal) <- published.pieces.zipWithIndex }
+    val pieces=for { (head,published) <- corpus(state) if passes(q.filter,times,published); (piece,ordinal) <- published.pieces.zipWithIndex }
       yield Candidate(head,published,ordinal,piece,text.score(document(piece.chunk)),if(lexicalMode) 0.0 else distance(piece.vector,wanted))
     val limit=SearchPolicy.candidatesPerLeg
     val scored: List[(Candidate,Double)] = q.mode match {
@@ -150,7 +170,8 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   def facets(reader: String,f: SearchFilter,readBudget: ReadBudget): FacetsResult = read(reader) { state =>
     requireCurrent(state)
     SearchPolicy.validate(f)
-    val selected=corpus(state).filter((_,published) => passes(f,published))
+    val times=timeBounds(f)
+    val selected=corpus(state).filter((_,published) => passes(f,times,published))
     def field(values: List[(UUID,String)]): List[Facet] = counted(values).map(Facet.apply).sorted(using SearchPolicy.facetOrder).take(SearchPolicy.facetValuesPerField)
     val fields=List(
       field(selected.flatMap((head,published) => published.request.metadata.project.map(head.id -> _))),
@@ -165,7 +186,8 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
     TagSearchPolicy.validate(q); SearchPolicy.validate(q.filter)
     read(reader) { state =>
       requireCurrent(state)
-      val all=counted(corpus(state).filter((_,published) => passes(q.filter,published)).flatMap((head,published) => sessionTags(published).map(head.id -> _)))
+      val times=timeBounds(q.filter)
+      val all=counted(corpus(state).filter((_,published) => passes(q.filter,times,published)).flatMap((head,published) => sessionTags(published).map(head.id -> _)))
       val page=all.filter((tag,_) => TagSearchPolicy.matches(tag,q.query) && q.afterTag.forall(position => TagSearchPolicy.order.gt(tag,position)))
         .sortBy(_._1)(using TagSearchPolicy.order).take(q.limit).map((tag,count) => Facet(tag,TagSearchPolicy.count(count.toLong)))
       readBudget.admit(page.map(facet => ReadBudget.bytes(Json.obj("value"->Json.fromString(facet.value),"n"->Json.fromInt(facet.count)))).sum)

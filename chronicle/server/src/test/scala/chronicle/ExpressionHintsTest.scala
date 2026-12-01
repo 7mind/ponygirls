@@ -35,12 +35,6 @@ private object HintTestData {
     val jobs=List(Job(id(101),id(1),2,target,"current-reason"),Job(id(102),id(1),1,target,"historical-reason"),Job(id(103),id(1),2,"obsolete-profile","obsolete-reason"),Job(id(104),id(2),1,target,"orphan-reason"),Job(id(105),id(3),1,target,"wildcard-reason"),Job(id(106),id(4),1,target,"percent-reason"),Job(id(107),id(5),1,target,"private-reason"),Job(id(108),id(7),1,target,"purged-reason"))
     Seed(heads,jobs,List(Report("a","base",now),Report("a","base/episode",now),Report("a","percent%",now),Report("a","report-only",now),Report("b","orphan",now)),List("a","b","c"),Set("c"),Set.empty)
   }
-  def compare(left: String,right: String): Int = {
-    val a=left.codePoints().toArray; val b=right.codePoints().toArray
-    var i=0
-    while(i<a.length && i<b.length) { if(a(i)!=b(i)) return Integer.compare(a(i),b(i)); i+=1 }
-    Integer.compare(a.length,b.length)
-  }
 }
 private trait HintFixture {
   def index: ExpressionHintIndex
@@ -228,7 +222,7 @@ private final class DummyHints(initial: HintTestData.Seed) extends HintFixture {
     val namespace=head.current.source.collectorNamespace
     state.reports.filter(r => r.owner==reader && (namespace==r.collector || namespace.startsWith(r.collector+"/"))).map(_.collector).sortWith { (a,b) =>
       val lengths=Integer.compare(b.codePointCount(0,b.length),a.codePointCount(0,a.length))
-      if(lengths!=0) lengths<0 else compare(a,b)<0
+      if(lengths!=0) lengths<0 else TextOrder.codePoints.lt(a,b)
     }.headOption.getOrElse(namespace)
   }
   private def metadata(owner: String,revision: Revision,tags: List[String],field: HintField): List[String] = field match {
@@ -266,10 +260,8 @@ private final class DummyHints(initial: HintTestData.Seed) extends HintFixture {
         }
       }}
       val matched=universe.distinct.filter(value => TextFold.fold(value).startsWith(TextFold.fold(prefix)))
-      val bounded=matched.filter(value => value.nonEmpty && value.getBytes(UTF_8).length<=512).sortWith { (a,b) =>
-        val folded=compare(TextFold.fold(a),TextFold.fold(b))
-        if(folded!=0) folded<0 else compare(a,b)<0
-      }
+      // ExpressionHintStore.read: by their folds and then by themselves, both by code point.
+      val bounded=matched.filter(value => value.nonEmpty && value.getBytes(UTF_8).length<=512).sortBy(value => (TextFold.fold(value),value))(using Ordering.Tuple2(using TextOrder.codePoints,TextOrder.codePoints))
       HintValues(now,bounded.take(limit),bounded.size!=matched.size)
     }
   })

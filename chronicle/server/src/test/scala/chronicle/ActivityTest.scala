@@ -588,7 +588,8 @@ private[chronicle] abstract class ActivityEvaluation(clock: Clock) extends Activ
     case ActivityCollectorSort.HistoricalExpiredRunning => number(c.historical.expiredRunning)
     case ActivityCollectorSort.HistoricalUnleasedRunning => number(c.historical.unleasedRunning)
   }
-  private def compareText(left: String,right: String): Int = java.util.Arrays.compareUnsigned(left.getBytes(UTF_8),right.getBytes(UTF_8))
+  /** The order of two texts of a sort key, and of two collector ids: by code point, the port's one text order. */
+  private def compareText(left: String,right: String): Int = TextOrder.codePoints.compare(left,right)
   private def compare(left: Option[Value],right: Option[Value],direction: SortDirection): Int = (left,right) match {
     case (None,None) => 0
     case (None,_) => 1
