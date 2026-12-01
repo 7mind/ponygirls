@@ -7,7 +7,7 @@ import haystack.{api,domain}
 import haystack.application.ItemService
 import haystack.http.{ServerUnderTest,Wire}
 import haystack.retrieval.HaystackRetrieval
-import haystack.storage.{ContractSuite,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
+import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
 import java.util.concurrent.{CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Header,Method,Request,Status,Uri}
@@ -215,3 +215,4 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
 }
 class MemoryHttpAuthorityLifetimeTest extends HttpAuthorityLifetimeContract(MemoryStorageAdapter)
 class PostgresHttpAuthorityLifetimeTest extends HttpAuthorityLifetimeContract(PostgresStorageAdapter)
+class ClickHouseHttpAuthorityLifetimeTest extends HttpAuthorityLifetimeContract(ClickHouseStorageAdapter)

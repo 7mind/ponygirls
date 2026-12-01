@@ -1,5 +1,6 @@
 # Full JVM suites as exact-input checks (Tier F): each runs its suite runner on an owned PostgreSQL cluster in the sandbox
-# (clickhouse-runtime-jvm, service-auth-clickhouse-jvm and retrieval-clickhouse-jvm: on an owned ClickHouse server).
+# (clickhouse-runtime-jvm, service-auth-clickhouse-jvm, retrieval-clickhouse-jvm and haystack-clickhouse-jvm: on an owned
+# ClickHouse server).
 { pkgs, squishLib }:
 let
   sources = pkgs.callPackage ../pkg/chronicle/source.nix { };
@@ -49,6 +50,16 @@ in {
     source = sources.haystackJvmTests;
     nativeBuildInputs = [ ];
     runner = "bash haystack/scripts/test-postgres-scala.sh";
+    reports = [ "haystack/server/target/test-reports" ];
+  };
+  # Haystack's storage on ClickHouse: the ClickHouse legs of the server's contract suites and what only that store has
+  # (the configuration ClickHouseSuites of haystackServer), against a ClickHouse server the runner owns, as
+  # clickhouse-runtime-jvm owns one. The in-memory and PostgreSQL legs of the same suites are haystack-jvm.
+  haystack-clickhouse-jvm = suite {
+    name = "haystack-clickhouse-jvm";
+    source = sources.haystackClickhouseJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash haystack/scripts/test-clickhouse.sh";
     reports = [ "haystack/server/target/test-reports" ];
   };
   # The server suites on the owned fixture's database `blabber`, as its role without superuser rights.

@@ -3,15 +3,22 @@
 # `nix develop .#chronicle` after `npm ci` in haystack and haystack/cli. It is for iteration, not evidence: full
 # verification is `scripts/verify haystack`. `native` and `browser` run against the native ELF built from this tree
 # (`nix build .#haystack.nativeArtifact`: new files must be tracked, `git add -N`); `browser` uses the Chromium and nginx
-# of the flake's pinned nixpkgs. Without arguments every part runs.
+# of the flake's pinned nixpkgs. `jvm` runs the server's suites on memory and PostgreSQL, `clickhouse` their ClickHouse
+# legs and the suites of the ClickHouse storage, against a ClickHouse server the runner owns. Without arguments every
+# part runs.
 set -euo pipefail
-usage='Usage: haystack/scripts/test.sh [jvm|native|web|browser|cli]...'
-all_parts=(jvm native web browser cli)
+usage='Usage: haystack/scripts/test.sh [jvm|clickhouse|native|web|browser|cli]...'
+all_parts=(jvm clickhouse native web browser cli)
 # `browser` reinstalls haystack/node_modules (npm ci --offline), which `native` and `web` read: they run in sequence.
 node_parts=(browser native web)
+# The sbt parts share one build (and haystack/server/target/test-reports): they run in sequence.
+sbt_parts=(jvm clickhouse)
 cd "$(dirname "$0")/../.."
 
+# The server's suites on memory and on an owned PostgreSQL cluster (the runner of the haystack-jvm check).
 part_jvm() { bash haystack/scripts/test-postgres-scala.sh; }
+# Their ClickHouse legs and what only that store has, on an owned ClickHouse server (the runner of haystack-clickhouse-jvm).
+part_clickhouse() { bash haystack/scripts/test-clickhouse.sh; }
 part_native() {
   HAYSTACK_ARTIFACT_KIND=native HAYSTACK_SERVER_ARTIFACT_FILE="$server" HAYSTACK_SERVER_COMMAND="$server" \
     bash haystack/scripts/test-current.sh
@@ -53,8 +60,11 @@ trap 'for lane in "${lanes[@]}"; do kill -TERM -- "-$lane" 2>/dev/null || true; 
 node_lane=()
 for part in "${node_parts[@]}"; do if contains "$part" "${parts[@]}"; then node_lane+=("$part"); fi; done
 if (( ${#node_lane[@]} > 0 )); then run_lane "${node_lane[@]}" & lanes+=($!); fi
+sbt_lane=()
+for part in "${sbt_parts[@]}"; do if contains "$part" "${parts[@]}"; then sbt_lane+=("$part"); fi; done
+if (( ${#sbt_lane[@]} > 0 )); then run_lane "${sbt_lane[@]}" & lanes+=($!); fi
 for part in "${parts[@]}"; do
-  if ! contains "$part" "${node_parts[@]}"; then run_lane "$part" & lanes+=($!); fi
+  if ! contains "$part" "${node_parts[@]}" && ! contains "$part" "${sbt_parts[@]}"; then run_lane "$part" & lanes+=($!); fi
 done
 for lane in "${lanes[@]}"; do wait "$lane"; done
 failed=0

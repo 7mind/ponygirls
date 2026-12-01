@@ -786,6 +786,31 @@ the adapter: after a restart of the server the first unit of each process that w
 (the engine's step 5), so one sign-in of each process is answered `503`; and every writing unit of a process waits for
 the one before it, a sign-in's password derivation included (5.4, 5.9).
 
+### 6.4 Haystack's ports on the engine (slice S2-H1, 2026-12-01)
+
+`haystack.storage.clickhouse` implements `HaystackStorage` and `ItemRepository` on one engine, with the two shared
+adapters in the same units (`haystack/server/README.md`, "Storage on ClickHouse", says how each guarantee holds and
+what was measured). For the rows of the table above that name one of the two ports, as slice S2-P had restated them,
+the storage keeps the sentence as it stands; none had to be weakened further:
+
+| # | Sentence (after S2-P) | On the engine |
+|---|---|---|
+| P1 | `HaystackStorage`, `ItemRepository.commit`: the three classes after which nothing exists; any other failure leaves the outcome unknown, the whole commit or nothing | An item, its revision, the recorded write and its projection are one block. The engine's failures pass through unchanged; `store-unavailable` carries no class and is taken for an unknown outcome, which is less than the engine knows. Shown by cases: an unknown outcome told as `outcome-unknown` and answered by the recorded outcome when the request is sent again; a server killed between the staging of an item's chunks and its block (nothing exists) and after the block landed (all of it exists) |
+| P2 | `ItemRepository`: commits that name the same identity or the same item are each decided against what the ones before left, or fail `conflict-with-writer` | Kept, and coarser: it holds for every two units that write, whatever they name. In a process the queue; between two processes the slot (a case with two engines on one database: one commit, one `conflict-with-writer`, nothing of the second) |
+| P4 | `HaystackStorage.background`: where the backend has one capacity, requests wait behind no more of the worker than its units in progress | One queue of units that write: `background` is `index`. Each poll of the worker for a job is a unit in the queue too (a unit that finds none writes nothing) |
+| P5 | `HaystackStorage.migrate`: after a refused call every reader finds what it found before; a backend may keep what the call had prepared | The tables are made first, by repeatable statements, and stay; the layout of Haystack's kinds, of the account kinds and the binding of the activity project are one unit, which a refusal leaves unwritten |
+| P12 | `HaystackStorage.initializeProjection`: in units of a bounded number of items | 32 items in a unit (and at most 8 MiB of them). Measured at 1 000 items: 24 ms an item whose projection is unchanged (three point reads of the index for each), against 3.5 ms on PostgreSQL in the same run |
+| P18 | `HaystackStorage.migrate`: of concurrent calls one takes effect; another fails `conflict-with-writer` and, made again, finds the work done | As written (a case with two engines) |
+| P19 | A unit lasts at most the store's bound: `unit-too-long` | 60 s from the opening read. An item commit is 10 statements and 88 ms at the median; a unit of start-up is the longest, 32 items |
+| P20 | A unit changes at most the store's bound: `unit-too-large` | One block. A commit writes at most five row versions of Haystack's and two of the index, a document of at most 1 MiB twice among them; chunks are staged and do not count |
+
+Not sentences, and new with the storage: Haystack's exact search (`search`, `complete`, `observedValues`) is
+evaluated in the process over every current item read at the unit's snapshot, since the query language compares
+numbers of any length exactly and walks pointers into a document, which ClickHouse's SQL has no counterpart for
+(`Decimal` ends at 76 digits; PostgreSQL's `numeric` is what the language's bounds were taken from); its cost is that
+of reading the corpus. And a query of the index through the routes pays one statement of the index's delivery check
+for each hit (`HaystackRetrieval` asks `visible` hit by hit, which on PostgreSQL is a millisecond each).
+
 ### 6.1 Owner decision Q254
 
 Answered since the first version of this document: for values that PostgreSQL computes and callers observe, the port

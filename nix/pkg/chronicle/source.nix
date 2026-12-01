@@ -83,10 +83,16 @@ in {
   haystackTests = backendSource "haystack-native-tests-source" (common ++ shared ++ [ "haystack/generated/scala" "haystack/migrations" "haystack/tests" "haystack/server/tests-current"
     "haystack/scripts/test-current.sh" "haystack/scripts/register-generated.mjs" "scripts/junit-gate.py"
     "haystack/docs/scala-config.example.json" "haystack/generated/typescript" "haystack/package.json" "haystack/package-lock.json" "haystack/web/package.json" "haystack/server/package.json" ]);
-  haystackJvmTests = backendSource "haystack-jvm-tests-source" (common ++ shared ++ [ "haystack/generated/scala"
+  # The server's test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures
+  # (sbt test->test): they compile here and run in haystack-clickhouse-jvm.
+  haystackJvmTests = backendSource "haystack-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [ "haystack/generated/scala"
     "haystack/models" "haystack/server/src" "haystack/migrations" "haystack/scripts/test-postgres-scala.sh" "scripts/junit-gate.py"
     # LegacyFreeCheckTest runs the retained post-deployment check.
     "haystack/scripts/check-legacy-free.sql" ]);
+  # The suites of Haystack's ClickHouse storage: the same test sources, their runner and the fixture it starts.
+  haystackClickhouseJvmTests = backendSource "haystack-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [
+    "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
+    "haystack/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
   haystackBrowserTests = backendSource "haystack-browser-tests-source" (common ++ shared ++ [ "haystack" "shared/account-web" "shared/ui-web" ]);
   manureTargetTests = backendSource "manure-target-tests-source" (common ++ shared ++ [
     "manure/tests" "manure/manure" "manure/web" "manure/models" "manure/generated/typescript"

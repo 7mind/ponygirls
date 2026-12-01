@@ -148,8 +148,15 @@ What the ports say of a store that is not PostgreSQL, which PostgreSQL keeps as 
   PostgreSQL: word matching without stemming and the lexical scores, the order among nearly equal semantic distances,
   no lock waits and no unknown outcomes, one capacity for queries and worker, nothing durable.
 
+- **ClickHouse**, package `haystack.storage.clickhouse` (main sources): `ClickHouseStorage(engine, policy, profile,
+  indexingPolicy)` builds `ClickHouseItemRepository`, the account storage (`ClickHouseAccountStorage` with the
+  identities the items name) and `ClickHouseRetrieval` over one engine of `shared/clickhouse-runtime`. No server is
+  wired to it: `Main` opens PostgreSQL only. "Storage on ClickHouse" below says what it guarantees, what it costs
+  and what is left to do.
+
 Suites that state behaviour of the service are written once, as an abstract class over a `StorageAdapter`
-(`src/test/scala/haystack/storage/TestSupport.scala`), and run by a `Memory...` and a `Postgres...` class: the item
+(`src/test/scala/haystack/storage/TestSupport.scala`), and run by a `Memory...`, a `Postgres...` and a `ClickHouse...`
+class: the item
 repository, the application service and the browse grammar (`RepositoryContract`, `ServiceContract`,
 `SearchRepositoryContractTest`, `ReviewedQueryContract`, on the bare repositories), the storage itself
 (`StorageContract`), retrieval (`RetrievalCorpusContract`, `IndexingPreferencesContract`, `PointerDomainContract`) and
@@ -163,13 +170,241 @@ failures of the JDBC runtime, alike. The
 adapter gives a case an empty store, storages over it as servers with given configurations open them, and the few
 arrangements below the ports that a case needs (the store as a server left it before its index was bound to the
 accounts, the count of recorded writes, lost browser sessions, a count of what the store did). The PostgreSQL leg
-needs the owned cluster and fails without it. A case that passes on one store and fails on the other shows a defect
-of the contract or of an implementation. Suites that test PostgreSQL itself stay PostgreSQL-only and say why in their
+needs the owned cluster and the ClickHouse leg the owned ClickHouse server; each fails without it. A case that passes
+on one store and fails on another shows a defect of the contract or of an implementation. Suites that test PostgreSQL itself stay PostgreSQL-only and say why in their
 Scaladoc: migrations and legacy data (`MigrationsTest`, `LegacyFreeCheckTest`, `HistoricalIdentityTest`,
 `HistoricalStoredReadTest`, `PostgresIncompleteHistoryTest`), locks and races (`PostgresSemanticsTest`,
 `AccountLockOrderTest`), the rows of its tables and its query plans (`ProjectionTransactionTest`,
 `TagCompletionProjectionTest`, `PostgresQueryResourceTest`), statements and pool (`HttpAccountReadsTest`,
 `PoolWiringTest`); `StartupConfigTest` starts `Main`, which wires PostgreSQL.
+
+## Storage on ClickHouse
+
+`haystack.storage.clickhouse` is `HaystackStorage` on one ClickHouse server (owner decisions Q252, Q261: the services
+are to run on ClickHouse behind the same ports, Haystack first). It is a package of the server and not a module of its
+own, because `Main` is where a backend is chosen and it lives here: a module that held the storage would have to depend
+on the server for the ports, the domain and `Mutation.decide`, and `Main` could then not name it. Its code names no
+PostgreSQL class, `java.sql` type or SQL of PostgreSQL, and uses no reflection. Nothing selects it yet: `Main`, the
+configuration, the native image and the Nix modules are as they were (slice S2-H2).
+
+```scala
+ClickHouseEngine.resource(EngineConfig.production(Endpoint(uri, database, user, passwordFile)))   // one for a process and a database
+ClickHouseStorage(engine, policy, profile, indexingPolicy): HaystackStorage                    // as PostgresStorage(database, …)
+```
+
+It composes three parts over that one engine (`shared/clickhouse-runtime`), each of which opens no unit of work inside
+another's: the items (`ClickHouseItemRepository`), the accounts (`shared/service-auth-clickhouse`) and the index
+(`shared/retrieval-clickhouse`, bound to the accounts' preference rows by `IndexingPreferenceLayout`).
+
+### What it guarantees, and how each holds
+
+A unit of work of any member is one unit of the engine: every read of it is of one state, the one at the head it
+opened at, and what it writes is one block of the log or nothing. That one mechanism carries what PostgreSQL keeps by
+a transaction, two advisory locks and its constraints.
+
+| The port says | Here |
+|---|---|
+| A commit is atomic: the revision, the token that wrote it, the recorded outcome, what `search` reads and the projection with its job | One unit: the recorded write and the current revision are read at the unit's head, `Mutation.decide` decides, and the item, its revision, the revision's text, the recorded write, the identity it names and the index's rows are one block. The index is given the unit's own view (`ClickHouseRetrieval.on(view)`), and it reads the owners' indexing preferences, the account adapter's rows, in that unit. The chunks are staged before the block and are read only through the row of the block that names their stage |
+| A commit whose projection the index refuses keeps nothing | The refusal is thrown inside the unit, which then writes no block |
+| A write is decided once for an identity, and a repeat answers the recorded outcome (`replayed`), another operation `replay-conflict` | The recorded write is a row under a digest of the identity (user, token, request id), read first in the unit; the row keeps the identity as given and is compared with it |
+| Commits of one identity or one item are each decided against what the ones before left, or fail `conflict-with-writer` | In a process, units that write run one at a time. A unit commits only in the slot after the head it read, so a commit of a second process that read the same head is refused and writes nothing. This holds for every two commits, whatever they name |
+| Every operation but `commit` only reads, at one state, and does not wait for a commit | `ClickHouseEngine.read`: a snapshot, outside the queue of the units that write. `complete` reads its values and its ids at one state |
+| An account transaction reads the identities the items name | A row for each identity, written by the first commit that names it, under the name with ASCII letters in lower case; the account storage reads it through its unit's view (`HaystackIdentityHistory`) |
+| A committed preference decides every later query, claim and free-text atom | The index reads the preference rows in its statements, the item search in its unit, each at its snapshot |
+| `migrate`: the layout and the activity project, or both verified; a refused call changes nothing for a reader; of concurrent calls one takes effect | The tables are made by repeatable statements and stay; the layout of Haystack's kinds, the layout of the account kinds and the binding are one unit, which a refusal leaves unwritten. A second process fails `conflict-with-writer` and, called again, finds the work done |
+| `initializeProjection`: every current item, in units of a bounded number of items | The staged tables of this storage's index, then 32 items in a unit (at most 8 MiB of them), in key order. A unit that changes nothing takes no slot |
+| `background`: with one capacity, requests wait behind no more of the worker than its units in progress | One queue of units that write: `background` is `index`. Each poll of the worker for a job is a unit in that queue, also one that finds none |
+| Durable when the effect ends | The engine's statement: the block was acknowledged and read back and the table syncs every part; a crash of the server process leaves a unit whole or absent. Power loss was not tested |
+| Failures of the store | The engine's, passed on as they are: the four classes as `StorageFailure`; `store-unavailable` and `store-fault` (`ClickHouseFailure`) and the queue's and the admission's (`RuntimeFailure`) without a class. The routes answer each `503 unavailable`; `index.failureCode` names all of them |
+
+No sentence of `HaystackStorage` or `ItemRepository` is left unkept (the design's section 6.4 goes through the rows
+slice S2-P had restated). What is coarser than the port asks: exclusion holds between any two units that write, not
+only between those that name one item or identity.
+
+### What it owns
+
+In the database's `control` table, every kind that starts with `haystack.`, and no other (`HaystackKinds`); the account
+adapter owns `account.` and the retrieval adapter `retrieval.` and the staged tables `retrieval_*`. Haystack's own rows
+need no staged table and no typed column.
+
+| Kind | Key | Body | PostgreSQL |
+|---|---|---|---|
+| `haystack.store` | `layout` | the layout's number, `1` | `schema_migrations` |
+| `haystack.store` | `activity-project` | the activity project | `store_metadata` |
+| `haystack.item` | the qualified id | a line of JSON (revision, created and modified at and by), a line feed, the document's canonical text | `items` |
+| `haystack.revision` | `<qualified id>/<revision in ten digits>` | JSON: created and modified at and by, the token | `item_revisions` without the text |
+| `haystack.document` | as its revision's | the canonical text, byte for byte | `item_revisions.document_text` |
+| `haystack.write` | SHA-256 of the JSON array of user, token and request id | JSON: the three, the digest's format and value, the outcome, the instant | `write_requests` |
+| `haystack.identity` | SHA-256 of the name with ASCII letters in lower case | empty | the four columns `HaystackIdentityHistory` reads there |
+
+A qualified id (`QualifiedId.encodeKey`) holds no `/`, so `<qualified id>/` is the prefix of one item's revisions
+only, and keys order by their bytes. A stored row that cannot be read (a body without its fields, a text outside the
+write envelope) is `unavailable`, never a default. PostgreSQL's derived rows (`item_links`, `item_search`,
+`item_tag_values`) have no counterpart: the search reads the documents.
+
+### Where it differs from PostgreSQL
+
+- **Nothing waits between processes.** A second server process on the database, or `migrate` beside `serve`, is
+  safe: where PostgreSQL makes a commit wait for a lock, the commit that comes second fails `conflict-with-writer`
+  here, also when the two named different items, and its request is answered `503 unavailable`; sent again it is
+  decided anew. With one process for a database no request is refused so.
+- **In a process every unit that writes waits for the one before it**: item commits, account transactions (a sign-in
+  holds the queue for one password derivation, `shared/service-auth-clickhouse`), the worker's steps and polls. The
+  design accepts 10 to 25 such units a second (Q261); an item commit took 88 ms here.
+- **After a restart of the ClickHouse server the first unit of a process that writes fails `store-unavailable`**
+  (the engine registers its writer again): one `503`, nothing written, and the same request sent again commits. Reads
+  are not affected. While the server is away every request is answered `503`.
+- **`outcome-unknown` is an ordinary answer** of a commit that was in doubt at its unit's deadline: the client sends
+  the same request again and gets the recorded outcome if it took effect, as the port says of every failure.
+- **A unit is bounded**: 60 s from its opening read (`unit-too-long`) and one block (`unit-too-large`). No operation
+  of Haystack comes near either; the routes answer both `503 unavailable`, which invites a retry that fails again
+  (a non-retryable answer is not decided).
+- **`complete` and `observedValues` are computed from all current items**, as the in-memory repository computes them:
+  PostgreSQL takes the first 100 values and the first 20 ids in SQL before it filters.
+- **Refused in addition**: a principal whose user id or token id UTF-8 cannot encode (the engine keeps text as
+  written and refuses what has no UTF-8 form; PostgreSQL would store a replacement character).
+- **Cost of reads grows with what was ever written.** A read of all items reads every version of every item's row
+  and takes the newest, and nothing is removed from the log yet (the engine's "not built", design 5.8): until
+  collection exists, the search costs as much as the revisions ever committed, not as the current items.
+- **No constraint of the server stands behind the rows.** What is refused is refused by this code.
+
+### The exact search
+
+`search`, `complete` and `observedValues` are evaluated in the process, by `haystack.query.Search` (the definition the
+in-memory repository answers by, and the oracle of the contract cases), over every current item read in the unit:
+`ItemRow.all`, one statement for each 8 MiB of keys and bodies, cut by weight because a document can be 1 MiB and an
+answer is bounded. The preferences that bind a free-text atom are read in the same unit, once for each account.
+
+Translating the query language to statements of the server was measured for one query and not built. What stands
+against a whole translation: a field comparison is exact for numbers of up to 131 072 digits (PostgreSQL's `numeric`,
+from which the bounds of a document were taken), and ClickHouse's widest decimal has 76; a pointer walks any depth of
+a document's `fields`; a phrase is a run of words inside one segment; `linked-from` reads the links of every item; a
+free-text atom follows two accounts' preferences. A statement could answer the queries without those, and narrow the
+others before the process evaluates them.
+
+Measured on this host (128 cores, a 1-minute load average of 23 to 35) on 2026-12-01, the nixpkgs server 26.10.4.207
+with production's bounds and `fsync` of every part, PostgreSQL 18 of the pinned build on the same host, items of about
+940 bytes (a title, a description of 60 words, three fields of which one is a number, three tags), one version of each
+item. At the port, median of 20 in milliseconds:
+
+| Current items | Operation | PostgreSQL | ClickHouse, in the process (built) | ClickHouse, one statement (not built) |
+|---|---|---|---|---|
+| 1 000 (0.9 MB) | `tag:t7 AND status:actual` by `modified-at` | 1.1 | 49 | 17 |
+| | `word123 AND field["/estimate"] >= 40` by `title` | 40 | 55 | |
+| | `complete("tag:t")` | 1.3 | 39 | |
+| | `observedValues("tags")` | 1.8 | 39 | |
+| 20 000 (18.8 MB) | `tag:t7 AND status:actual` by `modified-at` | 7.1 | 565 | 66 |
+| | `word123 AND field["/estimate"] >= 40` by `title` | 192 | 879 | |
+| | `complete("tag:t")` | 11 | 561 | |
+| | `observedValues("tags")` | 21 | 563 | |
+
+So the search is linear in the corpus: about 20 ms and 27 ms more for each 1 000 items of this size, of which the
+server's part is the smaller (the one statement over the same rows took 66 ms at 20 000 items, with the documents'
+JSON read where it is asked; typed columns would make it less). The rest is the process's: 19 MB of rows received and
+each document parsed for each search. Not built, either of which would bring a search near the statement's cost: the
+translation above for the queries it can answer, and decoded items kept between searches under their key and revision
+(an item's revision never changes, so a search would fetch keys and revisions and the documents it does not hold).
+
+### Measured through the routes
+
+The same run, the routes in process (`Http` over `ServerUnderTest`), a configured API token, the index lexical-only,
+a store of 1 000 items written through the routes. Median, 90th percentile in brackets, milliseconds; the statements
+of a ClickHouse unit were counted on the engine's wire.
+
+| Request | PostgreSQL | ClickHouse | Statements on ClickHouse |
+|---|---|---|---|
+| `put`: an item commit with its projection (1 000 of them) | 6.6 (9.2) | 88 (101) | 10: the opening read, the recorded write, the item, the index's source, the owners' preferences, the chunks' `INSERT`, the index's job, the identity, the block, its read-back |
+| `get`: the current revision of an item | 1.5 (1.9) | 13.7 (14.5) | 2: the opening read, the item |
+| `history` of an item of one revision | 1.3 (1.4) | 15.8 (21.5) | 2: the opening read, the revisions |
+| `search`: `tag:t7 AND status:actual` by `modified-at` | 2.3 (2.8) | 60 (68) | 2: the opening read, one page of all items |
+| `search`: `word123 AND field["/estimate"] >= 40` by `title` | 15.0 (15.6) | 65 (70) | 3: and the preference of the one account the items name |
+| `complete`: `tag:t` | 2.3 (2.8) | 45 (51) | as the first search |
+| `values`: `tags` | 2.6 (3.0) | 44 (50) | as the first search |
+| `retrieve`: a lexical query of the index, 10 hits | 11.3 (13.8) | 336 (367) | 23 in two units: the query, and for each hit the source and the owners' preferences |
+| start-up: `initializeProjection` again, nothing changed, for each item | 3.5 | 23.7 | 3 for each item, and 2 for each unit of 32 |
+
+- A statement costs 5 to 7 ms here whatever it returns (the engine's and the adapters' READMEs measured the same), so
+  a unit that only reads costs its statements. An item commit is seven reads and three statements that write or
+  confirm: the chunks' `INSERT` and the block, both synced, and the block's read-back.
+- A query of the index pays for its hits one by one: `HaystackRetrieval.search` asks the index whether each hit may be
+  delivered (`visible`), and the ClickHouse index answers each from a point read and a statement over the owners'
+  preferences, about 27 ms a hit: 21 of the 23 statements of a page of 10 hits. Asking the preferences of a set of
+  owners once in a unit that only reads would leave 12; one statement for the hits of a page, fewer. Not built: it is
+  the index adapter's.
+- Start-up reads the index three times for each item whose projection is unchanged (the source twice, the publication
+  once) and projects 32 items in a unit: 24 ms an item. At that rate a store of 20 000 items starts in about 8
+  minutes, where PostgreSQL's 3.5 ms make 70 s (not run at that size). An item whose projection changed costs a
+  staged `INSERT` more (17 ms in the engine's own measurement).
+
+Raw output and the probe (not part of the suites): `.local/storage-ports/evidence/haystack-clickhouse/` of the main
+checkout (`measure-native-1000-20000.txt`, `measure-probe.scala.txt`, `measure-runner.sh.txt`), outside git.
+
+### Tests
+
+```
+haystack/scripts/test-clickhouse.sh            # in nix develop .#backend or .#chronicle
+haystack/scripts/test-clickhouse.sh --docker   # the same against a container (development)
+haystack/scripts/test.sh clickhouse            # the same runner as a part of Haystack's inner loop, in sequence with jvm
+nix build .#checks.x86_64-linux.haystack-clickhouse-jvm   # the check, a member of verify-haystack and verify-all
+```
+
+The suites never start a server: the runner owns one through the engine's fixture
+(`nix/tests/with-owned-clickhouse.py`: a process of the pinned nixpkgs build, or a container
+`ponygirls-ch-test-<token>` for development), and each store of a case is a database of its own on it, with one
+engine. Without the fixture's environment every case fails.
+
+The suites of the ClickHouse storage are the classes of the server's test sources whose names hold `ClickHouse`. The
+build runs them in a configuration of their own (`haystackServer/ClickHouseSuites/testFull`) and every other suite in
+`Test` (`haystack/scripts/test-postgres-scala.sh`, the check `haystack-jvm`), so that the in-memory and PostgreSQL
+legs need no ClickHouse server and the ClickHouse legs no PostgreSQL; each suite is in exactly one of the two. A new
+contract suite gets its three classes side by side.
+
+- **The contract suites on three stores**: each of the sixteen suites over `StorageAdapter` or `RepositoryAdapter`
+  has a `ClickHouse...` class beside its `Memory...` and `Postgres...` class, over `ClickHouseStorageAdapter` and
+  `ClickHouseAdapter`: 211 cases on each store, the same on all three. None was changed, split or given a bound of
+  its own; none asserts a lexical score or an order among equal ranks, so the index's own word rule (`words-v1`,
+  Q254) needed no split. Below the ports the ClickHouse adapter counts on the engine's wire (the statements sent, the
+  units opened, the blocks acknowledged: `counted`) and, once the sessions are lost, fails the statements that read a
+  session's rows on their way to the server (`loseSessions`), so the routes meet the engine's own
+  `store-unavailable`.
+- **`ClickHouseItemsTest`** (8 cases), what only this store has: a read of all items cut into statements by weight,
+  with an item heavier than a statement; start-up in units of 32 items; a store of an unknown layout refused; two
+  processes that migrate at once, and two that commit to one item from the same state (one takes effect, the other
+  fails `conflict-with-writer` and nothing of it exists, neither a revision, a recorded write nor a projection); an
+  item commit whose outcome is unknown (the engine's `FaultProxy`: told `outcome-unknown`, and the same request sent
+  again answers the recorded outcome); the server killed after an item's chunks were staged and before its block
+  (nothing exists, though the chunks are in their table) and after the block landed (the commit is answered as done
+  once the server is back, and all of it exists).
+- **`ClickHouseWritersHttpTest`** (2 cases): the routes answer the commit a second server process refused, a server
+  that is away and the first write after its restart `503 unavailable`, and the same request sent again is decided
+  anew.
+
+PostgreSQL-only suites stay as they are: they test PostgreSQL's locks, statements, schema migrations and legacy data.
+Three mutations of `ClickHouseItemRepository` each failed cases of these suites: the decision made without comparing
+the revision, the recorded write not read, the projection put in a unit after the commit's.
+
+### What is not built
+
+For slice S2-H2, which wires the storage into a server:
+
+- **Configuration and `Main`.** A key that selects the store, and for ClickHouse the endpoint (URI, database, user,
+  password file). One `ClickHouseEngine.resource(EngineConfig.production(endpoint))` for the process, then
+  `ClickHouseStorage(engine, policy, profile, indexingPolicy)` where `PostgresStorage(...)` is today; the stages of
+  `Main` (`migrate`, the accounts, `projection`) are the port's and stay. The database must exist: the engine makes
+  tables, not databases. `Main`'s `StartFailure.Known` must name `ClickHouseFailure.code` and `RuntimeFailure.code`,
+  or a ClickHouse server that is away at start-up is reported as `internal`.
+- **The native image.** The package and the two adapters use the JDK's HTTP client and circe and no reflection; no
+  native image was built or run with them (Manure and Rites ship that client in theirs).
+- **The Nix modules**: the options of the endpoint and its credential, and a ClickHouse server for the service (one
+  self-hosted node, Q261) with the settings the engine's README lists.
+- **The costs above, to be accepted or removed**: the search that reads the corpus, the delivery check of a query's
+  hits, start-up's reads for each item, and (from the account adapter) a sign-in that holds the queue of the units
+  that write for one password derivation (Q266).
+
+Later, and not Haystack's alone: the migration of existing PostgreSQL data (S2-M: these seven kinds, the account
+adapter's rows, and the index by `initializeProjection`); collection of old versions (design 5.8), without which the
+log and the cost of every read of all items grow with each commit; a non-retryable answer for `unit-too-long` and
+`unit-too-large`; power loss.
 
 ## Executable acceptance runner
 

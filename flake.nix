@@ -1333,7 +1333,8 @@
           chronicle-backend = self.packages.${system}.chronicle.backendValidation;
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
-            chronicle-backend-full haystack-jvm blabber-jvm shared-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
+            chronicle-backend-full haystack-jvm haystack-clickhouse-jvm blabber-jvm shared-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm
+            retrieval-clickhouse-jvm;
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
           chronicle-account-e2e = pkgs.callPackage ./nix/tests/chronicle-account-e2e.nix {
             chroniclePackage = self.packages.${system}.chronicle;
@@ -1493,7 +1494,10 @@
             };
             haystack = {
               inherit (checks) haystack haystack-jvm haystack-native haystack-browser haystack-proxy haystack-nixos-eval
-                haystack-hm-eval haystack-run-check shared-jvm account-web-browser;
+                haystack-hm-eval haystack-run-check shared-jvm account-web-browser
+                # Haystack's ClickHouse storage, and the engine and the two shared adapters it is built on
+                # (shared/clickhouse-runtime, shared/service-auth-clickhouse, shared/retrieval-clickhouse).
+                haystack-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
               inherit (packages) haystack-cli;
             };
             manure = {
@@ -1507,13 +1511,7 @@
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules
                 provider-credential-transports agentic-services-credentials agentic-services-hm-eval runtime-token oci-images
-                service-unit-graph-vm hm-service-unit-graph-vm
-                # No service depends on shared/clickhouse-runtime yet: its suites belong to `all` only.
-                clickhouse-runtime-jvm
-                # Nor on shared/service-auth-clickhouse.
-                service-auth-clickhouse-jvm
-                # Nor on shared/retrieval-clickhouse, the retrieval index on it.
-                retrieval-clickhouse-jvm;
+                service-unit-graph-vm hm-service-unit-graph-vm;
             };
           in {
             verify-chronicle = pkgs.linkFarm "verify-chronicle" chronicle;

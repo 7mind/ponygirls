@@ -191,3 +191,4 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
 }
 class MemoryStoreFailureHttpTest extends StoreFailureHttpContract(MemoryStorageAdapter)
 class PostgresStoreFailureHttpTest extends StoreFailureHttpContract(PostgresStorageAdapter)
+class ClickHouseStoreFailureHttpTest extends StoreFailureHttpContract(ClickHouseStorageAdapter)

@@ -139,3 +139,4 @@ abstract class StorageContract(adapter: StorageAdapter) extends ContractSuite {
 }
 class MemoryStorageContractTest extends StorageContract(MemoryStorageAdapter)
 class PostgresStorageContractTest extends StorageContract(PostgresStorageAdapter)
+class ClickHouseStorageContractTest extends StorageContract(ClickHouseStorageAdapter)

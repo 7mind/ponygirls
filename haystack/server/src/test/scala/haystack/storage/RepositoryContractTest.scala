@@ -184,3 +184,4 @@ abstract class RepositoryContract(adapter: RepositoryAdapter) extends ContractSu
 
 class MemoryRepositoryContractTest extends RepositoryContract(MemoryAdapter)
 class PostgresRepositoryContractTest extends RepositoryContract(PostgresAdapter)
+class ClickHouseRepositoryContractTest extends RepositoryContract(ClickHouseAdapter)

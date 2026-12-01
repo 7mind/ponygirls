@@ -3,7 +3,7 @@ package haystack.auth
 import cats.effect.IO
 import haystack.api
 import haystack.http.{Http,LiveHub,ServerUnderTest,Wire}
-import haystack.storage.{ContractSuite,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
+import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
 import io.circe.Json
 import java.io.{ByteArrayOutputStream,PrintStream}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -146,3 +146,4 @@ abstract class HttpAuthenticationCountContract(adapter:StorageAdapter) extends C
 }
 class MemoryHttpAuthenticationCountTest extends HttpAuthenticationCountContract(MemoryStorageAdapter)
 class PostgresHttpAuthenticationCountTest extends HttpAuthenticationCountContract(PostgresStorageAdapter)
+class ClickHouseHttpAuthenticationCountTest extends HttpAuthenticationCountContract(ClickHouseStorageAdapter)
