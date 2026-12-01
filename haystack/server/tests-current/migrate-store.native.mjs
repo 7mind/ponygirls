@@ -20,7 +20,11 @@ const ReadyMs=30000;
 const CommandMs=120000;
 const required=name=>{const value=process.env[name];assert.ok(value,`${name} required: run haystack/scripts/test-migrate-store-native.sh`);return value;};
 
-/** The executable with these arguments, to its end: the exit code and what it wrote. */
+/** What the executable's logging facade says on standard error when the PostgreSQL pool first asks it for a logger: no
+  * line of the service's. */
+const notice=line=>line.startsWith('SLF4J: ');
+/** The executable with these arguments, to its end: the exit code and what it wrote, standard error line by line
+  * without the facade's notices. */
 function run(...args){
   return new Promise((resolve,reject)=>{
     const child=spawn(command[0],[...command.slice(1),...args],{stdio:['ignore','pipe','pipe']});
@@ -28,7 +32,7 @@ function run(...args){
     child.stdout.on('data',chunk=>{stdout+=chunk;});child.stderr.on('data',chunk=>{stderr+=chunk;});
     const timer=setTimeout(()=>{child.kill('SIGKILL');reject(new Error(`${args[0]} did not end within ${CommandMs} ms`));},CommandMs);
     child.on('error',error=>{clearTimeout(timer);reject(error);});
-    child.on('exit',code=>{clearTimeout(timer);resolve({code,stdout,stderr:stderr.split('\n').filter(line=>line!=='')});});
+    child.on('exit',code=>{clearTimeout(timer);resolve({code,stdout,stderr:stderr.split('\n').filter(line=>line!==''&&!notice(line))});});
   });
 }
 /** A serving process on the configuration, ready; stopped as a supervisor stops it when the body has ended. */
