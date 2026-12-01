@@ -58,7 +58,10 @@ object TestSupport {
     * PostgreSQL forbids those statements in transactions. Every tested service,
     * repository and migration operation uses actual JdbcDatabase.resource.
     */
-  def emptyDatabase: Resource[IO, JdbcDatabase] = {
+  def emptyDatabase: Resource[IO, JdbcDatabase] = emptyDatabaseWithConfig.map(_._2)
+  /** As `emptyDatabase`, with the configuration that reaches the database: for a case that opens it once more, under
+    * limits of its own, or beside the pool. */
+  def emptyDatabaseWithConfig: Resource[IO, (JdbcConfig, JdbcDatabase)] = {
     val name = "haystack_scala_test_" + UUID.randomUUID().toString.replace("-", "")
     def admin(sql: String): IO[Unit] = IO.blocking {
       val config = databaseConfig
@@ -75,8 +78,9 @@ object TestSupport {
       ()
     }
     Resource.make(admin("CREATE DATABASE " + name))(_ => admin("DROP DATABASE " + name + " WITH (FORCE)")).flatMap { _ =>
-      val config = databaseConfig
-      JdbcDatabase.resource(config.copy(jdbcUrl = config.jdbcUrl.take(config.jdbcUrl.lastIndexOf('/') + 1) + name))
+      val base = databaseConfig
+      val config = base.copy(jdbcUrl = base.jdbcUrl.take(base.jdbcUrl.lastIndexOf('/') + 1) + name)
+      JdbcDatabase.resource(config).map(config -> _)
     }
   }
 }

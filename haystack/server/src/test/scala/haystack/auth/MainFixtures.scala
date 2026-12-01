@@ -18,9 +18,7 @@ private[haystack] object MainFixtures {
     builder
   }
   /** The known notices a fresh JVM prints on stderr that are not the service's, matched exactly: the JDK's warning about
-    * Scala's LazyVals, SLF4J's no-binding notices and cats-effect's CPU-starvation warning on a loaded host. SLF4J has
-    * two such notices: for the logger binding, at the first logger, and for the MDC binding, when Ember's server says
-    * through log4cats that its listener is bound, so only a child that came to serve prints the second. */
+    * Scala's LazyVals, SLF4J's no-binding notice and cats-effect's CPU-starvation warning on a loaded host. */
   val KnownJvmNotices = Vector(
     """WARNING: A terminally deprecated method in sun\.misc\.Unsafe has been called""",
     """WARNING: sun\.misc\.Unsafe::objectFieldOffset has been called by scala\.runtime\.LazyVals\$ \(file:[^)]+\)""",
@@ -29,10 +27,13 @@ private[haystack] object MainFixtures {
     """SLF4J: Failed to load class "org\.slf4j\.impl\.StaticLoggerBinder"\.""",
     """SLF4J: Defaulting to no-operation \(NOP\) logger implementation""",
     """SLF4J: See http://www\.slf4j\.org/codes\.html#StaticLoggerBinder for further details\.""",
+    """.+ \[WARNING\] Your app's responsiveness to a new asynchronous event \(such as a new connection, an upstream response, or a timer\) was in excess of .+\. Your CPU is probably starving\. .+""")
+  /** What a child that came to serve prints besides: SLF4J's notice for its MDC binding, when Ember's server says
+    * through log4cats that its listener is bound. Only the suites whose children serve take these. */
+  val BoundListenerNotices = Vector(
     """SLF4J: Failed to load class "org\.slf4j\.impl\.StaticMDCBinder"\.""",
     """SLF4J: Defaulting to no-operation MDCAdapter implementation\.""",
-    """SLF4J: See http://www\.slf4j\.org/codes\.html#no_static_mdc_binder for further details\.""",
-    """.+ \[WARNING\] Your app's responsiveness to a new asynchronous event \(such as a new connection, an upstream response, or a timer\) was in excess of .+\. Your CPU is probably starving\. .+""")
+    """SLF4J: See http://www\.slf4j\.org/codes\.html#no_static_mdc_binder for further details\.""")
   def valid(dir: Path): Json = {
     val auth = config(dir)
     Json.obj(
@@ -73,7 +74,9 @@ private[haystack] object MainFixtures {
   /** A child JVM of `haystack.Main` with the given JVM options, its stderr and stdout in files of `dir`. */
   final class Child private[MainFixtures] (process: Process, err: Path, out: Path) {
     /** The stderr lines so far other than [[KnownJvmNotices]]. */
-    def errors: List[String] = Files.readString(err).linesIterator.filterNot(line => KnownJvmNotices.exists(line.matches)).toList
+    def errors: List[String] = errors(KnownJvmNotices)
+    /** The stderr lines so far other than `notices`. */
+    def errors(notices: Vector[String]): List[String] = Files.readString(err).linesIterator.filterNot(line => notices.exists(line.matches)).toList
     def output: String = Files.readString(out)
     def alive: Boolean = process.isAlive
     /** The exit code, once the child has ended within `bound`. */
