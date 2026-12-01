@@ -15,46 +15,69 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-01 19:30 UTC)
+## State and how to resume (2026-12-01 21:45 UTC)
 
-- **`main` is at `4e4c4527`**: our last landing was `e144f15e` (2026-12-01 10:50 UTC: `scripts/verify all`,
-  restart acceptance POOL 8 of 8, native indexing recovery); another session then added `4e4c4527` (Manure's
-  Markdown PDF download), which the integration branch has merged. `main` holds step 1 for the shared libraries,
-  Haystack, Manure and Blabber; for Chronicle the slices C, F0, F1, F2, F3a, F3b, F7, F9, F11; and of step 2 the
-  port changes S2-P, the engine (S2-E, S2-E2), the account and retrieval adapters (S2-A, S2-R) and Haystack's
-  storage on ClickHouse (S2-H1).
-- The integration branch is `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`). **Merged
-  there and not on `main`**, each reviewed: S2-PB and S2-PB2 with their follow-ups (Blabber's ports for a second
-  store; the pull as a coarse operation), H3 (the harness residuals), F4 with its follow-ups (Chronicle's epochs,
-  maintenance, lifecycle), S2-H3 with its follow-up (the managed ClickHouse provider), S2-H2a with its two
-  follow-ups (Haystack's server selects its store and runs on ClickHouse), H4 (a test's timing), S2-H2c (the
-  native executable on ClickHouse by its transport suite). `scripts/verify all` passed without landing on
-  `4229b3b1` (all of these but S2-PB2's follow-up and S2-H2c; Log, 18:38 UTC).
-- **Why nothing was landed since 10:50:** the owner's Q266 answer wants Haystack on ClickHouse built on the
-  corrected account port, so S2-H2a does not reach `main` before S2-AP is merged and verified with it (the
-  integrator's reading, recorded as a session rule). S2-AP is in its third and last review round. When it is
-  merged: `verify-only.sh` on a clean detached worktree of the head, then one landing run. **If S2-AP fails its
-  gate**, read its reviews, decide between a fresh agent for what is left and asking the owner whether the rest
-  may land without it.
-- **Running** (each a gated subagent on its own branch and worktree under `.worktrees/`; agent and task-run ids
-  in the Log entry of 19:30 UTC): S2-AP (review round 3), F8 (repairing after round 1), S2-H2b (module options),
-  S2-CD (Chronicle on the engine: design and measurements), H5 (the canonical projection, Q274), U0 (Chronicle's
-  credential store on the shared library: the design, Q273).
-- **No owner decision is pending.** Q273 was answered with option 2 against the recommendation: the whole
-  credential store of Chronicle moves onto the shared library; U0 designs it, and F5's account part is replaced
-  by what U0's slice plan says.
-- **Next, in order of what unblocks them:** after S2-AP: S2-M (Haystack's migration tool, Q269), S2-PM (Manure's
-  ports), B2 (Blabber's three PostgreSQL pieces outside `ChatStore`), G2, and the first slice of U0's plan; after
-  H5: S2-H4 (Haystack's start-up on ClickHouse in time proportional to what changed: 24 ms an item today); after
-  S2-H2b: a heap bound and the start supervision in the modules, if its report shows they are needed; after F8:
-  F6's uploads part; after S2-PB2 and B2: S2-B (Blabber's storage on ClickHouse, with the three items its last
-  review left); after S2-CD: the engine extensions and Chronicle's port changes it names; F10 last.
+- **Two histories exist; read this first.** On 2026-12-01 the owner asked for the local `main` to be rebased onto
+  `origin/main` (`02d206d7`, six commits of another author in two pi-extension directories, which no local commit
+  touched). The local history has merges that were resolved by hand, so it was not replayed by `git rebase` but
+  replanted by `.local/storage-ports/rebase-20261201/transplant.py` (untracked, main checkout): every commit that
+  descends from the old base `8319b0a4` was written again with the same author, committer, dates, message and
+  topology, its parents replaced by their images (`8319b0a4` by `02d206d7`) and its tree being its own tree with
+  origin's change applied (`git merge-tree`); side branches that fork from older, already pushed history keep
+  their ids. 323 commits were written and checked pair by pair (the same change against the first parent, the same
+  tree outside the two directories). The map is `docs/drafts/20261201-2130-replant-onto-origin-map.tsv`.
+  **Every commit id written in this document before 21:30 UTC on 2026-12-01 names the old history**; the statements
+  about verification there are about the old trees, which differ from their images in those two directories only.
+  The old commits stay reachable in this clone under `refs/backup/pre-rebase-20261201/` and the frozen branch.
+- **`main` has not moved yet**: it is at `4e4c4527` (old history). Its image is `refs/rebase-20261201/main` =
+  `5437f56a`; `scripts/verify all` and the seven checks that take the extension directories are running on it
+  (`.local/storage-ports/verify-rebased-main-5437f56a-1/`). The move waits for the owner's answer to **Q276**: another
+  session works in `.worktrees/wt-ponygirls-flake-upgrade-changes-only` on a branch based on the old `main`, and a
+  merge of that branch into a replaced `main` would pull the old history in beside the new one. To move it (main
+  checkout clean, `main` still at `4e4c4527`): `git read-tree -u -m 4e4c4527 5437f56a && git update-ref -m "replant
+  onto origin/main" refs/heads/main 5437f56a 4e4c4527`. If `main` moved meanwhile, run the tool again with `main`
+  among its heads first. **Nothing can land before `main` has moved.**
+- **The integration branch is `agent/storage-ports-2`** (worktree `.worktrees/wt-ponygirls-storage-ports-2`), on the
+  new history: the image of the old `agent/storage-ports` at `ae2c98df`, plus what was merged since. The old
+  `agent/storage-ports` is **frozen at `ae2c98df`** and must not move: four slices still run on the old history
+  (F8, U0, S2-M, S2-H4) and their review gates measure against that name. When one of them delivers:
+  `python3 .local/storage-ports/rebase-20261201/transplant.py 8319b0a4bff2c14078366c2e0a169c554cfd1773
+  02d206d71c7c7fe9f0e953873b1d5a6dfccc1082 .local/storage-ports/rebase-20261201/map.tsv <its branch>` prints its
+  head's image; keep it with `git update-ref refs/rebase-20261201/<slug> <image>` and merge that into
+  `agent/storage-ports-2`. A follow-up task for such an agent runs on the new history: when its task has ended,
+  `git switch -C <branch>-2 <image>` in its worktree, and its gate names `agent/storage-ports-2`. New slices start
+  from `agent/storage-ports-2`. When the last old slice is carried over, the old branch, its worktree and
+  `refs/rebase-20261201/*` can go (keep `refs/backup/*` until the new history is pushed).
+- **Not on `main`, merged on the integration branch**, each reviewed: S2-PB and S2-PB2 with follow-ups (Blabber's
+  ports for a second store; the pull as a coarse operation), H3, F4 with follow-ups, S2-H3 with follow-up (the
+  managed ClickHouse provider), S2-H2a with follow-ups (Haystack's server selects its store), H4, S2-H2c (the native
+  executable on ClickHouse), H5 (the restart defect, Q274), S2-H2b with follow-up (the Nix module options), S2-CD
+  (Chronicle on the engine: design). `scripts/verify all` last passed on the old `cb077219` (all of these but
+  S2-H2b's follow-up and S2-CD); nothing on the new history has had a full run yet.
+- **S2-AP is approved** (the shared account port: no password derivation inside a unit of work; Q266), at old
+  `4a89e500`, image `refs/rebase-20261201/account-derivations` = `d772bba4`. It was built on the base of 12:17 UTC
+  and is **not merged**: the code added since (Haystack's `Main` path and suites, the provisioned ClickHouse lane,
+  Chronicle's `Auth`, Blabber) still uses the old signatures. A fresh slice, S2-AP2, merges it into the
+  integration branch, repairs and applies its review's advisories. The landing waits for it (the owner wants
+  Haystack on ClickHouse built on the corrected port).
+- **Running**: on the old history F8 (repairing after review round 1), U0 (review round 2), S2-M (building),
+  S2-H4 (building); on the new history S2-AP2. Agent and task-run ids are in the Log entry of 21:45 UTC.
+- **Owner decisions pending**: Q276 (when `main` moves). To bring next: the questions of S2-CD (its section 8:
+  the write load at 100 users and group commit, more than one writing process, the collector's privilege, what is
+  collected later, the semantic leg, a source's owner, the trigram index), of U0 (its section 10) when it is
+  approved, and from S2-AP's review whether the derivations of signed-in users (password change, TOTP change)
+  get a bound of their own.
+- **Next, in order of what unblocks them:** after S2-AP2: verify, move `main` (Q276), land; then S2-PM (Manure's
+  ports), B2 (Blabber's three PostgreSQL pieces outside `ChatStore`), G2, U0's first slices (L1, C1); after S2-M:
+  S2-M2 (the migration as a unit of the modules, with a VM check of the cut-over); after S2-CD: the engine
+  extensions X4, X2, then X1 (collection) and X3 (group commit) once the owner has answered its questions, and
+  S2-PC1; after F8: F6; after S2-PB2 and B2: S2-B; F10 last.
 - **Session mechanics learned the hard way:** the session's agent capacity (8 runnable, 12 resident) counts
   nested agents that slices start, so briefs say "do the work yourself" and new slices queue; `list_agents`
   answers with tens of thousands of characters, so agents are followed with `wait_agent`, a cursor and explicit
-  targets; a review report is readable only after its task settles; a commit on the integration branch makes
-  slices that were told to merge it in do so, so documentation commits there are batched (notes wait in the
-  untracked `.local/storage-ports/pending-plan-notes.md` of the main checkout until the next one: read it too).
+  targets; a review report is readable only after its task settles, and only the last generation's report is
+  kept, so what a slice measured in an earlier round is in its evidence directory and its READMEs; notes wait in
+  the untracked `.local/storage-ports/pending-plan-notes.md` of the main checkout until the next plan commit.
 - To integrate a finished slice: read its report and its review (if the session that started it is gone: its
   branch, its README, its row and Log line here), apply or schedule every advisory, `git merge --no-ff`, add a
   Log line. If the slice merged the integration branch in, its review and its gate checks compare against the
@@ -134,7 +157,7 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | S2-R | Step 2: the retrieval index on the engine. `shared/retrieval-clickhouse`: `ClickHouseRetrieval` is `RetrievalUnit` over a `WriteView` and `RetrievalReads` over a `ReadView` (`on`, `reads`), and a `RetrievalStore` over an engine (`units`); rows of `control` under the kinds `retrieval.*` (source, job, one row for each `accept`, publication), chunks and vectors staged and read only through the stages those rows name; words by the rule `words-v1`, the semantic leg an exact scan, account control through `PreferenceRows` (the account adapter's preference rows, read in the index's statements). The contract suites of the index moved to the test sources of `shared/model-http` (`ponygirls.retrieval.contract`) and run on three stores: 67 cases on each before the slice, 69 after it (two for the worker's pacing); 14 more cases on ClickHouse alone, one of them over the account adapter's own preference rows and its published layout. The shared worker paces and bounds its repeats of a refused unit (`IndexingWorker.Repeats`, 50 ms and 20). Check `retrieval-clickhouse-jvm`, a member of `verify-all` only; part `retrieval-clickhouse` of the shared runner. Open: Q265 (two ClickHouse legs, each with a case of hundreds of units, declare a bound of 5 minutes for a case in place of munit's 30 s) | `agent/retrieval-clickhouse` | on `agent/storage-ports` (merged at `2f1e86d0`), not on `main` |
 | S2-A | Step 2: the account storage on the engine. `shared/service-auth-clickhouse` (`ponygirls.auth.clickhouse`): `AccountRepository`, `ImperativeUserRepository` and `IndexingPreferences` over the rows of one unit of the engine, beneath the module's own logic, so that the account rules exist once for three stores; what a store of rows shares is in `shared/service-auth` and used by the in-memory storage too (`RepositoryAccountStore`: the composition above the rows; `RowChecks`: what the tables refuse of a value; `IndexingPreference.changed`: the epoch's rule), no PostgreSQL building block touched (the statement trace of four account contract suites on PostgreSQL identical before and after: 13,364 statements); `ClickHouseAccountStorage` (`AccountStorage`) and, over a view of the engine the caller supplies, `ClickHouseAccounts`; the name space `account.*` (`AccountKinds`); `IndexingPreferenceLayout`, the preference rows for an index of the retrieval adapter. The six account contracts on three stores (114 cases on ClickHouse, none changed) and 40 ClickHouse-only cases for what the store does in place of PostgreSQL's lock waits (two engines over one database, faults by the engine's proxy, the server killed); check `service-auth-clickhouse-jvm`, a member of `verify-all` only | `agent/accounts-clickhouse` | on `agent/storage-ports` (merged at `cd287695`), not on `main` |
 | S2-H1 | Step 2: Haystack's storage on the engine. `haystack.storage.clickhouse` (a package of the server, where `Main` chooses a backend): `ClickHouseStorage` is `HaystackStorage` over one engine, and composes the items (`ClickHouseItemRepository`: rows of the kinds `haystack.*`), the account adapter (with the identities the items name) and the retrieval adapter (bound to the account adapter's preference rows). An item commit, its recorded write, its projection and the preference reads it depends on are one unit of the engine; `search`, `complete` and `observedValues` evaluate in the process over the items read at one snapshot (measured: 49 ms at 1 000 items, 0.56 to 0.88 s at 20 000; one statement of the server 17 and 66 ms, not built). The sixteen contract suites over `StorageAdapter` and `RepositoryAdapter` on three stores, 211 cases on each, none changed, split or given a bound of its own; 10 ClickHouse-only cases (two engines on one database, an unknown outcome, the server killed between an item's staging and its block, reads and start-up of several statements). The suites of the storage are a configuration of the server's build (`ClickHouseSuites`), the part `clickhouse` of Haystack's runner and the check `haystack-clickhouse-jvm`, a member of `verify-haystack` and `verify-all` with the three checks of the engine and the adapters. `Main`, the configuration, the native image and the Nix modules are unchanged (S2-H2) | `agent/haystack-clickhouse` | merged into `agent/storage-ports` at `254c7752` (reviewed: approved with four advisories, Log 2026-12-01 07:35 UTC); not on `main` |
-| S2-AP | Q266: no password derivation (verification or hashing) inside a unit of work of the account storage, on memory, PostgreSQL and ClickHouse: the derivation's result is bound to the stored material it was computed against, and the unit proceeds only if that material is unchanged; every other decision of a sign-in stays inside the unit | `agent/account-derivations` | running since 2026-12-01 12:17 UTC (`agent/account-derivations`), review round 3 of 3 |
+| S2-AP | Q266: no password derivation (verification or hashing) inside a unit of work of the account storage, on memory, PostgreSQL and ClickHouse: the derivation's result is bound to the stored material it was computed against, and the unit proceeds only if that material is unchanged; every other decision of a sign-in stays inside the unit | `agent/account-derivations` | approved after three review rounds at old `4a89e500` (image `d772bba4`), not merged: S2-AP2 merges it |
 | S2-H2a | Step 3 for Haystack, first part: the configuration that selects the store (`storage`, `clickhouse`), `Main` and start-up on ClickHouse, the HTTP answers of the store's failure classes, `migrate` and `check-config`; first the two items of S2-H1's last review (the layout number, the weak case of `ClickHouseItemsTest`) | `agent/haystack-store-selection` | on `agent/storage-ports` (merged at `c4f69c0f` and `513eaf8a`), not on `main`; not to be landed before S2-AP |
 | S2-PB | Step 2 for Blabber, first part: its ports worded and shaped so that a second store can keep them, as S2-P did for the shared ports and Haystack. The store's own failures (P1); `lockRoom`, `lockOrCreateRoom`, `lockParticipants` as guarantees (P2, P17); `ChatStore.read` over `ChatReads`, one state per call, with history, roster, room list, live hints, search pages and the reads of retention and of the start-up projection moved to it (P3); bounds, with `expire` answering `ExpiredPart(messages, participants, more)` (P19, P20); every caller's handling of the four classes (routes, post limiter, retention, a person's report, live hints, the start-up projection, each repeat bounded). **P11 not adopted**: an acknowledgement is visible at once (roster, a returning session's cursor, the room list's counts), so a store may not record it late; decided by Q271. No ClickHouse code; the statement trace of the eight PostgreSQL suites has the same 541 unit shapes. Blabber's runner: 26 suites, 718 cases (27 new per store with the follow-up) | `agent/blabber-ports-second-store` | on `agent/storage-ports` (merged at `223e49f3`), not on `main` |
 | S2-PB2 | Blabber: the pull as a coarse operation of the port (Q271, option 1), so that a store can read at a snapshot and write the acknowledgements of the pulls that wait in one block, each pull answering when its block is committed; nothing a client observes changes; PostgreSQL's statements and transaction unchanged, shown by a trace | on `agent/storage-ports` (merged at `6434479b` and `b3c7d842`), not on `main`: `ChatStore.pull`, `PullRule`, `Acknowledgement`; a pull and a unit that names its participant take effect one after the other; `BatchingPullStore` as a third leg; Blabber's runner 37 suites, 958 cases |
@@ -142,15 +165,17 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | S2-B | Blabber's storage on ClickHouse: `ChatStore` over the engine with the account and retrieval adapters; its contract suites on three stores | | not started (after S2-PB2 and B2) |
 | S2-PM | The same for Manure's ports (`Metadata`, `SearchStore`, `RootBindingStore`, `RootMigrationStore`) | | not started (after S2-AP) |
 | H3 | The restart-acceptance harness: the stub model server's port from `free_port()`, a number handed out at most once in a run, the wrapper's header and exit statuses (left by the review of Q264's correction) | `agent/restart-acceptance-residuals` | on `agent/storage-ports` (merged at `05dbf8c6`), not on `main`: the stub's port from `free_port()`, a number handed out once in a run, exit 4 with one final line for a run without a verdict; self-check 84 ok |
-| S2-H2b | Step 3 for Haystack, second part: the module options `storage` and `clickhouse.*` in both module families (a shared `nix/lib/service-clickhouse-options.nix`), wired to the provider's `connections.KEY`; the PostgreSQL backup units only when PostgreSQL is selected; a check that gives both renderings to the native `check-config`; the native image with the ClickHouse path and a check `haystack-clickhouse-native` (the Node suite `tests-current` with a ClickHouse lane) | running since 2026-12-01 17:25 UTC (`agent/haystack-module-options`): the module options and their checks; the native part is S2-H2c |
+| S2-H2b | Step 3 for Haystack, second part: the module options `storage` and `clickhouse.*` in both module families (a shared `nix/lib/service-clickhouse-options.nix`), wired to the provider's `connections.KEY`; the PostgreSQL backup units only when PostgreSQL is selected; a check that gives both renderings to the native `check-config`; the native image with the ClickHouse path and a check `haystack-clickhouse-native` (the Node suite `tests-current` with a ClickHouse lane) | on `agent/storage-ports-2` (old `cb077219`, `ae2c98df`), not on `main`: `storage` and `clickhouse.*` for NixOS and Home Manager, `haystack-module-config`, `haystack-clickhouse-vm`; the unselected store is neither waited for nor read |
 | S2-H3 | A managed single-node ClickHouse for the NixOS and Home Manager modules, as `ponygirls.servicePostgres` is for PostgreSQL (Q270; no OCI image): `nix/clickhouse/` (options, policy, provider script, README), adapters for both module families, a restricted user per key whose grants are found by a sandbox check that runs the engine and Haystack's storage as that user on a server started from the provider's written configuration | `agent/service-clickhouse-provider` | on `agent/storage-ports` (merged at `ab9c94ea` and `b9587381`), not on `main` |
 | S2-H2c | Step 3 for Haystack, third part: the native executable on ClickHouse, exercised by its transport suite (`haystack/server/tests-current`, 42 cases unchanged, a ClickHouse lane of the fixture) in a check `haystack-clickhouse-native`; what the native build needs; memory and start-up measured | `agent/haystack-clickhouse-native` | on `agent/storage-ports` (merged at `93d4df3a`), not on `main`: 42 of 42 cases unchanged on the native executable; start-up 24 ms an item and no heap bound are open conditions |
 | H4 | Haystack, test only: `PostgresTimeBoundsHttpTest` no longer depends on which of two real-time bounds expires first (left by the reviews of S2-H2a's follow-ups) | `agent/haystack-time-bounds-case` | on `agent/storage-ports` (merged at `4229b3b1`), not on `main` |
-| S2-CD | Step 2 for Chronicle, the design: every integration point mapped to the engine, deletion and collection, the write load against the one writer queue with measurements, group commit designed and measured, a slice plan, questions for the owner; documents only | `agent/chronicle-clickhouse-design` | running since 2026-12-01 17:25 UTC |
-| H5 | Haystack, a defect on `main` on every store (Q274): a server could not start again once its store held an item whose approved fields were sent in unsorted key order. The projection computed from the canonical form at commit and at start-up alike; a contract case on three stores; the start-failure line names the index's code; the recovery (a new policy name) documented | `agent/haystack-canonical-projection` | running since 2026-12-01 18:45 UTC |
-| S2-H4 | Haystack's start-up on ClickHouse in time proportional to what changed (today the projection at start costs 24 ms an item: 72 s at 3,000 items against 11 s on PostgreSQL) | | not started (after H5) |
+| S2-CD | Step 2 for Chronicle, the design: every integration point mapped to the engine, deletion and collection, the write load against the one writer queue with measurements, group commit designed and measured, a slice plan, questions for the owner; documents only | `agent/chronicle-clickhouse-design` | on `agent/storage-ports-2`: `docs/drafts/20261201-1717-chronicle-clickhouse-design.md` (approved after two rounds); its questions for the owner are to be brought |
+| H5 | Haystack, a defect on `main` on every store (Q274): a server could not start again once its store held an item whose approved fields were sent in unsorted key order. The projection computed from the canonical form at commit and at start-up alike; a contract case on three stores; the start-failure line names the index's code; the recovery (a new policy name) documented | `agent/haystack-canonical-projection` | on `agent/storage-ports-2` (old `a9d86ea7`), not on `main`: the projection reads the canonical form; Haystack's suites 63 / 907, ClickHouse 20 / 236 |
+| S2-H4 | Haystack's start-up on ClickHouse in time proportional to what changed (today the projection at start costs 24 ms an item: 72 s at 3,000 items against 11 s on PostgreSQL) | running since 2026-12-01 20:32 UTC (`agent/haystack-clickhouse-startup`, old history) |
 | U0 | Chronicle's credential store on the shared account library, the design (Q273, option 2): the library's extensions, every behaviour difference decided, the PostgreSQL data migration with production queries, a security review, a slice plan; one document | `agent/chronicle-accounts-shared-design` | running since 2026-12-01 18:45 UTC |
-| S2-M | Step 4 for Haystack: `haystack-server migrate-store CONFIG.json` (Q269, option 1): offline, PostgreSQL read at one snapshot and not modified; restore operations owned by the storage code (`ClickHouseItemRepository.restore`, `restoreWrites`, a ledger export in the PostgreSQL storage, an account snapshot in the account library, a preference restore); items with every revision, the ledger, fingerprints, sessions, tokens, imperative accounts and preferences carried; links, tags, words and the index rebuilt; a marker that makes servers refuse a half-filled target; counts, digests and an HTTP comparison | | not started (after S2-AP and S2-H2a) |
+| S2-M | Step 4 for Haystack: `haystack-server migrate-store CONFIG.json` (Q269, option 1): offline, PostgreSQL read at one snapshot and not modified; restore operations owned by the storage code (`ClickHouseItemRepository.restore`, `restoreWrites`, a ledger export in the PostgreSQL storage, an account snapshot in the account library, a preference restore); items with every revision, the ledger, fingerprints, sessions, tokens, imperative accounts and preferences carried; links, tags, words and the index rebuilt; a marker that makes servers refuse a half-filled target; counts, digests and an HTTP comparison | running since 2026-12-01 19:40 UTC (`agent/haystack-migrate-store`, old history); items and ledger done, the account part being built on the present port |
+| S2-AP2 | The shared account port's change brought onto the integration branch: merge of S2-AP's image, the code added since repaired to the new signatures, and four advisories of its last review (the PostgreSQL trace at the delivered commit, a store case for a password that comes to be refused, two-connection cases on PostgreSQL, the list of edited cases) | `agent/account-derivations-merge` | running since 2026-12-01 21:45 UTC |
+| S2-M2 | Step 4 for Haystack under the modules: a oneshot unit an operator starts, ordered after both stores' readiness units and loading both passwords, with the server stopped while it runs; a VM check of the whole cut-over | | not started (after S2-M) |
 
 Integration branch: `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`). Slice branches start
 from it and are merged into it; it is merged into `main` after `scripts/verify all` passes on its final tree.
@@ -707,6 +732,123 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   `7a6dd585-91fb-449a-996f-2ee6a90c330a` / `64cab1a7-ee0b-468a-9c57-5d155074b431`; H5
   `51ed58b6-c78d-4ff5-8716-87d8507d2303` / `694153c0-b53f-41ec-8d40-40c5f3dad64c`; U0
   `63503fed-8da7-466b-b17c-41918aa3f290` / `828f032e-7fda-47c7-9bf3-209f6b0ced4c`.
+- 2026-12-01 19:40 UTC: S2-M started (it does the account part last and asks before it if S2-AP is not merged):
+  branch `agent/haystack-migrate-store`, worktree `.worktrees/wt-ponygirls-haystack-migrate-store`, base
+  `005a1fbd`, agent `9d62bc09-49f1-4036-bcbe-82a0ba9ef1b4`, task run `0dd231ec-816d-47da-9b5e-3aa7394d1723`.
+  Its row says "not started": set to running. Design choices in its brief (integrator's, under Q269): export
+  and import are operations of the storage code and of the account library with backend-neutral snapshot types
+  (export on PostgreSQL and memory, import on ClickHouse and memory; contract cases on every pair); the command
+  requires both store sections whatever `storage` says; a marker in the target from the first unit to the last
+  that servers refuse; resumption only against the same source at an unchanged state; the source's change during
+  the run is noticed by re-reading its high-water marks.
+- F8's status at 19:25 UTC (its own words): round 1 blocked on (B1) the branch not merged with the integration
+  branch (F4's retire, sweep, purge and indexing epoch against its search entries) and (B2) the time-filter
+  rounding not what PostgreSQL computes; both repaired in nested agents' worktrees, being brought onto the branch.
+- 2026-12-01 20:30 UTC: H5 merged at `a9d86ea7` (tip `97664f38` plus a README sentence by the integrator,
+  `f7a1e0f2`; approved, one round). `ProjectionPolicy.project` reads the item's canonical form, so a commit and a
+  start project the same text; the in-memory item repository keeps the item as its canonical text reads (it hid
+  the defect before); the contract case failed first on all three stores; a generated-input case (shuffled
+  members at every depth, escapes, number forms). Start-failure lines that changed (old:
+  `code=internal error=RetrievalError message="unexpected failure"`): an invalid `retrieval.embedding` is
+  `stage=config code=config`; a refused projection `stage=projection code=conflict`; and, read from the code and
+  not run: `stage=projection code=invalid` (an item of more than 100,000 chunks) and, on PostgreSQL,
+  `stage=projection code=config` (retrieval tables of another index version). The recovery for a store written
+  before the correction: `serve` exits with the `conflict` line; with `retrieval.policy` renamed it serves; every
+  item is embedded again; on ClickHouse each such start leaves one more copy of the index rows for good.
+  Haystack suites: 63 suites, 907 cases; ClickHouse 20 / 236. PostgreSQL: 287 statements identical, 8 parameter
+  lines differ (the digest and the chunk rows that changed places); a client observes nothing.
+  Not changed: PostgreSQL's `item_search` arrays are written in the request's order (order only, harmless); a
+  bad `database` section is still `code=internal`.
+- 2026-12-01 20:32 UTC: S2-H4 started (a start on ClickHouse in time proportional to what changed): branch
+  `agent/haystack-clickhouse-startup`, worktree `.worktrees/wt-ponygirls-haystack-clickhouse-startup`, base
+  `a9d86ea7`, agent `54d5ab76-b201-4006-a1ff-edf481ddad98`, task run `b7082f0e-1cab-4436-9f63-d8d36f81c115`.
+  Measured before it: 20 to 24 ms an item unchanged, 65 ms an item when all change (PostgreSQL 4 and 5.2).
+- 20:20 UTC: S2-M asked whether to wait for S2-AP for its account part; answered: build it now on the row-level
+  types S2-AP does not touch, sign-in calls of its cases behind one helper. S2-M has ports `StoreExport` and
+  `StoreImport`, the marker (layout row `2/importing`), `StoreMigration`, the command, a both-stores lane
+  (`haystack/scripts/test-both-stores.sh`, check `haystack-both-stores-jvm`).
+- S2-CD delivered its design at 19:41 (review decided 20:14, repairing); U0 delivered at 19:46 (review decided
+  20:15, repairing); S2-H2b delivered at 19:59 (in review).
+- 2026-12-01 20:40 UTC: S2-H2b merged at `cb077219` (tip `c56463a1`, approved, one round).
+  `nix/lib/service-clickhouse-options.nix`: `storage` (`"postgresql"` default) and
+  `clickhouse = null | { url, database, user, passwordFile?, startWaitMs?, readinessUnit? }` with rules,
+  rendering, assertions and the backup warning; Haystack's `database` is `nullOr submodule`; a given section is
+  rendered whichever store is selected; units wait for the selected store only. An unchanged deployment: 23
+  derivations identical to the base (NixOS toplevels, Haystack's units and configs, the README example's
+  activation package). Checks: `haystack-module-config` (the native `check-config` accepts 12 renderings and
+  judges 110 changed configs as the modules do; in `verify-haystack` and `verify-all`); `haystack-clickhouse-vm`
+  (in `verify-all`: order server, key, `check-config`, `migrate`, serve; an item written and read by the native
+  server as the restricted user with its password file; ClickHouse stopped by a signal: same Haystack PID, 503,
+  then serves; a unit restart or kill of ClickHouse restarts key, set-up and Haystack; a boot with a failed first
+  attempt ends with Haystack up); `clickhouse-unit-restart-policy-vm`. Provider: the server's unit has
+  `StartLimitIntervalSec=60`, `StartLimitBurst=20`, the keys' units `StartLimitIntervalSec=0`. No Home Manager VM
+  check for Haystack on ClickHouse (it needs the stack's other units neutralised and a guest token).
+  **Start supervision as found:** systemd neither kills nor fails a slow projection (set-up and migrate are
+  oneshots of about 0.13 s; the server has no readiness: the unit is `active` before it listens, the proxy
+  answers 503 meanwhile); every restart of the ClickHouse unit restarts Haystack through `Requires` and repeats
+  the projection (72 s at 3,000 items until S2-H4). Options not applied: readiness from the server, or `Wants`
+  instead of `Requires`. **No heap bound** for the native server: stated in the README, no option yet.
+  For Manure, Blabber, Chronicle: the shared file gives `options`, `assertions`, `readiness`, `backupWarning`,
+  `optional = true`; each needs a values table and a native `check-config` check; `render` writes Haystack's
+  camelCase members (`passwordFile`, `startWaitMs`), Manure's configuration uses snake_case keys. The modules
+  refuse a user name with U+00A0 to U+00FF that the server admits. Found, not changed: Home Manager's setup runs
+  `mkdir …/{backups}` (a directory of that literal name); importing `nixosModules.service-postgres` beside a
+  service module applies it twice.
+  Follow-up running on the same branch (task run `6f70bb85-0156-4ce9-b0d8-f5f4d06b25b4`, base `cb077219`): what
+  to start after a cold copy; **the unselected store's password leaves the serving units' credentials** (a host
+  serving on PostgreSQL that added the ClickHouse provider with `createPassword` and its section in one
+  activation lost its running Haystack).
+- New slice to schedule after S2-M merges, **S2-M2**: the migration under the modules: a oneshot unit that an
+  operator starts, ordered after both stores' readiness units, loading both passwords, with the server stopped
+  while it runs; a VM check of the whole cut-over (serve on PostgreSQL with items, add the provider and the
+  section, run the unit, switch `storage`, serve on ClickHouse: the same answers, sessions and tokens valid).
+- 2026-12-01 20:39 UTC: `scripts/verify all` on a clean detached worktree at `cb077219` (integration with
+  everything merged so far: S2-PB and S2-PB2 with follow-ups, H3, F4 with follow-ups, S2-H3 with follow-up, S2-H2a
+  with follow-ups, H4, S2-H2c, H5, S2-H2b; without S2-AP), without landing: exit 0, 67 member checks (4 built,
+  63 reused: built on the same inputs by the slices' authors, the module options' VM checks among them). Log
+  `.local/storage-ports/verify-cb077219-1/`.
+- 2026-12-01 21:06 UTC: S2-H2b's follow-up merged at old `ae2c98df` (tip `4651c730`, approved; one wording
+  advisory applied by the integrator: preparing a cut-over restarts Haystack's two units once, it does not keep
+  serving through the activation). On NixOS `haystack-setup` and `haystack` load the selected store's password
+  only; the native executable was run with the unselected section's password file absent for `check-config`,
+  `migrate` and `serve`; a VM case switches a host serving on PostgreSQL, in one activation, to a configuration
+  that adds the provider and the `clickhouse` section: Haystack serves again without a start by hand.
+- 2026-12-01 21:10 UTC: S2-AP approved at old `4a89e500` after three rounds (rounds 1 and 2 revised: a lock
+  transition cost a second derivation; a check made under one refusal was used under the other). Suites at that
+  commit: shared 69 / 729, account ClickHouse 10 / 183, Haystack 60 / 851 and 18 / 224, Manure 34 / 507, Blabber
+  20 / 670, Chronicle 68 / 731 and 204 / 2,005. Left by round 3: (A1) the PostgreSQL trace and the ClickHouse
+  measurements are of `5d0d539b`, two commits before the delivered one; (A2) a password that comes to be refused
+  between the units has no store case; (A4) the PostgreSQL leg of the forced-order cases is ordered by the test's
+  monitor, not by the owner's advisory lock; (A5) the existing cases whose assertions changed are not listed in
+  one place (the reviewer lists them: `AccountPlaneContract` two cases, `ImperativeAccountApiSuite`,
+  Haystack's `LoginAttemptsHttpTest`, `HttpAuthenticationCountTest`, `StoreFailureHttpTest`, Chronicle's
+  `AccountHttpCharacterisationTest`, Manure's `AccountHttpContract`; each one more unit of work per derivation, no
+  reply, cookie or stored row loosened): these four go to S2-AP2. **For the owner:** (A3) password change, TOTP
+  change, `SetAdmin` and `IssueReset` derive outside the credential gate and, without the owner's lock around
+  them, now all at once for concurrent requests of a signed-in user; (A6) Chronicle's own configured login, which
+  Q273 replaces by the library's.
+- 2026-12-01 21:20 UTC: S2-CD approved at old `09652bc5` (image `1046f32f`) after two rounds and merged into
+  `agent/storage-ports-2`. Verdict: Chronicle fits the engine's model, not the engine as built: nothing is
+  collected (a claim's statement 107 to 112 ms over 50,000 keys of which 2,000 live, 16 to 19 ms after
+  collection); one writer queue carries 6 to 12 of Chronicle's fenced units a second (a renewal 83 ms, a claim
+  161 ms) and the steady load of collectors' progress reports uses 9 % of it at 3 users, 76 % at 30 and 260 % at
+  100; a read costs a statement each. Engine extensions it plans: X4 a scope inside a unit, X2 several reads in
+  one statement, X1 collection (needs `ALTER DELETE` and `SELECT ON system.mutations` for the service's user), X3
+  group commit (measured with real blocks: about twenty times the units a second with declared reads). Round 1
+  found that its literal-scan figures had measured ClickHouse's query-condition cache; corrected: 0.5 to 1 s per
+  GiB of folded text on four threads, and a trigram index is put to the owner.
+- 2026-12-01 21:30 UTC: **the local history replanted onto `origin/main` `02d206d7`** at the owner's request (see
+  the first bullet of "State and how to resume"): `main` `4e4c4527` -> `5437f56a` (not installed yet, Q276), the
+  integration head `ae2c98df` -> `d397570e` as `agent/storage-ports-2`, S2-AP `4a89e500` -> `d772bba4`, S2-CD
+  `09652bc5` -> `1046f32f`. Checked: 323 pairs; 266 commits and 38 merges from origin/main to the new `main`, as
+  before; the difference between the old and the new `main` is origin's own change (15 files, the same patch).
+  Two merges, `ff5e5fac` and `a4627c17`, sit where a side line that keeps its ids meets the new base, and so
+  now also bring origin's change. From here on every id in this Log is of the new history unless it says "old".
+- 2026-12-01 21:45 UTC: running, with agent and task-run ids for `wait_agent`: F8
+  `0d76b0f5-9ac1-46cb-8083-f9d4c48fd029` / `b11187e2-3eff-410d-9e2c-77aa772c7769`; U0
+  `63503fed-8da7-466b-b17c-41918aa3f290` / `828f032e-7fda-47c7-9bf3-209f6b0ced4c`; S2-M
+  `9d62bc09-49f1-4036-bcbe-82a0ba9ef1b4` / `0dd231ec-816d-47da-9b5e-3aa7394d1723`; S2-H4
+  `54d5ab76-b201-4006-a1ff-edf481ddad98` / `b7082f0e-1cab-4436-9f63-d8d36f81c115`; S2-AP2: see the next entry.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
@@ -773,6 +915,10 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 - Q273 (option 2, against the recommendation): "The whole credential store on the shared library, accepting the
   schema change in the other three services and either building around or accepting the behaviour differences
   listed." Slice U0 designs it; each accepted difference goes back to the owner with its cost.
+- Pending: Q276 (when `main` moves to the new history: as soon as its verification passes, with the other
+  session's branch rebased by its owner; or after that session has landed; or the owner moves it).
+- The owner's instruction of 2026-12-01 21:05 UTC, in chat: "perhaps, somewhere in between you should rebase
+  current main on top of origin/main". Done as a replanting that keeps merges; nothing is pushed.
 - Q274 (option 1): Haystack's restart defect is corrected now as its own small reviewed slice on both stores
   (H5): canonical field order at commit, a contract case on three stores, the start-failure line names the
   index's code, the recovery by renaming the policy tried and documented.
