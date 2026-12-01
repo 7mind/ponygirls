@@ -652,6 +652,12 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     w.service.install(s.copy(users = users, declared = DeclaredDirectory(users, s.declared.admins)))
   /** What the account read answers the session cookie `secret`. */
   private def presenting(w: World, secret: String): Status = w.run(Method.GET, "/api/account/v1", None, (read :+ session(secret))*)._1.status
+  /** The request of an administrator's session that enables or disables the imperative account `user`, as an effect that
+    * fails unless it was served: it runs inside another request. */
+  private def enabling(w: World, administrator: Vector[(String, String)], user: String, enabled: Boolean): IO[Unit] =
+    w.send(w.request(Method.POST, s"/api/account/v1/admin/users/$user/enabled", Some(s"""{"enabled":$enabled}"""), administrator*)).flatMap { (response, _) =>
+      IO.raiseUnless(response.status == Status.Ok)(new IllegalStateException(s"the administrator's request was answered ${response.status}"))
+    }
   private val BobLogin = s"""{"login":"bob","password":"$Password"}"""
 
   modes.foreach { (mode, snapshot) =>
@@ -676,16 +682,11 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     val CarolLogin = s"""{"login":"carol","password":"$ImperativePassword"}"""
     val signedUp = cookieOf(signUp(w, "carol", requireTotp = false)).getOrElse(fail("session cookie expected"))
     val administrator = json :+ session(w.login("alice")) :+ actor("alice")
-    // The administrator's request as an effect, which fails unless it was served: it runs inside the sign-in.
-    def enabling(enabled: Boolean): IO[Unit] =
-      w.send(w.request(Method.POST, "/api/account/v1/admin/users/carol/enabled", Some(s"""{"enabled":$enabled}"""), administrator*)).flatMap { (response, _) =>
-        IO.raiseUnless(response.status == Status.Ok)(new IllegalStateException(s"the administrator's request was answered ${response.status}"))
-      }
     // The control: while Carol stands, the sign-in is served.
     val earlier = cookieOf(attempt(w, "192.0.2.1", CarolLogin)._1).getOrElse(fail("session cookie expected"))
-    val (refused, body, inside) = judgedInside(w, enabling(false))(attempt(w, "192.0.2.1", CarolLogin))
+    val (refused, body, inside) = judgedInside(w, enabling(w, administrator, "carol", enabled = false))(attempt(w, "192.0.2.1", CarolLogin))
     // Enabled again: the sessions she held ended with her standing and stay ended.
-    enabling(true).unsafeRunSync()
+    enabling(w, administrator, "carol", enabled = true).unsafeRunSync()
     assertEquals((refused.status, code(body), setCookie(refused).isEmpty, inside, Vector(signedUp, earlier).map(presenting(w, _))),
       (Status.Unauthorized, Some("unauthorized"), true, true, Vector(Status.Unauthorized, Status.Unauthorized)))
     assertEquals(attempt(w, "192.0.2.1", CarolLogin)._1.status, Status.Ok)
@@ -706,6 +707,18 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       (ending, refused.status, code(body), inside, added)
     }
     assertEquals(outcomes, endings.map((ending, _) => (ending, Status.Unauthorized, Some("unauthorized"), true, Vector.empty[String])))
+  }}
+  test("a session that stood at the route's check, whose imperative user an administrator disabled when the token's transaction began, issues no token") { world() { w =>
+    w.snapshot.set(selfService)
+    val owner = json :+ session(cookieOf(signUp(w, "carol", requireTotp = false)).getOrElse(fail("session cookie expected"))) :+ actor("carol")
+    val administrator = json :+ session(w.login("alice")) :+ actor("alice")
+    val issue = Some("""{"name":"client","scopes":["api"]}""")
+    def issued: Vector[String] = w.store.read(_.tokens("carol")).unsafeRunSync().map(_.id)
+    // The control: while Carol stands, the request is served.
+    assertEquals(w.run(Method.POST, "/api/account/v1/tokens", issue, owner*)._1.status, Status.Ok)
+    val before = issued
+    val (refused, body, inside) = judgedInside(w, enabling(w, administrator, "carol", enabled = false))(w.run(Method.POST, "/api/account/v1/tokens", issue, owner*))
+    assertEquals((refused.status, code(body), inside, issued.diff(before)), (Status.Unauthorized, Some("unauthorized"), true, Vector.empty[String]))
   }}
 }
 
