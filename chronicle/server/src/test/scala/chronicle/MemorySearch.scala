@@ -1,0 +1,336 @@
+package chronicle
+
+import chronicle.api.*
+import io.circe.Json
+import java.util.UUID
+
+/** What is published of a session, as the in-memory indexes read it: the published view, the profile it was published
+  * under, whether an explicit rebuild retired it and whether it is in the current passage format, the published
+  * revision as it was stored, the generation's pieces in the order of their ordinals (those that have a search entry),
+  * and the tags of the generation's pieces. */
+final case class MemoryPublished(view: ContentView,profile: String,retired: Boolean,current: Boolean,request: IngestRequest,pieces: Vector[IndexedChunk],tags: List[String])
+/** A session a reader may read, as the in-memory indexes read it in one reading of the archive: its head revision as
+  * it was stored, every stored revision, whether its owner's indexing is on, the owner's target profile, what is
+  * published of it (whatever the owner's indexing) and the job of its head revision under the owner's target profile,
+  * shown as the status read shows a job. */
+final case class MemoryHead(id: UUID,owner: String,revision: Int,request: IngestRequest,revisions: Map[Int,IngestRequest],indexing: Boolean,target: String,published: Option[MemoryPublished],job: Option[JobInfo]) {
+  /** What a reader of the indexed content sees of the publication: nothing while the owner's indexing is off. */
+  def indexed: Option[MemoryPublished] = published.filter(_ => indexing)
+  /** The session's view as a read charges it ([[SessionReads]]). */
+  def viewBytes: Long = JsonUtf8Size(Json.obj("revision"->Json.fromInt(revision),"published"->indexed.flatMap(_.view.generationId).fold(Json.Null)(id => Json.fromString(id.toString)),
+    "indexed"->indexed.fold(Json.Null)(value => Json.fromInt(value.view.revision))))
+}
+/** One reading of the archive for one read of an index: whether the reader is an enabled user, the sessions the reader
+  * may read, and the count of the changes of owners' indexing so far. */
+final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean,heads: List[MemoryHead],indexingChanges: Long)
+
+/** [[SearchIndex]] and [[ArchiveIndex]] over the in-memory archive ([[DummyArchive]] mixes it in: one object, one lock,
+  * every port), strict and written by hand. A read takes one reading of the archive under its lock ([[reading]]) and
+  * answers from that alone, so a write that the read's own budget makes while it is charged is not in its answer; a
+  * change of an owner's indexing during the read fails it, as the ports say.
+  *
+  * What the ports fix is applied from the backend-neutral definitions: visibility and the corpus, the filters
+  * (SearchPolicy.validate), the archive's fields, keys, orders and cursor positions ([[ArchiveRows]]), lexical
+  * membership ([[ArchiveProjection.holds]]), literal evidence ([[TextFold.position]], [[TextFold.occurrence]]), the tag
+  * catalog ([[TagSearchPolicy]]), facet and hit order ([[SearchPolicy]]), the cursor formats ([[ArchivePaging]]), the
+  * charges ([[ReadBudget.bytes]], [[JsonUtf8Size]]).
+  *
+  * What a backend defines (owner decision Q254) is this index's own:
+  *
+  *  - '''The lexical language of search, `words`.''' A word is a longest run of letters and digits of a text's fold
+  *    ([[TextFold.fold]]); everything else separates words. A piece's document is its text, its summary and its tags. A
+  *    piece matches a text when every word of the text is a word of its document; its lexical score is the number of
+  *    its document's words that are words of the text. No stemming, no stop words, no syntax: quotes, `OR` and `-` are
+  *    separators or words. The empty text matches every piece with score 0; a text without a word matches none.
+  *  - '''The scores of search.''' Lexical: the lexical score. Semantic: one less the cosine distance. Hybrid: the
+  *    reciprocal of 60 plus the piece's rank by distance in the window, plus, for a piece that matches the text, the
+  *    reciprocal of 60 plus its rank by lexical score.
+  *  - '''The archive's ranking, [[MemorySearch.ranking]].''' A row's score is the number of pairs of a text operand that
+  *    is not negated and a leg (literal, window) that selected the row: a whole number, not a sum of reciprocal ranks.
+  *    How near a piece is does not order rows.
+  *  - '''A semantic window is exact.''' Every qualifying piece is compared with the vector; the window is the nearest
+  *    ones, pieces of equal distance by session, ordinal and id. It is never short, so no read fails for it.
+  *
+  * What it charges for the page of `sourceSearch`, the rows a backend selects by its own layout, is the JSON of each
+  * returned row and, for a cursor's anchor, the key read again; PostgreSQL charges the rows of its page relation. */
+trait MemorySearch extends SearchIndex with ArchiveIndex {
+  protected def searchConfig: Config
+  protected def searchCatalog: IndexProfileCatalog
+  /** One reading of the archive for `reader`. */
+  protected def reading(reader: String): MemoryReading
+  /** The count of the changes of owners' indexing so far. */
+  protected def indexingChanges: Long
+
+  import MemorySearch.*
+  val ranking: ArchiveRanking = MemorySearch.ranking
+
+  /** A read over one reading; `unavailable` when an owner's indexing was switched while it ran (IndexedRead). */
+  private def read[A](reader: String)(answer: MemoryReading => A): A = synchronized {
+    val state=reading(reader)
+    val result=answer(state)
+    Check(indexingChanges==state.indexingChanges,"unavailable","indexing policy changed during read; retry the request")
+    result
+  }
+  private def space: String = EmbeddingSpaceDescriptor.from(searchConfig.embedding).id
+  private def compatible(profile: String): Boolean = searchCatalog.profiles.exists(known => known.profile==profile && known.embedding.id==space)
+  /** What a semantic leg needs of the reader and of the corpus (IndexProfiles.semantic). */
+  private def semantic(state: MemoryReading): Unit = {
+    Check(state.enabled,"unauthorized","owner disabled")
+    if(state.indexing) Check(searchCatalog.knownProfiles(state.target),"unavailable","index profile has no verified descriptor")
+    Check(state.heads.filter(_.indexing).forall(head => compatible(head.target) && head.published.forall(published => compatible(published.profile))),"unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")
+  }
+  private def queryVector(vector: Option[List[Double]]): List[Double] = {
+    val values=vector.getOrElse(throw DomainError("unavailable","query embedding unavailable"))
+    SearchPolicy.vector(values,searchConfig); values
+  }
+  /** The corpus of search: the sessions of the reading whose owner's indexing is on and that have a publication. */
+  private def corpus(state: MemoryReading): List[(MemoryHead,MemoryPublished)] = state.heads.flatMap(head => head.indexed.map(head -> _))
+  private def sessionTags(published: MemoryPublished): List[String] = (published.request.metadata.tags++published.tags).distinct
+  private def passes(filter: SearchFilter,published: MemoryPublished): Boolean = {
+    val metadata=published.request.metadata
+    val started=ArchiveProjection.parsedTime(metadata.startedAt)
+    filter.project.forall(metadata.project.contains) && filter.gitBranch.forall(metadata.gitBranch.contains) &&
+      filter.after.forall(bound => started.exists(!_.isBefore(java.time.Instant.parse(bound)))) && filter.before.forall(bound => started.exists(!_.isAfter(java.time.Instant.parse(bound)))) &&
+      { val tags=sessionTags(published).toSet; filter.tags.forall(tags) }
+  }
+  /** PassageStorage.requireCurrentPublications. */
+  private def requireCurrent(state: MemoryReading): Unit =
+    Check(corpus(state).forall((_,published) => published.retired || published.current),"unavailable","a visible publication is not in the current passage format")
+  /** What a reader of a publication's content is refused (the view's checks of the session reads). */
+  private def readable(published: MemoryPublished): Unit = {
+    Check(!published.retired,"indexed-view-retired","indexed content view was retired by an explicit rebuild")
+    Check(published.current,"unavailable","indexed content view is not in the current passage format")
+  }
+  private def info(head: MemoryHead,view: ContentView,stored: IngestRequest): SessionInfo =
+    SessionInfo(view,head.id,head.owner,head.revision,head.indexed.map(_.view.revision),stored.metadata,stored.source,stored.completion,stored.redacted)
+  private def infoBytes(session: SessionInfo): Long = ReadBudget.bytes(Json.obj("owner"->Json.fromString(session.ownerId),"revision"->Json.fromInt(session.revision),
+    "indexed"->session.indexedRevision.fold(Json.Null)(Json.fromInt),"metadata"->Wire.encode(Metadata.codecJson,session.metadata),"source"->Wire.encode(SourceIdentity.codecJson,session.source),
+    "completion"->Json.fromString(session.completion.toString),"redacted"->Json.fromBoolean(session.redacted)))
+
+  // Search.
+  private final case class Candidate(head: MemoryHead,published: MemoryPublished,ordinal: Int,piece: IndexedChunk,lexical: Option[Double],distance: Double)
+  private val candidateOrder: Ordering[Candidate] = Ordering.by((candidate: Candidate) => (candidate.head.id.toString,candidate.ordinal,candidate.piece.chunk.id.toString))
+  def search(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = read(reader) { state =>
+    SearchPolicy.validateQuery(q,false)
+    val lexicalMode=q.mode==SearchMode.Lexical
+    if(!lexicalMode) semantic(state)
+    SearchPolicy.validate(q.filter)
+    val wanted=if(lexicalMode) Nil else queryVector(vector)
+    val text=Words.query(q.query)
+    val pieces=for { (head,published) <- corpus(state) if passes(q.filter,published); (piece,ordinal) <- published.pieces.zipWithIndex }
+      yield Candidate(head,published,ordinal,piece,text.score(document(piece.chunk)),if(lexicalMode) 0.0 else distance(piece.vector,wanted))
+    val limit=SearchPolicy.candidatesPerLeg
+    val scored: List[(Candidate,Double)] = q.mode match {
+      case SearchMode.Lexical => pieces.collect { case candidate if candidate.lexical.nonEmpty => candidate -> candidate.lexical.get }
+      case _ =>
+        val vectors=pieces.filter(candidate => candidate.piece.vector.size==searchConfig.embedding.dimensions && compatible(candidate.published.profile))
+        val window=vectors.sortBy(candidate => (candidate.distance,candidate))(using Ordering.Tuple2(using Ordering.Double.TotalOrdering,candidateOrder)).take(limit)
+        if(q.mode==SearchMode.Semantic) window.map(candidate => candidate -> (1.0-candidate.distance)) else {
+          val matching=if(q.query.isEmpty) Nil else vectors.filter(_.lexical.nonEmpty).sortBy(candidate => (-candidate.lexical.get,candidate))(using Ordering.Tuple2(using Ordering.Double.TotalOrdering,candidateOrder)).take(limit)
+          val candidates=(window++matching).distinctBy(_.piece.chunk.id)
+          val byDistance=candidates.sortBy(candidate => (candidate.distance,candidate))(using Ordering.Tuple2(using Ordering.Double.TotalOrdering,candidateOrder)).zipWithIndex.map((candidate,rank) => candidate.piece.chunk.id -> (rank+1)).toMap
+          val credited=candidates.filter(candidate => q.query.nonEmpty && candidate.lexical.nonEmpty)
+          val byText=credited.sortBy(candidate => (-candidate.lexical.get,candidate))(using Ordering.Tuple2(using Ordering.Double.TotalOrdering,candidateOrder)).zipWithIndex.map((candidate,rank) => candidate.piece.chunk.id -> (rank+1)).toMap
+          candidates.map(candidate => candidate -> (reciprocal(byDistance(candidate.piece.chunk.id))+byText.get(candidate.piece.chunk.id).fold(0.0)(reciprocal)))
+        }
+    }
+    // A session's hit is its best scored piece, of equal ones the first by ordinal.
+    val sessions=scored.groupBy(_._1.head.id).values.map(_.minBy((candidate,score) => (-score,candidate))(using Ordering.Tuple2(using Ordering.Double.TotalOrdering,candidateOrder))).toList
+      .sortBy((candidate,score) => (-score,candidate.head.id.toString))(using Ordering.Tuple2(using Ordering.Double.TotalOrdering,Ordering.String))
+    val total=sessions.size
+    val page=sessions.slice(q.offset,q.offset+q.limit)
+    def reference(row: Option[(Candidate,Double)]): Long = JsonUtf8Size(Json.obj("total"->Json.fromInt(total),
+      "id"->row.fold(Json.Null)((candidate,_) => Json.fromString(candidate.piece.chunk.id.toString)),
+      "generation"->row.flatMap(_._1.published.view.generationId).fold(Json.Null)(id => Json.fromString(id.toString)),
+      "session_id"->row.fold(Json.Null)((candidate,_) => Json.fromString(candidate.head.id.toString)),
+      "revision"->row.fold(Json.Null)((candidate,_) => Json.fromInt(candidate.published.view.revision)),
+      "score"->row.fold(Json.Null)((_,score) => Json.fromDoubleOrNull(score))))
+    readBudget.admit(if(page.isEmpty) reference(None) else page.map(row => reference(Some(row))).sum)
+    page.foreach { (candidate,_) => readBudget.admit(candidate.head.viewBytes); readable(candidate.published) }
+    val hits=page.map { (candidate,score) => SearchHit(info(candidate.head,candidate.published.view,candidate.published.request),List(candidate.piece.chunk.copy(score=score)),score) }
+    readBudget.admit(hits.map(hit => infoBytes(hit.session)).sum+page.map((candidate,_) => ReadBudget.bytes(Json.obj("id"->Json.fromString(candidate.piece.chunk.id.toString),"value"->Wire.encode(Chunk.codecJson,candidate.piece.chunk)))).sum)
+    val exact=lexicalMode
+    SearchResult(hits,total,if(exact) SearchCountScope.ExactMatches else SearchCountScope.CandidateWindow,if(exact) None else Some(SearchPolicy.rankingLimit(q.mode)))
+  }
+  /** A field's values with the count of distinct sessions that have each. */
+  private def counted(values: List[(UUID,String)]): List[(String,Int)] = values.distinct.groupMapReduce(_._2)(_ => 1)(_+_).toList
+  def facets(reader: String,f: SearchFilter,readBudget: ReadBudget): FacetsResult = read(reader) { state =>
+    requireCurrent(state)
+    SearchPolicy.validate(f)
+    val selected=corpus(state).filter((_,published) => passes(f,published))
+    def field(values: List[(UUID,String)]): List[Facet] = counted(values).map(Facet.apply).sorted(using SearchPolicy.facetOrder).take(SearchPolicy.facetValuesPerField)
+    val fields=List(
+      field(selected.flatMap((head,published) => published.request.metadata.project.map(head.id -> _))),
+      field(selected.flatMap((head,published) => published.request.metadata.gitBranch.map(head.id -> _))),
+      field(selected.flatMap((head,published) => sessionTags(published).map(head.id -> _))))
+    readBudget.admit(fields.zipWithIndex.flatMap((values,kind) => values.zipWithIndex.map { (facet,index) =>
+      ReadBudget.bytes(Json.obj("kind"->Json.fromInt(kind),"ordinal"->Json.fromInt(index+1),"value"->Json.fromString(facet.value),"n"->Json.fromInt(facet.count)))
+    }).sum)
+    FacetsResult(fields(0),fields(1),fields(2))
+  }
+  def tags(reader: String,q: TagSearchQuery,readBudget: ReadBudget): List[Facet] = {
+    TagSearchPolicy.validate(q); SearchPolicy.validate(q.filter)
+    read(reader) { state =>
+      requireCurrent(state)
+      val all=counted(corpus(state).filter((_,published) => passes(q.filter,published)).flatMap((head,published) => sessionTags(published).map(head.id -> _)))
+      val page=all.filter((tag,_) => TagSearchPolicy.matches(tag,q.query) && q.afterTag.forall(position => TagSearchPolicy.order.gt(tag,position)))
+        .sortBy(_._1)(using TagSearchPolicy.order).take(q.limit).map((tag,count) => Facet(tag,TagSearchPolicy.count(count.toLong)))
+      readBudget.admit(page.map(facet => ReadBudget.bytes(Json.obj("value"->Json.fromString(facet.value),"n"->Json.fromInt(facet.count)))).sum)
+      page
+    }
+  }
+
+  // The archive.
+  /** A head as a row of the archive, without the row's evidence (`matchedView`). */
+  private def row(head: MemoryHead): ArchiveRow = {
+    val request=head.request
+    val session=SessionInfo(ContentView(head.revision,None),head.id,head.owner,head.revision,head.indexed.map(_.view.revision),request.metadata,request.source,request.completion,request.redacted)
+    ArchiveRow(session,head.indexed.map(_.view),None,ArchiveProjection.latest(request.metadata,request.messages.iterator).map(_.toString),request.messages.size,
+      ArchiveRows.tags(request.metadata.tags++head.indexed.toList.flatMap(_.tags)),head.job,head.indexed.map(_ => PassageFormat.ContextAwareProblems))
+  }
+  /** A row as a page returns it: its publication must be in the current passage format (PostgresArchiveIndex.row). */
+  private def delivered(head: MemoryHead,value: ArchiveRow): ArchiveRow = {
+    Check(head.indexed.forall(_.current),"projection","published generation is not in the current passage format")
+    value
+  }
+  /** A page row with what its evidence is read from. `witnesses`: the row's pieces in the windows of the operands that
+    * are not negated, the nearest first, at most ArchiveSearchPolicy.maximumMatches of them. */
+  private final case class PageRow(head: MemoryHead,value: ArchiveRow,score: Int,witnesses: List[(Int,IndexedChunk)])
+  private final case class Page(result: ArchiveResult,rows: List[PageRow])
+  private def page(state: MemoryReading,reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],budget: Option[ReadBudget]): Page = {
+    ArchivePaging.page(query.limit)
+    val operands=parsed.textOperands
+    val bounded=parsed.mode!=SearchMode.Lexical && operands.nonEmpty
+    if(bounded) semantic(state)
+    val ranked=ArchiveExpression.relevanceOrdered(query,parsed)
+    val position=ArchivePaging.decode(query,reader,ranked,ranking).map(resolve(state,query,_,budget))
+    val lexical=parsed.mode!=SearchMode.Semantic; val windowed=parsed.mode!=SearchMode.Lexical
+    val rows=state.heads.map(head => head -> row(head))
+    // What each text operand retrieved: the heads that hold it, and the pieces of its window by session.
+    val literal: Map[String,Set[UUID]] = if(!lexical) Map.empty else operands.distinct.map { operand =>
+      operand -> state.heads.filter(head => head.indexing && ArchiveProjection.holds(head.request.metadata,head.request.source,head.request.messages.iterator,operand)).map(_.id).toSet
+    }.toMap
+    val windows: Map[String,Map[UUID,List[(Double,Int,IndexedChunk)]]] = if(!windowed) Map.empty else operands.distinct.map { operand =>
+      val wanted=vectors.find(_.operand==operand).getOrElse(throw DomainError("unavailable","query embedding unavailable")).values
+      SearchPolicy.vector(wanted,searchConfig)
+      val qualifying=for {
+        (head,value) <- rows; published <- head.indexed.toList
+        if compatible(published.profile) && parsed.candidateFilter.evaluate(_ => throw DomainError("query","text in candidate metadata restriction"),ArchiveRows.holds(_,value))
+        (piece,ordinal) <- published.pieces.zipWithIndex if piece.vector.size==searchConfig.embedding.dimensions
+      } yield (distance(piece.vector,wanted),head.id,ordinal,piece)
+      val window=qualifying.sortBy((near,session,ordinal,piece) => (near,session.toString,ordinal,piece.chunk.id.toString))(using Ordering.Tuple4(using Ordering.Double.TotalOrdering,Ordering.String,Ordering.Int,Ordering.String)).take(SearchPolicy.candidatesPerLeg)
+      operand -> window.groupMap(_._2)((near,_,ordinal,piece) => (near,ordinal,piece))
+    }.toMap
+    def held(operand: String,id: UUID): Boolean = lexical && literal(operand)(id)
+    def near(operand: String,id: UUID): Boolean = windowed && windows(operand).contains(id)
+    val positives=ArchiveExpression.positiveTextOperands(parsed)
+    val matched=rows.filter((head,value) => parsed.expression.evaluate(operand => { Check(operands.contains(operand),"query","unregistered text operand"); held(operand,head.id) || near(operand,head.id) },ArchiveRows.holds(_,value))).map { (head,value) =>
+      val literally=positives.exists(held(_,head.id)); val nearly=positives.exists(near(_,head.id))
+      val view=if(literally) Some(value.head.view) else if(nearly) value.publishedView else None
+      val candidates=for { (operand,index) <- positives.zipWithIndex if windowed; (distance,ordinal,piece) <- windows(operand).getOrElse(head.id,Nil) } yield (distance,parsed.textOperands.indexOf(operand),ordinal,piece)
+      val witnesses=candidates.sortBy((distance,operand,ordinal,piece) => (distance,operand,ordinal,piece.chunk.id.toString))(using Ordering.Tuple4(using Ordering.Double.TotalOrdering,Ordering.Int,Ordering.Int,Ordering.String)).take(ArchiveSearchPolicy.maximumMatches).map((_,operand,_,piece) => operand -> piece)
+      PageRow(head,value.copy(matchedView=view),positives.count(held(_,head.id))+positives.count(near(_,head.id)),witnesses)
+    }
+    val column=ArchiveRows.ordering(query.sort,query.direction)
+    val recency=ArchiveRows.ordering(ArchiveSort.LastTimestamp,SortDirection.Desc)
+    val ordered=if(ranked) matched.sortWith((left,right) => left.score>right.score || (left.score==right.score && recency.lt(left.value,right.value))) else matched.sortBy(_.value)(using column)
+    val remaining=position match {
+      case None => ordered
+      case Some(cursor) if ranked =>
+        val score=cursor.relevanceScore.getOrElse(throw DomainError("internal","missing ranked archive cursor score")).toInt
+        ordered.filter(candidate => candidate.score<score || (candidate.score==score && ArchiveRows.after(ArchiveSort.LastTimestamp,SortDirection.Desc,cursor.last,cursor.id)(candidate.value)))
+      case Some(cursor) =>
+        if(ArchiveRows.numeric(query.sort)) cursor.last.foreach(last => Check(last.matches("-?[0-9]{1,19}(\\.[0-9]{1,9})?"),"invalid","invalid numeric archive cursor"))
+        ordered.filter(candidate => ArchiveRows.after(query.sort,query.direction,cursor.last,cursor.id)(candidate.value))
+    }
+    val fetched=remaining.take(query.limit+1).map(candidate => candidate.copy(value=delivered(candidate.head,candidate.value)))
+    // The rows this index selects for a page, the lookahead included: each as the JSON of the row it returns.
+    budget.foreach(_.admit(JsonUtf8Size(Json.obj("total"->Json.fromLong(matched.size.toLong)))+fetched.map(candidate => ReadBudget.bytes(Json.obj("row"->Wire.encode(ArchiveRow.codecJson,candidate.value)))).sum))
+    val values=fetched.take(query.limit)
+    val next=if(fetched.size>query.limit) values.lastOption.map { last =>
+      if(ranked) ArchivePaging.relevanceCursor(query,reader,ranking,last.score.toString,ArchiveRows.key(ArchiveSort.LastTimestamp,last.value).map(_.text),last.value.head.id)
+      else ArchivePaging.cursor(query,reader,ArchiveRows.key(query.sort,last.value).map(_.text),last.value.head.id,last.value.head.view.revision)
+    } else None
+    Page(ArchiveResult(values.map(_.value),matched.size.toLong,next,if(bounded) ArchiveTextScope.BoundedCandidateSets else ArchiveTextScope.ExactLexical,if(bounded) Some(SearchPolicy.candidatesPerLeg) else None,ranked),values)
+  }
+  /** A cursor's anchor read again (PostgresArchiveIndex.resolve): the key of the cursor's session at the anchor's
+    * revision, if the reader may still read the session and it still has that revision. */
+  private def resolve(state: MemoryReading,query: ArchiveQuery,position: ArchiveCursor,budget: Option[ReadBudget]): ArchiveCursor = position.anchor match {
+    case None => position
+    case Some(anchor) =>
+      val stored=state.heads.find(_.id==position.id).flatMap(head => head.revisions.get(anchor.revision).map(head -> _))
+      val key=stored.map { (head,request) =>
+        ArchiveRows.key(query.sort,row(head.copy(request=request))).map(_.text)
+      }
+      budget.foreach(_.admit(key.fold(0L)(value => ReadBudget.bytes(Json.obj("sort_value"->value.fold(Json.Null)(Json.fromString))))))
+      position.copy(last=RevisionSortAnchor.resolve(anchor,key.getOrElse(throw DomainError("conflict","sort cursor anchor unavailable; restart query"))),anchor=None)
+  }
+  def browse(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector]): ArchiveResult =
+    read(reader)(state => page(state,reader,query,parsed,vectors,None).result)
+  def sourceSearch(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],readBudget: ReadBudget): ArchiveSearchResult = {
+    ArchiveSearchPolicy.page(query.limit)
+    val bounded=ArchiveSearchPolicy.budget(readBudget)
+    read(reader) { state =>
+      val selected=page(state,reader,query,parsed,vectors,Some(bounded))
+      val positives=ArchiveExpression.positiveTextOperands(parsed)
+      val evidence=selected.rows.map(candidate => ArchiveSearchEvidence(candidate.head.id,witnesses(candidate,parsed,positives,bounded)))
+      ArchiveSearchPolicy.result(ArchiveSearchResult(selected.result,evidence))
+    }
+  }
+  /** A row's evidence (ArchiveSearchWitnesses.read). */
+  private def witnesses(candidate: PageRow,parsed: ParsedArchiveExpression,positives: List[String],budget: ReadBudget): List[ArchiveSourceMatch] = if(!candidate.head.indexing) Nil else {
+    val head=candidate.head
+    val literal=if(parsed.mode==SearchMode.Semantic || positives.isEmpty) Nil else {
+      budget.admit(head.viewBytes)
+      val maximum=if(candidate.witnesses.nonEmpty) 1 else ArchiveSearchPolicy.maximumMatches
+      val found=(for { (operand,index) <- positives.zipWithIndex; (message,position) <- head.request.messages.zipWithIndex; span <- TextFold.occurrence(message.text,operand) }
+        yield (index,position,message.id,span)).sortBy((index,position,_,_) => (index,position)).take(maximum)
+      budget.admit(found.map((index,position,message,span) => ReadBudget.bytes(Json.obj("operand"->Json.fromInt(index),"messageId"->Json.fromString(message),"position"->Json.fromInt(position),"start"->Json.fromInt(span.start),"end"->Json.fromInt(span.end)))).sum)
+      found.map { (index,_,message,span) =>
+        Check(span.start>=0 && span.end>span.start,"projection","invalid archive literal span")
+        ArchiveSourceMatch(candidate.value.head.view,Span(message,span.start,span.end),ArchiveMatchKind.Literal,positives(index),None)
+      }
+    }
+    var remaining=ArchiveSearchPolicy.maximumMatches-literal.size
+    val annotated=List.newBuilder[ArchiveSourceMatch]
+    candidate.witnesses.foreach { (operand,piece) =>
+      if(remaining>0) {
+        val published=head.indexed.getOrElse(throw DomainError("projection","archive semantic witness missing"))
+        budget.admit(head.viewBytes); readable(published)
+        budget.admit(ReadBudget.bytes(Json.obj("value"->Wire.encode(Chunk.codecJson,piece.chunk))))
+        Check(piece.chunk.sessionId==head.id && piece.chunk.spans.nonEmpty,"projection","invalid archive semantic witness")
+        val spans=piece.chunk.spans.take(remaining)
+        spans.foreach { span =>
+          Check(span.start>=0 && span.end>span.start,"projection","invalid archive semantic span")
+          annotated+=ArchiveSourceMatch(published.view,span,ArchiveMatchKind.Semantic,parsed.textOperands(operand),Some(piece.chunk.summary))
+        }
+        remaining-=spans.size
+      }
+    }
+    literal++annotated.result()
+  }
+}
+object MemorySearch {
+  /** The in-memory archive index's ranking of a relevance-ordered page, as its cursors name it. */
+  val ranking: ArchiveRanking = ArchiveRanking.named("chronicle-memory/operand-evidence-count/v1","[0-9]{1,9}")
+  /** A piece's document: what the lexical leg of search reads of it. */
+  def document(chunk: Chunk): String = s"${chunk.text} ${chunk.summary} ${chunk.tags.mkString(" ")}"
+  private def reciprocal(rank: Int): Double = 1.0/(SearchPolicy.reciprocalRankConstant+rank)
+  /** The cosine distance of two vectors of one dimension. */
+  private def distance(left: Seq[Double],right: Seq[Double]): Double = {
+    val dot=left.iterator.zip(right.iterator).map(_*_).sum
+    def norm(values: Seq[Double]): Double = math.sqrt(values.iterator.map(value => value*value).sum)
+    1.0-dot/(norm(left)*norm(right))
+  }
+  /** The lexical language `words` of the in-memory search. */
+  object Words {
+    def of(text: String): Vector[String] = TextFold.fold(text).split("[^\\p{L}\\p{N}]+").toVector.filter(_.nonEmpty)
+    final class Query(text: String) {
+      private val wanted=of(text).toSet
+      /** The score of a document that matches, None for one that does not. */
+      def score(document: String): Option[Double] =
+        if(text.isEmpty) Some(0.0) else if(wanted.isEmpty) None else { val held=of(document); Option.when(wanted.subsetOf(held.toSet))(held.count(wanted).toDouble) }
+    }
+    def query(text: String): Query = new Query(text)
+  }
+}

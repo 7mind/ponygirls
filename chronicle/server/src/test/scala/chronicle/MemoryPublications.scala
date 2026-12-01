@@ -14,8 +14,10 @@ import scala.math.Ordering.Implicits.*
   * is stated again here and the contract suites hold the two together (PublicationContract, WindowReuseContract). Every
   * member is called under the archive's monitor.
   *
-  * Not kept: search entries (the in-memory archive has no search), so the last phase of a publication writes nothing and
-  * `retire` removes nothing; tag counts; a sweep of the staged generations no run continues (slice F4). */
+  * Since slice F8 it also keeps the search entries of the pieces (written by a publication's last phase, part by part,
+  * read by MemorySearch, removed by `retire`) and the tag counts of every lineage.
+  *
+  * Not kept: a sweep of the staged generations no run continues, and the queues of what is to be retired (slice F4). */
 final class MemoryPublications(config: Config,archive: MemoryPublications.Archive) {
   import MemoryPublications.*
 
@@ -80,6 +82,30 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   def referencesOf(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = archive.job(job).fold(Map.empty) { current =>
     references.iterator.collect { case (referrer,reference) if referrer._1==job && referrer._2==current.run => (referrer._3,referrer._4,referrer._5) -> (reference.source._1,reference.source._4,reference.source._5) }.toMap
   }
+
+  // Search entries (ch_search_chunks) and the tags of what is published (ch_lineage_tags, ch_generation_tags).
+  /** The pieces that can be searched: a piece's chunk id with the generation that wrote it (its origin). A piece of a
+    * published generation without an entry is found by no search. */
+  private val entries=mutable.Map.empty[UUID,UUID]
+  /** A lineage's pieces per tag at its latest version, and the tags of a generation without a lineage (`planted`). */
+  private val tagCounts=mutable.Map.empty[UUID,Map[String,Long]]
+  private val ownTags=mutable.Map.empty[UUID,List[String]]
+  private def counts(pieces: Iterable[IndexedChunk]): Map[String,Long] = pieces.toList.flatMap(_.chunk.tags.distinct).groupMapReduce(identity)(_ => 1L)(_+_)
+  def searchable(chunk: UUID): Boolean = entries.contains(chunk)
+  /** The generated tags of a published generation (GenerationRows.tags): its lineage's tags that a piece carries, or
+    * the own tags of a generation without a lineage. */
+  def generatedTags(generation: UUID): List[String] = versions.get(generation).fold(ownTags.getOrElse(generation,Nil))(version => tagCounts.getOrElse(version.lineage,Map.empty).keys.toList)
+  /** A publication stored without its validation, as a generation without a lineage (ContractStore.storePublication):
+    * its pieces' entries in the place of every entry of the session, and its tags. */
+  def planted(generation: UUID,replaced: Set[UUID],chunks: List[IndexedChunk]): Unit = {
+    entries.filterInPlace((_,origin) => !replaced(origin))
+    chunks.foreach(indexed => entries(indexed.chunk.id)=generation)
+    ownTags(generation)=chunks.flatMap(_.chunk.tags).distinct
+  }
+  /** The entries of the generations `origins` that are no piece in `kept` are removed (PostgresArchive.retire). */
+  def retire(origins: Set[UUID],kept: Set[UUID]): Unit = entries.filterInPlace((chunk,origin) => !origins(origin) || kept(chunk))
+  /** Every entry of a generation whose rows are dropped. */
+  def dropped(generation: UUID): Unit = { entries.filterInPlace((_,origin) => origin!=generation); ownTags.remove(generation); () }
 
   // Revisions and their epochs (EpochWriter).
   /** A revision's epoch (None: no line-aligned layout, as a legacy revision) and its message count. */
@@ -151,7 +177,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
       case Some((staging,resumed)) =>
         if(staging.point.phase==StagedPhase.Passages) writePassages(claim,staging,rows,attempt)
         val counts=staging.point.counts.getOrElse(throw DomainError("internal","staged generation without its counts"))
-        if(staging.point.invalid) { owned(claim,staging); staging.pieces.clear(); staging.point=staging.point.copy(step=0,invalid=false) }
+        if(staging.point.invalid) { owned(claim,staging); staging.pieces.clear(); entries.filterInPlace((_,origin) => origin!=staging.point.generation); staging.point=staging.point.copy(step=0,invalid=false) }
         if(staging.point.step<counts.steps) writePieces(claim,staging,counts,rows,attempt)
         writeSearchEntries(claim,staging,counts.pieces,resumed,attempt)
         switch(claim,staging,rows.parent)
@@ -173,7 +199,8 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
       val created=new Staging(StagedGeneration(generation,StagedPhase.Passages,0,None,lineageTags=parent.isEmpty,parent=parent.map(_.generation),horizon=Some(horizon)),claim.jobId,Some(claim.runId))
       stagings(generation)=created; created
     }
-    stagings.filterInPlace((_,value) => !(value.job==claim.jobId && value.run.isEmpty))
+    val abandoned=stagings.collect { case (generation,value) if value.job==claim.jobId && value.run.isEmpty => generation }.toSet
+    stagings--=abandoned; entries.filterInPlace((_,origin) => !abandoned(origin))
     (staging,resumed.nonEmpty)
   }
   /** The passages, their spans and the Context spans (PostgresArchive.writePassages): parts of consecutive steps, each
@@ -242,9 +269,9 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     written(counts.steps)(batches.drain())
   }
   /** The last phase (PostgresArchive.writeSearchRows): the ranges of the staged pieces' search entries, the one the job's
-    * last transient failure stopped in alone and first (PublicationRules.resumedRange). The in-memory archive keeps no
-    * search entries: a range is a part that can be refused and is otherwise written by having been reached. The range of
-    * the first one that fails is where the attempt stopped. */
+    * last transient failure stopped in alone and first (PublicationRules.resumedRange). A range is a part that is
+    * refused whole or writes the entries of its staged pieces. The range of the first one that fails is where the
+    * attempt stopped. */
   private def writeSearchEntries(claim: Claim,staging: Staging,total: Int,resumed: Boolean,attempt: MemoryAttempt): Unit = {
     owned(claim,staging)
     val first=if(staging.pieces.isEmpty) total else staging.pieces.keys.min
@@ -253,6 +280,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
       owned(claim,staging)
       try archive.refuse { case StoreOperation.SearchEntries(ordinal) => ordinal>=from && ordinal<(from+size).min(total) && staging.pieces.contains(ordinal); case _ => false }
       catch { case failed: StorageFailure => attempt.stoppedAt(from); throw failed }
+      staging.pieces.foreach((ordinal,piece) => if(ordinal>=from && ordinal<(from+size).min(total)) entries.getOrElseUpdate(piece.chunk.id,staging.point.generation))
     }
     val stoppedBefore=PublicationRules.resumedRange(attempt.resumeRange,resumed,first,total)
     stoppedBefore.foreach { range => write(range); attempt.advance() }
@@ -300,6 +328,8 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
         val rows=parent.fold(root(staging))(version(staging,_))
         archive.switch(claim,generation,rows) && {
           versions(generation)=Version(claim.sessionId,claim.runId,parent.fold(generation)(_.lineage),parent.fold(0)(_.version+1),staging.cut,rows.chunks.size)
+          // A lineage's counts at its latest version: the tags of the pieces that version holds.
+          tagCounts(parent.fold(generation)(_.lineage))=counts(rows.chunks)
           stagings.remove(generation); true
         }
       }
