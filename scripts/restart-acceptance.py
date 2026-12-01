@@ -4,7 +4,7 @@ by restart-acceptance.sh, whose header has the invocation, the pass rules and th
 one PostgreSQL cluster this run creates under its own short temporary root; loopback ports it allocated; every process it
 starts is stopped by PID on exit and the root is removed."""
 import ast, base64, contextlib, datetime, hashlib, http.client, http.server, json, os, pwd, random, re, secrets, select, shutil, signal, socket, subprocess, sys
-import io, tempfile, threading, time, uuid
+import io, tempfile, threading, time, traceback, uuid
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -171,7 +171,7 @@ class Refused(Exception):
 
 class NoFreePort(Exception):
     """The port choice found no number to hand out: the harness's own failure, which says nothing about a case. It is not
-    among the errors main turns into a case's INVALID: it ends the run (after the cleanup)."""
+    among the errors main turns into a case's INVALID: it ends the run without a verdict (after the cleanup; harness_end)."""
 
 
 # ---------------------------------------------------------------- ownership
@@ -2357,7 +2357,8 @@ def enforcement_checks(m):
     detail)]. Case 4: elapsed time through the decoded outcome, compared unrounded; malformed replies are `other`
     outcomes. Case 6: samples carry their timing, coverage gaps are found. The calibration: only the registered file. Rev 5
     and 5.1: FULL refused by the shell entry point (whatever the environment) and by reparse; reparse by the stored
-    revision; case 3b at 45 s, its eligibility, hold classes, verdicts, completion from readiness, failed-before rule."""
+    revision; case 3b at 45 s, its eligibility, hold classes, verdicts, completion from readiness, failed-before rule.
+    Through main() with doubles (main_with): the end without a verdict (harness_end) and the claim order variable."""
     results = []
 
     def scenario(label, check):
@@ -2546,6 +2547,95 @@ def enforcement_checks(m):
         return result.returncode == 2, dict(exit=result.returncode, stderr=result.stderr.strip()[-200:])
     scenario(f'rev 5.1: the shell entry point refuses FULL with the usage error (exit 2) also with {SUPPLEMENT_3B_DOWN_VARIABLE}=not-a-number (no '
              'environment value is converted before the arguments are validated)', shell_full_supplement)
+
+    def main_with(argv, environment, cases, **doubles):
+        """m.main(argv) without services: `cases` are CASES's entries and `doubles` replace attributes of `m`; the packages are empty files in a
+        scratch directory, RESTART_ACC_OUT is a new directory there and no other RESTART_ACC_* variable is set than `environment`'s. (exit code,
+        stdout, stderr, report.json or None); the module, the environment and the signal handlers are restored."""
+        scratch = Path(tempfile.mkdtemp(prefix='restart-acc-main.', dir=SHORT_TMP))
+        saved = dict(doubles={name: getattr(m, name) for name in doubles}, CASES=dict(m.CASES), environ=dict(os.environ),
+                     handlers={n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)})
+        try:
+            for name in SERVICES:
+                (scratch / 'pkg' / name / 'bin').mkdir(parents=True)
+                (scratch / 'pkg' / name / 'bin' / f'{name}-server').write_text('')
+            for key in [k for k in os.environ if k.startswith('RESTART_ACC_')]:
+                del os.environ[key]
+            os.environ.update({f'RESTART_ACC_{name.upper()}': str(scratch / 'pkg' / name) for name in SERVICES}, RESTART_ACC_OUT=str(scratch / 'out'), **environment)
+            for name, double in doubles.items():
+                setattr(m, name, double)
+            m.CASES.clear()
+            m.CASES.update(cases)
+            printed, errors = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(errors):
+                code = m.main(argv)
+            report = scratch / 'out' / 'report.json'
+            return code, printed.getvalue(), errors.getvalue(), json.loads(report.read_text()) if report.exists() else None
+        finally:
+            for name, real in saved['doubles'].items():
+                setattr(m, name, real)
+            m.CASES.clear()
+            m.CASES.update(saved['CASES'])
+            os.environ.clear()
+            os.environ.update(saved['environ'])
+            shutil.rmtree(scratch)
+            for n, handler in saved['handlers'].items():  # last: main leaves the signals ignored, so a stop does not interrupt the lines above
+                signal.signal(n, handler)
+
+    def harness_ends():
+        """main() with doubles of Run (no cluster, no process) and of the cases 1 and 2b, both PASS unless told: Run(), its setup, a case or the
+        cleanup (after printing a line) raises the error given for it; a case given something else has that in its result (what json cannot
+        write). Where a harness error ends the run without a verdict, and where it is one case's INVALID."""
+        import types
+
+        def ended(start=None, setup=None, cleanup=None, **cases):
+            class EndingRun:
+                def __init__(self, set_name, out, packages, calibration):
+                    if start is not None:
+                        raise start
+                    self.t0, self.root, self.claim_order = m.now(), types.SimpleNamespace(path=out / 'root'), None
+
+                def setup(self):
+                    if setup is not None:
+                        raise setup
+
+                def cleanup(self):
+                    m.note('cleanup (self-check double)')
+                    if cleanup is not None:
+                        raise cleanup
+
+            def case(ident):
+                def judged(run):
+                    given = cases.get(f'case{ident}')
+                    if isinstance(given, Exception):
+                        raise given
+                    return dict(case=ident, verdict='PASS', measurements=given)
+                return judged
+            code, printed, errors, report = main_with(['POOL', '1', '2b'], {}, {'1': case('1'), '2b': case('2b')}, Run=EndingRun)
+            lines = printed.splitlines()
+            last = decoded(lines[-1])  # the final line: after the cleanup's
+            error = dig(last, 'harnessError')  # an error text that is not this self-check's: its class only
+            return dict(exit=code, ended=dig(last, 'ended'), harnessError=error if error is None or 'self-check' in error else error.split(':')[0],
+                        judgedBefore=dig(last, 'judgedBefore'), verdicts=dig(last, 'verdicts'), traceback='Traceback' in errors,
+                        cleanups=lines.count('# cleanup (self-check double)'), report=dig(report, 'verdicts'))
+
+        def end(error, before, traced, cleanups=1):
+            return dict(exit=4, ended='without a verdict', harnessError=error, judgedBefore=before, verdicts=None, traceback=traced, cleanups=cleanups, report=None)
+        none, one, both, invalid = {}, {'1': 'PASS'}, {'1': 'PASS', '2b': 'PASS'}, {'1': 'INVALID', '2b': 'PASS'}
+        number, refused = (lambda: m.NoFreePort('self-check: no number')), (lambda: m.Refused('self-check: refused'))  # a new error each time
+        got = dict(runStart=ended(start=number()), setup=ended(setup=refused()), case=ended(case2b=number()),
+                   caseOtherClass=ended(case2b=RuntimeError('self-check: uncovered')), cleanup=ended(cleanup=OSError('self-check: cleanup')),
+                   cleanupAfterCase=ended(case2b=number(), cleanup=refused()), report=ended(case2b=object()), caseInvalid=ended(case1=refused()))
+        return m.HARNESS_EXIT == 4 and got == dict(
+            runStart=end('NoFreePort: self-check: no number', none, False, cleanups=0), setup=end('Refused: self-check: refused', none, False),
+            case=end('NoFreePort: self-check: no number', one, False), caseOtherClass=end('RuntimeError: self-check: uncovered', one, True),
+            cleanup=end('OSError: self-check: cleanup', both, True), cleanupAfterCase=end('Refused: self-check: refused', one, True), report=end('TypeError', both, True),
+            caseInvalid=dict(exit=3, ended=None, harnessError=None, judgedBefore=None, verdicts=invalid, traceback=False, cleanups=1, report=invalid)), got
+    scenario('a harness error that is no case\'s INVALID ends the run without a verdict: one final line naming it after the cleanup, no report.json, exit 4 '
+             '(not 1: that is a case\'s FAIL). NoFreePort from Run() (no run to clean up) and from the second case after a PASS, Refused from the setup: no '
+             'traceback; with one: a class the INVALID does not name, an error of the cleanup (also a Refused, raised while a NoFreePort ends the run), a '
+             'result json cannot write. A Refused inside the first case stays that case\'s INVALID and the second case runs (exit 3)', harness_ends)
+
     def claim_order_entry():
         """main() with the doubles of Run (no cluster, no stub, no password hash), Service (records the serialized configuration it is
         given instead of starting a process) and started_trio (a Trio only: the real Trio, chronicle_config, Cohort/M1Cohort constructors);
@@ -2601,36 +2691,11 @@ def enforcement_checks(m):
         def drive(mode):
             """(exit code, first '#' line, report.json, {label: serialized Chronicle configuration}) of main(POOL ...) with the variable `mode` (None = unset)."""
             captured.clear()
-            scratch = Path(tempfile.mkdtemp(prefix='restart-acc-claim-order.', dir=SHORT_TMP))
-            saved = dict(Run=m.Run, Service=m.Service, started_trio=m.started_trio, CASES=dict(m.CASES), environ=dict(os.environ),
-                         handlers={n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)})
-            try:
-                for name in SERVICES:
-                    (scratch / 'pkg' / name / 'bin').mkdir(parents=True)
-                    (scratch / 'pkg' / name / 'bin' / f'{name}-server').write_text('')
-                for key in [k for k in os.environ if k.startswith('RESTART_ACC_')]:
-                    del os.environ[key]
-                os.environ.update({f'RESTART_ACC_{name.upper()}': str(scratch / 'pkg' / name) for name in SERVICES}, RESTART_ACC_OUT=str(scratch / 'out'))
-                if mode is not None:
-                    os.environ[m.CLAIM_ORDER_VARIABLE] = mode
-                m.Run, m.Service, m.started_trio = FakeRun, FakeService, lambda run, case, label, **options: (m.Trio(run, label, **options), None)
-                m.CASES.clear()
-                m.CASES.update(cases())
-                printed = io.StringIO()
-                with contextlib.redirect_stdout(printed):
-                    code = m.main(['POOL', '1', '2b', '3a', '3b', '3'])
-                report = json.loads((scratch / 'out' / 'report.json').read_text()) if (scratch / 'out' / 'report.json').exists() else None
-                header = next((line for line in printed.getvalue().splitlines() if line.startswith('# restart acceptance')), None)
-                return code, header, report, dict(captured)
-            finally:
-                m.Run, m.Service, m.started_trio = saved['Run'], saved['Service'], saved['started_trio']
-                m.CASES.clear()
-                m.CASES.update(saved['CASES'])
-                os.environ.clear()
-                os.environ.update(saved['environ'])
-                for n, handler in saved['handlers'].items():
-                    signal.signal(n, handler)
-                shutil.rmtree(scratch)
+            code, printed, errors, report = main_with(['POOL', '1', '2b', '3a', '3b', '3'], {} if mode is None else {m.CLAIM_ORDER_VARIABLE: mode}, cases(), Run=FakeRun,
+                                                      Service=FakeService, started_trio=lambda run, case, label, **options: (m.Trio(run, label, **options), None))
+            assert code != m.HARNESS_EXIT, f'main() ended without a verdict: {printed.splitlines()[-1]} {errors.splitlines()[-4:]}'  # an error of the doubles: named here
+            header = next((line for line in printed.splitlines() if line.startswith('# restart acceptance')), None)
+            return code, header, report, dict(captured)
 
         def indexing_of(serialized):
             return json.dumps(json.loads(serialized)['indexing'])
@@ -2794,8 +2859,9 @@ def enforcement_checks(m):
 def self_check():
     """The interlocks refuse what this run does not own, the port choice hands out no number on which another process
     listens (on any address) and none twice, also to the stub model server, PostgreSQL tools get no inherited override, the
-    set table is rule set r7's, r7's enforcement holds (enforcement_checks), and the line patterns take the spec's formats
-    and nothing near them. No packages, no cluster, loopback stubs only; seconds."""
+    set table is rule set r7's, r7's enforcement holds and a harness error that is no case's ends the run without a verdict
+    (enforcement_checks), and the line patterns take the spec's formats and nothing near them. No packages, no cluster,
+    loopback stubs only; seconds."""
     failures, stops = [], (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
     def stopped(signum, frame):
@@ -3164,6 +3230,23 @@ def terminated(signum, frame):
     raise SystemExit(128 + signum)
 
 
+# The exit status of a run that ended without a verdict, by the harness's own failure. Not 1: that is a case's FAIL.
+HARNESS_EXIT = 4
+
+
+def harness_end(set_name, results, error, seconds):
+    """A harness error that is no case's INVALID ended the run: its own start (the root, the cluster, the stub model server), a
+    port choice without a number, an error class a case's INVALID does not name, the cleanup or the writing of the report.
+    The run has no verdict; the cases judged before the end are named, not reported. One final line and HARNESS_EXIT (main
+    comes here after the cleanup). NoFreePort and Refused say everything in their message; any other error, and one raised
+    while another was being handled (the cleanup after a failure), first prints its traceback."""
+    if not isinstance(error, (NoFreePort, Refused)) or error.__context__ is not None:
+        traceback.print_exception(error)
+    print(json.dumps(dict(set=set_name, wallSeconds=round(seconds, 1), ended='without a verdict', harnessError=f'{type(error).__name__}: {str(error)[:2000]}',
+                          judgedBefore={r['case']: r['verdict'] for r in results})), flush=True)
+    return HARNESS_EXIT
+
+
 def refused_arguments(argv):
     """A run's arguments that name no live set (e.g. the retired FULL) or an unknown case: the usage printed, True."""
     if argv and argv[0] in SETS and all(case in CASES for case in argv[1:]):
@@ -3216,34 +3299,42 @@ def main(argv):
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, terminated)
-    started_at, results, run = datetime.datetime.now(datetime.UTC).isoformat(timespec='seconds'), [], None
+    started_at, results, run, began = datetime.datetime.now(datetime.UTC).isoformat(timespec='seconds'), [], None, now()
     try:
-        run = Run(set_name, out, packages, calibration)
-        run.calibration_source, run.supplement_3b_down = calibration_source, supplement_3b_down
-        run.claim_order = claim_order
-        note(f'restart acceptance, rule set {RULE_SET} rev {RULE_REVISION}, set {set_name}, cases {" ".join(selected)}, packages {json.dumps({k: str(v) for k, v in packages.items()})}, root {run.root.path}'
-             + (f', calibration {json.dumps(calibration_source)}' if calibration_source else '')
-             + f', chronicle indexing.claimOrder {claim_order or CLAIM_ORDER_UNSET}')
+        try:
+            run = Run(set_name, out, packages, calibration)
+            run.calibration_source, run.supplement_3b_down = calibration_source, supplement_3b_down
+            run.claim_order = claim_order
+            note(f'restart acceptance, rule set {RULE_SET} rev {RULE_REVISION}, set {set_name}, cases {" ".join(selected)}, packages {json.dumps({k: str(v) for k, v in packages.items()})}, root {run.root.path}'
+                 + (f', calibration {json.dumps(calibration_source)}' if calibration_source else '')
+                 + f', chronicle indexing.claimOrder {claim_order or CLAIM_ORDER_UNSET}')
+            if supplement_3b_down:
+                note(f'SUPPLEMENTARY run (not counted): case 3b keeps PostgreSQL down {supplement_3b_down} s')
+            run.setup()
+            for ident in selected:
+                try:
+                    results.append(CASES[ident](run))
+                except (AssertionError, Refused, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:  # not NoFreePort: it ends the run
+                    print(f'case {ident}: INVALID (harness: {type(error).__name__}: {str(error)[:1000]})', flush=True)
+                    results.append(dict(case=ident, verdict='INVALID', harnessError=f'{type(error).__name__}: {str(error)[:2000]}'))
+        finally:
+            for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(signum, signal.SIG_IGN)
+            if run is not None:
+                run.cleanup()
+        verdicts = {r['case']: r['verdict'] for r in results}
+        summary = dict(set=set_name, ruleSet=RULE_SET, ruleRevision=RULE_REVISION, calibration=calibration_source, startedAt=started_at, wallSeconds=round(now() - run.t0, 1), verdicts=verdicts, cases=results)
         if supplement_3b_down:
-            note(f'SUPPLEMENTARY run (not counted): case 3b keeps PostgreSQL down {supplement_3b_down} s')
-        run.setup()
-        for ident in selected:
-            try:
-                results.append(CASES[ident](run))
-            except (AssertionError, Refused, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:  # not NoFreePort: it ends the run
-                print(f'case {ident}: INVALID (harness: {type(error).__name__}: {str(error)[:1000]})', flush=True)
-                results.append(dict(case=ident, verdict='INVALID', harnessError=f'{type(error).__name__}: {str(error)[:2000]}'))
-    finally:
-        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(signum, signal.SIG_IGN)
-        if run is not None:
-            run.cleanup()
-    verdicts = {r['case']: r['verdict'] for r in results}
-    summary = dict(set=set_name, ruleSet=RULE_SET, ruleRevision=RULE_REVISION, calibration=calibration_source, startedAt=started_at, wallSeconds=round(now() - run.t0, 1), verdicts=verdicts, cases=results)
-    if supplement_3b_down:
-        summary['supplementary'] = dict(case3bDownSeconds=supplement_3b_down, counted=False)
-    summary['chronicleClaimOrder'] = claim_order or CLAIM_ORDER_UNSET
-    (out / 'report.json').write_text(json.dumps(summary, indent=1))
+            summary['supplementary'] = dict(case3bDownSeconds=supplement_3b_down, counted=False)
+        summary['chronicleClaimOrder'] = claim_order or CLAIM_ORDER_UNSET
+        unfinished = out / 'report.json.unfinished'  # report.json is there whole or not at all
+        try:
+            unfinished.write_text(json.dumps(summary, indent=1))
+            unfinished.replace(out / 'report.json')
+        finally:
+            unfinished.unlink(missing_ok=True)
+    except Exception as error:  # no case's INVALID (the run's own start, NoFreePort, another error class, the cleanup, the report): no verdict
+        return harness_end(set_name, results, error, now() - began)
     print(json.dumps(dict(set=set_name, wallSeconds=summary['wallSeconds'], verdicts=verdicts)), flush=True)
     values = set(verdicts.values())
     return 1 if 'FAIL' in values else 3 if 'INVALID' in values else 0
