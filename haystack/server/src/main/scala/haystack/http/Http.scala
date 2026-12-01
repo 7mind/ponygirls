@@ -345,7 +345,7 @@ object Http {
     * ClickHouse engine's production bounds a unit is one block of 1 048 448 row versions and 256 MiB, and the largest
     * unit a request makes is an item commit, six row versions of Haystack's and two of the index with a document of
     * at most 1 MiB twice among them, about 2.1 MiB by the engine's measure (chunks are staged and do not count);
-    * a unit of start-up reads at most 32 items of 8 MiB together and writes only the index's rows for them.
+    * a unit of start-up reads at most 1 000 items of 8 MiB together and writes only the index's rows for 32 of them.
     *
     * `unit-too-long` is `unavailable` (503), as every other failure of the store: what a statement that PostgreSQL
     * ends at `statementTimeoutMs` and a wait for a connection beyond `queueTimeoutMs` are answered

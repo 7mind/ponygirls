@@ -630,4 +630,34 @@ final class ClickHouseItemsTest extends ContractSuite {
       } yield ()
     })
   }
+
+  test("what a second process commits between two units of a start is not undone: a page is written from the state its own unit read, so an item of which that process wrote a revision after the start's first page keeps the head of that revision") {
+    run(ClickHouseStorageAdapter.processes(2).use { case (db, stores) =>
+      val ((first, _), (second, wire)) = (stores(0), stores(1))
+      val count = 40
+      val opened = new java.util.concurrent.atomic.AtomicInteger
+      for {
+        _ <- unprojected(first, count)
+        ours = first.open(Policy, None, IndexingPolicy.defaults)
+        _ <- ours.migrate(Activity)
+        theirs = second.open(Policy, None, IndexingPolicy.defaults)
+        _ <- theirs.migrate(Activity)
+        at <- slot(db)
+        // Before the start opens its second unit, the other process commits a revision of an item of the first page.
+        revision = op(ordered(5), 1, doc(title = "word5 rewritten"), requestId())
+        _ <- IO(wire.interpose(request => Observed.name(request) == Observed.Opening && opened.incrementAndGet() == 2) { () =>
+          ours.items.commit(revision, Bot, Later).unsafeRunSync(); ()
+        })
+        before <- IO(wire.counts)
+        _ <- theirs.initializeProjection
+        counts <- IO(wire.counts.zip(before).map(_ - _))
+        after <- (heads(db), slot(db)).tupled
+        // Two units of the start, the pages of 32 and of 8 items, and the other process's commit between them.
+        _ = assertEquals((counts(1), after._2 - at), (2, 3L))
+        _ = assertEquals(after._1.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(if (i == 5) 2 else 1)).toMap)
+        hits <- Vector("rewritten", "word5").traverse(found(theirs, _))
+        _ = assertEquals(hits, Vector(List(ordered(5)), List(ordered(5))))
+      } yield ()
+    })
+  }
 }
