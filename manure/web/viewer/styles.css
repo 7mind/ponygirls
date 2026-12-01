@@ -12,6 +12,9 @@
 #content > .empty { margin-top: var(--space-6); }
 
 /* ── Rendered Markdown ───────────────────────────────────────────────────── */
+#download-pdf { border-color: var(--accent-soft-border); color: var(--accent); background: var(--accent-soft); }
+#download-pdf:hover:not(:disabled) { border-color: var(--accent); }
+#download-pdf .pdf-compact { display: none; }
 .prose { font-size: var(--text-md); line-height: var(--leading-prose); overflow-wrap: anywhere; }
 .prose > * + * { margin-top: var(--space-3); }
 .prose :is(h1, h2, h3, h4, h5, h6) { display: flex; align-items: baseline; gap: var(--space-2); line-height: var(--leading-tight); font-weight: var(--weight-semibold); scroll-margin-top: calc(var(--masthead-h) + var(--space-4)); }
@@ -171,5 +174,7 @@
 
 @media (max-width: 720px) {
   .viewer-bar .segmented > button { padding: 0 var(--space-2); }
+  #download-pdf .icon, #download-pdf .hide-sm { display: none; }
+  #download-pdf .pdf-compact { display: inline; font-size: var(--text-xs); font-weight: var(--weight-semibold); }
   .tool-value { min-width: 0; }
 }
