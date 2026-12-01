@@ -76,6 +76,24 @@ let
     else c.lib.ponygirls.agenticServices."${name}Config".value;
   # Every member of Blabber's configuration is required: its indexing block is rendered whole, defaults included.
   hmBlabberIndexing = hm { smind.hm.services.agentic.blabber.indexing.allowOptOut = true; };
+  # The same compositions with Haystack on the managed ClickHouse (`storage`), the other services where they were:
+  # both providers side by side, Haystack's key in each (a provider's database set does not follow a service's choice).
+  onClickhouse = options: { config, ... }: lib.setAttrByPath options {
+    storage = "clickhouse";
+    clickhouse = config.ponygirls.serviceClickhouse.connections.haystack;
+    database = lib.mkForce null;
+  } // { ponygirls.serviceClickhouse = { enable = true; databases.haystack.passwordFile = "/run/secrets/haystack-clickhouse"; }; };
+  clickhouseKey = "ponygirls-clickhouse-database-haystack.service";
+  hmClickhouse = hm (onClickhouse [ "smind" "hm" "services" "agentic" "haystack" ]);
+  hmClickhouseChanged = hm { imports = [ (onClickhouse [ "smind" "hm" "services" "agentic" "haystack" ]) ]; smind.hm.services.agentic.haystack.package = lib.mkForce pkgs.coreutils; };
+  hmClickhouseUnits = hmClickhouse.systemd.user.services;
+  haystackOwn = [ "ivm-haystack" "ivm-haystack-migrate" "ivm-haystack-backup" "ivm-services-setup" ];
+  clickhouseOwn = [ "ponygirls-clickhouse" "ponygirls-clickhouse-database-haystack" ];
+  systemClickhouse = (systemEvaluation.extendModules { modules = [ (onClickhouse [ "smind" "services" "haystack" ]) ]; }).config;
+  unitText = config: name: config.systemd.units.${name}.text;
+  # The system units whose text Haystack's store may change: its own, and the two that follow the system's accounts and
+  # tmpfiles rules (the provider adds a system user and its state root's rule).
+  systemChanged = lib.filter (name: !(systemClickhouse.systemd.units ? ${name}) || unitText systemClickhouse name != unitText system name) (builtins.attrNames system.systemd.units);
 in
 assert (hmJson base "blabber").indexing == indexingDefaults;
 assert (hmJson hmBlabberIndexing "blabber").indexing == indexingDefaults // { allowOptOut = true; };
@@ -132,11 +150,39 @@ assert !(system.systemd.services.chronicle-migrate.serviceConfig?SuccessExitStat
 assert lib.all (status: !(builtins.elem status system.systemd.services.chronicle.serviceConfig.SuccessExitStatus)) [1 137 "SIGKILL"];
 assert !(serviceUnits.chronicle-migrate.Service?SuccessExitStatus);
 assert serviceUnits.chronicle.Service.SuccessExitStatus==[143]; # Preexisting Chronicle HM policy remains unchanged.
+# Haystack on ClickHouse, Home Manager: its migrate unit requires the ClickHouse key's readiness unit and nothing of
+# PostgreSQL, its dump and timer are gone, and every other unit of the composition is the unit it was.
+assert lib.all (a: a.assertion) hmClickhouse.assertions;
+assert hmClickhouseUnits.ivm-haystack-migrate.Unit.Requires==[ clickhouseKey ] && hmClickhouseUnits.ivm-haystack.Unit.Requires==["ivm-haystack-migrate.service"];
+assert !(hmClickhouseUnits?ivm-haystack-backup) && !(hmClickhouse.systemd.user.timers?ivm-haystack-backup) && serviceUnits?ivm-haystack-backup;
+assert removeAttrs hmClickhouseUnits (haystackOwn ++ clickhouseOwn)==removeAttrs serviceUnits haystackOwn;
+assert lib.all (name: hmClickhouseUnits?${name}) clickhouseOwn && hmClickhouseUnits.ponygirls-database-haystack==serviceUnits.ponygirls-database-haystack;
+assert (hmJson hmClickhouse "haystack").storage=="clickhouse" && !((hmJson hmClickhouse "haystack")?database)
+  && (hmJson hmClickhouse "haystack").clickhouse=={ url="http://127.0.0.1:18123"; database="haystack"; user="haystack"; passwordFile="/run/secrets/haystack-clickhouse"; };
+assert hmJson hmClickhouse "manure"==hmJson base "manure" && hmJson hmClickhouse "blabber"==hmJson base "blabber" && hmJson hmClickhouse "chronicle"==hmJson base "chronicle";
+# Haystack's package changes neither provider's units, nor another service's.
+assert lib.all (name: hmClickhouseChanged.systemd.user.services.${name}==hmClickhouseUnits.${name}) (clickhouseOwn ++ [ "ponygirls-postgres" "ponygirls-database-manure" "ivm-manure" "chronicle" "ivm-blabber" ]);
+assert hmClickhouseChanged.systemd.user.services.ivm-haystack!=hmClickhouseUnits.ivm-haystack;
+# NixOS: set-up requires the key's unit; the other services' units have the text they had.
+# (A whole system without a boot loader fails assertions of its own: the services' and the providers' are read here.)
+assert lib.all (a: !(lib.hasPrefix "smind.services" a.message || lib.hasInfix "ClickHouse" a.message || lib.hasInfix "PostgreSQL" a.message)) (lib.filter (a: !a.assertion) systemClickhouse.assertions);
+assert systemClickhouse.systemd.services.haystack-setup.requires==[ clickhouseKey ] && systemClickhouse.systemd.services.haystack-setup.after==[ clickhouseKey ];
+assert systemClickhouse.systemd.services.haystack.requires==["haystack-setup.service"];
+assert systemClickhouse.systemd.services.haystack-setup.serviceConfig.LoadCredential==systemClickhouse.systemd.services.haystack.serviceConfig.LoadCredential;
+assert systemClickhouse.systemd.services.manure-migrate.requires==["ponygirls-database-manure.service"] && systemClickhouse.systemd.services.chronicle-migrate.requires==["ponygirls-database-chronicle.service"];
+assert systemClickhouse.services.postgresql.enable && systemClickhouse.systemd.units?"ponygirls-database-haystack.service";
+assert system.systemd.units?"haystack-backup.service" && system.systemd.units?"haystack-backup.timer";
+assert systemChanged==[ "dbus-broker.service" "haystack-backup.service" "haystack-backup.timer" "haystack-setup.service" "haystack.service" "systemd-tmpfiles-resetup.service" ];
+assert lib.all (name: systemClickhouse.systemd.units?"${name}.service") clickhouseOwn;
 pkgs.runCommand "shared-three-service-provider-module-composition" { nativeBuildInputs = [ pkgs.jq ]; } ''
   manureTemplate() { sed -nE 's/^[[:blank:]]*TEMPLATE=([^ ]+).*$/\1/p' "$1"; }
   jq -e 'has("indexing") | not' ${systemCommand system "haystack"}
   jq -e 'has("indexing") | not' "$(manureTemplate ${systemCommand system "manure"})"
   jq -e '.indexing == {defaultEnabled:false,allowOptIn:true,allowOptOut:true}' ${systemCommand systemIndexing "haystack"}
+  # Haystack's store: PostgreSQL's file names no store; ClickHouse's names it, its section and no `database`.
+  jq -e '(has("storage") or has("clickhouse") | not) and .database.passwordFile == "$CREDENTIALS_DIRECTORY/database-password"' ${systemCommand system "haystack"}
+  jq -e '.storage == "clickhouse" and (has("database") | not) and .clickhouse == {url:"http://127.0.0.1:18123",database:"haystack",user:"haystack",passwordFile:"$CREDENTIALS_DIRECTORY/clickhouse-password"}' ${systemCommand systemClickhouse "haystack"}
+  jq -e --slurpfile before ${systemCommand system "haystack"} 'del(.storage, .clickhouse) == ($before[0] | del(.database))' ${systemCommand systemClickhouse "haystack"}
   jq -e '.indexing == {defaultEnabled:false,allowOptIn:true,allowOptOut:true}' "$(manureTemplate ${systemCommand systemIndexing "manure"})"
   jq -e '.indexing == {defaultEnabled:false,allowOptIn:true,allowOptOut:true,annotationSessions:2,embeddingRequests:8,embeddingBatchSize:16,annotationContinuations:true}' ${systemCommand systemIndexing "chronicle"}
   mkdir "$out"

@@ -1,6 +1,7 @@
 # Haystack NixOS server module (Step 8): static identities, hash
 # credentials, local PostgreSQL with peer auth, migrations/hardening,
 # tuning, TLS proxy, backups, and per-account client mappings.
+# The store is selected by `storage`: PostgreSQL (`database`, the default) or ClickHouse (`clickhouse`).
 { mkHaystackPackage }:
 { config, lib, pkgs, ... }:
 let
@@ -8,6 +9,21 @@ let
   cfg = config.smind.services.haystack;
   accounts = import ../lib/service-account-options.nix { inherit lib; };
   indexingPolicy = import ../lib/service-indexing-options.nix { inherit lib; };
+  store = import ../lib/service-clickhouse-options.nix { inherit lib; };
+  onClickhouse = store.selected cfg;
+  # Each store's section is rendered when its options are given; the service uses the selected one, and its units
+  # wait for that one alone and load its password alone.
+  clickhousePasswordCredName = "clickhouse-password";
+  clickhousePassword = cfg.clickhouse != null && cfg.clickhouse.passwordFile != null;
+  # The stores' passwords as credential entries, by store. The units that set up and serve load the selected store's:
+  # neither check-config, migrate nor serve reads the password of a section whose store is not selected, and a file
+  # that does not exist yet (a provider creates it seconds after an activation that adds it) would keep a unit that
+  # loads it from starting. The section still names its place, `$CREDENTIALS_DIRECTORY/<name>`: a unit for the
+  # migration between the stores, ordered after both readiness units, loads both entries.
+  storeCredentials = {
+    ${store.postgresql} = lib.optional (cfg.database != null) "database-password:${cfg.database.passwordFile}";
+    ${store.clickhouse} = lib.optional clickhousePassword "${clickhousePasswordCredName}:${cfg.clickhouse.passwordFile}";
+  };
 
   # Credential names are fixed derivations of user/token ids (no secrets in
   # the store; systemd loads the digest files listed here).
@@ -43,7 +59,7 @@ let
   credentials = lib.flatten (lib.mapAttrsToList (userId: user: lib.mapAttrsToList
     (tokenId: token: "${credName userId tokenId}:${token.tokenHashFile}") user.tokens
     ++ lib.optional (user.passwordHashFile != null) "${passwordCredName userId}:${user.passwordHashFile}") cfg.users)
-    ++ [ "database-password:${cfg.database.passwordFile}" ]
+    ++ storeCredentials.${cfg.storage}
     ++ lib.optional (cfg.retrieval.embedding != null) "embedding-key:${cfg.retrieval.embedding.credentialFile}"
     ++ lib.optional cfg.accounts.enable "${accountsKeyCredName}:${cfg.accounts.keyFile}";
   serverConfig = pkgs.writeText "haystack-server.json" (builtins.toJSON ({
@@ -52,13 +68,16 @@ let
     webRoot = "${cfg.package}/share/haystack/web";
     authReloadMs = 1000;
     auth = authSettings // { insecureHttpOrigins = [ ]; };
+    retrieval = cfg.retrieval // { embedding = if cfg.retrieval.embedding == null then null else cfg.retrieval.embedding // { credentialFile = "$CREDENTIALS_DIRECTORY/embedding-key"; }; };
+  } // lib.optionalAttrs (cfg.database != null) {
     database = {
       inherit (cfg.database) jdbcUrl user limits;
       passwordFile = "$CREDENTIALS_DIRECTORY/database-password";
     };
-    retrieval = cfg.retrieval // { embedding = if cfg.retrieval.embedding == null then null else cfg.retrieval.embedding // { credentialFile = "$CREDENTIALS_DIRECTORY/embedding-key"; }; };
-  } // indexingPolicy.render cfg.indexing));
-  readiness = lib.optional (cfg.database.readinessUnit != null) cfg.database.readinessUnit;
+  } // store.render { inherit (cfg) storage clickhouse; passwordFile = "$CREDENTIALS_DIRECTORY/${clickhousePasswordCredName}"; }
+    // indexingPolicy.render cfg.indexing));
+  # The selected store's readiness unit.
+  readiness = store.readiness cfg;
   backendLocation = {
     proxyPass = "http://${cfg.listenAddress}:${toString cfg.port}";
     proxyWebsockets = true;
@@ -76,7 +95,7 @@ let
   };
 in
 {
-  imports = [ ./service-postgres.nix ];
+  imports = [ ./service-postgres.nix ./service-clickhouse.nix ];
   options.smind.services.haystack = {
     enable = lib.mkEnableOption "Haystack structured agent-memory service";
     package = lib.mkOption {
@@ -147,7 +166,8 @@ in
       default = { };
       description = "Unix-account → agent-credential mapping (not a second user registry).";
     };
-    database = import ../lib/service-database-options.nix { inherit lib; name = "haystack"; };
+    database = import ../lib/service-database-options.nix { inherit lib; name = "haystack"; optional = true; };
+    inherit (store.options) storage clickhouse;
     indexing = indexingPolicy.options;
     retrieval = {
       policy = lib.mkOption { type = lib.types.str; default = "operator-approved-metadata-v1"; };
@@ -160,7 +180,7 @@ in
       batchSize = lib.mkOption { type = lib.types.ints.positive; default = 4; };
     };
     backup = {
-      enable = lib.mkOption { type = lib.types.bool; default = true; description = "Automated pg_dump backups with retention."; };
+      enable = lib.mkOption { type = lib.types.bool; default = true; description = "Automated pg_dump backups with retention, while storage is \"postgresql\". With storage \"clickhouse\" no backup unit exists and none is made (a warning says so)."; };
       directory = lib.mkOption { type = lib.types.str; default = "/var/lib/haystack-backups"; description = "Backup directory."; };
       schedule = lib.mkOption { type = lib.types.str; default = "daily"; description = "systemd OnCalendar schedule."; };
       retentionDays = lib.mkOption { type = lib.types.ints.positive; default = 14; description = "Retain backups this long."; };
@@ -203,7 +223,7 @@ in
         keyFile = cfg.accounts.keyFile;
         origin = cfg.publicUrl;
       } ++ [
-        { assertion = lib.all (p: lib.hasPrefix "/" p && !(lib.hasPrefix "/nix/store/" p)) ([ cfg.database.passwordFile ] ++ lib.concatMap (u: map (t: t.tokenHashFile) (builtins.attrValues u.tokens)) (builtins.attrValues cfg.users) ++ lib.optional (cfg.retrieval.embedding != null) cfg.retrieval.embedding.credentialFile); message = "smind.services.haystack: credentials must be absolute runtime paths, never source/store files."; }
+        { assertion = lib.all (p: lib.hasPrefix "/" p && !(lib.hasPrefix "/nix/store/" p)) (lib.optional (cfg.database != null) cfg.database.passwordFile ++ lib.concatMap (u: map (t: t.tokenHashFile) (builtins.attrValues u.tokens)) (builtins.attrValues cfg.users) ++ lib.optional (cfg.retrieval.embedding != null) cfg.retrieval.embedding.credentialFile); message = "smind.services.haystack: credentials must be absolute runtime paths, never source/store files."; }
 
         {
           assertion = cfg.listenAddress == "127.0.0.1" || cfg.listenAddress == "::1" || cfg.allowPublicListen;
@@ -242,8 +262,11 @@ in
           assertion = cfg.proxy.enable || !cfg.proxy.openFirewall;
           message = "smind.services.haystack: proxy.openFirewall without proxy.enable opens ports for no virtual host.";
         }
-      ];
+      ] ++ store.assertions "smind.services.haystack" cfg;
+      warnings = lib.optional onClickhouse (store.backupWarning { context = "smind.services.haystack"; unit = "haystack.service"; });
 
+      # check-config, then migrate, after the selected store's readiness unit (PostgreSQL's database unit, or the
+      # ClickHouse key's).
       systemd.services.haystack-setup = {
         description = "Haystack database-scoped authoritative migrations";
         wantedBy = [ "multi-user.target" ];
@@ -281,7 +304,8 @@ in
         };
       };
 
-      systemd.services.haystack-backup = lib.mkIf cfg.backup.enable {
+      # PostgreSQL's dump: only while PostgreSQL is the store.
+      systemd.services.haystack-backup = lib.mkIf (cfg.backup.enable && !onClickhouse && cfg.database != null) {
         description = "Haystack database backup (pg_dump, retention)";
         path = [ pkgs.postgresql_18 ];
         script = ''
