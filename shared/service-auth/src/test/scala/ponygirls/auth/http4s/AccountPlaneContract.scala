@@ -144,6 +144,9 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     val pause = new AtomicReference[IO[Unit]](IO.unit)
     /** Runs once, before the transaction of this number (counted from 1) starts. */
     val pauses = new java.util.concurrent.ConcurrentHashMap[Int, IO[Unit]]
+    /** Runs once, to its end, when the next transaction begins and before its work: a step in units of work of its own.
+      * A unit of work that only reads passes it by. */
+    val beforeTransaction = new AtomicReference[IO[Unit]](IO.unit)
     /** The number of a transaction that fails before it starts; 0 for none. */
     val failing = new AtomicInteger
     /** `loginReplacing` is the only store operation that verifies a password. */
@@ -156,7 +159,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
         else unit
       }
     }
-    def transaction[A](work: AccountStore => A): IO[A] = numbered(underlying.transaction { store =>
+    def transaction[A](work: AccountStore => A): IO[A] = numbered(IO.defer(beforeTransaction.getAndSet(IO.unit)) *> underlying.transaction { store =>
       val recording = new Recording(store)
       val result = work(recording)
       if (failBeforeCommit.get && recording.indexed) throw new IllegalStateException("synthetic failure before commit")
@@ -210,10 +213,12 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       clientAddress = r => r.headers.get(CIString(ClientName)).fold("client-a")(_.head.value), admitted = _ => admitted.incrementAndGet(),
       delivered = (response, a) => response.putHeaders(Header.Raw(CIString("X-Authority"), a.authority.userId)),
       bodyTimeout = 30.seconds, retryAfterOn503 = choices.retryAfterOn503))
-    def run(method: Method, path: String, body: Option[String], headers: (String, String)*): (Response[IO], Json) = {
+    def request(method: Method, path: String, body: Option[String], headers: (String, String)*): Request[IO] = {
       val plain = Request[IO](method, Uri.unsafeFromString(path))
-      send(body.fold(plain)(plain.withEntity(_)).withHeaders(Headers(headers.map((name, value) => Header.Raw(CIString(name), value))*))).unsafeRunSync()
+      body.fold(plain)(plain.withEntity(_)).withHeaders(Headers(headers.map((name, value) => Header.Raw(CIString(name), value))*))
     }
+    def run(method: Method, path: String, body: Option[String], headers: (String, String)*): (Response[IO], Json) =
+      send(request(method, path, body, headers*)).unsafeRunSync()
     def send(request: Request[IO]): IO[(Response[IO], Json)] =
       plane.routes.lift(request).getOrElse(fail(s"not an account route: ${request.uri}")).flatMap { response =>
         response.as[String].map(text => (response, if (text.isEmpty) Json.Null else io.circe.parser.parse(text).fold(throw _, identity)))
@@ -620,6 +625,100 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     }(_ => false).unsafeRunSync().fold(_ => fail("the window refused the first attempt"), identity)
     assert(first.isLeft, "a wrong password signed in")
     assertEquals((again.left.toOption.map(_.getClass.getSimpleName), w.store.verifications.get), (Some("IllegalStateException"), verified))
+  }}
+
+  // ---- standing that ends when a unit of work begins ----
+
+  /** `request` with `change` made when its first transaction begins, before that transaction's work and after what the
+    * request did until then (the route's checks, its lookups in units of work that only read): in units of work of its
+    * own, which have ended when the transaction goes on (a step of the observed store). The reply, and whether the
+    * change was made inside the request. */
+  private def judgedInside(w: World, change: IO[Unit])(request: => (Response[IO], Json)): (Response[IO], Json, Boolean) = {
+    val made = new AtomicBoolean(false)
+    w.store.beforeTransaction.set(change *> IO(made.set(true)))
+    val (response, body) = request
+    (response, body, made.get)
+  }
+  /** How a reconciliation ends Bob's standing, and the declared users it leaves. */
+  private lazy val endings: Vector[(String, Vector[AccountUser])] = {
+    def bob(change: AccountUser => Option[AccountUser]): Vector[AccountUser] = declared.users.flatMap(user => if (user.id == "bob") change(user) else Some(user))
+    Vector("removed" -> bob(_ => None), "disabled" -> bob(user => Some(user.copy(enabled = false))),
+      "another password" -> bob(user => Some(user.copy(passwordHash = Some(ponygirls.auth.Password.hash("synthetic-other-plane-password".toCharArray))))))
+  }
+  /** A reconciliation that the service does not publish: the store is left with `users`, and every decision still reads
+    * the configuration `s`. A reload of another process does so, and this one's between its installation and its
+    * publication. */
+  private def reconciling(w: World, s: PlaneSnapshot, users: Vector[AccountUser]): IO[Unit] =
+    w.service.install(s.copy(users = users, declared = DeclaredDirectory(users, s.declared.admins)))
+  /** What the account read answers the session cookie `secret`. */
+  private def presenting(w: World, secret: String): Status = w.run(Method.GET, "/api/account/v1", None, (read :+ session(secret))*)._1.status
+  /** The request of an administrator's session that enables or disables the imperative account `user`, as an effect that
+    * fails unless it was served: it runs inside another request. */
+  private def enabling(w: World, administrator: Vector[(String, String)], user: String, enabled: Boolean): IO[Unit] =
+    w.send(w.request(Method.POST, s"/api/account/v1/admin/users/$user/enabled", Some(s"""{"enabled":$enabled}"""), administrator*)).flatMap { (response, _) =>
+      IO.raiseUnless(response.status == Status.Ok)(new IllegalStateException(s"the administrator's request was answered ${response.status}"))
+    }
+  private val BobLogin = s"""{"login":"bob","password":"$Password"}"""
+
+  modes.foreach { (mode, snapshot) =>
+    test("a declared user whom a reconciliation removed, disabled or gave another password when the sign-in's transaction began, while the " +
+        s"configuration the sign-in is decided under still admits the user, is unauthorized there and gets no session ($mode)") { world() { w =>
+      w.snapshot.set(snapshot())
+      val outcomes = endings.map { (ending, users) =>
+        // The control: while Bob stands, the sign-in is served.
+        val earlier = w.login("bob")
+        val (refused, body, inside) = judgedInside(w, reconciling(w, snapshot(), users))(attempt(w, "192.0.2.1", BobLogin))
+        // His entry is reconciled as it was: the session he held ended with his standing and stays ended.
+        reconciling(w, snapshot(), declared.users).unsafeRunSync()
+        (ending, refused.status, code(body), setCookie(refused).isEmpty, inside, presenting(w, earlier))
+      }
+      assertEquals(outcomes, endings.map((ending, _) => (ending, Status.Unauthorized, Some("unauthorized"), true, true, Status.Unauthorized)))
+      // The control of the standing: restored, the same sign-in under the same configuration is served.
+      assertEquals(attempt(w, "192.0.2.1", BobLogin)._1.status, Status.Ok)
+    }}
+  }
+  test("an imperative user whom an administrator disabled when the sign-in's transaction began is unauthorized there and gets no session") { world() { w =>
+    w.snapshot.set(selfService)
+    val CarolLogin = s"""{"login":"carol","password":"$ImperativePassword"}"""
+    val signedUp = cookieOf(signUp(w, "carol", requireTotp = false)).getOrElse(fail("session cookie expected"))
+    val administrator = json :+ session(w.login("alice")) :+ actor("alice")
+    // The control: while Carol stands, the sign-in is served.
+    val earlier = cookieOf(attempt(w, "192.0.2.1", CarolLogin)._1).getOrElse(fail("session cookie expected"))
+    val (refused, body, inside) = judgedInside(w, enabling(w, administrator, "carol", enabled = false))(attempt(w, "192.0.2.1", CarolLogin))
+    // Enabled again: the sessions she held ended with her standing and stay ended.
+    enabling(w, administrator, "carol", enabled = true).unsafeRunSync()
+    assertEquals((refused.status, code(body), setCookie(refused).isEmpty, inside, Vector(signedUp, earlier).map(presenting(w, _))),
+      (Status.Unauthorized, Some("unauthorized"), true, true, Vector(Status.Unauthorized, Status.Unauthorized)))
+    assertEquals(attempt(w, "192.0.2.1", CarolLogin)._1.status, Status.Ok)
+  }}
+  test("a session that stood at the route's check, whose user a reconciliation removed, disabled or gave another password when the token's " +
+      "transaction began, issues no token") { world() { w =>
+    val issue = Some("""{"name":"client","scopes":["api"]}""")
+    def issued: Vector[String] = w.store.read(_.tokens("bob")).unsafeRunSync().map(_.id)
+    val outcomes = endings.map { (ending, users) =>
+      val owner = json :+ session(w.login("bob")) :+ actor("bob")
+      // The control: while Bob stands, the request is served.
+      assertEquals(w.run(Method.POST, "/api/account/v1/tokens", issue, owner*)._1.status, Status.Ok, ending)
+      val before = issued
+      // The route's lookup of the session, which stands, is a unit of work that only reads; the transaction is the issue's.
+      val (refused, body, inside) = judgedInside(w, reconciling(w, switchedOff, users))(w.run(Method.POST, "/api/account/v1/tokens", issue, owner*))
+      val added = issued.diff(before)
+      reconciling(w, switchedOff, declared.users).unsafeRunSync()
+      (ending, refused.status, code(body), inside, added)
+    }
+    assertEquals(outcomes, endings.map((ending, _) => (ending, Status.Unauthorized, Some("unauthorized"), true, Vector.empty[String])))
+  }}
+  test("a session that stood at the route's check, whose imperative user an administrator disabled when the token's transaction began, issues no token") { world() { w =>
+    w.snapshot.set(selfService)
+    val owner = json :+ session(cookieOf(signUp(w, "carol", requireTotp = false)).getOrElse(fail("session cookie expected"))) :+ actor("carol")
+    val administrator = json :+ session(w.login("alice")) :+ actor("alice")
+    val issue = Some("""{"name":"client","scopes":["api"]}""")
+    def issued: Vector[String] = w.store.read(_.tokens("carol")).unsafeRunSync().map(_.id)
+    // The control: while Carol stands, the request is served.
+    assertEquals(w.run(Method.POST, "/api/account/v1/tokens", issue, owner*)._1.status, Status.Ok)
+    val before = issued
+    val (refused, body, inside) = judgedInside(w, enabling(w, administrator, "carol", enabled = false))(w.run(Method.POST, "/api/account/v1/tokens", issue, owner*))
+    assertEquals((refused.status, code(body), inside, issued.diff(before)), (Status.Unauthorized, Some("unauthorized"), true, Vector.empty[String]))
   }}
 }
 
