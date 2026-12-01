@@ -117,14 +117,15 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     * most `pageBytes`) in a unit of the engine, each projected through the index over the view that read it. A unit
     * that changes nothing takes no slot, so repeating it commits nothing. */
   def initializeProjection(): IO[Unit] = projection.fold(IO.unit) { shared =>
+    /** One unit; the key to go on after, while items follow. */
     def batch(after: String): IO[Option[String]] = engine.write { view =>
-      val items = ItemRow.page(view, after, ProjectionItems, pageBytes)
-      items.foreach { stored =>
+      val read = ItemRow.page(view, after, ProjectionItems, pageBytes)
+      read.items.foreach { stored =>
         val item = stored.key.qualified
         HaystackRetrieval.reproject(shared.index.on(view), shared.policy, stored, revision =>
           Option.when(revision >= 1 && revision <= Int.MaxValue)(Keys.revision(item, revision)).flatMap(view.get(HaystackKinds.Revision, _)).map(RevisionRow.of(_).metadata.modifiedBy))
       }
-      items.lastOption.map(_.key.qualified)
+      read.items.lastOption.map(_.key.qualified).filter(_ => read.more)
     }
     def loop(after: String): IO[Unit] = batch(after).flatMap(_.fold(IO.unit)(loop))
     loop("")

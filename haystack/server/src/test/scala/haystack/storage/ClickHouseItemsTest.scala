@@ -48,7 +48,8 @@ final class ClickHouseItemsTest extends ContractSuite {
         all <- repository.allCurrent()
         statements <- IO(wire.counts(0) - before)
         _ = assertEquals(all.map(item => item.key.qualified -> item.documentCanonical), written.map(operation => operation.key.qualified -> operation.documentCanonical))
-        _ = assert(statements >= 8, s"$statements statements for nine items of 450 to 1000 bytes at 600 a statement")
+        // The unit's opening read, and a statement for nearly every item: few two of them weigh 600 bytes together.
+        _ = assert(statements >= 7, s"$statements statements for nine items of 450 to 1000 bytes at 600 a statement")
         first <- repository.search(byTitle)
         second <- repository.search(byTitle.copy(cursor = first.cursor))
         _ = assertEquals((first, second), (Search.search(all, byTitle), Search.search(all, byTitle.copy(cursor = first.cursor))))
@@ -71,8 +72,8 @@ final class ClickHouseItemsTest extends ContractSuite {
         before <- IO(wire.counts)
         _ <- storage.initializeProjection
         after <- IO(wire.counts)
-        // Three units that project 32, 32 and 3 items, and one that finds no item left and writes nothing.
-        _ = assertEquals((after(1) - before(1), after(2) - before(2)), (4, 3))
+        // Three units, which project 32, 32 and 3 items.
+        _ = assertEquals((after(1) - before(1), after(2) - before(2)), (3, 3))
         hits <- Vector(1, ClickHouseItemRepository.ProjectionItems, ClickHouseItemRepository.ProjectionItems + 1, count).traverse(i => found(storage, s"word$i"))
         _ = assertEquals(hits, Vector("p:item001", "p:item032", "p:item033", f"p:item$count%03d").map(List(_)))
         _ <- storage.initializeProjection
