@@ -31,6 +31,13 @@ until step 3.
   unit of the account storage), F4 (`agent/chronicle-epochs-lifecycle`), S2-H2a (`agent/haystack-store-selection`:
   the configuration that selects the store, `Main`, start-up, HTTP answers). S2-H2a merges the integration branch
   in before it delivers, so that Haystack on ClickHouse is built on the corrected account port (Q266).
+  Also running since 12:45 UTC: S2-PB (`agent/blabber-ports-second-store`: Blabber's ports worded and shaped for
+  a second store, the design's rows P1, P2, P3, P11, P17, P19, P20), a small slice for the three items the
+  harness correction's review left (`agent/restart-acceptance-residuals`), and two read-only surveys whose
+  reports are the input of the briefs for S2-H2b and S2-H3 (Haystack's configuration, build and deployment
+  surface) and for S2-M (the migration tool: what each store holds, designs, questions for the owner). Manure's
+  ports for a second store (S2-PM: P2, P4, P5, P6, P13, P18 and the rest) wait for S2-AP, because Manure's unit
+  of work exposes the accounts.
 - **Order after these:** S2-H2b (the native image with the ClickHouse path, a native check on ClickHouse, the Nix
   module options); S2-H3 (a managed single-node ClickHouse for the NixOS and Home Manager modules, as
   `service-postgres` is for PostgreSQL); S2-M (Haystack's migration tool from PostgreSQL); Chronicle's F5, F6, F8,
@@ -117,6 +124,9 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | S2-H1 | Step 2: Haystack's storage on the engine. `haystack.storage.clickhouse` (a package of the server, where `Main` chooses a backend): `ClickHouseStorage` is `HaystackStorage` over one engine, and composes the items (`ClickHouseItemRepository`: rows of the kinds `haystack.*`), the account adapter (with the identities the items name) and the retrieval adapter (bound to the account adapter's preference rows). An item commit, its recorded write, its projection and the preference reads it depends on are one unit of the engine; `search`, `complete` and `observedValues` evaluate in the process over the items read at one snapshot (measured: 49 ms at 1 000 items, 0.56 to 0.88 s at 20 000; one statement of the server 17 and 66 ms, not built). The sixteen contract suites over `StorageAdapter` and `RepositoryAdapter` on three stores, 211 cases on each, none changed, split or given a bound of its own; 10 ClickHouse-only cases (two engines on one database, an unknown outcome, the server killed between an item's staging and its block, reads and start-up of several statements). The suites of the storage are a configuration of the server's build (`ClickHouseSuites`), the part `clickhouse` of Haystack's runner and the check `haystack-clickhouse-jvm`, a member of `verify-haystack` and `verify-all` with the three checks of the engine and the adapters. `Main`, the configuration, the native image and the Nix modules are unchanged (S2-H2) | `agent/haystack-clickhouse` | merged into `agent/storage-ports` at `254c7752` (reviewed: approved with four advisories, Log 2026-12-01 07:35 UTC); not on `main` |
 | S2-AP | Q266: no password derivation (verification or hashing) inside a unit of work of the account storage, on memory, PostgreSQL and ClickHouse: the derivation's result is bound to the stored material it was computed against, and the unit proceeds only if that material is unchanged; every other decision of a sign-in stays inside the unit | `agent/account-derivations` | running since 2026-12-01 12:30 UTC |
 | S2-H2a | Step 3 for Haystack, first part: the configuration that selects the store (`storage`, `clickhouse`), `Main` and start-up on ClickHouse, the HTTP answers of the store's failure classes, `migrate` and `check-config`; first the two items of S2-H1's last review (the layout number, the weak case of `ClickHouseItemsTest`) | `agent/haystack-store-selection` | running since 2026-12-01 12:30 UTC |
+| S2-PB | Step 2 for Blabber, first part: its ports (`ChatStore`, `ChatTransaction`) worded and shaped so that a second store can keep them, as S2-P did for the shared ports and Haystack: the store's own failures, exclusion as a guarantee, units that only read, acknowledgements that may be recorded late, bounds on a unit, the callers' handling of the four failure classes; no ClickHouse code, PostgreSQL unchanged | `agent/blabber-ports-second-store` | running since 2026-12-01 12:45 UTC |
+| S2-PM | The same for Manure's ports (`Metadata`, `SearchStore`, `RootBindingStore`, `RootMigrationStore`) | | not started (after S2-AP) |
+| H3 | The restart-acceptance harness: the stub model server's port from `free_port()`, a number handed out at most once in a run, the wrapper's header and exit statuses (left by the review of Q264's correction) | `agent/restart-acceptance-residuals` | running since 2026-12-01 12:45 UTC |
 | S2-H2b | Step 3 for Haystack, second part: the native image with the ClickHouse path, a native check on ClickHouse, the Nix module options | | not started (after S2-H2a) |
 | S2-H3 | A managed single-node ClickHouse for the NixOS and Home Manager modules, as `service-postgres` is for PostgreSQL | | not started |
 | S2-M | Step 4 for Haystack: the migration tool from PostgreSQL to ClickHouse | | not started (after S2-H2a) |
@@ -153,6 +163,36 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 - Accepted with the design (Q261): units that write run one at a time per process, roughly 10 to 25 per second
   per service with `fsync`; a semantic search under a filter is an exact scan of the vectors.
 - Not verified: power loss; a replicated cluster; Chronicle-sized data.
+- **Survey for S2-H2b and S2-H3** (2026-12-01, read-only; the full report is the result of subagent
+  `6abb25de-daf9-443a-a6cd-732dbaa10cac`, readable with `read_agent` in the session that ran it). Read: Haystack's
+  `CONFIG.json` is rendered by `nix/nixos/haystack.nix` (`serverConfig`, credentials by `LoadCredential`,
+  `haystack-setup` runs `check-config` and `migrate` after the database's readiness unit) and by
+  `nix/hm/agentic-services-server.nix` with its `-options` and `-assertions` files; the `database.*` options come
+  from `nix/lib/service-database-options.nix` (five call sites: Haystack, Manure and Blabber in both module
+  families; Chronicle has its own). PostgreSQL is provisioned by `ponygirls.servicePostgres` (`nix/postgres/`:
+  options, policy, `provider.py`; one shared cluster, a database and role per key, a readiness unit per key).
+  The native image is built by `nix/pkg/services/native.nix` (the ClickHouse modules are on its class path
+  already; no missing flag is known; no image was ever built or run with that path); `haystack-native` runs the
+  Node suite `haystack/server/tests-current` (7 files, 42 cases) against the native executable on an owned
+  PostgreSQL. Proposed edits: (a) `nix/lib/service-clickhouse-options.nix` and a `storage` enum, used by both
+  module families, the PostgreSQL backup units only when PostgreSQL is selected, a check that gives both
+  renderings to the native `check-config`; (b) `nix/clickhouse/{options,policy,provider.py,README}` with
+  `nix/hm/service-clickhouse.nix` and `nix/nixos/service-clickhouse.nix`, a version assertion, a restricted user
+  per key; (c) a check `haystack-clickhouse-native`: the same Node suite with a ClickHouse lane in
+  `tests-current/fixture.mjs` on the owned ClickHouse. Unknown until tried: the native HTTP client against
+  ClickHouse; HTTPS with the default trust store in a static image; the grants of a restricted user (the suites
+  run as `default`); the server under a written configuration; the heap of the native server.
+- **Survey for S2-M** (2026-12-01, read-only; subagent `190ff96d-4972-4275-b224-be51e1bd9ee0`). Read: what each
+  store holds per table and kind; items, revisions and the ledger are primary, links, words, tags and the whole
+  index are derived; sessions and tokens are found by digests and stay valid when their rows are copied; TOTP
+  secrets open with the same key file; cursors are stateless and not store-bound; the ports cannot read the
+  ledger, identities, account rows or publications, and `commit` cannot restore a refusal or a revision's
+  request id. Recommended: an offline copy through restore operations owned by the storage code
+  (`ClickHouseItemRepository.restore`, `restoreWrites`; a ledger export in the PostgreSQL storage; an opaque
+  account snapshot in the account library; a preference restore), the index rebuilt by `initializeProjection`
+  and the worker, a marker that makes servers refuse a half-filled target, verification by counts, digests and
+  an HTTP comparison; as a command of the server's one binary. The only size on record (an untracked rehearsal
+  of 2026-11-18): 250 items, 359 revisions, 206 recorded writes. Asked of the owner: Q269.
 
 ## Log
 
@@ -600,6 +640,11 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 - Q266 (option 1): change the shared account port now, for all three stores: the password is verified outside
   the unit of work, a compare-and-set inside; its own reviewed slice with the account contracts and a statement
   trace showing what changes on PostgreSQL; Haystack on ClickHouse is built on the corrected port. Slice S2-AP.
+- Pending: Q269 (Haystack's migration tool: offline with everything primary carried and the index rebuilt, as
+  recommended, or without sessions and tokens, with copied vectors, or online). Work goes on with the
+  recommended design; the tool waits for S2-AP and S2-H2a in any case.
+- Pending: Q270 (should the repository provision ClickHouse as it provisions PostgreSQL: a managed provider for
+  NixOS and Home Manager and an OCI image, the provider only, or options only). S2-H3 waits for it.
 - Owner instruction: ClickHouse runs in Docker for development; `distage-framework-docker` may manage it.
 
 ## Open points
