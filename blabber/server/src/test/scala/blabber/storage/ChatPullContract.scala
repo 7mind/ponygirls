@@ -160,6 +160,31 @@ abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
     } yield ()
   }
 
+  check("a pull and an attach of its session at the same time take effect one after the other: the attach is given the pull's acknowledgement, or the pull answers by what its participant accepts after the attach") { store =>
+    val Rounds = 20
+    for {
+      alice <- agent(store, "alice", "pi:a1", "api")
+      outcomes <- (1 to Rounds).toList.traverse { n =>
+        for {
+          session <- agent(store, "bob", s"pi:b$n", s"reviewer-$n")
+          first <- post(store, alice, s"first of round $n")
+          _ <- post(store, alice, s"second of round $n")
+          // The pull acknowledges the first message and is to get the second; the attach makes the session accept its
+          // own account alone, and answers the acknowledged sequence it found, as an attach gives it for a cursor.
+          (answer, cursor) <- (pull(store, session, after = first), store.transaction { t =>
+            t.lockRoom(MainRoom)
+            t.lockParticipants(Vector(session.id))
+            t.reattach(session.id, session.nick, agentOf(s"pi:b$n"), "", Accept.Own, None, Start).ackedSeq
+          }).parTupled
+        } yield (cursor - (first - 1), answer.map(_.messages.map(_.seq - first)))
+      }
+      // The pull first: it answered what its participant accepted then, and the attach read its acknowledgement. The
+      // attach first: it read none, and the pull delivers nothing of another account. Never the one's half with the
+      // other's.
+      _ = outcomes.foreach(outcome => assert(Set((1, Option(Vector(1))), (0, Option(Vector.empty[Int]))).contains(outcome), outcome.toString))
+    } yield ()
+  }
+
   check("a pull beside posts answers nothing at or below its cursor and nothing above its head; followed by its head it meets every message once, and what it acknowledged never passes the head of the room") { store =>
     val Posts = 40
     /** Follows the room by the head of each answer, telling `heads` the head of every answer, until the posts have

@@ -40,8 +40,9 @@ trait ChatStore {
     * written once, in [[PullRule]], and every store calls it: whose pull it is, when the caller is judged, what is
     * acknowledged and what is delivered.
     *
-    * '''The answer.''' The participant is the one of the pull's room, owner and session key. `judge` is called once
-    * in every call that the store does not fail before, with the account system as [[ChatReads.standing]] gives it to
+    * '''The answer.''' The participant is the one of the pull's room, owner and session key. `judge` is called each
+    * time the pull is decided: once in every call that the store does not fail before, and once more where a store
+    * decides the pull again (below); with the account system as [[ChatReads.standing]] gives it to
     * a unit of work then: before anything of the pull is decided and whatever the pull will find, so that a caller who
     * no longer stands learns nothing of the room; where a store waits for the participant
     * ([[ChatTransaction.lockParticipants]]), after that wait. What `judge` throws fails the pull, and then nothing of
@@ -57,12 +58,26 @@ trait ChatStore {
     * becomes the larger of what the participant has when the acknowledgement is written and the smaller of `after`
     * and the answer's head; the sight becomes `at`; the activity becomes the given one, and stays where none is given.
     * It is an acknowledgement as [[ChatTransaction]] states them ("Acknowledgements"): it writes its participant
-    * alone, as that participant is when it is written, never backwards and never beyond the head of its room. A store
-    * may write it in the answer's state, or in a later one, and then together with the acknowledgements of other
-    * pulls. Where it is written later, another unit of work can have taken effect between the two states: what that
-    * unit left of the participant stays but for the three values an acknowledgement writes, and the answer is the one
-    * read before it. So a pull is not one step among the units of work that write its participant: its answer can
-    * precede such a unit and its acknowledgement follow it.
+    * alone, as that participant is when it is written, never backwards and never beyond the head of its room.
+    *
+    * '''One step for its participant.''' A pull and a unit of work that names its participant
+    * ([[ChatTransaction.lockParticipants]]) or writes it otherwise than by an acknowledgement (an attach of its
+    * session, a detach, an archive, the absence sweep, retention's deletion of it) take effect one after the other:
+    * that unit reads the pull's acknowledgement, or the pull is decided wholly after that unit, its caller judged and
+    * its participant, the head and the messages read as that unit left them or later. So a pull is as if it had been
+    * one unit of work at the moment its acknowledgement is written, in everything it reads of its participant: the
+    * session it is bound to, whether it is active, what it accepts. A store may read the answer in an earlier state
+    * than the one in which it writes the acknowledgement, and write the acknowledgements of several pulls together, as
+    * long as it keeps this: where such a unit can have taken effect in between, it decides the pull again in the
+    * state in which it writes, `judge` called again ([[PullRule.Decided]]), or fails the pull `conflict-with-writer`.
+    * Between the answer's state and the acknowledgement's, then, no unit of work that names the participant has taken
+    * effect. These can have: acknowledgements, of this participant or of others; a post, whose message lies above the
+    * answer's head and is neither returned nor passed; retention, so that a message it deleted in between can still be
+    * in the answer. No client can tell that from a pull that was one unit of work: none of these waits for a pull or
+    * is waited for by one where a pull is a unit of work that excludes by a lock (a post or a retention pass takes
+    * effect there between a pull's reading of the head and its end), and no answer of a pull depends on an
+    * acknowledgement, so pulls show no order among themselves beyond what the paragraph on pulls of one participant
+    * says.
     *
     * '''Empty''' when the room has no active participant of that owner and session key: none when the pull reads it,
     * or none any more when the acknowledgement is decided or written (another unit ended the participant

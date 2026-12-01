@@ -5,6 +5,7 @@ import blabber.support.*
 import blabber.support.Fixtures.*
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
+import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.IndexingPolicy
 import ponygirls.storage.StorageFailureClass
 import scala.concurrent.duration.*
@@ -48,7 +49,7 @@ final class BatchingPullSuite extends PullFixture {
     }
   }
 
-  check("the acknowledgement is the one decided in the answer's state: a message stored before the step is neither returned nor passed nor acknowledged, and the next pull returns it") { store => for {
+  check("a message stored between a pull's answer and its step: the pull is decided again where its acknowledgement is written, and answers and acknowledges the room as it is then") { store => for {
     alice <- agent(store, "alice", "pi:a1", "api")
     bob <- agent(store, "bob", "pi:b1", "reviewer")
     carol <- agent(store, "carol", "pi:c1", "worker")
@@ -61,11 +62,30 @@ final class BatchingPullSuite extends PullFixture {
     _ <- post(store, alice, "two")
     _ <- store.release
     answers <- (ahead.joinWithNever, reading.joinWithNever).tupled
-    _ = assertEquals((answers._1.map(p => (p.head, p.messages.map(_.seq))), answers._2.map(p => (p.head, p.messages.map(_.seq)))), (Some((1, Vector.empty)), Some((1, Vector(1)))))
+    _ = assertEquals((answers._1.map(p => (p.head, p.messages.map(_.seq))), answers._2.map(p => (p.head, p.messages.map(_.seq)))), (Some((2, Vector.empty)), Some((2, Vector(1, 2)))))
     kept <- (recorded(store, bob.id), recorded(store, carol.id)).tupled
-    _ = assertEquals((kept._1._1, kept._2._1), (1, 0))
-    next <- pull(store, bob, after = 1)
-    _ = assertEquals(next.map(p => (p.head, p.messages.map(_.seq))), Some((2, Vector(2))))
+    _ = assertEquals((kept._1._1, kept._2._1), (2, 0))
+  } yield () }
+
+  check("a session that attaches again as it is changes nothing of its participant: after a message stored before that attach, the pull's head is no older than the attach's") { store => for {
+    alice <- agent(store, "alice", "pi:a1", "api")
+    bob <- agent(store, "bob", "pi:b1", "reviewer")
+    _ <- post(store, alice, "one")
+    _ <- store.hold
+    pulling <- pull(store, bob, after = 100).start
+    _ <- waits(store, 1)
+    _ <- post(store, alice, "two")
+    // The same name, description and acceptance at the instant of its first attach: no value of the participant moves.
+    attached <- store.transaction { t =>
+      val room = t.lockRoom(MainRoom).getOrElse(fail("the room is absent"))
+      t.lockParticipants(Vector(bob.id))
+      (t.reattach(bob.id, bob.nick, agentOf("pi:b1"), bob.about, bob.accept, None, Start), room.lastSeq)
+    }
+    _ <- store.release
+    answer <- pulling.joinWithNever
+    kept <- recorded(store, bob.id)
+    // The attach was given no acknowledgement of the pull, so the pull is after it: its head is the attach's or later.
+    _ = assertEquals((attached._1.copy(lastSeenAt = bob.lastSeenAt), attached._1.ackedSeq, attached._2, answer.map(_.head), kept._1), (bob, 0, 2, Some(2), 2))
   } yield () }
 
   check("a participant that another unit of work ends between the answer and the step is acknowledged nothing, and its pull answers nothing") { store =>
@@ -86,26 +106,30 @@ final class BatchingPullSuite extends PullFixture {
     } yield ()
   }
 
-  check("what another unit of work left of the participant between the answer and the step stays, but for the three values an acknowledgement writes; the answer is the one read before that unit") { store =>
+  check("an attach of the session between a pull's answer and its step is given a cursor without the pull's acknowledgement, and the pull is decided again after it, its caller judged again: it answers by what its participant accepts now") { store =>
     val (pulled, returned) = (Start.plusSeconds(5), Start.plusSeconds(60))
     for {
       alice <- agent(store, "alice", "pi:a1", "api")
       bob <- agent(store, "bob", "pi:b1", "reviewer")
       _ <- post(store, alice, "one")
       _ <- post(store, alice, "two")
+      judged <- IO(new AtomicInteger(0))
       _ <- store.hold
-      pulling <- pull(store, bob, after = 1, at = pulled, activity = Some(Activity.Busy)).start
+      pulling <- store.pull(asked(bob, after = 1, at = pulled, activity = Some(Activity.Busy)), _ => { judged.incrementAndGet(); () }).start
       _ <- waits(store, 1)
       // The session returns under another name and accepts its own account alone from now on.
-      _ <- store.transaction(_.reattach(bob.id, "renamed", agentOf("pi:b1"), "other words", Accept.Own, None, returned))
+      attached <- store.transaction { t =>
+        t.lockRoom(MainRoom)
+        t.lockParticipants(Vector(bob.id))
+        t.reattach(bob.id, "renamed", agentOf("pi:b1"), "other words", Accept.Own, None, returned)
+      }
       _ <- store.release
       answer <- pulling.joinWithNever
-      _ = assertEquals(answer.map(p => (p.head, p.messages.map(m => (m.seq, m.actor)))), Some((2, Vector((2, "alice")))))
+      // As where the two are ordered by a lock: the attach read no acknowledgement of the pull, so the pull is after
+      // it and delivers nothing of another account.
+      _ = assertEquals((attached.ackedSeq, answer.map(p => (p.head, p.messages)), judged.get), (0, Some((2, Vector.empty)), 2))
       kept <- store.read(_.participants(MainRoom).find(_.id == bob.id).map(p => (p.nick, p.about, p.accept, p.activeSince, p.ackedSeq, p.lastSeenAt, p.activity)))
       _ = assertEquals(kept, Some(("renamed", "other words", Accept.Own, returned, 1, Some(pulled), Activity.Busy)))
-      // What it accepts now decides the next answer.
-      next <- pull(store, bob, after = 0)
-      _ = assertEquals(next.map(_.messages), Some(Vector.empty))
     } yield ()
   }
 
