@@ -6,6 +6,7 @@ import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, KeyRange, OwnedServer, ReadView, Row, StagedTable, StagedValue, TestDatabase, WriteView}
 import ponygirls.retrieval.{RetrievalProfile, RetrievalStore}
 import ponygirls.retrieval.contract.{Backend, BackendSuite}
+import scala.concurrent.duration.*
 
 /** The accounts' indexing preferences as the cases keep them in the test's `control` table: the stand-in of the
   * account adapter, which this module does not have. One row for an account that made a choice: `n1` its choice (1
@@ -80,6 +81,9 @@ private[clickhouse] object ClickHouseBackend {
 /** The cases of a contract suite on ClickHouse: one database of the owned server and one engine for the suite, a
   * namespace of its own for each fixture. Without the owned server's environment every case fails. */
 private[clickhouse] trait OnClickHouse extends BackendSuite {
+  // A case is bounded by what the store's units cost, not by munit's default of 30 s: a unit that writes is one synced
+  // block (10 to 25 a second by the design, Q261), and the case of the page limits alone makes 805 of them.
+  override val munitTimeout: Duration = OnClickHouse.CaseBound
   private var opened = Option.empty[(ClickHouseBackend, IO[Unit])]
   /** The suite's backend, opened by its first case. */
   protected def clickhouse: ClickHouseBackend = synchronized {
@@ -98,4 +102,7 @@ private[clickhouse] trait OnClickHouse extends BackendSuite {
     }
     super.afterAll()
   }
+}
+private[clickhouse] object OnClickHouse {
+  val CaseBound: FiniteDuration = 5.minutes
 }
