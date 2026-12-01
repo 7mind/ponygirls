@@ -17,6 +17,7 @@ engine.createTables(staged: List[StagedTable]): IO[Unit]           // incarnatio
 engine.write[A](work: WriteView => A): IO[A]                       // a unit of work that may write
 engine.read[A](work: ReadView => A): IO[A]                         // a unit that only reads
 engine.staging[A](work: Staging => A): IO[A]                       // staging outside a unit
+engine.faulted: IO[Unit]                                           // ends once the engine met its fault: the service stops
 view.head; view.stamp                                              // the snapshot: the head and the server's clock
 view.get(kind, key): Option[Row]; view.range(KeyRange(kind, prefix, beyond, limit, reverse)): Vector[Row]
 view.staged(table, namespace, source, stage, from, limit): Vector[StagedRow]
@@ -72,7 +73,7 @@ readers' admission fail with the runtime's `RuntimeFailure`.
 | `unit-too-large` | `StorageFailure` | the block would exceed its rows or bytes; refused before it was sent | nothing of the unit exists; large data belongs in a staged table |
 | `lease-ended` | `ClickHouseFailure` | the server's `lease` constraint refused the block | nothing of the unit exists |
 | `store-unavailable` | `ClickHouseFailure` | the server or the network failed while no commit was in doubt, or the server restarted and the unit had not landed | nothing of the unit exists and none of its attempts can land; it may be made again later |
-| `store-fault` | `ClickHouseFailure` | the log contradicts an invariant (a broken chain, a head that moved back, two headers in a slot) | nothing of the unit exists; every later unit of the engine fails the same way; the service must stop |
+| `store-fault` | `ClickHouseFailure` | the log contradicts an invariant (a broken chain, a head that moved back, two headers in a slot) | nothing of the unit exists; every later unit of the engine fails the same way; the service must stop: `engine.faulted` ends then, for a service to race with its serving (the engine ends nothing itself) |
 | `admission-full`, `admission-timeout`, `runtime-closed` | `RuntimeFailure` | the writers' queue or the readers' admission did not take the unit | the unit did not start |
 
 ### What an adapter does with them
@@ -81,8 +82,9 @@ The callers of the storage ports decide on a failure's class (`StorageFailure.cl
 code its store gives (`RetrievalStore.failureCode`, `StartFailure`); they never read what a backend reported. So:
 
 - The four `StorageFailure`s pass through an adapter as they are. The shared indexing worker makes a unit again at once,
-  within the attempt, after `conflict-with-writer` and after nothing else; Haystack answers `unit-too-long` and
-  `unit-too-large` `413 too-large` and every other failure of the store `503 unavailable`.
+  within the attempt, after `conflict-with-writer` and after nothing else; Haystack answers `unit-too-large`
+  `413 too-large` (final) and every other failure of the store `503 unavailable`, `unit-too-long` among them, as it
+  answers PostgreSQL's statement timeout.
 - `lease-ended` is no failure of the store: the adapter raises its port's refusal for it (the retrieval port's
   `stale-claim`).
 - `store-unavailable` becomes the port's class for a store that may take the unit later, where the port has one
@@ -90,7 +92,8 @@ code its store gives (`RetrievalStore.failureCode`, `StartFailure`); they never 
   such a class leaves it as it is: its callers take a failure without a class for an unknown outcome, which is less
   than the engine knows and safe. It never becomes `conflict-with-writer`: the worker would make the unit again at
   once, against a server that is not there.
-- `store-fault` is passed on and the service stops; nothing makes the unit again.
+- `store-fault` is passed on and the service stops; nothing makes the unit again. The wiring of a service races
+  `engine.faulted` with its serving and ends with the failure (Haystack: `stage=serve code=store-fault`, exit 1).
 - A port's `failureCode`, and a service's `StartFailure.Known`, name `ClickHouseFailure.code` and `RuntimeFailure.code`
   beside the classes' codes, as `PostgresRetrieval.units` names its own kinds. Without that the engine's own failures
   are logged as `internal`.
@@ -111,9 +114,10 @@ one hour are `DatabaseWait`'s. It creates and reads nothing.
 | a 200 that does not name the statement's query id, or holds something else than the row | `clickhouse-unreadable` | goes on |
 | 502, 503, 504 | `clickhouse-<exception code>` if the answer names one, else `clickhouse-http-<status>` | goes on |
 | any other answer: 516 a user the server does not know, 194 a wrong password, 81 no such database, 115 a setting the server's version does not know (all observed on 26.10.4.207) | the same two names | ends at once: `ClickHouseWaitFailure(code, timedOut = false)` |
-| the password file cannot be read | `credential-file` | ends at once: the runtime's `RuntimeFailure` |
+| the password file cannot be read, or its password cannot be the value of an HTTP header | `credential-file` | ends at once: the runtime's `RuntimeFailure`; no attempt is sent |
 
-At the bound it throws `ClickHouseWaitFailure(<the last code>, timedOut = true)`. `ClickHouseStart.known` gives a
+At the bound, and never before it (a pause sleeps the nanoseconds asked, and what it left is slept again), it throws
+`ClickHouseWaitFailure(<the last code>, timedOut = true)`. `ClickHouseStart.known` gives a
 service's `StartFailure.classify` the code and the fixed text of that failure (`database-wait-timeout`,
 `database-unavailable`: PostgreSQL's two texts) and the codes of `ClickHouseFailure`, so that a start line reads
 `<service> failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure
@@ -321,6 +325,13 @@ ClickHouse's HTTP interface through the JDK's `java.net.http.HttpClient` (HTTP/1
 synchronous, so the protocol is synchronous code over one blocking port (`Wire`); with Ember every statement inside a
 unit would be an effect run to its end from a blocking thread. Manure and Rites already ship the JDK client in their
 native images, with no reachability metadata for it. No native image was built with this module.
+
+Credentials. The user and the password travel as HTTP headers. `Endpoint.validate` refuses a user with a control
+character or one beyond U+00FF. The password is read from its file for each request, and one that cannot be the value
+of a header (a control character other than tab, a character beyond U+00FF) is refused there as a file that cannot be
+read is (`WireLost.Reason.Credential`: `store-unavailable` for a unit, `credential-file` for a start's wait), before a
+request is built: the JDK client's own refusal quotes the value, and never leaves the wire. `WireSuite` holds the rule
+equal to the client's.
 
 Repeats. The JDK client repeats a request on its own in two cases: once when the connection attempt fails, before any
 byte was sent (this cannot be turned off per client; nothing was sent); and once when a kept connection closes before
