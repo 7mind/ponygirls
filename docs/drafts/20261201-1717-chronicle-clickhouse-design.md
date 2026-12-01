@@ -9,8 +9,8 @@ engine" is `shared/clickhouse-runtime`, "the inventory" is `docs/drafts/20261130
 ## 0. Summary
 
 **Verdict.** Chronicle fits the engine's model: every port sentence of step 1 can be kept by one-block units, staged
-rows and snapshot reads, but for four that need another wording (2.6: C1 to C4) and four that are kept at a cost to
-state (C5 to C8). It does **not** fit the engine as built, in three respects:
+rows and snapshot reads, but for five that need another wording (2.6: C1 to C4 and C9) and four that are kept at a cost
+to state (C5 to C8). It does **not** fit the engine as built, in three respects:
 
 1. **Nothing is collected.** Chronicle rewrites a job row at every renewal, progress report and checkpoint, purges
    sources and retires generations. Without collection its log, the claim's statement and every read of a kind grow with
@@ -49,12 +49,12 @@ takes 0.5 to 1 s a GiB on four threads and 2 s a GiB where one thread reads the 
 needle of 13 characters in 16 to 48 ms and gains nothing for needles of 3 to 8 characters of the generated text
 (5.3, Q-C8).
 
-**Findings that changed the design, two of them the review's.** Collection must delete superseded versions first
-and tombstones only when they are alone: the one-statement rule gave readers a deleted row back while it ran
-`[O 03c]` (3.2). A slot's token stays used through every operation of a collector that was tried `[O 03 C]`. The
-first version measured the literal search through the server's query condition cache and called it a scan, forty
-times too cheap (section 1). And its group commit answered a member whose work threw before the block was
-resolved, on the strength of puts that might never commit (4.5).
+**Findings that changed the design, two of them the review's.** Collection must delete superseded versions first and
+tombstones only when they are alone: the one-statement rule gave readers a deleted row back while it ran `[O 03c]`
+(3.2). A slot's token stays used through every operation of a collector that was tried `[O 03 C]`. The first version
+measured the literal search through the server's query condition cache and called it a scan, more than ten times too
+cheap (section 1). And its group commit answered a member whose work threw before the block was resolved, on the
+strength of puts that might never commit (4.5).
 
 The questions that only the owner can answer are in section 8; what was not verified in section 9.
 
@@ -83,17 +83,19 @@ engine's statements with the settings the engine sends (`lab.py`: copied from th
 and the engine's README), over one kept connection, as the engine's client does. Timings are of this host under
 that load; none is a benchmark. Docker was not used.
 
-**The server's query condition cache.** In this version `use_query_condition_cache` is on by default (tier
-Production): for a part and a condition the server remembers the granules that hold no matching row and skips them
-in later statements with that condition (`system.settings` of the owned server). The engine does not send the
-setting. Experiments 01 to 03 send the engine's statements, whose keys and heads change from unit to unit, and ran
-with the cache as the engine would; experiment 01 run again with the cache off gave @@CACHEOFF@@
-(`results/01_unit_costs_condition_cache_off.txt`). **The first version of experiment 04 was wrong here**: it sent
-one statement five or seven times and kept the median, so from the second run on the cache skipped every granule
-without a match, and what it reported as scans of the folds, "about 40 ms for each GiB", were not scans. The
-review found it in the raw output (a session of 10 000 messages "scanned" in 3 ms). Experiments 04 and 05 now send
-`use_query_condition_cache = 0` with every statement, send no search predicate twice (five needles, word pairs or
-query vectors of their own for each figure) and print every run beside the median.
+**The server's query condition cache.** In this version `use_query_condition_cache` is on by default (tier Production):
+for a part and a condition the server remembers the granules that hold no matching row and skips them in later
+statements with that condition (`system.settings` of the owned server). The engine does not send the setting.
+Experiments 01 to 03 send the engine's statements, whose keys and heads change from unit to unit, and ran with the cache
+as the engine would; experiment 01 run twice more, back to back, with the cache as the server has it and with it off,
+gave the same statements' costs (at the median: a point read 8.2 and 8.5 ms, a range read 9.3 and 9.1 ms, a unit's reads
+in one scan 16.6 and 16.6 ms, the opening read 6.2 and 6.2 ms; `results/01_pair_condition_cache_on.txt`, `…_off.txt`):
+the cache is not in the figures of 4.3. **The first version of experiment 04 was wrong here**: it sent one statement
+five or seven times and kept the median, so from the second run on the cache skipped every granule without a match, and
+what it reported as scans of the folds, "about 40 ms for each GiB", were not scans. The review found it in the raw
+output (a session of 10 000 messages "scanned" in 3 ms). Experiments 04 and 05 now send `use_query_condition_cache = 0`
+with every statement, send no search predicate twice (five needles, word pairs or query vectors of their own for each
+figure) and print every run beside the median.
 
 **What is assumed.** One self-hosted node, non-replicated `MergeTree` (Q261). One Chronicle process that writes,
 beside which `migrate`, `reseed-claim-order` and, if the owner wants it (Q-C2), `serve-standby` may run.
@@ -339,7 +341,8 @@ the collection's horizon names them (3.2).
    part adds, not of the copies, as `PassageStorage.writePieces` counts those it inserted
    (`PassageStorage.scala:248-266`), and puts them as the staged generation's change of its lineage's counts
    (`ch.gcount`; for an incremental version less the tags of the parent's pieces that the added ones replace, read
-   at `H`), in the block of the `ch.batch` row. The switch folds `ch.gcount` into `ch.ltag`.
+   at `H`), in the block of the `ch.batch` row; a generation's tags (`ch.gtag`) are put if absent, which a
+   repeat cannot double. The switch folds `ch.gcount` into `ch.ltag`.
 5. *Discarded embedding parts* (`rewritePieces`, `Database.scala:773-781`): one unit deletes the `ch.batch` rows of
    the pieces' phase and the generation's `ch.gcount` rows and sets the phase's step and last ordinal back; the
    stages lose their names.
@@ -834,7 +837,7 @@ works are composed, and what each member is told and when.
   they do: 4 096 row versions, 2 MiB, and 2 s of work. A member that passes one of them leaves the group as a member
   whose work threw (below), with `unit-too-large` or `unit-too-long`; its adapter has to submit it alone.
 - *Opening.* One opening read gives the group's head `H` and stamp. One statement reads what the members declared
-  (M7, 4.4). The consumer adds no member once the group is 250 ms old.
+  (M7, 4.4). A member whose work has not begun when the group is 250 ms old is left for the next group.
 - *Work.* The members' `work` functions run one after another, in the order the units arrived, each once. A
   member's view answers from its own puts, then from the puts of the members before it that are still in the
   group, then from the state at `H`; a read beyond its declaration is a statement of its own. The engine notes
@@ -885,15 +888,15 @@ answered on the strength of them before the block is resolved".
 **What a caller can tell.** Order, atomicity of a unit, durability at the call's return and read-your-writes are
 as before. New, and to be carried into Chronicle's ports by S2-PC1:
 
-- Units of a group commit or fail together, and a unit waits for the works of the members before it (2 s each at
-  the most, 250 ms in all before the group closes).
-- One block in doubt gives up to 64 callers `outcome-unknown`, where today the units behind a unit in doubt time
-  out in admission as `Unavailable` and are not charged. Chronicle's `OutcomeUnknown` is handled as a fault
-  everywhere but in a failure record (`StorageFailure.scala:34-37`): the attempt is charged and the request fails.
-  The fenced operations of a claim are repeatable by their ports (a checkpoint is compared with what is stored, a
-  ledger row "may be repeated with the same values", a renewal and a progress report set what they set). S2-PC1 has
-  to say so for each and let the worker make such a unit again after `outcome-unknown`: the repeat waits for the
-  group in doubt and then finds its effect or writes it, and no attempt is charged for the store's doubt.
+- Units of a group commit or fail together, and a unit waits for the works of the members before it: 250 ms and
+  one member's work, of 2 s at the most, before the block is sent.
+- One block in doubt gives up to 64 callers `outcome-unknown`, where today the units behind a unit in doubt time out in
+  admission as `Unavailable` and are not charged. Chronicle's `OutcomeUnknown` is handled as a fault everywhere but in a
+  failure record (`StorageFailure.scala:34-37`): the attempt is charged and the request fails. The fenced operations of
+  a claim are repeatable by their ports (a checkpoint is compared with what is stored, a ledger row "may be repeated
+  with the same values" (inventory 4.3), a renewal and a progress report set what they set). S2-PC1 has to say so for
+  each and let the worker make such a unit again after `outcome-unknown`: the repeat waits for the group in doubt and
+  then finds its effect or writes it, and no attempt is charged for the store's doubt.
 - A conflict with a second process fails every member. A member that staged rows must stage them again, because
   the engine spends a stage with its unit whatever becomes of the unit (`shared/clickhouse-runtime/src/main/scala/
   ponygirls/clickhouse/Staging.scala:21-22`). X3 relaxes that for units that ended with nothing existing
@@ -1127,7 +1130,7 @@ at its parts. `lab.py` holds the engine's statements and settings and the two de
 
 | # | Script, arguments of the kept run | Result (`results/`) | What it shows |
 |---|---|---|---|
-| 01 | `01_unit_costs.py 100`; `01_unit_costs.py 100 condition-cache-off` | `01_unit_costs.txt`; `01_unit_costs_condition_cache_off.txt` | Chronicle's six most frequent units on the engine's protocol, three forms of their reads; the statements' costs (4.3, 4.4) |
+| 01 | `01_unit_costs.py 100`; a later pair, `01_unit_costs.py 100` and `01_unit_costs.py 100 condition-cache-off` | `01_unit_costs.txt`; `01_pair_condition_cache_on.txt`, `01_pair_condition_cache_off.txt` | Chronicle's six most frequent units on the engine's protocol, three forms of their reads; the statements' costs (4.3, 4.4) |
 | 02 | `02_group_commit.py 6 8` | `02_group_commit.txt` | several units in one block: throughput and latency (A), a short unit beside a busy queue (D), serial semantics (B); a second writer with a member that threw after reading an earlier member's put (C1), an ended lease and who leaves with it (C2), members that throw in a block that commits (C3), the server killed before the part is added (C5), eight kills (C4) (4.5) |
 | 03 | `03_collection.py` | `03_collection.txt` | the rule and its two deletes (A); tokens after a collector's operations (C); forms of the delete (B); staged rows (D); a kill (E); privileges (F) (3) |
 | 03b | `03b_kill_during_delete.py 6` | `03b_kill_during_delete.txt` | six kills at random moments of the first delete |
@@ -1229,12 +1232,13 @@ A6; F8 for A4b; F10 for A7 only. The migration tool (step 4) is after A7 and not
   left empty frees its tokens; a mutation's rewrite of a large part beside the fsynced inserts of commits; disk
   space during a rewrite. That a running statement sees each part before or after its rewrite is observed over 789
   reads, not proved.
-- **Sizes**: one part a table, from the page cache, one query at a time; generated text (35 symbols, words of one
-  to six characters) and random vectors. Not measured: real text and real embeddings, on which the verdict on the
-  trigram index rests (Q-C8); another granule size for the fragments; the hybrid query; cold reads; several
-  searches at once; a table of many parts; fragments cut at 4 096 bytes with their overlap (the messages' folds,
-  one a row, stood in for them); tags, facets, hints, browse and Activity; a raw file of many large lines; a
-  session of the harness's 8 GiB.
+- **Sizes**: one part a table, from the page cache, one query at a time; generated text (35 symbols, words of one to six
+  characters) and random vectors. Not measured: real text and real embeddings, on which the verdict on the trigram index
+  rests (Q-C8); another granule size for the fragments; the hybrid query; cold reads; several searches at once; a table
+  of many parts; fragments cut at 4 096 bytes with their overlap (the messages' folds, one a row, stood in for them);
+  tags, facets, hints, browse and Activity; a raw file of many large lines; a session of the harness's 8 GiB; a message
+  of 32 MiB or more staged and fetched in windows (experiment 05 staged raw rows of that size and messages of 870 KiB;
+  the statements are the same).
 - **The lexical rule** was not compared with what PostgreSQL finds; under Q254 it need not agree, and the relevance
   evaluations of `AGENTS.md` would have to say whether it is good enough.
 - **The publication on rows** (2.4): `PassageStorage.writePassages`, `writePieces` and `finals`, `PublicationRules`
