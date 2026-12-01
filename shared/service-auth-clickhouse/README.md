@@ -190,8 +190,10 @@ One PBKDF2 verification alone took 145 ms (186) in the same run. So:
 - A sign-in no longer holds the queue of the process's writing units for its password derivation (slice S2-AP,
   decision Q266). Before, a declared sign-in was one unit of 190 ms, 135 to 145 ms of it PBKDF2, a wrong password
   too, and about five attempts a second took the whole queue. Now it is two units of two statements each (a right
-  one: two and seven) with the derivation between them, and its own latency is unchanged (196 ms before, 197 ms
-  after, at the median; on PostgreSQL 138 and 138). What another unit that writes waits for, measured with N clients
+  one: two and seven) with the derivation between them. Its own latency rose by the two statements of the first
+  unit: 196, 191 and 199 ms at the median in three runs before, 197 and 207 ms after (a third run was disturbed), 4
+  to 11 ms net of the PBKDF2 measured beside each sign-in; on PostgreSQL 138, 139, 139 ms before and 138, 143, 138 ms
+  after, no difference seen. What another unit that writes waits for, measured with N clients
   sending wrong passwords one after another through the production gate (2 derivations at once, 16 waiting), 100
   probes each, median (90th percentile, maximum) in ms from submission until the unit's work begins:
 
@@ -202,9 +204,10 @@ One PBKDF2 verification alone took 145 ms (186) in the same run. So:
   | 5 | 267 (318, 463) | 11 (30, 151) | 246 (316, 614) | 9 (18, 93) |
   | 20 | 269 (344, 408) | 9 (26, 61) | 248 (353, 645) | 8 (19, 45) |
 
-  The attempts answered rose from 5 to 8 or 9 a second at N of 5 and 20, since the gate's two derivations now run
-  beside each other. One run of each on a host with a load average of 25 to 50: the maxima are noisy. Raw output and
-  the probe: `.local/storage-ports/evidence/account-derivations/` of the main checkout (`measure-*`).
+  The attempts answered rose from 5 to 9 a second at N of 5 and 20, since the gate's two derivations now run
+  beside each other. The table is the first of three runs of each on a host with a load average of 25 to 50; the
+  three agree in the medians and the 90th percentiles, the maxima are noisy. Raw output, the pooled figures and the
+  probe: `.local/storage-ports/evidence/account-derivations/` of the main checkout (`measure-*`).
 - Not built: the unit that only finds out which derivation is needed could be one that only reads (it would not
   enter the queue at all); it is a unit that may write, because the account rules that name the material are the
   ones that then decide and write.
