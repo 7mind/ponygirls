@@ -100,6 +100,31 @@ final class ClickHouseRetrievalSuite extends ServerSuite {
     })
   }
 
+  store.test("the vectors accepted for a newer head are read by no query until that head is published: the earlier publication is ranked by its own") { db =>
+    val shared = index("accepted-not-published")
+    val wanted = List(0.6, 0.8, 0.0)
+    val published = List(0.0, 0.0, 1.0)
+    run(Engines.engine(db, Engines.Units).evalTap(_.createTables(shared.tables)).use { engine =>
+      val store = shared.units(engine)
+      val first = source("one", "alpha", Set("reader"))
+      for {
+        _ <- store.unit(_.put(first))
+        _ <- store.unit { unit => val claim = unit.claim(30, Instant.now()).get; unit.accept(claim, 0, List(published)); unit.publish(claim) }
+        // The newer head's job has a vector equal to the query, committed and accepted, and no publication yet.
+        _ <- store.unit(_.put(first.copy(version = "version-2", chunks = List(InputChunk("second", "alpha newer", provenance)))))
+        newer <- store.unit { unit => val claim = unit.claim(30, Instant.now()).get; unit.accept(claim, 0, List(wanted)); claim }
+        before <- semantic(store, wanted)
+        _ <- store.unit(_.publish(newer))
+        after <- semantic(store, wanted)
+      } yield {
+        assertEquals((before.hits.map(hit => (hit.id, hit.version)), before.pending), (List(("one", "version-1")), 1L))
+        assertEqualsDouble(before.hits.head.score, 0.0, 1e-9)
+        assertEquals((after.hits.map(hit => (hit.id, hit.version)), after.pending), (List(("one", "version-2")), 0L))
+        assertEqualsDouble(after.hits.head.score, 1.0, 1e-6)
+      }
+    })
+  }
+
   store.test("an acceptance whose claim's lease ends before its block lands is refused by the server, as stale-claim, and its staged vector is never read") { db =>
     val shared = index("lease-ended")
     run(Engines.engine(db, Engines.Units).evalTap(_.createTables(shared.tables)).use { engine =>
