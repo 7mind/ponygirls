@@ -299,9 +299,9 @@ adapter to it, as it holds the in-memory archive.
 | Integration point | On the engine |
 |---|---|
 | `OwnerTargets`, `IndexProfiles`, `IndexProfileCatalog.register` | `ch.target`, `ch.profile`, `ch.space`; a registration reads, compares and puts if absent (a registered profile is immutable) |
-| `ChronicleIndexing` (an owner's eligibility and its epoch) | the preference rows of the shared account adapter, read in the unit's or the read's own snapshot. The unit that changes a preference is the shared adapter's, entered through Chronicle's bridge (`Auth.scala:190-193`), which puts both `ch.epoch` counters in the same block when the choice switches (M6): what the trigger of `migrations/032` does |
+| `ChronicleIndexing` (an owner's eligibility and its epoch) | the preference rows of the shared account adapter, read in the unit's or the read's own snapshot. The unit that changes a preference is the shared adapter's, entered through Chronicle's bridge (`Auth.scala:195-198`), which puts both `ch.epoch` counters in the same block when the choice switches (M6): what the trigger of `migrations/032` does |
 | `ClaimOrderSeed` (the start's fill, the reseed) | puts of `ch.job` and `ch.jobq` in the first phase's unit; `reseedClaimOrder` one unit over the unfinished jobs |
-| `StaticTokens.reconcile` | in the first phase's unit; the table lock against mint and revoke (`StaticTokens.scala:28`) is the order of units |
+| `StaticTokens.reconcile` | in the first phase's unit; the table lock against mint and revoke (`StaticTokens.scala:33`) is the order of units |
 | `RetryFailedJobs`, `ReindexCohort`, `OwnerReindex`, `OwnerProfileSwitch` | inside the owner mutation's unit: the owner's sources and jobs are read under the owner's prefixes at `H`, the selection's hash is computed over them in the JVM (it is today, over rows streamed under locks), no temporary table |
 | `SemanticLeg` (the scan's budgets, the second pass) | nothing: the scan is exact and has no budget |
 | `ReadMaterialization`, `ReadSources`, `IndexedRead` | the read's snapshot, the stored costs, the second reading of the indexing epoch |
@@ -533,7 +533,7 @@ database only. Today's "the engine removes and changes nothing in place" (`nix/c
 true of units of work and no longer of the user. Two ways (question Q-C3): grant it to the service's user; or a
 second user for each key that holds `SELECT`, `INSERT` (for the floor's unit) and `ALTER DELETE`, used by the
 collection pass alone. `apply_deleted_mask` joins the settings the engine sends with every statement, as its README
-foresees (`:261`), if lightweight deletes are used at all; with `ALTER DELETE` alone no row is ever masked.
+foresees (`shared/clickhouse-runtime/README.md:261`), if lightweight deletes are used at all; with `ALTER DELETE` alone no row is ever masked.
 
 ### 3.6 What it means for Chronicle's ports
 

@@ -82,6 +82,8 @@ flush([dict(kind='jobby', key=f'{owner}/{job}', body='{"state":"Complete","attem
 flush([dict(kind='jobq', key=job, body='', s1=owner, s2='p1', t1=(stamp - index) * 1000, a1=['fresh']) for index, (job, owner, source) in enumerate(jobs)])
 flush([dict(kind='jobq', key=job, deleted=1) for job, owner, source in jobs[OPEN:]])
 flush([dict(kind='src', key=source, body='{"head":2,"published":"g"}', s1=owner, s2='stage-a', a1=['stage-p'], a2=['stage-v']) for job, owner, source in jobs])
+# what a search's scope is read from: for each published source the stages its generation holds, keyed by owner
+flush([dict(kind='pub', key=f'{owner}/{source}', body='g', a1=['stage-p'], a2=['stage-v']) for job, owner, source in jobs])
 admin.ok(db, 'OPTIMIZE TABLE control FINAL', seconds=900)
 print(f'  control: {size("control")}; head {slot}')
 HEAD = [('snapshot_head', str(slot)), ('snapshot_deadline', str(stamp + 3600000))]
@@ -152,6 +154,24 @@ for label, where in (('one owner (1 % of the vectors)', "owner = 'owner-007'"), 
         concurrent = [('merge_tree_min_rows_for_concurrent_read', '1'), ('merge_tree_min_bytes_for_concurrent_read', '1')] if split else []
         ms, rows = median(text, parameters=qparam, settings=[('max_threads', threads)] + concurrent, runs=5)
         print(f'  nearest 20 sessions, {label}, {threads} threads{", concurrent-read thresholds at 1" if split else ""}: {ms:.0f} ms (the nearest: {rows[0]["source"]}, {float(rows[0]["distance"]):.4f})')
+
+print(f'\n7. the scope of a search read from control in the same statement ({JOBS // OWNERS} published sources an owner, of which {SESSIONS // OWNERS} hold pieces here); load {lab.load()}')
+def scope(owned, column):
+    tables = [('p0', 'pub', '')] if owned is None else [(f'p{n}', 'pub', owner + '/') for n, owner in enumerate(owned)]
+    union = ' UNION ALL '.join(f"SELECT substring(key, 11) AS source, {column}[1] AS stage FROM {name}" for name, _, _ in tables)
+    return tables, union
+for label, owned in (('one owner', ['owner-007']), ('10 owners', [f'owner-{n:03d}' for n in range(10)]), ('all owners', None)):
+    restrict = '1' if owned is None else "owner IN ('" + "', '".join(owned) + "')"
+    tables, union = scope(owned, 'a2')
+    ms, rows = select(f"SELECT count() AS sources FROM ({union})", tables, runs=5)
+    print(f'  the scope alone, {label}: {ms:.0f} ms for {rows[0]["sources"]} sources')
+    ms, rows = select(f"SELECT source, min(cosineDistance(embedding, {{q:Array(Float32)}})) AS distance FROM vectors_1024 WHERE {restrict} AND (source, stage) IN ({union}) GROUP BY source ORDER BY distance, source LIMIT 20",
+                      tables, extra=qparam, settings=[('max_threads', '4')], runs=5)
+    print(f'  nearest 20 sessions through that scope, {label}, 4 threads: {ms:.0f} ms (the nearest: {rows[0]["source"]}, {float(rows[0]["distance"]):.4f})')
+    tables, union = scope(owned, 'a1')
+    ms, rows = select(f"SELECT source, count() AS pieces FROM pieces WHERE {restrict} AND (source, stage) IN ({union}) AND hasAllTokens(words, {tokens}) GROUP BY source ORDER BY pieces DESC, source LIMIT 20",
+                      tables, settings=[('max_threads', '4')], runs=5)
+    print(f'  two words through that scope, {label}: {ms:.0f} ms, sources returned {len(rows)}')
 
 print(f'\n6. a window of a raw file; load {lab.load()}')
 for label, low, high in (('1 MiB', 20 * 1048576, 21 * 1048576), ('4 MiB', 20 * 1048576 + 5000, 24 * 1048576 + 5000)):
