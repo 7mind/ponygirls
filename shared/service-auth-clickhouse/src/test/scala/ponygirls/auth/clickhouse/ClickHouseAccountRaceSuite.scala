@@ -24,6 +24,29 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
   private val At = Instant.parse("2026-01-01T00:00:00Z")
   private val clock = Clock.fixed(At, ZoneOffset.UTC)
   private val ImperativePassword = "synthetic imperative password"
+  private val RecoveredPassword = "synthetic recovered password"
+  /** The hash a reconciliation of these cases changes a declared user's password to. */
+  private lazy val ChangedHash: String = FastPasswordHasher.hash("synthetic changed password".toCharArray)
+  /** What the imperative core asks for in these cases, made by the test hasher before any case opens a unit of work
+    * (owner decision Q266: nothing is derived while a unit is open, and these cases hold their units open). As in a
+    * service, an operation has the derivations made for it. `hashed`: the hashes of the two new passwords, which a
+    * sign-up and a recovery store. `checked`: the checks a sign-in may ask for, of its password against the hash its
+    * account's row holds in the state the unit reads (the one the sign-up stored, the one the recovery stored) and
+    * against the dummy hash, which the core names for an account that is disabled. The core finds each by its
+    * material; a unit that asks for another ends `DerivationRequired`. */
+  private lazy val hashed: Derived = DerivedBefore.imperative(FastPasswordHasher, Vector(ImperativePassword, RecoveredPassword), Vector.empty)
+  private lazy val checked: Derived = DerivedBefore.imperative(FastPasswordHasher, Vector.empty,
+    Vector(hashed.hashed(ImperativePassword), hashed.hashed(RecoveredPassword), Password.dummyHash).map(ImperativePassword -> _))
+  /** Before the first unit of a case: the check of the declared users' password (`Synthetic.verified`, and the hash it
+    * is made against) and everything above. Forced first inside a unit, each would be derived there. */
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    Synthetic.verified
+    ChangedHash
+    hashed
+    checked
+    ()
+  }
   private val TotpSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
   private val keyDirectory = Files.createTempDirectory("clickhouse-account-race-")
   private lazy val settings: ImperativeSettings = {
@@ -78,12 +101,13 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
     assertEquals(outcome.left.map(StorageFailure.classOf), Left(Some(StorageFailureClass.ConflictWithWriter)), "the unit that commits second fails conflict-with-writer")
   private def kinds(db: TestDatabase, kind: String): Vector[String] = state(db).collect { case (`kind`, key, _) => key }
 
-  private def core(store: AccountStore, declared: DeclaredDirectory, at: Clock): ImperativeAccounts =
-    store.imperative(Some(settings), declared, () => store.directory(Some(settings), declared), FastPasswordHasher, at, new LifecycleRecord)
+  /** The imperative core in a unit of work, with the derivations made before it for its operation. */
+  private def core(store: AccountStore, declared: DeclaredDirectory, derived: Derived, at: Clock): ImperativeAccounts =
+    store.imperative(Some(settings), declared, () => store.directory(Some(settings), declared), derived, at, new LifecycleRecord)
   private def signup(storage: ClickHouseAccountStorage, declared: DeclaredDirectory, name: String)(gate: Held): IO[AccountOutcome[SignupResult]] =
     storage.transaction { store =>
       gate.pass()
-      core(store, declared, clock).signup(name, s"$name@example.test", NewCredentials(ImperativePassword, TotpSecret, code(At), false), None)
+      core(store, declared, hashed, clock).signup(name, s"$name@example.test", NewCredentials(ImperativePassword, TotpSecret, code(At), false), None)
     }
   private def signedIn[A](outcome: AccountOutcome[A]): SignedIn = outcome match {
     case Completed(SignupResult.Active(result)) => result
@@ -202,7 +226,7 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
       val (lost, issued) = overtaken(
         gate => other.transaction { store => gate.pass(); store.installDeclared(DeclaredDirectory(withBob, Set.empty), withBob) },
         one.transaction(_.installDeclared(DeclaredDirectory(withCarol, Set.empty), withCarol)) *>
-          one.transaction(_.loginReplacing(withCarol, "carol", Synthetic.Secret, None).session).flatMap(session =>
+          one.transaction(_.loginReplacing(withCarol, "carol", Synthetic.Secret, Synthetic.verified, None).session).flatMap(session =>
             one.transaction(store => (session, store.issue(withCarol, session.credential, "Carol client")))))
       conflict(lost)
       val (session, token) = issued
@@ -221,11 +245,11 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
     def changed: Vector[AccountUser] = boundary match {
       case "removed" => Synthetic.users.filterNot(_.id == "alice")
       case "disabled" => Synthetic.users.map(user => if (user.id == "alice") user.copy(enabled = false) else user)
-      case _ => Synthetic.users.map(user => if (user.id == "alice") user.copy(passwordHash = Some(FastPasswordHasher.hash("synthetic changed password".toCharArray))) else user)
+      case _ => Synthetic.users.map(user => if (user.id == "alice") user.copy(passwordHash = Some(ChangedHash)) else user)
     }
     def signIn(storage: ClickHouseAccountStorage)(gate: Held): IO[AccountSession] = storage.transaction { store =>
       gate.pass()
-      store.loginReplacing(Synthetic.users, "alice", Synthetic.Secret, None).session
+      store.loginReplacing(Synthetic.users, "alice", Synthetic.Secret, Synthetic.verified, None).session
     }
     def reconcile(storage: ClickHouseAccountStorage, users: Vector[AccountUser])(gate: Held): IO[Unit] = storage.transaction { store =>
       gate.pass()
@@ -265,16 +289,16 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
   private final case class Ending(what: String, password: String, end: (AccountStore, DeclaredDirectory, AccountCredential) => AccountOutcome[Any], kept: Int)
   private val later = Clock.fixed(At.plusSeconds(2 * Totp.StepSeconds), ZoneOffset.UTC)
   private val endings = Vector(
-    Ending("an administrator disables the user", ImperativePassword, (store, declared, root) => core(store, declared, clock).setEnabled(root, "ivy", false), kept = 0),
+    Ending("an administrator disables the user", ImperativePassword, (store, declared, root) => core(store, declared, Derived.none, clock).setEnabled(root, "ivy", false), kept = 0),
     // A recovery ends every session of the user and opens one of its own, under the new password.
     Ending("a recovery ends the user's sessions", ImperativePassword,
-      (store, declared, _) => core(store, declared, later).recover("ivy", code(later.instant()), "synthetic recovered password", None), kept = 1))
+      (store, declared, _) => core(store, declared, hashed, later).recover("ivy", code(later.instant()), RecoveredPassword, None), kept = 1))
   endings.foreach { ending =>
     val root = Synthetic.user("root")
     val declared = DeclaredDirectory(Vector(root), Set("root"))
     def login(storage: ClickHouseAccountStorage)(gate: Held): IO[AccountOutcome[SignedIn]] = storage.transaction { store =>
       gate.pass()
-      core(store, declared, clock).login("ivy", ending.password, None, None) match {
+      core(store, declared, checked, clock).login("ivy", ending.password, None, None) match {
         case LoginDecision.Imperative(outcome) => outcome
         case LoginDecision.NotImperative => fail("the login was not handled as imperative")
       }
@@ -287,7 +311,7 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
     def prepared(storage: ClickHouseAccountStorage): AccountCredential = {
       storage.transaction(_.installDeclared(declared, declared.users)).unsafeRunSync()
       signedIn(signup(storage, declared, "ivy")(unheld).unsafeRunSync())
-      storage.transaction(store => store.loginReplacing(store.directory(Some(settings), declared), "root", Synthetic.Secret, None).session.credential).unsafeRunSync()
+      storage.transaction(store => store.loginReplacing(store.directory(Some(settings), declared), "root", Synthetic.Secret, Synthetic.verified, None).session.credential).unsafeRunSync()
     }
     def sessionsOfIvy(engine: ClickHouseEngine): Vector[String] =
       engine.read(view => new AccountRows(new UnitRows(view, None)).ownerSessions("ivy").map(_.digest)).unsafeRunSync()

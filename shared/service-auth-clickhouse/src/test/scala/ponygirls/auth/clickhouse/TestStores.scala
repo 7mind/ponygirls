@@ -3,7 +3,7 @@ package ponygirls.auth.clickhouse
 import cats.effect.unsafe.implicits.global
 import java.time.Clock
 import java.util.concurrent.LinkedBlockingQueue
-import ponygirls.auth.{AccountOrigin, AccountUser, DeclaredDirectory, Password}
+import ponygirls.auth.{AccountOrigin, AccountUser, DeclaredDirectory, Derived, DerivedBefore, Password}
 import ponygirls.clickhouse.{ClickHouseEngine, Engines, OwnedServer, TestDatabase, UnitLimits, WriteView}
 import scala.concurrent.{Await, ExecutionContext}
 import scala.concurrent.duration.Duration
@@ -62,6 +62,12 @@ object Synthetic {
   val Secret = "synthetic-clickhouse-password-not-a-secret"
   /** A declared sign-in is verified with PBKDF2 at its full cost, whatever the store: derived once for the suites. */
   lazy val Hash: String = Password.hash(Secret.toCharArray)
+  /** The check of `Secret` against `Hash`, which the declared sign-in of one of these users asks for: made once for the
+    * suites, and never in a unit of work (owner decision Q266: nothing is derived while a unit is open). A suite that
+    * signs one of them in forces it before its first case (`beforeAll`), and `Hash` with it: either of them forced
+    * first inside a unit would be derived there. The sign-in finds the result by its material, or ends
+    * `DerivationRequired`. */
+  lazy val verified: Derived = DerivedBefore.signIn(Secret, Hash)
   def user(id: String): AccountUser = AccountUser(id, "human", id, Some(id), Some(Hash), true, AccountOrigin.Declarative)
   lazy val users: Vector[AccountUser] = Vector(user("alice"), user("bob"))
   lazy val declared: DeclaredDirectory = DeclaredDirectory(users, Set.empty)

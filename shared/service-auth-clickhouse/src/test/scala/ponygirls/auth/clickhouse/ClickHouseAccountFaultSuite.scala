@@ -15,9 +15,17 @@ import scala.concurrent.duration.*
   * for accounts: an unknown outcome is told as one, a sign-in is whole or absent, and "no such row" is believed only
   * from the server. */
 final class ClickHouseAccountFaultSuite extends munit.FunSuite {
-  import Synthetic.{declared, head, state, users}
+  import Synthetic.{declared, head, state, users, verified}
 
   private val clock = Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC)
+  /** The check of the synthetic password, and the hash it is made against, before the first unit of work of a case:
+    * nothing is derived while a unit is open (owner decision Q266). A sign-in of these cases is one unit, the one that
+    * decides, so that the fault a case arms meets that unit. */
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    verified
+    ()
+  }
   private val policy = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
   /** An engine whose statements travel through a proxy before the owned server. */
   private def proxied[A](units: UnitLimits)(body: (TestDatabase, ClickHouseEngine, FaultProxy) => A): A = TestStores.database { db =>
@@ -85,7 +93,7 @@ final class ClickHouseAccountFaultSuite extends munit.FunSuite {
       storage.transaction(_.installDeclared(declared, users)).unsafeRunSync()
       val killed = new CountDownLatch(1)
       proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { db.server.kill(); killed.countDown() }))
-      val pending = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, None).session).attempt.start.unsafeRunSync()
+      val pending = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, verified, None).session).attempt.start.unsafeRunSync()
       Engines.await(killed)
       db.server.start()
       val session = pending.joinWithNever.unsafeRunSync().fold(failure => fail(s"the sign-in that landed was reported $failure"), identity)
@@ -105,7 +113,7 @@ final class ClickHouseAccountFaultSuite extends munit.FunSuite {
       // The first attempt reaches the server without its last bytes; the repeat waits in the proxy until the server is dead.
       proxy.arm(FaultProxy.commit, Fault.Hold(held))
       proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate))
-      val pending = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, None).session).attempt.start.unsafeRunSync()
+      val pending = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, verified, None).session).attempt.start.unsafeRunSync()
       Engines.await(held.arrived)
       Engines.await(parked)
       db.server.kill()
@@ -117,7 +125,7 @@ final class ClickHouseAccountFaultSuite extends munit.FunSuite {
       assertEquals(absent.left.map { case failure: ClickHouseFailure => (failure.code, StorageFailure.classOf(failure)); case other => (other.toString, None) },
         Left(("store-unavailable", None)))
       assertEquals(sessionRows(db), (0, 0, 0))
-      val session = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, None).session).unsafeRunSync()
+      val session = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, verified, None).session).unsafeRunSync()
       assertEquals((sessionRows(db), storage.read(_.browser(users, session.secret)).unsafeRunSync()), ((1, 1, 1), Some(session.credential)))
     }
   }
@@ -126,7 +134,7 @@ final class ClickHouseAccountFaultSuite extends munit.FunSuite {
     proxied(Engines.Units) { (db, engine, proxy) =>
       val storage = TestStores.storage(engine, clock)
       storage.transaction(_.installDeclared(declared, users)).unsafeRunSync()
-      val session = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, None).session).unsafeRunSync()
+      val session = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, verified, None).session).unsafeRunSync()
       val issued = storage.transaction(_.issue(users, session.credential, "Synthetic client")).unsafeRunSync()
       def reads(key: String)(call: WireCall): Boolean = FaultProxy.pointRead(call) && call.parameter("param_key").contains(key)
       def unavailable(outcome: Either[Throwable, Any]): Unit =
@@ -161,7 +169,7 @@ final class ClickHouseAccountFaultSuite extends munit.FunSuite {
       def unavailable(outcome: Either[Throwable, Any]): Unit =
         assertEquals(outcome.left.map { case failure: ClickHouseFailure => (failure.code, StorageFailure.classOf(failure)); case other => (other.toString, None) },
           Left(("store-unavailable", None)))
-      def signIn() = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, None).session).attempt.unsafeRunSync()
+      def signIn() = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, verified, None).session).attempt.unsafeRunSync()
       db.server.kill()
       val down = try Vector(storage.read(_.tokens("alice")).attempt.unsafeRunSync(), signIn()) finally db.server.start()
       down.foreach(unavailable)
