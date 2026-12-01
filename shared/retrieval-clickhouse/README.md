@@ -108,9 +108,21 @@ The port leaves the lexical query language and ranking to the store (owner decis
 the kind, the keys' beginning, the key of an account, and two ClickHouse expressions over a row's columns (`enabled`:
 1, 0 or `NULL` for "the service's default"; `epoch`). Its Scaladoc is the contract. The index reads those rows in its
 own statements, through the engine's entry point, at the snapshot of the unit that asks; it keeps the accounts' keys
-with a source and with a publication. A missing row is an account that made no choice. `ClickHouseSearchSuite` runs
-account control over rows that keep choice and epoch in typed columns and over rows that keep choice, override and
-epoch in a JSON body.
+with a source and with a publication. A missing row is an account that made no choice.
+
+The account adapter of `shared/service-auth-clickhouse` publishes these values for its own rows
+(`ponygirls.auth.clickhouse.IndexingPreferenceLayout`: choice and override in `s1` and `s2`, the epoch in `n1`, the key
+the SHA-256 of the account's id), and a service that wires both passes them as they are:
+
+```scala
+PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Haystack), IndexingPreferenceLayout.key,
+  IndexingPreferenceLayout.Enabled, IndexingPreferenceLayout.Epoch, policy.defaultEnabled)
+```
+
+This module's main code depends on neither that adapter nor the account library. `ClickHouseAccountLayoutSuite` runs
+the index over rows written through that adapter with that layout; `ClickHouseSearchSuite` runs account control over
+two stand-ins, rows that keep choice and epoch in typed columns and rows that keep choice, override and epoch in a
+JSON body.
 
 ## Failures
 
@@ -218,6 +230,9 @@ they fail without its environment.
   another's.
 - **The search rules** (`ClickHouseSearchSuite`): `words-v1` and the ranking of a corpus held against the in-memory
   index query by query (hits, totals, `pending`, scores); account control over preference rows of both shapes.
+- **The account adapter's rows** (`ClickHouseAccountLayoutSuite`, one case, the only one that knows that adapter): an
+  account that opted out is not found and is found again once it opts in, at the snapshot of the unit that asks and
+  inside one unit; its job is due and its claim fenced by the same rows.
 
 Wall time of the contract suites on ClickHouse (the forked test JVM's own figures; the owned server on disk):
 
