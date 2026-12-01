@@ -167,6 +167,27 @@ final class ClickHouseItemsTest extends ContractSuite {
     }
   }
 
+  test("a store of layout 1, whose items have no weight rows, is refused at migrate as a configuration fault, and nothing is written to it: its reads of many items would each answer unavailable") {
+    one { (store, wire) =>
+      val repository = new ClickHouseItemRepository(store.engine, None, None, ClickHouseItemRepository.PageBytes)
+      for {
+        // As the storage wrote a store before an item's row had its weight beside it: the layout's number 1, and an
+        // item's row alone.
+        _ <- repository.commit(op("p:early", 0, doc()), Alice, Now)
+        _ <- store.engine.write { view =>
+          view.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, "1", Columns.empty))
+          view.delete(HaystackKinds.Weight, "p:early")
+        }
+        _ <- expectFault(repository.allCurrent(), "unavailable")
+        before <- IO(wire.counts(2))
+        _ <- expectFault(store.open(Policy, None, IndexingPolicy.defaults).migrate(Activity), "config")
+        bound <- store.engine.read(_.get(HaystackKinds.Store, HaystackKinds.ActivityKey))
+        after <- IO(wire.counts(2))
+        _ = assertEquals((bound, after - before), (None, 0))
+      } yield ()
+    }
+  }
+
   test("of two processes that migrate an empty store at once, one takes effect and the other fails conflict-with-writer; made again it finds the work done and writes nothing") {
     two { case ((first, _), (second, wire)) =>
       for {
