@@ -172,8 +172,9 @@ def onProvisioned(suite: String): Boolean = suite.contains("Provisioned")
 lazy val BothStoresSuites = config("bothStoresSuites").extend(Test)
 def onBothStores(suite: String): Boolean = suite.contains("BothStores")
 def onClickHouse(suite: String): Boolean = suite.contains("ClickHouse") && !onProvisioned(suite) && !onBothStores(suite)
-// The ClickHouse storage composes the engine and the two shared adapters; its suites take the engine's owned-server fixtures by a test-to-test dependency.
-lazy val haystackServer = project.in(file("haystack/server")).dependsOn(haystackContracts, serviceRuntime, serviceAuth, losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse).configs(ClickHouseSuites, ProvisionedSuites, BothStoresSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(ProvisionedSuites)(Defaults.testTasks) ++ inConfig(BothStoresSuites)(Defaults.testTasks)).settings(
+// The ClickHouse storage composes the engine and the two shared adapters; its suites take the engine's owned-server fixtures by a test-to-test dependency,
+// and the corpus of account rows that the migration's suites carry from the account library's test sources (AccountTransferSupport) the same way.
+lazy val haystackServer = project.in(file("haystack/server")).dependsOn(haystackContracts, serviceRuntime, serviceAuth % "compile->compile;test->test", losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse).configs(ClickHouseSuites, ProvisionedSuites, BothStoresSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(ProvisionedSuites)(Defaults.testTasks) ++ inConfig(BothStoresSuites)(Defaults.testTasks)).settings(
   Test / testOptions += Tests.Filter(suite => !onClickHouse(suite) && !onProvisioned(suite) && !onBothStores(suite)),
   ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
   ProvisionedSuites / testOptions := Seq(Tests.Filter(onProvisioned)),

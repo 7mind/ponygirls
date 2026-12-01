@@ -1,0 +1,160 @@
+package ponygirls.auth
+
+import cats.effect.unsafe.implicits.global
+import java.nio.file.{Files, Path}
+import java.time.{Clock, Duration, Instant, ZoneId, ZoneOffset}
+
+/** What the cases of an account migration share, for this module's suites and for a service's (sbt `test->test`): a
+  * corpus of account rows written through the storage port, and every answer of the port about it that two stores
+  * holding the same rows give alike. Synthetic names, passwords and keys only. */
+object AccountTransferSupport {
+  /** Every call of the sign-in path that the corpus and the answers make, in this one place: a declared sign-in, the
+    * imperative core of a transaction, the check of a browser session and of a bearer token, and a code of a second
+    * factor. A change of those signatures is a change here. */
+  object Ports {
+    def signIn(store: AccountStore, users: Vector[AccountUser], login: String, password: String): AccountSession = store.loginReplacing(users, login, password, None).session
+    def imperative(store: AccountStore, settings: ImperativeSettings, declared: DeclaredDirectory, clock: Clock): ImperativeAccounts =
+      store.imperative(Some(settings), declared, () => store.directory(Some(settings), declared), FastPasswordHasher, clock, new LifecycleRecord)
+    def browser(reads: AccountReads, users: Vector[AccountUser], secret: String): Option[AccountCredential] = reads.browser(users, secret)
+    def bearer(reads: AccountReads, users: Vector[AccountUser], secret: String): Option[AccountCredential] = reads.bearer(users, secret)
+    def code(secret: String, at: Instant): String = Totp.code(Totp.decodeSecret(secret).get, Totp.stepAt(at))
+  }
+
+  final class MovableClock(var now: Instant) extends Clock {
+    def getZone: ZoneId = ZoneOffset.UTC
+    override def withZone(zone: ZoneId): Clock = this
+    def instant(): Instant = now
+    def advance(seconds: Long): Unit = now = now.plusSeconds(seconds)
+  }
+  val Start: Instant = Instant.parse("2026-01-01T00:00:00Z")
+  val Password = "synthetic transfer password"
+  private val Wrong = "synthetic wrong password"
+  private val SecondFactor = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+  val Policy: IndexingPolicy = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
+  /** The names of two answers a case looks into: the accounts listed while a counter locks one, and a minute later. */
+  val LockedListing = "accounts listed while the password counter locks"
+  val OpenListing = "accounts listed a minute on"
+  /** A declared sign-in is verified with PBKDF2 at its full cost on every store: derived once. */
+  private lazy val Hash: String = ponygirls.auth.Password.hash(Password.toCharArray)
+  private def human(id: String): AccountUser = AccountUser(id, "human", id.capitalize, Some(id), Some(Hash), true, AccountOrigin.Declarative)
+  private val Agent = AccountUser("bot", "agent", "Bot", None, None, true, AccountOrigin.Declarative)
+
+  /** What a corpus was written with and what it gave out: the configuration two stores are asked under, the secrets of
+    * the sessions and the tokens by a name of the case, the code of the pending invitation, and when the corpus ended. */
+  final class Corpus(val users: Vector[AccountUser], val declared: DeclaredDirectory, val settings: ImperativeSettings, val sessions: Map[String, String],
+    val tokens: Map[String, String], val invitation: String, val ended: Instant) {
+    override def toString: String = "Corpus(<redacted>)"
+  }
+  /** The key file of the second factors: both stores of a case open the sealed secrets with it. */
+  def vault(directory: Path): TotpVault = {
+    val file = directory.resolve("totp.key")
+    if (!Files.exists(file)) Files.writeString(file, Secrets.generate())
+    TotpVault.load(file, "transfer")
+  }
+
+  /** The corpus, through the port alone: declared users of whom one is removed again (a tombstone, and her session
+    * gone), sessions of which one is signed out, issued tokens of which one is revoked, imperative accounts active
+    * (with a second factor that is required, failures on its counter and a password counter beyond its lock), disabled
+    * and pending, a pending invitation, and preferences changed more than once. */
+  def corpus(storage: AccountStorage, vault: TotpVault): Corpus = {
+    val clock = new MovableClock(Start)
+    def unit[A](work: AccountStore => A): A = { clock.advance(1); storage.transaction(work).unsafeRunSync() }
+    val first = Vector(human("alice"), human("carol"), Agent)
+    val users = Vector(human("alice"), Agent)
+    val declared = DeclaredDirectory(users, Set("alice"))
+    val settings = ImperativeSettings("transfer", signup = true, requireApproval = false, enrollment = true, maxUsers = 10, enrollmentTtl = Duration.ofDays(1), issuer = "Transfer",
+      reservedUsernames = Set.empty, vault = vault)
+    def completed[A](outcome: AccountOutcome[A]): A = outcome match {
+      case AccountOutcome.Completed(value) => value
+      case AccountOutcome.Rejected(reason, _) => throw new AssertionError("the corpus was refused: " + reason)
+    }
+    def credentials: NewCredentials = NewCredentials(Password, SecondFactor, Ports.code(SecondFactor, clock.now), requireTotp = true)
+    unit(_.installDeclared(DeclaredDirectory(first, Set("alice")), first))
+    val carol = unit(Ports.signIn(_, first, "carol", Password))
+    val signedOut = unit(Ports.signIn(_, first, "alice", Password))
+    val alice = unit(Ports.signIn(_, first, "alice", Password))
+    val kept = unit(_.issue(first, alice.credential, "kept"))
+    val revoked = unit(_.issue(first, alice.credential, "revoked"))
+    unit(_.revoke(first, alice.credential, revoked.token.id))
+    unit(_.logout(first, signedOut.secret))
+    unit(_.installDeclared(declared, users))
+    val ivan = completed(unit(store => Ports.imperative(store, settings, declared, clock).signup("ivan", "ivan@example.test", credentials, None))) match {
+      case SignupResult.Active(signedIn) => signedIn.session
+      case SignupResult.Pending => throw new AssertionError("the corpus's account was not activated")
+    }
+    clock.advance(60)
+    completed(unit(store => Ports.imperative(store, settings, declared, clock).signup("dora", "dora@example.test", credentials, None)))
+    completed(unit(store => Ports.imperative(store, settings, declared, clock).setEnabled(alice.credential, "dora", false)))
+    clock.advance(60)
+    completed(unit(store => Ports.imperative(store, settings.copy(requireApproval = true), declared, clock).signup("petra", "petra@example.test", credentials, None)))
+    val invitation = completed(unit(store => Ports.imperative(store, settings, declared, clock).issueInvitation(alice.credential, "newbie"))).code
+    // Failures that stay on the counters: two wrong codes after the right password, then wrong passwords up to the lock.
+    (1 to 2).foreach(_ => unit(store => Ports.imperative(store, settings, declared, clock).login("ivan", Password, Some("000000"), None)))
+    (1 to 10).foreach(_ => unit(store => Ports.imperative(store, settings, declared, clock).login("ivan", Wrong, None, None)))
+    unit { store =>
+      val preferences = store.indexing(IndexingService.Haystack, Policy)
+      preferences.setChoice("alice", IndexingChoice.Disable)
+      preferences.setChoice("alice", IndexingChoice.Enable)
+      preferences.setChoice("alice", IndexingChoice.Disable)
+      preferences.setOverride("ivan", IndexingChoice.Disable)
+      preferences.setChoice("bot", IndexingChoice.Enable)
+    }
+    new Corpus(users, declared, settings, Map("alice" -> alice.secret, "signed out" -> signedOut.secret, "carol" -> carol.secret, "ivan" -> ivan.secret),
+      Map("kept" -> kept.secret, "revoked" -> revoked.secret), invitation, clock.now)
+  }
+
+  private def told[A](outcome: AccountOutcome[A]): Either[String, A] = outcome match {
+    case AccountOutcome.Completed(value) => Right(value)
+    case AccountOutcome.Rejected(reason, locked) => Left(reason.toString + locked.fold("")(" locked " + _))
+  }
+  /** Every answer of the account port about the corpus, each under a name: what a store that holds the corpus's rows
+    * answers, whichever store it is. The answers that write (a sign-in) are asked last, and of each store once: the
+    * two stores of a case are asked the same, at the same instants of a clock of their own. */
+  def answers(storage: AccountStorage, corpus: Corpus): Vector[(String, Any)] = {
+    val clock = new MovableClock(corpus.ended.plusSeconds(30))
+    def read[A](work: AccountReads => A): A = storage.read(work).unsafeRunSync()
+    def unit[A](work: AccountStore => A): A = storage.transaction(work).unsafeRunSync()
+    def core(store: AccountStore): ImperativeAccounts = Ports.imperative(store, corpus.settings, corpus.declared, clock)
+    val directory = read(_.directory(Some(corpus.settings), corpus.declared))
+    val admin = read(Ports.browser(_, directory, corpus.sessions("alice"))).getOrElse(throw new AssertionError("the corpus's administrator has no session on this store"))
+    // Read before the units that use it: a unit of work is not opened inside another.
+    val member = read(Ports.browser(_, directory, corpus.sessions("ivan"))).getOrElse(throw new AssertionError("the corpus's imperative account has no session on this store"))
+    /** The accounts as an administrator lists them at the clock's instant: every stored value of an imperative row
+      * that the port shows, and whether its counters lock it now. */
+    def listed(): Any = told(unit(store => core(store).listUsers(admin)))
+    val reads = Vector[(String, Any)](
+      "directory" -> directory.sortBy(_.id),
+      "active imperative users" -> read(_.activeImperativeUsers()),
+      "administrators" -> Vector("alice", "bot", "carol", "ivan", "dora", "petra", "nobody").map(id => id -> read(_.administrator(Some(corpus.settings), corpus.declared, id))),
+      "sessions" -> corpus.sessions.toVector.sortBy(_._1).map((name, secret) => name -> read(Ports.browser(_, directory, secret))),
+      "tokens as bearers" -> corpus.tokens.toVector.sortBy(_._1).map((name, secret) => name -> read(Ports.bearer(_, directory, secret))),
+      "sessions are no bearers" -> read(Ports.bearer(_, directory, corpus.sessions("alice"))),
+      "tokens listed" -> Vector("alice", "ivan", "carol").map(owner => owner -> read(_.tokens(owner))),
+      "preferences" -> unit(store => Vector("alice", "ivan", "bot", "carol", "nobody").map(owner => owner -> store.indexing(IndexingService.Haystack, Policy).get(owner))),
+      LockedListing -> listed(),
+      "enrollments listed" -> told(unit(store => core(store).listEnrollments(admin))),
+      "the invitation" -> told(unit(store => core(store).inspectEnrollment(corpus.invitation))),
+      "a profile" -> told(unit(store => core(store).profile(member))).map(profile => (profile.user, profile.admin, profile.imperative)))
+    // Ten failures lock the password for a minute from the last of them: the lock is there thirty seconds after the
+    // corpus ended and gone a minute later, on both stores at the same instants.
+    val refused = "a sign-in while the lock lasts" -> told(unit(store => core(store).login("ivan", Password, None, None) match {
+      case LoginDecision.Imperative(outcome) => outcome
+      case LoginDecision.NotImperative => throw new AssertionError("not an imperative login")
+    })).map(_.user)
+    clock.advance(60)
+    val open = OpenListing -> listed()
+    // The second factor: the sealed secret opens with the key file and a code of now is taken; the same code is not taken twice.
+    def signIn(): Any = told(unit(store => core(store).login("ivan", Password, Some(Ports.code(SecondFactor, clock.now)), None) match {
+      case LoginDecision.Imperative(outcome) => outcome
+      case LoginDecision.NotImperative => throw new AssertionError("not an imperative login")
+    })).map(_.user)
+    val factor = Vector("a sign-in with the second factor" -> signIn(), "the same code again" -> signIn())
+    // The declared directory is the one the store holds: installing it again ends nothing, and a declared sign-in is taken.
+    unit(_.installDeclared(corpus.declared, corpus.users))
+    val declared = Vector[(String, Any)](
+      "the session after the directory is installed again" -> read(Ports.browser(_, directory, corpus.sessions("alice"))),
+      "a declared sign-in" -> unit(Ports.signIn(_, corpus.users, "alice", Password)).credential.userId,
+      "a removed user's sign-in" -> scala.util.Try(unit(Ports.signIn(_, corpus.users, "carol", Password))).failed.toOption.collect { case failure: AccountFailure => failure.code })
+    (reads :+ refused :+ open) ++ factor ++ declared
+  }
+}

@@ -234,13 +234,18 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
   override val munitTimeout = scala.concurrent.duration.Duration(180, "s")
   private val label = from.label + " to " + to.label
   private val small = PieceBounds(3, 20000)
-  private def pair(body: (StoreUnderTest, HaystackStorage & StoreExport, Vector[Written], StoreUnderTest, HaystackStorage & StoreImport & StoreExport) => IO[Unit]): Unit =
+  /** What the corpus wrote: the items' writes and the account rows' secrets. */
+  private final class Corpus(val items: Vector[Written], val accounts: ponygirls.auth.AccountTransferSupport.Corpus)
+  private def pair(body: (StoreUnderTest, HaystackStorage & StoreExport, Corpus, StoreUnderTest, HaystackStorage & StoreImport & StoreExport) => IO[Unit]): Unit =
     run((from.store, to.store).tupled.use { (first, second) => for {
       source <- IO(first.source(policy, profile, indexing))
       _ <- source.migrate(Activity) *> source.initializeProjection
       written <- corpus(source.items)
-      _ <- body(first, source, written, second, second.target(policy, profile, indexing))
+      accounts <- accountCorpus(source)
+      _ <- body(first, source, new Corpus(written, accounts), second, second.target(policy, profile, indexing))
     } yield () })
+  /** Every answer of the two ports about the corpus: the items' and the accounts'. */
+  private def everything(storage: HaystackStorage, written: Corpus): IO[Vector[(String, Any)]] = (answers(storage.items, written.items), accountAnswers(storage, written.accounts)).mapN(_ ++ _)
   private def refusal(result: Either[Throwable, StoreMigration.Summary]): Option[String] = result.left.toOption.map(ponygirls.runtime.StartFailure.unstage(_)._3).collect {
     case StoreMigrationRefused(refusal) => refusal.toString
     case TransferRefused(refusal) => refusal.toString
@@ -251,22 +256,25 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
     pair { (_, source, written, second, target) => for {
       lines <- IO(new ConcurrentLinkedQueue[String])
       summary <- migration(source, target, small, lines).run
-      _ = assertEquals(summary.content.count(StoreMigration.Revisions), written.count(_.answer.isRight).toLong)
-      _ = assertEquals(summary.content.count(StoreMigration.Writes), written.size.toLong)
+      _ = assertEquals(summary.content.count(StoreMigration.Revisions), written.items.count(_.answer.isRight).toLong)
+      _ = assertEquals(summary.content.count(StoreMigration.Writes), written.items.size.toLong)
+      _ = assertEquals(ponygirls.auth.AccountRecord.Kinds.map(summary.content.count), Vector(3L, 2L, 2L, 3L, 1L, 3L))
       _ <- target.importState.map(state => assert(state.isInstanceOf[ImportState.Complete], state))
       // No line of the run holds a value of the store: names of steps and kinds, and numbers.
-      _ = assert(lines.asScala.forall(_.matches("[a-z]+( [a-z]+)*( [a-z]+=[0-9a-z,]+)*")), lines.asScala.toVector)
-      _ = assert(summary.pieces > 8L, summary.pieces)
+      _ = assert(lines.asScala.forall(_.matches("[a-z]+( [a-z]+)*( [a-z-]+=[0-9a-z,]+)*")), lines.asScala.toVector)
+      _ = assert(summary.pieces > 12L, summary.pieces)
       server = second.open(policy, profile, indexing)
       _ <- server.migrate(Activity) *> server.initializeProjection
-      expected <- answers(source.items, written)
-      found <- answers(server.items, written)
+      expected <- everything(source, written)
+      found <- everything(server, written)
       _ = expected.zip(found).foreach((first, second) => assertEquals(second, first))
       _ = assertEquals(found.size, expected.size)
       // The index is rebuilt by the start: every current item is projected, and a lexical query finds what the source's finds.
-      words <- Vector("alpha", "witness", "restored", "percent").traverse(word => (retrieved(source, word), retrieved(server, word)).tupled)
+      words <- Vector("restored", "zed", "tilde", "alpha", "percent").traverse(word => (retrieved(source, word), retrieved(server, word)).tupled)
       _ = words.foreach((first, second) => assertEquals(second, first))
-      _ = assert(words.forall(_._1.nonEmpty), words)
+      // The preferences came along: the account that chose not to be indexed (the corpus's `alice`) vetoes the
+      // items she wrote on the target as on the source, and the others' are found.
+      _ = assertEquals(words.map(_._2.nonEmpty), Vector(true, true, true, false, false), words)
       // A second run finds a completed target and does nothing.
       again <- migration(source, target, small, lines).run.attempt
       _ = assertEquals(refusal(again), Some("TargetComplete"))
@@ -286,7 +294,7 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
           case ImportState.Unfinished(_, progress) =>
             second.open(policy, profile, indexing).migrate(Activity).attempt.flatMap { refused =>
               assertEquals(refused, Left(Fault("config", StoreImport.UnfinishedText)))
-              if (sequence > 60L) IO.raiseError(new AssertionError("the runs do not end")) else onward(sequence + 1, died :+ progress.sequence)
+              if (sequence > 80L) IO.raiseError(new AssertionError("the runs do not end")) else onward(sequence + 1, died :+ progress.sequence)
             }
           case other => IO.raiseError(new AssertionError(other))
         }
@@ -301,12 +309,12 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
         _ = assertEquals(pieces, (1L to pieces.size.toLong).toVector)
         _ = assertEquals(died, pieces)
         _ = assertEquals(seen.count(_ == StoreMigration.Step.Begun), 1)
-        _ = assert(pieces.size > 8, pieces)
+        _ = assert(pieces.size > 12, pieces)
         _ <- target.importState.map(state => assert(state.isInstanceOf[ImportState.Complete], state))
         server = second.open(policy, profile, indexing)
         _ <- server.migrate(Activity) *> server.initializeProjection
-        expected <- answers(source.items, written)
-        found <- answers(server.items, written)
+        expected <- everything(source, written)
+        found <- everything(server, written)
         _ = expected.zip(found).foreach((first, second) => assertEquals(second, first))
       } yield ()
     } }

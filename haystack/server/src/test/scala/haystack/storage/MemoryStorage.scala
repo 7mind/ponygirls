@@ -3,7 +3,7 @@ package haystack.storage
 import cats.effect.IO
 import haystack.domain.{Fault, QualifiedId}
 import haystack.retrieval.ProjectionPolicy
-import ponygirls.auth.{AccountStorage, IdentityHistory, IndexingPolicy, IndexingService, MemoryAccountStorage}
+import ponygirls.auth.{AccountRecord, AccountStorage, IdentityHistory, IndexingPolicy, IndexingService, MemoryAccountStorage}
 import ponygirls.retrieval.{CandidatePolicy, IndexingAllowance, MemoryRetrieval, RetrievalProfile, RetrievalStore}
 import java.time.{Clock, Instant}
 
@@ -70,11 +70,13 @@ final class MemoryStorage(state: MemoryState, policy: ProjectionPolicy, profile:
   def exporting[A](bounds: PieceBounds)(work: ExportView => IO[A]): IO[A] = IO {
     val activity = state.bound.getOrElse(throw TransferRefused(TransferRefusal.SourceNotCurrent))
     val frozen = state.items.frozen
+    val accountRows = state.accounts.exported(IndexingService.Haystack)
     new ExportView {
       val origin: String = state.origin
       val activityProject: String = activity
       def revisions(after: Option[String]): IO[ExportPiece[RevisionSnapshot]] = IO(frozen.revisions(after, bounds))
       def writes(after: Option[String]): IO[ExportPiece[RecordedWrite]] = IO(frozen.writes(after, bounds))
+      def accounts(after: Option[String]): IO[ExportPiece[AccountRecord]] = IO { val piece = accountRows.records(after, bounds.records); ExportPiece(piece.records, piece.next) }
     }
   }.flatMap(work)
 
@@ -82,16 +84,18 @@ final class MemoryStorage(state: MemoryState, policy: ProjectionPolicy, profile:
   def importState: IO[ImportState] = IO(state.synchronized {
     state.items.imported match {
       case Some((source, progress, complete)) => if (complete) ImportState.Complete(source) else ImportState.Unfinished(source, progress)
-      case None => if (state.bound.isEmpty && state.items.untouched) ImportState.Empty else ImportState.Occupied
+      case None => if (state.bound.isEmpty && state.items.untouched && state.accounts.holdsNothing) ImportState.Empty else ImportState.Occupied
     }
   })
   def beginImport(activityProjectId: String, source: ImportSource, resume: String): IO[Unit] = IO(state.synchronized {
     QualifiedId.encodeComponent(activityProjectId)
-    if (state.bound.nonEmpty) throw TransferRefused(TransferRefusal.TargetOccupied)
+    if (state.bound.nonEmpty || !state.accounts.holdsNothing) throw TransferRefused(TransferRefusal.TargetOccupied)
     state.items.beginImport(source, resume)
     state.bind(activityProjectId)
   })
   def importRevisions(sequence: Long, records: Vector[RevisionSnapshot], resume: String): IO[Unit] = IO(state.items.restore(sequence, records, resume))
   def importWrites(sequence: Long, records: Vector[RecordedWrite], resume: String): IO[Unit] = IO(state.items.restoreWrites(sequence, records, resume))
+  def importAccounts(sequence: Long, records: Vector[AccountRecord], resume: String): IO[Unit] =
+    IO(state.items.restoreBeside(sequence, resume)(TransferRefused.accounts(state.accounts.imported(records))))
   def completeImport(sequence: Long): IO[Unit] = IO(state.items.completeImport(sequence))
 }

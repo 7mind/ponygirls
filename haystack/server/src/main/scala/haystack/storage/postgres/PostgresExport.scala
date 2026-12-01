@@ -8,6 +8,7 @@ import io.circe.Json
 import io.circe.parser.parse
 import java.sql.{Connection, SQLException}
 import java.time.Instant
+import ponygirls.auth.{AccountExportSql, AccountRecord, IndexingService}
 import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
 
 /** What a migration carries of a PostgreSQL store, read on the connection of one transaction that only reads, at one
@@ -17,7 +18,8 @@ import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
   * '''Statements.''' A piece is a fixed number of statements, each a range of a primary key with a limit, in that
   * key's own order (the database's collation: the order the key's index has), whatever the store holds: the revisions
   * after a position with their items' rows, cut by the weight of their texts; the items' keys of the same range; the
-  * recorded writes after a position. No statement reads a table to its end.
+  * recorded writes after a position; the rows of one account table after a position. No statement reads a table to
+  * its end.
   *
   * '''What it refuses.''' The rows are judged as the repository's readers judge them, and beyond: a text outside the
   * write envelope is `SourceUnreadable`; a revision without its item, an item without its revisions, revisions that
@@ -29,6 +31,11 @@ private[postgres] final class PostgresExport(c: Connection, bounds: PieceBounds,
 
   def revisions(after: Option[String]): IO[ExportPiece[RevisionSnapshot]] = IO.blocking(c.synchronized(guarded(revisionPiece(after.map(position(_, 4))))))
   def writes(after: Option[String]): IO[ExportPiece[RecordedWrite]] = IO.blocking(c.synchronized(guarded(writePiece(after.map(position(_, 3))))))
+  /** The shared account tables on the same connection, by the account library's own statements (`AccountExportSql`). */
+  def accounts(after: Option[String]): IO[ExportPiece[AccountRecord]] = IO.blocking(c.synchronized(guarded {
+    val piece = AccountExportSql.on(c, IndexingService.Haystack).records(after, bounds.records)
+    ExportPiece(piece.records, piece.next)
+  }))
 
   private def revisionPiece(after: Option[Vector[Json]]): ExportPiece[RevisionSnapshot] = {
     // The position: the key and the number of the last revision given, and whether it was its item's current one.
@@ -107,8 +114,8 @@ private[postgres] object PostgresExport {
 
   /** `work` over an export of the database, inside one transaction of it: the transaction's first statement makes it
     * one that only reads at one snapshot; the layout is then checked (the migrations of this binary, all of them and
-    * no other: `SourceNotCurrent` otherwise, and nothing is changed), and the store's identity and activity project
-    * are read. The effects of `work` run to their end before the transaction does. */
+    * no other, and the account tables at the account library's versions: `SourceNotCurrent` otherwise, and nothing is
+    * changed), and the store's identity and activity project are read. The effects of `work` run to their end before the transaction does. */
   def open[A](database: JdbcDatabase, bounds: PieceBounds, outcome: String => Either[Fault, CommitSuccess])(work: ExportView => IO[A]): IO[A] =
     Dispatcher.sequential[IO].use { dispatcher =>
       database.transaction { c =>
@@ -116,7 +123,7 @@ private[postgres] object PostgresExport {
           Sql.update(c, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
           def notCurrent(): Nothing = throw TransferRefused(TransferRefusal.SourceNotCurrent)
           if (!Sql.rows(c, "SELECT to_regclass('schema_migrations') IS NOT NULL AND to_regclass('store_metadata') IS NOT NULL")(_.getBoolean(1)).head) notCurrent()
-          if (Sql.rows(c, "SELECT version FROM schema_migrations")(_.getString(1)).toSet != Migrations.current) notCurrent()
+          if (Sql.rows(c, "SELECT version FROM schema_migrations")(_.getString(1)).toSet != Migrations.current || !AccountExportSql.current(c)) notCurrent()
           val activity = Sql.rows(c, "SELECT activity_project_id FROM store_metadata WHERE id=1")(_.getString(1)).headOption.getOrElse(notCurrent())
           // The store itself: the cluster, the database in it, and the instant its first migration was applied.
           val origin = Sql.rows(c, """SELECT (SELECT system_identifier::text FROM pg_control_system()),(SELECT oid::text FROM pg_database WHERE datname=current_database()),

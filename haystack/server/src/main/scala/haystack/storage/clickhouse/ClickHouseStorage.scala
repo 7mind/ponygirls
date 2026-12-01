@@ -6,7 +6,7 @@ import haystack.retrieval.ProjectionPolicy
 import haystack.storage.{ExportView, HaystackStorage, ImportProgress, ImportSource, ImportState, PieceBounds, RecordedWrite, RevisionSnapshot, StoreExport, StoreImport,
   TransferRefusal, TransferRefused}
 import java.time.Clock
-import ponygirls.auth.{AccountStorage, IdentityHistory, IndexingPolicy, IndexingService}
+import ponygirls.auth.{AccountRecord, AccountStorage, IdentityHistory, IndexingPolicy, IndexingService}
 import ponygirls.auth.clickhouse.{AccountKinds, ClickHouseAccountStorage, ClickHouseAccounts, IndexingPreferenceLayout}
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, KeyRange, ReadView, Row, WriteView}
 import ponygirls.retrieval.{RetrievalProfile, RetrievalStore}
@@ -117,6 +117,11 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
   }
   def importWrites(sequence: Long, records: Vector[RecordedWrite], resume: String): IO[Unit] = piece(sequence, resume) { (view, marker) =>
     items.restoreWrites(view, records)
+    marker
+  }
+  /** The account adapter's import over the unit's view: its rows and the import's row are one block. */
+  def importAccounts(sequence: Long, records: Vector[AccountRecord], resume: String): IO[Unit] = piece(sequence, resume) { (view, marker) =>
+    TransferRefused.accounts(ClickHouseAccounts.imported(view, records))
     marker
   }
   /** The last unit of an import: the layout's row gets its number and the import's row says that it ended, together. */
