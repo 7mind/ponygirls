@@ -12,9 +12,10 @@ import org.http4s.{Header, Method}
 import org.typelevel.ci.CIString
 import scala.concurrent.duration.*
 
-final class HttpSuite extends ChatSuite {
+/** The routes over a chat store on the in-memory store: `store` builds it from the account layer of the routes. */
+abstract class HttpContract(store: blabber.auth.AccountLayer => ChatStore) extends ChatSuite {
   private val SearchMaxUnits = blabber.application.SearchService.MaxQueryUnits
-  private def check(name: String, limits: Limits = Fixtures.limits)(body: Routes => IO[Unit]): Unit = test(name) { run(Routes.create(limits).use(body)) }
+  private def check(name: String, limits: Limits = Fixtures.limits)(body: Routes => IO[Unit]): Unit = test(name) { run(Routes.create(limits, store).use(body)) }
   /** A refusal without a reason: the member is present and null. */
   private def assertFailure(reply: Reply, status: Int, code: String): api.Failure = refusal(reply, status, code, None)
   private def assertRefusal(reply: Reply, status: Int, code: String, reason: FaultReason): api.Failure = refusal(reply, status, code, Some(reason.wire))
@@ -475,3 +476,7 @@ final class HttpSuite extends ChatSuite {
     } yield ()
   }
 }
+
+final class HttpSuite extends HttpContract(Routes.memory)
+/** On the store that reads a pull's answer in one state and writes its acknowledgement later, with others. */
+final class BatchingHttpSuite extends HttpContract(accounts => blabber.support.BatchingPullStore.over(Routes.memory(accounts)))

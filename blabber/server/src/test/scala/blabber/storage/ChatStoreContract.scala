@@ -250,3 +250,4 @@ abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
 
 final class MemoryChatStoreSuite extends ChatStoreContract(MemoryAdapter)
 final class PostgresChatStoreSuite extends ChatStoreContract(PostgresAdapter)
+final class BatchingChatStoreSuite extends ChatStoreContract(BatchingAdapter)
