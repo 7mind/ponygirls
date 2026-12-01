@@ -136,7 +136,8 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
       case LoginDecision.Imperative(AccountOutcome.Rejected(reason,locked)) => LoginOutcome.Rejected(reason,locked)
     }
   /** The legacy request cannot carry a TOTP code, so an account that requires one is refused. `previous` is the
-    * presented session, which an imperative login replaces. `attempt` is used first. */
+    * presented session, which an imperative login replaces. `attempt` is used first. A sign-in that used up its
+    * derivations ends `Auth.DerivationsUsedUp`, which the route answers as it answers a full credential gate. */
   def legacyLogin(attempt: LoginAttempt,r: LoginRequest,previous: Option[String]): LoginOutcome[(LoginResponse,String)] = {
     attempt.use()
     Auth.deriving { derived =>
@@ -178,14 +179,15 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
     * `attempt` first and decides every login but a configured one, for which it calls the configured fallback once. */
   def dispatchedLogin(api: ImperativeAccountApi,attempt: LoginAttempt,access: ImperativeAccess,request: AccountRequest): IO[AccountReply] =
     api.login(attempt,access.settings,access.declared,imperative(access),configuredFallback,request)
-  /** `attempt` is used first. */
+  /** `attempt` is used first. A sign-in that used up its derivations is `unavailable`, which the account route answers
+    * `503` with `Retry-After`, as it answers a full credential gate. */
   def accountLogin(attempt: LoginAttempt,loginName: String,password: String): (AccountUser,String) = {
     attempt.use()
-    Auth.established(Auth.deriving { derived =>
+    Auth.established(try Auth.deriving { derived =>
       db.transaction { c =>
         decide(c,derived,loginName,password,None)(configuredAccountLogin(c,loginName,password))(signedIn => (signedIn.user,signedIn.session.secret))
       }
-    })
+    } catch { case _: Auth.DerivationsUsedUp => throw DomainError("unavailable","the sign-in could not be decided") })
   }
   /** The imperative core on the caller's transaction. It derives nothing there: `derived` holds the password derivations
     * made before the transaction began, and an operation that needs another raises `DerivationRequired`. */
@@ -455,14 +457,18 @@ object Auth {
     * `accountLogin` between theirs. The sign-in of a configured user is not among them: `login` verifies its password
     * itself, inside its transaction. */
   private[chronicle] val derivations: PasswordDerivations = new PasswordDerivations(PasswordHasher.Pbkdf2)
+  /** A sign-in that used up its password derivations (`PasswordDerivations.Maximum`: the hash it is judged against was
+    * replaced under it each time). Nothing of it was written. It is unavailable as a full credential gate is, and each
+    * route answers it as it answers a full gate: `Http.legacyLogin` turns it into that reply, `accountLogin` raises the
+    * `unavailable` its route answers `503` with `Retry-After`. */
+  final class DerivationsUsedUp private[Auth] () extends RuntimeException("a sign-in used up its password derivations") with scala.util.control.NoStackTrace
   /** A sign-in that blocks, in the transactions `unit` runs, with its derivations made between them. One that used up
-    * its derivations (`PasswordDerivations.Maximum`: the material changed under it each time) wrote nothing and is
-    * `unavailable`, as a full credential gate is: `503` on both routes. A failure of a transaction itself passes. */
+    * its derivations wrote nothing and ends [[DerivationsUsedUp]]. A failure of a transaction itself passes. */
   private def deriving[A](unit: Derived => A): A = {
     var ofUnit = false
     try derivations.blocking { derived =>
       try unit(derived) catch { case failure: AccountFailure => ofUnit = true; throw failure }
-    } catch { case AccountFailure("unavailable") if !ofUnit => throw DomainError("unavailable","the sign-in could not be decided") }
+    } catch { case AccountFailure("unavailable") if !ofUnit => throw new DerivationsUsedUp }
   }
   /** The failure a rejected login is reported as. Unknown, disabled and wrong-password logins read exactly
     * like a configured login with a wrong password. */
