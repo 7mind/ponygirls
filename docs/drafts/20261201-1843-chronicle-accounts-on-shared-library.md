@@ -503,9 +503,9 @@ direction is in 4.4.
   (R `Http.scala:75,371,464`): the old server accepts no credential and calls none invalid. Its workers go on (they
   read `ch_users`, which is unchanged). After `034` alone its bearer requests still work and its browser requests
   fail; after `035` both fail (I).
-- **An old release started afterwards without the down script** creates the tables again, empty, by its own `001`
-  (R `chronicle/migrations/001.sql:3-4`) and serves: its configured tokens work (it writes them from the files),
-  every earlier session and issued token is unknown to it, new sign-ins work. Nothing that was revoked is revived in
+- **An old release started afterwards without the down script** creates a moved table again, empty, by its own `001`
+  (R `chronicle/migrations/001.sql:3-4`) and serves. After both moves: its configured tokens work (it writes them
+  from the files), every earlier session and issued token is unknown to it, new sign-ins work. Nothing that was revoked is revived in
   either direction: the old release cannot see the library's rows, and the next start of this release moves what
   the old one wrote and judges every session by its password identity and its owner's standing (I). A token issued
   before stays what it was, although the old release did not list it.
@@ -519,7 +519,8 @@ direction is in 4.4.
 `chronicle/scripts/down-034-shared-sessions.sql` and `down-035-shared-tokens.sql`, in the form of the existing down
 scripts (preflight, dry run, apply, one transaction, `DOWN034.<key>|<value>` lines that carry counts and never a row;
 R `chronicle/scripts/down-033-claim-order.sql:1-12`), run by the operator with the server stopped, each tested by a
-suite as the others are (R `chronicle/server/src/test/scala/chronicle/ClaimOrderMigrationTest.scala:209`). `down-035` is run before `down-034`.
+suite as the others are (R `chronicle/server/src/test/scala/chronicle/ClaimOrderMigrationTest.scala:209`).
+`down-035` is run before `down-034`.
 
 - `down-034` creates `ch_sessions` in the previous release's shape; copies back every session whose owner is enabled
   and whose password identity is the digest of the owner's `ch_users.credential`, with its end; deletes every session
@@ -993,7 +994,7 @@ Each with its options, their cost and a recommendation. P6 is three vetoes.
 | P3 | The account schema's version in the other three | **2** (5.1): older binaries keep starting, no way back to script. **3**: an older binary refuses to start until an operator sets the row back; protects against a misreading that cannot happen with these columns | 2 |
 | P4 | How the move is applied | **Offline, tables dropped, a tested way back** (4.3, 4.4). **Tables kept empty for a release**: an old server beside then answers `401` to valid sessions and tokens where the dropped table makes it answer `5xx`; a collector may take a `401` for a revoked token (I). **Online** (both stores written for a release): large, its failure cases undesigned | Offline, dropped |
 | P5 | One move or two | **Two** (sessions in C2a, tokens in C2b): two smaller reviews, each move whole; two migrations and two ways back; a deployment may still take both in one start. **One**: one migration, one larger slice | Two |
-| P6 | Three differences proposed for acceptance (section 3) | Row 22, revoked tokens beyond the 100 newest of an owner are removed: veto costs one rule value and a case. Row 23, a token's name may hold no control character: the same. Row 24, a declared id or login outside the library's directory rule refuses the start: a veto needs a second directory rule in the library | Accept all three; 4.6 shows whether row 22 or 24 touches production |
+| P6 | Three differences proposed for acceptance (section 3) | Row 22, revoked tokens beyond the 100 newest of an owner are removed: veto costs one rule value and a case. Row 23, a token's name may hold no control character: the same. Row 24, a declared id or login outside the library's directory rule refuses the start: a veto needs a second directory rule in the library | Accept all three. Rows 22 and 23 are cheap to build around; I propose them all the same because each would be a permanent rule of the shared library for a behaviour that no test and no sentence of the contract asks for. 4.6 shows whether row 22 or 24 touches production |
 | P7 | A ClickHouse store of account layout 1 | **Refused, made again** (9.3). **Upgraded by `initialize`**: small, in L1 | Refused, while none holds data that matters |
 | P8 | A configured user's sign-in and the presented session | **Kept valid**, as today and as designed (2.7). **Ended**, as the library does for the other three: a copy of the earlier cookie stops working at the next sign-in; AHC:339 and `chronicle/CONTRACT.md:21` change | Keep; it is no part of this move |
 | P9 | A bound on the cost | Resolving a credential is four statements where it was one (7.4). **Measure and report** in C2a. **A gate**: a figure the owner names for an authenticated read and for a raw window, below which C2a may land | Measure and report |
