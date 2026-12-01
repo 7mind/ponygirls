@@ -120,6 +120,12 @@ trait StoreUnderTest {
   /** From now on the store cannot read a browser session: a unit of work that looks one up fails, every other one
     * goes on. */
   def loseSessions: IO[Unit]
+  /** A storage over this store as a migration reads it; a backend that gives no export has none. */
+  def source(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): HaystackStorage & StoreExport =
+    throw new UnsupportedOperationException("this store gives no export")
+  /** A storage over this store as a migration fills it; a backend that takes no import has none. */
+  def target(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): HaystackStorage & StoreImport & StoreExport =
+    throw new UnsupportedOperationException("this store takes no import")
 }
 /** A backend of the suites that run on both stores: an abstract suite takes one, and a `Memory...` and a `Postgres...`
   * class give it [[MemoryStorageAdapter]] and [[PostgresStorageAdapter]]. */
@@ -168,6 +174,8 @@ object MemoryStorageAdapter extends StorageAdapter {
       RetrievalStore.memory(new MemoryRetrieval(HaystackStorage.IndexNamespace, profile, CandidatePolicy.candidatesPerLeg, None, state.index, () => Instant.now())))
     def recordedWrites: IO[Long] = IO(state.items.recorded.toLong)
     def loseSessions: IO[Unit] = IO(sessionsLost.set(true))
+    override def source(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): MemoryStorage = new MemoryStorage(state, policy, profile, indexing)
+    override def target(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): MemoryStorage = new MemoryStorage(state, policy, profile, indexing)
   }
   def store: Resource[IO, StoreUnderTest] = Resource.eval(IO(new Store(identity)))
   /** Counted at the ports: every call of a member of a storage, and the units of work of the accounts, those that only
@@ -212,7 +220,7 @@ object MemoryStorageAdapter extends StorageAdapter {
 /** The PostgreSQL storage as `Main` opens it, over an empty database of its own for each store, on the owned cluster. */
 object PostgresStorageAdapter extends StorageAdapter {
   val label = "postgres"
-  private final class Store(database: JdbcDatabase) extends StoreUnderTest {
+  final class Store(database: JdbcDatabase) extends StoreUnderTest {
     def open(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): HaystackStorage = PostgresStorage(database, policy, profile, indexing)
     def unbound(profile: Option[RetrievalProfile]): IO[(ItemRepository, RetrievalStore)] = {
       val index = new PostgresRetrieval(HaystackStorage.IndexNamespace, profile)
@@ -222,6 +230,9 @@ object PostgresStorageAdapter extends StorageAdapter {
     }
     def recordedWrites: IO[Long] = database.transaction(c => Sql.rows(c, "SELECT count(*) FROM write_requests")(_.getLong(1)).head)
     def loseSessions: IO[Unit] = database.transaction(c => Sql.update(c, "ALTER TABLE ponygirls_account_sessions RENAME TO ponygirls_account_sessions_unavailable")).void
+    override def source(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): PostgresStorage = PostgresStorage(database, policy, profile, indexing)
+    /** Below the ports, for the cases that arrange what no port writes. */
+    def sql[A](work: Connection => A): IO[A] = database.transaction(work)
   }
   def store: Resource[IO, StoreUnderTest] = TestSupport.emptyDatabase.map(new Store(_))
   /** Counts what the connections it opens do. */
@@ -343,6 +354,8 @@ object ClickHouseStorageAdapter extends StorageAdapter {
   /** A store: an engine with production's bounds (or `units`) over a database, and what the suites ask beyond the port. */
   final class Store(val engine: ClickHouseEngine, val wire: Option[Observed]) extends StoreUnderTest {
     def open(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): ClickHouseStorage = ClickHouseStorage(engine, policy, profile, indexing)
+    override def source(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): ClickHouseStorage = open(policy, profile, indexing)
+    override def target(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): ClickHouseStorage = open(policy, profile, indexing)
     def unbound(profile: Option[RetrievalProfile]): IO[(ItemRepository, RetrievalStore)] = {
       val index = new ClickHouseRetrieval(HaystackStorage.IndexNamespace, profile, ClickHouseRetrieval.CandidatesPerLeg, None)
       engine.createTables(index.tables).as(new ClickHouseItemRepository(engine, None, None, ClickHouseItemRepository.PageBytes) -> index.units(engine))

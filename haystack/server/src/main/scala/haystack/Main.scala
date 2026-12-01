@@ -9,7 +9,7 @@ import ponygirls.runtime.StartFailure.{stage,staged,unstage}
 import ponygirls.retrieval.{EmbeddingClient,EmbeddingTelemetry,RetrievalProfile}
 import haystack.auth.{Auth,AccountService,ImperativeRuntime}
 import ponygirls.auth.{AccountFailure,PasswordHasher}
-import haystack.storage.{HaystackStorage,ItemRepository}
+import haystack.storage.{HaystackStorage,ItemRepository,PieceBounds,StoreMigration,StoreMigrationRefused,TransferRefused}
 import haystack.storage.clickhouse.ClickHouseStorage
 import haystack.storage.postgres.{MigrationRefused,PostgresStorage}
 import haystack.application.ItemService
@@ -34,8 +34,33 @@ object Main extends IOApp {
           address.fold(IO.unit)(serve(config,file,store,_))
         }
       }.as(ExitCode.Success)
-    case _=>IO.println("usage: haystack-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json").as(ExitCode.Error)
+    case List("migrate-store",path)=>
+      // Both sections, whatever `storage` selects: the tool reads the one and fills the other.
+      stage("config",IO.blocking { val c=Config.load(Path.of(path));Auth.load(c.auth);(c,c.postgresql.getOrElse(throw Fault("config","invalid service configuration")),c.clickhouse.getOrElse(throw Fault("config","invalid service configuration"))) })
+        .flatMap(migrateStore).as(ExitCode.Success)
+    case _=>IO.println("usage: haystack-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json | migrate-store CONFIG.json").as(ExitCode.Error)
   })(failure)
+
+  /** `migrate-store`: everything primary of the PostgreSQL store of the section `database` into the ClickHouse store of
+    * the section `clickhouse`, which holds nothing ([[StoreMigration]], which sees the two storages' ports only). Both
+    * stores are waited for and opened as a start opens the selected one: PostgreSQL as the process's one pool, opened on
+    * use (one connection holds the export's snapshot; the comparison of the answers takes a few more for its reads),
+    * ClickHouse as the process's one engine. Nothing of PostgreSQL is changed, neither a row nor its layout. Every
+    * step and piece is one line on standard error; a signal stops the run before its next unit. */
+  private def migrateStore(config:Config,source:PostgresqlConfig,target:ClickHouseConfig):IO[Unit]={
+    def waitLine(line:String):Unit=System.err.println("haystack "+line)
+    val stores=for{
+      _<-Resource.eval(stage("database-wait",IO.interruptibleMany(DatabaseWait.await(source.database,source.startWait,waitLine)) *> IO.interruptibleMany(ClickHouseWait.await(target.endpoint,target.startWait,waitLine))))
+      database<-JdbcDatabase.service(source.database,JdbcPoolSizing.compatible(source.database.limits)).adaptError(staged("database"))
+      engine<-ClickHouseEngine.resource(EngineConfig.production(target.endpoint)).adaptError(staged("database"))
+      stop<-GracefulShutdown.resource
+    }yield (PostgresStorage(database,config.retrieval.policy,profile(config),config.indexingPolicy),ClickHouseStorage(engine,config.retrieval.policy,profile(config),config.indexingPolicy),stop)
+    stores.use { (from,to,stop)=>
+      val stopped=new java.util.concurrent.atomic.AtomicBoolean(false)
+      val migration=new StoreMigration(from,to,config.auth.activityProjectId,PieceBounds.production,line=>IO(System.err.println("haystack migrate-store "+line)),_=>IO.unit,IO(stopped.get))
+      (stop *> IO(stopped.set(true))).background.surround(migration.run).void
+    }
+  }
 
   /** The one place that names a backend: the storage of the store the configuration selects, opened for the process;
     * everything after it knows the storage's ports only. Either store is first waited for, bounded (stage
@@ -67,6 +92,8 @@ object Main extends IOApp {
     * ClickHouse engine's own failures and its start wait's are named by the engine's module. */
   private val known:StartFailure.Known=ClickHouseStart.known.orElse {
     case refused:MigrationRefused=>("migration-refused",refused.getMessage)
+    case refused:TransferRefused=>(refused.refusal.code,refused.refusal.text)
+    case refused:StoreMigrationRefused=>(refused.refusal.code,refused.refusal.text)
     case fault:Fault if fault.code=="config"=>(fault.code,fault.message)
     case fault:Fault=>(fault.code,fault.code)
     case account:AccountFailure=>(account.code,account.code)

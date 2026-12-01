@@ -112,7 +112,7 @@ final class MemoryItemRepository(rows: MemoryItemRepository.Rows, projection: Op
     val held = rows.state
     val identity = (principal.userId, principal.tokenId, operation.requestId)
     held.replays.get(identity) match {
-      case Some((digest, result)) =>
+      case Some((digest, result, _)) =>
         if (digest != operation.digest) Left(Fault("replay-conflict", "request identity reused"))
         else result.map(_.copy(replayed = true))
       case None =>
@@ -120,14 +120,15 @@ final class MemoryItemRepository(rows: MemoryItemRepository.Rows, projection: Op
         // Before anything is kept: a projection the index refuses leaves neither the revision nor its recorded outcome.
         for (stored <- decision; (policy, index) <- projected) index.put(policy.project(stored))
         val result = decision.map(stored => CommitSuccess(stored.revision, stored.metadata, false))
-        rows.state = State(decision.fold(_ => held.items, stored => held.items.updated(operation.key, held.items.getOrElse(operation.key, Vector.empty) :+ (stored -> principal.tokenId))),
-          held.replays.updated(identity, operation.digest -> result))
+        rows.state = held.copy(items = decision.fold(_ => held.items, stored => held.items.updated(operation.key, held.items.getOrElse(operation.key, Vector.empty) :+ (stored -> principal.tokenId))),
+          replays = held.replays.updated(identity, (operation.digest, result, now)))
         result
     }
   }).flatMap(IO.fromEither)
   /** Start-up, where the repository projects: every current item in key order, each in a unit of work of its own, as
     * `HaystackRetrieval.reproject` states. Repeating it changes nothing. */
   def initializeProjection(): IO[Unit] = IO.blocking {
+    rows.refuseUnfinished()
     val keys = rows.state.items.keys.toVector.sortWith { (a, b) =>
       val project = haystack.query.Search.compareSearchText(a.project, b.project)
       if (project != 0) project < 0 else haystack.query.Search.compareSearchText(a.item, b.item) < 0
@@ -139,11 +140,21 @@ final class MemoryItemRepository(rows: MemoryItemRepository.Rows, projection: Op
   }
 }
 object MemoryItemRepository {
-  private final case class State(items: Map[ItemKey, Vector[(StoredItem, String)]], replays: Map[(String, String, String), (OperationDigest, Either[Fault, CommitSuccess])])
+  /** An import the rows are in the middle of, or were filled by. */
+  private final case class Imported(source: ImportSource, progress: ImportProgress, open: Option[ImportRules.OpenItem], complete: Boolean)
+  private final case class State(items: Map[ItemKey, Vector[(StoredItem, String)]], replays: Map[(String, String, String), (OperationDigest, Either[Fault, CommitSuccess], Instant)],
+    imported: Option[Imported])
   /** What repositories store: every revision of every item with the token that wrote it, and the recorded outcome of
-    * every write. A commit replaces the whole state at once, so a read sees the state between two commits. */
+    * every write with its instant. A commit replaces the whole state at once, so a read sees the state between two
+    * commits.
+    *
+    * The rows are also what an export reads and an import fills ([[StoreExport]], [[StoreImport]]: the in-memory
+    * storage composes them with its accounts). An export reads one state ([[Frozen]]), in the order of the items'
+    * qualified ids and of the writes' identities, texts compared by code unit. An import keeps the rules of
+    * [[ImportRules]] and refuses a second revision 1 of an item and a second write of an identity; each of its
+    * calls replaces the whole state at once or refuses and changes nothing. */
   final class Rows {
-    @volatile private[MemoryItemRepository] var state = State(Map.empty, Map.empty)
+    @volatile private[MemoryItemRepository] var state = State(Map.empty, Map.empty, None)
     /** How many writes are recorded, whatever their outcomes. */
     def recorded: Int = state.replays.size
     /** Whether the rows name the identity as the creator of an item, the author of a revision or the principal of a
@@ -155,5 +166,74 @@ object MemoryItemRepository {
       held.items.valuesIterator.exists(_.exists((item, _) => named(item.metadata.createdBy) || named(item.metadata.modifiedBy))) ||
         held.replays.keysIterator.exists(identity => named(identity._1))
     }
+
+    /** One state of the rows, for an export. */
+    def frozen: Frozen = new Frozen(state)
+    /** Whether the rows hold no item and no recorded write and were never the target of an import. */
+    def untouched: Boolean = { val held = state; held.items.isEmpty && held.replays.isEmpty && held.imported.isEmpty }
+    /** The import the rows are in the middle of or were filled by; none for rows that commits alone wrote. */
+    def imported: Option[(ImportSource, ImportProgress, Boolean)] = state.imported.map(held => (held.source, held.progress, held.complete))
+    /** A server does not start on rows in the middle of an import. */
+    def refuseUnfinished(): Unit = if (state.imported.exists(!_.complete)) throw Fault("config", StoreImport.UnfinishedText)
+
+    private def refuse(refusal: TransferRefusal): Nothing = throw TransferRefused(refusal)
+    /** One call of an import: on the import in progress, as the piece that follows the last one. */
+    private def piece(sequence: Long, resume: String)(change: (State, Imported) => State): Unit = synchronized {
+      val held = state
+      val importing = held.imported.filter(!_.complete).getOrElse(refuse(TransferRefusal.NotImporting))
+      if (sequence != importing.progress.sequence + 1) refuse(TransferRefusal.OutOfOrder)
+      val changed = change(held, importing)
+      state = changed.copy(imported = changed.imported.map(_.copy(progress = ImportProgress(sequence, resume))))
+    }
+    def beginImport(source: ImportSource, resume: String): Unit = synchronized {
+      if (!untouched) refuse(TransferRefusal.TargetOccupied)
+      state = state.copy(imported = Some(Imported(source, ImportProgress(0L, resume), None, complete = false)))
+    }
+    def restore(sequence: Long, records: Vector[RevisionSnapshot], resume: String): Unit = piece(sequence, resume) { (held, importing) =>
+      records.foldLeft(held.copy(imported = Some(importing))) { (current, record) =>
+        val open = current.imported.flatMap(_.open)
+        val (next, stored) = ImportRules.next(open, record)
+        if (open.isEmpty && current.items.contains(record.key)) refuse(TransferRefusal.Duplicate)
+        current.copy(items = current.items.updated(record.key, current.items.getOrElse(record.key, Vector.empty) :+ (stored -> record.tokenId)),
+          imported = current.imported.map(_.copy(open = next)))
+      }
+    }
+    def restoreWrites(sequence: Long, records: Vector[RecordedWrite], resume: String): Unit = piece(sequence, resume) { (held, _) =>
+      records.foldLeft(held) { (current, record) =>
+        ImportRules.write(record)
+        val identity = (record.userId, record.tokenId, record.requestId)
+        if (current.replays.contains(identity)) refuse(TransferRefusal.Duplicate)
+        current.copy(replays = current.replays.updated(identity, (record.digest, record.outcome, record.at)))
+      }
+    }
+    def completeImport(sequence: Long): Unit = synchronized {
+      val held = state
+      val importing = held.imported.filter(!_.complete).getOrElse(refuse(TransferRefusal.NotImporting))
+      if (sequence != importing.progress.sequence) refuse(TransferRefusal.OutOfOrder)
+      if (importing.open.nonEmpty) refuse(TransferRefusal.BrokenChain)
+      state = held.copy(imported = Some(importing.copy(complete = true)))
+    }
+  }
+
+  /** The rows as they were at one moment: what an export reads, piece by piece, whatever commits meanwhile. A position
+    * is the number of records before it. */
+  final class Frozen private[MemoryItemRepository] (state: State) {
+    private lazy val revisionsInOrder: Vector[RevisionSnapshot] = state.items.toVector.sortBy(_._1.qualified).flatMap { (key, revisions) =>
+      // A stored history that is not 1 to its last revision cannot arise here: a commit appends the next number.
+      revisions.map((item, token) => RevisionSnapshot(key, item.revision, item.documentCanonical, item.metadata, token, item.revision == revisions.last._1.revision))
+    }
+    private lazy val writesInOrder: Vector[RecordedWrite] = state.replays.toVector.sortBy(_._1).map { case ((user, token, request), (digest, outcome, at)) =>
+      RecordedWrite(user, token, request, digest, outcome, at)
+    }
+    private def cut[A](all: Vector[A], after: Option[String], bounds: PieceBounds, weight: A => Long): ExportPiece[A] = {
+      val from = after.fold(0)(position => position.toIntOption.filter(index => index >= 0 && index <= all.size).getOrElse(throw new IllegalArgumentException("invalid export position")))
+      var weighed = 0L
+      val records = all.drop(from).take(bounds.records).zipWithIndex.takeWhile { (record, index) => weighed += weight(record); index == 0 || weighed <= bounds.bytes }.map(_._1)
+      val reached = from + records.size
+      ExportPiece(records, Option.when(reached < all.size)(reached.toString))
+    }
+    def revisions(after: Option[String], bounds: PieceBounds): ExportPiece[RevisionSnapshot] =
+      cut(revisionsInOrder, after, bounds, _.documentCanonical.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong)
+    def writes(after: Option[String], bounds: PieceBounds): ExportPiece[RecordedWrite] = cut(writesInOrder, after, bounds, _ => 0L)
   }
 }
