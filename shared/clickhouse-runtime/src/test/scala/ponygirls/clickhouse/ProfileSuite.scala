@@ -67,6 +67,32 @@ final class ProfileSuite extends ServerSuite {
     }
   }
 
+  // The two settings by which a profile changes how the server sends an answer, and which the engine does not send:
+  // headers written while the statement runs (a refusal then arrives under status 200, with its exception code in a
+  // header), and a body held back until the statement has ended. Under each the server names the statement's query id
+  // (the design's experiment 20), so every answer is read as the server's.
+  ProfileSuite.Delivery.foreach { settings =>
+    val named = settings.map((setting, value) => s"$setting = $value").mkString(", ")
+    store.test(s"$named in a session of the server: a commit, a read with rows, a read without a row and a refusal are each read as the server's") { db =>
+      val wire = new RecordingWire(session(db, settings*))
+      run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+        for {
+          _ <- engine.write(unit => List("a", "b").foreach(key => unit.put(row("item", key, key + "1"))))
+          seen <- engine.read(unit => (unit.head, unit.get("item", "a").map(_.body), unit.get("item", "none"), unit.range(all("item")).map(_.key), unit.range(all("none"))))
+          before <- IO(wire.commits.size)
+          // A lease that had ended before the unit opened: the server refuses the unit's block by `lease`.
+          refused <- Engines.code(engine.write { unit => unit.relyOnLease(unit.stamp - 1); unit.put(row("item", "a", "refused")) })
+          blocks <- IO(wire.commits.size - before)
+          next <- engine.write { unit => unit.put(row("item", "a", "a2")); unit.head }
+        } yield {
+          assertEquals(seen, (1L, Some("a1"), None, Vector("a", "b"), Vector.empty))
+          assertEquals((refused, blocks), (Left("lease-ended"), 1), "the refusal was not read as the server's: the unit was in doubt and its block sent again")
+          assertEquals((next, headers(db)), (1L, Vector((1L, 0L, 0L), (2L, 1L, 0L))), "the refused unit left no header, void or not, and the next unit committed")
+        }
+      })
+    }
+  }
+
   // Real time: the unit's duration, given short through the engine's configuration, bounds the wait of a writer whose
   // slot read is not answered.
   store.test("empty_result_for_aggregation_by_empty_set in a session of the server: an empty slot is still answered by a row, and the unit after a used-up token commits in the next slot") { db =>
@@ -158,4 +184,9 @@ object ProfileSuite {
     "limit" -> "1", "offset" -> "1", "order" -> "'1 DESC'", "sort" -> "'-1'", "select" -> "'1 AS x'",
     "additional_result_filter" -> "'0'", "additional_table_filters" -> "{'control':'0'}", "implicit_table_at_top_level" -> "'control'",
     "data_type_default_nullable" -> "1")
+  /** Settings of how the server sends an answer, which the engine leaves to the profile: progress headers, at an
+    * interval short enough for them to be sent before a statement of the suites ends; and the server's own switch for
+    * what the engine asks for with every statement (`wait_end_of_query`). */
+  val Delivery: List[List[(String, String)]] = List(
+    List("send_progress_in_http_headers" -> "1", "http_headers_progress_interval_ms" -> "1"), List("http_wait_end_of_query" -> "1"))
 }
