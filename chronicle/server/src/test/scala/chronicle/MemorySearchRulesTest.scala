@@ -8,10 +8,10 @@ import java.util.UUID
   * ([[MemorySearch]]); and what a time-filtered read does with a stored start that the port's time rule does not
   * place. Of that [[SearchIndex]] leaves one half to the backend (the start a session of the reader's corpus is
   * filtered by: this index refuses the read) and fixes the other (no read fails for any other stored start), which
-  * is held here and not in a contract because PostgreSQL's `facets` and `tags` do not keep it (its known deviation,
-  * the owner's pending question Q282: [[PostgresSearch]]). In memory only: PostgreSQL's language and ranking are
-  * another rule, held by its own suites (McpSearchGuidanceTest, IndexedSearchTest, ArchiveRelevanceTest). What both
-  * keep is SearchIndexContract's and ArchiveIndexContract's. */
+  * is held here and not in a contract because PostgreSQL's `facets` and `tags` do not keep it yet (its known
+  * deviation, to be corrected under owner decision Q282: [[PostgresSearch]]). In memory only: PostgreSQL's language
+  * and ranking are another rule, held by its own suites (McpSearchGuidanceTest, IndexedSearchTest,
+  * ArchiveRelevanceTest). What both keep is SearchIndexContract's and ArchiveIndexContract's. */
 final class MemorySearchRulesTest extends munit.FunSuite {
   private def withStore(f: ContractStore => Unit): Unit = MemoryAdapter.store(Fixtures.config())(f)
   private val none=SearchFilter(None,None,None,None,Nil)
