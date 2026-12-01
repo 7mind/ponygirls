@@ -10,10 +10,10 @@ import scala.concurrent.duration.*
   * [[ArchiveIndex]]) meet those of slice F4 ([[StorageMaintenance]], [[AccessEpochs]], the worker's retirement and the
   * owner's purge). StorageMaintenanceContract holds that a pass is invisible to the reads of a session; here the same
   * is held of search, facets, the tag catalog, the archive and a source search, for a pass and for the worker's
-  * retirement, with what the store then keeps for search (ContractStore.searchRows: nothing but what is published).
-  * A purge takes a source's hits, tags and archive row from every reader and leaves nothing of it for search. And the
-  * fence of the indexes' reads is the indexing epoch: a read fails `unavailable` exactly when that epoch moved while
-  * it ran.
+  * retirement (after a root, an incremental version and an explicit rebuild's publication), with what the store then
+  * keeps for search (ContractStore.searchRows: nothing but what is published). A purge takes a source's hits, tags and
+  * archive row from every reader and leaves nothing of it for search. And the fence of the indexes' reads is the
+  * indexing epoch: a read fails `unavailable` exactly when that epoch moved while it ran.
   *
   * Not here: `browse` under the fence (it charges nothing, so no case can change a choice inside one); what leftover
   * entries cost a semantic search on PostgreSQL before a pass (SemanticLegBudgetTest); how a step is bounded
@@ -149,6 +149,34 @@ abstract class SearchMaintenanceContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(s.retirements,0,"a first publication replaces nothing")
     val second=publish(s,"a",List("question two"),List("second"),Some((first.sessionId,1)))
     retired(second,List(("a",version),("a",first.sessionId)))
+  }}
+
+  test("an explicit rebuild's publication retires the source's earlier generations, and once its retirement has run the store keeps nothing of them for search: not of a version of a lineage, not of a generation stored without one; the retirement changes no answer of the indexes") { store { s =>
+    val lineage=publish(s,"a",List("question one","alpha"),List("first"))
+    s.archive.retire(lineage)
+    val planted=s.archive.ingest("a",Fixtures.snapshot()).sessionId
+    s.storePublication(claim(s,"a"),List(IndexedChunk(Chunk(UUID.randomUUID(),planted,"question planted","synthetic",List("planted-tag"),Nil,0.0),east)))
+    val sessions=List(("a",lineage.sessionId),("a",planted))
+    val earlier=sessions.map((owner,id) => id -> s.archive.session(owner,id).view).toMap
+    assertEquals((s.searchRows,s.retirements),(held(s,sessions),0))
+    s.rebuild("a")
+    val rebuilt=List.fill(2)(claim(s,"a"))
+    assertEquals(rebuilt.map(_.sessionId).toSet,sessions.map(_._2).toSet)
+    rebuilt.foreach { taken =>
+      val pieces=Fragments.split(taken.messages.decoded).map(_.copy(sessionId=taken.sessionId,summary="synthetic summary",tags=List("rebuilt")))
+      assert(s.archive.publishProblems(taken,ProblemsPublication.rows(TestPublications.from(taken,pieces.map(IndexedChunk(_,east))))))
+    }
+    earlier.foreach { (id,view) =>
+      assertNotEquals(s.archive.session("a",id).view,view)
+      assertEquals(intercept[DomainError](s.chunks("a",id,view)).code,"indexed-view-retired")
+    }
+    assert(s.retirements>0,"the switches left the retired generations' retirement")
+    val before=answers(s)
+    assert(before.exists(_.contains("rebuilt")) && !before.exists(_.contains("planted-tag")),"the answers are of the rebuild's publications")
+    rebuilt.foreach(s.archive.retire)
+    assertEquals(s.retirements,0)
+    assertEquals(answers(s),before)
+    assertEquals(s.searchRows,held(s,sessions))
   }}
 
   test("a purge takes a session's hits, tags and archive row from every reader at once, and the store keeps nothing of it for search: not of its published generation, of one it replaced, of one stored without a lineage, or of one still staged") { store { s =>
