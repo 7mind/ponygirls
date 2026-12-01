@@ -59,7 +59,8 @@ trait SearchIndex {
     * score), for a page without a hit the one value with the count and every other member `null`; then for each hit, in
     * the page's order, the session's view ([[SessionReads]]); then, in one charge, for each hit the row `{"owner",
     * "revision","indexed","metadata","source","completion","redacted"}` of its description and, when the page has a
-    * hit, the rows `{"id","value"}` of the pieces, each the stored chunk. */
+    * hit, the rows `{"id","value"}` of the pieces, each the stored chunk. Before these a semantic or hybrid search may
+    * charge what its backend selects to admit the leg (PostgreSQL: the row of the reader's target profile). */
   def search(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult
   final def search(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult = search(reader,q,vector,ReadBudget.unrestricted)
   /** The values of the corpus `f` leaves, in three fields: the projects and the branches of the sessions' metadata (a

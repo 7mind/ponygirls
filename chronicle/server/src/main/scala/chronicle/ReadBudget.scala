@@ -9,8 +9,10 @@ import io.circe.{Json,JsonNumber}
   *  - Charged before delivery. What the read selects is measured inside the store and charged to the admission before
   *    any of it leaves the store. A selected row costs [[ReadBudget.bytes]]; a value the read derives instead of
   *    selecting (a view, a count, a page's references) costs [[JsonUtf8Size]] of the JSON its port names. Both numbers
-  *    are limits fixed by the port (owner decision Q254): every backend charges the same for the same read of the same
-  *    data.
+  *    are limits fixed by the port (owner decision Q254): what a port names as a row or a derived value costs the
+  *    same on every backend. Where a read must select rows that only its backend's layout has (the page of an archive
+  *    search, the locator of a context read, the admission of a semantic leg), its port says so: the measure and the
+  *    bound are the port's, the rows the backend's, and one store charges the same read of the same state the same.
   *  - Nothing over budget. When the admission refuses a charge, the read fails with the admission's error
   *    (`read-budget`) and returns nothing: no partial page, and no row of the refused selection was fetched.
   *  - The row bound. A selection that the store hands out row by row states its bound, at most
