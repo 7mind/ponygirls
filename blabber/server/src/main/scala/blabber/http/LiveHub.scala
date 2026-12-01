@@ -1,7 +1,7 @@
 package blabber.http
 
 import blabber.api
-import blabber.application.{CommitListener, LiveReads, PersonPresence, TimeSource}
+import blabber.application.{CommitListener, LiveReads, PersonPresence, StoreFailures, TimeSource}
 import cats.effect.std.Mutex
 import blabber.domain.{Caller, Fault, FaultCode, LiveLimits, Syntax}
 import cats.effect.{Deferred, IO, Ref, Resource}
@@ -93,7 +93,11 @@ final class LiveHub private (
 
   private def each(selected: Caller => Boolean)(action: LiveSocket => IO[Unit]): IO[Unit] =
     sockets.get.flatMap(_.values.filter(socket => selected(socket.caller)).toVector.traverse_(action))
-  private def failed(what: String)(error: Throwable): IO[Unit] = log(s"blabber live failure step=$what error=${error.getClass.getSimpleName}")
+  private def failed(what: String)(error: Throwable): IO[Unit] = log(s"blabber live failure step=$what error=${StoreFailures.name(error)}")
+  /** A write of a person's report. One that the store still refuses for another writer after the service made it
+    * again is dropped: that is no fault and ends no socket. The next ping makes a report again; a withdrawal that was
+    * dropped leaves the report to age out with the presence window. */
+  private def written(write: IO[Unit]): IO[Unit] = write.recoverWith { case refused if StoreFailures.refusedForWriter(refused) => IO.unit }
 
   /** The room `socket` reports as shown by a visible tab now (none: it reports none). A room it stops reporting is
     * withdrawn when no other socket of the account reports it; one at a time, so that a withdrawal and another tab's
@@ -104,12 +108,12 @@ final class LiveHub private (
       (next, (current.get(socket.id).map(_.room), next))
     }.flatMap { (previous, next) =>
       val ended = previous.filterNot(room.contains).filterNot(old => next.values.exists(r => r.caller.accountId == socket.caller.accountId && r.room == old))
-      ended.traverse_(old => presence.withdrawn(socket.caller, old)) *> room.traverse_(shown => presence.shows(socket.caller, shown))
+      ended.traverse_(old => written(presence.withdrawn(socket.caller, old))) *> room.traverse_(shown => written(presence.shows(socket.caller, shown)))
     }
   }
   /** At the hub's end: every report still standing is withdrawn. */
   private def withdrawAll: IO[Unit] = reporting.lock.surround(reports.getAndSet(Map.empty).flatMap { left =>
-    left.values.toVector.distinctBy(r => (r.caller.accountId, r.room)).traverse_(r => presence.withdrawn(r.caller, r.room).handleErrorWith(failed("withdraw")))
+    left.values.toVector.distinctBy(r => (r.caller.accountId, r.room)).traverse_(r => written(presence.withdrawn(r.caller, r.room)).handleErrorWith(failed("withdraw")))
   })
 
   /** Offers each batch of commits. Without a socket nothing is read. When the members cannot be read, every socket is
@@ -119,7 +123,7 @@ final class LiveHub private (
       IO.whenA(open.nonEmpty)(reads.members(batch.keySet).attempt.flatMap {
         case Right(members) => sockets.get.flatMap(_.values.toVector.traverse_(_.offer(batch, Some(members))))
         case Left(error) =>
-          log(s"blabber live dispatch failure error=${error.getClass.getSimpleName}") *> sockets.get.flatMap(_.values.toVector.traverse_(_.offer(batch, None)))
+          log(s"blabber live dispatch failure error=${StoreFailures.name(error)}") *> sockets.get.flatMap(_.values.toVector.traverse_(_.offer(batch, None)))
       })
     }
   }
@@ -149,7 +153,7 @@ object LiveHub {
     reporting <- Resource.eval(Mutex[IO])
     hub <- Resource.make(IO(new LiveHub(reads, presence, commits, limits, timing, time, log, sockets, ids, reports, reporting)))(_.withdrawAll)
     // A failed batch is logged and dropped: the clients catch up by their cursors.
-    _ <- hub.dispatch.handleErrorWith(error => log(s"blabber live dispatch failure error=${error.getClass.getSimpleName}")).foreverM.background
+    _ <- hub.dispatch.handleErrorWith(error => log(s"blabber live dispatch failure error=${StoreFailures.name(error)}")).foreverM.background
   } yield hub
 }
 
@@ -275,9 +279,10 @@ final class LiveSocket private (
   /** The socket's outgoing frames, up to and including its close frame. */
   def frames: Stream[IO, WebSocketFrame] = Stream.repeatEval(next).takeThrough(!_.isInstanceOf[WebSocketFrame.Close])
 
-  /** An outage (of the store or of the account system): the socket closes with [[TryLater]]. */
+  /** An outage (of the store or of the account system; any failure of the store itself that reaches the socket,
+    * whatever its class): the socket closes with [[TryLater]], and its client connects again and catches up. */
   private def failed(what: String, error: Throwable): IO[Unit] =
-    log(s"blabber live failure step=$what error=${error.getClass.getSimpleName}") *> close(TryLater)
+    log(s"blabber live failure step=$what error=${StoreFailures.name(error)}") *> close(TryLater)
 
   /** A frame from the browser, as it arrived (the listener joins no fragments). Its session is checked first; then only
     * an unfragmented text frame of at most `frameBytes` holding a valid ping is accepted. A fragment closes the socket
