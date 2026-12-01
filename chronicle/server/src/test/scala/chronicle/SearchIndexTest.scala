@@ -127,8 +127,10 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(found(none.copy(gitBranch=Some("branch"))),Set(chosen,other))
     assertEquals(found(none.copy(after=Some("2026-02-03T00:00:00Z"))),Set(chosen,other),"the lower bound is inclusive, and a session without a start passes no bound")
     assertEquals(found(none.copy(before=Some("2026-02-03T00:00:00Z"))),Set(chosen),"the upper bound is inclusive")
-    assertEquals(found(none.copy(after=Some("2026-02-03T00:00:00.000000400Z"),before=Some("2026-02-02T23:59:59.999999600Z"))),Set(chosen),"times are compared to the microsecond")
-    assertEquals(found(none.copy(after=Some("2026-02-03T00:00:00.000001Z"),before=Some("2026-02-28T00:00:00Z"))),Set.empty[UUID])
+    // Away from half a microsecond a time is at its nearest microsecond, which may be in the next second (the halves: the next case).
+    assertEquals(found(none.copy(after=Some("2026-02-03T00:00:00.000000499Z"),before=Some("2026-02-02T23:59:59.999999501Z"))),Set(chosen),"each bound at its nearest microsecond")
+    assertEquals(found(none.copy(after=Some("2026-02-03T00:00:00.000000501Z"),before=Some("2026-02-28T00:00:00Z"))),Set.empty[UUID])
+    assertEquals(found(none.copy(before=Some("2026-02-02T23:59:59.999999499Z"))),Set.empty[UUID])
     assertEquals(found(none.copy(after=Some("2026-02-03T00:00:01Z"),before=Some("2026-02-28T00:00:00Z"))),Set.empty[UUID])
     assertEquals(found(none.copy(tags=List("source","generated"))),Set(chosen)); assertEquals(found(none.copy(tags=List("shared","generated"))),Set(chosen,other))
     assertEquals(found(none.copy(tags=List("Generated"))),Set.empty[UUID],"a tag is compared exactly")
@@ -142,6 +144,53 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
       assertEquals(intercept[DomainError](s.search.search("a",lexical("",filter),None)).code,"invalid",filter.toString)
       assertEquals(intercept[DomainError](s.search.facets("a",filter)).code,"invalid",filter.toString)
     }
+  }}
+
+  test("a time filter places a start and a bound where SearchPolicy.microsecond does: half a microsecond is not rounded as a decimal, a second 60 is the next minute's start, and a bound outside the rule's domain fails the read") { withStore { s =>
+    val labels=scala.collection.mutable.Map.empty[UUID,String]
+    def started(label: String,text: String): UUID = { val id=published(s,"a",List("timed"),List(east),_.copy(startedAt=Some(text),tags=List(label)))._1; labels(id)=label; id }
+    val exact126=started("exact126","2026-02-03T00:00:00.000126Z"); val exact127=started("exact127","2026-02-03T00:00:00.000127Z")
+    // Halves of a microsecond as PostgreSQL's cast reads them: .0001265 is 127 microseconds and .0001255 is 125, where the
+    // decimal rounding to the even one gives 126 for both.
+    val up=started("up","2026-02-03T00:00:00.0001265Z"); val down=started("down","2026-02-03T00:00:00.0001255Z")
+    val leap=started("leap","2026-02-03T23:59:60Z")
+    /** The sessions a lexical search finds under the bounds; the tag catalog and the facets list the same sessions' tags. */
+    def found(after: Option[String],before: Option[String]): Set[UUID] = {
+      val filter=none.copy(after=after,before=before)
+      val result=s.search.search("a",lexical("",filter),None); assertEquals(result.total,result.hits.size)
+      val tags=ids(result).map(labels).sorted
+      assertEquals(s.search.tags("a",TagSearchQuery("",filter,None,100)),tags.map(Facet(_,1)),filter.toString)
+      assertEquals(s.search.facets("a",filter).tags.sortBy(_.value),tags.map(Facet(_,1)),filter.toString)
+      ids(result).toSet
+    }
+    def at(text: String): Set[UUID] = found(Some(text),Some(text))
+    assertEquals(found(None,Some("2026-02-03T00:00:00.0001265Z")),Set(down,exact126,exact127,up),"a bound of .0001265 is at 127 microseconds: the start at .000127 passes it")
+    assertEquals(found(Some("2026-02-03T00:00:00.0001265Z"),None),Set(exact127,up,leap))
+    assertEquals(at("2026-02-03T00:00:00.000127Z"),Set(exact127,up),"a stored start of .0001265 is at 127 microseconds")
+    assertEquals(at("2026-02-03T00:00:00.000126Z"),Set(exact126),"neither half is at 126 microseconds")
+    assertEquals(found(None,Some("2026-02-03T00:00:00.0001255Z")),Set(down),"a bound of .0001255 is at 125 microseconds")
+    assertEquals(at("2026-02-03T00:00:00.000125Z"),Set(down))
+    assertEquals(at("2026-02-03T00:00:00.000126500Z"),Set(exact127,up),"zeros after the last digit change nothing")
+    // The second 60 is the start of the next minute, here of the next day; so is 24:00:00; an offset is taken off.
+    List("2026-02-04T00:00:00Z","2026-02-03T23:59:60Z","2026-02-03T24:00:00Z","2026-02-04T01:00:00+01:00","2026-02-03T08:00:01-15:59:59").foreach(text => assertEquals(at(text),Set(leap),text))
+    assertEquals(found(None,Some("2026-02-03T23:59:59.999999Z")),Set(down,exact126,exact127,up),"the JVM reads a second 60 as the second 59")
+    // A bound that is an instant and outside the rule's domain cannot be compared: every read fails, with the refusal
+    // `invalid` or with a storage failure, for a reader with an empty corpus too.
+    val outside=List("0000-01-01T00:00:00Z","+10000-01-01T00:00:00Z","-0001-01-01T00:00:00Z","2026-02-03T00:00:00+16:00","2026-02-03T00:00:00-18:00","2026-02-03T23:59:60.5Z","2026-02-03T23:59:60.000000501Z")
+    assertEquals(s.search.search("c",lexical(""),None).total,0)
+    for(bound <- outside; filter <- List(none.copy(after=Some(bound)),none.copy(before=Some(bound)),none.copy(project=Some("absent"),after=Some(bound))); reader <- List("a","c")) {
+      val reads: List[(String,() => Any)]=SearchMode.all.map(mode => s"search $mode" -> (() => s.search.search(reader,SearchQuery("",mode,filter,10,0),Option.when(mode!=SearchMode.Lexical)(east))))++
+        List("facets" -> (() => s.search.facets(reader,filter)),"tags" -> (() => s.search.tags(reader,TagSearchQuery("",filter,None,10))))
+      reads.foreach { (name,read) =>
+        scala.util.Try(read()) match {
+          case scala.util.Failure(DomainError("invalid",_)) | scala.util.Failure(_: StorageFailure) => ()
+          case other => fail(s"$name by $reader with $filter: $other, where the read fails `invalid` or with a storage failure")
+        }
+      }
+    }
+    // The bounds next to the domain's ends are compared.
+    assertEquals(found(Some("0001-01-01T00:00:00Z"),Some("9999-12-31T23:59:59.999999999Z")),Set(down,exact126,exact127,up,leap))
+    assertEquals(found(Some("2026-02-03T23:59:60.0000005Z"),Some("2026-02-04T15:59:59+15:59:59")),Set(leap),"a second 60 with a fraction of no microsecond, and an offset under 16 hours")
   }}
 
   test("a lexical search counts exactly and pages in the port's order without repeating or skipping; the hits of a text are hits of the empty text") { withStore { s =>
