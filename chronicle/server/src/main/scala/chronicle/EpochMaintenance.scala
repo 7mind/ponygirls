@@ -6,8 +6,11 @@ import izumi.distage.model.definition.Lifecycle
 import scala.concurrent.duration.*
 
 /** The background upkeep of the archive: a pass of the steps of [[StorageMaintenance]], one after another, after every
-  * `interval`. Reads and search never depend on it. A failed pass is logged and the next one runs an interval later, so
-  * a failure never ends the server. */
+  * `interval`. Reads of a session and of raw files never depend on it, and no hit of a search does; on PostgreSQL a
+  * semantic search can be refused `unavailable` until a pass has removed what earlier publications left
+  * ([[StorageMaintenance]], ''Search''). A pass ends at its first step that fails, so a step that fails every time
+  * keeps the steps after it from running. A failed pass is logged and the next one runs an interval later, so a
+  * failure never ends the server. */
 final class EpochMaintenance private (maintenance: StorageMaintenance,logger: logstage.IzLogger,val interval: FiniteDuration) {
   private def pass: IO[Unit] = maintenance.pruneCandidates *> maintenance.deletePurged *> maintenance.sweepUploads *> maintenance.tune *> maintenance.sweepStaged *> maintenance.retire
   /** A pass whose failure is logged: it ends only that pass. */
