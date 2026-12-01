@@ -261,15 +261,21 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
   override val munitTimeout = scala.concurrent.duration.Duration(180, "s")
   private val label = from.label + " to " + to.label
   private val small = PieceBounds(3, 20000)
-  /** What the corpus wrote: the items' writes and the account rows' secrets. */
-  private final class Corpus(val items: Vector[Written], val accounts: ponygirls.auth.AccountTransferSupport.Corpus)
-  private def pair(body: (StoreUnderTest, HaystackStorage & StoreExport, Corpus, StoreUnderTest, HaystackStorage & StoreImport & StoreExport) => IO[Unit]): Unit =
+  /** What the corpus wrote: the items' writes and, where the case has the account rows, their secrets. */
+  private final class Corpus(val items: Vector[Written], held: Option[ponygirls.auth.AccountTransferSupport.Corpus]) {
+    def accounts: ponygirls.auth.AccountTransferSupport.Corpus = held.getOrElse(throw new AssertionError("the case wrote no account rows"))
+  }
+  /** Two stores of the pair, the first started and filled: with the items' corpus, and with the account library's
+    * unless the case asks nothing of the account rows (`itemsOnly`). */
+  private def pair(body: (StoreUnderTest, HaystackStorage & StoreExport, Corpus, StoreUnderTest, HaystackStorage & StoreImport & StoreExport) => IO[Unit]): Unit = filled(accounts = true)(body)
+  private def itemsOnly(body: (StoreUnderTest, HaystackStorage & StoreExport, Corpus, StoreUnderTest, HaystackStorage & StoreImport & StoreExport) => IO[Unit]): Unit = filled(accounts = false)(body)
+  private def filled(accounts: Boolean)(body: (StoreUnderTest, HaystackStorage & StoreExport, Corpus, StoreUnderTest, HaystackStorage & StoreImport & StoreExport) => IO[Unit]): Unit =
     run((from.store, to.store).tupled.use { (first, second) => for {
       source <- IO(first.source(policy, profile, indexing))
       _ <- source.migrate(Activity) *> source.initializeProjection
       written <- corpus(source.items)
-      accounts <- accountCorpus(source)
-      _ <- body(first, source, new Corpus(written, accounts), second, second.target(policy, profile, indexing))
+      rows <- if (accounts) accountCorpus(source).map(Some(_)) else IO.none
+      _ <- body(first, source, new Corpus(written, rows), second, second.target(policy, profile, indexing))
     } yield () })
   /** Every answer of the two ports about the corpus: the items' and the accounts'. */
   private def everything(storage: HaystackStorage, written: Corpus): IO[Vector[(String, Any)]] =
@@ -313,7 +319,7 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
   }
 
   test("a migration in pieces of three records of any weight, which end at items' ends while items follow: the target's own export gives in several pieces what it holds, and the run completes [" + label + "]") {
-    pair { (_, source, written, second, target) => for {
+    itemsOnly { (_, source, written, second, target) => for {
       lines <- IO(new ConcurrentLinkedQueue[String])
       summary <- migration(source, target, PieceBounds(3, 1L << 20), lines).run
       _ = assertEquals(summary.content.count(StoreMigration.Revisions), written.items.count(_.answer.isRight).toLong)
@@ -329,11 +335,13 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
   }
 
   test("a source of which a row is changed in place while a run copies it, nothing added and nothing removed, fails the run: an account's preference, which no answer of the items shows [" + label + "]") {
-    pair { (first, source, _, second, target) => for {
+    itemsOnly { (first, source, _, second, target) => for {
       lines <- IO(new ConcurrentLinkedQueue[String])
-      // The corpus's `alice` has a preference: another choice changes its row and its epoch, and adds no row.
-      changed <- migration(source, target, small, lines, step => IO.whenA(step == StoreMigration.Step.Piece(2L))(first.open(policy, profile, indexing).accounts.transaction { store =>
-        store.indexing(ponygirls.auth.IndexingService.Haystack, indexing).setChoice("alice", ponygirls.auth.IndexingChoice.Enable); () })).run.attempt
+      // An account has a preference: another choice changes its row and its epoch, and adds no row.
+      choose = (choice: ponygirls.auth.IndexingChoice) => first.open(policy, profile, indexing).accounts.transaction { store =>
+        store.indexing(ponygirls.auth.IndexingService.Haystack, indexing).setChoice("somebody", choice); () }
+      _ <- choose(ponygirls.auth.IndexingChoice.Disable)
+      changed <- migration(source, target, small, lines, step => IO.whenA(step == StoreMigration.Step.Piece(2L))(choose(ponygirls.auth.IndexingChoice.Enable))).run.attempt
       _ = assertEquals(refusal(changed), Some("SourceChanged"))
       _ <- target.importState.map(state => assert(state.isInstanceOf[ImportState.Unfinished], state))
       refused <- second.open(policy, profile, indexing).migrate(Activity).attempt; _ = assertEquals(refused, Left(Fault("config", StoreImport.UnfinishedText)))
@@ -344,8 +352,9 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
     pair { (_, source, written, second, target) => IO.ref(Vector.empty[StoreMigration.Step]).flatMap { steps =>
       val lines = new ConcurrentLinkedQueue[String]
       // Each run goes one unit further than the one before it and dies there; a server never starts in between.
+      // Pieces of eight records: several of every kind, the account rows among them, and half the runs of pieces of three.
       def attempt(dieAt: StoreMigration.Step): IO[Either[Throwable, StoreMigration.Summary]] =
-        migration(source, target, small, lines, step => steps.update(_ :+ step) *> stopAt(dieAt)(step)).run.attempt
+        migration(source, target, PieceBounds(8, 20000), lines, step => steps.update(_ :+ step) *> stopAt(dieAt)(step)).run.attempt
       // Until a run ends: the run that is to die at the piece after the last one meets no such piece and completes.
       def onward(sequence: Long, died: Vector[Long]): IO[Vector[Long]] = attempt(StoreMigration.Step.Piece(sequence)).flatMap {
         case Right(_) => IO.pure(died)
@@ -368,19 +377,23 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
         _ = assertEquals(pieces, (1L to pieces.size.toLong).toVector)
         _ = assertEquals(died, pieces)
         _ = assertEquals(seen.count(_ == StoreMigration.Step.Begun), 1)
-        _ = assert(pieces.size > 12, pieces)
+        _ = assert(pieces.size > 6, pieces)
+        _ = assert(Vector("revisions", "writes", "accounts").forall(kind => lines.asScala.count(_.startsWith(s"copy kind=$kind ")) >= 2), lines.asScala.toVector)
         _ <- target.importState.map(state => assert(state.isInstanceOf[ImportState.Complete], state))
         server = second.open(policy, profile, indexing)
         _ <- server.migrate(Activity) *> server.initializeProjection
-        expected <- everything(source, written)
-        found <- everything(server, written)
+        // The last run verified the account rows by their content; the items' answers, and that the accounts answer at all.
+        expected <- answers(source.items, written.items)
+        found <- answers(server.items, written.items)
         _ = expected.zip(found).foreach((first, second) => assertEquals(second, first))
+        signedIn <- (source.accounts.read(_.activeImperativeUsers()), server.accounts.read(_.activeImperativeUsers())).tupled
+        _ = assertEquals(signedIn, (1, 1))
       } yield ()
     } }
   }
 
   test("a run that dies when the target is verified and not yet completed is completed by the next run without a piece [" + label + "]") {
-    pair { (_, source, _, second, target) => for {
+    itemsOnly { (_, source, _, second, target) => for {
       lines <- IO(new ConcurrentLinkedQueue[String])
       died <- migration(source, target, PieceBounds(50, 1L << 20), lines, stopAt(StoreMigration.Step.Verified)).run.attempt; _ = assert(died.isLeft)
       refused <- second.open(policy, profile, indexing).migrate(Activity).attempt; _ = assertEquals(refused, Left(Fault("config", StoreImport.UnfinishedText)))
@@ -392,7 +405,7 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
   }
 
   test("a source that is written while a run copies it fails the run, which completes nothing; the next run refuses the target, as it refuses one of another source and one that a server wrote [" + label + "]") {
-    pair { (first, source, _, second, target) => for {
+    itemsOnly { (first, source, _, second, target) => for {
       lines <- IO(new ConcurrentLinkedQueue[String])
       // A server that was not stopped: a commit through another storage of the source, after the run's second piece.
       disturbed <- migration(source, target, small, lines, step => IO.whenA(step == StoreMigration.Step.Piece(2L))(first.open(policy, profile, indexing).items.commit(op("p:written-meanwhile"), Bot, Later).void)).run.attempt
