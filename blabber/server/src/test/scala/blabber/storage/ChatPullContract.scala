@@ -4,6 +4,7 @@ import blabber.domain.*
 import blabber.support.*
 import blabber.support.Fixtures.*
 import cats.effect.{IO, Ref}
+import cats.effect.std.Queue
 import cats.syntax.all.*
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
@@ -161,8 +162,9 @@ abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
 
   check("a pull beside posts answers nothing at or below its cursor and nothing above its head; followed by its head it meets every message once, and what it acknowledged never passes the head of the room") { store =>
     val Posts = 40
-    /** Follows the room by the head of each answer until the posts have ended and the head is the last of them. */
-    def follow(of: Participant, cursor: Int, met: Vector[Int], done: Ref[IO, Boolean]): IO[Vector[Int]] = for {
+    /** Follows the room by the head of each answer, telling `heads` the head of every answer, until the posts have
+      * ended and the head is the last of them. */
+    def follow(of: Participant, cursor: Int, met: Vector[Int], done: Ref[IO, Boolean], heads: Queue[IO, Int]): IO[Vector[Int]] = for {
       answer <- pull(store, of, after = cursor, limit = Posts).map(_.getOrElse(fail("the participant is not active")))
       acked <- recorded(store, of.id).map(_._1)
       head <- store.read(_.room(MainRoom).map(_.lastSeq).getOrElse(fail("the room is absent")))
@@ -170,15 +172,21 @@ abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
       _ = assert(answer.omitted == 0 && seqs == seqs.sorted && seqs.forall(seq => seq > cursor && seq <= answer.head), s"after $cursor, head ${answer.head}: $seqs")
       // It acknowledged its cursor, which the answer's head had reached, and nothing the room has not reached.
       _ = assert(cursor <= acked && acked <= head && answer.head <= head, s"after $cursor: acknowledged $acked, answered ${answer.head}, the room at $head")
+      _ <- heads.offer(answer.head)
       ended <- done.get
-      all <- if (ended && answer.head == Posts) IO.pure(met ++ seqs) else follow(of, answer.head, met ++ seqs, done)
+      all <- if (ended && answer.head == Posts) IO.pure(met ++ seqs) else follow(of, answer.head, met ++ seqs, done, heads)
     } yield all
+    /** The follower has answered a head of at least `seq`. */
+    def reached(seq: Int, heads: Queue[IO, Int]): IO[Unit] = heads.take.flatMap(head => if (head >= seq) IO.unit else reached(seq, heads))
     for {
       alice <- agent(store, "alice", "pi:a1", "api")
       bob <- agent(store, "bob", "pi:b1", "reviewer")
       done <- Ref.of[IO, Boolean](false)
-      following <- follow(bob, 0, Vector.empty, done).start
-      _ <- (1 to Posts).toList.traverse_(n => post(store, alice, s"message $n"))
+      heads <- Queue.unbounded[IO, Int]
+      following <- follow(bob, 0, Vector.empty, done, heads).start
+      // The follower pulls without a pause while the posts go on; a message is posted once the follower has answered
+      // the one before it, so that its pulls have cursors all along the room, whatever the scheduling.
+      _ <- (1 to Posts).toList.traverse_(n => post(store, alice, s"message $n") *> IO.whenA(n < Posts)(IO.race(reached(n, heads), following.joinWithNever).void))
       _ <- done.set(true)
       met <- following.joinWithNever
       kept <- recorded(store, bob.id)
