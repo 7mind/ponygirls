@@ -47,7 +47,9 @@ trait ChatStore {
     * no longer stands learns nothing of the room; where a store waits for the participant
     * ([[ChatTransaction.lockParticipants]]), after that wait. What `judge` throws fails the pull, and then nothing of
     * the pull exists. The participant and the head of its room are then taken from one state of the store, the
-    * answer's state, which is the one the judgement read or a later one. The answer has that head, and of the messages
+    * answer's state, which is the one the judgement read or a later one. That state holds what every unit of work,
+    * and every pull, that ended before the call began wrote: a pull that waits and reads again once a commit was
+    * announced depends on it. The answer has that head, and of the messages
     * above `after` and not above that head that are [[blabber.domain.Message.deliverableTo]] the participant as that
     * state has it the newest `limit`, oldest first, with the number of those the limit left out: read as
     * [[ChatReads.pending]] reads them, each with its recipients and all of them with the count in one state of the
