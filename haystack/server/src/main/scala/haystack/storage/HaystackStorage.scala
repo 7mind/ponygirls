@@ -70,7 +70,14 @@ trait HaystackStorage {
     * (none when the store no longer holds that revision: the publication stays hidden and is rebuilt). In units of
     * work of a bounded number of items, each item with its projection in the unit that read it; an item whose stored
     * text cannot be read fails it `unavailable` and leaves projected the items of the units that ended before its own.
-    * Repeating it changes nothing. It never changes an item or its history. */
+    * Repeating it changes nothing. It never changes an item or its history.
+    *
+    * A commit and this project a revision by one function of its canonical text (`ProjectionPolicy.project`): an item
+    * whose current revision was committed under this corpus policy keeps the head that commit made, whatever order or
+    * spelling its request had. Where the index holds other content under the version this projects (the head of a
+    * server that projected otherwise), it refuses the projection as a `conflict` and this fails with that refusal, as
+    * it does for an item it cannot read. Under a corpus policy of another name every head is another version, which
+    * this replaces. */
   def initializeProjection: IO[Unit]
 }
 object HaystackStorage {
