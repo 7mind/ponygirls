@@ -24,7 +24,7 @@ import ProblemPassages.{Carry,Decision,Part,Point,Window}
   * whenever it does. */
 abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=5.minutes
-  /** The claim order of the suite's claims and worker iterations, through ClaimOrderFixtures (ClaimOrderAnnotationContinuationTest:
+  /** The claim order of the suite's claims and worker iterations, through ClaimOrderFixtures (ClaimOrderContinuationRerun:
     * the same cases under the waiting order, every job at most LargeJobs.windows windows: the claims of a fresh lane);
     * `claimTrace` records the claims of the waiting order. */
   protected def claimOrder: ClaimOrderSetting = ClaimOrderSetting.SourceId
@@ -374,7 +374,9 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     * (`continued`), or answered whole, the write acceptAnnotation with continuations 0; then the job is made claimable
     * again and the next claim completes it. `read`: what the caller reads of the job beside, right after the failed write. */
   protected def failedWrite[A](f: ContractStore,config: Config,archive: SessionArchive,failure: WriteFailure,continued: Boolean)(read: UUID => A): (WriteOutcome,A) = {
-    def normalized(line: String): String = line.replaceAll("jobId=\\S+","jobId=J").replaceAll("fence=\\d+","fence=F").replaceAll("nextAttemptAt=\\S+","nextAttemptAt=T")
+    // The number of `waitingSeconds` (a claim's line under the waiting order) is this process's clock against the store's
+    // time since the job waits: no fact of the write, and equal in two runs only by their timing.
+    def normalized(line: String): String = line.replaceAll("jobId=\\S+","jobId=J").replaceAll("fence=\\d+","fence=F").replaceAll("nextAttemptAt=\\S+","nextAttemptAt=T").replaceAll("waitingSeconds=-?\\d+","waitingSeconds=N")
     val receipt=archive.ingest("a",source(texts(64))); val id=receipt.jobId
     val armed=new java.util.concurrent.atomic.AtomicBoolean(true); val log=new WorkerLog
     val failing=new ForwardingArchive(archive) {
@@ -1147,13 +1149,17 @@ class AnnotationContinuationTest extends AnnotationContinuationContract(Postgres
   }}
 
 }
-/** U4c (claim-order DESIGN §9; spec §5.2/§5.3): AnnotationContinuationTest's cases under the waiting order (`indexing.claimOrder`
-  * "waiting"): its claims and worker iterations those of a fresh lane (every job at most LargeJobs.windows windows). Each case
-  * also asserts that its claims went through the waiting order: at least one, each with ClaimOrder's facts of its lane, none
-  * through today's claim. U4c's job of more than LargeJobs.windows windows is ClaimOrderLargeContinuationContract's, on both stores.
-  * No in-memory leg: the contract's case S7 compares the worker's `job claimed` line of two runs, whose `waitingSeconds` is this process's clock against the store's time since the job waits, and an in-memory store's clock is not the process's. */
-final class ClaimOrderAnnotationContinuationTest extends AnnotationContinuationTest with ClaimOrderRequiresPostgres {
+/** U4c (claim-order DESIGN §9; spec §5.2/§5.3): AnnotationContinuationContract's cases under the waiting order
+  * (`indexing.claimOrder` "waiting"), on both stores: its claims and worker iterations those of a fresh lane (every job at most
+  * LargeJobs.windows windows). Each case also asserts that its claims went through the waiting order: at least one, each with
+  * the facts of its lane (ClaimFacts), none through today's claim. U4c's job of more than LargeJobs.windows windows is
+  * ClaimOrderLargeContinuationContract's. */
+trait ClaimOrderContinuationRerun extends AnnotationContinuationContract {
   override protected def claimOrder: ClaimOrderSetting = ClaimOrderSetting.Waiting
   override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+ new TestTransform("claims of the waiting order",test =>
     test.withBody(() => { claimTrace.clear(); val result=test.body(); claimTrace.assertWaiting(test.name); result }))
 }
+final class ClaimOrderAnnotationContinuationDummyTest extends AnnotationContinuationContract(MemoryAdapter) with ClaimOrderContinuationRerun
+/** The PostgreSQL leg: AnnotationContinuationTest's cases, its PostgreSQL-only ones too, under the waiting order; without the
+  * owned database of scripts/test-postgres.sh every case fails. */
+final class ClaimOrderAnnotationContinuationTest extends AnnotationContinuationTest with ClaimOrderContinuationRerun with ClaimOrderRequiresPostgres
