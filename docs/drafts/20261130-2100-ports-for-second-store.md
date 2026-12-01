@@ -378,11 +378,12 @@ Kept in `.local/storage-ports/evidence/blabber-ports-second-store/` (index `veri
 **New cases**, 21 on each store, in suites of their own (no existing suite got a case, and no existing case was
 changed, split or skipped): `ChatStoreContract` 8 (through the port alone), `StoreFailureContract` 9 (through the
 service over `FailingChatStore`, a store that fails where a case says, and `PartialExpiryStore`), and
-`StoreFailureHttpContract` 4 (through the routes and the live hub). Ten test stores inside existing suite files got
-the port's new entry, one line each (`read` runs as their `transaction` does, or fails as it does); `ObservedStore`
+`StoreFailureHttpContract` 4 (through the routes and the live hub). Nine test stores inside existing suite files and
+`ExhaustedStore` got the port's new entry, one line each (`read` runs as their `transaction` does, or fails as it
+does, or reaches the underlying `read`); `ObservedStore`
 counts units of both kinds and reaches the underlying `read`; `HookedStore` passes the barriers of the reads.
 
-**Mutations** (`mutations/summary.txt`, with each diff): 26 changes of the behaviour, each applied alone and
+**Mutations** (`mutations/summary.txt`, with each diff): 27 changes of the behaviour, each applied alone and
 reverted; each failed at least one new case, and every new case failed under at least one. The adapter's mutations
 ran on the leg of the adapter (PostgreSQL: the reading view, `lockRoom` without its lock, the room's creation,
 `lockParticipants`, the acknowledgement's `GREATEST`, `expire`'s purge), the service's and the transport's on the
