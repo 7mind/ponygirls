@@ -1040,6 +1040,29 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       assertEquals((signingIn(w, "192.0.2.1", "bob", Password)._1.status, signingIn(w, "192.0.2.2", "carol", ImperativePassword)._1.status), (Status.Ok, Status.Ok))
     }
   }
+  modes.foreach { (mode, snapshot) =>
+    test("the credential gate brackets a sign-in's derivation: while one is held back between its two units of work the gate's one place stays " +
+        s"taken, and a second sign-in is answered 503 with Retry-After and verifies nothing ($mode)") {
+      val paced = new Paced
+      world(gate = CredentialGate.resource(1, 0), paced = Some(paced)) { w =>
+        w.snapshot.set(snapshot())
+        // A name nobody has: the declared sign-in with imperative accounts off, the imperative core with them on.
+        val hold = paced.hold("synthetic-wrong-password", 1)
+        val (turnedAway, checks, held) = (for {
+          signing <- sending(w, "203.0.113.1", "nobody", "synthetic-wrong-password").start
+          _ <- IO.blocking(hold.derived.await())
+          before <- IO(paced.checked.size)
+          turnedAway <- sending(w, "203.0.113.2", "nobody", Password)
+          after <- IO(paced.checked.size)
+          _ <- IO(hold.release.countDown())
+          held <- signing.joinWithNever
+        } yield (turnedAway, (before, after), held)).unsafeRunSync()
+        assertEquals((turnedAway._1.status, code(turnedAway._2), retryAfter(turnedAway._1)),
+          (Status.ServiceUnavailable, Some("unavailable"), Some(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString)))
+        assertEquals((checks, answered(held)), ((1, 1), Refused))
+      }
+    }
+  }
   test("a sign-in whose hash is replaced after each of its verifications is given the bound's derivations and then answered 503 with Retry-After: " +
       "it establishes nothing, and the next sign-in is served") {
     val paced = new Paced
