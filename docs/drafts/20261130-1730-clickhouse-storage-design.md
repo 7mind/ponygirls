@@ -765,6 +765,27 @@ proposal:
   of the new failures), P16, the adapter statements P8 and P9, and Chronicle (P15, P21, and the unification of its
   `StorageFailure` with the shared one).
 
+### 6.3 The account ports on the engine (slice S2-A, 2026-12-01)
+
+`shared/service-auth-clickhouse` implements the account ports of `shared/service-auth` on the engine
+(`ClickHouseAccountStorage`; its README says how each guarantee holds and where the store differs from PostgreSQL).
+For the rows of the table above that name an account port, as slice S2-P had restated them, the adapter keeps the
+sentence as it stands; none had to be weakened further:
+
+| # | Sentence (after S2-P) | On the engine |
+|---|---|---|
+| P1 | `AccountStorage.transaction`: the classes after which nothing exists; any other failure leaves the outcome unknown | The engine's failures pass through unchanged. `store-unavailable` carries no class (the port has none for a store that may take the unit later): its callers take it for an unknown outcome, which is less than the engine knows |
+| P2 | `AccountSessions.lockOwners`: of two units that name a common owner one takes effect after the other, or one fails `conflict-with-writer` | Kept, and coarser: it holds for every two units that write, whatever they name. The method takes nothing and reads nothing: a unit reads one state from its opening read on |
+| P3 | `AccountStorage.read`: a unit that only reads | `ClickHouseEngine.read`: every call of the unit answers from one state (the port lets a store do so), and it waits for no writer |
+| P17 | The directory lock of the account repositories, `AccountStore.installDeclared`, `IndexingPreferences.lock` | As P2. A unit of another adapter that read a preference and commits after a change of it is refused: what `IndexingPreferenceSql.lockRead` is for on PostgreSQL |
+| P19 | A unit lasts at most the store's bound: `unit-too-long` | 60 s from the opening read. A declared sign-in holds its unit, and with it the queue of the process, for one password derivation (measured in the module's README); no account operation is near the bound |
+| P20 | A unit changes at most the store's bound: `unit-too-large` | One block. The largest account unit is a reconciliation: three row versions for each session or token it ends |
+
+P7 concerns no account row: the account rows hold `java.time.Instant`s, kept as given. Not sentences, and new with
+the adapter: after a restart of the server the first unit of each process that writes fails `store-unavailable`
+(the engine's step 5), so one sign-in of each process is answered `503`; and every writing unit of a process waits for
+the one before it, a sign-in's password derivation included (5.4, 5.9).
+
 ### 6.1 Owner decision Q254
 
 Answered since the first version of this document: for values that PostgreSQL computes and callers observe, the port

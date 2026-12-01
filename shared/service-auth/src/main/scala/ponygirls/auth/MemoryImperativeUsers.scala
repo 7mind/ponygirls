@@ -24,7 +24,7 @@ import java.time.{Clock, Instant}
   *    imperative core truncates to microseconds before it writes). The size limits of PostgreSQL's text and byte
   *    strings and the range of its timestamps are not modelled. */
 final class MemoryImperativeUsers extends ImperativeUserRepository {
-  import MemoryRows.{hex64, refuse, text}
+  import RowChecks.{checked, refuse, text, texts}
   private var userRows = Map.empty[String, StoredImperativeUser]
   private var enrollmentRows = Map.empty[String, StoredEnrollment]
 
@@ -37,18 +37,6 @@ final class MemoryImperativeUsers extends ImperativeUserRepository {
     * connection. `sessions` and `history` are the service's ports in the same transaction. */
   def accounts(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory,
     hasher: PasswordHasher, clock: Clock): ImperativeAccounts = new ImperativeAccounts(this, settings, declared, sessions, history, hasher, clock)
-
-  /** The text columns of a user row. */
-  private def texts(row: StoredImperativeUser): Unit =
-    text((Vector(row.id, row.email, row.passwordHash, row.totp.keyId) ++ row.createdBy ++ row.approvedBy)*)
-  /** The checks of the users table on a row; the e-mail address is measured in characters, as the table measures it. */
-  private def checked(row: StoredImperativeUser): Unit = {
-    val emailLength = row.email.codePointCount(0, row.email.length)
-    if (!row.id.matches(ImperativePolicy.UsernamePattern)) refuse("a user id outside the username pattern")
-    if (emailLength < ImperativePolicy.EmailMinimumLength || emailLength > ImperativePolicy.EmailMaximumLength) refuse("the length of an e-mail address")
-    if (FailurePath.values.exists(path => row.counter(path).failures < 0)) refuse("a negative failure counter")
-    if (row.status == AccountStatus.Pending && row.admin) refuse("a pending administrator")
-  }
 
   def lockDirectory(): Unit = ()
   def users: Vector[StoredImperativeUser] = userRows.values.toVector.sortBy(_.id)
@@ -74,8 +62,7 @@ final class MemoryImperativeUsers extends ImperativeUserRepository {
   def enrollments: Vector[StoredEnrollment] = enrollmentRows.values.toVector.sortBy(row => (row.createdAt, row.id))
   def enrollmentByDigest(digest: String): Option[StoredEnrollment] = { text(digest); enrollmentRows.values.find(_.digest == digest) }
   def putEnrollment(row: StoredEnrollment): Unit = {
-    text(row.id, row.digest, row.username, row.createdBy)
-    hex64(row.digest)
+    RowChecks.enrollment(row)
     val kept = enrollmentRows.filterNot(_._2.username == row.username)
     if (kept.contains(row.id) || kept.values.exists(_.digest == row.digest)) refuse("an enrollment of another name has this id or digest")
     enrollmentRows = kept + (row.id -> row)

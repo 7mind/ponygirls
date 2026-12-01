@@ -23,7 +23,7 @@ let
   shared = [ "shared/lossless-json/src/main" "shared/baboon-runtime/src/main"
     "shared/service-runtime/src/main" "shared/service-auth/src/main" "shared/model-http/src/main"
     "shared/retrieval-core/src/main" "shared/retrieval-postgres/src/main" "shared/clickhouse-runtime/src/main"
-    "shared/retrieval-clickhouse/src/main" ];
+    "shared/service-auth-clickhouse/src/main" "shared/retrieval-clickhouse/src/main" ];
   manure = [ "manure/server/src" "manure/server/native-image" ];
   manureScripts = [ "scripts/manure-native-image.sh" "scripts/manure-probe-classpath.sh" ];
   # The shared test-only password hasher, which Manure's suites give their account plane on both stores (sbt test->test
@@ -50,9 +50,12 @@ let
     "shared/retrieval-core/src/test" "shared/retrieval-postgres/src/test" ];
   # The engine's suites need a ClickHouse server: they run in a check of their own, not in shared-jvm.
   clickhouseRuntimeTests = [ "shared/clickhouse-runtime/src/test" ];
+  # The account storage on ClickHouse: its suites run in a check of their own, on a ClickHouse server.
+  serviceAuthClickhouseTests = [ "shared/service-auth-clickhouse/src/test" ];
   # The retrieval index on ClickHouse: its suites run in a check of their own, on an owned ClickHouse server.
   retrievalClickhouseTests = [ "shared/retrieval-clickhouse/src/test" ];
-  sharedTests = [ "shared/baboon-runtime/src/test" ] ++ sharedModuleTests ++ clickhouseRuntimeTests ++ retrievalClickhouseTests;
+  sharedTests = [ "shared/baboon-runtime/src/test" ] ++ sharedModuleTests ++ clickhouseRuntimeTests ++ serviceAuthClickhouseTests
+    ++ retrievalClickhouseTests;
   ontologyRuntime = [ "ontology/generated/scala" "ontology/generated/wire"
     "ontology/server/src/main" "ontology/migrations" ];
   ontologyTests = [ "ontology/server/src/test" "ontology/models" "ontology/scripts"
@@ -109,6 +112,10 @@ in {
   clickhouseRuntimeJvmTests = backendSource "clickhouse-runtime-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [
     "shared/clickhouse-runtime/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "nix/tests/with-owned-clickhouse-test.py"
     "scripts/junit-gate.py" ]);
+  # Its suites are the account contracts of shared/service-auth (sbt test->test) with the engine's fixtures (test->test).
+  serviceAuthClickhouseJvmTests = backendSource "service-auth-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests
+    ++ serviceAuthClickhouseTests ++ [ "shared/service-auth/src/test"
+    "shared/service-auth-clickhouse/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
   # The contract suites of the retrieval index are test sources of model-http, the owned-server fixtures of the engine.
   retrievalClickhouseJvmTests = backendSource "retrieval-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests
     ++ [ "shared/model-http/src/test" ] ++ retrievalClickhouseTests ++ [

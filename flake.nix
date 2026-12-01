@@ -1333,7 +1333,7 @@
           chronicle-backend = self.packages.${system}.chronicle.backendValidation;
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
-            chronicle-backend-full haystack-jvm blabber-jvm shared-jvm clickhouse-runtime-jvm retrieval-clickhouse-jvm;
+            chronicle-backend-full haystack-jvm blabber-jvm shared-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
           chronicle-account-e2e = pkgs.callPackage ./nix/tests/chronicle-account-e2e.nix {
             chroniclePackage = self.packages.${system}.chronicle;
@@ -1510,6 +1510,8 @@
                 service-unit-graph-vm hm-service-unit-graph-vm
                 # No service depends on shared/clickhouse-runtime yet: its suites belong to `all` only.
                 clickhouse-runtime-jvm
+                # Nor on shared/service-auth-clickhouse.
+                service-auth-clickhouse-jvm
                 # Nor on shared/retrieval-clickhouse, the retrieval index on it.
                 retrieval-clickhouse-jvm;
             };
