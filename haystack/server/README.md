@@ -125,10 +125,13 @@ ones and all others. What it costs:
   identity. Lexical queries find every item as soon as the server is ready. Semantic and hybrid queries find an item
   once the worker has embedded it again and count the others as `pending` until then.
 - Hits name the new policy's identity (`policy` of a retrieved source).
+- On ClickHouse nothing that is replaced is collected yet (the engine does not collect: "Reads grow with history"
+  below). Each start under another name therefore adds, for good, one more copy of every item's index rows to what
+  the store holds and to what its reads cost.
 
 After one start under another name the earlier name may be configured again: by then it names another version of
-every head too, and no start refuses it; it costs the same once more. A store that only servers with the correction
-wrote never needs any of this.
+every head too, and no start refuses it; it costs the same once more, on ClickHouse another lasting copy, and is
+never needed. A store that only servers with the correction wrote never needs any of this.
 
 What the order of an item's chunks decides besides: the order in which the worker sends an item's texts to the
 embedding endpoint, and, on ClickHouse only, which of several chunks of one item that match a query equally a hit
