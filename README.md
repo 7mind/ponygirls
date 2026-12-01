@@ -683,7 +683,13 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
     section, so that one file names both stores (the migration between them
     will read both), and the service does not use it; not given, nothing of
     PostgreSQL is rendered. The same holds for `clickhouse` while PostgreSQL is
-    selected. A store that is configured and not selected is not waited for.
+    selected. A store that is configured and not selected is not waited for,
+    and its password file is not read: to prepare a cut-over, a host that
+    serves on PostgreSQL can be given the ClickHouse provider (with a password
+    the provider creates) and the `clickhouse` section in one activation. That
+    activation restarts Haystack's set-up and server units once, because their
+    configuration file changes, and the service serves again without a start
+    by hand; nothing of the unselected store is waited for or read.
   - Selecting a store moves no data: a start on a new store starts empty (the
     migration tool is not built yet).
   - **A start takes time that grows with the store.** On ClickHouse the
@@ -712,8 +718,11 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
     module warning says so at every evaluation. What an operator can rely on
     is a cold copy: stop `ponygirls-clickhouse.service` (the units that require
     it stop with it), copy the provider's whole state root with ownership and
-    modes, start it again; the password files are kept separately. A copy
-    taken while the server runs is not a backup.
+    modes, then start Haystack's unit, `<prefix>-haystack.service` (NixOS:
+    `haystack.service`), which starts the key's unit and the server through
+    `Requires`. Starting `ponygirls-clickhouse.service` alone is not enough:
+    it brings back neither the key's unit nor Haystack. The password files
+    are kept separately. A copy taken while the server runs is not a backup.
   - Refused at evaluation: `storage = "clickhouse"` without the `clickhouse`
     options, PostgreSQL without `database`, a `clickhouse.url` the server
     would refuse (anything but `http` or `https`, user information, a path, a
@@ -857,9 +866,11 @@ Haystack and Manure.
   `haystack-setup.service` is ordered after and requires the key's readiness
   unit, `ponygirls-clickhouse-database-haystack.service`. What else the
   selection changes, the absence of a backup and what is refused are as in
-  "Haystack on ClickHouse" above; here a password file that is given for a
-  store that is not selected is loaded as a credential too, so it must exist
-  when the units start.
+  "Haystack on ClickHouse" above. The units that set up and serve load the
+  selected store's password only: a section given for the other store names
+  its place (`$CREDENTIALS_DIRECTORY/database-password` or
+  `…/clickhouse-password`) without the file being loaded or read, so it need
+  not exist yet when they start.
 - **`nixosModules.chronicle`** — the native archive/search server, consuming an
   explicit database connection, runtime credentials and optional reverse proxy.
   `homeManagerModules.chronicle` configures MCP access and the opt-in Linux

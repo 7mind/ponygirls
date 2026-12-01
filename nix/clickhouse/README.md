@@ -205,7 +205,10 @@ own place (`shared-clickhouse` copies a stopped root and serves from the copy, a
 
 None exists yet: no tool, no schedule, no restore procedure. What an operator can rely on today is a **cold copy**:
 stop `ponygirls-clickhouse.service` (the units that require it stop with it), copy the whole state root with ownership
-and modes, start. The copy is a complete store, as above; the passwords' files are the operator's own to keep. A copy
+and modes, then start what was stopped with it: each consuming service's unit (Haystack: `haystack.service`, under
+Home Manager `<prefix>-haystack.service`), which starts its key's unit and the server through `Requires`. Starting
+`ponygirls-clickhouse.service` alone is not enough: it brings back no key's unit and no consumer ("Lifecycle"). The
+copy is a complete store, as above; the passwords' files are the operator's own to keep. A copy
 taken while the server runs is not a backup, and the server's own `BACKUP` to a file or a disk is refused: this
 configuration names no place for one (`backups.allowed_path`, `backups.allowed_disk`).
 
