@@ -24,8 +24,8 @@ until step 3.
   (all six; Log, 01:34 UTC), without landing.
   None of it is landed: the last landing run (on `5e90aa4d`) ended with case 6 of the restart acceptance INVALID
   for a reason outside the tree, and the owner has been asked how to proceed (Q264).
-- Running when this was written: S2-R (`agent/retrieval-clickhouse`) and S2-A (`agent/accounts-clickhouse`),
-  each with a review gate. F7 and S2-E2 are merged. To integrate a
+- Running when this was written: S2-R (`agent/retrieval-clickhouse`) and a test-only follow-up of S2-A
+  (`agent/accounts-standing-case`), each with a review gate. F7, S2-E2 and S2-A are merged. To integrate a
   slice: read its report and its review, apply or schedule every advisory, `git merge --no-ff`, add a Log line.
 - Open decisions: Q263 (may one case's log comparison leave out `waitingSeconds`), Q264 (the INVALID case 6).
 - To land: `.local/storage-ports/land-storage-ports-2.sh WORKTREE SHORT_HEAD NEW_OUTDIR` on a clean detached
@@ -110,7 +110,7 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | S2-P | Step 2 (Q261): the port changes of the ClickHouse design for the shared retrieval port, the shared account port and Haystack. A failure vocabulary for stores (`ponygirls.storage.StorageFailure`: `outcome-unknown`, `conflict-with-writer`, `unit-too-long`, `unit-too-large`) and what Haystack's callers and the shared worker do for each class; units of work that only read (`RetrievalStore.read` over `RetrievalReads`, `AccountStorage.read` over `AccountReads`) and their callers; the sentences of the design's section 6 restated (its 6.2 says row by row what was adopted, what differently and what is open); `EpochSeconds` bounded to 38 digits on each side of the decimal point. PostgreSQL's statements and transactions are as before (a statement trace of Haystack is identical). Record: `docs/drafts/20261130-2100-ports-for-second-store.md`. Open: Blabber's and Manure's ports, Chronicle | `agent/ports-for-second-store` | on `agent/storage-ports` (merged at `42a2c78b`), not on `main` |
 | S2-E2 | Step 2: the engine's answers closed before any adapter is built on it (the third review's findings). An answer is the server's only if it names the statement's query id; the next slot after a used-up token is taken at the pace of a repeat and not by a closing engine; every setting by which a profile or a session of the server changed an acknowledged answer or an acknowledged block travels with the statement (the design's experiments 20 and 21, section 11 f); the four classes of S2-P's vocabulary are `ponygirls.storage.StorageFailure`s, and the module's README says what an adapter maps | `agent/clickhouse-runtime-answers` | on `agent/storage-ports` (merged at `29366ce9`), not on `main` |
 | S2-R | Step 2: the retrieval index on the engine (`shared/retrieval-clickhouse`: `RetrievalUnit`, `RetrievalReads`, `RetrievalStore`; the contract suites on three stores; the worker's pacing) | `agent/retrieval-clickhouse` | started 2026-12-01 01:45 UTC |
-| S2-A | Step 2: the account storage on the engine. `shared/service-auth-clickhouse` (`ponygirls.auth.clickhouse`): `AccountRepository`, `ImperativeUserRepository` and `IndexingPreferences` over the rows of one unit of the engine, beneath the module's own logic, so that the account rules exist once for three stores; what a store of rows shares is in `shared/service-auth` and used by the in-memory storage too (`RepositoryAccountStore`: the composition above the rows; `RowChecks`: what the tables refuse of a value; `IndexingPreference.changed`: the epoch's rule), no PostgreSQL building block touched (the statement trace of four account contract suites on PostgreSQL identical before and after: 13,364 statements); `ClickHouseAccountStorage` (`AccountStorage`) and, over a view of the engine the caller supplies, `ClickHouseAccounts`; the name space `account.*` (`AccountKinds`); `IndexingPreferenceLayout`, the preference rows for an index of the retrieval adapter. The six account contracts on three stores (114 cases on ClickHouse, none changed) and 40 ClickHouse-only cases for what the store does in place of PostgreSQL's lock waits (two engines over one database, faults by the engine's proxy, the server killed); check `service-auth-clickhouse-jvm`, a member of `verify-all` only | `agent/accounts-clickhouse` | delivered 2026-12-01, not merged |
+| S2-A | Step 2: the account storage on the engine. `shared/service-auth-clickhouse` (`ponygirls.auth.clickhouse`): `AccountRepository`, `ImperativeUserRepository` and `IndexingPreferences` over the rows of one unit of the engine, beneath the module's own logic, so that the account rules exist once for three stores; what a store of rows shares is in `shared/service-auth` and used by the in-memory storage too (`RepositoryAccountStore`: the composition above the rows; `RowChecks`: what the tables refuse of a value; `IndexingPreference.changed`: the epoch's rule), no PostgreSQL building block touched (the statement trace of four account contract suites on PostgreSQL identical before and after: 13,364 statements); `ClickHouseAccountStorage` (`AccountStorage`) and, over a view of the engine the caller supplies, `ClickHouseAccounts`; the name space `account.*` (`AccountKinds`); `IndexingPreferenceLayout`, the preference rows for an index of the retrieval adapter. The six account contracts on three stores (114 cases on ClickHouse, none changed) and 40 ClickHouse-only cases for what the store does in place of PostgreSQL's lock waits (two engines over one database, faults by the engine's proxy, the server killed); check `service-auth-clickhouse-jvm`, a member of `verify-all` only | `agent/accounts-clickhouse` | on `agent/storage-ports` (merged at `cd287695`), not on `main` |
 | S2-H, S2-M | Step 2 to 4 for Haystack: its items on the engine with both adapters in one unit, the configuration that selects the store, its contract suites on ClickHouse, the native image; then the migration tool from PostgreSQL | | not started |
 
 Integration branch: `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`). Slice branches start
@@ -388,6 +388,31 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   writes fails `store-unavailable` (the engine's step 5): one `503` for each process; (3) S2-H passes the retrieval
   adapter `IndexingPreferenceLayout`'s kind, prefix, key and two expressions; (4) an account boundary with its own
   owner keys (Manure, Chronicle) has no facade on this store yet.
+- 2026-12-01 03:55 UTC: S2-A merged at `cd287695` (reviewed, approved). `shared/service-auth-clickhouse`: the
+  row-level repositories of the account library implemented over one engine unit, so the library's rules exist
+  once for three stores; 114 contract cases on ClickHouse with none split or weakened, 40 ClickHouse-only cases
+  (two engines racing, sign-in against lost standing, unknown outcome, server kills); check
+  `service-auth-clickhouse-jvm` in the sandbox: 10 suites, 154 cases. It changed `shared/service-auth` main by
+  extraction (`RowChecks`, `RepositoryAccountStore`; the in-memory classes delegate): PostgreSQL's statement
+  trace of the account contracts is identical before and after (13,364 statements). Measured: token check 24 ms
+  (PostgreSQL 1.1 ms), declared sign-in 190 ms (139 ms), token issue 85 ms (2.3 ms).
+  Findings: a password is verified inside its unit, so a sign-in attempt holds the writer queue for one
+  derivation (decision Q266); a failed imperative sign-in writes a row version that nothing collects yet; with
+  the standing check of `Accounts.establish` removed, no contract case failed on memory or ClickHouse.
+  Follow-up started: `agent/accounts-standing-case` (a contract case on three stores for that check; one
+  scheduling-dependent assertion of the race suite).
+
+### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
+
+- Deletion and collection of old log rows and versions (design 5.8): without it the log, the start-up chain check
+  and every credential check grow without bound, the last one driven by unauthenticated sign-in attempts.
+- Sign-in verification outside the writer queue (Q266).
+- A power-loss test; an independent review or a model check of the commit protocol (each of the engine's three
+  reviews found a further hole in what counts as a genuine answer; the protocol itself held under every forced
+  fault).
+- Non-retryable HTTP answers for `unit-too-long` and `unit-too-large`; one engine per process and database,
+  enforced at wiring.
+- Believed, not shown: an intermediary that copies a request's query id; a server profile's row `filter`.
 
 ## Owner decisions
 
@@ -406,6 +431,8 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   product code).
 - Q261: go on with the ClickHouse design on one self-hosted node; adopt the port changes; Haystack first.
 - Q262: keep `claimHead` as built: no savepoint on an owner's first probe.
+- Pending: Q266 (sign-in verification inside the unit holds ClickHouse's writer queue: change the account port
+  now, before production, for ClickHouse only, or accept).
 - Pending: Q265 (may the ClickHouse legs of the retrieval contracts declare a per-test bound above munit's 30 s
   default; options: a tmpfs for the test server, fewer units in two cases, or not running them there).
 - Pending: Q263 (may `normalized` leave out the number after `waitingSeconds=`), Q264 (how to handle the
