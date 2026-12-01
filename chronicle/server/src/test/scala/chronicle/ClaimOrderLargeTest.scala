@@ -14,8 +14,7 @@ import scala.jdk.CollectionConverters.*
   *
   * On both stores (slice F7): the cases arrange and read the queue through the store's hooks (QueueHooks), claim through
   * the archive's port and run the worker over either archive, so the lanes' handling of large jobs is held against the
-  * PostgreSQL archive's statements and against the in-memory archive's use of the rule (ClaimRule) alike. The job that
-  * publishes incrementally is PostgreSQL's alone (ClaimOrderLargeTest). */
+  * PostgreSQL archive's statements and against the in-memory archive's use of the rule (ClaimRule) alike. */
 abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ClaimOrderFixtures.*
   // Sources of up to 9,600 messages indexed through the worker, and queues of 702 sources.
@@ -62,6 +61,24 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(after.count(_=="released"),1,s"released by the cancellation: $events")
   }
 
+  test("T5: a Running incremental job whose lease ended, total 113 windows of which it indexes 10 (the incident's 1,013 and 10 scaled down), is reclaimed by a class lane and runs there without a deferral; today's lanes without the permit pass it") { store(adapter) { s =>
+    val c=s.config; val a=s.archive
+    val request=windows(103,"live")
+    val first=a.ingest("a",request)
+    val log=new WorkerLog
+    assert(worker(a,c,admission(c),log).onceInLane(lane0).unsafeRunSync())
+    assertEquals(a.session("a",first.sessionId).indexedRevision,Some(1),"the parent generation is published")
+    val second=a.ingest("a",windows(113,"live").copy(requestId=UUID.randomUUID(),expectedRevision=1,source=request.source))
+    assertEquals(second.sessionId,first.sessionId)
+    s.plant(second.jobId)(row => Planted.leaseEnded(s)(row).copy(total=Some(113)))
+    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,300,LargeJobs.Skipped),None,"today's claim without the permit passes a job of 113 windows")
+    assert(worker(a,c,admission(c),log).onceInLane(freshLane).unsafeRunSync())
+    assertEquals(deferrals(log),Nil)
+    assertEquals(claimLine(log,second.jobId).map(_.split(' ').filter(f => f.startsWith("lane=") || f.startsWith("reclaimed=")).mkString(" ")),List("lane=2 reclaimed=true"))
+    assert(log.lines.exists(line => line.startsWith(s"publication started jobId=${second.jobId}") && line.contains("totalWindows=113") && line.contains("publication=incremental")),log.lines.filter(_.startsWith("publication")).mkString("\n"))
+    assertEquals(s.queueRow(second.jobId).state,JobState.Complete)
+    assertEquals(a.session("a",second.sessionId).indexedRevision,Some(2))
+  }}
   test("T5 worker run: only lane 0 ever runs a job of more than 100 windows; lane 0 acquires the large-job permit once and holds it across its claims until the run is cancelled; cancelled mid-job the job keeps its lease, is reclaimed after it ends, and lane 0 of the restarted worker, again holding the permit throughout, runs it to completion") {
     val config=waiting(Fixtures.config(),lanes=3)
     store(adapter,config) { s =>
@@ -166,28 +183,5 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   }}
 }
 final class ClaimOrderLargeDummyTest extends ClaimOrderLargeContract(MemoryAdapter)
-/** The PostgreSQL leg; without the owned database of scripts/test-postgres.sh every case fails, as before the contract.
-  * What its own case says of today's claim without the permit (it passes a lease-ended job whose recorded window count
-  * is above LargeJobs.windows), T11 (flag off) states on both stores. */
-final class ClaimOrderLargeTest extends ClaimOrderLargeContract(PostgresAdapter) with ClaimOrderRequiresPostgres {
-  import ClaimOrderFixtures.*
-  // PostgreSQL-only: incremental publication (the job indexes the 10 windows after its published parent's cut); every publication of the in-memory archive is a root (DummyArchive.publicationParent), so there a class lane sizes all 113 windows and defers the job.
-  test("T5: a Running incremental job whose lease ended, total 113 windows of which it indexes 10 (the incident's 1,013 and 10 scaled down), is reclaimed by a class lane and runs there without a deferral; today's lanes without the permit pass it") { postgres { (s,db,a) =>
-    val c=s.config
-    val request=windows(103,"live")
-    val first=a.ingest("a",request)
-    val log=new WorkerLog
-    assert(worker(a,c,admission(c),log).onceInLane(lane0).unsafeRunSync())
-    assertEquals(a.session("a",first.sessionId).indexedRevision,Some(1),"the parent generation is published")
-    val second=a.ingest("a",windows(113,"live").copy(requestId=UUID.randomUUID(),expectedRevision=1,source=request.source))
-    assertEquals(second.sessionId,first.sessionId)
-    set(db,second.jobId,leaseEnded+",total_windows=113")
-    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,300,LargeJobs.Skipped),None,"today's claim without the permit passes a job of 113 windows")
-    assert(worker(a,c,admission(c),log).onceInLane(freshLane).unsafeRunSync())
-    assertEquals(deferrals(log),Nil)
-    assertEquals(claimLine(log,second.jobId).map(_.split(' ').filter(f => f.startsWith("lane=") || f.startsWith("reclaimed=")).mkString(" ")),List("lane=2 reclaimed=true"))
-    assert(log.lines.exists(line => line.startsWith(s"publication started jobId=${second.jobId}") && line.contains("totalWindows=113") && line.contains("publication=incremental")),log.lines.filter(_.startsWith("publication")).mkString("\n"))
-    assertEquals(row(db,second.jobId).state,"Complete")
-    assertEquals(a.session("a",second.sessionId).indexedRevision,Some(2))
-  }}
-}
+/** The PostgreSQL leg; without the owned database of scripts/test-postgres.sh every case fails, as before the contract. */
+final class ClaimOrderLargeTest extends ClaimOrderLargeContract(PostgresAdapter) with ClaimOrderRequiresPostgres
