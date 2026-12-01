@@ -11,10 +11,19 @@ let
   indexingPolicy = import ../lib/service-indexing-options.nix { inherit lib; };
   store = import ../lib/service-clickhouse-options.nix { inherit lib; };
   onClickhouse = store.selected cfg;
-  # Each store's section is rendered, and its password loaded, when its options are given; the service uses the
-  # selected one, and its units wait for that one alone.
+  # Each store's section is rendered when its options are given; the service uses the selected one, and its units
+  # wait for that one alone and load its password alone.
   clickhousePasswordCredName = "clickhouse-password";
   clickhousePassword = cfg.clickhouse != null && cfg.clickhouse.passwordFile != null;
+  # The stores' passwords as credential entries, by store. The units that set up and serve load the selected store's:
+  # neither check-config, migrate nor serve reads the password of a section whose store is not selected, and a file
+  # that does not exist yet (a provider creates it seconds after an activation that adds it) would keep a unit that
+  # loads it from starting. The section still names its place, `$CREDENTIALS_DIRECTORY/<name>`: a unit for the
+  # migration between the stores, ordered after both readiness units, loads both entries.
+  storeCredentials = {
+    ${store.postgresql} = lib.optional (cfg.database != null) "database-password:${cfg.database.passwordFile}";
+    ${store.clickhouse} = lib.optional clickhousePassword "${clickhousePasswordCredName}:${cfg.clickhouse.passwordFile}";
+  };
 
   # Credential names are fixed derivations of user/token ids (no secrets in
   # the store; systemd loads the digest files listed here).
@@ -50,8 +59,7 @@ let
   credentials = lib.flatten (lib.mapAttrsToList (userId: user: lib.mapAttrsToList
     (tokenId: token: "${credName userId tokenId}:${token.tokenHashFile}") user.tokens
     ++ lib.optional (user.passwordHashFile != null) "${passwordCredName userId}:${user.passwordHashFile}") cfg.users)
-    ++ lib.optional (cfg.database != null) "database-password:${cfg.database.passwordFile}"
-    ++ lib.optional clickhousePassword "${clickhousePasswordCredName}:${cfg.clickhouse.passwordFile}"
+    ++ storeCredentials.${cfg.storage}
     ++ lib.optional (cfg.retrieval.embedding != null) "embedding-key:${cfg.retrieval.embedding.credentialFile}"
     ++ lib.optional cfg.accounts.enable "${accountsKeyCredName}:${cfg.accounts.keyFile}";
   serverConfig = pkgs.writeText "haystack-server.json" (builtins.toJSON ({

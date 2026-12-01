@@ -105,14 +105,19 @@ let
       [ onClickhouse withDatabase onPostgresql alone external everything ];
     # The provider beside it is the provider alone: Haystack's module adds nothing to its units.
     provider-units = (units onClickhouse) ? ponygirls-clickhouse && (units onClickhouse).${lib.removeSuffix ".service" keyUnit}.requires == [ "ponygirls-clickhouse.service" ];
-    # Both sections, ClickHouse selected: PostgreSQL's section is rendered and its password loaded, and the units
-    # still wait for ClickHouse alone; no dump is made of a store that is not selected.
-    both-on-clickhouse = named "database-password:" withDatabase == [ "database-password:/run/secrets/haystack-database" ]
+    # Both sections, ClickHouse selected: PostgreSQL's section is rendered, and the units that set up and serve
+    # neither load its password nor wait for it (a file that a provider has yet to create cannot keep them from
+    # starting); no dump is made of a store that is not selected.
+    both-on-clickhouse = named "database-password:" withDatabase == [ ]
       && named "clickhouse-password:" withDatabase == [ "clickhouse-password:/run/secrets/haystack-clickhouse" ]
+      && credentials withDatabase == credentials onClickhouse && (units withDatabase).haystack-setup.serviceConfig.LoadCredential == credentials withDatabase
       && (units withDatabase).haystack-setup.after == [ keyUnit ] && (units withDatabase).haystack-setup.requires == [ keyUnit ]
       && !(units withDatabase ? haystack-backup);
-    # Both sections, PostgreSQL selected: the units wait for PostgreSQL's unit alone, the dump exists, no warning.
-    both-on-postgresql = named "clickhouse-password:" onPostgresql == [ "clickhouse-password:/run/secrets/haystack-clickhouse" ]
+    # Both sections, PostgreSQL selected: the units wait for PostgreSQL's unit alone and load its password alone,
+    # the dump exists, no warning.
+    both-on-postgresql = named "clickhouse-password:" onPostgresql == [ ]
+      && named "database-password:" onPostgresql == [ "database-password:/run/secrets/haystack-database" ]
+      && credentials onPostgresql == credentials alone && (units onPostgresql).haystack-setup.serviceConfig.LoadCredential == credentials onPostgresql
       && (units onPostgresql).haystack-setup.after == [ postgresql.readinessUnit ] && (units onPostgresql).haystack-setup.requires == [ postgresql.readinessUnit ]
       && (units onPostgresql) ? haystack-backup && onPostgresql.systemd.timers ? haystack-backup
       && !(lib.any (lib.hasPrefix "smind.services.haystack") onPostgresql.warnings);
