@@ -127,8 +127,8 @@ Another file is refused before anything is made. With `createPassword` a missing
 written. The server gets `SHA-256(password ‖ salt)` and the salt in the statement that creates the user, never the
 password. An existing user keeps its hash: no statement of the provider changes one. After every provisioning the
 provider signs in as the user with the file; a file that does not match **fails** the unit
-(`runtime authentication failed; existing user password was NOT rotated`) and changes nothing. To change a password,
-an operator alters the user as the administrator and replaces the file.
+(`runtime authentication failed; existing user password was NOT rotated`) and no stored hash is changed. To change a
+password, an operator alters the user as the administrator and replaces the file.
 
 Password files follow `nix/postgres`: a managed symlink (agenix) is followed and its target checked; a file readable by
 group or others, a FIFO, a directory or a device is refused, each without blocking. On NixOS a key without
