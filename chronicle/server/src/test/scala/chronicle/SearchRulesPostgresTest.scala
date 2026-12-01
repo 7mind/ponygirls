@@ -231,13 +231,18 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     val differing=new Differences
     // PostgresSearch.filter casts both sides of a time bound, a text, to timestamptz: its microseconds since the epoch.
     def microseconds(text: String): String = s"(extract(epoch FROM ($text)::timestamptz)*1000000)::bigint"
+    // The definition's answer for a text against PostgreSQL's (None: the cast refuses it). A definition that fails for
+    // a text the JVM reads differs from PostgreSQL, which places the text or refuses it.
+    def compare(text: String,stored: Option[Long],refusal: String): Unit = Try(SearchPolicy.microsecond(text)) match {
+      case Success(defined) => if(defined!=stored) differing.add(s"$text: PostgreSQL ${stored.fold(refusal)(_.toString)}, definition ${defined.fold("none")(_.toString)}")
+      case Failure(error) => differing.add(s"$text: PostgreSQL ${stored.fold(refusal)(_.toString)}, the definition fails with $error")
+    }
     // Every half of a microsecond there is: the 1,000,000 fractions of six digits and a 5.
     val second=Instant.parse("2026-02-03T00:00:00Z").getEpochSecond*1000000L
     var uneven=0; var above=0; var carried=0
     val halves=scan(c,s"SELECT k,${microseconds("'2026-02-03T00:00:00.'||lpad(k::text,6,'0')||'5Z'")} FROM generate_series(0,999999) k") { row =>
-      val k=row.getInt(1); val stored=row.getLong(2); val text=f"2026-02-03T00:00:00.$k%06d5Z"
-      val defined=SearchPolicy.microsecond(text)
-      if(!defined.contains(stored)) differing.add(s"$text: PostgreSQL $stored, definition ${defined.fold("none")(_.toString)}")
+      val k=row.getInt(1); val stored=row.getLong(2)
+      compare(f"2026-02-03T00:00:00.$k%06d5Z",Some(stored),"refuses it")
       val even=k+k%2
       if(stored-second!=even) { uneven+=1; if(stored-second>even) above+=1 }
       if(stored-second==1000000L) carried+=1
@@ -252,8 +257,7 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     }.toList
     var refused=Map.empty[String,Int]; var another=0; var ties=0; var unevenTies=0; var next=0; var zoned=0
     read.zip(observed).foreach { (text,stored) =>
-      val defined=SearchPolicy.microsecond(text)
-      if(defined!=stored.toOption) differing.add(s"$text: PostgreSQL ${stored.fold(state => s"refuses it with $state",_.toString)}, definition ${defined.fold("none")(_.toString)}")
+      compare(text,stored.toOption,stored.fold(state => s"refuses it with $state",_ => ""))
       stored match {
         case Left(state) => refused=refused.updated(state,refused.getOrElse(state,0)+1)
         case Right(value) =>
@@ -490,8 +494,12 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     def instants(text: String): Instant = Instant.parse(text)
     val differing=new Differences
     var reads=0; var selections=0; var some=0; var decimal=0; var exact=0
-    def compare(filter: SearchFilter): Unit = {
-      val wanted=passing(filter,placed)
+    // A definition that does not place a time of this case, each of which PostgreSQL places, differs from it.
+    def compare(filter: SearchFilter): Unit = Try(passing(filter,placed)) match {
+      case Failure(error) => differing.add(s"after ${filter.after.getOrElse("none")}, before ${filter.before.getOrElse("none")}: the definition fails: $error")
+      case Success(wanted) => compared(filter,wanted)
+    }
+    def compared(filter: SearchFilter,wanted: List[String]): Unit = {
       selections+=wanted.size; if(wanted.nonEmpty && wanted.size<sessions.size-sessions.count(_._2.isEmpty)) some+=1
       if(passing(filter,even)!=wanted) decimal+=1
       if(passing(filter,instants)!=wanted) exact+=1
@@ -527,9 +535,10 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     var refused=0
     formed.zipWithIndex.foreach { (bound,index) =>
       val filter=if(index%2==0) unfiltered.copy(after=Some(bound)) else unfiltered.copy(before=Some(bound))
-      SearchPolicy.microsecond(bound) match {
-        case Some(_) => compare(filter)
-        case None =>
+      Try(SearchPolicy.microsecond(bound)) match {
+        case Failure(error) => differing.add(s"the bound $bound: the definition fails with $error")
+        case Success(Some(_)) => compare(filter)
+        case Success(None) =>
           refused+=1
           val failures=List[(String,() => Any)]("the tag catalog" -> (() => store.search.tags("a",TagSearchQuery("",filter,None,100))),"the facets" -> (() => store.search.facets("a",filter)),"search" -> (() => store.search.search("a",SearchQuery("",SearchMode.Lexical,filter,3,0),None)))
           failures.foreach { (read,run) => reads+=1; Try(run()) match {
@@ -540,7 +549,7 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     }
     val started=sessions.flatMap(_._2)
     val halves=started.count(text => Instant.parse(text).getNano%1000==500)
-    val measured=s"${sessions.size} sessions, ${started.size} with a start at ${started.map(placed).distinct.size} microseconds ($halves starts at a half of a microsecond); ${filters.size} filters and ${formed.size} bounds of every form ($refused that the definition does not place) in $reads reads: " +
+    val measured=s"${sessions.size} sessions, ${started.size} with a start at ${started.flatMap(text => Try(placed(text)).toOption).distinct.size} microseconds ($halves starts at a half of a microsecond); ${filters.size} filters and ${formed.size} bounds of every form ($refused that the definition does not place) in $reads reads: " +
       s"$selections selections, $some filters that pass some sessions and not all; the decimal rounding to the even microsecond answers $decimal filters otherwise, a comparison of the instants $exact"
     assertEquals(differing.result,none,measured)
     assert(sessions.size==96 && halves>25 && filters.size>630 && some>350 && decimal>60 && exact>100 && refused>25 && formed.size-refused>90,measured)

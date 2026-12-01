@@ -50,6 +50,10 @@ final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean
   *    How near a piece is does not order rows.
   *  - '''A semantic window is exact.''' Every qualifying piece is compared with the vector; the window is the nearest
   *    ones, pieces of equal distance by session, ordinal and id. It is never short, so no read fails for it.
+  *  - '''A stored start that the port's time rule does not place''' ([[SearchPolicy.microsecond]]: outside its domain),
+  *    which [[SearchIndex]] leaves to the backend, fails a read `projection` when a time bound is compared with it: in
+  *    a session of the reader's corpus whose project and branch pass the filter. A read without a time bound compares
+  *    none. PostgreSQL fails in those cases too, with its statement's failure, and in others of its own.
   *
   * What it charges for the page of `sourceSearch`, the rows a backend selects by its own layout, is the JSON of each
   * returned row and, for a cursor's anchor, the key read again; PostgreSQL charges the rows of its page relation. */
