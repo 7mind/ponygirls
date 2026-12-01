@@ -169,6 +169,11 @@ class Refused(Exception):
     """Something this run does not own: never adopted, signalled, administered or sent credentials."""
 
 
+class NoFreePort(Exception):
+    """The port choice found no number to hand out: the harness's own failure, which says nothing about a case. It is not
+    among the errors main turns into a case's INVALID: it ends the run (after the cleanup)."""
+
+
 # ---------------------------------------------------------------- ownership
 
 class Root:
@@ -195,10 +200,32 @@ def clean_env(**extra):
     return {k: v for k, v in os.environ.items() if not k.startswith(('PG', 'PONYGIRLS_'))} | dict(LC_ALL='C') | extra
 
 
-def free_port():
-    with socket.socket() as candidate:
-        candidate.bind(('127.0.0.1', 0))
-        return candidate.getsockname()[1]
+# The port choice asks the kernel for at most this many numbers. The kernel's own choice is passed over only when a process
+# listens on that number on another address than 127.0.0.1, which is rare per choice: the kernel draws from thousands.
+PORT_CANDIDATES = 16
+
+
+def free_port(candidates=None):
+    """A loopback port number for a listener of this run (PostgreSQL, a service, case 5's own): the kernel finds it free on
+    127.0.0.1 and, by the interlock's own scan (`listeners`), no process listens on it on any address. The kernel's choice
+    alone is not enough: it also gives out a number on which another process listens on [::1] or another address, and the
+    interlock (`holds_listener`) then refuses every request to the service that got it. `candidates`: the numbers to ask
+    the kernel for in turn, 0 = its own choice; default: its own choice PORT_CANDIDATES times (the self-check names them).
+    None of them can be handed out: NoFreePort."""
+    rejected = []
+    for requested in (0,) * PORT_CANDIDATES if candidates is None else candidates:
+        with socket.socket() as probe:
+            try:
+                probe.bind(('127.0.0.1', requested))
+            except OSError as error:
+                rejected.append(f'bind {requested}: {error.strerror}')
+                continue
+            port = probe.getsockname()[1]
+            if not listeners(port):
+                return port
+            rejected.append(f'{port} has a listener')
+    raise NoFreePort(f'harness error, not a verdict: none of {len(rejected)} candidate port numbers is free on 127.0.0.1 and without a listener on any address '
+                     f'({"; ".join(rejected)})')
 
 
 def closed(port):
@@ -234,9 +261,15 @@ def socket_inodes(pid):
     return found
 
 
+def listeners(port):
+    """The inodes of the TCP sockets listening on the port number, on any address, IPv4 or IPv6: the one scan of the interlock
+    (`holds_listener`) and of the port choice (`free_port`)."""
+    return {inode for state, local, _, inode in tcp_sockets() if state == '0A' and local == port}
+
+
 def holds_listener(port, pid):
     """Every TCP listener on the port (any address, IPv4 or IPv6) is a socket the process holds, and there is one."""
-    listening = {inode for state, local, _, inode in tcp_sockets() if state == '0A' and local == port}
+    listening = listeners(port)
     try:
         return bool(listening) and listening <= socket_inodes(pid)
     except OSError:
@@ -1238,7 +1271,7 @@ def case_5(run):
     held = {}
     for name in SERVICES:
         listener = socket.socket()
-        listener.bind(('127.0.0.1', 0))
+        listener.bind(('127.0.0.1', free_port()))
         listener.listen(1)
         held[name] = listener
     ports = {name: listener.getsockname()[1] for name, listener in held.items()}
@@ -2744,9 +2777,10 @@ def enforcement_checks(m):
 
 
 def self_check():
-    """The interlocks refuse what this run does not own, PostgreSQL tools get no inherited override, the set table is rule
-    set r7's, r7's enforcement holds (enforcement_checks), and the line patterns take the spec's formats and nothing near
-    them. No packages, no cluster, loopback stubs only; seconds."""
+    """The interlocks refuse what this run does not own, the port choice hands out no number on which another process
+    listens (on any address), PostgreSQL tools get no inherited override, the set table is rule set r7's, r7's enforcement
+    holds (enforcement_checks), and the line patterns take the spec's formats and nothing near them. No packages, no
+    cluster, loopback stubs only; seconds."""
     failures = []
 
     def refused(label, action):
@@ -2758,7 +2792,7 @@ def self_check():
         failures.append(label)
         print(f'not ok - accepted: {label}', flush=True)
 
-    root, other, foreign, listener = Root(), Root(), Path(tempfile.mkdtemp(prefix='restart-acc-foreign.', dir=SHORT_TMP)), None
+    root, other, foreign, listener, loopback6 = Root(), Root(), Path(tempfile.mkdtemp(prefix='restart-acc-foreign.', dir=SHORT_TMP)), None, None
     try:
         refused('a directory outside this run\'s root', lambda: root.owned(foreign))
         refused('another run\'s root', lambda: root.owned(other.path / 'pg/data'))
@@ -2785,13 +2819,39 @@ def self_check():
         refused('a root whose marker another run rewrote', lambda: root.owned(root.path / 'pg'))
         (root.path / MARKER).write_text(root.nonce + '\n')
         mine = socket.socket()
-        mine.bind(('127.0.0.1', 0))
+        mine.bind(('127.0.0.1', free_port()))
         mine.listen(1)
         held = holds_listener(mine.getsockname()[1], os.getpid())
         mine.close()
         print(f'{"ok" if held else "not ok"} - this process\'s own listener is recognized', flush=True)
         if not held:
             failures.append('own listener')
+        # The port choice (owner decision Q264). Another process listens on a number on [::1] only: the kernel still gives the
+        # number out for 127.0.0.1, and the interlock refuses whoever listens there. So the choice must pass the number over.
+        number = free_port()
+        loopback6 = spawn([sys.executable, '-c', 'import socket,sys,time\ns=socket.socket(socket.AF_INET6);s.bind(("::1",int(sys.argv[1])));s.listen();'
+                           'print(s.getsockname()[1],flush=True);time.sleep(60)', str(number)], stdout=subprocess.PIPE, text=True)
+        assert loopback6.stdout.readline().strip() == str(number), 'the self-check\'s other process listens on [::1] on the number it was given'
+        mine = socket.socket()
+        mine.bind(('127.0.0.1', number))
+        mine.listen(1)
+        refused('a port this process listens on (127.0.0.1) while another process listens on it too ([::1] only)', lambda: owned_listener(number, os.getpid()))
+        mine.close()
+        chosen = free_port(candidates=(number,) + (0,) * PORT_CANDIDATES)
+        passed_over = chosen != number and not listeners(chosen)
+        print(f'{"ok" if passed_over else "not ok"} - port choice: a number on which another process listens on [::1] only is passed over '
+              f'(candidates: {number}, then the kernel\'s choices; handed out: {chosen})', flush=True)
+        if not passed_over:
+            failures.append('port choice: a foreign [::1] listener')
+        try:
+            exhausted = False, f'handed out {free_port(candidates=(number, number))}'
+        except NoFreePort as error:
+            exhausted = True, str(error)
+        print(f'{"ok" if exhausted[0] else "not ok"} - port choice: with no other candidate than that number it ends in NoFreePort, not in a port '
+              f'({exhausted[1]})', flush=True)
+        if not exhausted[0]:
+            failures.append('port choice: no candidate left')
+        stop_group(loopback6, KILL_WAIT_S)
         os.environ.update(PGHOSTADDR='192.0.2.1', PGSERVICE='elsewhere', PONYGIRLS_PASSWORD_FILE='/elsewhere')
         leaked = sorted(k for k in clean_env() if k.startswith(('PG', 'PONYGIRLS_')))
         print(f'{"not ok" if leaked else "ok"} - PostgreSQL tools and the provider get no PG*/PONYGIRLS_* override: {leaked}', flush=True)
@@ -2808,8 +2868,9 @@ def self_check():
         if not unsignalled:
             failures.append('forced stop without identity')
     finally:
-        if listener is not None:
-            stop_group(listener, KILL_WAIT_S)
+        for process in (listener, loopback6):
+            if process is not None:
+                stop_group(process, KILL_WAIT_S)
         shutil.rmtree(foreign)
         other.remove()
         root.remove()
@@ -3103,7 +3164,7 @@ def main(argv):
         for ident in selected:
             try:
                 results.append(CASES[ident](run))
-            except (AssertionError, Refused, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:
+            except (AssertionError, Refused, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:  # not NoFreePort: it ends the run
                 print(f'case {ident}: INVALID (harness: {type(error).__name__}: {str(error)[:1000]})', flush=True)
                 results.append(dict(case=ident, verdict='INVALID', harnessError=f'{type(error).__name__}: {str(error)[:2000]}'))
     finally:
