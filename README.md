@@ -165,11 +165,11 @@ What each level proves, and the on-demand checks, are in the "Validation" sectio
 
 The native Haystack, Manure and Blabber executables are built by default for x86-64 level 3 with the SHA extensions
 (`nativeCpuTarget` below). The checks that run such a default executable in the build sandbox (`haystack-native`,
-`haystack-browser`, `manure-native`, `manure-client`, `manure-config`, `blabber-native`, `blabber-contract-native`,
-`blabber-hm-server`) need a builder CPU with those features. The virtual-machine checks that run one
-(`onDemand.manure-vm`, `onDemand.manure-portable-root`) run under software emulation with the test driver's CPU model
-(`-cpu max`), which has them; with hardware acceleration (KVM) the guest gets the host's CPU, so the host needs them
-too. `manure-posix-acceptance` runs a probe still built for the oldest baseline.
+`haystack-clickhouse-native`, `haystack-browser`, `manure-native`, `manure-client`, `manure-config`, `blabber-native`,
+`blabber-contract-native`, `blabber-hm-server`) need a builder CPU with those features. The virtual-machine checks that
+run one (`onDemand.manure-vm`, `onDemand.manure-portable-root`) run under software emulation with the test driver's CPU
+model (`-cpu max`), which has them; with hardware acceleration (KVM) the guest gets the host's CPU, so the host needs
+them too. `manure-posix-acceptance` runs a probe still built for the oldest baseline.
 
 Restart acceptance (on demand, not part of verify): [`scripts/restart-acceptance.sh`](scripts/restart-acceptance.sh)
 runs the three service packages of the tree against a PostgreSQL cluster of its own and stops, restarts, fences and
