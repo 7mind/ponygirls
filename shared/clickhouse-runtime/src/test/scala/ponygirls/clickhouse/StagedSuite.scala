@@ -109,7 +109,7 @@ final class StagedSuite extends ServerSuite {
     val proxy = new FaultProxy(db.server.uri)
     run(engine(db, db.wire(proxy.uri)).use { engine =>
       for {
-        _ <- IO(proxy.arm(_.parameter("query").contains("INSERT INTO head_chunks FORMAT JSONEachRow"), Fault.Garble(FaultProxy.Foreign)))
+        _ <- IO(proxy.arm(_.parameter("query").contains("INSERT INTO head_chunks FORMAT JSONEachRow"), Fault.Replace(FaultProxy.Foreign)))
         abandoned <- engine.staging { staging =>
           val stage = staging.open(Chunks, "ns", "source")
           val answered = try { stage.insert((0 until 3).map(chunk)); "acknowledged" } catch { case failure: ClickHouseFailure => failure.code }

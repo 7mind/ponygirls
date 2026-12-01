@@ -1,6 +1,7 @@
 package ponygirls.clickhouse
 
 import io.circe.Json
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 
 /** The commit protocol of design 5.2 as a state machine, against scripted answers and a clock the test moves: no server.
@@ -17,6 +18,8 @@ final class UnitMachineSuite extends munit.FunSuite {
     bench.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(head, Stamp0) }
   private def write(unit: WriteView): String = { unit.put(row("item", "a", "x")); "result" }
   private def field(commit: Sent.Commit, name: String): Json = commit.rows.head.hcursor.downField(name).focus.get
+  /** A request without its query id: what two attempts of one block have in common. */
+  private def unasked(request: WireRequest): List[(String, String)] = request.query.filterNot(_._1 == "query_id")
   private def ended(bench: Bench): Unit = assert(bench.script.finished, bench.script.problems)
 
   test("a unit commits by one block under the slot's token and the read-back of the slot") {
@@ -28,9 +31,13 @@ final class UnitMachineSuite extends munit.FunSuite {
     assertEquals(commit.rows.map(_.noSpaces), Vector(
       """{"seq":1,"kind":"commit","key":"00000000000000000001","deleted":0,"body":"","s1":"","s2":"","n1":0,"n2":0,"t1":"0000000000.000000","a1":[],"a2":[],"commit_id":"id-2","prev":0,"void":0,"writer":"id-1","issued_at":"1700000000.000","valid_until":"1700000005.000"}""",
       """{"seq":1,"kind":"item","key":"a","deleted":0,"body":"x","s1":"","s2":"","n1":0,"n2":0,"t1":"0000000000.000000","a1":[],"a2":[],"commit_id":"id-2","prev":0,"void":0,"writer":"id-1","issued_at":"1700000000.000","valid_until":"1700000005.000"}"""))
-    assertEquals(commit.request.query, List("query" -> "INSERT INTO control FORMAT JSONEachRow", "database" -> "db", "wait_end_of_query" -> "1", "max_execution_time" -> "20",
-      "async_insert" -> "0") ++ ClickHouseClient.OverflowModes.map(_ -> "throw") ++
-      List("insert_deduplication_token" -> "slot-1", "insert_deduplicate" -> "1", "max_threads" -> "1", "max_insert_threads" -> "1"))
+    // Its query id is the writer's third: after the registration and the opening read. One block for the slot's token and
+    // one block for the unit, whatever the server's profile.
+    assertEquals(commit.request.query, List("query" -> "INSERT INTO control FORMAT JSONEachRow", "query_id" -> "query-3", "database" -> "db", "wait_end_of_query" -> "1",
+      "max_execution_time" -> "20", "async_insert" -> "0") ++ ClickHouseClient.OverflowModes.map(_ -> "throw") ++ ClickHouseClient.AsWritten ++
+      List("insert_deduplication_token" -> "slot-1", "insert_deduplicate" -> "1", "deduplicate_insert" -> "enable", "max_insert_block_size" -> "1048449",
+        "max_insert_block_size_bytes" -> "0", "min_insert_block_size_rows" -> "1048449", "min_insert_block_size_bytes" -> "268402944", "use_strict_insert_block_limits" -> "0",
+        "max_threads" -> "1", "max_insert_threads" -> "1"))
   }
 
   test("the next unit of the writer does not register again, opens at the slot it committed and commits in the next") {
@@ -104,7 +111,8 @@ final class UnitMachineSuite extends munit.FunSuite {
     ended(b)
     val attempts = b.script.commits
     assertEquals(attempts.size, 4)
-    assert(attempts.forall(attempt => java.util.Arrays.equals(attempt.request.body, attempts.head.request.body) && attempt.request.query == attempts.head.request.query))
+    assert(attempts.forall(attempt => java.util.Arrays.equals(attempt.request.body, attempts.head.request.body) && unasked(attempt.request) == unasked(attempts.head.request)))
+    assertEquals(attempts.flatMap(attempt => Engines.asked(attempt.request)).distinct.size, 4, "each attempt travels under a query id of its own")
     assertEquals(b.pace.nanos(), (Limits.repeatPause * 3).toNanos, "one pause before each repeat")
   }
 
@@ -116,7 +124,7 @@ final class UnitMachineSuite extends munit.FunSuite {
   }
 
   test("the restart exit: a repeat refused `registered` ends in a fresh registration and one read of the slot, with no void header") {
-    def exit(inSlot: WireAnswer): (Either[String, String], Bench) = {
+    def exit(inSlot: Reply): (Either[String, String], Bench) = {
       val b = bench()
       begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("registered") }
         .step { case Sent.Register("id-3") => done }.step { case Sent.Slot(Slot1, _) => inSlot }
@@ -147,7 +155,7 @@ final class UnitMachineSuite extends munit.FunSuite {
   }
 
   test("the close: a repeat refused `lease` or `not_stale` reads the slot and, if it is empty, decides it by a void header") {
-    def close(constraint: String, afterVoid: WireAnswer): (Either[String, String], Bench) = {
+    def close(constraint: String, afterVoid: Reply): (Either[String, String], Bench) = {
       val b = bench()
       begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused(constraint) }
         .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => rows(s"""{"stamp":${Stamp0 + 7000}}""") }
@@ -165,7 +173,7 @@ final class UnitMachineSuite extends munit.FunSuite {
     val List(attempt, _, void) = afterClosed.script.commits
     assertEquals(void.rows.map(_.noSpaces), Vector(
       """{"seq":1,"kind":"commit","key":"00000000000000000001","deleted":0,"body":"","s1":"","s2":"","n1":0,"n2":0,"t1":"0000000000.000000","a1":[],"a2":[],"commit_id":"id-2/void","prev":0,"void":1,"writer":"id-1","issued_at":"1700000007.000","valid_until":"9999999999.999"}"""))
-    assertEquals(void.request.query, attempt.request.query)
+    assertEquals(unasked(void.request), unasked(attempt.request))
     // The void header is the head now: the next unit opens at it without a chain read. A slot another writer took is checked.
     afterClosed.script.step { case Sent.Open => opened(1, Stamp0) }
     afterTaken.script.step { case Sent.Open => opened(1, Stamp0) }.step { case Sent.Headers(_, Slot1, _) => links(1L -> 0L) }
@@ -174,7 +182,7 @@ final class UnitMachineSuite extends munit.FunSuite {
   }
 
   test("the close ends without a void header when the slot already holds the unit's commit or another writer's") {
-    def close(inSlot: WireAnswer): (Either[String, String], Bench) = {
+    def close(inSlot: Reply): (Either[String, String], Bench) = {
       val b = bench()
       begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("lease") }.step { case Sent.Slot(Slot1, _) => inSlot }
       (b.unit(write), b)
@@ -227,6 +235,44 @@ final class UnitMachineSuite extends munit.FunSuite {
     begin(chain, 3).step { case _: Sent.Headers => empty }.step { case Sent.Open => opened(3, Stamp0) }.step { case _: Sent.Headers => links(1L -> 0L, 2L -> 1L, 3L -> 2L) }
     assertEquals((chain.unit(write), chain.unit(_.head)), (Left("store-unavailable"), Right(3L)))
     ended(chain)
+  }
+
+  // What an intermediary before the server answers by itself (an empty 200), or from another statement.
+  test("a 200 that does not name the statement's query id is not the server's answer: a block so answered is sent again under its token, and a slot so read is read again") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => unsent }.step { case Sent.Commit(1, _, _) => misdirected(done) }.step { case Sent.Commit(1, _, _) => done }
+      .step { case Sent.Slot(Slot1, _) => misdirected(vacant) }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+      .step { case Sent.Open => opened(1, Stamp0) }
+    assertEquals(b.unit(write), Right("result"))
+    assertEquals(b.unit(_.head), Right(1L))
+    ended(b)
+    assertEquals(b.script.commits.map(_.slot), List(1L, 1L, 1L), "an empty slot was believed and the block sent for the next one")
+  }
+
+  test("a refusal that does not name the statement's query id is not the server's: the unit is in doubt, its block is sent again, and what the server says then holds") {
+    val landed = bench()
+    begin(landed, 0).step { case Sent.Commit(1, _, _) => misdirected(refused("lease")) }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(landed.unit(write), Right("result"))
+    ended(landed)
+    // The server's own refusal of the repeat finds the unit in doubt: the close.
+    val closed = bench()
+    begin(closed, 0).step { case Sent.Commit(1, _, _) => misdirected(refused("registered")) }.step { case Sent.Commit(1, _, _) => refused("lease") }
+      .step { case Sent.Slot(Slot1, _) => holder("of-another-writer") }
+    assertEquals(closed.unit(write), Left("lease-ended"))
+    ended(closed)
+  }
+
+  test("a snapshot read answered by an empty 200 that does not name its query id is not 'nothing found': the unit fails and does not commit") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Point("item", "a") => unsent }
+    assertEquals(b.unit { unit => if ((try unit.get("item", "a") catch { case _: ClickHouseFailure => None }).isEmpty) write(unit) else "found" }, Left("store-unavailable"))
+    ended(b)
+    assertEquals(b.script.commits, Nil)
+    // The server's own answer without a row is "nothing found".
+    val absent = bench()
+    begin(absent, 0).step { case Sent.Point("item", "a") => empty }
+    assertEquals(absent.unit(_.get("item", "a")), Right(None))
+    ended(absent)
   }
 
   test("in the close and in the restart exit a 200 that cannot be read is no answer either") {
@@ -292,7 +338,7 @@ final class UnitMachineSuite extends munit.FunSuite {
     var waits = List.empty[FiniteDuration]
     // The server is silent until a quarter of a second after the deadline; then it takes the block.
     val silentUntil = (Limits.duration + Limits.repeatPause).toNanos
-    lazy val attempt: PartialFunction[Sent, WireAnswer] = { case Sent.Commit(1, _, request) =>
+    lazy val attempt: PartialFunction[Sent, Reply] = { case Sent.Commit(1, _, request) =>
       attempts += 1
       waits ::= request.within
       if (answer.isDone && answeredAt.isEmpty) answeredAt = Some(b.pace.nanos())
@@ -319,6 +365,34 @@ final class UnitMachineSuite extends munit.FunSuite {
     begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => b.stopping = true; lost }
     assertEquals(b.unit(write), Left("outcome-unknown"))
     ended(b)
+  }
+
+  test("a store that acknowledges every block and shows every slot empty: each next slot is taken after a pause, the caller is told outcome-unknown at the unit's deadline, and a closing engine ends the unit") {
+    val b = bench()
+    begin(b, 0)
+    val answer = new java.util.concurrent.CompletableFuture[String]
+    var taken = Vector.empty[(Long, Long)]
+    var unpaced: Option[Long] = None
+    var answeredAt: Option[Long] = None
+    // The store answers so until the engine closes, a second after the unit's deadline.
+    val closingAt = (Limits.duration + 1.second).toNanos
+    lazy val attempt: PartialFunction[Sent, Reply] = { case Sent.Commit(slot, _, _) =>
+      if (taken.lastOption.exists(_._2 == b.pace.nanos())) { unpaced = Some(slot); throw new AssertionError(s"slot $slot was taken without a pause") }
+      taken :+= (slot, b.pace.nanos())
+      if (answer.isDone && answeredAt.isEmpty) answeredAt = Some(b.pace.nanos())
+      if (b.pace.nanos() >= closingAt) b.stopping = true
+      b.script.step { case Sent.Slot(_, _) => if (!b.stopping) b.script.step(attempt); vacant }
+      done
+    }
+    b.script.step(attempt)
+    b.writer.run(write, answer)
+    assertEquals(unpaced, None, "a next slot was taken without a pause")
+    ended(b)
+    assertEquals(outcome(answer), Left("outcome-unknown"))
+    assertEquals(answeredAt, Some(Limits.duration.toNanos), "told at the first block after the deadline, not earlier")
+    val slots = ((Limits.duration + 1.second) / Limits.repeatPause).toInt + 1
+    assertEquals(taken, (0 until slots).map(index => (index + 1L, (Limits.repeatPause * index.toLong).toNanos)).toVector, "one slot after another, one pause between two")
+    assertEquals(b.script.commits.map(commit => (field(commit, "prev"), field(commit, "commit_id"))).distinct, List((Json.fromInt(0), Json.fromString("id-2"))), "the same unit from the same head in every slot")
   }
 
   test("a unit above its rows or its bytes, or beyond its duration, is refused before any block is sent") {
@@ -404,7 +478,7 @@ final class UnitMachineSuite extends munit.FunSuite {
   }
 
   test("a broken chain is the engine's fault: the unit fails store-fault and so does every later unit, without a statement") {
-    def broken(head: Long, headers: WireAnswer): Bench = {
+    def broken(head: Long, headers: Reply): Bench = {
       val b = bench()
       b.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(head, Stamp0) }.step { case _: Sent.Headers => headers }
       assertEquals(b.unit(write), Left("store-fault"))
@@ -447,6 +521,44 @@ final class UnitMachineSuite extends munit.FunSuite {
     val read = b.script.requests.last.query.toMap
     assertEquals((read.get("param_head"), read.get("param_deadline"), read.get("max_threads")),
       (Some("5"), Some((Stamp0 + Limits.duration.toMillis).toString), Some("1")))
+  }
+
+  // What the callers of a storage port decide on (`StorageFailure.classOf`): the shared worker makes a unit again at once
+  // after `conflict-with-writer` and after nothing else.
+  test("the failures of the four classes every storage port names are StorageFailures of those classes, however they arise; the engine's own failures have no class") {
+    def thrown(b: Bench)(work: WriteView => Any): Throwable = intercept[java.util.concurrent.ExecutionException](b.started(work).get()).getCause
+    val closing = bench()
+    begin(closing, 0).step { case Sent.Commit(1, _, _) => closing.stopping = true; lost }
+    val broken = bench()
+    begin(broken, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => throw new IllegalStateException("after the block was sent") }
+    val taken = bench()
+    begin(taken, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("of-another-writer") }
+    val late = bench()
+    begin(late, 0)
+    val stale = bench()
+    begin(stale, 0).step { case Sent.Commit(1, _, _) => refused("not_stale") }
+    val expired = bench()
+    begin(expired, 0).step { case Sent.Point("item", "a") => failed(500, 395) }
+    val large = new Bench(Limits.copy(rows = 2))
+    begin(large, 0)
+    val classed = List(thrown(closing)(write), thrown(broken)(write), thrown(taken)(write), thrown(late) { unit => late.pace.advance(Limits.duration); write(unit) }, thrown(stale)(write),
+      thrown(expired)(_.get("item", "a")), thrown(large) { unit => unit.put(row("item", "a", "")); unit.put(row("item", "b", "")) })
+    assertEquals(classed, List(StorageFailureClass.OutcomeUnknown, StorageFailureClass.OutcomeUnknown, StorageFailureClass.ConflictWithWriter, StorageFailureClass.UnitTooLong,
+      StorageFailureClass.UnitTooLong, StorageFailureClass.UnitTooLong, StorageFailureClass.UnitTooLarge).map(StorageFailure(_, None)))
+    assertEquals(classed.map(StorageFailure.code).distinct, List(Some("outcome-unknown"), Some("conflict-with-writer"), Some("unit-too-long"), Some("unit-too-large")))
+
+    val lease = bench()
+    begin(lease, 0).step { case Sent.Commit(1, _, _) => refused("lease") }
+    val restarted = bench()
+    begin(restarted, 0).step { case Sent.Commit(1, _, _) => refused("registered") }
+    val unreachable = bench()
+    unreachable.script.step { case Sent.Register("id-1") => lost }
+    val faulted = bench()
+    faulted.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(2, Stamp0) }.step { case _: Sent.Headers => links(1L -> 0L) }
+    val own = List(thrown(lease)(write), thrown(restarted)(write), thrown(unreachable)(write), thrown(faulted)(write))
+    assertEquals(own, List(ClickHouseFailure.Kind.LeaseEnded, ClickHouseFailure.Kind.Unavailable, ClickHouseFailure.Kind.Unavailable, ClickHouseFailure.Kind.Fault).map(ClickHouseFailure(_)))
+    assertEquals((own.map(StorageFailure.classOf).distinct, own.map(_.getMessage)), (List(None), List("lease-ended", "store-unavailable", "store-unavailable", "store-fault")))
+    List(closing, broken, taken, late, stale, expired, large, lease, restarted, unreachable, faulted).foreach(ended)
   }
 
   test("the production bounds: 60 s, one block below 1 048 449 rows and 256 MiB, a quarter of a second between repeats") {
