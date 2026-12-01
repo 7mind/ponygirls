@@ -5,20 +5,28 @@ the schema change in the other three services and either building around or acce
 listed"). The decision is applied here, not reopened. No code, test or other document was changed; nothing was built,
 run or measured, and no service or database was contacted.
 
-Revision 2, after the first review. What changed: an older release cannot start on a moved database until the down
+Revision 3, after two reviews. Revision 2 changed: an older release cannot start on a moved database until the down
 script has run, and a table found there again ends the library's sessions (4.1 to 4.4; the first version said,
 wrongly, that such a start revived nothing); Chronicle's mutation mutex stays and a credential is pinned by its own
 row, so a sign-out and a renewal wait for no long mutation (2.9); the managed installation refuses what today's
 reconciliation refuses (2.5); a token is judged by its owner's enabled state and not by the fingerprint (2.3); a
-configured sign-in with a disabled projection row stays `401` (2.8); Chronicle's identity history is placed (2.8);
-the sweep's directory is stated (2.9); the slice plan's three details (section 8, 7.1).
+configured sign-in with a disabled projection row stays `401` (2.8). Revision 3 changes: the library's rule for a
+declared user is stated whole, with the empty owner id as a veto of its own and the three cases that pin today's
+behaviour (section 3, rows 24, 30, 31; 4.6; 7.1; P6); Chronicle's part in the core's operations is its own sessions
+over the library's, not callbacks (2.8, 9.1); what a token's gate does not cover in an older process (2.3, row 21);
+a token row that cannot be carried refuses the start (4.2); the form of stored cookies is read from the history
+(4.2); the slices' decisions (section 8).
 
 ## 0. How to read this
 
 - **R** marks a statement read in a file, with `path:line`. Without a prefix a path is of this worktree at `4229b3b1`
   (the integration branch `agent/storage-ports`). **AP:** is the slice in review that moves the password derivations
   out of the units of work (`.worktrees/wt-ponygirls-account-derivations` at `1869f8ca`, branch
-  `agent/account-derivations`): the shared port "as it will be". Its paths start at `shared/`.
+  `agent/account-derivations`): the shared port "as it will be". Its paths start at `shared/`. That branch has moved
+  since: on 2026-12-01 21:08 UTC its worktree was at `4a89e500`, five commits later, which change the rules of the
+  derivations and their Scaladoc and no line of `ImperativePorts.scala`, `AccountSql.scala`,
+  `SharedAccountSessions.scala`, `RepositoryAccountStore.scala` or the ClickHouse module (R
+  `git diff 1869f8ca..4a89e500`). Line numbers here stay those of `1869f8ca`.
 - **H** marks a statement about Chronicle's tests that a read-only helper read from this checkout at my brief; I
   checked the totals and the line numbers of `AccountHttpCharacterisationTest`, not every line.
 - **I** marks an inference: it follows from what was read and was not itself observed.
@@ -74,8 +82,9 @@ statements of the class `AccountStore` (R `Auth.scala:65-108`), the configured l
 token files, `:11-30`, stays), `PostgresLifecycle.scala:93,104,105`.
 
 **Kept in Chronicle, on purpose** (2.8, 2.9): its mutation mutex for an owner; the share lock on a user's row, now
-the projection's; the lock on a credential's row, now on the library's row through `pin`; and its identity history
-over `ch_users` (R `Auth.scala:109-110`).
+the projection's; the lock on a credential's row, now on the library's row through `pin`; its sessions for the
+core, now over the library's (the rest of `Auth.scala:65-108`); and its identity history over `ch_users`
+(R `Auth.scala:109-110`).
 
 **Calls of the library** (each in Chronicle's own unit of work: its `db.transaction` on PostgreSQL, its unit in
 memory, a unit of the engine on ClickHouse):
@@ -160,6 +169,12 @@ standard ones, their behaviour does not change, and their tables gain three colu
   every process. What the fingerprint protects there, that a process with an older declaration does not restore a
   disabled owner's authority, Chronicle's gate on the projection row keeps (section 3, row 28): the start that
   disables an owner disables the row that every process reads at every check.
+- **What the gate does not carry across processes.** It is judged by the directory of the process that checks. A
+  process in whose declaration the owner is absent or disabled answers `401` to the owner's tokens whatever the
+  projection says: for a user that a newer start added or enabled again, and for an imperative owner while that
+  process has the master switch off. Today such a process accepts the token as soon as the newer start has
+  committed, because it reads `ch_users` (R `Auth.scala:224`). Before the newer start it answered `401` to the same
+  token in both worlds, but for a user the newer start added. Row 21 of section 3 carries this as accepted.
 - **Stores.** No change of rows.
 
 ### 2.4 A session's end (D; P1 in section 10 offers to retire it instead)
@@ -261,57 +276,74 @@ together"); in memory over rows the service's unit owns, which needs the public 
 installing unit exists on all three (R AP:`DeclarativeAccounts.scala:251-255`, `RepositoryAccountStore.scala:75-80`,
 AP:`shared/service-auth-clickhouse/README.md:15`).
 
-**(b) `AccountEffects`**, what the library calls back inside that unit, where it decides something the service must
-mirror:
+**(b) The service's sessions for the core.** The core takes a service's `AccountSessions`, "service-owned sessions,
+tokens, owner locks and projections, in the caller's transaction" (R AP:`ImperativePorts.scala:45-74`), and Chronicle
+gives it one today (R `Auth.scala:65-108`). After the move Chronicle still gives it one: its own class over the
+library's sessions, which passes each call on and adds Chronicle's part. None of this is a callback of the library.
+
+| Call of the core | Chronicle's sessions do | R today |
+|---|---|---|
+| `lockOwners` | first Chronicle's mutation mutex of each owner, then the library's | `Auth.scala:67-68` |
+| `live` | where today's pins (the indexing transactions): the projection row shared and enabled, then the store's `pin` (2.9); elsewhere the projection row read and the library's `live` | `Auth.scala:70-76` |
+| `establish` | first refuses `unavailable` unless the projection row is enabled, which is today's insert through `ch_users`; then the library's | `Auth.scala:79`; H AHC:356 lines 365, 377 |
+| `revokeSessions` | first the projection row for writing, then the library's | `Auth.scala:84-92` |
+| `revokeTokens` | nothing | `Auth.scala:94` |
+| `activated` | inserts the projection row and the owner target | `Auth.scala:96-101` |
+| `updated` | updates the projection row, without today's session delete: the core has ended the sessions through `revokeSessions` (R AP:`ImperativeAccounts.scala:292-293,440-441,582-585`). The `ch_users` trigger advances the epoch; in memory and on ClickHouse Chronicle's sessions advance it | `Auth.scala:103-107` |
+
+What the library must offer for this on each store: its own sessions as a public object to pass calls on to, and
+the core over a caller's sessions. PostgreSQL has both (R AP:`SharedAccountSessions.scala:11`,
+`ImperativeAccountSql.scala:44-46`). In memory the core over a caller's sessions exists
+(R AP:`MemoryImperativeUsers.scala:43`) and the library's sessions over its rows are private
+(R AP:`RepositoryAccountStore.scala:51`): the facade of (a) makes them public. On ClickHouse neither is public (9.2).
+Chronicle does not build the core through `AccountStore.imperative` (R AP:`DeclarativeAccounts.scala:194-195`): that
+gives the core the library's own sessions, and an operation of the core would then take no mutex of Chronicle's and
+could overlap a long mutation of the same owner.
+
+**(c) `AccountEffects`**, for what the library's own operations do outside the core, where no sessions of the
+service stand between:
 
 ```scala
-/** What a service keeps beside the account rows and changes with them. Called inside the unit of work, after the
-  * account rows of the step changed and before the unit ends; what it throws ends the unit, and then nothing of the
-  * unit exists, of the account rows or of the service's. The service builds it over the unit it runs. */
+/** What a service keeps beside the account rows and changes with them. Called inside the unit of work; what it
+  * throws ends the unit, and then nothing of the unit exists, of the account rows or of the service's. The service
+  * builds it over the unit it runs. */
 trait AccountEffects {
   def installing(): Unit                                    // an installation holds its owners and has written no session or token yet
-  def establishing(user: AccountUser): Unit                 // a session is about to be made for this user
   def sessionEnded(owner: String, sessionId: String): Unit  // once for each session a unit removes
-  def activated(user: AccountUser): Unit                    // today AccountSessions.activated
-  def updated(user: AccountUser): Unit                      // today AccountSessions.updated
-  def adminChanged(userId: String): Unit                    // today AccountSessions.adminChanged
 }
 ```
 
-- **Port sentence.** Every effect runs in the unit of the change it follows and takes effect with it or not at all.
-  `installing` is called once in an installation, after the exclusion of its owners is taken and before it writes a
-  row of a session or of a token. `sessionEnded` is called once for each session a unit removes, whichever operation
-  removes it (a sign-out, a replacing sign-in, a revocation, an installation, a sweep).
-- R three of the six exist as calls of the core to the service (AP:`ImperativePorts.scala:68-73`), and the library's
-  own sessions make them no-ops (AP:`SharedAccountSessions.scala:35-36`, `RepositoryAccountStore.scala:63-65`): the
-  extension is that the library's sessions pass them on. R every removal of a session in the library is one of four
-  sites that hold the row or its credential (AP:`Accounts.scala:105`, `:168`, `:174-175`, `:202`); the new
-  operations of 2.9 add theirs. So `sessionEnded` needs no extra read and no changed statement (I).
+- **Port sentence.** Every effect runs in the unit of the change it belongs to and takes effect with it or not at
+  all. `installing` is called once in an installation, after the exclusion of its owners is taken and before it
+  writes a row of a session or of a token. `sessionEnded` is called once for each session a unit removes, whichever
+  operation removes it (a sign-out, a replacing sign-in, a revocation, an installation, a sweep), the removals that
+  the core asks of the library's sessions included.
+- R every removal of a session in the library is one of four sites that hold the row or its credential
+  (AP:`Accounts.scala:105`, `:168`, `:174-175`, `:202`); the new operations of 2.9 add theirs. So `sessionEnded`
+  needs no extra read and no changed statement (I).
 - **Chronicle's effects.**
 
 | Effect | PostgreSQL | In memory, ClickHouse |
 |---|---|---|
 | `installing` | writes the projection of the declared users and of the active imperative accounts with today's statements (R `PostgresLifecycle.scala:91,94,99-103`): after the owners' exclusion and before any session's row, which is today's order, user rows first (R `Auth.scala:83`) | the same on its rows |
-| `establishing` | for an imperative account's sign-in: refuses `unavailable` unless the projection row is enabled, which is today's insert through `ch_users` (R `Auth.scala:79`; H AHC:356, lines 365, 377) | the same check on the projection |
 | `sessionEnded` | nothing: the trigger on `ponygirls_account_sessions` in Chronicle's database advances the epoch in the same transaction, for every writer, an operator's SQL included (the pattern migration 032 already uses on a library table, R `chronicle/migrations/032_indexing_eligibility.sql:8-22`) | advances the security epoch in the unit (the in-memory store advances its epochs explicitly, R `docs/drafts/20261130-1200-chronicle-storage-inventory.md:944`) |
-| `activated` | inserts the projection row and the owner target, as today (R `Auth.scala:96-101`) | the same on its rows |
-| `updated` | updates the projection row (R `Auth.scala:103-107`, without its session delete: the core has already ended the sessions through the library, AP:`ImperativeAccounts.scala:292-293,440-441,582-585`); the `ch_users` trigger advances the epoch | the same, and the epoch explicitly |
 
 - **A configured user's sign-in and a disabled projection row.** Today such a sign-in is `401` whatever the
   password: the statement selects enabled rows only, and a login that selects none is verified against a dummy
-  (R `Auth.scala:156-159`). `establishing` would answer `503` to a right password and leave `401` for a wrong one,
-  which would tell them apart. So Chronicle does not let a configured sign-in come that far: in each unit of the
-  sign-in it reads the projection row of the user the login selects, and gives the library a directory in which a
-  declared user whose row is not enabled is disabled. The library then answers as for a login that selects nobody:
-  `401` after the same one derivation (R AP:`Accounts.scala:131-143`). For an imperative account today's answer is
-  the `503` (H AHC:356), after the password was judged, and it stays so.
+  (R `Auth.scala:156-159`). A check after the password was judged would answer `503` to a right password and leave
+  `401` for a wrong one, which would tell them apart. So in each unit of a configured sign-in Chronicle reads the
+  projection row of the user the login selects, and gives the library a directory in which a declared user whose
+  row is not enabled is disabled. The library then answers as for a login that selects nobody: `401` after the same
+  one derivation (R AP:`Accounts.scala:131-143`). For an imperative account today's answer is the `503` (H AHC:356),
+  after the password was judged, and it stays so, by `establish` in the table of (b).
 - **Chronicle's identity history stays Chronicle's.** Every `ch_users` row, by id or by login, is a name that no new
   account may take (R `Auth.scala:109-110`): users declared and removed long ago, and every former login, are there
   and have no fingerprint row. Chronicle gives this history to the library beside the library's own, where a service
   gives its history today (R AP:`DeclarativeAccounts.scala:242`, `ImperativeAccountSql.scala:44-46`,
   AP:`ClickHouseAccounts.scala:46`). Without it such a name would pass the checks of a sign-up, an invitation and an
   approval and fail only at the insert of `activated`.
-- **The other three** pass `AccountEffects.none` through the standard entry points.
+- **The other three** pass `AccountEffects.none` through the standard entry points; their sessions for the core
+  are the library's, as today.
 
 ### 2.9 Exclusion, and the operations Chronicle needs for it (D)
 
@@ -341,8 +373,8 @@ trait AccountEffects {
      `lockOwners`, which the store exposes (new on `AccountStore`; R it exists as AP:`AccountSql.scala:41`).
   3. *The user's row is the projection row*, shared by the units that share it today. This is the gate of section
      3, row 28: read with the lock in a unit that acts, without it in a plain check. Its writers are `installing`
-     and `updated` (2.8) and Chronicle's sessions for the core, which take it before a revocation of sessions, as
-     today (R `Auth.scala:84-86`).
+     and Chronicle's sessions for the core (2.8), which take it before a revocation of sessions and in `updated`,
+     as today (R `Auth.scala:84-86,103-107`).
   4. *The credential's row is* **`pin(users, credential)`** (new). **Port sentence.** Takes the credential's own
      exclusion and answers whether the credential is live; while the unit lasts no other unit ends that credential:
      of two units that pin or end one credential, one takes effect after the other, or one fails with the store's
@@ -420,13 +452,13 @@ trait AccountEffects {
 | managed tokens | the installation's managed part, `AccountRules.bearerForm` | column `managed`, `updateToken` | field | field, layout 2 | column; always false |
 | limit over both | follows from the rows | - | - | - | nothing |
 | presented session | none (an argument) | - | - | - | nothing |
-| hook | `AccountEffects`; the service's unit; the service's identity history | the service's connection | G3's facade | the caller's view | nothing |
+| hook | the service's unit; the service's sessions for the core; `AccountEffects`; the service's identity history | the service's connection | G3's facade | the caller's view | nothing |
 | exclusion | `lockOwners` on the store, `pin`, `endSession`, `live`, `grant`, a sweeping installation | advisory locks; a row lock for `pin` | one unit at a time | `conflict-with-writer` | nothing |
 
 ## 3. Every behaviour difference, decided
 
 "Built around" means Chronicle behaves as today; the column says by what. "Accepted" is a proposal (P) the owner can
-veto; the cost of building it around is given. Rows 1 to 9 are the comparison's list, 10 to 29 are those it did not
+veto; the cost of building it around is given. Rows 1 to 9 are the comparison's list, 10 to 31 are those it did not
 list.
 
 | # | Today, and the test that pins it | After the move | Decision |
@@ -442,7 +474,7 @@ list.
 | 9 | A deleted session, or an end set or moved earlier, advances the security epoch in the same transaction, by a trigger (H RAT:165, PBS:196, 225; R `chronicle/CONTRACT.md:9`) | the same trigger on the library's table in Chronicle's database; `sessionEnded` on the other stores | **Built around** (2.8) |
 | 10 | With the master switch off, a start deletes the sessions of imperative accounts: "sign-in is required again" (R `chronicle/CONTRACT.md:30`, `PostgresLifecycle.scala:105`). The library keeps such sessions and lets them work again (R `docs/drafts/20261117-2040-self-signup-admin-enrollment-design.md:37`) | the start deletes them | **Built around** (2.9, the sweeping installation) |
 | 11 | A start deletes the sessions of every disabled user and those past their end (R `ArchiveLifecycle.scala:92`; H PBS:60 lines 76, 80) | the same | **Built around** (the same) |
-| 12 | A sign-in whose projection row is disabled: an imperative account's is `503 unavailable` with `Retry-After: 5`, after its password was judged (H AHC:356 lines 365, 377); a configured user's is `401` whatever the password (R `Auth.scala:156-159`) | the same, both | **Built around** (2.8): `establishing` for the first, a directory gated by the projection for the second |
+| 12 | A sign-in whose projection row is disabled: an imperative account's is `503 unavailable` with `Retry-After: 5`, after its password was judged (H AHC:356 lines 365, 377); a configured user's is `401` whatever the password (R `Auth.scala:156-159`) | the same, both | **Built around** (2.8): Chronicle's sessions for the core for the first, a directory gated by the projection for the second |
 | 13 | The two HTTP sign-outs and the renewal take the session's and the user's rows and no owner mutex, so they are answered while a long mutation of the same owner runs (R `Auth.scala:211-216,228-234,256-262`; H AHT:241, line 254, signs out while the mutex is held) | the same: `endSession` and `pin` take the session's row, and neither the mutex nor the library's owner exclusion | **Built around** (2.9) |
 | 14 | The token list: active first, then configured, then by id, at most 100 (R `Auth.scala:237`; H TVT:27 lines 36-37) | the same: Chronicle orders and cuts the library's list | **Built around** in Chronicle |
 | 15 | Messages of refusals, for example "session expired or revoked" (H BWS:227) | the same: Chronicle maps the library's refusals to its own codes and texts, and checks its own rule first where the library's code alone would not tell two of its messages apart | **Built around** in Chronicle |
@@ -451,15 +483,17 @@ list.
 | 18 | A configured user's password is verified inside the sign-in's transaction: 1 transaction, 3 statements (H AHC:527) | outside it: 2 transactions (R AP:`shared/service-auth/README.md:119`) | **Accepted**: it is decision Q266 reaching Chronicle's own login. Nobody notices; pinned counts change (section 7) |
 | 19 | An unknown login costs two derivations (a hash of a fixed word, then its verification: R `Auth.scala:157-158`), a known one costs one | every sign-in costs one (R AP:`shared/service-auth/README.md:74-92`) | **Accepted**: the cost no longer tells an unknown login from a known one. Building it around would mean keeping the difference |
 | 20 | Resolving a session or a token is one statement, a join with `ch_users` (R `Auth.scala:208,224`) | four for a session: the directory, the session, its owner's fingerprint (not for an imperative owner; R AP:`Accounts.scala:183-192`, `ImperativeAccountSql.scala:48-52`), and Chronicle's projection row (row 28); three for a token, whose owner's fingerprint is not asked (2.3) | **Accepted**: it is the library's rule deciding. An operator sees more statements; the slice measures them. Building it around would be Chronicle's own SQL over the library's tables, which is the code the decision removes |
-| 21 | Every process follows `ch_users` as the last start wrote it | for a **session**, a process serves a declared user only while its own declaration of that user equals the stored fingerprint (R AP:`Accounts.scala:62-68`); for a **token** the fingerprint is not asked (2.3) | Sessions **accepted**: while two processes with different declarations of a user overlap (a start with a changed login or password hash beside a serving process), the one with the older declaration answers `401` to that user's browser sessions until it stops. For a changed hash that is today's result (the start deletes them); for a changed login alone it is new, and the same cookie works again on the newer process. Fail closed; not built around, because the fingerprint is how the library keeps a stale process from restoring a session. Tokens **built around**: a `401` would stop a collector's entries until a manual retry (R `chronicle/collector/src/uploads.ts:53`, `spool.ts:347`), where today a token works in every process |
+| 21 | Every process follows `ch_users` as the last start wrote it | for a **session**, a process serves a declared user only while its own declaration of that user equals the stored fingerprint (R AP:`Accounts.scala:62-68`); for a **token**, while its own directory has the owner enabled, the fingerprint not being asked (2.3) | **Accepted**, for what an older process does while a newer start has changed a user and both run. *Sessions*: the older process answers `401` to that user's browser sessions, and refuses the user's sign-in, until it stops. For a changed hash that is today's result (the start deletes the sessions); for a changed login alone it is new, and the same cookie works again on the newer process. Not built around, because the fingerprint is how the library keeps a stale process from restoring a session. *Tokens*: built around for a changed hash or login (a token keeps working in both processes, as today); not for an owner whom the older process's declaration does not have enabled (a user the newer start added or enabled again; an imperative owner while the older process has the master switch off): there the older process answers `401` until it stops, where today it accepts the token once the newer start has committed. A collector stops an entry at a `401` until a manual retry (R `chronicle/collector/src/uploads.ts:53`, `spool.ts:347`); before the newer start the same process answered `401` to the same token in both worlds, but for a user that start added. Building this around means taking the directory from the projection in every unit and not from the process's configuration, which gives up the fence for sessions as well; not designed |
 | 22 | Revoked tokens are kept for ever (no statement deletes one) | the library keeps the 100 newest revoked ones of an owner (R AP:`Accounts.scala:72-74,224`) | **Accepted** (P): the list already shows at most 100 entries, active first, so no entry that a user could count on leaves it (H TVT:27 needs 98 of 100; none needs more). Receipts keep naming a token by its id (H JOH:290). Building around: one rule value and a contract case |
 | 23 | An issued token's name is any text of 1 to 128 characters (R `Core.scala:19`, `Auth.scala:265`) | an issued name with a control character is `invalid` (R AP:`Accounts.scala:206`); a configured token's name stays as its configuration admits it (2.5) | **Accepted** (P) for issued names: a tightening; existing names are carried over as they are. Building around: one rule value |
-| 24 | A configuration may declare any distinct ids and logins (R `Core.scala:120`) | an id over 128 characters or with U+0000, a login over 128 characters or with a control character, refuses the start, `config` (R AP:`Accounts.scala:46-56`) | **Accepted** (P): `check-config` says so before a start; the production query of 4.6 shows whether any exists. Building around is not possible without a second directory rule in the library |
+| 24 | A configuration may declare any distinct ids and logins: `Config.validate` checks only that they are distinct (R `Core.scala:120,174-179`). A login may be empty, though nobody can then sign in with it (R `Auth.scala:154`) | a declared user whose id is over 128 characters or holds U+0000, or whose login is empty, over 128 characters or holds a control character, refuses the start, `config`, at the top of the installation and before anything is written (R AP:`Accounts.scala:46-56,90`); for every declared user, enabled or not | **Accepted** (P6c). `check-config` of the release says so before a start. An operator with such a login gives the user another one in the configuration: the next start writes it (R `PostgresLifecycle.scala:94`), and the user's sessions and tokens stay. For an id there is no remedy by configuration (row 30). Building around: a second directory rule in the library |
 | 25 | A token's creation time is the text the server wrote, up to nine decimals (R `Auth.scala:268`) | a migrated token's is cut to the microsecond; new ones are written so (R AP:`Accounts.scala:210-211`) | **Accepted**; not visible in practice |
-| 26 | A presented value of any form is looked up by its hash | a value outside the admitted form is refused before the lookup, with the same answer | No difference for a session or an issued token; managed secrets by `bearerForm` (2.5) |
+| 26 | A presented value of any form is looked up by its hash | a value outside the admitted form is refused before the lookup, with the same answer | No difference for a session or an issued token that a server minted: the generator has made the canonical form since Chronicle's first commit (4.2). Managed secrets by `bearerForm` (2.5) |
 | 27 | The previous release starts on a migrated database without a script (the rule of 029, 031 and 033, R `chronicle/docs/operations.md:294,365,401`), and an old server may run beside a starting one | the first application is an offline step, and the previous release cannot start on a moved database until the down script has run (the rule of 028, R the same file `:209-211`) | **Accepted** (4.3). An operator who goes back runs the script first; without it the old release's start fails and nothing has changed. Letting it start would bring signed-out sessions back and answer `401` to every issued token |
 | 28 | A user row disabled in `ch_users` by any writer, an operator's or a test's SQL included, refuses that user's sessions and tokens at once (the join with `u.enabled`, R `Auth.scala:113,224`; H JOH:234 line 243, AHT:241 line 255, `RawStreamTest`:139 line 151) | the same | **Built around** in Chronicle: its resolution and every re-check of a credential is the library's answer **and** an enabled projection row, one more statement on Chronicle's own table. So the stricter of the two always decides, and the library's rows and the projection cannot disagree in the permissive direction |
 | 29 | A configured user's sign-in takes no lock that another unit of its owner holds (R `Auth.scala:153-163`) | it takes the library's owner exclusion (R AP:`Accounts.scala:160`), and so do a mint and a revoke: each waits for another of them, for an operation of the core that names the owner, and for an installation that writes the owner | **Accepted**: all are short units but a start beside a serving process, behind whose first phase a sign-in already waits today (the start's trigger statements take the session table, R `chronicle/migrations/009_transient_security_epoch.sql:26-32`; I). This exclusion is how the library fences a sign-in against an installation (R AP:`shared/service-auth/README.md:13-15`); building it around would remove the fence |
+| 30 | An empty user id is admitted, and exact everywhere: the archive, a claim, a rebuild and the reads treat the owner `""` as any other (H `SessionReadsTest.scala:600-617`, on both stores; `McpSourceBoundaryTest.scala:236-248`; R `Core.scala:120,174`; the id is plain text, `chronicle/migrations/001.sql:2`) | a declared user with an empty id refuses the start, `config` (R AP:`Accounts.scala:51`). On ClickHouse the account rows could not hold it in any case: a key is not empty (R AP:`shared/service-auth-clickhouse/README.md:153-154`) | **Accepted** (P6d, a veto of its own), on the condition that 4.6 finds no such row. **There is no remedy by configuration**: the id is the key of ten foreign keys, none of which follows an update (section 0), so an operator with such a user cannot take C2a. `check-config` of that release refuses the configuration (the units run it before a start, R `docs/drafts/20261115-0015-declarative-service-accounts.md:107-108`), and a start that came that far fails in its first phase and leaves nothing, so the previous release keeps serving. The way on is the veto, or a migration that gives the user another id, which this design does not contain. Building around: a second directory rule in the library that admits it, and on ClickHouse another key for the fingerprint row (the owner's key, as a session and a token have) in layout 2 |
+| 31 | A declaration in which two users have one login is refused by the store itself, a `StorageFailure` of class `Fault`, after it wrote users (H ALT:245-264, the variant "declared with it"; R the port's sentence, `ArchiveLifecycle.scala:83-87`). No configuration can say it: a loaded configuration is validated first (R `Core.scala:120,299`) | it is refused `config`, at the top of the installation and before anything is written (R AP:`Accounts.scala:48-49,90`). A login held by a user that is no longer declared is refused by the store as today, `Fault` | **Accepted**: nobody notices but the port's contract, whose sentence and whose case change in C2a (4.5, 7.1). Building around would need an installation without the library's check of logins |
 
 Not differences, checked: the secrets and digests are the same functions on both sides (R `Core.scala:28,30`,
 AP:`Account.scala:43-52`); both refuse a session's secret as a bearer and a bearer's as a session; the limit, the
@@ -549,10 +583,16 @@ Every step can run again (I).
 
 1. `LOCK TABLE ch_sessions IN ACCESS EXCLUSIVE MODE` (`035`: `ch_tokens`): it waits for a transaction of another
    process that uses the table, and nothing is written to the table afterwards.
-2. A check that refuses the start, `migration-required`, with the count and the remedy, before any write: for `035`
-   a token whose `info` holds no name, no list of scopes or no creation time in the form the server writes. None can
-   exist through the server (R `Auth.scala:268-269`, `StaticTokens.scala:47-50`); the query of 4.6 counts them
-   beforehand.
+2. A check that refuses the start, `migration-required`, before any write: for `035`, a token that cannot be
+   carried, that is one whose `info` holds no name, no list of scopes or no creation time in the form the server
+   writes, or whose hash is not a SHA-256 digest. None can exist through the server (R `Auth.scala:268-269`,
+   `StaticTokens.scala:47-50`); the check script of 4.6 counts and lists them beforehand. Nothing is dropped
+   silently: a token's row is listed to its owner and named by receipts. The refusal's text names the count and the
+   remedy and no hash: "ch_tokens holds N tokens that cannot be moved to the shared account tables; list them with
+   chronicle/scripts/check-shared-credentials.sql (mode=list), remove them by id with the server stopped, then
+   start again". A removed row leaves its id in the receipts that name it, as a removed configured token does today
+   (R `chronicle/migrations/030_operate_jobs.sql:1-4`). `034` refuses nothing: a session whose hash is no digest is
+   not carried, because no cookie can match it and nothing lists it.
 3. Sessions (`034`):
 
    ```sql
@@ -564,9 +604,15 @@ Every step can run again (I).
    ON CONFLICT (digest) DO NOTHING;
    ```
 
-   - **The digest carries over as it is.** `ch_sessions.hash` is the library's digest of the cookie's secret, and the
-     secret is of the library's canonical form (R `Core.scala:28,30`, `Auth.scala:78,160`, AP:`Account.scala:43-52`). So
-     a cookie that is valid before the start is valid after it.
+   - **The digest carries over as it is.** `ch_sessions.hash` is the library's digest of the cookie's secret
+     (R `Core.scala:28`, AP:`Account.scala:52`). The library looks a cookie up only when it has the canonical form
+     (R AP:`Accounts.scala:185`), so it matters which form the stored sessions' cookies have, and their digests
+     cannot show it. R the history can: the generator has made that form since Chronicle's first commit (32 random
+     bytes in base64url without padding, `git show afe87354:chronicle/server/src/main/scala/chronicle/Core.scala`,
+     line 38) and was changed once, into a call of the library's generator, which computes the same (`d81b43d7`;
+     R AP:`Account.scala:43-47`). So a cookie that is valid before the start is valid after it, for every session a
+     server of this repository minted. A row that no server minted (an insert by hand) could have another form; it
+     would be carried and never found.
    - **The identity** is the digest of the credential the session is valid under. Today a session exists only under
      its owner's current credential, because every change of a credential deletes the owner's sessions in the same
      transaction (R `PostgresLifecycle.scala:93-94`, `Auth.scala:103-107`), so `ch_users.credential` at the move is
@@ -582,10 +628,11 @@ Every step can run again (I).
    INSERT INTO ponygirls_account_tokens(id, owner, digest, name, created_at, revoked, scopes, managed)
    SELECT t.id::text, t.owner, t.hash, t.info->>'name',
           regexp_replace(t.info->>'createdAt', '(\.\d{6})\d+', '\1')::timestamptz, t.revoked,
-          ARRAY(SELECT jsonb_array_elements_text(t.info->'scopes'))
+          ARRAY(SELECT e.scope FROM jsonb_array_elements_text(t.info->'scopes') WITH ORDINALITY AS e(scope, n)
+                ORDER BY e.n)
             || CASE WHEN t.operate_jobs THEN ARRAY['OperateJobs'] ELSE ARRAY[]::text[] END,
           t.static_config
-   FROM ch_tokens t WHERE t.hash ~ '^[0-9a-f]{64}$'
+   FROM ch_tokens t
    ON CONFLICT DO NOTHING;
    ```
 
@@ -606,6 +653,8 @@ Every step can run again (I).
 | an issued token, active or revoked | as it was: same secret, id, name, scopes, right, revoked |
 | a configured token | as it was, its creation time kept; then written from the declaration as at every start |
 | a token of a disabled owner | kept and refused, as today |
+| a token row that cannot be carried (step 2; none can come from the server) | the start is refused until an operator has removed the row; nothing is dropped silently |
+| a session row whose hash is no SHA-256 digest (none can come from the server) | not carried: no cookie can match it |
 
 So nobody signs in again and no token is issued again because of the move. What cannot be carried in the other
 direction is in 4.4.
@@ -694,6 +743,11 @@ suite as the others are (R `chronicle/server/src/test/scala/chronicle/ClaimOrder
   fails the phase, which leaves nothing (R `PostgresLifecycle.scala:17-19`). The tables are small; 4.6 gives their
   sizes beforehand.
 - **`migrate` and `serve-standby`** run the same start and so the same move (R `PostgresLifecycle.scala:122-133`).
+- **One sentence of the port changes** (R `ArchiveLifecycle.scala:83-87`, on logins; section 3, rows 24, 30, 31). It
+  becomes: a declaration is refused, `config`, before anything is written, when a user's id or login is empty or
+  outside the directory's bounds, or when two of its users have one login; a declaration that gives a user the
+  login of a user that is no longer declared is refused by the store itself, a `StorageFailure` of the class
+  `Fault`; either way the phase leaves nothing. With P6d vetoed, "an id is empty" goes from it.
 
 ### 4.6 Read-only queries for production
 
@@ -725,8 +779,10 @@ SELECT k, v FROM (VALUES
  ('receipts.naming_a_token',      (SELECT count(*) FROM ch_mutations WHERE token IS NOT NULL)),
  ('users.total',                  (SELECT count(*) FROM ch_users)),
  ('users.enabled',                (SELECT count(*) FROM ch_users WHERE enabled)),
- ('users.outside_library_rule',   (SELECT count(*) FROM ch_users WHERE enabled AND
-     (length(id) > 128 OR length(login) > 128 OR login ~ '[[:cntrl:]]'))),
+ ('users.id_empty',               (SELECT count(*) FROM ch_users WHERE id = '')),
+ ('users.login_empty',            (SELECT count(*) FROM ch_users WHERE login = '')),
+ ('users.outside_library_rule',   (SELECT count(*) FROM ch_users WHERE
+     length(id) > 128 OR length(login) > 128 OR login ~ '[[:cntrl:]]')),
  ('users.credential_not_pbkdf2',  (SELECT count(*) FROM ch_users WHERE enabled AND credential !~ '^pbkdf2-sha256\$\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+$')),
  ('shared_account_tables_present',(SELECT count(*) FROM (VALUES ('ponygirls_account_users'),('ponygirls_account_sessions'),
      ('ponygirls_account_tokens')) t(n) WHERE to_regclass(n) IS NOT NULL))
@@ -738,10 +794,21 @@ ROLLBACK;
 ```
 
 What each answers: `sessions.with_an_end` decides P1 (the check of 2026-11-18 found 0); `tokens.info_not_carriable`
-and the two `hash_not_sha256` must be 0 for a move without a refusal or a dropped row; `tokens.most_revoked_of_one_owner`
-over 100 means row 22 of section 3 removes rows; `users.outside_library_rule` over 0 means row 24 refuses the start;
-the totals bound the move's duration; `shared_account_tables_present` should be 0 (R Chronicle never initialises
-them: `PostgresLifecycle.scala:5,74,87` name the imperative and the preference initialisers only).
+and `tokens.hash_not_sha256` must be 0, or the move refuses the start (4.2); `sessions.hash_not_sha256` counts rows
+that are not carried; `tokens.most_revoked_of_one_owner` over 100 means row 22 of section 3 removes rows;
+`users.id_empty` above 0 is the case of row 30 and P6d; `users.login_empty` and `users.outside_library_rule` above 0
+are the case of row 24; the totals bound the move's duration; `shared_account_tables_present` should be 0
+(R Chronicle never initialises them: `PostgresLifecycle.scala:5,74,87` name the imperative and the preference
+initialisers only).
+
+The three counts of users are over all rows, on purpose. The rule applies to every declared user, enabled or not,
+and to no user that is no longer declared; the table cannot tell a user declared disabled from a retired one, since
+both are rows with `enabled` false. A count above 0 is to be compared with the configuration. Two declared users
+with one login cannot be in the table: its logins are unique (R `chronicle/migrations/001.sql:2`).
+
+Slice C1 ships this query as `chronicle/scripts/check-shared-credentials.sql`, read-only like
+`check-legacy-free.sql`, with a mode that lists the ids (never a hash) of the token rows that cannot be carried, so
+that an operator can run it before C2a and C2b and the move's refusal can name it.
 
 **How many configured tokens have a secret outside the library's canonical form cannot be learned from the
 database**: it holds SHA-256 digests only (R `StaticTokens.scala:20`). It is read from the token files, on the host,
@@ -860,7 +927,7 @@ L2 adds operations these services do not call: their traces after L2 equal those
   `ch_users` is untouched (R `chronicle/migrations/009_transient_security_epoch.sql:22-24`). R the core calls
   `updated` at every such change of an imperative account (recovery, a redeemed reset, a password change, enabling,
   disabling: AP:`ImperativeAccounts.scala:293,374,441,578,585`) and `activated` at the three activations
-  (`:174,359,562`); the library's sessions must pass both on, which is extension 2.8.
+  (`:174,359,562`); Chronicle's sessions for the core write the projection at both, as today's do (2.8).
 - **Sessions.** PostgreSQL: the triggers on the table count every removal and every change of a row by any writer,
   the library's code included, whatever it becomes later. The other stores: `sessionEnded` at every site that removes
   a session; the contract has a case for each way a session ends (7.3), and L2's in-memory rows count removals and
@@ -878,7 +945,9 @@ L2 adds operations these services do not call: their traces after L2 equal those
   owner in neither (removed from the configuration) by its absence, and in every process by the projection row.
   Today one condition does it, `u.enabled` in the join (R `Auth.scala:224`). A process with an older declaration, in
   which a user disabled since is still enabled, refuses that user's tokens by the projection row and its sessions
-  by the fingerprint as well.
+  by the fingerprint as well. The other way round is not symmetric: a process whose declaration does not have an
+  owner enabled refuses the owner's tokens although a newer start has enabled the owner (2.3; section 3, row 21).
+  That errs to refusal.
 - **Chronicle's projection gate** (row 28) keeps that one condition as well: a disabled `ch_users` row refuses every
   credential of the user, whoever disabled it. So the two sources of "disabled" cannot disagree in the permissive
   direction.
@@ -947,6 +1016,7 @@ H: 100 lines of 30 test files name `ch_sessions` or `ch_tokens`.
 | Locks on the two tables (3 lines, 5 test sites, 8 cases) | PBS:164 for PBS:177 twice, 196, 243; AHT:207 for AHT:170; AHT:301 for AHT:294 three times | the same locks under the library's names: the session's row for PBS:177, 243 and AHT:170 (the server waits at `pin`), the library's token table for AHT:294; PBS:196 holds a row of the library's table against its own `UPDATE` |
 | The owner's mutex held by its key (2 test sites, 5 cases), which a search for the two tables' names does not find | AHT:234-239 for AHT:241 (four cases: an issue and a revoke, each against a sign-out and against a disabled user); ORA:268 for ORA:263 | unchanged: the key and its holders stay, and `Auth.logout` at AHT:254 still completes while the test holds the mutex (2.9). AHT:263-264, which read the token's rows, change names with C2b |
 | The on-demand rehearsals that start a base server after the tree's on one database, with no script between | `chronicle/scripts/test-jobs-compat.sh` (tree, base `dca197e2`, tree; it asserts that the base server keeps a configured token's id and creation time, `:212`, and that a token it revoked stays revoked under the tree, `:241`); `test-raw-compat.sh` (tree at `:156`, base at `:202`), which `test-upload-bounds.sh` runs as its part E (`:43`) | after `034` their base server refuses to start on the tree's database (4.3). Each gains the down scripts before its base server; the two assertions of the first then hold through the scripts and the move (the creation time by the text form of 4.4). `test-claim-order-compat.sh` starts its base server first (`:290`, then the tree at `:325`) and is not affected |
+| The declaration's rule (section 3, rows 24, 30, 31) | `SessionReadsTest.scala:600-617`, a contract case on both stores, starts the store with a user of id `""` (`:603`); `McpSourceBoundaryTest.scala:236-248`, PostgreSQL, does the same (`:237-238`); ALT:245-264, a contract case on both stores, expects a `StorageFailure` of class `Fault` for two declared users with one login (`:254`, `:258-259`) and for a login kept by a user no longer declared (`:256`) | all in **C2a**, for both stores at once, because a contract case runs on both: the rule becomes one function of Chronicle's that `Config.validate`, the PostgreSQL start and the in-memory store's start (H `ArchiveContract.scala:745-749`) apply, and **C3** puts the library's check behind it in memory. With P6d accepted the first two cases cannot be set up any more and go with the admission they pin; with P6d vetoed they stay as they are. ALT:245: its first variant expects `config`, its second stays `Fault`; the port's sentence changes with it (4.5) |
 | A pause inside the sign-in (AAT:93, six cases) | after the `ch_users` lookup, which no longer exists | between the sign-in's two units |
 | The move of 020 (PBS:60, lines 66-71) | a session of the layout before 020 | becomes a case of `034`'s suite: such a row is carried with its end |
 | `check-legacy-free.sql:21,61` and LegacyFreeCheckTest | expects `ch_sessions`, counts sessions with an end | expects the library's table; with P1 retired the counter goes |
@@ -975,7 +1045,7 @@ Values that change by the decision:
   sign-ins' first.
 - AHC:359, LAH:70, ORA:208, BWS:249: the statement text they key on.
 - AHC:356: the `503` for a disabled projection row stays (2.8); what makes it changes from an insert that finds no
-  row to `establishing`.
+  row to a check in Chronicle's sessions for the core, before the library's insert.
 - LAH:401 line 425 and LAH:523 lines 580-581 count session rows: of the library's table.
 
 Outside Chronicle, unchanged and to stay green without an edit: the three services' pinned counts (5.3).
@@ -1017,8 +1087,11 @@ Slice L2:
 12. `AccountEffects`: each effect once, inside the unit; `installing` after the owners' exclusion and before the
     first row of a session or a token; one that throws leaves nothing of the unit, the account rows included;
     `sessionEnded` once for each session removed, for each way one ends (sign-out by secret and by credential, a
-    replacing sign-in, a revocation, an installation, a sweep);
-13. under the standard rules the existing cases, unchanged (R 114 a store on ClickHouse today,
+    replacing sign-in, a revocation, an installation, a sweep), also when the core asks the removal of sessions
+    that a service has put in front of the library's;
+13. the library's sessions as a public object: the imperative contract run once more with sessions of the test's
+    that pass every call on to them, with the same answers on each store;
+14. under the standard rules the existing cases, unchanged (R 114 a store on ClickHouse today,
     `docs/drafts/20261130-1135-storage-ports-plan.md:128`).
 
 Chronicle's contracts on both of its stores (slice C3): in `AccessEpochsContract`, each way a session ends advances
@@ -1055,9 +1128,9 @@ of what it touches (`scripts/verify all` for `shared/`, R `AGENTS.md:5-9`).
 |---|---|---|---|---|
 | S2-AP | (in review) derivations outside the units | - | - | its own gate |
 | **L1** | Library, the rows and the rules: scopes, `managed`, a session's end, `AccountRules` (ids, kept tokens, the admitted form, the scopes' rule), the three columns by `AccountSql.initialize`, the in-memory rows, the ClickHouse bodies and layout 2. Standard rules everywhere: no service changes behaviour | S2-AP merged; decisions P1, P2, P3, P6, P7 | M | the account contracts on three stores with new cases (section 7); the statement trace of the three services' suites and of the four account contract suites on PostgreSQL: equal but for the two `INSERT` texts and the initialiser (section 5); no line of the three services' main sources in the diff |
-| **L2** | Library, the operations and the hook: `AccountEffects`, `lockOwners` on the store, `pin`, `endSession`, `live` and `grant` on the reads, the installation's managed part and its sweep; the facade for in-memory rows in a caller's unit (the open slice G3 needs the same) | L1 | M | contract cases on three stores; the traces of L1 again, now equal without exception |
-| **C1** | Chronicle, characterisation and schema: the cases that pin what is pinned nowhere today (a session's deletion alone advances the epoch; an imperative sign-in ends the presented session; a configured owner's token works again; the master switch off deletes sessions; a revoked configured token is active after a start; a non-UUID token id is `not-found`; a mint counts only tokens that are not revoked), written against today's code; `AccountSql.initialize` in the start (empty shared tables) | - (beside L1, L2) | S to M | the new cases pass on today's code; Chronicle's trace equal but for the initialiser's statements at a start |
-| **C2a** | Chronicle, sessions on the library: migration `034` with its down script and its suite; the installation of the declared directory; sign-in, sign-out, renewal, the 13 re-checks, the core over the library's sessions with Chronicle's effects; the pin and the projection's share lock in place of the row locks on `ch_sessions`, the mutex unchanged. Tokens stay in `ch_tokens` with today's statements: a mint and a revoke are authorised by the session's pin and the projection row, a token's job mutation by today's check | L2, C1; decisions P4, P5 | L | section 7's retargeted suites; a statement trace of a fixed scenario before and after whose difference is the table of 7.4 and nothing else; the move's suite and, on demand, the rehearsal with the previous server (7.1); `scripts/verify chronicle`, the restart acceptance |
+| **L2** | Library, the operations and the hook: `AccountEffects`, `lockOwners` on the store, `pin`, `endSession`, `live` and `grant` on the reads, the installation's managed part and its sweep; the library's sessions as a public object and the core over a caller's sessions on each store (2.8; ClickHouse: 9.2); the facade for in-memory rows in a caller's unit (the open slice G3 needs the same) | L1 | M | contract cases on three stores; the traces of L1 again, now equal without exception |
+| **C1** | Chronicle, characterisation and schema: the cases that pin what is pinned nowhere today (a session's deletion alone advances the epoch; an imperative sign-in ends the presented session; a configured owner's token works again; the master switch off deletes sessions; a revoked configured token is active after a start; a non-UUID token id is `not-found`; a mint counts only tokens that are not revoked), written against today's code; `AccountSql.initialize` in the start (empty shared tables); the read-only check script of 4.6 | - (beside L1, L2) | S to M | the new cases pass on today's code; Chronicle's trace equal but for the initialiser's statements at a start |
+| **C2a** | Chronicle, sessions on the library: migration `034` with its down script and its suite; the installation of the declared directory; sign-in, sign-out, renewal, the 13 re-checks, the core over Chronicle's sessions, which pass on to the library's (2.8); the declaration's rule (7.1); the pin and the projection's share lock in place of the row locks on `ch_sessions`, the mutex unchanged. Tokens stay in `ch_tokens` with today's statements: a mint and a revoke are authorised by the session's pin and the projection row, a token's job mutation by today's check | L2, C1; decisions P4, P5, P8, P9, and P6c and P6d for the declaration's rule | L | section 7's retargeted suites; a statement trace of a fixed scenario before and after whose difference is the table of 7.4 and nothing else; the move's suite and, on demand, the rehearsal with the previous server (7.1); `scripts/verify chronicle`, the restart acceptance |
 | **C2b** | Chronicle, tokens on the library: migration `035` with its down script and suite; bearer resolution, mint, revoke, list, the job operations' check, `installManaged`; `StaticTokens.reconcile` and the table locks go | C2a | M | as C2a, for the token statements |
 | **C3** | Chronicle, what remains of F5 (below) | C2b, L2's facade, F8 merged if it touches the same adapters | L | its contracts on both stores |
 
@@ -1093,8 +1166,10 @@ which the same units write.
   `AccessEpochsContract`, the user, session and token cases of `ArchiveLifecycleContract`.
 
 **Decisions each slice waits for** (section 10): L1 for P1 (a session's end), P2 (managed tokens as rows), P3 (the
-account schema's version), P6 (the two tightenings and the pruning) and P7 (the ClickHouse layout); C2a for P4 (offline application, the tables
-dropped) and P5 (the split in two moves); none of C1.
+account schema's version), P6 (the four proposed differences) and P7 (the ClickHouse layout); C2a for P4 (offline application, the previous
+release kept from starting), P5 (the split in two moves), P8 (the presented session at a configured sign-in, which it
+builds), P9 (whether a gate on the cost applies before it lands) and, with L1, P6c and P6d (the declaration's rule,
+which Chronicle's validation and three cases follow); none of C1.
 
 ## 9. ClickHouse
 
@@ -1109,16 +1184,22 @@ dropped) and P5 (the split in two moves); none of C1.
   (R AP:`shared/service-auth-clickhouse/README.md:73-93`).
 - **`IndexingPreferenceLayout`**, for Chronicle's indexed reads of the owners' choices at the unit's snapshot
   (R the same README `:114-127`), in the place of `IndexingPreferenceSql`'s SQL forms.
-- **Not needed any more**: the "public entry in the ClickHouse account module for the imperative core over a
-  caller's own sessions" that the comparison named for the narrower option
-  (R `docs/drafts/20261130-1135-storage-ports-plan.md:659-661`). With the sessions in the library the core runs over
-  the library's own.
+- **Needed after all**: the "public entry in the ClickHouse account module for the imperative core over a caller's
+  own sessions" that the comparison named (R `docs/drafts/20261130-1135-storage-ports-plan.md:659-661`). Chronicle's
+  sessions stand between the core and the library's (2.8), so the module must offer the core over a caller's
+  sessions and its own sessions over a unit's rows as an object to pass calls on to. Revision 2 said the opposite
+  and was wrong.
 
 ### 9.2 What the module must expose
 
 - `AccountRules` and `AccountEffects` on `writing`, on `ClickHouseAccountStorage` and on its `checked` installation;
   the sweeping installation and `installManaged` come with `RepositoryAccountStore`, which the module is over
   (R AP:`ClickHouseAccounts.scala:39-40`).
+- The core over a caller's sessions, and the module's own sessions as a public object (9.1): today the core is
+  reached only through `AccountStore.imperative`, with sessions that are private to `RepositoryAccountStore`
+  (R AP:`RepositoryAccountStore.scala:51,86-90`).
+- With P6d vetoed: a key for the fingerprint row that an empty id can have (the owner's key in place of the id,
+  R the README `:83,94`).
 - The bodies of layout 2: `scopes` and `managed` on a token, `expires` on a session.
 - The store's clock for a session's end: the stamp of the unit (`ReadView.stamp`); the README's sentence that nothing
   is judged by it gets its exception (2.4).
@@ -1165,7 +1246,7 @@ Each with its options, their cost and a recommendation. P6 is three vetoes.
 | P3 | The account schema's version in the other three | **2** (5.1): older binaries keep starting, no way back to script. **3**: an older binary refuses to start until an operator sets the row back; protects against a misreading that cannot happen with these columns | 2 |
 | P4 | How the move is applied, and the way back | **Offline; the table dropped and a view left under its name; the previous release cannot start until the tested down script has run** (4.1 to 4.4). **The table dropped and nothing left, or kept empty**: the previous release then starts without a script, as it does for 029, 031 and 033. Read from the code: it answers `401` to every earlier session and to every issued token (R `Auth.scala:209,224-226`), a collector stops an entry at a `401` until a manual retry (R `chronicle/collector/src/uploads.ts:53`, `collector.ts:492`, `spool.ts:347`), and none of its revocations reaches the library's sessions, so the returning move must end them all (the rule 4.2 keeps for a view removed by hand). **Online** (both stores written for a release): large, its failure cases undesigned | The first. It costs an operator's habit: for this move, as for 028, going back needs the script |
 | P5 | One move or two | **Two** (sessions in C2a, tokens in C2b): two smaller reviews, each move whole; two migrations and two ways back; a deployment may still take both in one start. **One**: one migration, one larger slice | Two |
-| P6 | Three differences proposed for acceptance (section 3) | Row 22, revoked tokens beyond the 100 newest of an owner are removed: veto costs one rule value and a case. Row 23, a token's name may hold no control character: the same. Row 24, a declared id or login outside the library's directory rule refuses the start: a veto needs a second directory rule in the library | Accept all three. Rows 22 and 23 are cheap to build around; I propose them all the same because each would be a permanent rule of the shared library for a behaviour that no test and no sentence of the contract asks for. 4.6 shows whether row 22 or 24 touches production |
+| P6 | Four differences proposed for acceptance (section 3), each its own veto | **a**, row 22: revoked tokens beyond the 100 newest of an owner are removed; a veto costs one rule value and a case. **b**, row 23: an issued token's name may hold no control character; the same cost. **c**, row 24: a declared login must be non-empty, at most 128 characters and without control characters, and an id at most 128 characters; an operator changes a login in the configuration; a veto costs a second directory rule in the library. **d**, row 30: **an empty owner id is no longer admitted**. Today it is, on purpose, and two cases pin it (`SessionReadsTest.scala:600`, `McpSourceBoundaryTest.scala:236`). An operator with such a user has no remedy by configuration and cannot take C2a. A veto costs the second directory rule of c with an empty id admitted, and on ClickHouse another key for the fingerprint row in layout 2 (9.2) | Accept a, b and c. Accept d only if 4.6 counts no user with an empty id (`users.id_empty`); if it counts one, veto d. a and b are cheap to build around; I propose them all the same, because each would be a permanent rule of the shared library for a behaviour that no test and no sentence of the contract asks for |
 | P7 | A ClickHouse store of account layout 1 | **Refused, made again** (9.3). **Upgraded by `initialize`**: small, in L1 | Refused, while none holds data that matters |
 | P8 | A configured user's sign-in and the presented session | **Kept valid**, as today and as designed (2.7). **Ended**, as the library does for the other three: a copy of the earlier cookie stops working at the next sign-in; AHC:339 and `chronicle/CONTRACT.md:21` change | Keep; it is no part of this move |
 | P9 | A bound on the cost | Resolving a credential is three or four statements where it was one (7.4). **Measure and report** in C2a. **A gate**: a figure the owner names for an authenticated read and for a raw window, below which C2a may land | Measure and report |
@@ -1191,9 +1272,13 @@ previous release kept from starting on a moved database (4.3); the way back copi
 - Production: the counts of 4.6 (the only figure is the report of 2026-11-18, no session with an end); the form of
   the configured secrets; whether more than one Chronicle process runs against one database during a deployment;
   which release will be the old one at the move.
-- AP is in review at `1869f8ca`: its ports can still change, and so can its line numbers.
+- AP is in review. It was read at `1869f8ca` and has moved to `4a89e500` since (section 0); its ports can still
+  change, and so can its line numbers.
 - Chronicle's tests were read by a helper, not by me line by line; that a case "pins" a behaviour is a judgement
   from reading. My count of test lines agrees with its (100).
+- The canonical form of every stored cookie is read from this repository's history of the generator (4.2), not
+  from production's rows, whose digests cannot show it; a deployment that held sessions from before `afe87354`, if
+  one exists, is not covered.
 - Not read: the Settings page that renders the token list, the CLI and the collector beyond the helper's hits
   (inferred unaffected, since no reply changes); Manure's owner-key mapping and its grants keyed by a session
   (inferred unaffected, since no entry point they use changes); Blabber's use of the lifecycle record.
