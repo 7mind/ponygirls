@@ -1,0 +1,784 @@
+package chronicle
+
+import chronicle.api.*
+import io.circe.Json
+import java.nio.charset.StandardCharsets.UTF_8
+import java.sql.{Connection,ResultSet}
+import java.time.Instant
+import java.util.{Locale,UUID}
+import scala.util.{Failure,Random,Success,Try,Using}
+
+/** PostgreSQL holds the rules of search and of the archive that the storage port fixes (owner decision Q254; slice F8 of
+  * the storage ports): over generated inputs, what it computes in SQL is what the backend-neutral definitions say. Each
+  * case names its definition. The first three ask PostgreSQL the expressions as the adapters write them; the others ask
+  * the production adapters ([[PostgresSearch]], [[PostgresArchiveIndex]]) over a store the case ingested and published,
+  * and apply the definition to what the case stored. PostgreSQL only: the in-memory indexes apply the definitions
+  * themselves, and what a page is beside these rules is the contracts' of both stores (SearchIndexContract).
+  *
+  * Every generator is seeded, so a case's inputs are the same in every run; the ids a store gives its sessions are not,
+  * and no input is derived from one. A case compares every input before it fails: its failure says how many inputs it
+  * compared, how many differed and the first of those. */
+final class SearchRulesPostgresTest extends munit.FunSuite {
+  private def connection(run: Connection => Unit): Unit = PostgresAdapter.database(Fixtures.config())(_.db.transaction(run))
+  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
+
+  /** Where PostgreSQL and a definition differ: how often, and the first places. */
+  private final class Differences {
+    private var count=0
+    private val first=List.newBuilder[String]
+    def add(place: => String): Unit = { if(count<6) first+=place; count+=1 }
+    def result: (Int,List[String]) = (count,first.result())
+  }
+  private val none=(0,List.empty[String])
+  /** A seeded source of inputs. */
+  private final class Generator(seed: Long) {
+    val random=new Random(seed)
+    def pick[A](values: IndexedSeq[A]): A = values(random.nextInt(values.size))
+    def sample[A](values: IndexedSeq[A],count: Int): List[A] = List.fill(count)(pick(values))
+    /** True once in `one` times. */
+    def chance(one: Int): Boolean = random.nextInt(one)==0
+    def between(minimum: Int,maximum: Int): Int = minimum+random.nextInt(maximum-minimum+1)
+    /** A scalar value a store holds: not U+0000 and no surrogate. */
+    def scalar(): Int = { val point=1+random.nextInt(Character.MAX_CODE_POINT); if(point>=Character.MIN_SURROGATE && point<=Character.MAX_SURROGATE) 0x4e2d else point }
+    def text(alphabet: IndexedSeq[Int],minimum: Int,maximum: Int): String = { val size=between(minimum,maximum); new String(Array.fill(size)(pick(alphabet)),0,size) }
+    /** A run of at most `maximum` code points of a text that has one. */
+    def slice(value: String,maximum: Int): String = {
+      val all=points(value); val size=math.min(all.length,between(1,maximum)); val from=random.nextInt(all.length-size+1)
+      new String(all,from,size)
+    }
+  }
+  private def text(points: Int*): String = new String(points.toArray,0,points.size)
+  private def points(value: String): Array[Int] = value.codePoints().toArray
+  private def cut(points: Array[Int],from: Int,until: Int): String = new String(points,from,until-from)
+  private def utf8(value: String): Int = value.getBytes(UTF_8).length
+  /** A text by its code points, for a failure's message; a long one by its first ones and its length. */
+  private def show(value: String): String = {
+    val all=points(value); val shown=all.take(16).map(point => f"U+$point%04X").mkString(" ")
+    if(all.isEmpty) "(empty)" else if(all.length>16) s"$shown ... (${all.length} code points)" else shown
+  }
+  private def array(values: Seq[String]): String = Json.fromValues(values.map(Json.fromString)).noSpaces
+  private def pairs(values: Seq[(String,String)]): String = Json.fromValues(values.map((left,right) => Json.arr(Json.fromString(left),Json.fromString(right)))).noSpaces
+  /** The rows of a statement too large to hold at once, each handed to `row`; returns their number. */
+  private def scan(c: Connection,sql: String)(row: ResultSet => Unit): Int = Using.resource(c.prepareStatement(sql)) { statement =>
+    statement.setFetchSize(10000)
+    Using.resource(statement.executeQuery()) { rows => var count=0; while(rows.next()) { row(rows); count+=1 }; count }
+  }
+
+  /** The two collations under which PostgreSQL orders what the port orders: the tag catalog's ([[PostgresSearch]]), and
+    * the one of the archive's folded sort keys and of a row's tags ([[PostgresArchiveIndex]]). */
+  private val collations=List("\"C\"","pg_unicode_fast")
+  /** Every scalar value PostgreSQL holds: all but U+0000. */
+  private val scalars="generate_series(1,1114111) cp WHERE cp NOT BETWEEN 55296 AND 57343"
+  private val scalarCount=Character.MAX_CODE_POINT-(Character.MAX_SURROGATE-Character.MIN_SURROGATE+1)
+  /** ASCII in both cases, the first and the last code point of each UTF-8 length, the code points on each side of the
+    * surrogates and the ends of the planes (U+E000 to U+FFFF come before U+10000 by code point and after it by UTF-16
+    * unit), a combining mark, a capital and a small sigma. */
+  private val orderAlphabet=Vector[Int]('A','Z','a','z','0','9',' ','!','~',0x7f,0x80,0xe9,0x7ff,0x800,0x301,0x3a3,0x3c3,0xd7ff,0xe000,0xfffd,0xffff,0x10000,0x10400,0x1f600,0x10ffff)
+  /** The characters the fold has a rule for (the sigmas, U+0130 with the letters and the mark beside it, the sharp s in
+    * both cases, a letter with its combining sequence, letters outside the BMP, a titlecase letter, the Kelvin sign),
+    * what a capital sigma's form is read from (cased letters, an apostrophe, a full stop, a modifier letter, a digit, a
+    * space) and the three characters LIKE gives a meaning to. */
+  private val foldAlphabet=Vector[Int]('a','b','A','B','i','I',0x130,0x131,0x307,0x3a3,0x3a3,0x3c3,0x3c2,0x391,0x3b1,0xdf,0x1e9e,'s','S',0xe9,0xc9,'e','E',0x301,'\'','.',0x2b0,'1',' ','%','_','\\',0x10400,0x10428,0x1f600,0x212a,'k',0x1c5)
+
+  test("specified: PostgreSQL orders every scalar value alone as TextOrder.codePoints does, under \"C\" and under pg_unicode_fast") { connection { c =>
+    val differing=new Differences
+    val counts=collations.map { collation =>
+      var before=Option.empty[String]
+      // The definition is an order, so the one list that ascends strictly under it is the list it sorts these texts into.
+      scan(c,s"SELECT cp FROM $scalars ORDER BY chr(cp) COLLATE $collation") { row =>
+        val next=text(row.getInt(1))
+        before.foreach(previous => if(TextOrder.codePoints.compare(previous,next)>=0) differing.add(s"COLLATE $collation puts ${show(previous)} before ${show(next)}, and the definition does not"))
+        before=Some(next)
+      }
+    }
+    assertEquals(differing.result,none)
+    assertEquals(counts,collations.map(_ => scalarCount))
+  }}
+
+  test("specified: PostgreSQL orders generated texts as TextOrder.codePoints does: the whole sorted list under each collation, and every pair under its operators") { connection { c =>
+    val g=new Generator(20261201L)
+    def generated(): String = text(List.fill(g.between(0,6))(if(g.chance(6)) g.scalar() else g.pick(orderAlphabet))*)
+    val drawn=List.fill(40000)(generated())
+    // Prefixes of one another: every prefix of a text, and the text with one more code point.
+    val related=drawn.take(4000).flatMap { value => val all=points(value); (0 to all.length).map(cut(all,0,_)).toList:+(value+text(g.pick(orderAlphabet))) }
+    val texts=(""::orderAlphabet.toList.map(text(_))++orderAlphabet.toList.flatMap(first => orderAlphabet.map(second => text(first,second)))++drawn++related).distinct
+    val defined=texts.sorted(using TextOrder.codePoints)
+    val differing=new Differences
+    collations.foreach { collation =>
+      val observed=Sql.rows(c,s"SELECT value FROM jsonb_array_elements_text(?::jsonb) item(value) ORDER BY value COLLATE $collation",array(texts))(_.getString(1))
+      if(observed.size!=defined.size) differing.add(s"COLLATE $collation: ${observed.size} texts of ${defined.size}")
+      observed.zip(defined).zipWithIndex.foreach { case ((stored,wanted),place) => if(stored!=wanted) differing.add(s"COLLATE $collation, place $place: PostgreSQL ${show(stored)}, definition ${show(wanted)}") }
+    }
+    // The operators a seek compares with (PostgresSearch.tags, PostgresArchiveIndex.seek): a text with itself, with a
+    // prefix of itself, with itself and one code point more, with itself but for one code point, and with another text.
+    val indexed=texts.toVector
+    val compared=List.fill(30000) {
+      val left=g.pick(indexed); val all=points(left)
+      val right=g.random.nextInt(5) match {
+        case 0 => left
+        case 1 => cut(all,0,g.random.nextInt(all.length+1))
+        case 2 => left+text(g.pick(orderAlphabet))
+        case 3 => if(all.isEmpty) left else text(all.updated(g.random.nextInt(all.length),g.pick(orderAlphabet))*)
+        case _ => g.pick(indexed)
+      }
+      left -> right
+    }
+    val signs=collations.map(collation => s"CASE WHEN l COLLATE $collation<r COLLATE $collation THEN -1 WHEN l COLLATE $collation=r COLLATE $collation THEN 0 WHEN l COLLATE $collation>r COLLATE $collation THEN 1 END").mkString(",")
+    val observed=compared.grouped(5000).flatMap { group =>
+      Sql.rows(c,s"SELECT $signs FROM (SELECT value->>0 AS l,value->>1 AS r,place FROM jsonb_array_elements(?::jsonb) WITH ORDINALITY pair(value,place)) compared ORDER BY place",pairs(group))(r => List(r.getInt(1),r.getInt(2)))
+    }.toList
+    compared.zip(observed).foreach { case ((left,right),stored) =>
+      val wanted=Integer.signum(TextOrder.codePoints.compare(left,right))
+      if(stored!=collations.map(_ => wanted)) differing.add(s"${show(left)} with ${show(right)}: PostgreSQL ${stored.mkString(" and ")}, definition $wanted")
+    }
+    // An absent text is the last in both directions (PostgresArchiveIndex orders its keys NULLS LAST): TextOrder.absentLast.
+    val optional=g.random.shuffle(texts.take(6000).map(Option(_))++List.fill(9)(Option.empty[String]))
+    val nullable=Json.fromValues(optional.map(_.fold(Json.Null)(Json.fromString))).noSpaces
+    for { collation <- collations; (direction,order) <- List("ASC" -> TextOrder.codePoints,"DESC" -> TextOrder.codePoints.reverse) } {
+      val stored=Sql.rows(c,s"SELECT value FROM jsonb_array_elements_text(?::jsonb) item(value) ORDER BY value COLLATE $collation $direction NULLS LAST",nullable)(r => Option(r.getString(1)))
+      val wanted=optional.sorted(using TextOrder.absentLast(order))
+      if(stored!=wanted) differing.add(s"COLLATE $collation $direction NULLS LAST: from place ${stored.zip(wanted).indexWhere(_!=_)} PostgreSQL and the definition differ, of ${stored.size} texts and ${wanted.size}")
+    }
+    val units=compared.count((left,right) => Integer.signum(left.compareTo(right))!=Integer.signum(TextOrder.codePoints.compare(left,right)))
+    val measured=s"${texts.size} texts sorted under ${collations.size} collations; ${compared.size} pairs compared, ${compared.count(_==_)} of a text with itself, $units that the order of UTF-16 units decides otherwise; ${optional.size} texts, ${optional.count(_.isEmpty)} of them absent, in both directions"
+    assertEquals(differing.result,none,measured)
+    assertEquals(observed.size,compared.size,measured)
+    assert(texts.size>30000 && units>600,measured)
+  }}
+
+  test("specified: PostgreSQL's equality of two lower-cased texts is TextFold.same on generated pairs") { connection { c =>
+    val g=new Generator(20261202L)
+    // One text in five is of capital sigmas and of what decides their form.
+    val sigmas=Vector[Int](0x3a3,0x3a3,0x391,'a','1',' ','\'','_',0x2b0,0x301)
+    def drawn(): String = if(g.chance(5)) g.text(sigmas,1,5) else g.text(foldAlphabet,0,6)
+    def replaced(value: String): String = { val all=points(value); if(all.isEmpty) value else text(all.updated(g.random.nextInt(all.length),g.pick(foldAlphabet))*) }
+    def varied(value: String): String = g.random.nextInt(9) match {
+      case 0 => value
+      case 1 => TextFold.fold(value)
+      case 2 => value.toUpperCase(Locale.ROOT)
+      case 3 => value.toLowerCase(Locale.ROOT)
+      case 4 => text(points(value).map(Character.toUpperCase)*)
+      case 5 => replaced(value)
+      // What follows a text's last sigma, and what comes before its first, decides the sigma's form.
+      case 6 => TextFold.fold(value)+text(g.pick(foldAlphabet))
+      case 7 => text(g.pick(foldAlphabet))+TextFold.fold(value)
+      case _ => drawn()
+    }
+    val chosen=List("ΟΔΟΣ"->"οδος","ΟΔΟΣ"->"οδοσ","ΟΔΟΣ Α"->"οδος α","ΟΔΟΣΑ"->"οδοσα","ΟΔΟΣΑ"->"οδοςα","Σ"->"σ","Σ"->"ς","σ"->"ς","ΑΣ"->"ας","ΑΣ"->"ασ","Α'Σ"->"α'ς","Α'Σ"->"α'σ","Α1Σ"->"α1σ","Α1Σ"->"α1ς",
+      "\u0130"->"i\u0307","\u0130"->"i","\u0130"->"I\u0307","\u0130"->"\u0131","I"->"\u0131","I"->"i","ß"->"\u1e9e","ß"->"ss","ß"->"SS","\u1e9e"->"SS","É"->"é","É"->"e\u0301","E\u0301"->"e\u0301","E\u0301"->"é",
+      "\u212a"->"k","\u212a"->"K","\ud801\udc00"->"\ud801\udc28","\u01c5"->"\u01c4","\u01c5"->"\u01c6",""->"",""->"a","a"->"a ")
+    val compared=chosen++List.fill(40000) { val value=drawn(); value -> varied(value) }
+    // PostgresArchiveIndex.predicate: the equality of a field of an archive expression whose value is a text.
+    val equal="lower((value->>0) COLLATE \"pg_unicode_fast\")=lower((value->>1) COLLATE \"pg_unicode_fast\")"
+    val observed=compared.grouped(5000).flatMap(group => Sql.rows(c,s"SELECT $equal FROM jsonb_array_elements(?::jsonb) WITH ORDINALITY pair(value,place) ORDER BY place",pairs(group))(_.getBoolean(1))).toList
+    val differing=new Differences
+    compared.zip(observed).foreach { case ((left,right),stored) =>
+      if(stored!=TextFold.same(left,right)) differing.add(s"${show(left)} and ${show(right)}: PostgreSQL $stored, definition ${TextFold.same(left,right)}")
+    }
+    val same=compared.count(TextFold.same(_,_))
+    val lowered=compared.count((left,right) => (left.toLowerCase(Locale.ROOT)==right.toLowerCase(Locale.ROOT))!=TextFold.same(left,right))
+    val ignored=compared.count((left,right) => left.equalsIgnoreCase(right)!=TextFold.same(left,right))
+    val measured=s"${compared.size} pairs: $same the same under the fold and ${compared.size-same} not; the JVM's lower case answers $lowered of them otherwise, and its equalsIgnoreCase $ignored"
+    assertEquals(differing.result,none,measured)
+    assertEquals(observed.size,compared.size,measured)
+    assert(same>compared.size/3 && compared.size-same>compared.size/3 && lowered>150 && ignored>1200,measured)
+  }}
+
+  /** A snapshot of the source `namespace` with one raw record a message; the messages' ids are `m0`, `m1` ... in their
+    * order. A second snapshot of one namespace is the next revision of its source. */
+  private def snapshot(namespace: String,metadata: Metadata,texts: List[String],times: List[Option[String]]=Nil,source: SourceIdentity => SourceIdentity=identity): IngestRequest = {
+    val messages=texts.zipWithIndex.map((value,position) => Message(s"m$position",None,"user",value,times.lift(position).flatten,position))
+    val raw=messages.map(message => s"{\"id\":\"${message.id}\"}\n").mkString
+    val base=Fixtures.snapshot()
+    base.copy(source=source(base.source.copy(collectorNamespace=namespace)),digest=Wire.hash(raw),metadata=metadata,messages=messages,files=List(RawFile("session.jsonl",Wire.hash(raw),raw)))
+  }
+  private val plain=Metadata("synthetic",None,None,None,None,None,"pi",None,None,None,Nil)
+  /** Claims the owner's one claimable job, which is `session`'s, and stores its publication: a piece for each list of
+    * generated tags. */
+  private def publish(store: PostgresStore,owner: String,session: UUID,tags: List[List[String]]): Unit = {
+    val claim=store.archive.claim(Set(store.config.profile),ClaimScope.Owner(owner),300).get
+    assertEquals(claim.sessionId,session)
+    store.storePublication(claim,tags.map(values => IndexedChunk(Chunk(UUID.randomUUID(),session,"synthetic tag source","synthetic",values,Nil,0.0),ProblemPublicationFixtures.vector)))
+  }
+  private val unfiltered=SearchFilter(None,None,None,None,Nil)
+  /** A published session as search reads it: the metadata of its published revision and its tags, the metadata's and
+    * the generated ones. */
+  private final case class Published(metadata: Metadata,tags: Set[String])
+  /** Whether a session passes a filter, as [[SearchIndex]] states the filters. */
+  private def passes(filter: SearchFilter,session: Published): Boolean = {
+    val started=session.metadata.startedAt.map(Instant.parse)
+    filter.project.forall(session.metadata.project.contains) && filter.gitBranch.forall(session.metadata.gitBranch.contains) &&
+      filter.after.forall(bound => started.exists(!_.isBefore(Instant.parse(bound)))) && filter.before.forall(bound => started.exists(!_.isAfter(Instant.parse(bound)))) &&
+      filter.tags.forall(session.tags)
+  }
+  /** The values of one field with the count of distinct sessions that have each. */
+  private def counted(values: Seq[(Int,String)]): List[Facet] = values.distinct.groupMapReduce(_._2)(_ => 1)(_+_).toList.map(Facet.apply)
+  /** The first place where two lists of facets differ, with the entries of both from there. */
+  private def apart(stored: List[Facet],wanted: List[Facet]): String = {
+    val place=stored.zip(wanted).indexWhere(_!=_) match { case -1 => math.min(stored.size,wanted.size); case found => found }
+    def shown(values: List[Facet]): String = values.slice(place,place+3).map(facet => s"${show(facet.value)} in ${facet.count}").mkString("[","; ","]")
+    s"${stored.size} entries and ${wanted.size}; from place $place PostgreSQL ${shown(stored)}, definition ${shown(wanted)}"
+  }
+  /** The start times of the sessions a filter bounds, and the bounds. They are a microsecond or more apart: PostgreSQL
+    * compares a filter's times as `timestamptz`, which keeps microseconds, and what a filter makes of a smaller
+    * difference is no rule of this suite. */
+  private val starts=Vector("2026-01-01T00:00:00Z","2026-02-01T00:00:00Z","2026-02-01T00:00:00.000001Z","2026-03-01T12:30:00Z")
+
+  test("specified: the pages of the tag catalog are TagSearchPolicy.matches and TagSearchPolicy.order applied to the published tags, for generated queries, filters, limits and positions") { database { store =>
+    val g=new Generator(20261203L)
+    val alphabet=Vector[Int]('a','b','A','B','t','T','g','G','i','I',0x130,0x307,0x3a3,0x3c3,0x3c2,0x391,0xdf,0x1e9e,0xe9,'e',0x301,'%','_','\\',' ','-',0x7f,0x80,0xe000,0xfffd,0xffff,0x10000,0x10400,0x10428,0x1f600,0x10ffff)
+    // Tags of one fold, prefixes of one another, the empty tag, LIKE's characters, capital sigmas whose form the JVM's
+    // lower case reads otherwise than the fold (after a digit, before an underscore), and generated ones.
+    val chosen=Vector("","Tag","tag","TAG","tAg","a","ab","abc","ΟΔΟΣ","οδος","οδοσ","ΟΔΟΣΑ","\u0130","i\u0307","i","I","ß","\u1e9e","SS","é","e\u0301","%","_","\\","100%","a_c","a%c","Α1Σ","ΑΣ1","ΟΣ_ΑΒ","Α'Σ","ΑΣ'Α","ΑΣ","ΣΑ","ΑΣΑ","ΑΣ Σ")
+    val pool=(chosen++Vector.fill(320)(g.text(alphabet,0,6))).distinct
+    val projects=Vector("p","P","\u0130"); val branches=Vector("main","Main")
+    val sessions=Vector.tabulate(20) { index =>
+      // A tag may stand twice in the metadata, in several pieces, and in both. The first session has every chosen tag.
+      val own=if(index==0) chosen.take(30).toList else g.sample(pool,g.between(0,24))
+      val generated=(if(index==0) List(chosen.drop(30).toList) else Nil)++List.fill(g.between(1,4))(g.sample(pool,g.between(0,20)))
+      val metadata=plain.copy(project=Option.when(index%5!=4)(g.pick(projects)),gitBranch=Option.when(index%4!=3)(g.pick(branches)),startedAt=Option.when(index%6!=5)(g.pick(starts)),tags=own)
+      publish(store,"a",store.archive.ingest("a",snapshot(s"tags-$index",metadata,List("tagged"))).sessionId,generated)
+      Published(metadata,(own++generated.flatten).toSet)
+    }
+    // Neither is in the reader's corpus: a head without a publication, and another owner's publication.
+    store.archive.ingest("a",snapshot("tags-unpublished",plain.copy(tags=List("unpublished","Tag")),List("tagged")))
+    publish(store,"b",store.archive.ingest("b",snapshot("tags-private",plain.copy(tags=List("private","Tag")),List("tagged"))).sessionId,List(List("private generated")))
+    val stored=sessions.flatMap(_.tags.toVector.sorted).distinct
+    def catalog(query: String,filter: SearchFilter): List[Facet] =
+      counted(sessions.zipWithIndex.filter((session,_) => passes(filter,session)).flatMap((session,index) => session.tags.toVector.map(index -> _))).filter(facet => TagSearchPolicy.matches(facet.value,query)).sortBy(_.value)(using TagSearchPolicy.order)
+    def part(): String = { val tag=g.pick(stored); if(tag.isEmpty) tag else g.slice(tag,3) }
+    def query(): String = g.random.nextInt(9) match {
+      case 0 => ""
+      case 1 => part()
+      case 2 => part().toUpperCase(Locale.ROOT)
+      case 3 => TextFold.fold(part())
+      case 4 => text(points(part()).map(Character.toUpperCase)*)
+      case 5 => text(g.pick(alphabet))
+      case 6 => g.text(alphabet,1,3)
+      case 7 => g.pick(stored)
+      case _ => g.pick(stored).toLowerCase(Locale.ROOT)
+    }
+    def filter(): SearchFilter = g.random.nextInt(12) match {
+      case 0 => unfiltered.copy(project=Some(g.pick(projects)))
+      case 1 => unfiltered.copy(gitBranch=Some(g.pick(branches)))
+      case 2 => unfiltered.copy(tags=List(g.pick(stored.filter(_.nonEmpty))))
+      case 3 => unfiltered.copy(after=Some(g.pick(starts)))
+      case 4 => unfiltered.copy(before=Some(g.pick(starts)),project=Some(g.pick(projects)))
+      case _ => unfiltered
+    }
+    val differing=new Differences
+    var pages=0; var listed=0; var empty=0
+    def page(query: String,filter: SearchFilter,position: Option[String],limit: Int): Option[List[Facet]] = {
+      val wanted=catalog(query,filter).filter(facet => position.forall(after => TagSearchPolicy.order.gt(facet.value,after))).take(limit)
+      pages+=1; listed+=wanted.size; if(wanted.isEmpty) empty+=1
+      def place=s"query ${show(query)}, $filter, after ${position.fold("none")(show)}, limit $limit"
+      Try(store.search.tags("a",TagSearchQuery(query,filter,position,limit))) match {
+        case Success(found) if found==wanted => Some(found)
+        case Success(found) => differing.add(s"$place: ${apart(found,wanted)}"); None
+        case Failure(error) => differing.add(s"$place: PostgreSQL failed with $error, definition ${wanted.size} entries"); None
+      }
+    }
+    // Every page of a query, each from the last tag of the page before, to the page that is not full.
+    val queries=List("","Σ","σ","ς","ΟΔΟΣ","οδος","οδοσ","ΔΟΣ","1Σ","ς1","Σ_","σ_","'Σ","Σ'","α1σ","\u0130","i\u0307","i","I","\u0307","ß","\u1e9e","ss","SS","%","_","\\","a_c","A%","TAG","tag","é","É","e\u0301","\u0301","\ud801\udc00","\ud801\udc28")++List.fill(300)(query())
+    queries.foreach { asked =>
+      val selected=filter()
+      val limit=if(asked.codePointCount(0,asked.length)<=1) g.pick(Vector(7,25,50,100)) else g.pick(Vector(1,2,3,5,10,100))
+      var position=Option.empty[String]; var more=true
+      while(more) page(asked,selected,position,limit) match {
+        case Some(found) if found.size==limit => position=Some(found.last.value)
+        case _ => more=false
+      }
+    }
+    // A position need not be a tag of the corpus: the empty text, a text after every tag, a tag cut short or made longer.
+    val positions=List("",text(0x10ffff,0x10ffff))++List.fill(150)(g.random.nextInt(4) match {
+      case 0 => g.text(alphabet,0,3)
+      case 1 => val all=points(g.pick(stored)); cut(all,0,g.random.nextInt(all.length+1))
+      case 2 => g.pick(stored)+text(g.pick(alphabet))
+      case _ => g.pick(stored)
+    })
+    positions.foreach(position => page(if(g.chance(2)) "" else query(),unfiltered,Some(position),g.pick(Vector(1,5,100))))
+    val all=catalog("",unfiltered)
+    val units=all.map(_.value)!=all.map(_.value).sorted
+    val folded=queries.count(asked => catalog(asked,unfiltered).map(_.value)!=all.map(_.value).filter(tag => tag.toLowerCase(Locale.ROOT).contains(asked.toLowerCase(Locale.ROOT))))
+    val measured=s"${all.size} tags of ${sessions.size} sessions, ${all.count(_.count>1)} of them in more than one; ${queries.size} queries (${queries.count(_.isEmpty)} empty, $folded that the JVM's lower case answers otherwise) and ${positions.size} positions: $pages pages with $listed entries, $empty of them empty"
+    assertEquals(differing.result,none,measured)
+    assert(all.size>200 && all.count(_.count>1)>150 && units && folded>12 && pages>800 && empty>80,measured)
+    assert(!all.exists(facet => Set("unpublished","private","private generated")(facet.value)),measured)
+  }}
+
+  test("specified: the facets are SearchPolicy.facetOrder applied to the values of the published sessions, where more values than a field lists share a count") { database { store =>
+    val g=new Generator(20261204L)
+    val alphabet=Vector[Int]('a','b','A','B','z','0','~',' ',0x7f,0x80,0xe9,0x7ff,0x800,0x3a3,0x3c3,0xd7ff,0xe000,0xfffd,0xffff,0x10000,0x10400,0x1f600,0x10ffff)
+    def values(count: Int): Vector[String] = Iterator.continually(g.text(alphabet,1,3)).distinct.take(count).toVector
+    val projects=values(125); val branches=values(115); val tags=(Vector("Tag","tag","TAG")++values(300)).distinct
+    val sessions=Vector.tabulate(150) { index =>
+      // The first sessions have a project and a branch each of their own, so more values than a field lists have the
+      // count 1; the others repeat some of them.
+      val project=Option.when(index%15!=14)(if(index<125) projects(index) else projects((index*7)%30))
+      val branch=Option.when(index%11!=10)(if(index<115) branches(index) else branches((index*5)%40))
+      val own=g.sample(tags,g.between(0,4)); val generated=List.fill(g.between(1,2))(g.sample(tags,g.between(0,4)))
+      val metadata=plain.copy(project=project,gitBranch=branch,startedAt=Option.when(index%7!=6)(g.pick(starts)),tags=own)
+      publish(store,"a",store.archive.ingest("a",snapshot(s"facets-$index",metadata,List("faceted"))).sessionId,generated)
+      Published(metadata,(own++generated.flatten).toSet)
+    }
+    def field(values: Seq[(Int,String)]): List[Facet] = counted(values).sorted(using SearchPolicy.facetOrder).take(SearchPolicy.facetValuesPerField)
+    def defined(filter: SearchFilter): FacetsResult = {
+      val selected=sessions.zipWithIndex.filter((session,_) => passes(filter,session))
+      FacetsResult(field(selected.flatMap((session,index) => session.metadata.project.map(index -> _))),field(selected.flatMap((session,index) => session.metadata.gitBranch.map(index -> _))),
+        field(selected.flatMap((session,index) => session.tags.toVector.map(index -> _))))
+    }
+    val filters=unfiltered::List.fill(40)(g.random.nextInt(8) match {
+      case 0 => unfiltered.copy(project=Some(g.pick(projects.take(30))))
+      case 1 => unfiltered.copy(gitBranch=Some(g.pick(branches.take(40))))
+      case 2 => unfiltered.copy(tags=List(g.pick(tags)))
+      case 3 => unfiltered.copy(tags=g.sample(tags,2))
+      case 4 | 5 => unfiltered.copy(after=Some(g.pick(starts)))
+      case _ => unfiltered.copy(before=Some(g.pick(starts)))
+    })
+    val differing=new Differences
+    var listed=0
+    filters.foreach { filter =>
+      val wanted=defined(filter)
+      Try(store.search.facets("a",filter)) match {
+        case Failure(error) => differing.add(s"$filter: PostgreSQL failed with $error")
+        case Success(found) => List(("projects",found.projects,wanted.projects),("branches",found.branches,wanted.branches),("tags",found.tags,wanted.tags)).foreach { (name,stored,expected) =>
+          listed+=expected.size
+          if(stored!=expected) differing.add(s"$filter, $name: ${apart(stored,expected)}")
+        }
+      }
+    }
+    // Of the whole corpus each field has more values than it lists, and the last it lists has the count of the first it
+    // leaves out: which of them stay is the order's; and the order of UTF-16 units keeps and orders other values.
+    val whole=defined(unfiltered)
+    val all=List(counted(sessions.zipWithIndex.flatMap((session,index) => session.metadata.project.map(index -> _))),counted(sessions.zipWithIndex.flatMap((session,index) => session.metadata.gitBranch.map(index -> _))),
+      counted(sessions.zipWithIndex.flatMap((session,index) => session.tags.toVector.map(index -> _))))
+    val shared=all.map(_.sorted(using SearchPolicy.facetOrder)).forall(values => values.size>SearchPolicy.facetValuesPerField && values(SearchPolicy.facetValuesPerField-1).count==values(SearchPolicy.facetValuesPerField).count)
+    val units=all.map(_.sortBy(facet => (-facet.count,facet.value)).take(SearchPolicy.facetValuesPerField))!=List(whole.projects,whole.branches,whole.tags)
+    val measured=s"${sessions.size} sessions with ${all.map(_.size).mkString(", ")} projects, branches and tags, of which ${all.map(_.count(_.count==1)).mkString(", ")} in one session; ${filters.size} filters, $listed values listed"
+    assertEquals(differing.result,none,measured)
+    assert(shared && units && listed>4000,measured)
+  }}
+
+  /** A session of the archive as a case ingests it: by the layout before epochs or by epochs, and its revisions in
+    * their order, the last of which is its head. */
+  private final case class Planned(label: String,legacy: Boolean,revisions: List[IngestRequest]) {
+    def head: IngestRequest = revisions.last
+    /** What the archive projects of the head for literal matching, field by field. */
+    def fields: List[String] = ArchiveProjection.metadataValues(head.metadata,head.source)++head.messages.map(_.text)
+  }
+  private def ingest(store: PostgresStore,owner: String,planned: Planned): UUID = {
+    val archive=if(planned.legacy) new PostgresArchive(store.db,store.config,RevisionLayoutPolicy.Legacy) else store.postgres
+    planned.revisions.zipWithIndex.map((request,revision) => archive.ingest(owner,request.copy(expectedRevision=revision)).sessionId).last
+  }
+  /** The expression of one quoted text operand in the lexical mode, and its parse. ExpressionSyntax bounds a literal to
+    * 512 UTF-8 bytes, so to 512 code points of its fold; a longer operand reaches the port only from a caller that
+    * builds the parsed expression itself, as here. */
+  private def lexical(operand: String): (ArchiveQuery,ParsedArchiveExpression) = {
+    val expression="mode:lexical "+Json.fromString(operand).noSpaces
+    val parsed=if(utf8(operand)<=512) ArchiveExpression.parse(expression) else ParsedArchiveExpression(ArchiveExpression.Text(operand),SearchMode.Lexical,List(operand),ArchiveExpression.True)
+    (ArchiveQuery(expression,ArchiveSort.Title,SortDirection.Asc,None,100,false),parsed)
+  }
+  /** Each fragment of a folded field by its first code point and the one after its last, counted in the fold. */
+  private def fragmentBounds(folded: String): List[(Int,Int)] = {
+    var start=0
+    ArchiveProjection.fragments(folded).toList.map { fragment =>
+      val size=fragment.codePointCount(0,fragment.length); val bounds=(start,start+size)
+      start=start+size-ArchiveProjection.overlapScalars
+      bounds
+    }
+  }
+
+  private val lexicalAlphabet=foldAlphabet++Vector[Int]('"','\n',0x7,0x7f,0xfffd,0x4e2d,'n','d')
+  /** Ingests the corpus of the lexical cases and returns its heads, which are the reader's: generated titles, metadata
+    * values and message texts with sigmas, U+0130, characters of up to four bytes and LIKE's three; fields of several
+    * fragments, with an occurrence across the end of a fragment and with runs that stand once; heads after an earlier
+    * revision; one head in four of the layout before epochs. */
+  private def lexicalCorpus(store: PostgresStore): List[(UUID,Planned)] = {
+    val g=new Generator(20261205L)
+    def drawn(minimum: Int,maximum: Int): String = g.text(lexicalAlphabet,minimum,maximum)
+    def metadata(index: Int,title: String): Metadata = Metadata(title,Option.when(!g.chance(4))(drawn(1,8)),Option.when(g.chance(2))(s"/work_$index/100%\\"+drawn(0,4)),Option.when(g.chance(3))("git@host:"+drawn(1,6)),
+      Option.when(!g.chance(4))(drawn(1,8)),Option.when(g.chance(3))(f"${index*7919}%040x"),g.pick(Vector("pi","Claude Code","codex_%","Π\u0130Σ")),Option.when(!g.chance(3))(drawn(1,6)),Some("2026-01-01T00:00:00Z"),None,List.fill(g.between(0,3))(drawn(1,6)))
+    var planned=0
+    def plan(label: String,title: String,texts: List[String]): Planned = {
+      planned+=1
+      val format=g.pick(SourceFormat.all.toVector)
+      Planned(label,planned%4==0,List(snapshot(s"lexical-$planned",metadata(planned,title),texts,Nil,_.copy(format=format,producerSessionId=s"sess_$planned%"+drawn(0,3)))))
+    }
+    def numbered(token: Int => String,count: Int): String = (0 until count).map(token).mkString
+    val generated=List.tabulate(10)(index => plan(s"short $index",drawn(0,12),List.fill(g.between(1,3))(drawn(0,30))))++
+      List.tabulate(8)(index => plan(s"medium $index",drawn(1,20),List.fill(g.between(1,2))(drawn(100,600))))++
+      // Texts of several fragments.
+      List.tabulate(6)(index => plan(s"long $index",drawn(1,20),List(drawn(3000,7000),drawn(0,20))))
+    // An occurrence across the end of a fragment, which the next fragment holds whole.
+    val across=List(plan("across, ASCII","across",List("x"*4090+"Needle Boundary"+"z"*5000)),plan("across, of several bytes","\u0130 across",List("é"*2040+"ΟΔΟΣ \u0130stanbul"+"\ud83d\ude00"*1500)))
+    // Fields of several fragments in which every run of a dozen code points stands once: a message of ASCII, one whose
+    // fold is longer than the text in code points and in bytes, one with a sigma of each form, and a title.
+    val runs=List(plan("run, ASCII","run",List(numbered(index => f"w$index%04d ",2500))),plan("run, of several bytes","run \u0130",List(numbered(index => f"ω$index%04d\u0130",2000))),
+      plan("run, sigmas","run Σ",List(numbered(index => f"Σ$index%04dΑΣ ",1500))),plan("run, a title",numbered(index => f"t$index%04d-",1200),List("titled")))
+    // Heads after an earlier revision: what only the earlier one held is not the head's.
+    val revised=List(
+      Planned("appended",false,List(snapshot("lexical-appended",plain.copy(title="appended"),List("antecedent \u0130 kept")),snapshot("lexical-appended",plain.copy(title="appended"),List("antecedent \u0130 kept","successor added ΟΔΟΣ")))),
+      Planned("rewritten",false,List(snapshot("lexical-rewritten",plain.copy(title="retired title"),List("antecedent dropped Σ")),snapshot("lexical-rewritten",plain.copy(title="current title"),List("successor only")))),
+      Planned("rewritten, legacy",true,List(snapshot("lexical-legacy",plain.copy(title="retired legacy"),List("antecedent legacy dropped")),snapshot("lexical-legacy",plain.copy(title="current legacy"),List("successor legacy")))))
+    val heads=(generated++across++runs++revised).map(session => ingest(store,"a",session) -> session)
+    // Another owner's head holds what these hold and is no row of this reader.
+    ingest(store,"b",plan("private","private",generated.flatMap(_.head.messages.map(_.text)).take(4)))
+    heads
+  }
+  /** Operand by operand, the heads PostgreSQL selects for the reader against those for which the definition holds. */
+  private final class Selections(store: PostgresStore,heads: List[(UUID,Planned)]) {
+    val differing=new Differences
+    var selected=0; var unheld=0; var parsed=0; var candidates=0
+    private val labels=heads.map((id,session) => id -> session.label).toMap
+    def holds(session: Planned,operand: String): Boolean = ArchiveProjection.holds(session.head.metadata,session.head.source,session.head.messages.iterator,operand)
+    def compare(operand: String): Unit = {
+      val (query,expression)=lexical(operand)
+      if(utf8(operand)<=512) { parsed+=1; if(expression.textOperands!=List(operand)) differing.add(s"${show(operand)}: the expression language reads ${expression.textOperands.map(show)}") }
+      val wanted=heads.collect { case (id,session) if holds(session,operand) => id }.toSet
+      // PostgresArchiveIndex.compile: by the fragments the trigram index names, or head by head.
+      selected+=wanted.size; if(wanted.isEmpty) unheld+=1; if(LexicalCandidates.trigrams(operand)) candidates+=1
+      def named(ids: Set[UUID]): String = ids.toList.map(id => labels.getOrElse(id,id.toString)).sorted.mkString("[",", ","]")
+      Try(store.archiveIndex.browse("a",query,expression,Nil)) match {
+        case Failure(error) => differing.add(s"${show(operand)}: PostgreSQL failed with $error, definition ${named(wanted)}")
+        case Success(page) =>
+          val found=page.rows.map(_.head.id).toSet
+          if(found!=wanted || page.total!=wanted.size) differing.add(s"${show(operand)}: PostgreSQL ${named(found)} of ${page.total}, definition ${named(wanted)}")
+      }
+    }
+    def corpus: String = s"${heads.size} heads (${heads.count(_._2.legacy)} of the layout before epochs) with ${heads.map(_._2.fields.size).sum} fields, ${heads.flatMap(_._2.fields).count(utf8(_)>ArchiveProjection.fragmentBytes)} of them of several fragments"
+  }
+
+  test("specified: the heads a lexical text operand selects are those for which ArchiveProjection.holds, for generated operands through the expression language") { database { store =>
+    val heads=lexicalCorpus(store)
+    val g=new Generator(20261215L)
+    val fields=heads.flatMap(_._2.fields).filter(_.nonEmpty).toVector
+    val large=fields.filter(field => field.codePointCount(0,field.length)>=100)
+    def field(): String = if(g.chance(3)) g.pick(fields) else g.pick(large)
+    val lengths=Vector(1,1,2,2,3,3,4,5,8,13,21,40,100,300,512)
+    def varied(value: String): String = g.random.nextInt(5) match {
+      case 0 | 1 => value
+      case 2 => value.toUpperCase(Locale.ROOT)
+      case 3 => text(points(value).map(Character.toUpperCase)*)
+      case _ => TextFold.fold(value)
+    }
+    // A run of a field under the fold or as it stands, as it is or in capitals; such a run with one code point changed,
+    // dropped, or replaced by a character that LIKE would read as any one or as any run.
+    def held(): String = varied(g.slice(if(g.chance(3)) field() else TextFold.fold(field()),g.pick(lengths)))
+    def near(): String = {
+      val all=points(g.slice(TextFold.fold(field()),g.pick(lengths.filter(_>1)))); val at=g.random.nextInt(all.length)
+      g.random.nextInt(4) match {
+        case 0 => text(all.updated(at,g.pick(lexicalAlphabet))*)
+        case 1 => text(all.updated(at,'_'.toInt)*)
+        case 2 => text((all.take(at):+'%'.toInt)++all.drop(at+1+g.random.nextInt(3))*)
+        case _ => text(all.patch(at,Nil,1)*)
+      }
+    }
+    // The longest operand the language carries, 512 code points of one byte each, which is the fragments' overlap.
+    val ascii=large.filter(field => utf8(field)==field.length && field.length>=ArchiveProjection.overlapScalars)
+    def widest(): String = { val folded=TextFold.fold(g.pick(ascii)); val from=g.random.nextInt(folded.length-ArchiveProjection.overlapScalars+1); folded.substring(from,from+ArchiveProjection.overlapScalars) }
+    val chosen=List("%","_","\\","%%","__","%_","\\\\","\\%","i","I","\u0131","\u0130","\u0307","i\u0307","Σ","σ","ς","ΟΔΟΣ","οδοσ","οδος","ΑΣ","ß","\u1e9e","ss","é","É","e\u0301","E\u0301","\ud801\udc00","\ud801\udc28","\ud83d\ude00",
+      "needle boundary","NEEDLE BOUNDARY","needle  boundary","xneedle","boundaryz","ΟΔΟΣ \u0130STANBUL","οδοσ i\u0307","\"","\n"," ","antecedent","successor","kept","dropped","retired","current","legacy","sess_","pi","PI","historian","titled")
+    val operands=(chosen++List.fill(330)(held())++List.fill(12)(widest())++List.fill(130)(near())++List.fill(70)(g.text(lexicalAlphabet,1,4))).filter(operand => operand.nonEmpty && utf8(operand)<=512).distinct
+    val selections=new Selections(store,heads)
+    operands.foreach(selections.compare)
+    val widths=operands.map(operand => TextFold.fold(operand).codePointCount(0,TextFold.fold(operand).length))
+    val measured=s"${selections.corpus}; ${operands.size} operands of 1 to ${widths.max} code points, ${widths.count(_>100)} of more than 100: ${selections.unheld} held by no head, ${selections.selected} selections; " +
+      s"${selections.candidates} matched through the trigram index's candidates and ${operands.size-selections.candidates} head by head"
+    assertEquals(selections.differing.result,none,measured)
+    assertEquals(selections.parsed,operands.size,measured)
+    assert(operands.size>380 && widths.max==ArchiveProjection.overlapScalars && widths.count(_>100)>25 && selections.unheld>90 && selections.selected>2100 && selections.candidates>90 && operands.size-selections.candidates>280,measured)
+  }}
+
+  test("specified: the heads a lexical text operand selects are those for which ArchiveProjection.holds, for operands longer than the expression language carries, which only a fragment that holds them whole selects") { database { store =>
+    val heads=lexicalCorpus(store)
+    val g=new Generator(20261225L)
+    val folds=heads.flatMap(_._2.fields).map(TextFold.fold)
+    // Of 512 code points, the fragments' overlap, in more than 512 bytes: the next fragment holds what the end of one cuts.
+    val wide=folds.filter(folded => folded.codePointCount(0,folded.length)>=ArchiveProjection.overlapScalars && utf8(folded)>folded.length).toVector
+    val widest=List.fill(45) { val all=points(g.pick(wide)); val from=g.random.nextInt(all.length-ArchiveProjection.overlapScalars+1); cut(all,from,from+ArchiveProjection.overlapScalars) }.filter(utf8(_)>512).distinct
+    // Longer than 512 code points: runs of the fields of several fragments that end at, before and after the end of a
+    // fragment, begin at, before and after the start of the next, or are a whole fragment and one code point more.
+    val long=heads.map(_._2).filter(_.label.startsWith("run")).flatMap(_.fields).map(TextFold.fold).filter(utf8(_)>ArchiveProjection.fragmentBytes).flatMap { folded =>
+      val all=points(folded)
+      fragmentBounds(folded).dropRight(1).take(2).flatMap { (start,end) =>
+        val sizes=List(ArchiveProjection.overlapScalars+1,ArchiveProjection.overlapScalars+2,600,1500,end-start,end-start+1)
+        sizes.flatMap(size => List(end-size,end-size+1,end-ArchiveProjection.overlapScalars-1,end-ArchiveProjection.overlapScalars,start).map(_ -> size))
+      }.distinct.collect { case (from,size) if from>=0 && from+size<=all.length => cut(all,from,from+size) }
+    }.distinct
+    val selections=new Selections(store,heads)
+    widest.foreach(selections.compare)
+    val (widestSelected,widestUnheld)=(selections.selected,selections.unheld)
+    long.foreach(selections.compare)
+    // A longer operand that occurs in a field and that no fragment of the field holds whole: the rule is the
+    // fragments', not the field's.
+    val apart=long.count(operand => !heads.exists((_,session) => selections.holds(session,operand)) && folds.exists(_.contains(operand)))
+    val measured=s"${selections.corpus}; ${widest.size} operands of 512 code points in more bytes ($widestUnheld held by no head, $widestSelected selections) and ${long.size} of 513 to ${long.map(operand => operand.codePointCount(0,operand.length)).max} code points " +
+      s"(${selections.unheld-widestUnheld} held by no head, $apart of those in a field that no fragment holds whole, ${selections.selected-widestSelected} selections)"
+    assertEquals(selections.differing.result,none,measured)
+    assertEquals((selections.parsed,widestUnheld),(0,0),measured)
+    assert(widest.size>35 && long.size>120 && apart>50 && selections.selected-widestSelected>65,measured)
+  }}
+
+  private val evidenceAlphabet=Vector[Int]('a','i','I',0x130,0x130,0x307,0x131,0x3a3,0x3c3,0x3c2,0x391,' ','n',0xe9,0x1f600,0x10400,0x10428,'s',0xdf)
+  /** The message texts of the evidence cases: U+0130 before, inside and after an occurrence, alone and repeated; sigmas
+    * of each form; characters of two, three and four bytes; an occurrence far into a text of several fragments, after
+    * hundreds of U+0130; generated texts of single characters, and of words, for runs of which the trigram index names
+    * candidates (the last twelve). */
+  private def evidenceTexts(g: Generator): List[String] = {
+    val chosen=List("\u0130","\u0130\u0130","a\u0130b","\u0130stanbul'da \u0130Y\u0130 i\u015fler","x\u0130\u0130\u0130 needle \u0130 after","need\u0130le \u0130needle needle\u0130","ΟΔΟΣ ΟΔΟΣΑ Σ ΑΣ","\ud83d\ude00\u0130\ud83d\ude00 i\u0307 \ud801\udc00\ud801\udc28",
+      "i\u0307\u0130I\u0307\u0131","Stra\u00dfe STRA\u1e9eE \u00c9 e\u0301","\u0130"*700+"needle \u0130"+"x"*20,"é\u0130"*1200+"ΟΔΟΣ needle"+"\ud83d\ude00"*600)
+    val words=Vector("needle","alpha","beta","delta","\u0130","\u0130","i\u0307","\u0131","Σ","ΟΔΟΣ","σα","\ud83d\ude00","é","\ud801\udc00"," "," ","n","a","\u0130stanbul")
+    chosen++List.fill(8)(g.text(evidenceAlphabet,3,160))++List.fill(12)(List.fill(g.between(2,24))(g.pick(words)).mkString)
+  }
+  /** A head of the evidence cases. No value of its metadata, nor of its source, holds an operand of the cases but `codex`. */
+  private def evidenceSession(index: Int,texts: List[String]): Planned = Planned(s"evidence $index",index%4==3,
+    List(snapshot(s"evidence-$index",plain.copy(title=s"T$index",producer="QQ"),texts,Nil,_.copy(format=SourceFormat.Codex,producerSessionId="ZZ"))))
+  /** A run of a text under the fold or as it stands, as it is or in capitals. */
+  private def evidenceOperand(g: Generator,texts: Vector[String],maximum: Int): String = {
+    val value=g.slice(if(g.chance(2)) g.pick(texts) else TextFold.fold(g.pick(texts)),maximum)
+    g.random.nextInt(4) match {
+      case 0 | 1 => value
+      case 2 => value.toUpperCase(Locale.ROOT)
+      case _ => text(points(value).map(Character.toUpperCase)*)
+    }
+  }
+  /** Operand by operand, every page of an archive search for the reader: its rows against the heads for which
+    * ArchiveProjection.holds, and each row's evidence against the first occurrences the definition places. */
+  private final class Evidence(store: PostgresStore,heads: Map[UUID,Planned]) {
+    val differing=new Differences
+    var rows=0; var spans=0; var moved=0; var widened=0; var second=0; var bare=0; var searches=0
+    def compare(operand: String): Unit = {
+      val (query,expression)=lexical(operand)
+      val wanted=heads.collect { case (id,session) if ArchiveProjection.holds(session.head.metadata,session.head.source,session.head.messages.iterator,operand) => id }.toSet
+      var cursor=Option.empty[String]; var more=true; var found=Set.empty[UUID]
+      while(more) Try(store.archiveIndex.sourceSearch("a",query.copy(cursor=cursor,limit=ArchiveSearchPolicy.maximumPageSize),expression,Nil,ReadBudget.unrestricted)) match {
+        case Failure(error) => differing.add(s"${show(operand)}: PostgreSQL failed with $error"); more=false
+        case Success(result) =>
+          searches+=1
+          if(result.evidence.map(_.sessionId)!=result.page.rows.map(_.head.id)) differing.add(s"${show(operand)}: evidence of ${result.evidence.size} sessions for ${result.page.rows.size} rows")
+          else result.page.rows.zip(result.evidence).foreach { (row,evidence) =>
+            val session=heads(row.head.id)
+            // By the positions of the messages: the place of the operand's first occurrence in each of the first that hold it.
+            val occurrences=session.head.messages.zipWithIndex.flatMap((message,position) => TextFold.occurrence(message.text,operand).map((message,position,_))).take(ArchiveSearchPolicy.maximumMatches)
+            val defined=occurrences.map((message,_,span) => ArchiveSourceMatch(row.head.view,Span(message.id,span.start,span.end),ArchiveMatchKind.Literal,operand,None))
+            rows+=1; spans+=defined.size; if(defined.isEmpty) bare+=1
+            occurrences.foreach { (message,position,span) =>
+              val all=points(message.text); val at=TextFold.position(message.text,operand)-1; val width=TextFold.fold(operand).codePointCount(0,TextFold.fold(operand).length)
+              // Where the span would be were the fold of every code point one code point.
+              if(at+width>all.length || (utf8(cut(all,0,at)),utf8(cut(all,0,at+width)))!=(span.start,span.end)) moved+=1
+              // A span whose fold has more code points than the operand's: the occurrence begins or ends inside the fold
+              // of a U+0130, which the span takes whole.
+              val bytes=message.text.getBytes(UTF_8)
+              if(span.start>=0 && span.start<=span.end && span.end<=bytes.length) {
+                val spanned=new String(bytes,span.start,span.end-span.start,UTF_8)
+                if(spanned.codePointCount(0,spanned.length)+spanned.count(_=='\u0130')>width) widened+=1
+              }
+              // Not the head's first message: messages before it do not hold the operand, or one does and this is the second.
+              if(position>0) second+=1
+            }
+            if(evidence.matches!=defined) differing.add(s"${show(operand)} in ${session.label} (${session.head.messages.map(message => show(message.text)).mkString("; ")}): PostgreSQL ${evidence.matches.map(found => (found.span,found.kind,found.view))}, definition ${defined.map(_.span)} in the head's view")
+          }
+          found++=result.page.rows.map(_.head.id); cursor=result.page.nextCursor; more=cursor.nonEmpty
+      }
+      if(found!=wanted) differing.add(s"${show(operand)}: PostgreSQL selects ${found.toList.map(heads(_).label).sorted}, the definition ${wanted.toList.map(heads(_).label).sorted}")
+    }
+    def measured(operands: List[String]): String = s"${heads.size} heads (${heads.values.count(_.head.messages.size>1)} of several messages, ${heads.values.count(_.legacy)} of the layout before epochs); ${operands.size} operands (${operands.count(utf8(_)>512)} longer than the expression language carries, " +
+      s"${operands.count(operand => LexicalCandidates.trigrams(operand) && utf8(operand)<=512)} with candidates of the trigram index) in $searches searches: $rows rows with $spans spans, $bare rows without one; $moved spans that a U+0130 before or in them moves, $widened that take a U+0130 whole for a part of its fold, $second not in the head's first message"
+  }
+
+  test("specified: the span of a literal's evidence is TextFold.occurrence of the operand in the message that holds it") { database { store =>
+    val g=new Generator(20261206L)
+    val texts=evidenceTexts(g)
+    // Letters whose fold has another number of bytes than they have: the Kelvin sign, U+023A and the capital sharp s.
+    val sized="\u212aelvin \u023a\u1e9e needle \u212a"
+    val heads=(texts:+sized).zipWithIndex.map((value,index) => evidenceSession(index,List(value))).map(session => ingest(store,"a",session) -> session).toMap
+    val operands=(List("k","\u212a","kelvin","\u2c65","\u023a\u1e9e","\u1e9e needle","needle \u212a","i","I","\u0307","i\u0307","\u0130","I\u0307","\u0131","\u0130\u0130","\u0307i","i\u0307i","\u0307\u0130","Σ","σ","ς","ΟΔΟΣ","οδοσ","οδος","ΔΟΣ","ΑΣ","ας","σα","needle","NEEDLE","Needle \u0130","e \u0130","le\u0130","\u0130needle",
+      "\ud83d\ude00","\ud83d\ude00\u0130","\u0130\ud83d\ude00","\ud801\udc00","\ud801\udc28","é","É","é\u0130","é\u0130ο","ß","\u1e9e","e\u0301","\u0301"," ","codex","absent everywhere")++
+      // Longer than the expression language carries: their heads are found by the fragments, their evidence by a scan.
+      List("\u0130"*257,"\u0130"*300,"é\u0130"*200)++
+      List.fill(170)(evidenceOperand(g,texts.toVector,g.pick(Vector(1,2,3,3,4,4,6,8,12,30))))++
+      // Runs of the texts of words: most have the trigrams by which the index names their messages.
+      List.fill(50)(evidenceOperand(g,texts.takeRight(12).toVector,24))).distinct
+    val evidence=new Evidence(store,heads)
+    operands.foreach(evidence.compare)
+    val measured=evidence.measured(operands)
+    assertEquals(evidence.differing.result,none,measured)
+    assert(operands.size>180 && evidence.spans>900 && evidence.moved>540 && evidence.widened>100 && evidence.bare>=heads.size,measured)
+  }}
+
+  test("specified: a literal's evidence is of the first two messages that hold the operand, by their positions") { database { store =>
+    val g=new Generator(20261216L)
+    val texts=evidenceTexts(g).toVector
+    // Sessions of three or four messages, of which several hold an operand; one begins with a message without text.
+    val planned=List.tabulate(9)(index => evidenceSession(index,g.sample(texts,g.between(3,4))))++List(evidenceSession(9,""::g.sample(texts,3)),evidenceSession(10,List(texts(4))))
+    val heads=planned.map(session => ingest(store,"a",session) -> session).toMap
+    val operands=(List("i","\u0307","i\u0307","\u0130","Σ","σ","ς","ΟΔΟΣ","needle","é","\ud83d\ude00"," ","codex","absent everywhere","\u0130"*257)++List.fill(110)(evidenceOperand(g,texts,g.pick(Vector(1,2,3,4,6,12,24))))).distinct
+    val evidence=new Evidence(store,heads)
+    operands.foreach(evidence.compare)
+    val measured=evidence.measured(operands)
+    assertEquals(evidence.differing.result,none,measured)
+    assert(operands.size>80 && evidence.spans>520 && evidence.second>350 && evidence.moved>360,measured)
+  }}
+
+  private val archiveValues=Vector("Alpha","alpha","ALPHA","Beta","beta","ΟΔΟΣ","οδος","οδοσ","ΟΔΟΣ Α","Σ","σ","ς","\u0130stanbul","i\u0307stanbul","istanbul","ISTANBUL","\u0131stanbul","Straße","STRASSE","STRA\u1e9eE","é","É","e\u0301","E\u0301",
+    "\ue000x","\uffffz","\ufffd","\ud801\udc00","\ud801\udc28","\ud83d\ude00","a","A","B","b","Z","z","Tag","tag","TAG","tAg","a_c","abc","a%c","100%","x y","\u212a","k")
+  private val archiveInstants=Vector("2026-03-01T00:00:00Z","2026-03-01T00:00:00.000000001Z","2026-03-01T00:00:00.500Z","2026-03-01T00:00:00.999999999Z","2026-03-01T00:00:01Z","2026-03-01T00:00:01.123456789Z","2026-03-02T00:00:00Z")
+  private val archiveRoots=Vector("native","yolo:Foo","yolo:foo","yolo:a.b_c-1","yolo:..","yolo:","yolo:a b","yolo:é","Yolo:Foo","yolo:Foo/bar")
+  /** Ingests the corpus of the archive's cases: heads of two owners, the second's shared with the first, whose titles,
+    * projects, branches, producers, models and tags are drawn from a few values of mixed case with sigmas, U+0130,
+    * characters outside the BMP and high in it (so many keys are equal, and many are equal only under the fold) or are
+    * absent; with a last timestamp from a message, from the metadata or none; in every state of a head's job. Returns,
+    * by session, the tags stored of each head: its head's metadata's and the generated ones of its publication, in the
+    * order they were stored. */
+  private def archiveCorpus(store: PostgresStore): Map[UUID,List[String]] = {
+    val g=new Generator(20261207L)
+    val alphabet=Vector[Int]('a','A','b','Σ','σ','ς',0x130,'i',0xe000,0xffff,0x10400,0x10428,' ')
+    def value(): String = if(g.chance(4)) g.text(alphabet,1,3) else g.pick(archiveValues)
+    // Tags of one fold, which only the second key orders; the empty tag; a tag twice.
+    val folds=Vector(List("Tag","tag","TAG","tAg"),List("ΟΔΟΣ","οδος"),List("Σ","σ"),List("\u0130stanbul","i\u0307stanbul","I\u0307STANBUL"),List("Straße","STRA\u1e9eE","straße"),List("\ud801\udc00x","\ud801\udc28x","\ud801\udc28X"),List("é","É"),List("\ue000A","\ue000a"))
+    def tags(maximum: Int): List[String] = if(g.chance(5)) Nil else g.random.shuffle(List.fill(g.between(1,maximum))(if(g.chance(12)) "" else value())++(if(g.chance(2)) g.pick(folds) else Nil))
+    def request(index: Int): IngestRequest = {
+      // The last timestamp: none, the metadata's start, its end rather than its start, or the latest of the messages'.
+      val timed=g.random.nextInt(5)
+      val metadata=Metadata(if(g.chance(15)) "" else value(),Option.when(!g.chance(4))(value()),None,None,Option.when(!g.chance(4))(value()),None,value(),Option.when(!g.chance(3))(value()),
+        Option.when(timed>=1)(g.pick(archiveInstants)),Option.when(timed>=2)(g.pick(archiveInstants)),tags(6))
+      val count=g.between(1,5)
+      val times=List.fill(count)(Option.when(timed>=3 && !g.chance(3))(g.pick(archiveInstants)))
+      val format=g.pick(SourceFormat.all.toVector); val root=g.pick(archiveRoots); val subagent=Option.when(g.chance(3))("child")
+      snapshot(s"archive-$index",metadata,List.fill(count)("listed"),times,_.copy(format=format,discoveryRootId=root,subagentId=subagent))
+    }
+    val heads=Map.newBuilder[UUID,List[String]]
+    var index=0
+    def next(): IngestRequest = { index+=1; request(index) }
+    def generated(): List[List[String]] = List.fill(g.between(1,2))(tags(5))
+    // The jobs that are claimed first: a head's job Complete under its publication, Running under a claim, and Failed.
+    (0 until 20).foreach { _ => val head=next(); val pieces=generated(); val id=store.archive.ingest("a",head).sessionId; publish(store,"a",id,pieces); heads+=id -> (head.metadata.tags++pieces.flatten) }
+    (0 until 8).foreach { _ => val head=next(); val id=store.archive.ingest("a",head).sessionId; assertEquals(store.archive.claim(Set(store.config.profile),ClaimScope.Owner("a"),300).map(_.sessionId),Some(id)); heads+=id -> head.metadata.tags }
+    (0 until 8).foreach { _ => val head=next(); val receipt=store.archive.ingest("a",head); store.plant(receipt.jobId)(_.copy(state=JobState.Failed,attempts=5,error=Some("model-http"))); heads+=receipt.sessionId -> head.metadata.tags }
+    // A head newer than its publication: its row has the head's metadata and the publication's generated tags.
+    val republished=List.fill(6) { val first=next(); val pieces=generated(); val id=store.archive.ingest("a",first).sessionId; publish(store,"a",id,pieces); (id,first,pieces) }
+    republished.foreach { (id,first,pieces) =>
+      val head=next().copy(source=first.source,expectedRevision=1)
+      assertEquals(store.archive.ingest("a",head).sessionId,id); heads+=id -> (head.metadata.tags++pieces.flatten)
+    }
+    // Queued: no claim follows these.
+    (0 until 16).foreach { _ => val head=next(); heads+=store.archive.ingest("a",head).sessionId -> head.metadata.tags }
+    // The other owner's heads, published or not, have no job under the owner's target once that is another profile.
+    (0 until 10).foreach { _ => val head=next(); val pieces=generated(); val id=store.archive.ingest("b",head).sessionId; publish(store,"b",id,pieces); heads+=id -> (head.metadata.tags++pieces.flatten) }
+    (0 until 8).foreach { _ => val head=next(); heads+=store.archive.ingest("b",head).sessionId -> head.metadata.tags }
+    store.share("b","a"); store.retarget("b","unresolvable")
+    heads.result()
+  }
+  private def browse(store: PostgresStore,expression: String,sort: ArchiveSort,direction: SortDirection,cursor: Option[String],limit: Int): ArchiveResult =
+    store.archiveIndex.browse("a",ArchiveQuery(expression,sort,direction,cursor,limit,false),ArchiveExpression.parse(expression),Nil)
+  private def keyed(sort: ArchiveSort,row: ArchiveRow): String = ArchiveRows.key(sort,row) match {
+    case None => "no key"
+    case Some(ArchiveRows.Key.Number(number)) => s"the key $number"
+    case Some(ArchiveRows.Key.Text(key)) => s"the key ${show(key)}"
+  }
+
+  test("specified: every column-ordered page of the archive is in ArchiveRows.ordering, and a page continues where ArchiveRows.after says") { database { store =>
+    val heads=archiveCorpus(store)
+    val differing=new Differences
+    var pages=0; var ties=0; var absent=0; var units=0
+    ArchiveSort.all.foreach { sort => SortDirection.all.foreach { direction =>
+      def place=s"$sort $direction"
+      val whole=browse(store,"",sort,direction,None,100)
+      if(whole.rows.map(_.head.id).toSet!=heads.keySet || whole.total!=heads.size || whole.nextCursor.nonEmpty) differing.add(s"$place: ${whole.rows.size} rows of ${whole.total} for ${heads.size} heads")
+      val ordered=whole.rows.sorted(using ArchiveRows.ordering(sort,direction))
+      whole.rows.zip(ordered).zipWithIndex.find { case ((stored,wanted),_) => stored.head.id!=wanted.head.id }.foreach { case ((stored,wanted),index) =>
+        differing.add(s"$place, place $index: PostgreSQL the row of ${keyed(sort,stored)}, ${stored.head.id}; the definition the row of ${keyed(sort,wanted)}, ${wanted.head.id}")
+      }
+      val keys=whole.rows.map(ArchiveRows.key(sort,_).map(_.text))
+      ties+=keys.flatten.size-keys.flatten.distinct.size; absent+=keys.count(_.isEmpty)
+      if(keys.flatten.sorted!=keys.flatten.sorted(using TextOrder.codePoints)) units+=1
+      // Pages of seven: each is the rows after the last row of the page before, and has a cursor exactly when rows follow.
+      var cursor=Option.empty[String]; var last=Option.empty[ArchiveRow]; var more=true
+      while(more) {
+        val remaining=last.fold(whole.rows)(row => whole.rows.filter(ArchiveRows.after(sort,direction,ArchiveRows.key(sort,row).map(_.text),row.head.id)))
+        pages+=1
+        Try(browse(store,"",sort,direction,cursor,7)) match {
+          case Failure(error) => differing.add(s"$place, after ${last.map(_.head.id)}: PostgreSQL failed with $error"); more=false
+          case Success(page) =>
+            val agree=page.rows==remaining.take(7) && page.nextCursor.nonEmpty==(remaining.size>7)
+            if(!agree) differing.add(s"$place, after ${last.fold("no row")(row => s"the row of ${keyed(sort,row)}, ${row.head.id}")}: PostgreSQL ${page.rows.map(_.head.id)}${if(page.nextCursor.nonEmpty) " and more" else ""}, definition ${remaining.take(7).map(_.head.id)} of ${remaining.size}")
+            cursor=page.nextCursor; last=page.rows.lastOption; more=agree && cursor.nonEmpty
+        }
+      }
+    }}
+    val measured=s"${heads.size} heads under ${ArchiveSort.all.size} columns in ${SortDirection.all.size} directions: $pages pages of seven; $ties rows with the key of a row before them, $absent rows without a key, $units orders of text keys that the order of UTF-16 units decides otherwise"
+    assertEquals(differing.result,none,measured)
+    assert(heads.size>70 && pages>200 && ties>800 && absent>150 && units>=10,measured)
+  }}
+
+  test("specified: a row's tags are ArchiveRows.tags of its head's and its publication's tags") { database { store =>
+    val heads=archiveCorpus(store)
+    val rows=browse(store,"",ArchiveSort.Tags,SortDirection.Asc,None,100).rows
+    val differing=new Differences
+    rows.foreach { row =>
+      val stored=heads(row.head.id)
+      if(row.tags!=ArchiveRows.tags(stored)) differing.add(s"of the stored ${stored.map(show)}: PostgreSQL ${row.tags.map(show)}, definition ${ArchiveRows.tags(stored).map(show)}")
+      // Of themselves, in whatever order they are given.
+      if(row.tags!=ArchiveRows.tags(row.tags.reverse)) differing.add(s"PostgreSQL ${row.tags.map(show)}, definition of these ${ArchiveRows.tags(row.tags.reverse).map(show)}")
+    }
+    val all=heads.values.toList
+    val repeated=all.count(tags => tags.distinct.size<tags.size)
+    val folds=all.count(tags => tags.distinct.map(TextFold.fold).distinct.size<tags.distinct.size)
+    val unordered=all.count(tags => tags.distinct!=ArchiveRows.tags(tags))
+    val units=all.count(tags => ArchiveRows.tags(tags)!=tags.distinct.sortBy(tag => (TextFold.fold(tag),tag)))
+    val measured=s"${rows.size} rows with ${rows.map(_.tags.size).sum} tags of ${all.map(_.size).sum} stored: $repeated rows with a tag stored twice, $folds with tags of one fold, $unordered stored in another order, $units that the order of UTF-16 units orders otherwise"
+    assertEquals(differing.result,none,measured)
+    assertEquals(rows.map(_.head.id).toSet,heads.keySet,measured)
+    assert(repeated>15 && folds>35 && unordered>45 && units>3,measured)
+  }}
+
+  test("specified: a field expression selects the rows for which ArchiveRows.holds") { database { store =>
+    val heads=archiveCorpus(store)
+    val g=new Generator(20261208L)
+    val rows=browse(store,"",ArchiveSort.Title,SortDirection.Asc,None,100).rows
+    def quoted(value: String): String = Json.fromString(value).noSpaces
+    // A value of the corpus as it is stored, in capitals, in small letters or folded, and now and then another text.
+    def value(): String = {
+      val stored=g.pick(archiveValues)
+      g.random.nextInt(6) match {
+        case 0 => stored.toUpperCase(Locale.ROOT)
+        case 1 => stored.toLowerCase(Locale.ROOT)
+        case 2 => TextFold.fold(stored)
+        case 3 => text(points(stored).map(Character.toUpperCase)*)
+        case 4 => stored+"x"
+        case _ => stored
+      }
+    }
+    def instant(): String = if(g.chance(5)) g.pick(Vector("2026-03-01","2026-03-02","2026-02-28")) else quoted(g.pick(archiveInstants))
+    val fields=Vector[() => String](() => "tag:"+quoted(value()),() => "tags:"+quoted(value()),() => "project:"+quoted(value()),() => "branch:"+quoted(value()),() => "producer:"+quoted(value()),() => "model:"+quoted(value()),
+      () => "format:"+g.pick(Vector("pi","Pi","CLAUDE","codex","Historian")),() => "user:"+g.pick(Vector("a","b","A","c")),() => "agent:"+g.pick(Vector("main","subagent","MAIN")),
+      () => "status:"+g.pick(Vector("queued","running","failed","complete","unscheduled","Queued")),() => "after:"+instant(),() => "before:"+instant(),() => "yolo-profile:"+g.pick(Vector("Foo","foo","FOO","a.b_c-1","..","x")))
+    def expression(depth: Int): String = if(depth==0 || g.chance(3)) g.pick(fields)() else g.random.nextInt(4) match {
+      case 0 => s"(${expression(depth-1)} AND ${expression(depth-1)})"
+      case 1 => s"(${expression(depth-1)} OR ${expression(depth-1)})"
+      case 2 => s"NOT ${expression(depth-1)}"
+      case _ => s"(${expression(depth-1)} ${expression(depth-1)})"
+    }
+    // Every field alone, each several times, and expressions of them.
+    val expressions=(fields.toList.flatMap(field => List.fill(12)(field()))++List.fill(260)(expression(3))).distinct
+    val differing=new Differences
+    var selected=0; var some=0
+    expressions.foreach { asked =>
+      val parsed=ArchiveExpression.parse(asked).expression
+      val wanted=rows.filter(row => parsed.evaluate(_ => false,ArchiveRows.holds(_,row)))
+      selected+=wanted.size; if(wanted.nonEmpty && wanted.size<rows.size) some+=1
+      Try(browse(store,asked,ArchiveSort.Title,SortDirection.Asc,None,100)) match {
+        case Failure(error) => differing.add(s"$asked: PostgreSQL failed with $error")
+        case Success(page) => if(page.rows!=wanted || page.total!=wanted.size) {
+          val (found,defined)=(page.rows.map(_.head.id),wanted.map(_.head.id))
+          differing.add(s"$asked: PostgreSQL ${found.size} rows of ${page.total}, definition ${defined.size}; only PostgreSQL ${found.diff(defined).take(3)}, only the definition ${defined.diff(found).take(3)}${if(found.sorted==defined.sorted) "; in another order" else ""}")
+        }
+      }
+    }
+    val states=rows.map(_.headJob.map(_.state.toString)).distinct.size
+    val measured=s"${rows.size} rows (jobs of $states kinds, ${rows.count(_.lastTimestamp.isEmpty)} without a timestamp, ${rows.count(_.head.ownerId=="b")} of another owner); ${expressions.size} expressions, $some of which select some rows and not all, $selected selections"
+    assertEquals(differing.result,none,measured)
+    assertEquals(rows.map(_.head.id).toSet,heads.keySet,measured)
+    assert(states==5 && expressions.size>300 && some>170,measured)
+  }}
+}
