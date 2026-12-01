@@ -12,7 +12,7 @@ import java.nio.file.Path
 import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
-import ponygirls.auth.{AccountCredential, AccountIssued, AccountLogin, AccountReads, AccountStorage, AccountStore, AccountUser, IndexingPolicy}
+import ponygirls.auth.{AccountCredential, AccountIssued, AccountLogin, AccountReads, AccountStorage, AccountStore, AccountUser, Derived, IndexingPolicy}
 import ponygirls.auth.clickhouse.AccountKinds
 import ponygirls.clickhouse.{ClickHouseEngine, Engines, FaultProxy, OwnedServer, SnapshotQuery, SnapshotTable, TestDatabase, UnitLimits, Wire, WireAnswer, WireLost, WireRequest}
 import ponygirls.retrieval.{CandidatePolicy, MemoryRetrieval, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit}
@@ -148,7 +148,7 @@ object MemoryStorageAdapter extends StorageAdapter {
     }
     private final class Sessionless(inner: AccountStore) extends SessionlessReads(inner) with AccountStore {
       export inner.{installDeclared, imperative, indexing}
-      def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin = lost
+      def loginReplacing(users: Vector[AccountUser], login: String, password: String, derived: Derived, previous: Option[String]): AccountLogin = lost
       def logout(users: Vector[AccountUser], secret: String): Unit = lost
       def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = lost
       def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = lost
