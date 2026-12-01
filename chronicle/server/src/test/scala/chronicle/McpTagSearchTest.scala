@@ -6,6 +6,9 @@ import cats.effect.unsafe.implicits.global
 import io.circe.Json
 import java.util.concurrent.atomic.{AtomicBoolean,AtomicLong}
 
+/** PostgreSQL-only: every case runs through Mcp, LiveMcpRunTools and Application (slice F5), the tool's schema, its
+  * admission and a browser's logout among them. The tag catalog's pages, matching rule, order, cursor and charges are
+  * SearchIndexContract's on both stores. */
 class McpTagSearchTest extends munit.FunSuite {
   private val maximumBytes=64L*1024
   private val maximumArgumentLength=2048

@@ -10,7 +10,9 @@ import java.util.UUID
 import java.util.concurrent.{CompletableFuture,TimeUnit}
 import scala.concurrent.duration.*
 
-// Specified blackbox/GoodCommunication cases: exact PostgreSQL Unicode, ANN, isolation and admission semantics.
+// What only PostgreSQL has of the archive's source search: locks, deadlines, settings, rows no port writes, the count of
+// its own charges, and the dispatch through Application. The six cases that assert what the port fixes (the kernel, literal
+// and semantic evidence, authorization before limits, one state) run on both stores in ArchiveIndexContract.
 class ArchiveSearchTest extends munit.FunSuite {
   override val munitTimeout=45.seconds
   private final case class Fixture(config: Config,db: Database,archive: PostgresArchive,index: PostgresArchiveIndex) {
@@ -53,6 +55,8 @@ class ArchiveSearchTest extends munit.FunSuite {
     assert(f.archive.publish(claim,Fragments.split(request.messages).map(chunk => IndexedChunk(chunk.copy(sessionId=out.sessionId),List(1.0,0.0,0.0)))))
     out.sessionId
   }
+  // PostgreSQL-only for now: it reads PostgresActivity beside the archive. Nothing in it needs PostgreSQL (ContractStore.activity
+  // gives both stores an Activity index); it was not moved in slice F8. What it asserts of the archive is ArchiveIndexContract's.
   test("Historian capsules use generic HEAD search, current publication, activity metadata and live ACL filtering") { database { f =>
     val original=HistorianFixtures.snapshot(); val out=f.archive.ingest("a",original)
     val privateSource=f.archive.ingest("b",original.copy(requestId=UUID.randomUUID()))
@@ -82,85 +86,8 @@ class ArchiveSearchTest extends munit.FunSuite {
     f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id='b'",group))
     assertEquals(f.search(query(expression),"a").page.total,1L)
   }}
-  test("same Archive kernel preserves every field, Boolean mode, order, exact cursor and all-HEAD count scope") { database { f =>
-    publish(f,"a",snapshot(List("needle amber")))
-    f.archive.ingest("a",snapshot(List("amber unindexed")))
-    publish(f,"b",snapshot(List("needle private")))
-    val bodies=List("","needle","needle AND amber","needle OR amber","NOT needle","NOT NOT needle","NOT (needle OR absent)","needle OR NOT absent","(needle AND project:project) OR amber","user:a tag:synthetic project:project branch:main producer:pi model:model format:pi agent:main status:Complete after:2025-01-01T00:00:00Z before:2027-01-01T00:00:00Z","yolo-profile:missing OR status:Queued","metadata-only-token")
-    for(mode <- List("lexical","semantic","hybrid"); body <- bodies; relevance <- List(false,true)) {
-      val q=query(s"mode:$mode ($body)".replace("()", "")).copy(limit=1,preferRelevance=relevance)
-      var cursor=Option.empty[String]; var more=true; var seen=List.empty[UUID]
-      while(more) {
-        val current=q.copy(cursor=cursor)
-        val actual=f.search(current,"a")
-        assertEquals(actual.page,f.browse(current,"a"),s"$mode $body relevance=$relevance")
-        assertEquals(actual.evidence.map(_.sessionId),actual.page.rows.map(_.head.id))
-        assert(actual.evidence.forall(_.matches.size<=ArchiveSearchPolicy.maximumMatches))
-        seen++=actual.page.rows.map(_.head.id); cursor=actual.page.nextCursor; more=cursor.nonEmpty
-      }
-      assertEquals(seen.distinct,seen)
-    }
-    for(sort <- ArchiveSort.all; direction <- List(SortDirection.Asc,SortDirection.Desc)) {
-      val q=query("mode:lexical (needle OR amber)").copy(sort=sort,direction=direction,preferRelevance=false,limit=1)
-      val first=f.search(q,"a"); assertEquals(first.page,f.browse(q,"a"))
-      assertEquals(f.search(q.copy(cursor=first.page.nextCursor),"a").page,f.browse(q.copy(cursor=first.page.nextCursor),"a"))
-    }
-  }}
-  test("positive literal evidence is query-local exact original UTF8, including expansion, contextual sigma and huge late matches") { database { f =>
-    val text="x"*(2*ArchiveProjection.fragmentBytes)+"🙂İΣΑ ΟΣ K e\u0301 late-needle %_\\ end"
-    val out=f.archive.ingest("a",snapshot(List(text)))
-    val suffix=text.indexOf("🙂")
-    val cases=List("i"->"İ","\u0307"->"İ","i\u0307"->"İ","σ"->"Σ","ος"->"ΟΣ","ς"->"Σ","k"->"K","🙂"->"🙂","e\u0301"->"e\u0301","late-needle"->"late-needle","%_\\"->"%_\\")
-    cases.foreach { (literal,expected) =>
-      val result=f.search(query("mode:lexical "+Json.fromString(literal).noSpaces),"a")
-      assertEquals(result.page.total,1L,literal)
-      val evidence=result.evidence.head.matches.head
-      assertEquals(evidence.kind,ArchiveMatchKind.Literal); assertEquals(evidence.view,ContentView(1,None))
-      assert(evidence.span.start>=text.take(suffix).getBytes(UTF_8).length)
-      val bytes=text.getBytes(UTF_8)
-      assertEquals(new String(bytes.slice(evidence.span.start,evidence.span.end),UTF_8),expected,literal)
-      val context=f.archive.readMessageContext("a",out.sessionId,evidence.view,evidence.span,4,4)
-      assertEquals(context.anchor.start,evidence.span.start)
-    }
-  }}
-  test("metadata-only, metadata-text-only and negative-only branches never fabricate first-chunk evidence") { database { f =>
-    publish(f,"a",snapshot(List("unrelated source")))
-    List("project:project","mode:lexical metadata-only-token","mode:lexical NOT absent","mode:semantic (project:project OR NOT absent)").foreach { expression =>
-      val result=f.search(query(expression),"a")
-      assertEquals(result.page.total,1L); assertEquals(result.evidence.head.matches,Nil)
-    }
-    val double=f.search(query("mode:lexical NOT NOT unrelated"),"a")
-    assertEquals(double.evidence.head.matches.head.operand,"unrelated")
-  }}
-  test("semantic witnesses come from exact retained candidates, not first chunks, and coexist with a newer HEAD pin") { database { f =>
-    val original=snapshot(List("first irrelevant chunk","selected semantic chunk"))
-    val id=publish(f,"a",original)
-    val published=f.archive.session("a",id).view
-    f.db.transaction { c =>
-      Sql.exec(c,"UPDATE ch_search_chunks SET embedding='[-1,0,0]'::vector WHERE session_id=? AND id=(SELECT id FROM ch_chunks WHERE generation=? AND value->'spans'->0->>'messageId'='m0')",id,published.generationId.get)
-    }
-    f.archive.ingest("a",snapshot(List("new HEAD needle")).copy(source=original.source,expectedRevision=1))
-    val result=f.search(query("needle"),"a")
-    assertEquals(result.page.rows.head.matchedView,Some(ContentView(2,None)))
-    val matches=result.evidence.head.matches
-    assertEquals(matches.map(_.kind),List(ArchiveMatchKind.Literal,ArchiveMatchKind.Semantic))
-    assertEquals(matches.map(_.view),List(ContentView(2,None),published))
-    assertEquals(matches.last.span.messageId,"m1")
-    assertEquals(f.archive.messages("a",id,0,10,Some(matches.last.view)).messages(1).text,"selected semantic chunk")
-    f.db.transaction(c => Sql.exec(c,"UPDATE ch_generations SET retired=true WHERE id=?",published.generationId.get))
-    assertEquals(intercept[DomainError](f.search(query("mode:semantic needle"),"a")).code,"indexed-view-retired")
-  }}
-  test("same-session candidate ACL is applied before LIMIT, and source delivery rechecks live sharing and enabled owners") { database { f =>
-    publish(f,"b",snapshot(List("private vector")))
-    assertEquals(f.search(query("mode:semantic needle"),"a").page.total,0L)
-    val group=UUID.randomUUID()
-    f.db.transaction { c => Sql.exec(c,"INSERT INTO ch_groups VALUES(?,'a','shared')",group); Sql.exec(c,"INSERT INTO ch_members VALUES(?,'a'),(?,'b')",group,group) }
-    assertEquals(f.search(query("mode:semantic needle"),"a").page.total,1L)
-    f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id='b'",group))
-    assertEquals(f.search(query("mode:semantic needle"),"a").page.total,0L)
-    f.db.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='b'"))
-    assertEquals(intercept[DomainError](f.search(query("mode:semantic needle"),"b")).code,"unauthorized")
-  }}
+  // PostgreSQL-only: rows no port writes (a metadata and a chunk that are not their types), to show that the refusal
+  // precedes decoding. The bound of a page for an unrestricted caller is ArchiveIndexContract's.
   test("mandatory page metadata and chunk JSON budgets reject before decoding even with an unrestricted caller") { database { f =>
     val out=f.archive.ingest("a",snapshot(List("tiny")))
     f.db.transaction(c => Sql.exec(c,"UPDATE ch_revision_info SET metadata=jsonb_build_object('invalid',repeat('x',70000)) WHERE session_id=?",out.sessionId))
@@ -171,29 +98,8 @@ class ArchiveSearchTest extends munit.FunSuite {
     assertEquals(intercept[DomainError](f.search(query("mode:semantic needle"),"a")).code,"read-budget")
     assertEquals(intercept[DomainError](f.search(query("").copy(limit=11),"a")).code,"invalid")
   }}
-  test("page and semantic witness remain in one repeatable-read snapshot across concurrent publication") { database { f =>
-    val original=snapshot(List("old immutable evidence"))
-    val id=publish(f,"a",original)
-    val pinned=f.archive.session("a",id).view
-    var switched=false
-    val caller=ReadBudget.admitted(new ReadAdmission {
-      def consume(bytes: Long): Unit = {
-        assert(bytes>=0)
-        if(!switched) {
-          switched=true
-          val updated=snapshot(List("new publication")).copy(source=original.source,expectedRevision=1)
-          publish(f,"a",updated)
-        }
-      }
-    })
-    val q=query("mode:semantic needle"); val parsed=ArchiveExpression.parse(q.expression)
-    val result=f.index.sourceSearch("a",q,parsed,f.vectors(parsed),caller)
-    assert(switched)
-    assertEquals(result.page.rows.head.head.view,ContentView(1,None))
-    assertEquals(result.evidence.head.matches.head.view,pinned)
-    assertEquals(f.archive.session("a",id).view.revision,2)
-    assertEquals(f.archive.messages("a",id,0,10,Some(pinned)).messages.head.text,"old immutable evidence")
-  }}
+  // PostgreSQL-only: the number of charges of the adapter's own selections. That every charge reaches the caller and one
+  // byte less returns nothing is ArchiveIndexContract's.
   test("caller admission is cumulative and never reset or enlarged by per-row evidence selection") { database { f =>
     f.archive.ingest("a",snapshot(List("needle one")))
     f.archive.ingest("a",snapshot(List("needle two")))
@@ -205,6 +111,7 @@ class ArchiveSearchTest extends munit.FunSuite {
     assertEquals(intercept[DomainError](f.index.sourceSearch("a",q,parsed,Nil,caller)).code,"read-budget")
     assertEquals(calls,3); assert(consumed>0)
   }}
+  // PostgreSQL-only: a setting of the connection.
   test("lexical memory policy is transaction-local and does not change the connection default") { database { f =>
     f.db.transaction { c =>
       val original=Sql.one(c,"SHOW work_mem")(_.getString(1)).get
@@ -218,6 +125,7 @@ class ArchiveSearchTest extends munit.FunSuite {
       assertEquals(Sql.one(c,"SHOW work_mem")(_.getString(1)),Some(original))
     }
   }}
+  // PostgreSQL-only: a table lock and the statement timeout.
   test("archive search tolerates a database wait shorter than its finite statement budget") { database { f =>
     val lockHold=1500.millis; val budget=3.seconds
     f.archive.ingest("a",snapshot(List("needle")))
@@ -236,6 +144,7 @@ class ArchiveSearchTest extends munit.FunSuite {
       assert(elapsed>=lockHold.toMillis*4/5 && elapsed<budget.toMillis,s"unexpected database wait duration: $elapsed ms")
     } finally lock.get(15,TimeUnit.SECONDS)
   }}
+  // PostgreSQL-only: a table lock and the statement timeout.
   test("archive search deadline expires at the configured statement timeout and remains observable") { database { f =>
     val budget=1.second; val slack=5.seconds
     f.archive.ingest("a",snapshot(List("needle")))
@@ -252,6 +161,7 @@ class ArchiveSearchTest extends munit.FunSuite {
       assert(elapsed>=budget.toMillis && elapsed<(budget+slack).toMillis,s"unexpected statement deadline: $elapsed ms")
     }
   }}
+  // PostgreSQL-only: a table lock, the legacy revision layout and a timeout of the connection.
   test("stricter inherited SQL deadlines cover witness lock waits and remain observable") { database { f =>
     // Locks the legacy message table: pinned to the legacy layout.
     new PostgresArchive(f.db,f.config,RevisionLayoutPolicy.Legacy).ingest("a",snapshot(List("needle")))
@@ -270,6 +180,7 @@ class ArchiveSearchTest extends munit.FunSuite {
       assert((System.nanoTime()-start)/1000000<3000,"stricter inherited deadline was enlarged")
     } finally { release.complete(true); lock.get(5,TimeUnit.SECONDS) }
   }}
+  // PostgreSQL-only: through Application with a browser session; Application takes Database and Auth until slice F5.
   test("ordinary browser dispatch uses shared planning, explicit fresh authority, no MCP tool exposure, and no per-card embeddings") { database { f =>
     var queries=0
     val embedder=new Embedder {
