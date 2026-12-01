@@ -32,6 +32,9 @@ final class MemoryChatStore(indexed: String => Boolean, accounts: CallerStanding
   /** Under the lock of the units that write, over the state as it is: every call of the unit answers from that one
     * state. */
   def read[A](work: ChatReads => A): IO[A] = IO.blocking(synchronized(work(new Reads(state, indexed, accounts))))
+  /** The rule in one unit of work, as PostgreSQL runs it: one state for the participant, the judgement, the
+    * acknowledgement and the messages, and nothing of a pull that answers empty or whose judgement throws. */
+  def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)
 }
 
 object MemoryChatStore {
@@ -184,14 +187,13 @@ object MemoryChatStore {
       existingRoom(participant.room).lastSeq
     }
     def leave(id: Long, at: Instant): Unit = update(existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at)))
-    def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] = state.participants.get(id).filter(_.active).map { participant =>
-      val head = existingRoom(participant.room).lastSeq
-      val recorded = participant.copy(ackedSeq = participant.ackedSeq.max(after.min(head)), lastSeenAt = Some(at), activity = activity.getOrElse(participant.activity))
-      update(recorded)
-      Seen(recorded, head)
+    def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] = state.participants.get(id).filter(_.active).flatMap { participant =>
+      val seen = Acknowledgement(id, after, at, activity).recorded(participant, existingRoom(participant.room).lastSeq)
+      seen.foreach(recorded => update(recorded.participant))
+      seen
     }
     def markRead(id: Long, seq: Int): Option[Int] = state.participants.get(id).filter(_.active).map { participant =>
-      val marked = participant.ackedSeq.max(seq.min(existingRoom(participant.room).lastSeq))
+      val marked = Acknowledgement.sequence[Acknowledgement.Read](participant.ackedSeq, seq, existingRoom(participant.room).lastSeq)
       update(participant.copy(ackedSeq = marked))
       marked
     }

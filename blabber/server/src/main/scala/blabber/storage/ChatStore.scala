@@ -5,10 +5,11 @@ import cats.effect.IO
 import java.time.Instant
 import ponygirls.retrieval.{RetrievalHit, RetrievalPage, RetrievalQuery, SourceProjection}
 
-/** The durable state of the service, whatever keeps it, as units of work, one per call. `work` is synchronous and runs
-  * once. A unit of work is atomic and isolated from the effects of the units that have not ended: what it wrote takes
-  * effect together when it ends, every later unit of work reads it, and of a unit that did not take effect none reads
-  * anything. A time given in whole milliseconds is stored and read back as given.
+/** The durable state of the service, whatever keeps it, as units of work, one per call, and one operation that is no
+  * general unit, a pull ([[pull]]). `work` is synchronous and runs once. A unit of work is atomic and isolated from the
+  * effects of the units that have not ended: what it wrote takes effect together when it ends, every later unit of work
+  * reads it, and of a unit that did not take effect none reads anything. A time given in whole milliseconds is stored
+  * and read back as given.
   *
   * '''Failures of the store.''' A unit fails with what `work` threw (a refusal of the service, a write the store
   * refuses by its invariants), and then nothing of it exists. Every other failure is the store's own. A store may bound
@@ -33,7 +34,63 @@ trait ChatStore {
     * that ended after an earlier call. Where the store can run it so, it does not wait for units that write, nor they
     * for it. It leaves nothing behind, so after any failure it may be run again. */
   def read[A](work: ChatReads => A): IO[A]
+  /** One read of a pull: what the room holds for a session's participant above its cursor, and the acknowledgement
+    * that goes with it. It is an operation of its own, where [[transaction]] would hide it in a `work` the store
+    * cannot see: a store that knows a pull need not run it as a unit of work that may write anything. Its rule is
+    * written once, in [[PullRule]], and every store calls it: whose pull it is, when the caller is judged, what is
+    * acknowledged and what is delivered.
+    *
+    * '''The answer.''' The participant is the one of the pull's room, owner and session key. `judge` is called once
+    * in every call that the store does not fail before, with the account system as [[ChatReads.standing]] gives it to
+    * a unit of work then: before anything of the pull is decided and whatever the pull will find, so that a caller who
+    * no longer stands learns nothing of the room; where a store waits for the participant
+    * ([[ChatTransaction.lockParticipants]]), after that wait. What `judge` throws fails the pull, and then nothing of
+    * the pull exists. After the judgement the participant and the head of its room are read in one state of the store,
+    * the answer's state. The answer has that head, and of the messages above `after` and not above that head that are
+    * [[blabber.domain.Message.deliverableTo]] the participant as that state has it the newest `limit`, oldest first,
+    * with the number of those the limit left out: read as [[ChatReads.pending]] reads them, each with its recipients
+    * and all of them with the count in one state of the store, the answer's or a later one. What is stored after the
+    * answer's state lies above its head and is neither returned nor passed; what [[ChatTransaction.expire]] deleted
+    * between the two states is not returned.
+    *
+    * '''The acknowledgement''' is decided in the answer's state and from nothing later: the acknowledged sequence
+    * becomes the larger of what the participant has when the acknowledgement is written and the smaller of `after`
+    * and the answer's head; the sight becomes `at`; the activity becomes the given one, and stays where none is given.
+    * It is an acknowledgement as [[ChatTransaction]] states them ("Acknowledgements"): it writes its participant
+    * alone, as that participant is when it is written, never backwards and never beyond the head of its room. A store
+    * may write it in the answer's state, or in a later one, and then together with the acknowledgements of other
+    * pulls. Where it is written later, another unit of work can have taken effect between the two states: what that
+    * unit left of the participant stays but for the three values an acknowledgement writes, and the answer is the one
+    * read before it. So a pull is not one step among the units of work that write its participant: its answer can
+    * precede such a unit and its acknowledgement follow it.
+    *
+    * '''Empty''' when the room has no active participant of that owner and session key: none when the pull reads it,
+    * or none any more when the acknowledgement is decided or written (another unit ended the participant
+    * meanwhile). Nothing of a pull that answers empty exists: no acknowledgement, no sight, no activity.
+    *
+    * '''When the call returns''' an answer, its acknowledgement is recorded, as durably as what a unit of work that
+    * ended wrote: every unit of work that begins afterwards reads it (the roster and the cursor of a returning session
+    * show it, the room list counts by it, and the outlooks of a post and the absence sweep are decided from it). The
+    * call returns no earlier; it may wait for the acknowledgements of other pulls to be written with its own.
+    *
+    * '''Pulls of one participant at the same time''' all take effect, one after another in an order that is the
+    * store's and need not be that of their calls or of their answers' states. Afterwards the acknowledged sequence is
+    * at least what each of them decided, the sight is the `at` of the one written last, and the activity is the one
+    * given last: an activity that only one of them gives therefore stands. A store that cannot order two of them
+    * fails one with its `conflict-with-writer`.
+    *
+    * '''Failures''' are those of a unit of work ([[ChatStore]], "Failures of the store"). After
+    * `conflict-with-writer`, `unit-too-long` and `unit-too-large` nothing of the pull exists; any other failure of the
+    * store leaves the outcome unknown, the whole acknowledgement or nothing of it, and no answer is given. After any
+    * failure a pull may be made again: it finds what the earlier attempt left. */
+  def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]]
 }
+
+/** One read of a pull as the store is asked for it ([[ChatStore.pull]]): the session by its room, the account that owns
+  * it and its session key; the cursor `after`, which it acknowledges; how many messages at most; `at`, when the
+  * service received the read, in whole milliseconds; the activity the session reports, which only the first read of a
+  * pull gives. */
+final case class SessionPull(room: String, owner: String, sessionKey: String, after: Int, limit: Int, at: Instant, activity: Option[Activity])
 
 /** `agent` and `sessionKey` are present exactly for kind Agent; `displayName` is empty for kind Agent. */
 final case class NewParticipant(
@@ -231,7 +288,10 @@ trait ChatReads {
   * that took effect last. An acknowledgement is a write of its unit of work as any other, and no store records it
   * later than its unit ends: every later unit of work reads it. The roster and the cursor of a returning session show
   * it, the room list counts by it, and the outlooks of a post, the room list's counts of participants online and the
-  * absence sweep are decided from it inside their units of work. */
+  * absence sweep are decided from it inside their units of work. The arithmetic of [[seen]] and [[markRead]] is
+  * [[Acknowledgement]]'s, written once. A pull's acknowledgement is asked through [[ChatStore.pull]], which says when
+  * it is recorded; a store that runs a pull otherwise than as one unit of work writes it by [[seen]] in a unit of work
+  * of its own making. */
 trait ChatTransaction extends ChatReads {
   /** The room, for exclusion: of two units of work that call `lockRoom` or [[lockOrCreateRoom]] for the same room, one
     * takes effect after the other and reads, from its call on, what the earlier one left, or one fails with the
@@ -270,8 +330,9 @@ trait ChatTransaction extends ChatReads {
     * recorded it answers a head of the room, as [[seen]] does; empty otherwise. An acknowledgement. */
   def withdraw(id: Long): Option[Int]
   def leave(id: Long, at: Instant): Unit
-  /** Records a pull of an active participant: it acknowledges `after`, never backwards and never beyond a head of its
-    * room, which is returned with it. Where the unit named the participant before ([[lockParticipants]]), that head is
+  /** Records a pull of an active participant, the write of [[ChatStore.pull]] ([[Acknowledgement]] is its
+    * arithmetic): it acknowledges `after`, never backwards and never beyond a head of its room, which is returned
+    * with it. Where the unit named the participant before ([[lockParticipants]]), that head is
     * the room's in the state in which the participant is written. Otherwise it is one the room had no later than that:
     * the participant's acknowledged sequence, which another unit raised meanwhile, can then be above the head
     * returned, and is never above the room's. Its sight becomes `at`, and its activity the reported one when one is
