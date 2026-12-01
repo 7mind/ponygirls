@@ -63,6 +63,13 @@ def read(key, title):
 def restarted(before, after, units):
     return {u: {'starts': after[u]['startCount'] - before[u]['startCount'], 'pidChanged': after[u]['MainPID'] != before[u]['MainPID']} for u in units}
 
+def asked(user, with_password):
+    """The HTTP status and the server's exception code for `SELECT 1` in the key's database, as nobody, as a named user without a secret, or with the key's password file."""
+    key = "printf 'header = \"X-ClickHouse-Key: %s\"\\n' \"$(cat " + shlex.quote(PASSWORD) + ")\" | " if with_password else 'true | '
+    named = ('-H ' + shlex.quote('X-ClickHouse-User: ' + user) + ' ') if user else ''
+    return server.succeed(key + 'curl -sS -K - -o /dev/null -w ' + shlex.quote('%{http_code} %header{x-clickhouse-exception-code}') + ' ' + named
+        + "--data-binary 'SELECT 1' 'http://127.0.0.1:18123/?database=haystack'").strip()
+
 def stored():
     """Rows of the engine's log in the key's database, counted as the key's restricted user (the password reaches curl in its configuration on standard input)."""
     return int(server.succeed("printf 'header = \"X-ClickHouse-Key: %s\"\\n' \"$(cat " + shlex.quote(PASSWORD) + ")\" | curl -sS -f -K - -H 'X-ClickHouse-User: haystack' "
@@ -94,6 +101,22 @@ written('e2e:boot', 'written at the first boot')
 read('e2e:boot', 'written at the first boot')
 assert stored() > empty, (empty, stored())
 milestone('item-written-and-read-through-the-api-with-a-configured-token')
+
+# The native server made that write and that read signed in as the key's restricted user with the loaded password
+# file: its configuration names that user and that file and no other store, and the ClickHouse server answers no
+# statement without a secret (it has no account without one), nor the key's user without its password.
+configuration = json.loads(server.succeed('cat "$(systemctl cat ' + HAYSTACK + " | grep -o '/nix/store/[^ ]*-haystack-server.json' | head -1)\""))
+assert configuration['storage'] == 'clickhouse' and 'database' not in configuration, sorted(configuration)
+assert configuration['clickhouse'] == {'url': 'http://127.0.0.1:18123', 'database': 'haystack', 'user': 'haystack', 'passwordFile': '$CREDENTIALS_DIRECTORY/clickhouse-password'}, configuration['clickhouse']
+assert asked(None, False) == '401 194' and asked('default', False) == '401 194' and asked('haystack', False) == '403 516', (asked(None, False), asked('default', False), asked('haystack', False))
+assert asked('haystack', True) == '200'
+milestone('the-native-server-signs-in-as-the-restricted-user-with-its-password-file')
+
+# How systemd supervises a start: set-up is a oneshot without a start timeout; the server is a simple service, started
+# for systemd once its process exists, so nothing times out a start that takes long before it listens.
+supervision = {unit: {name: server.succeed('systemctl show -P ' + name + ' ' + unit).strip() for name in ('Type', 'TimeoutStartUSec')} for unit in (SETUP, HAYSTACK)}
+observed('supervision-of-a-start', **supervision)
+assert supervision[SETUP] == {'Type': 'oneshot', 'TimeoutStartUSec': 'infinity'} and supervision[HAYSTACK]['Type'] == 'simple', supervision
 
 # A ClickHouse server that does not answer for a while (its process stopped by a signal, its unit untouched): the
 # same Haystack process keeps running, answers 503 for what needs the store, and answers again once the server does.
