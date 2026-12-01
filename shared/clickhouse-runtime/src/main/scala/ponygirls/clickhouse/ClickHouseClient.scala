@@ -197,7 +197,9 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
 
   private def send[A](statement: Statement, within: FiniteDuration)(read: String => Vector[A]): Answer[A] = {
     val id = ids()
-    val query = ("query_id" -> id) :: common ++ statement.settings ++ statement.parameters.map((name, value) => ("param_" + name, Parameter.encode(value)))
+    // A setting that the statement sends itself (its own time bound) is not sent a second time with every statement's.
+    val shared = if (statement.settings.exists((name, _) => ClickHouseClient.Bound == name)) common.filterNot(_._1 == ClickHouseClient.Bound) else common
+    val query = ("query_id" -> id) :: shared ++ statement.settings ++ statement.parameters.map((name, value) => ("param_" + name, Parameter.encode(value)))
     val request = statement.payload match {
       case Payload.Alone => WireRequest(query, statement.text.getBytes(StandardCharsets.UTF_8), None, within)
       case Payload.Rows(lines) => WireRequest(("query" -> statement.text) :: query, lines, None, within)
@@ -236,6 +238,8 @@ object ClickHouseClient {
     "empty_result_for_aggregation_by_empty_set" -> "0", "aggregate_functions_null_for_empty" -> "0",
     "limit" -> "0", "offset" -> "0", "order" -> "", "sort" -> "", "select" -> "", "additional_result_filter" -> "", "additional_table_filters" -> "{}",
     "implicit_table_at_top_level" -> "", "data_type_default_nullable" -> "0")
+  /** The one setting of every statement that a statement may send with a value of its own. */
+  private val Bound = "max_execution_time"
   /** `JSONEachRow` lines hold no raw line break, so a line break followed by this boundary cannot occur in them. */
   private val Boundary = "ponygirls-clickhouse-external-data"
 }
