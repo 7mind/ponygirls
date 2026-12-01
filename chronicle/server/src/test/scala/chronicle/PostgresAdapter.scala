@@ -45,8 +45,15 @@ object PostgresAdapter extends StoreAdapter {
     try {
       db.initialize(); empty(db,config)
       val store=new PostgresStore(config,catalog,db)
-      try run(store) finally store.close()
+      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond) }
     } finally db.close()
+  }
+  /** Takes back the users a case's starts declared beyond `config` (ContractStore.declaration): the store emptied again,
+    * then each such user deleted with its target, so that the next case and the next suite find the users of their own
+    * configuration alone. */
+  private def forget(db: Database,config: Config,users: Set[String]): Unit = if(users.nonEmpty) {
+    empty(db,config)
+    db.transaction(c => users.foreach { user => Sql.exec(c,"DELETE FROM ch_owner_targets WHERE owner=?",user); Sql.exec(c,"DELETE FROM ch_users WHERE id=?",user) })
   }
   def store(config: Config)(run: ContractStore => Unit): Unit = database(config)(run)
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = ActivitySchema.seeded(seed)(run)
@@ -85,6 +92,19 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   def close(): Unit = synchronized { try db.transaction(PostgresFaults.drop) finally lossy.foreach(_._2.close()) }
   val reindex: OwnerReindex = new PostgresOwnerReindex(db)
   val collectors: CollectorProgressStore = new PostgresCollectorProgressStore(db)
+  val epochs: AccessEpochs = new PostgresEpochs(db)
+  /** As the server wires it: on the view of long background work. */
+  val maintenance: StorageMaintenance = new PostgresMaintenance(db.maintenance)
+  val lifecycle: ArchiveLifecycle = new PostgresLifecycle(db,config)
+  /** The users that declarations of this case named and the store's own configuration does not. */
+  private val beyond=scala.collection.mutable.Set.empty[String]
+  def declaredBeyond: Set[String] = synchronized(beyond.toSet)
+  def declaration(declared: Config): ArchiveDeclaration = synchronized {
+    beyond++=declared.users.map(_.id).filterNot(config.users.map(_.id).toSet)
+    ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared))
+  }
+  def leftBehind(source: UUID): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_epochs WHERE session_id=?",source)(_.getInt(1)).get)
+  def retirements: Int = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_generation_retirements)+(SELECT count(*) FROM ch_lineage_retirements)+(SELECT count(*) FROM ch_search_retirements)")(_.getInt(1)).get)
   def activity(view: ActivityClaimOrderView,clock: Clock): ActivityIndex = new PostgresActivity(db,clock,view)
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit =
     scala.util.Using.resource(new Database(config,executed))(other => run((view,clock) => new PostgresActivity(other,clock,view)))
