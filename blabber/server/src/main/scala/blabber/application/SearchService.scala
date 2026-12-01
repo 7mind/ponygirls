@@ -30,7 +30,8 @@ final case class Capabilities(modes: Vector[RetrievalMode], directModes: Vector[
   * store may answer its calls from different states: the scope is read before the query and once more after it, with
   * every hit's message under the reader's own predicates, and when the two reads differ or a hit is gone or no longer
   * readable, the page is discarded whole and read again, at most [[Attempts]] times, then R44. A failure of the store
-  * itself is raised as the store gave it, at start ([[reproject]]) too, where it ends the start. `queries`: the query client of the configured endpoint; without one only
+  * itself is raised as the store gave it: to the route for a search, and at start ([[reproject]]), where it ends the
+  * start once a unit that the store refused for another writer has been made again in vain. `queries`: the query client of the configured endpoint; without one only
   * lexical search is served. `candidatesPerLeg`: the index's ranking window of a leg. `background`: the store through
   * the admission of work no request waits for (the projection at start). */
 final class SearchService(store: ChatStore, background: ChatStore, indexer: MessageIndexer, policy: ProjectionPolicy, time: TimeSource,
@@ -135,20 +136,24 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
   /** Projects every retained message again, room by room under each room's exclusion, in units of work of at most
     * [[ProjectionBatch]] messages: at start, so that a changed policy, a changed profile or a changed answer reaches
     * every message. First it refuses, as a configuration fault naming the
-    * limit and the size found, a retained message the library could not accept under the configured chunk size (F10). */
-  def reproject: IO[Unit] = background.read { transaction =>
+    * limit and the size found, a retained message the library could not accept under the configured chunk size (F10).
+    * No client makes a unit of it again, and each is the same when it is made twice (a batch stores the projections
+    * its messages have under the policy of this start): one that the store refused for another writer is made again
+    * at once ([[StoreFailures.repeated]]). A store that goes on refusing, and any other failure of the store, ends
+    * the start with that failure. */
+  def reproject: IO[Unit] = StoreFailures.repeated(background.read { transaction =>
     transaction.chatMessagesOf(ProjectionLimit.smallestRefusable(policy.maxChunkBytes)).iterator.map(m => MessageProjection.chunkCount(m.body, policy.maxChunkBytes))
       .find(_ > MessageProjection.MaxSourceChunks).foreach { chunks =>
         throw ConfigFault(s"retrieval.maxChunkBytes: a retained message needs $chunks chunks, at most ${MessageProjection.MaxSourceChunks}")
       }
-  } *> background.read(_.roomIds).flatMap(_.traverse_ { id =>
-    def batch(after: Int): IO[Unit] = background.transaction { transaction =>
+  }) *> StoreFailures.repeated(background.read(_.roomIds)).flatMap(_.traverse_ { id =>
+    def batch(after: Int): IO[Unit] = StoreFailures.repeated(background.transaction { transaction =>
       transaction.lockRoom(id).flatMap { room =>
         val messages = transaction.chatMessages(room.id, None, after, ProjectionBatch)
         messages.foreach(indexer.reproject(transaction, room, _))
         messages.lastOption.map(_.seq)
       }
-    }.flatMap(_.traverse_(batch))
+    }).flatMap(_.traverse_(batch))
     batch(0)
   })
 }
@@ -161,6 +166,8 @@ object SearchService {
   val MaxRooms = 512
   /** How many times a page is read before a scope that keeps changing is answered `unavailable` (R44). */
   val Attempts = 3
+  /** How many messages one unit of work of the projection at start projects again. A constant of the service: a store
+    * that bounds how long a unit lasts has to hold a batch of this size within its bound. */
   val ProjectionBatch = 256
   val RetryAfterSeconds = 1L
 

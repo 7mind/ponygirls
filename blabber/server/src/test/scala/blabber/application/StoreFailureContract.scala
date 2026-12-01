@@ -226,7 +226,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
     } yield ()
   }
 
-  check("a read the store fails is raised as the store gave it and answers when it is made again: history, the roster, the room list and a search; the projection at start fails with the store's failure") { f => import f.*; for {
+  check("a read the store fails is raised as the store gave it and answers when it is made again: history, the roster, the room list and a search") { f => import f.*; for {
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.post(Alice, "pi:a1", "harbour one")
     reads = Vector[(String, IO[Any])]("history" -> world.history(Alice).map(bodies), "roster" -> world.service.roster(Alice, MainRoom).map(_.participants.size),
@@ -238,18 +238,49 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
       again <- read
       _ = assertEquals((raised, again), (Some(failure), expected), s"$what ${failure.failureClass.code}")
     } yield () }
-    _ <- FailingChatStore.classified.traverse_ { failure => for {
-      // The first unit of the projection reads; a later one writes a room's batch.
-      _ <- f.store.failNext(StoreEntry.Read, failure, FailurePoint.Refused)
-      reading <- failed(world.search.reproject)
-      _ <- refuse(f, failure)
-      writing <- failed(world.search.reproject)
-      _ = assertEquals((reading, writing), (Some(failure), Some(failure)), failure.failureClass.code)
-    } yield () }
-    _ <- world.search.reproject
-    found <- world.find(Alice, "harbour")
-    _ = assertEquals(found.total, 1L)
   } yield () }
+
+  check("the projection at start makes a unit of work again when the store refused it for another writer, a batch as each of its reads; a store that goes on refusing, or fails in another way, ends the start with the store's failure") { f => import f.*
+    /** One projection: what it raised, and how many units of work that only read and that may write it asked for. */
+    def projected: IO[(Option[Throwable], Int, Int)] = for {
+      reads <- f.store.units(StoreEntry.Read)
+      writes <- f.store.units(StoreEntry.Transaction)
+      raised <- failed(world.search.reproject)
+      readsAfter <- f.store.units(StoreEntry.Read)
+      writesAfter <- f.store.units(StoreEntry.Transaction)
+    } yield (raised, readsAfter - reads, writesAfter - writes)
+    for {
+      _ <- world.attach(Alice, "pi:a1", "api")
+      _ <- world.post(Alice, "pi:a1", "harbour one")
+      // Unfailed: two reads (the large messages, the room ids) and the room's two batches (its message, then no more).
+      plain <- projected
+      _ = assertEquals(plain, (None, 2, 2))
+      // A batch refused as often as the service makes a unit again: the projection ends, every refusal met.
+      _ <- refuse(f, conflict, times = StoreFailures.Repeats)
+      batch <- projected
+      _ = assertEquals(batch, (None, 2, 2 + StoreFailures.Repeats))
+      // A read likewise.
+      _ <- f.store.failNext(StoreEntry.Read, conflict, FailurePoint.Refused, times = StoreFailures.Repeats)
+      read <- projected
+      _ = assertEquals(read, (None, 2 + StoreFailures.Repeats, 2))
+      // Refused once more than that: the start ends with the refusal.
+      _ <- refuse(f, conflict, times = StoreFailures.Repeats + 1)
+      beyond <- projected
+      _ = assertEquals(beyond, (Some(conflict), 2, StoreFailures.Repeats + 1))
+      // Any other failure of the store ends the start at once: its unit is not made again.
+      _ <- FailingChatStore.classified.filter(_ != conflict).traverse_ { failure => for {
+        _ <- f.store.failNext(StoreEntry.Read, failure, FailurePoint.Refused)
+        reading <- projected
+        _ <- refuse(f, failure)
+        writing <- projected
+        _ = assertEquals((reading, writing), ((Some(failure), 1, 0), (Some(failure), 2, 1)), failure.failureClass.code)
+      } yield () }
+      pending <- f.store.pending
+      _ <- world.search.reproject
+      found <- world.find(Alice, "harbour")
+      _ = assertEquals((pending, found.total), (0, 1L))
+    } yield ()
+  }
 }
 
 final class MemoryStoreFailureSuite extends StoreFailureContract(MemoryAdapter)
