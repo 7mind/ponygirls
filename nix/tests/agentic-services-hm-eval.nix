@@ -318,6 +318,11 @@ assert (haystackUnits bothOnClickhouse).ivm-haystack-migrate.Unit.Requires == [ 
 assert builtins.attrNames (haystackUnits bothOnPostgresql) == builtins.attrNames (haystackUnits cfg) && (haystackUnits bothOnPostgresql).ivm-haystack-backup == units.ivm-haystack-backup;
 assert (haystackUnits bothOnPostgresql).ivm-haystack-migrate.Unit == units.ivm-haystack-migrate.Unit && (haystackUnits bothOnPostgresql).ivm-haystack.Unit == units.ivm-haystack.Unit;
 assert (haystackUnits bothOnPostgresql).ivm-haystack-migrate.Unit.Requires == [ "ponygirls-database-haystack.service" ] && bothOnPostgresql.systemd.user.timers == cfg.systemd.user.timers && bothOnPostgresql.warnings == [ ];
+# Nothing but the configuration names the password file of the store that is not selected: no unit of Haystack's and
+# not the shared setup (and no command of the server that the units run reads it, as haystack-module-config and
+# haystack-clickhouse-vm show). A file that does not exist yet keeps nothing from starting.
+assert lib.all (config: let named = text: lib.hasInfix (if config == bothOnPostgresql then "/run/secrets/haystack-clickhouse" else "/run/secrets/haystack-database") (builtins.unsafeDiscardStringContext text);
+  in !(named (builtins.toJSON (haystackUnits config))) && !(named config.systemd.user.services.ivm-services-setup.Service.ExecStart.text)) [ bothOnPostgresql bothOnClickhouse ];
 assert (haystackUnits externalClickhouse).ivm-haystack-migrate.Unit.After == [ "ivm-services-setup.service" ] && (haystackUnits externalClickhouse).ivm-haystack-migrate.Unit.Requires == [ ];
 # What the options refuse: ClickHouse selected without its options, PostgreSQL without `database`, a URL the server
 # would refuse (whichever store is selected), a password file that is no runtime path.

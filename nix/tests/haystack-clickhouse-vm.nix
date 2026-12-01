@@ -2,8 +2,12 @@
 # (ponygirls.serviceClickhouse, whose adapter the module imports), with the real native server and the real ClickHouse
 # server, under real systemd in one owned VM: the units' order at boot, the API with a configured token, a restart and
 # a death of the ClickHouse server's unit, a ClickHouse server that does not answer for a while, and a boot whose first
-# start attempt of the ClickHouse server fails. The API token and the ClickHouse password are generated inside the VM
-# and never printed. No host activation, store/dir/socket sharing or network.
+# start attempt of the ClickHouse server fails. Its configuration also holds a PostgreSQL section, for a database and a
+# password file that do not exist: a store that is not selected is not needed. A second VM serves on the managed
+# PostgreSQL and is switched, in one activation, to a configuration that adds the ClickHouse provider (which creates
+# the key's password) and Haystack's `clickhouse` section while PostgreSQL stays selected: the running service must
+# stay up. The API token and the stores' passwords are generated inside the VMs and never printed. No host activation,
+# store/dir/socket sharing or network.
 { pkgs, haystackModule, haystackPackage }:
 let
   secrets = "/var/lib/haystack-e2e";
@@ -20,6 +24,28 @@ let
       exit 2
     fi
   '';
+  # Both VMs: the module, the client, and the secrets generated once in the guest, for root only: the API token with its
+  # digest for the server, and a password for the PostgreSQL provider's database.
+  common = {
+    imports = [ haystackModule ];
+    system.stateVersion = "26.11";
+    system.activationScripts.haystackE2eToken = ''
+      ${pkgs.coreutils}/bin/install -d -m 0700 ${secrets}
+      if [ ! -e ${secrets}/token.sha256 ]; then
+        (umask 077; ${pkgs.python3}/bin/python3 -c 'import hashlib, pathlib, secrets, sys
+      directory = pathlib.Path(sys.argv[1])
+      token = secrets.token_urlsafe(32)
+      (directory / "token").write_text(token + "\n")
+      (directory / "token.sha256").write_text(hashlib.sha256(token.encode()).hexdigest() + "\n")
+      (directory / "postgres-password").write_text(secrets.token_urlsafe(32) + "\n")' ${secrets})
+      fi
+    '';
+    environment.systemPackages = [ pkgs.curl ];
+    environment.etc = {
+      "haystack-e2e/client" = { source = pkgs.writeShellScript "haystack-e2e-client" ''exec ${pkgs.python3}/bin/python3 ${./haystack-clickhouse-vm-client.py} "$@"''; mode = "0555"; };
+      "haystack-e2e/snapshot" = { source = pkgs.writeShellScript "haystack-e2e-snapshot" ''exec ${pkgs.python3}/bin/python3 ${./service-unit-graph-snapshot.py} "$@"''; mode = "0555"; };
+    };
+  };
 in pkgs.testers.runNixOSTest {
   name = "haystack-on-managed-clickhouse-native-server";
   defaults = { lib, ... }: {
@@ -44,9 +70,24 @@ in pkgs.testers.runNixOSTest {
   qemu.forceAccel = false;
   requiredFeatures.kvm = false;
   globalTimeout = 2100;
+  nodes.switching = { config, lib, ... }: {
+    imports = [ common ];
+    ponygirls.servicePostgres = { enable = true; databases.haystack.passwordFile = "${secrets}/postgres-password"; };
+    smind.services.haystack = let connection = config.ponygirls.servicePostgres.connections.haystack; in {
+      enable = true;
+      package = haystackPackage;
+      database = { inherit (connection) jdbcUrl readinessUnit; user = connection.databaseUser; passwordFile = connection.databasePasswordFile; limits.maxConnections = connection.maxConnections; };
+      users.e2e = { type = "agent"; tokens.vm.tokenHashFile = "${secrets}/token.sha256"; };
+    };
+    # The preparation of a cut-over, in one activation: the provider with a password it creates, and the section.
+    specialisation.clickhouse-section.configuration = { config, ... }: {
+      ponygirls.serviceClickhouse = { enable = true; databases.haystack = { passwordFile = "${created}/password"; createPassword = true; }; };
+      smind.services.haystack.clickhouse = config.ponygirls.serviceClickhouse.connections.haystack;
+      systemd.tmpfiles.rules = [ "d ${created} 0700 ponygirls-clickhouse ponygirls-clickhouse -" ];
+    };
+  };
   nodes.server = { config, lib, ... }: {
-    imports = [ haystackModule ];
-    system.stateVersion = "26.11";
+    imports = [ common ];
     assertions = [ { assertion = config.virtualisation.writableStore && config.virtualisation.writableStoreUseTmpfs && !config.virtualisation.mountHostNixStore && config.virtualisation.sharedDirectories == { } && builtins.elem "ro" config.fileSystems."/nix/.ro-store".options && config.fileSystems."/nix/store".overlay.upperdir == "/nix/.rw-store/upper"; message = "The VM requires a guest-only tmpfs overlay over an isolated read-only store image, never host store/shares"; } ];
     ponygirls.serviceClickhouse = {
       enable = true;
@@ -58,25 +99,11 @@ in pkgs.testers.runNixOSTest {
       storage = "clickhouse";
       clickhouse = config.ponygirls.serviceClickhouse.connections.haystack;
       users.e2e = { type = "agent"; tokens.vm.tokenHashFile = "${secrets}/token.sha256"; };
+      # A PostgreSQL section beside the selected ClickHouse, for a database and a password file that do not exist.
+      database = { jdbcUrl = "jdbc:postgresql://127.0.0.1:1/absent"; passwordFile = "${secrets}/absent-postgres-password"; };
     };
     systemd.tmpfiles.rules = [ "d ${created} 0700 ponygirls-clickhouse ponygirls-clickhouse -" ];
-    # The API token, generated once in the VM: the token for the client (root only) and its digest for the server.
-    system.activationScripts.haystackE2eToken = ''
-      ${pkgs.coreutils}/bin/install -d -m 0700 ${secrets}
-      if [ ! -e ${secrets}/token.sha256 ]; then
-        (umask 077; ${pkgs.python3}/bin/python3 -c 'import hashlib, pathlib, secrets, sys
-      directory = pathlib.Path(sys.argv[1])
-      token = secrets.token_urlsafe(32)
-      (directory / "token").write_text(token + "\n")
-      (directory / "token.sha256").write_text(hashlib.sha256(token.encode()).hexdigest() + "\n")' ${secrets})
-      fi
-    '';
     systemd.services.ponygirls-clickhouse.serviceConfig.ExecStartPre = [ "+${failFirstStart}" ];
-    environment.systemPackages = [ pkgs.curl ];
-    environment.etc = {
-      "haystack-e2e/client" = { source = pkgs.writeShellScript "haystack-e2e-client" ''exec ${pkgs.python3}/bin/python3 ${./haystack-clickhouse-vm-client.py} "$@"''; mode = "0555"; };
-      "haystack-e2e/snapshot" = { source = pkgs.writeShellScript "haystack-e2e-snapshot" ''exec ${pkgs.python3}/bin/python3 ${./service-unit-graph-snapshot.py} "$@"''; mode = "0555"; };
-    };
   };
   testScript = ''
     SECRETS = "${secrets}"
