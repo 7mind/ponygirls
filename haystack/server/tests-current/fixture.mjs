@@ -1,4 +1,5 @@
-// Behavioral/Blackbox/Good-Communication: disposable process and owned PG only.
+// Behavioral/Blackbox/Good-Communication: disposable process and an owned store only: PostgreSQL, or ClickHouse when
+// the runner's HAYSTACK_TEST_STORAGE says so (the same cases on both; a lane whose store the runner did not provide fails).
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import http from 'node:http';
@@ -13,6 +14,7 @@ import {randomBytes,createHash,pbkdf2} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import * as api from '../../generated/typescript/haystack/api/index.ts';
 import {BaboonCodecContext} from '../../generated/typescript/BaboonSharedRuntime.ts';
+import {ownedServer,createDatabase} from './clickhouse-lane.mjs';
 export {api};
 export const context=BaboonCodecContext.Default;
 export const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../..');
@@ -44,11 +46,17 @@ export function ownedDescriptor(provisioned,databaseName){
   if(!['127.0.0.1','localhost','[::1]'].includes(target.hostname)||target.pathname!=='/'+databaseName||target.username||target.password||target.search||target.hash||!path.isAbsolute(provisioned.passwordFile))throw new Error('invalid fixture database descriptor');
   return provisioned;
 }
+/** The store a run's servers keep their state in, by the runner's HAYSTACK_TEST_STORAGE: PostgreSQL without it. */
+export function storageLane(value){if(value===undefined||value==='postgresql')return 'postgresql';if(value==='clickhouse')return 'clickhouse';throw new Error('HAYSTACK_TEST_STORAGE must be postgresql or clickhouse');}
 export async function freePort(){const server=net.createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port;}
 // humans: password users, each with its own token and hash file. serverCommand
 // and a restart's readiness deadline are injected only by fixture-safety tests.
 export async function fixture(overrides={},configure=async()=>{},{humans=['alice'],serverCommand=process.env.HAYSTACK_SERVER_COMMAND}={}){
-  assert.equal(process.env.HAYSTACK_OWNED_TEST_DB,'1','run scripts/test-current.sh with its owned PostgreSQL; no arbitrary data reads');
+  const lane=storageLane(process.env.HAYSTACK_TEST_STORAGE);
+  // The lane's interlock, before anything is created or asked: the ClickHouse server the runner's marker names, or
+  // the runner's word that the PostgreSQL cluster is its own.
+  const clickhouse=lane==='clickhouse'?await ownedServer(process.env):undefined;
+  if(lane==='postgresql')assert.equal(process.env.HAYSTACK_OWNED_TEST_DB,'1','run scripts/test-current.sh with its owned PostgreSQL; no arbitrary data reads');
   assert.ok(serverCommand,'explicit JVM/native command required');
   const dir=await mkdtemp(path.join(os.tmpdir(),'haystack-current-'));
   const tokens=Object.fromEntries([...humans,'bot'].map(name=>[name,randomBytes(32).toString('base64url')]));
@@ -66,7 +74,17 @@ export async function fixture(overrides={},configure=async()=>{},{humans=['alice
     let output;try{output=await promisify(execFile)(helper,args,{encoding:'buffer',timeout:10000,killSignal:'SIGKILL',maxBuffer:16384});}catch{throw new Error('owned fixture provisioning command failed; no runtime-identity fallback');}
     try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(output.stdout));}catch{throw new Error('invalid owned fixture provisioning response');}
   };
-  if(helper){
+  if(lane==='clickhouse'){
+    // A database of this server's own on the owned ClickHouse server, removed with all it holds when the server stops.
+    const created=await createDatabase(clickhouse,databaseName);
+    dropDatabase=async()=>{if(dropped)return;await created.drop();dropped=true;};
+    // The configuration selects ClickHouse and has no PostgreSQL section. Cases name a server's store by its
+    // configuration's `database` (one hands it to a second server): on this lane that member is the section of the
+    // selected store, and it is not enumerable, so the file written has `storage` and `clickhouse` only.
+    delete config.database;
+    Object.assign(config,{storage:'clickhouse',clickhouse:created.section});
+    Object.defineProperty(config,'database',{get(){return this.clickhouse;},set(section){this.clickhouse=section;}});
+  }else if(helper){
     dropDatabase=async()=>{if(dropped)return;const response=await invokeHelper(['--drop',databaseName]);if(!response||typeof response!=='object'||Array.isArray(response)||Object.keys(response).length)throw new Error('invalid owned fixture cleanup response');dropped=true;};
     try{
       const provisioned=ownedDescriptor(await invokeHelper([databaseName]),databaseName);
@@ -83,7 +101,7 @@ export async function fixture(overrides={},configure=async()=>{},{humans=['alice
     dropDatabase=async()=>{if(dropped)return;await command('DROP DATABASE "'+databaseName+'" WITH (FORCE)');dropped=true;};
     database={jdbcUrl:process.env.HAYSTACK_TEST_JDBC.replace(/\/[^/]+$/,'/'+databaseName),user:process.env.HAYSTACK_TEST_DB_USER,passwordFile:process.env.HAYSTACK_TEST_DB_PASSWORD_FILE};
   }
-  Object.assign(config.database,database);
+  if(database)Object.assign(config.database,database);
   Object.assign(config.auth,{cookieSecure:false,allowedHosts:['127.0.0.1','localhost','haystack.test'],allowedOrigins:[base,'http://allowed.test'],insecureHttpOrigins:[],rateLimit:{windowMs:60000,max:10000},users:[
     ...humans.map(name=>({id:name,type:'human',displayName:name[0].toUpperCase()+name.slice(1),login:name,passwordHashFile:path.join(dir,name+'.password'),enabled:true,tokens:[{id:'browser',hashFile:path.join(dir,name+'.sha')}]})),
     {id:'bot',type:'agent',displayName:'Bot',enabled:true,tokens:[{id:'default',hashFile:path.join(dir,'bot.sha')}]},
