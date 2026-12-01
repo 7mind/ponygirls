@@ -15,41 +15,48 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-01 00:30 UTC)
+## State and how to resume (2026-12-01 06:30 UTC)
 
 - `main` is at `8c4b711b`: fully verified (`scripts/verify all`, restart acceptance POOL, native indexing
-  recovery).
+  recovery). It holds step 1 for the shared libraries, Haystack, Manure and Blabber (slices A, B, D, E, E2, G1),
+  for Chronicle the slices C, F0, F1, F3a and F3b, the corrections H1 and H2, and the ClickHouse design.
 - The integration branch `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`) is ahead of
-  `main` by slices S2-P, F11, F2, S2-E, F9 and F7, each reviewed and merged; `scripts/verify all` passed on `ae3734a3`
-  (everything merged so far; Log, 2026-12-01 06:25 UTC), without landing.
-  None of it is landed: the last landing run (on `5e90aa4d`) ended with case 6 of the restart acceptance INVALID
-  for a reason outside the tree, and the owner has been asked how to proceed (Q264).
-- Running when this was written: S2-H1 (`agent/haystack-clickhouse`), with a review gate. The accounts follow-up
-  is merged. F7, S2-E2, S2-A and S2-R are merged: both shared ClickHouse adapters exist; S2-H (Haystack) is next. To integrate a
-  slice: read its report and its review, apply or schedule every advisory, `git merge --no-ff`, add a Log line.
-- Open decisions: Q263 (may one case's log comparison leave out `waitingSeconds`), Q264 (the INVALID case 6).
+  `main` by S2-P, F11, F2, S2-E with S2-E2, F9, F7, S2-A with its follow-up, and S2-R, each reviewed and merged.
+  `scripts/verify all` passed on `ae3734a3` without landing (Log, 2026-12-01 06:25 UTC).
+- None of that is landed. A landing also needs the restart acceptance, whose last run (on `5e90aa4d`) ended with
+  case 6 INVALID for a reason outside the tree (a foreign listener on the IPv6 loopback). The owner has been
+  asked how to proceed (Q264); no landing run is started before the answer.
+- Running when this was written: S2-H1 (`agent/haystack-clickhouse`, worktree
+  `.worktrees/wt-ponygirls-haystack-clickhouse`), with a review gate. Its evidence goes to
+  `.local/storage-ports/evidence/haystack-clickhouse/`; it was asked to add its own row and Log line here.
+- To integrate a finished slice: read its report and its review (if the session that started it is gone: its
+  branch, its README, its row and Log line here), apply or schedule every advisory, `git merge --no-ff`, add a
+  Log line. If the slice merged the integration branch in, its review and its gate checks compare against the
+  merge base with `agent/storage-ports`, not against the slice's first base. Inner loops and verifications run on
+  a detached worktree of the exact commit, never in the integration worktree, and are started in a later call
+  than the last commit.
+- Open decisions: Q264 (the INVALID case 6: correct the harness's port choice first, or run again as it is);
+  Q263 (may one Chronicle case's log comparison leave out `waitingSeconds`; option 1 is ready, unmerged, as
+  `agent/chronicle-claim-order-memory-q263`); Q265 (a per-test bound above munit's 30 s for two ClickHouse legs of
+  the retrieval contracts; declared meanwhile); Q266 (a sign-in holds ClickHouse's writer queue for one password
+  derivation: change the account port now, before production, for ClickHouse only, or accept).
 - To land: `.local/storage-ports/land-storage-ports-2.sh WORKTREE SHORT_HEAD NEW_OUTDIR` on a clean detached
   worktree of the exact commit. It takes the host's shared landing and verification locks
   (`.local/blabber-product/landing.lock`, `verify.lock`), waits while the 1-minute load is 64 or more, runs
   `scripts/verify all`, `scripts/restart-acceptance.sh POOL` with the registered calibration and the native
   indexing-recovery acceptance of `chronicle/tests`, and fast-forwards `main` only if all three exit 0, the
-  worktree is still clean and `main` did not move. The script is untracked.
+  worktree is still clean and `main` did not move. `.local/storage-ports/verify-only.sh` runs the first of the
+  three without landing. Both scripts are untracked.
 - Evidence that slices kept outside git: `.local/storage-ports/evidence/` (untracked), one directory per slice.
-- Next in step 1 (Chronicle): F4, then F5, F6, F8, F10 (inventory 6.5, as amended by what the slices reported, see
+- Next in step 1 (Chronicle): F4, then F5, F6, F8, F10 (inventory 6.5, as amended by what the slices reported:
   the Log and "Open points"); G2 and G3 for the account library and Manure.
-- Next in step 2 (decision Q261: Haystack first), after S2-E2, in this order:
-  - S2-R (called S2-A1 in an earlier note; running): the retrieval index on the engine (`RetrievalUnit` and `RetrievalStore` over
-    `shared/clickhouse-runtime`), with a ClickHouse leg of the retrieval contract suites; the semantic leg is an
-    exact scan; the lexical rule gets a name of its own (Q254).
-  - S2-A (called S2-A2 in an earlier note; running): the account storage on the engine (the ports of `shared/service-auth`), with a ClickHouse leg of its
-    contracts.
-  - S2-H: Haystack's items on the engine (`HaystackStorage`), the configuration that selects the store (step 3
-    of the owner's plan), a ClickHouse leg of Haystack's contract suites, the native image.
-  - S2-M: Haystack's migration tool from PostgreSQL to ClickHouse (step 4 of the owner's plan).
-  - Then Blabber and Manure (their port changes first: the design's P2, P6, P11, P13, P17), Chronicle last.
-  - Before an adapter is wired into a service: pace the worker's repeats of a refused unit and bound the repeats
-    of `fail` in its finalizer; decide a non-retryable HTTP answer for `unit-too-long` and `unit-too-large`
-    (review of S2-P). Deletion and collection of the log (design 5.8) is not built.
+- Next in step 2 to 4 (decision Q261: Haystack first): S2-H1 is running; then S2-H2 (the configuration that
+  selects the store, `Main`, the native image, the Nix module options) and S2-M (the migration tool from
+  PostgreSQL). Blabber, Manure and Chronicle follow; their ports still need the design's changes (its section 6,
+  the rows S2-P left open).
+- What production use of ClickHouse still needs is listed at the end of the Log ("Before production use of
+  ClickHouse"). A finding in the token issue of the account library (Log, 06:15 UTC) waits for a reproduction on
+  PostgreSQL.
 
 ## Why the ports must state guarantees
 
