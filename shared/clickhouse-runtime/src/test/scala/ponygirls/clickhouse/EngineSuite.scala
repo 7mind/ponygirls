@@ -3,6 +3,7 @@ package ponygirls.clickhouse
 import cats.effect.IO
 import cats.syntax.all.*
 import java.util.concurrent.{CopyOnWriteArrayList, CountDownLatch}
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -106,7 +107,7 @@ final class EngineSuite extends ServerSuite {
         state <- second.read(unit => (unit.head, unit.get("item", "a").map(_.body), unit.get("item", "only-first")))
         again <- first.write { unit => unit.put(row("item", "a", "of the first, read at " + unit.head)) } *> first.read(_.get("item", "a").map(_.body))
       } yield {
-        assertEquals(lost.left.map { case failure: ClickHouseFailure => failure.code }, Left("conflict-with-writer"))
+        assertEquals(lost.left.map(StorageFailure.classOf), Left(Some(StorageFailureClass.ConflictWithWriter)))
         assertEquals(state, (2L, Some("of the second"), None))
         assertEquals(again, Some("of the first, read at 2"))
         assertEquals(db.rows("SELECT count() AS headers, uniqExact(seq) AS slots FROM control WHERE kind = 'commit'").map(r => (r.whole("headers"), r.whole("slots"))), Vector((3L, 3L)))
@@ -274,7 +275,7 @@ final class EngineSuite extends ServerSuite {
       wire.send(request)
     }
     def code(io: IO[?]): IO[String] = io.attempt.map {
-      case Left(failure: ClickHouseFailure) => failure.code
+      case Left(failure: StorageFailure) => failure.failureClass.code
       case Left(failure: ponygirls.runtime.RuntimeFailure) => failure.code
       case other => other.toString
     }

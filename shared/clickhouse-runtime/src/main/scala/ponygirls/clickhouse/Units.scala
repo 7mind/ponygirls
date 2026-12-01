@@ -3,6 +3,7 @@ package ponygirls.clickhouse
 import io.circe.Json
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CompletableFuture
+import ponygirls.storage.StorageFailureClass
 import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
@@ -301,14 +302,14 @@ private[clickhouse] object Statements {
 
 /** The reads of a unit at its snapshot. The first failure is kept: a unit whose read failed must not commit. */
 private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot) {
-  private var first: Option[ClickHouseFailure] = None
-  def failure: Option[ClickHouseFailure] = first
+  private var first: Option[RuntimeException] = None
+  def failure: Option[RuntimeException] = first
 
   private def rows[A](statement: Statement)(decode: Record => A): Vector[A] = client.rows(statement)(decode) match {
     case Answer.Done(rows) => rows
     case other =>
       val failed = other match {
-        case Answer.Failed(_, Some(Statements.Expired)) => ClickHouseFailure(ClickHouseFailure.Kind.UnitTooLong)
+        case Answer.Failed(_, Some(Statements.Expired)) => ClickHouseFailure.common(StorageFailureClass.UnitTooLong)
         case _ => Statements.unavailable(other)
       }
       if (first.isEmpty) first = Some(failed)
@@ -448,8 +449,8 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       val changes = view.changes
       if (changes.isEmpty) delivery.succeed(result)
       else if (changes.size + 1 > limits.rows || changes.iterator.map(Rows.measure).sum + Rows.RowOverheadBytes > limits.bytes)
-        delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.UnitTooLarge))
-      else if (pace.nanos() - at.openedAt >= limits.duration.toNanos) delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.UnitTooLong))
+        delivery.fail(ClickHouseFailure.common(StorageFailureClass.UnitTooLarge))
+      else if (pace.nanos() - at.openedAt >= limits.duration.toNanos) delivery.fail(ClickHouseFailure.common(StorageFailureClass.UnitTooLong))
       else new Commit(at, changes, view.lease, result, delivery).run()
     } catch { case NonFatal(error) => delivery.fail(error) }
   }
@@ -520,13 +521,13 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     def run(): Unit =
       try attempts()
       catch {
-        case Abandoned => delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.OutcomeUnknown))
+        case Abandoned => delivery.fail(ClickHouseFailure.common(StorageFailureClass.OutcomeUnknown))
         case error: Throwable =>
           // Once the block was sent the unit is not resolved and cannot be: its caller is told so, whatever was thrown,
           // and nothing may follow it.
           if (sent) {
             fault.raise()
-            delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.OutcomeUnknown))
+            delivery.fail(ClickHouseFailure.common(StorageFailureClass.OutcomeUnknown))
           } else delivery.fail(error)
           if (!NonFatal(error)) throw error
       }
@@ -534,7 +535,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     /** The block was sent and the unit is not resolved: its caller is told `outcome-unknown` once the deadline has
       * passed. */
     private def unresolved(): Unit =
-      if (sent && pace.nanos() - deadline >= 0) delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.OutcomeUnknown))
+      if (sent && pace.nanos() - deadline >= 0) delivery.fail(ClickHouseFailure.common(StorageFailureClass.OutcomeUnknown))
     /** Before a statement is sent again. A closing engine stops here: what is left is what a writer that crashed after
       * its `INSERT` leaves (design 5.3). */
     private def again(): Unit = {
@@ -552,9 +553,12 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       known = Some(slot)
       delivery.succeed(result)
     }
-    private def absent(kind: ClickHouseFailure.Kind): Unit = delivery.fail(ClickHouseFailure(kind))
-    private def refusal(constraint: String): ClickHouseFailure.Kind =
-      if (constraint == ControlTable.Lease) ClickHouseFailure.Kind.LeaseEnded else ClickHouseFailure.Kind.UnitTooLong
+    /** Nothing of the unit exists: its caller is told why. */
+    private def absent(why: RuntimeException): Unit = delivery.fail(why)
+    private def unavailable: RuntimeException = ClickHouseFailure(ClickHouseFailure.Kind.Unavailable)
+    /** What a block refused by `lease` or by `not_stale` is told as. */
+    private def refusal(constraint: String): RuntimeException =
+      if (constraint == ControlTable.Lease) ClickHouseFailure(ClickHouseFailure.Kind.LeaseEnded) else ClickHouseFailure.common(StorageFailureClass.UnitTooLong)
 
     /** The header in the slot, read until the server answers. Its answer is one row with the slot's commit ids: only
       * such a row says that the slot is empty; a 200 without a row is no answer. Two headers in one slot break I2. */
@@ -582,7 +586,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
             // Step 4. At most one of the attempts landed; the slot says whose block holds it.
             holder() match {
               case Some(id) if id == commitId => committed(); resolved = true
-              case Some(_) => absent(ClickHouseFailure.Kind.ConflictWithWriter); resolved = true
+              case Some(_) => absent(ClickHouseFailure.common(StorageFailureClass.ConflictWithWriter)); resolved = true
               case None =>
                 // The token is used up without a block: the next slot, the same prev. Taken as a repeat is sent: after
                 // a pause, with the caller told at the unit's deadline, and not at all by a closing engine. A store
@@ -593,7 +597,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
           case Answer.Refused(ControlTable.Registered) if !doubt =>
             // Step 5. The server restarted since the writer registered: the next unit registers a fresh id.
             session = None
-            absent(ClickHouseFailure.Kind.Unavailable)
+            absent(unavailable)
             resolved = true
           case Answer.Refused(constraint @ (ControlTable.Lease | ControlTable.NotStale)) if !doubt =>
             absent(refusal(constraint))
@@ -602,7 +606,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
             restartExit()
             resolved = true
           case Answer.Refused(constraint @ (ControlTable.Lease | ControlTable.NotStale)) =>
-            close(refusal(constraint))
+            close(constraint)
             resolved = true
           case _ =>
             // Step 6. Timeout, reset, any other error: the outcome of this attempt is not known.
@@ -620,13 +624,14 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
         try register()
         catch { case _: ClickHouseFailure => again() }
       }
-      if (holder().contains(commitId)) committed() else absent(ClickHouseFailure.Kind.Unavailable)
+      if (holder().contains(commitId)) committed() else absent(unavailable)
     }
 
     /** The close: the server that refused may be the one that knows the id, so an earlier attempt may still land there.
       * The slot is decided for good, by a void header under the same token and session id if it is empty, before the
-      * unit is reported as not committed. */
-    private def close(why: ClickHouseFailure.Kind): Unit = {
+      * unit is reported as not committed, by what the constraint that refused it means. */
+    private def close(constraint: String): Unit = {
+      def why: RuntimeException = refusal(constraint)
       var resolved = false
       while (!resolved) holder() match {
         case Some(id) if id == commitId => committed(); resolved = true

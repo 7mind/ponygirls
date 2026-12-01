@@ -1,6 +1,7 @@
 package ponygirls.clickhouse
 
 import io.circe.Json
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 
 /** The commit protocol of design 5.2 as a state machine, against scripted answers and a clock the test moves: no server.
@@ -520,6 +521,44 @@ final class UnitMachineSuite extends munit.FunSuite {
     val read = b.script.requests.last.query.toMap
     assertEquals((read.get("param_head"), read.get("param_deadline"), read.get("max_threads")),
       (Some("5"), Some((Stamp0 + Limits.duration.toMillis).toString), Some("1")))
+  }
+
+  // What the callers of a storage port decide on (`StorageFailure.classOf`): the shared worker makes a unit again at once
+  // after `conflict-with-writer` and after nothing else.
+  test("the failures of the four classes every storage port names are StorageFailures of those classes, however they arise; the engine's own failures have no class") {
+    def thrown(b: Bench)(work: WriteView => Any): Throwable = intercept[java.util.concurrent.ExecutionException](b.started(work).get()).getCause
+    val closing = bench()
+    begin(closing, 0).step { case Sent.Commit(1, _, _) => closing.stopping = true; lost }
+    val broken = bench()
+    begin(broken, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => throw new IllegalStateException("after the block was sent") }
+    val taken = bench()
+    begin(taken, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("of-another-writer") }
+    val late = bench()
+    begin(late, 0)
+    val stale = bench()
+    begin(stale, 0).step { case Sent.Commit(1, _, _) => refused("not_stale") }
+    val expired = bench()
+    begin(expired, 0).step { case Sent.Point("item", "a") => failed(500, 395) }
+    val large = new Bench(Limits.copy(rows = 2))
+    begin(large, 0)
+    val classed = List(thrown(closing)(write), thrown(broken)(write), thrown(taken)(write), thrown(late) { unit => late.pace.advance(Limits.duration); write(unit) }, thrown(stale)(write),
+      thrown(expired)(_.get("item", "a")), thrown(large) { unit => unit.put(row("item", "a", "")); unit.put(row("item", "b", "")) })
+    assertEquals(classed, List(StorageFailureClass.OutcomeUnknown, StorageFailureClass.OutcomeUnknown, StorageFailureClass.ConflictWithWriter, StorageFailureClass.UnitTooLong,
+      StorageFailureClass.UnitTooLong, StorageFailureClass.UnitTooLong, StorageFailureClass.UnitTooLarge).map(StorageFailure(_, None)))
+    assertEquals(classed.map(StorageFailure.code).distinct, List(Some("outcome-unknown"), Some("conflict-with-writer"), Some("unit-too-long"), Some("unit-too-large")))
+
+    val lease = bench()
+    begin(lease, 0).step { case Sent.Commit(1, _, _) => refused("lease") }
+    val restarted = bench()
+    begin(restarted, 0).step { case Sent.Commit(1, _, _) => refused("registered") }
+    val unreachable = bench()
+    unreachable.script.step { case Sent.Register("id-1") => lost }
+    val faulted = bench()
+    faulted.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(2, Stamp0) }.step { case _: Sent.Headers => links(1L -> 0L) }
+    val own = List(thrown(lease)(write), thrown(restarted)(write), thrown(unreachable)(write), thrown(faulted)(write))
+    assertEquals(own, List(ClickHouseFailure.Kind.LeaseEnded, ClickHouseFailure.Kind.Unavailable, ClickHouseFailure.Kind.Unavailable, ClickHouseFailure.Kind.Fault).map(ClickHouseFailure(_)))
+    assertEquals((own.map(StorageFailure.classOf).distinct, own.map(_.getMessage)), (List(None), List("lease-ended", "store-unavailable", "store-unavailable", "store-fault")))
+    List(closing, broken, taken, late, stale, expired, large, lease, restarted, unreachable, faulted).foreach(ended)
   }
 
   test("the production bounds: 60 s, one block below 1 048 449 rows and 256 MiB, a quarter of a second between repeats") {

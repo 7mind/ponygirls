@@ -4,6 +4,7 @@ import cats.effect.IO
 import cats.syntax.all.*
 import java.util.concurrent.{ConcurrentHashMap, CopyOnWriteArrayList, Semaphore}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Random
@@ -67,7 +68,9 @@ final class RandomisedSuite extends ServerSuite {
         }.attempt.flatMap {
           case Right(true) => IO { log.put(id, Outcome.Committed); committed.release() }
           case Right(false) => IO.unit
-          case Left(failure: ClickHouseFailure) if failure.kind == ClickHouseFailure.Kind.OutcomeUnknown => IO { log.put(id, Outcome.Unknown); () }
+          case Left(StorageFailure(StorageFailureClass.OutcomeUnknown, _)) => IO { log.put(id, Outcome.Unknown); () }
+          // After every other failure of the store but the engine's fault nothing of the unit exists.
+          case Left(_: StorageFailure) => IO { log.put(id, Outcome.Absent); () }
           case Left(failure: ClickHouseFailure) if failure.kind != ClickHouseFailure.Kind.Fault =>
             IO { log.put(id, Outcome.Absent); () } *> IO.sleep(Outage).whenA(failure.kind == ClickHouseFailure.Kind.Unavailable)
           case Left(other) => IO.raiseError(other)
