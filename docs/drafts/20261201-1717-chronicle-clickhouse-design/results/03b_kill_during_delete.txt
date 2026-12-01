@@ -1,0 +1,10 @@
+warning: Git tree '/home/pavel/work/flakes/ponygirls/.worktrees/wt-ponygirls-chronicle-clickhouse-design' is dirty
+server 26.10.4.207 load ['25.96', '25.39', '29.95']
+round 1: kill 158 ms after the first delete was sent; after the restart 350028 of 1000040 rows visible (superseded 650012, garbage 655039), states from the floor on as before: True; the delete ended by itself; after the second delete 345001 rows, states as before: True
+round 2: kill 106 ms after the first delete was sent; after the restart 1000040 of 1000040 rows visible (superseded 650018, garbage 655039), states from the floor on as before: True; the delete ended by itself; after the second delete 345001 rows, states as before: True
+round 3: kill 372 ms after the first delete was sent; after the restart 350021 of 1000040 rows visible (superseded 650019, garbage 654979), states from the floor on as before: True; the delete ended by itself; after the second delete 345061 rows, states as before: True
+round 4: kill 446 ms after the first delete was sent; after the restart 350018 of 1000040 rows visible (superseded 650022, garbage 655020), states from the floor on as before: True; the delete ended by itself; after the second delete 345020 rows, states as before: True
+round 5: kill 132 ms after the first delete was sent; after the restart 1000040 of 1000040 rows visible (superseded 650016, garbage 655032), states from the floor on as before: True; the delete ended by itself; after the second delete 345008 rows, states as before: True
+round 6: kill 532 ms after the first delete was sent; after the restart 350027 of 1000040 rows visible (superseded 650013, garbage 655096), states from the floor on as before: True; the delete ended by itself; after the second delete 344944 rows, states as before: True
+load at the end ['27.60', '26.43', '29.80']
+exit 0
