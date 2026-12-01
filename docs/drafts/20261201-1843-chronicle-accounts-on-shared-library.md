@@ -1061,6 +1061,10 @@ of what it touches (`scripts/verify all` for `shared/`, R `AGENTS.md:5-9`).
 | **C2b** | Chronicle, tokens on the library: migration `035` with its down script and suite; bearer resolution, mint, revoke, list, the job operations' check, `installManaged`; `StaticTokens.reconcile` and the table locks go | C2a | M | as C2a, for the token statements |
 | **C3** | Chronicle, what remains of F5 (below) | C2b, L2's facade, F8 merged if it touches the same adapters | L | its contracts on both stores |
 
+C2a and C2b each write their section of `chronicle/docs/operations.md` in the form of the others (the offline step;
+that the previous release refuses to start on a moved database, with its failure line; the way back), and correct
+the sentences of `chronicle/CONTRACT.md` that name the two tables.
+
 **Order and parallelism.** L1 and C1 run beside each other; L2 after L1; C2a after L2 and C1; C2b after C2a; C3 last.
 S2-M (Haystack's migration tool, which carries sessions and tokens, R the plan `:717-719`) and the ClickHouse work of
 the other services should start from L1's layout, or carry it later (section 9). G2 (the PostgreSQL building blocks
