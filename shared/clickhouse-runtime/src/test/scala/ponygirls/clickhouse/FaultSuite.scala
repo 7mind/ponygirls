@@ -318,7 +318,9 @@ final class FaultSuite extends ServerSuite {
         seen <- second
       } yield {
         assertEquals(unknown, Left("outcome-unknown"))
-        assert(answered - started >= short.duration && answered - started < short.duration + 3.seconds, s"answered after ${answered - started}")
+        // Not before the deadline. That it is told at the deadline and not later is UnitMachineSuite's, against a clock
+        // the test moves: the time a loaded host takes beyond the deadline is not the engine's.
+        assert(answered - started >= short.duration, s"answered after ${answered - started}, before the unit's deadline")
         assertEquals(waiting, false, "a writing unit started while the commit before it was in doubt")
         assertEquals(seen, Some("in doubt"), "the unit in doubt had landed: the next unit reads it")
         assertEquals(headers(db), Vector((1L, 0L, 0L), (2L, 1L, 0L)))
