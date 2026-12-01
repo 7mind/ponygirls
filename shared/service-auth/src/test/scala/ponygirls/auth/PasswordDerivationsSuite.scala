@@ -85,6 +85,7 @@ final class PasswordDerivationsSuite extends munit.FunSuite {
     intercept[DerivationRequired](Derived.none.verified(Secret, hashOf(Secret)))
     intercept[DerivationRequired](Derived.none.hashed(Secret))
   }
+
   test("neither a derivation, nor the results, nor the failure that asks for one shows a password or a hash") {
     val encoded = hashOf(Secret)
     val required = intercept[DerivationRequired](Derived.none.signIn(Secret, encoded))
@@ -92,5 +93,121 @@ final class PasswordDerivationsSuite extends munit.FunSuite {
     val texts = Vector(required.getMessage, required.toString, required.derivation.toString, Derivation.Hash(Secret).toString,
       Derivation.Check(Secret, encoded, false).toString, derived.toString, Derived.none.toString)
     texts.foreach(text => Vector(Secret, encoded, derived.hashed(Secret)).foreach(value => assert(!text.contains(value), "a text shows a password or a hash")))
+  }
+
+  // ---- a sign-in's questions: what stands for a discarded result, what is refused without a second derivation ----
+
+  private val Other = "synthetic other derivation password"
+  private val refusal: String => Boolean = _ == Secret
+  /** The results an operation holds once it asked `asks` in the loop: each derivation made by the test hasher, the
+    * service's and the declared rule's alike, with no unit running. */
+  private def holding(asks: Derived => Any): Derived = new PasswordDerivations(FastPasswordHasher, FastPasswordHasher).blocking { derived => asks(derived); derived }
+  /** The derivation `question` lacks. */
+  private def required(question: => Any): Derivation = intercept[DerivationRequired](question).derivation
+
+  test("where the result is discarded, an operation that made no check of the password is asked for the dummy hash, and any check it made stands " +
+      "for it, whatever its hash and its refusal; a check by the other rule, of another password, or a hash does not") {
+    val (first, second) = (hashOf(Secret), hashOf(Other))
+    // No check made: the dummy hash, by the rule that asks and under the refusal that holds then.
+    assertEquals(required(Derived.none.discarded(Secret)), Derivation.Check(Secret, Password.dummyHash, false))
+    assertEquals(required(Derived.none.signInDiscarded(Secret)), Derivation.SignIn(Secret, Password.dummyHash, false))
+    assertEquals(required(Derived.none.refusing(refusal).discarded(Secret)), Derivation.Check(Secret, Password.dummyHash, true))
+    assertEquals(required(Derived.none.refusing(refusal).signInDiscarded(Secret)), Derivation.SignIn(Secret, Password.dummyHash, true))
+    // A check that was made stands: against the password's own hash, against another, against the dummy hash, made under
+    // the refusal and asked without it, made without it and asked under it.
+    Vector[Derived => Any](_.attempted(Secret, first), _.attempted(Secret, second), _.verified(Secret, first), _.discarded(Secret),
+        _.refusing(refusal).attempted(Secret, first)).foreach { made =>
+      holding(made).discarded(Secret)
+      holding(made).refusing(refusal).discarded(Secret)
+    }
+    Vector[Derived => Any](_.signInAttempted(Secret, first), _.signInAttempted(Secret, second), _.signIn(Secret, first), _.signInDiscarded(Secret),
+        _.refusing(refusal).signInAttempted(Secret, first)).foreach { made =>
+      holding(made).signInDiscarded(Secret)
+      holding(made).refusing(refusal).signInDiscarded(Secret)
+    }
+    // What does not stand: a check by the other rule, a check of another password, the hash of the password.
+    assertEquals(required(holding(_.signInAttempted(Secret, first)).discarded(Secret)), Derivation.Check(Secret, Password.dummyHash, false))
+    assertEquals(required(holding(_.attempted(Secret, first)).signInDiscarded(Secret)), Derivation.SignIn(Secret, Password.dummyHash, false))
+    assertEquals(required(holding(_.attempted(Other, first)).discarded(Secret)), Derivation.Check(Secret, Password.dummyHash, false))
+    assertEquals(required(holding(_.signInAttempted(Other, first)).signInDiscarded(Secret)), Derivation.SignIn(Secret, Password.dummyHash, false))
+    assertEquals(required(holding(_.hashed(Secret)).discarded(Secret)), Derivation.Check(Secret, Password.dummyHash, false))
+    // In the loop: an attempt verified against its account's hash that is then refused whatever its password (its lock
+    // started) makes no second derivation, by either rule.
+    Vector[(Derived => Any, Derived => Any)]((_.attempted(Secret, first), _.discarded(Secret)), (_.signInAttempted(Secret, first), _.signInDiscarded(Secret))).foreach { (verified, refused) =>
+      val recording = new Recording
+      var units = 0
+      recording.derivations.blocking(recording.unit { derived =>
+        units += 1
+        if (units == 1) verified(derived) else refused(derived)
+      })
+      assertEquals((units, recording.checks.map(_._2).toVector), (2, Vector(first)))
+    }
+  }
+  test("where the result decides, an operation that holds a check against the dummy hash and none against the hash asked is answered None, never " +
+      "Some and without a second derivation, whatever the refusal; a dummy check by the other rule or of another password does not answer, and " +
+      "a signed-in caller's proof is never answered so") {
+    val (right, wrong) = (hashOf(Secret), hashOf(Other))
+    // The dummy hash's result answers for no account's hash, the password's own included: the attempt is one to be refused.
+    Vector[Derived => Any](_.discarded(Secret), _.refusing(refusal).discarded(Secret)).foreach { made =>
+      Vector(right, wrong).foreach { encoded =>
+        assertEquals(holding(made).attempted(Secret, encoded), None)
+        assertEquals(holding(made).refusing(refusal).attempted(Secret, encoded), None)
+      }
+    }
+    Vector[Derived => Any](_.signInDiscarded(Secret), _.refusing(refusal).signInDiscarded(Secret)).foreach { made =>
+      Vector(right, wrong).foreach { encoded =>
+        assertEquals(holding(made).signInAttempted(Secret, encoded), None)
+        assertEquals(holding(made).refusing(refusal).signInAttempted(Secret, encoded), None)
+      }
+    }
+    // So also for an operation that holds a check against another hash beside the one against the dummy hash.
+    assertEquals(holding { derived => derived.attempted(Secret, wrong); derived.verified(Secret, Password.dummyHash) }.attempted(Secret, right), None)
+    // A dummy check by the other rule, or of another password, is none of this password by this rule.
+    assertEquals(required(holding(_.signInDiscarded(Secret)).attempted(Secret, right)), Derivation.Check(Secret, right, false))
+    assertEquals(required(holding(_.discarded(Secret)).signInAttempted(Secret, right)), Derivation.SignIn(Secret, right, false))
+    assertEquals(required(holding(_.discarded(Other)).attempted(Secret, right)), Derivation.Check(Secret, right, false))
+    assertEquals(required(holding(_.signInDiscarded(Other)).signInAttempted(Secret, right)), Derivation.SignIn(Secret, right, false))
+    // A proof of a signed-in caller asks for exactly its material.
+    assertEquals(required(holding(_.discarded(Secret)).verified(Secret, right)), Derivation.Check(Secret, right, false))
+    assertEquals(required(holding(_.signInDiscarded(Secret)).signIn(Secret, right)), Derivation.SignIn(Secret, right, false))
+    // In the loop: an attempt verified as one to be refused (its lock held) that then finds its account's hash asked
+    // for (the lock ended) is given no second derivation, by either rule, although its password is the right one.
+    Vector[(Derived => Any, Derived => Option[Boolean])]((_.discarded(Secret), _.attempted(Secret, right)),
+        (_.signInDiscarded(Secret), _.signInAttempted(Secret, right))).foreach { (refused, judged) =>
+      val recording = new Recording
+      var units = 0
+      val answer = recording.derivations.blocking(recording.unit { derived =>
+        units += 1
+        if (units == 1) { refused(derived); None } else judged(derived)
+      })
+      assertEquals((answer, units, recording.checks.map(_._2).toVector), (None, 2, Vector(Password.dummyHash)))
+    }
+  }
+  test("where the result decides, a check against exactly the hash asked answers, under exactly the refusal asked; an operation that holds checks " +
+      "against other hashes only is asked for the derivation against this one: a replaced hash is still derived again") {
+    val (first, second) = (hashOf(Secret), hashOf(Other))
+    assertEquals((holding(_.attempted(Secret, first)).attempted(Secret, first), holding(_.attempted(Secret, second)).attempted(Secret, second)), (Some(true), Some(false)))
+    assertEquals((holding(_.signInAttempted(Secret, first)).signInAttempted(Secret, first), holding(_.signInAttempted(Secret, second)).signInAttempted(Secret, second)),
+      (Some(true), Some(false)))
+    // Another hash, another rule, another refusal: not found, and no check against the dummy hash is held.
+    assertEquals(required(holding(_.attempted(Secret, first)).attempted(Secret, second)), Derivation.Check(Secret, second, false))
+    assertEquals(required(holding(_.signInAttempted(Secret, first)).signInAttempted(Secret, second)), Derivation.SignIn(Secret, second, false))
+    assertEquals(required(holding(_.attempted(Secret, first)).signInAttempted(Secret, first)), Derivation.SignIn(Secret, first, false))
+    assertEquals(required(holding(_.signInAttempted(Secret, first)).attempted(Secret, first)), Derivation.Check(Secret, first, false))
+    assertEquals(required(holding(_.attempted(Secret, first)).refusing(refusal).attempted(Secret, first)), Derivation.Check(Secret, first, true))
+    assertEquals(required(holding(_.refusing(refusal).signInAttempted(Secret, first)).signInAttempted(Secret, first)), Derivation.SignIn(Secret, first, false))
+    // A refused password is checked as a random secret: its own hash does not verify it.
+    assertEquals(holding(_.refusing(refusal).attempted(Secret, first)).refusing(refusal).attempted(Secret, first), Some(false))
+    // In the loop: a hash replaced after the attempt's derivation costs a second one, and the answer is the new hash's.
+    Vector[(Derived, String) => Option[Boolean]](_.attempted(Secret, _), _.signInAttempted(Secret, _)).foreach { judged =>
+      val recording = new Recording
+      var units = 0
+      val answer = recording.derivations.blocking(recording.unit { derived =>
+        units += 1
+        // The account's hash is `second` in the first unit and `first`, the password's own, from then on.
+        judged(derived, if (units == 1) second else first)
+      })
+      assertEquals((answer, units, recording.checks.map(_._2).toVector), (Some(true), 3, Vector(second, first)))
+    }
   }
 }

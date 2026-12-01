@@ -18,9 +18,12 @@ import java.util.UUID
   *
   * No password is verified or hashed here (owner decision Q266): the core runs inside its caller's unit of work and has
   * no hasher. `derived` holds the derivations made before that unit began. Where the rules need one, they name the
-  * material on the rows as the unit reads them (a row's hash, the dummy hash, a new password) and ask `derived`; a
-  * derivation that was not made against exactly that ends the operation `DerivationRequired`, which the caller lets
-  * end its unit of work (`PasswordDerivations` makes the derivation and runs the operation in a new unit). Every other
+  * material on the rows as the unit reads them (a row's hash, a new password; for a sign-in that is refused whatever
+  * its password, the dummy hash) and ask `derived`; an operation that lacks the derivation ends `DerivationRequired`,
+  * which the caller lets end its unit of work (`PasswordDerivations` makes the derivation and runs the operation in a
+  * new unit). A yes or no is used only for exactly the material it was made against. A sign-in costs one derivation
+  * whatever lock starts or ends between its two units (`Derived`: `discarded`, `attempted`); a second one remains for
+  * a hash that was replaced, and for a password that became or ceased to be one the service refuses. Every other
   * decision is taken here, on the rows of the unit that is not ended so: the lock schedules and their counters, the
   * status, the code and its step, the sessions.
   */
@@ -75,8 +78,8 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     val user = accountUser(row)
     SignedIn(user, sessions.establish(user, previous))
   }
-  /** Whether the derivation made before this unit of work found `password` to be the password of `encoded`; without
-    * such a derivation the operation ends `DerivationRequired`. */
+  /** The proof of a caller who is signed in: whether the derivation made before this unit of work found `password` to
+    * be the password of `encoded`; without a derivation against exactly that the operation ends `DerivationRequired`. */
   private def verifyPassword(password: String, encoded: String): Boolean = derived.verified(password, encoded)
   /** The hash of `password` made before this unit of work; without it the operation ends `DerivationRequired`. */
   private def hashPassword(password: String): String = derived.hashed(password)
@@ -90,13 +93,15 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   private def lockStarted(row: StoredImperativeUser, path: FailurePath, at: Instant): Option[FailurePath] =
     Some(path).filter(_ => LockSchedule.of(path).lockedUntil(row.counter(path), at).nonEmpty)
 
-  /** Checks a password against the row under its owner's lock and persists the password counter: a
-    * failure is counted and returned as a value; a success clears the counter.
+  /** Judges a password against the row under its owner's lock and persists the password counter: a failure is counted
+    * and returned as a value; a success clears the counter. `verified` is whether the password was found to be the
+    * row's: a sign-in passes the result it holds, a signed-in caller's proof asks for it here (`verifyPassword`), and
+    * it is asked only once the lock was judged, so a proof during the lock needs no derivation.
     */
-  private def passwordProof(row: StoredImperativeUser, password: String, wrong: AccountRejection, at: Instant): Checked[StoredImperativeUser] =
+  private def passwordProof(row: StoredImperativeUser, verified: => Boolean, wrong: AccountRejection, at: Instant): Checked[StoredImperativeUser] =
     LockSchedule.Password.retryAfter(row.passwordFailures, at) match {
       case Some(wait) => Left(refuse(RateLimited(wait)))
-      case None if verifyPassword(password, row.passwordHash) =>
+      case None if verified =>
         Right(if (row.passwordFailures == FailureCounter.Clear) row else store(row.copy(passwordFailures = FailureCounter.Clear), at))
       case None =>
         val counted = store(row.copy(passwordFailures = LockSchedule.Password.failed(row.passwordFailures, at)), at)
@@ -181,8 +186,12 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   private def imperativeLogin(active: ImperativeSettings, loginName: String, password: String, totp: Option[String],
     previous: Option[String]): AccountOutcome[SignedIn] = {
     val name = fold(loginName)
+    /** The answer of a name without an account, and of every attempt refused whatever its password: one derivation
+      * whose result is discarded. The check this attempt already made stands for it, whatever it was made against (the
+      * account's hash, when its lock started or the account ceased to stand after the check); an attempt that made
+      * none is verified against the dummy hash (`Derived.discarded`). */
     def unknown: Rejected = {
-      verifyPassword(password, Password.dummyHash)
+      derived.discarded(password)
       refuse(Unauthorized)
     }
     if (loginName.isEmpty || loginName.length > LoginMaximumLength || password.isEmpty || password.length > PasswordMaximumLength) refuse(Invalid)
@@ -194,15 +203,24 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
         case None => unknown
         case Some(row) if LockSchedule.Password.retryAfter(row.passwordFailures, at).nonEmpty =>
           totp.fold[AccountOutcome[SignedIn]](unknown)(code => lockedLogin(active, row, password, code, previous, at))
-        case Some(row) => passwordProof(row, password, Unauthorized, at) match {
-          case Left(rejected) => rejected
-          case Right(proven) if proven.status == AccountStatus.Pending => refuse(PendingApproval)
-          case Right(proven) if !proven.totpRequired => Completed(establish(proven, previous))
-          case Right(proven) => totp match {
-            case None => refuse(TotpRequired)
-            case Some(code) => codeProof(active, proven, code, FailurePath.Totp, Unauthorized, at) match {
-              case Left(rejected) => rejected
-              case Right(step) => Completed(establish(store(proven.copy(totpLastStep = step), at), previous))
+        case Some(row) => derived.attempted(password, row.passwordHash) match {
+          // Verified as an attempt to be refused, against the dummy hash, and no lock holds now (the lock ended, or
+          // the account came to stand, after the check): it is refused as the locked attempt it was, no factor judged,
+          // nothing counted, and it writes what that attempt would have written, the row unchanged with a code and
+          // nothing without one.
+          case None =>
+            totp.foreach(_ => store(row, at))
+            refuse(Unauthorized)
+          case Some(rightPassword) => passwordProof(row, rightPassword, Unauthorized, at) match {
+            case Left(rejected) => rejected
+            case Right(proven) if proven.status == AccountStatus.Pending => refuse(PendingApproval)
+            case Right(proven) if !proven.totpRequired => Completed(establish(proven, previous))
+            case Right(proven) => totp match {
+              case None => refuse(TotpRequired)
+              case Some(code) => codeProof(active, proven, code, FailurePath.Totp, Unauthorized, at) match {
+                case Left(rejected) => rejected
+                case Right(step) => Completed(establish(store(proven.copy(totpLastStep = step), at), previous))
+              }
             }
           }
         }
@@ -211,38 +229,43 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   }
 
   /** A sign-in with a code while the row's password lock holds: exactly one derivation and exactly one write of the
-    * row, whatever the factors, the code counter or the vault, so that neither shows in the attempt's cost. Neither
-    * factor is judged while the code counter is locked or the secret cannot be opened (the dummy hash, the row written
-    * unchanged). Every refusal is `Unauthorized`, the unknown account's answer too. The derivation is asked for before
-    * anything is written, so the unit that ends for want of it writes nothing, whatever the factors.
+    * row, whatever the factors, the code counter or the vault, and whatever lock started or ended since the attempt was
+    * verified, so that none of them shows in the attempt's cost. Neither factor is judged while the code counter is
+    * locked or the secret cannot be opened: the result is discarded (the check the attempt already made stands for it,
+    * the dummy hash for an attempt that made none) and the row is written unchanged. Neither is judged for an attempt
+    * that was verified as one to be refused, against the dummy hash, and now finds the code counter free and the
+    * secret open (`Derived.attempted`): the row is written unchanged, nothing is counted, no step is spent. Every
+    * refusal is `Unauthorized`, the unknown account's answer too. The derivation is asked for before anything is
+    * written, so the unit that ends for want of it writes nothing, whatever the factors. The opened secret is zeroed
+    * on every path.
     */
   private def lockedLogin(active: ImperativeSettings, row: StoredImperativeUser, password: String, code: String,
     previous: Option[String], at: Instant): AccountOutcome[SignedIn] =
     (if (LockSchedule.Totp.retryAfter(row.totpFailures, at).nonEmpty) None else opened(active, row)) match {
       case None =>
-        verifyPassword(password, Password.dummyHash)
+        derived.discarded(password)
         store(row, at)
         refuse(Unauthorized)
       case Some(secret) =>
-        val rightPassword = try verifyPassword(password, row.passwordHash) catch {
-          case required: DerivationRequired =>
-            java.util.Arrays.fill(secret, 0.toByte)
-            throw required
-        }
-        // Exactly one right factor counts once on the code counter (5 failures, then 15 minutes doubling): neither the
-        // authenticator nor the password alone buys uncounted guesses at the other. Both wrong count nothing, so a
-        // stranger cannot lock the code counter and with it this way in.
-        (rightPassword, verifyCode(secret, code, at, row.totpLastStep)) match {
-          case (true, Some(step)) =>
-            val cleared = store(row.copy(passwordFailures = FailureCounter.Clear, totpLastStep = step), at)
-            if (cleared.status == AccountStatus.Pending) refuse(PendingApproval) else Completed(establish(cleared, previous))
-          case (false, None) =>
+        try derived.attempted(password, row.passwordHash) match {
+          case None =>
             store(row, at)
             refuse(Unauthorized)
-          case _ =>
-            val counted = store(row.withCounter(FailurePath.Totp, LockSchedule.Totp.failed(row.totpFailures, at)), at)
-            Rejected(Unauthorized, lockStarted(counted, FailurePath.Totp, at))
-        }
+          // Exactly one right factor counts once on the code counter (5 failures, then 15 minutes doubling): neither the
+          // authenticator nor the password alone buys uncounted guesses at the other. Both wrong count nothing, so a
+          // stranger cannot lock the code counter and with it this way in.
+          case Some(rightPassword) => (rightPassword, verifyCode(secret, code, at, row.totpLastStep)) match {
+            case (true, Some(step)) =>
+              val cleared = store(row.copy(passwordFailures = FailureCounter.Clear, totpLastStep = step), at)
+              if (cleared.status == AccountStatus.Pending) refuse(PendingApproval) else Completed(establish(cleared, previous))
+            case (false, None) =>
+              store(row, at)
+              refuse(Unauthorized)
+            case _ =>
+              val counted = store(row.withCounter(FailurePath.Totp, LockSchedule.Totp.failed(row.totpFailures, at)), at)
+              Rejected(Unauthorized, lockStarted(counted, FailurePath.Totp, at))
+          }
+        } finally java.util.Arrays.fill(secret, 0.toByte)
     }
 
   /** Username, current TOTP code and a new password. Its failures count on the recovery counter only. */
@@ -410,7 +433,7 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   /** Deletes every session of the account and answers with a fresh one for the caller. */
   def changePassword(session: AccountCredential, currentPassword: String, newPassword: String): AccountOutcome[SignedIn] = selfService(session) { (_, row, at) =>
     if (!validPassword(newPassword, row.id, Some(row.email))) refuse(WeakPassword)
-    else passwordProof(row, currentPassword, ProofRejected, at) match {
+    else passwordProof(row, verifyPassword(currentPassword, row.passwordHash), ProofRejected, at) match {
       case Left(rejected) => rejected
       case Right(proven) =>
         val changed = store(proven.copy(passwordHash = hashPassword(newPassword), credentialsAt = at), at)
@@ -428,7 +451,7 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     if (row.totpRequired != currentTotp.nonEmpty) refuse(Invalid)
     else outcome(for {
       replacement <- secretProof(totpSecret, totpCode, at)
-      proven <- passwordProof(row, currentPassword, ProofRejected, at)
+      proven <- passwordProof(row, verifyPassword(currentPassword, row.passwordHash), ProofRejected, at)
       consumed <- currentTotp.fold[Checked[Long]](Right(proven.totpLastStep))(code => codeProof(active, proven, code, FailurePath.Totp, ProofRejected, at))
     } yield {
       // Every step accepted here is spent, whichever secret it was for: the new secret may equal the old one.
@@ -507,7 +530,7 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
 
   /** Design §4.6.3: the acting admin's current password, against the configured hash or the admin's own row. */
   private def freshProof(actor: Actor, currentPassword: String, at: Instant): Checked[Unit] = actor.row match {
-    case Some(row) => passwordProof(row, currentPassword, ProofRejected, at).map(_ => ())
+    case Some(row) => passwordProof(row, verifyPassword(currentPassword, row.passwordHash), ProofRejected, at).map(_ => ())
     case None => Either.cond(actor.user.passwordHash.exists(verifyPassword(currentPassword, _)), (), refuse(ProofRejected))
   }
   /** Declarative accounts are immutable through the API. */

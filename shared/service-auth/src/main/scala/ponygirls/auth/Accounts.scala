@@ -119,17 +119,27 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock) 
     val (declarative, imperative) = users.partition(_.origin == AccountOrigin.Declarative)
     lockOwners(declarative.map(_.id), imperative.map(_.id))
   }
-  /** The declared user `login` selects, when `derived` holds that `password` is the password of that user's hash. The
-    * material is named here, from `users` as the unit of work has them: the hash of the selected user, or the dummy
-    * hash when the login selects nobody. A derivation made against anything else is not found, and the unit ends
-    * `DerivationRequired`, before any lock and any write. Nothing is derived here. */
+  /** The declared user `login` selects, when `derived` holds that `password` is the password of that user's hash.
+    * Nothing is derived here, and the unit ends `DerivationRequired`, before any lock and any write, when the sign-in
+    * lacks its derivation. The material is named here, from `users` as the unit of work has them. A login that
+    * selects a user is judged against that user's hash, by a result made against exactly it; a sign-in that holds none
+    * and was verified against the dummy hash (the login selected nobody then) is `unauthorized` without a second
+    * derivation, and one verified against another hash only (the hash was replaced) is verified again. A login that
+    * selects nobody is `unauthorized` whatever the password: the check the sign-in already made stands for it, and one
+    * that made none is verified against the dummy hash (`Derived.signInAttempted`, `signInDiscarded`). So a declared
+    * sign-in costs one derivation whether or not the user its login selects came or went between its units. */
   private def verifiedLogin(users: Vector[AccountUser], login: String, password: String, derived: Derived): AccountUser = {
     check(login.nonEmpty && login.length <= 128 && password.nonEmpty && password.length <= 1024, "invalid")
     val all = directory(users)
     val selected = all.values.find(user => user.origin == AccountOrigin.Declarative && eligible(user) && user.login.contains(login))
-    val verified = derived.signIn(password, selected.flatMap(_.passwordHash).getOrElse(Password.dummyHash))
-    check(selected.nonEmpty && verified, "unauthorized")
-    selected.get
+    selected.flatMap(user => user.passwordHash.map(user -> _)) match {
+      case Some((user, hash)) =>
+        check(derived.signInAttempted(password, hash).contains(true), "unauthorized")
+        user
+      case None =>
+        derived.signInDiscarded(password)
+        throw AccountFailure("unauthorized")
+    }
   }
   def login(users: Vector[AccountUser], login: String, password: String, derived: Derived): AccountSession =
     establish(users, verifiedLogin(users, login, password, derived).id, None).session

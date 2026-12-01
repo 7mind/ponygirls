@@ -37,19 +37,74 @@ final class DerivationRequired private[auth] (private[auth] val derivation: Deri
   *
   * '''Compare-and-set.''' A result answers only the question it was computed for: the same password against the same
   * encoded hash, by the same rule, with the same refusal. The unit asks with the material its rules name on the rows as
-  * they are inside the unit; a result made against other material (the hash changed, the account appeared or
-  * disappeared, a lock started so that the rules now name the dummy hash, the password became or ceased to be a refused
-  * bearer secret) is not found, and the question raises [[DerivationRequired]]. So no result is ever used against
-  * material other than its own, and every decision other than the derivation's yes or no is taken by the unit itself.
+  * they are inside the unit, and no result is ever used as the answer for material other than its own: where a yes or
+  * no decides, a result made against another hash is not found. Every decision other than the derivation's yes or no
+  * is taken by the unit itself.
+  *
+  * '''A sign-in costs one derivation, whatever starts or ends between its units.''' A sign-in is two units of work
+  * with its derivation between them, and its rules choose the material from what the first unit finds: the account's
+  * hash, or the dummy hash where the attempt is refused whatever the password (a name without an account that stands,
+  * an account in its lock). If every change between the two units asked for a derivation of its own, the attempt's
+  * cost would tell what its reply hides: that the password was right, that the name has an account. So a sign-in asks
+  * with [[discarded]] and [[attempted]] (the declared one with [[signInDiscarded]] and [[signInAttempted]]), by three
+  * rules, the same for the service's hasher and for the declared rule:
+  *
+  *  - '''Rule 1.''' Where the rules discard the result (the attempt is refused whatever the password), any check of
+  *    this password that the operation already made stands for it, whatever hash it was made against and whatever the
+  *    refusal: its result is not read. Only an operation that made no check of the password is asked for one, against
+  *    the dummy hash.
+  *  - '''Rule 2.''' Where the rules need the result against the hash `encoded`, a check made against exactly that hash
+  *    answers. An operation that holds none and holds a check of the password against the dummy hash was verified as
+  *    an attempt to be refused, and is one: the answer is `None`, the caller refuses it as it refuses an unknown name,
+  *    judges no factor, counts nothing, spends no step, and no second derivation is made.
+  *  - '''Rule 3.''' An operation that holds checks of the password against other hashes only (the hash was replaced),
+  *    or against `encoded` under the other refusal only (the password became or ceased to be one the service refuses
+  *    as a credential), is asked for the derivation against `encoded`: [[DerivationRequired]]. A replaced hash and a
+  *    changed refusal are the changes that cost a sign-in a second derivation; no lock is among them.
+  *
+  * A proof of the current password by a caller who is signed in ([[verified]]) and a new password's hash ([[hashed]])
+  * ask no dummy and stand for nothing: they are answered for exactly their material, or raise [[DerivationRequired]].
   *
   * A question that is answered is answered from memory; one that is not ends the unit. Nothing here blocks, reads the
   * store or computes a hash. */
 final class Derived private (checks: Map[Derivation, Boolean], hashes: Map[String, String], refused: String => Boolean, offered: () => Unit) {
   private def check(derivation: Derivation): Boolean = checks.getOrElse(derivation, throw new DerivationRequired(derivation))
-  /** Whether the declared sign-in's derivation found `password` to be the password of `encoded` ([[Derivation.SignIn]]). */
+  /** The hashes this operation checked the password of `asked` against by the rule of `asked` (the service's hasher or
+    * the declared rule), whatever the refusal each was made under. */
+  private def against(asked: Derivation): Iterator[String] = asked match {
+    case Derivation.Check(password, _, _) => checks.keysIterator.collect { case Derivation.Check(`password`, encoded, _) => encoded }
+    case Derivation.SignIn(password, _, _) => checks.keysIterator.collect { case Derivation.SignIn(`password`, encoded, _) => encoded }
+    case Derivation.Hash(_) => Iterator.empty
+  }
+  /** Rule 1. `asked` is the check against the dummy hash, which an operation without any check of the password needs. */
+  private def discard(asked: Derivation): Unit = if (against(asked).isEmpty) throw new DerivationRequired(asked)
+  /** Rules 2 and 3. */
+  private def attempt(asked: Derivation): Option[Boolean] = checks.get(asked) match {
+    case None if against(asked).contains(Password.dummyHash) => None
+    case None => throw new DerivationRequired(asked)
+    case found => found
+  }
+  /** Whether the declared sign-in's derivation found `password` to be the password of `encoded` ([[Derivation.SignIn]]),
+    * for exactly this material; otherwise [[DerivationRequired]]. The declared sign-in itself asks [[signInDiscarded]]
+    * and [[signInAttempted]]. */
   def signIn(password: String, encoded: String): Boolean = check(Derivation.SignIn(password, encoded, refused(password)))
-  /** Whether the service's hasher found `password` to be the password of `encoded` ([[Derivation.Check]]). */
+  /** Whether the service's hasher found `password` to be the password of `encoded` ([[Derivation.Check]]): the proof of
+    * a caller who is signed in. Answered for exactly this material, or [[DerivationRequired]]. */
   def verified(password: String, encoded: String): Boolean = check(Derivation.Check(password, encoded, refused(password)))
+  /** A sign-in that is refused whatever `password` is (rule 1 of the class): it returns when the operation made a check
+    * of `password` by the service's hasher, against any hash, and raises [[DerivationRequired]] for the check against
+    * the dummy hash when it made none. It answers nothing: the result is not read. */
+  def discarded(password: String): Unit = discard(Derivation.Check(password, Password.dummyHash, refused(password)))
+  /** A sign-in that is judged against `encoded` (rules 2 and 3 of the class). `Some(result)`: the service's hasher
+    * found, for exactly `encoded` and this refusal, whether `password` is its password. `None`: the operation holds no
+    * such check and holds one of `password` against the dummy hash; the attempt was verified as one to be refused and
+    * is refused, nothing of it judged or counted. Otherwise [[DerivationRequired]] for the check against `encoded`. */
+  def attempted(password: String, encoded: String): Option[Boolean] = attempt(Derivation.Check(password, encoded, refused(password)))
+  /** [[discarded]] by the declared sign-in's rule ([[Derivation.SignIn]]): a login that selects nobody. */
+  def signInDiscarded(password: String): Unit = discard(Derivation.SignIn(password, Password.dummyHash, refused(password)))
+  /** [[attempted]] by the declared sign-in's rule ([[Derivation.SignIn]]): a login that selects the user whose hash is
+    * `encoded`. */
+  def signInAttempted(password: String, encoded: String): Option[Boolean] = attempt(Derivation.SignIn(password, encoded, refused(password)))
   /** The hash of the new password `password` ([[Derivation.Hash]]). A password the service refuses is reported to the
     * service first (`refusing`), and hashed like any other. */
   def hashed(password: String): String = {
@@ -126,7 +181,9 @@ final class PasswordDerivations private[auth] (hasher: PasswordHasher, declared:
 }
 object PasswordDerivations {
   /** The derivations one operation is given at most. A password change needs two (the proof of the current password,
-    * the hash of the new one); every other operation one; each change of the material under an operation one more. */
+    * the hash of the new one); every other operation one; each change of the material under an operation one more (for
+    * a sign-in: each replacement of the hash it is judged against and each change of whether the service refuses its
+    * password; no lock that starts or ends). */
   val Maximum = 4
   private val Unavailable = "unavailable"
 }
