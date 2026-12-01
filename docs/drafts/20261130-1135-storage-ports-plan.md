@@ -23,7 +23,8 @@ until step 3.
 - The integration branch `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`) is ahead of
   `main` by S2-P, F11, F2, S2-E with S2-E2, F9, F7, S2-A with its follow-up, S2-R and S2-H1, each reviewed and
   merged.
-  `scripts/verify all` passed on `f4208ae8`, which holds all of them, without landing (Log, 2026-12-01 07:42 UTC).
+  `scripts/verify all` passed on `800f1b29`, which holds all of them and the follow-up of S2-H1, without landing
+  (Log, 2026-12-01 09:38 UTC).
 - None of that is landed. A landing also needs the restart acceptance, whose last run (on `5e90aa4d`) ended with
   case 6 INVALID for a reason outside the tree (a foreign listener on the IPv6 loopback). The owner has been
   asked how to proceed (Q264); no landing run is started before the answer.
@@ -533,6 +534,12 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   the engine's tables use 8,192-row granules (a probe table with `index_granularity = 256` read 13 MB per batch
   instead of 53): an engine setting to decide with the other costs; lexical retrieve asks a preference statement
   per hit (336 ms for 10 hits).
+- 2026-12-01 09:38 UTC: `scripts/verify all` on a clean detached worktree at `800f1b29` (the integration branch
+  with S2-H1 and its follow-up), **without landing**: exit 0, 58 member checks (5 built, 53 reused), no failure.
+  `haystack-jvm` 60 suites, 851 cases (built); `haystack-clickhouse-jvm` 18 suites, 224 cases (reused: built on
+  the same inputs by the follow-up's author); `haystack-native` 4 / 42. Log:
+  `.local/storage-ports/verify-800f1b29-1/` (untracked). For a landing, the restart acceptance (Q264) and the
+  native indexing-recovery acceptance are still missing.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
