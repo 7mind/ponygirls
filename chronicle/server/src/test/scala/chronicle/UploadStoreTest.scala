@@ -569,22 +569,25 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
 
   test("a purge that arrives during a part or a commit in flight takes effect after it: the part is accepted and its attempt then ends purged, the commit's revision is purged with its source") { store { s =>
     val uploads=s.uploads(s.config,UploadPolicy.production); val archive=s.archive
-    def opened(): (UUID,UUID) = {
+    def opened(): (UUID,UUID,UploadOpen) = {
       val (identity,receipt)=ingested(s)
-      (receipt.sessionId,uploads.open("a",declaration(identity,1,head++answer,Some(head))).uploadId)
+      val open=declaration(identity,1,head++answer,Some(head))
+      (receipt.sessionId,uploads.open("a",open).uploadId,open)
     }
-    val (parted,partUpload)=opened()
+    val (parted,partUpload,_)=opened()
     var purging=Option.empty[Arrival[Unit]]
     val state=s.held(UploadPoint.Part)(send(uploads,"a",partUpload,part(0,answer))) { purging=Some(s.arriving(s.purge(parted))) }
     assertEquals((state.phase,state.receivedParts),(UploadPhase.Open,1),"the part ended before the purge aborted its attempt")
     purging.get.outcome
     assertEquals(code(uploads.commit("a",partUpload)),"gone")
     assertEquals((uploads.status("a",partUpload).phase,uploads.status("a",partUpload).failure),(UploadPhase.Aborted,Some(Uploads.purged)))
-    val (committed,commitUpload)=opened()
+    val (committed,commitUpload,commitOpen)=opened()
     send(uploads,"a",commitUpload,part(0,answer))
     assertEquals(s.held(UploadPoint.Commit)(uploads.commit("a",commitUpload)) { purging=Some(s.arriving(s.purge(committed))) }.revision,2,"the commit ended before the purge")
     purging.get.outcome
-    assertEquals(uploads.status("a",commitUpload).phase,UploadPhase.Committed)
+    // The committed attempt answers as before the purge, though its revision went with the source.
+    val kept=uploads.status("a",commitUpload)
+    assertEquals((kept.phase,kept.receipt.map(_.revision),uploads.commit("a",commitUpload).revision,uploads.open("a",commitOpen)),(UploadPhase.Committed,Some(2),2,kept))
     List(parted,committed).foreach(id => assertEquals(code(archive.session("a",id)),"not-found"))
     assertEquals(code(archive.messages("a",committed,0,100,Some(ContentView(2,None)))),"not-found")
   }}

@@ -106,12 +106,14 @@ import java.util.UUID
   * ([[SessionArchive.ingest]]). An attempt whose lease has ended does not hold its source: the `ingest` that then
   * stores a revision records it Expired.
   *
-  * '''Purge.''' From the moment a purge of a source has taken effect, no part and no commit of an attempt of that
-  * source takes effect: each is refused `gone`, as an `open` on the source is. The attempt that is Open when the
-  * purge takes effect ends in the purge's unit, Aborted with the failure Uploads.purged; a part or a commit of it
-  * that is in flight takes effect before the purge, or is refused. An attempt that an `open` started beside the purge,
-  * neither unit finding the other's work, may be left Open: its parts and its commit are refused `gone` all the same,
-  * and it ends with its lease.
+  * '''Purge.''' From the moment a purge of a source has taken effect, no attempt of that source is started and no
+  * part or commit of one takes effect: an `open` that would start an attempt, and a part or the commit of an attempt
+  * that is not Committed, are refused `gone`. The attempt that is Open when the purge takes effect ends in the
+  * purge's unit, Aborted with the failure Uploads.purged, and answers that state; a part or a commit of it that is in
+  * flight takes effect before the purge, or is refused. What an upload committed before the purge is purged with the
+  * source, and its attempt answers as before: its receipt to a `commit`, its Committed state to `status` and to an
+  * `open` of its intent. An attempt that an `open` started beside the purge, neither unit finding the other's work,
+  * may be left Open: its parts and its commit are refused `gone` all the same, and it ends with its lease.
   *
   * '''The epochs.''' No operation of this port advances the security or the indexing epoch ([[AccessEpochs]]): a
   * commit is new content, as an ingest is, and neither the end of an attempt nor the removal of what it received is
