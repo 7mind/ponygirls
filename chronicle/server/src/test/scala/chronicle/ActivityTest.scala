@@ -460,23 +460,50 @@ final class ActivityPostgresTest extends ActivityContract(PostgresAdapter) {
 
 }
 
-private final class DummyActivity(seed: ActivityTestData.Seed,clock: Clock) extends ActivityIndex {
+/** Activity over a planted seed (ActivityContract): the seed's rows, evaluated by [[ActivityEvaluation]]. */
+private final class DummyActivity(seed: ActivityTestData.Seed,clock: Clock) extends ActivityEvaluation(clock) {
   import ActivityTestData.*
-  private enum Value { case Text(value: String); case Number(value: BigDecimal) }
   private def visible(owner: String): List[Head] = {
     Check(Set("a","b","c").contains(owner) && !seed.disabled.contains(owner),"unauthorized","owner disabled")
     seed.heads.filter(h => h.owner==owner && !h.tombstone)
   }
-  private def collector(h: Head): String = seed.reports.filter(r => r.owner==h.owner && (h.namespace==r.value.collectorId || h.namespace.startsWith(r.value.collectorId+"/"))).maxByOption(_.value.collectorId.length).fold(h.namespace)(_.value.collectorId)
-  private def rows(owner: String,now: Instant): List[ActivityJob] = seed.jobs.flatMap { j => visible(owner).find(_.id==j.info.sessionId).map { h =>
-    val classification=(j.info.revision==h.revision,j.profile==target) match {
+  protected def rows(owner: String,now: Instant): ActivityRows = {
+    val heads=visible(owner); val reports=seed.reports.filter(_.owner==owner).map(r => (r.value,r.received))
+    ActivityRows(heads.map(h => h.id -> collector(h.namespace,reports)),seed.jobs.flatMap { j => heads.find(_.id==j.info.sessionId).map { h =>
+      listed(j.info,j.profile,j.info.revision==h.revision,j.profile==target,j.lease,now,collector(h.namespace,reports),session(h,j.info.revision),activity(h,j.info.revision).map(_.toString))
+    }},reports)
+  }
+  // A seed plants no queue: the claim-order view is answered over a store's (MemoryActivity over the in-memory archive, ActivityClaimOrderContract).
+  def claimOrderSummary(user: UserInfo): ActivityClaimOrderSummaryResult = throw DomainError("unavailable","a seed plants no queue: the claim order is read from a store")
+  def claimOrderJobs(owner: String,q: ActivityClaimOrderJobsQuery): ActivityClaimOrderJobsResult = throw DomainError("unavailable","a seed plants no queue: the claim order is read from a store")
+}
+/** What a double of Activity reads of one enabled owner at one instant: the owner's live heads, each with its id and the
+  * collector its namespace maps to (ActivityEvaluation.collector); every job of those heads as the job list shows it
+  * (ActivityEvaluation.listed); the owner's collector reports, each with the time it was received. */
+private[chronicle] final case class ActivityRows(heads: List[(UUID,String)],jobs: List[ActivityJob],reports: List[(CollectorProgressUpdate,Instant)])
+/** Activity's reads evaluated in Scala over rows that a double read out of its store (`rows`): the collector union and its
+  * counts, the expression filters, every sort with its keyset cursor (ActivityCursor, the production one). A double says
+  * where its rows come from, and answers the claim-order view if its store keeps a queue: [[DummyActivity]] over a
+  * planted seed, MemoryActivity over the in-memory archive. */
+private[chronicle] abstract class ActivityEvaluation(clock: Clock) extends ActivityIndex {
+  protected enum Value { case Text(value: String); case Number(value: BigDecimal) }
+  /** The owner's rows at `now`; `unauthorized` unless the owner exists and is enabled. */
+  protected def rows(owner: String,now: Instant): ActivityRows
+  /** The collector a head's namespace maps to (`heads` of ActivityMetadataCorpus): the longest of the owner's reported
+    * collectors that is the namespace or a prefix of it at a '/', else the namespace itself. */
+  protected def collector(namespace: String,reports: List[(CollectorProgressUpdate,Instant)]): String =
+    reports.map(_._1.collectorId).filter(id => namespace==id || namespace.startsWith(id+"/")).maxByOption(_.length).getOrElse(namespace)
+  /** A row of the job list as PostgresActivity.jobPage makes it of a job, its lease and its revision's envelope: classified
+    * by both axes, its lease active while it is Running before the lease's end at `now`, retryable when it is current and Failed. */
+  protected def listed(job: JobInfo,profile: String,revisionCurrent: Boolean,profileCurrent: Boolean,lease: Option[Instant],now: Instant,collectorId: String,session: SessionInfo,lastTimestamp: Option[String]): ActivityJob = {
+    val classification=(revisionCurrent,profileCurrent) match {
       case (true,true) => ActivityJobClass.Current
       case (false,true) => ActivityJobClass.SupersededRevision
       case (true,false) => ActivityJobClass.ObsoleteProfile
       case (false,false) => ActivityJobClass.SupersededRevisionAndProfile
     }
-    ActivityJob(j.info,j.profile,classification,j.lease.map(_.toString),j.info.state==JobState.Running && j.lease.exists(_.isAfter(now)),classification==ActivityJobClass.Current && j.info.state==JobState.Failed,collector(h),session(h,j.info.revision),activity(h,j.info.revision).map(_.toString))
-  }}
+    ActivityJob(job,profile,classification,lease.map(_.toString),job.state==JobState.Running && lease.exists(_.isAfter(now)),classification==ActivityJobClass.Current && job.state==JobState.Failed,collectorId,session,lastTimestamp)
+  }
   private def counts(rows: List[ActivityJob]): JobCounts = {
     def state(s: JobState): Long = rows.count(_.job.state==s).toLong
     val running=rows.filter(_.job.state==JobState.Running)
@@ -517,9 +544,9 @@ private final class DummyActivity(seed: ActivityTestData.Seed,clock: Clock) exte
   }
   private def jobText(j: ActivityJob,value: String): Boolean = substring(List(j.job.id.toString,j.job.sessionId.toString,j.collectorId,j.job.state.toString,j.job.revision.toString,j.profile,j.job.attempts.toString,j.job.completedWindows.toString,j.classification.toString,lease(j),j.session.metadata.title,j.session.metadata.producer,j.session.source.format.toString)++j.job.totalWindows.map(_.toString)++j.job.error++j.lastTimestamp++j.session.metadata.project++j.session.metadata.gitBranch++j.session.metadata.model++j.session.metadata.tags,value)
   private def collectorText(c: ActivityCollector,value: String): Boolean = substring(List(c.collectorId,freshness(c))++c.status.map(_.report.phase.toString)++c.status.flatMap(_.report.error),value)
-  private def text(value: String): Option[Value] = Some(Value.Text(value))
-  private def number(value: Long): Option[Value] = Some(Value.Number(BigDecimal(value)))
-  private def time(value: Option[String]): Option[Value] = value.map(t => Value.Number(BigDecimal(ArchiveProjection.timestampOrder(Instant.parse(t)))))
+  protected def text(value: String): Option[Value] = Some(Value.Text(value))
+  protected def number(value: Long): Option[Value] = Some(Value.Number(BigDecimal(value)))
+  protected def time(value: Option[String]): Option[Value] = value.map(t => Value.Number(BigDecimal(ArchiveProjection.timestampOrder(Instant.parse(t)))))
   private def jobKey(j: ActivityJob,sort: ActivityJobSort): Option[Value] = sort match {
     case ActivityJobSort.LastTimestamp => time(j.lastTimestamp)
     case ActivityJobSort.Title => text(fold(j.session.metadata.title))
@@ -599,13 +626,12 @@ private final class DummyActivity(seed: ActivityTestData.Seed,clock: Clock) exte
     ActivityCursor.page(q.limit)
     val expression=ActivityExpression.collectors(q.expression); val order=collectorOrder(q.sort)
     val after=ActivityCursor.collector(q,user.id,order)
-    val now=clock.instant(); val heads=visible(user.id); val jobs=rows(user.id,now)
-    val reports=seed.reports.filter(_.owner==user.id)
+    val now=clock.instant(); val read=rows(user.id,now); val heads=read.heads; val jobs=read.jobs; val reports=read.reports
     val current=jobs.filter(_.classification==ActivityJobClass.Current); val historical=jobs.filterNot(_.classification==ActivityJobClass.Current)
-    val names=(heads.map(collector)++reports.map(_.value.collectorId)).distinct
+    val names=(heads.map(_._2)++reports.map(_._1.collectorId)).distinct
     val collectors=names.map { name =>
-      val ownHeads=heads.filter(h => collector(h)==name); val ownJobs=jobs.filter(_.collectorId==name)
-      ActivityCollector(name,reports.find(_.value.collectorId==name).map(r => CollectorStatus(r.value,r.received.toString,now.isAfter(r.received.plusSeconds(CollectorProgress.staleSeconds)))),ownHeads.size.toLong,ownHeads.count(h => !current.exists(_.job.sessionId==h.id)).toLong,counts(ownJobs.filter(_.classification==ActivityJobClass.Current)),counts(ownJobs.filterNot(_.classification==ActivityJobClass.Current)))
+      val ownHeads=heads.filter(_._2==name); val ownJobs=jobs.filter(_.collectorId==name)
+      ActivityCollector(name,reports.find(_._1.collectorId==name).map((value,received) => CollectorStatus(value,received.toString,now.isAfter(received.plusSeconds(CollectorProgress.staleSeconds)))),ownHeads.size.toLong,ownHeads.count(h => !current.exists(_.job.sessionId==h._1)).toLong,counts(ownJobs.filter(_.classification==ActivityJobClass.Current)),counts(ownJobs.filterNot(_.classification==ActivityJobClass.Current)))
     }.filter(c => expression.evaluate(value => collectorText(c,value),p => collectorPredicate(c,p))).sortWith { (a,b) =>
       val compared=compare(collectorKey(a,q.sort),collectorKey(b,q.sort),q.direction)
       compared<0 || (compared==0 && compareText(a.collectorId,b.collectorId)<0)
@@ -613,29 +639,40 @@ private final class DummyActivity(seed: ActivityTestData.Seed,clock: Clock) exte
     val remaining=collectors.filter(c => after.forall { p => val compared=compare(collectorKey(c,q.sort),position(p,order.kind),q.direction); compared>0 || (compared==0 && compareText(c.collectorId,p.id)>0) })
     val selected=remaining.take(q.limit)
     val next=if(remaining.size>q.limit) Some(ActivityCursor.encodeCollector(q,user.id,order,ActivityPosition(wire(collectorKey(selected.last,q.sort)),selected.last.collectorId))) else None
-    ActivityResult(now.toString,user,heads.size.toLong,heads.count(h => !current.exists(_.job.sessionId==h.id)).toLong,counts(current),counts(historical),selected,collectors.size.toLong,names.size.toLong,next)
+    ActivityResult(now.toString,user,heads.size.toLong,heads.count(h => !current.exists(_.job.sessionId==h._1)).toLong,counts(current),counts(historical),selected,collectors.size.toLong,names.size.toLong,next)
   }
-  // The claim-order view is evaluated with the scheduler's PostgreSQL predicates only (ActivityClaimOrderTest).
-  def claimOrderSummary(user: UserInfo): ActivityClaimOrderSummaryResult = throw DomainError("unavailable","claim order is read from PostgreSQL")
-  def claimOrderJobs(owner: String,q: ActivityClaimOrderJobsQuery): ActivityClaimOrderJobsResult = throw DomainError("unavailable","claim order is read from PostgreSQL")
-  def jobs(owner: String,q: ActivityJobsQuery): ActivityJobsResult = {
+  /** A job query's checks before its owner is read (PostgresActivity.jobs, claimOrderJobs): its bounds, its collector and
+    * its expression. */
+  protected def parsed(q: ActivityJobsQuery): BooleanExpression[ActivityJobPredicate] = {
     ActivityCursor.page(q.limit); q.collectorId.foreach(ActivityCursor.collectorId)
-    val expression=ActivityExpression.jobs(q.expression); val order=jobOrder(q.sort)
-    val now=clock.instant()
-    val after=ActivityCursor.job(q,owner,order,(id,anchor) => rows(owner,now).find(j => j.job.id==id && j.job.revision==anchor.revision)
+    ActivityExpression.jobs(q.expression)
+  }
+  // As PostgresActivity.jobs: the owner is read (its authority) before the cursor is.
+  def jobs(owner: String,q: ActivityJobsQuery): ActivityJobsResult = {
+    val expression=parsed(q); val now=clock.instant()
+    jobPage(owner,q,expression,now,rows(owner,now).jobs,None,None)
+  }
+  /** One page of `all`, the owner's jobs as the job list shows them at `now` (PostgresActivity.jobPage): those of the
+    * query's scope, collector and expression, in the query's sort with ascending job-id ties, after the query's cursor.
+    * `claim`: None for the job list; for the claim-order read, whose cursors are of a kind of their own, its order if it
+    * has one. Then `ordered` is that order's sort key of a row with the kind of its cursor positions, in place of the
+    * query's sort. */
+  protected def jobPage(owner: String,q: ActivityJobsQuery,expression: BooleanExpression[ActivityJobPredicate],now: Instant,all: List[ActivityJob],claim: Option[Option[ActivityClaimOrderSort]],ordered: Option[(ActivityOrder,ActivityJob => Option[Value])]): ActivityJobsResult = {
+    val (order,key)=ordered.getOrElse((jobOrder(q.sort),(j: ActivityJob) => jobKey(j,q.sort)))
+    val after=ActivityCursor.job(q,owner,order,claim,(id,anchor) => all.find(j => j.job.id==id && j.job.revision==anchor.revision)
       .map(j => Some(fold(j.session.metadata.title)))
       .getOrElse(throw DomainError("conflict","sort cursor anchor unavailable; restart query")))
-    val filtered=rows(owner,now).filter { j => q.collectorId.forall(_==j.collectorId) && (q.scope match {
+    val filtered=all.filter { j => q.collectorId.forall(_==j.collectorId) && (q.scope match {
       case ActivityJobScope.All => true
       case ActivityJobScope.Current => j.classification==ActivityJobClass.Current
       case ActivityJobScope.Historical => j.classification!=ActivityJobClass.Current
     }) && expression.evaluate(value => jobText(j,value),p => jobPredicate(j,p)) }.sortWith { (a,b) =>
-      val compared=compare(jobKey(a,q.sort),jobKey(b,q.sort),q.direction)
+      val compared=compare(key(a),key(b),q.direction)
       compared<0 || (compared==0 && a.job.id.toString<b.job.id.toString)
     }
-    val remaining=filtered.filter(j => after.forall { p => val compared=compare(jobKey(j,q.sort),position(p,order.kind),q.direction); compared>0 || (compared==0 && j.job.id.toString>p.id) })
+    val remaining=filtered.filter(j => after.forall { p => val compared=compare(key(j),position(p,order.kind),q.direction); compared>0 || (compared==0 && j.job.id.toString>p.id) })
     val selected=remaining.take(q.limit)
-    val next=if(remaining.size>q.limit) Some(ActivityCursor.encodeJob(q,owner,order,ActivityPosition(wire(jobKey(selected.last,q.sort)),selected.last.job.id.toString),selected.last.job.revision)) else None
+    val next=if(remaining.size>q.limit) Some(ActivityCursor.encodeJob(q,owner,order,claim,ActivityPosition(wire(key(selected.last)),selected.last.job.id.toString),selected.last.job.revision)) else None
     ActivityJobsResult(now.toString,selected,filtered.size.toLong,next)
   }
 }
