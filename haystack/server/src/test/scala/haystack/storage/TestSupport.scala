@@ -362,14 +362,21 @@ object ClickHouseStorageAdapter extends StorageAdapter {
     db <- database
     stores <- Vector.fill(count)(observed(db)).sequence
   } yield (db, stores)
-  /** ClickHouse only: a store whose engine reaches the server through the engine's fault proxy, with `units` as the
-    * bounds of its units of work. */
-  def proxied(units: UnitLimits): Resource[IO, (TestDatabase, FaultProxy, Store)] = for {
-    db <- database
+  private def behindProxy(db: TestDatabase, units: UnitLimits): Resource[IO, (FaultProxy, Store)] = for {
     proxy <- Resource.make(IO.blocking(new FaultProxy(db.server.uri)))(proxy => IO.blocking(proxy.close()))
     config = Engines.config(db, units)
     engine <- ClickHouseEngine.resource(config.copy(endpoint = config.endpoint.copy(uri = proxy.uri))).evalTap(_.createTables(Nil))
-  } yield (db, proxy, new Store(engine, None))
+  } yield (proxy, new Store(engine, None))
+  /** ClickHouse only: a store whose engine reaches the server through the engine's fault proxy, with `units` as the
+    * bounds of its units of work. */
+  def proxied(units: UnitLimits): Resource[IO, (TestDatabase, FaultProxy, Store)] = database.flatMap(db => behindProxy(db, units).map((proxy, store) => (db, proxy, store)))
+  /** ClickHouse only: over one database, a store with production's bounds and then a second one as [[proxied]] gives
+    * it: a second process, the only one whose units have the bounds `units` and meet the proxy's faults. */
+  def proxiedBeside(units: UnitLimits): Resource[IO, (TestDatabase, FaultProxy, Store, Store)] = for {
+    db <- database
+    (steady, _) <- observed(db)
+    (proxy, other) <- behindProxy(db, units)
+  } yield (db, proxy, steady, other)
 }
 
 abstract class ContractSuite extends munit.FunSuite {

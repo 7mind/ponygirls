@@ -205,14 +205,17 @@ final class ClickHouseItemsTest extends ContractSuite {
     }
   }
 
-  // Real time: the unit's duration, given short through the engine's configuration (and the table's bound with it).
+  // Real time: the unit's duration of the one engine whose commit goes into doubt, given short through that engine's
+  // configuration. The storage starts on an engine with production's bounds, and its table keeps production's bound.
   test("an item commit whose block landed while its answer was lost, the server away beyond the unit's deadline, is told outcome-unknown and not that nothing was written; the same request sent again answers the recorded outcome") {
-    run(ClickHouseStorageAdapter.proxied(Engines.Units.copy(duration = 2.seconds)).use { case (db, proxy, store) =>
+    run(ClickHouseStorageAdapter.proxiedBeside(Engines.Units.copy(duration = 2.seconds)).use { case (db, proxy, steady, hurried) =>
       val key = QualifiedId.decodeKey("p:unknown")
       val operation = op("p:unknown", 0, doc(title = "gamma"))
       val killed = new CountDownLatch(1)
       for {
-        storage <- started(store)
+        _ <- started(steady)
+        // A second process on the started store: its units alone last two seconds at the most.
+        storage = hurried.open(Policy, None, IndexingPolicy.defaults)
         _ <- IO(proxy.arm(FaultProxy.commit, WireFault.DropAnswer(() => { db.server.kill(); killed.countDown() })))
         pending <- storage.items.commit(operation, Alice, Now).attempt.start
         _ <- IO.blocking(Engines.await(killed))
@@ -221,7 +224,7 @@ final class ClickHouseItemsTest extends ContractSuite {
         _ <- IO.blocking(db.server.start())
         again <- storage.items.commit(operation, Alice, Now)
         current <- storage.items.current(key)
-        recorded <- store.recordedWrites
+        recorded <- hurried.recordedWrites
         hits <- found(storage, "gamma")
         _ = assertEquals(((again.revision, again.replayed), current.map(_.revision), recorded, hits, proxy.unused), ((1L, true), Some(1L), 1L, List("p:unknown"), 0))
       } yield ()
