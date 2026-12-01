@@ -75,8 +75,9 @@ final class PostgresChatStore(database: JdbcDatabase, index: PostgresRetrieval, 
 object PostgresChatStore {
   import Sql.*
 
-  /** The primitives on a connection whose transaction the caller owns (READ COMMITTED: each statement is one state
-    * of the database, which is why every primitive that returns messages is one statement). */
+  /** The primitives on a connection whose transaction the caller owns (READ COMMITTED: each statement that only
+    * reads is one state of the database, which is why every primitive that returns messages is one statement; what
+    * a statement that writes does is in the class's note). */
   def on(connection: Connection, index: PostgresRetrieval, accounts: ConnectionStanding): ChatTransaction = new Transaction(connection, index, accounts)
   /** The reading primitives alone on such a connection. */
   def reads(connection: Connection, index: PostgresRetrieval, accounts: ConnectionStanding): ChatReads = new Reads(connection, index, accounts)
