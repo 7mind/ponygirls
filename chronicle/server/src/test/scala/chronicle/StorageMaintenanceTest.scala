@@ -47,15 +47,17 @@ object ArchiveStateFixtures {
     (None::views.map(Some(_))).flatMap { view =>
       List(read(s"readSession $view")(archive.readSession(reader,id,view)),read(s"messages $view")(archive.messages(reader,id,0,100,view)),read(s"chunks $view")(archive.pageChunks(reader,id,0,100,view)),
         read(s"passages $view")(archive.passages(reader,id,0,100,view)))++view.toList.flatMap { pinned =>
-        List(read(s"find $pinned")(archive.searchSessionMessages(reader,id,pinned,"question",None,10,ReadBudget.unrestricted)),read(s"raw $pinned")(store.raw(reader,id,pinned.revision)))
+        List(read(s"find $pinned")(archive.searchSessionMessages(reader,id,pinned,"question",None,10,ReadBudget.unrestricted)),read(s"raw $pinned")(store.raw(reader,id,pinned.revision)),
+          read(s"context $pinned")(archive.readMessageContext(reader,id,pinned,Span("u1",0,8),0,64,ReadBudget.unrestricted)))
       }
     }++List(read("session")(archive.session(reader,id)),read("statuses")(archive.statuses(reader,0,100)))
   }
 }
 
 /** The store's maintenance on both stores (StorageMaintenance; slice F4 of the storage ports): what a port can tell of
-  * its steps. A pass changes no reader's answer; a second pass changes nothing at all; what a purge left is removed and
-  * the source stays purged; a staged generation without a run goes and one with a run stays; a retirement that nothing
+  * its steps. A pass changes no answer of a read of content, and the security epoch alone tells of it, by the staged
+  * generations it removed (AccessEpochs); a second pass changes nothing at all; what a purge left is removed and the
+  * source stays purged; a staged generation without a run goes and one with a run stays; a retirement that nothing
   * ran is completed. In memory three steps find nothing to do (no literal-search aids, no uploads, nothing to tune):
   * there the cases hold that they change nothing. Not here: how a step is bounded and how it passes a writer by (rows
   * per statement, skipped rows, the try of a source's lock), which stay in the PostgreSQL-only suites that read the
@@ -94,15 +96,21 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
   /** What the hooks tell of the work a pass has. */
   private def work(s: ContractStore,purged: UUID,job: UUID): (Int,Option[UUID],Int) = (s.leftBehind(purged),s.staged(job),s.retirements)
 
-  test("a pass changes no answer of any read: of a replaced head, of a replaced generation, of a purged source, of a session whose job's staged work it removes") { store { s =>
+  // The answers compared are the reads of the archive's content. The epochs are no part of them: the pass removes a
+  // staged generation, and the deletion of a generation advances the security epoch (AccessEpochs), which the case
+  // states for itself.
+  test("a pass changes no answer of a read of content: of a replaced head, of a replaced generation, of a purged source, of a session whose job's staged work it removes; the security epoch alone tells of it, by the staged generation it removed") { store { s =>
     val (views,purged,job,staged)=arranged(s)
     val before=answers(s,views)
     val due=work(s,purged,job)
     assert(due._1>0 && due._2.contains(staged) && due._3>0,s"the pass has work of every kind: $due")
+    val (security,indexing)=(s.epochs.security(),s.epochs.indexing())
     pass(s)
     assertEquals(work(s,purged,job),(0,None,0),"the pass did its work")
     assertEquals(answers(s,views),before)
     assert(before.exists(_.contains("refused not-found")) && before.exists(_.contains("question")),"the answers compared hold content and refusals")
+    assert(s.epochs.security()>security,"the removal of the staged generation advances the security epoch: a reading held across the pass is asked again")
+    assertEquals(s.epochs.indexing(),indexing)
   }}
   test("a second pass right after a pass changes nothing: no answer, no job, no epoch, nothing left to do") { store { s =>
     val (views,purged,job,_)=arranged(s)
@@ -146,11 +154,13 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     val kept=source(); val other=archive.ingest("a",revision(kept,0,question)).sessionId
     s.purge(purged.sessionId)
     assert(s.leftBehind(purged.sessionId)>0,"the purge leaves the revisions' stored content for the maintenance")
+    val epochs=(s.epochs.security(),s.epochs.indexing())
     val steps=s.maintenance
     List(steps.pruneCandidates,steps.sweepUploads,steps.tune,steps.sweepStaged,steps.retire).foreach(_.unsafeRunSync())
     assert(s.leftBehind(purged.sessionId)>0,"no other step removes it")
     steps.deletePurged.unsafeRunSync()
     assertEquals(s.leftBehind(purged.sessionId),0)
+    assertEquals((s.epochs.security(),s.epochs.indexing()),epochs,"removing what a purge left advances no epoch")
     // The tombstone stays: the source is not readable and its identity takes no new revision.
     assertEquals(code(archive.session("a",purged.sessionId)),"not-found")
     assertEquals(code(archive.ingest("a",revision(gone,2,answered))),"gone")
@@ -168,8 +178,10 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     archive.fail(attempt,IndexingBudget.exceededCode)
     assertEquals(s.job(receipt.jobId).state,JobState.Failed)
     assertEquals(s.staged(receipt.jobId),Some(staged))
+    val (security,indexing)=(s.epochs.security(),s.epochs.indexing())
     s.maintenance.sweepStaged.unsafeRunSync()
     assertEquals(s.staged(receipt.jobId),None)
+    assert(s.epochs.security()>security,"the removal is the deletion of a generation"); assertEquals(s.epochs.indexing(),indexing)
     assertEquals(archive.session("a",receipt.sessionId).view,ContentView(1,None))
     s.retry(receipt.jobId)
     val view=published(s,claim(s,"a"))
@@ -184,8 +196,10 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     val staged=stopped(s,attempt)
     archive.fail(attempt,"synthetic-failure")
     assertEquals(s.job(receipt.jobId).state,JobState.Queued)
+    val epochs=(s.epochs.security(),s.epochs.indexing())
     pass(s)
     assertEquals(s.staged(receipt.jobId),Some(staged))
+    assertEquals((s.epochs.security(),s.epochs.indexing()),epochs,"a pass that removes no generation advances no epoch")
     assertEquals(published(s,claim(s,"a")),ContentView(1,Some(staged)))
   }}
   test("a retirement that nothing ran after the switch is completed by retire, and the replaced generation's view reads as before") { store { s =>
@@ -198,12 +212,14 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     val second=archive.session("a",receipt.sessionId).view
     assert(s.retirements>0,"the switch leaves the replaced generation's retirement")
     val before=reads(s,"a",receipt.sessionId,List(first,second))
+    val epochs=(s.epochs.security(),s.epochs.indexing())
     val steps=s.maintenance
     List(steps.pruneCandidates,steps.deletePurged,steps.sweepUploads,steps.tune,steps.sweepStaged).foreach(_.unsafeRunSync())
     assert(s.retirements>0,"no other step completes it")
     steps.retire.unsafeRunSync()
     assertEquals(s.retirements,0)
     assertEquals(reads(s,"a",receipt.sessionId,List(first,second)),before)
+    assertEquals((s.epochs.security(),s.epochs.indexing()),epochs,"a retirement deletes no generation and advances no epoch")
     assert(archive.pageChunks("a",receipt.sessionId,0,100,Some(first)).total>0,"the replaced generation is still a view")
   }}
   test("the worker's retirement completes its own source's alone; the maintenance's the others'") { store { s =>
