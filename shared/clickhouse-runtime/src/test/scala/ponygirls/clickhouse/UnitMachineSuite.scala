@@ -30,10 +30,13 @@ final class UnitMachineSuite extends munit.FunSuite {
     assertEquals(commit.rows.map(_.noSpaces), Vector(
       """{"seq":1,"kind":"commit","key":"00000000000000000001","deleted":0,"body":"","s1":"","s2":"","n1":0,"n2":0,"t1":"0000000000.000000","a1":[],"a2":[],"commit_id":"id-2","prev":0,"void":0,"writer":"id-1","issued_at":"1700000000.000","valid_until":"1700000005.000"}""",
       """{"seq":1,"kind":"item","key":"a","deleted":0,"body":"x","s1":"","s2":"","n1":0,"n2":0,"t1":"0000000000.000000","a1":[],"a2":[],"commit_id":"id-2","prev":0,"void":0,"writer":"id-1","issued_at":"1700000000.000","valid_until":"1700000005.000"}"""))
-    // Its query id is the writer's third: after the registration and the opening read.
+    // Its query id is the writer's third: after the registration and the opening read. One block for the slot's token and
+    // one block for the unit, whatever the server's profile.
     assertEquals(commit.request.query, List("query" -> "INSERT INTO control FORMAT JSONEachRow", "query_id" -> "query-3", "database" -> "db", "wait_end_of_query" -> "1",
-      "max_execution_time" -> "20", "async_insert" -> "0") ++ ClickHouseClient.OverflowModes.map(_ -> "throw") ++
-      List("insert_deduplication_token" -> "slot-1", "insert_deduplicate" -> "1", "max_threads" -> "1", "max_insert_threads" -> "1"))
+      "max_execution_time" -> "20", "async_insert" -> "0") ++ ClickHouseClient.OverflowModes.map(_ -> "throw") ++ ClickHouseClient.AsWritten ++
+      List("insert_deduplication_token" -> "slot-1", "insert_deduplicate" -> "1", "deduplicate_insert" -> "enable", "max_insert_block_size" -> "1048449",
+        "max_insert_block_size_bytes" -> "0", "min_insert_block_size_rows" -> "1048449", "min_insert_block_size_bytes" -> "268402944", "use_strict_insert_block_limits" -> "0",
+        "max_threads" -> "1", "max_insert_threads" -> "1"))
   }
 
   test("the next unit of the writer does not register again, opens at the slot it committed and commits in the next") {

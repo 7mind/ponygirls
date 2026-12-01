@@ -161,9 +161,13 @@ object Record {
   * Every statement runs in `database` with `wait_end_of_query = 1` (the status then tells whether it failed, also for an
   * error late in a `SELECT`: design 2.8, observed on 26.10.4.207), `max_execution_time` and `async_insert = 0` (2.1).
   * The client sends a statement once and never repeats it; what to do after a lost answer is the caller's decision.
-  * It is total: whatever the wire returns becomes an [[Answer]], also a 200 that cannot be read. And a statement that
-  * reaches a limit fails: every overflow mode is set to `throw`, so that no profile of the server can turn a limit into
-  * a 200 with a part of the result ([[ClickHouseClient.OverflowModes]]).
+  * It is total: whatever the wire returns becomes an [[Answer]], also a 200 that cannot be read.
+  *
+  * No profile of the user and no session of the server decides what a statement answers. A statement that reaches a
+  * limit fails: every overflow mode is set to `throw`, so that a limit is never a 200 with a part of the result
+  * ([[ClickHouseClient.OverflowModes]]). And a statement is answered as it is written: the settings by which the
+  * server would run it later, answer it from an earlier one, or shape its result otherwise travel with it
+  * ([[ClickHouseClient.AsWritten]]).
   *
   * Every statement travels under a query id of its own (`ids`: a fresh one at each call, never one of a statement that
   * may still run), and only an answer that names it counts as the server's answer to the statement ([[Answer]]).
@@ -172,7 +176,7 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
   require(database.matches(Endpoint.Identifier), "invalid database name")
   limits.validate()
   private val common = List("database" -> database, "wait_end_of_query" -> "1", "max_execution_time" -> limits.serverSeconds.toString, "async_insert" -> "0") ++
-    ClickHouseClient.OverflowModes.map(_ -> "throw")
+    ClickHouseClient.OverflowModes.map(_ -> "throw") ++ ClickHouseClient.AsWritten
 
   /** A statement that returns no rows (an `INSERT`, a `CREATE`): [[Answer.Done]] only for a 200 with an empty body. */
   def command(statement: Statement): Answer[Nothing] = command(statement, limits.deadline)
@@ -212,6 +216,21 @@ object ClickHouseClient {
   val OverflowModes: List[String] = List("timeout_overflow_mode", "timeout_overflow_mode_leaf", "read_overflow_mode", "read_overflow_mode_leaf",
     "result_overflow_mode", "group_by_overflow_mode", "sort_overflow_mode", "set_overflow_mode", "join_overflow_mode", "transfer_overflow_mode",
     "distinct_overflow_mode")
+  /** The settings by which a profile of the user or a session of the server would make the server answer a statement
+    * otherwise than the statement is written, each at the value the engine's statements are written for. Sent with
+    * every statement: the statement's value holds, not the profile's. Each of them changed a 200 answer to one of the
+    * engine's statements on 26.10.4.207 (the design's experiment 21, which tried every setting of `system.settings`):
+    * an answer taken from an earlier statement (`use_query_cache`) or given before the statement ran
+    * (`run_query_in_background`); another header where the query id belongs (`http_response_headers`); another format,
+    * framing or encoding of the body, or of the rows of an `INSERT`; no row where an aggregate over nothing has one, or
+    * a `NULL` in it; rows left out, reordered, replaced or multiplied; `Nullable` columns in a table the engine
+    * creates. `filter` is of their kind and is not here: a request cannot replace a profile's (README, "What remains"). */
+  val AsWritten: List[(String, String)] = List(
+    "use_query_cache" -> "0", "run_query_in_background" -> "0", "http_response_headers" -> "{}",
+    "format" -> "", "input_format" -> "", "output_format" -> "", "output_format_json_array_of_rows" -> "0", "framing_output_format" -> "None", "compression" -> "",
+    "empty_result_for_aggregation_by_empty_set" -> "0", "aggregate_functions_null_for_empty" -> "0",
+    "limit" -> "0", "offset" -> "0", "order" -> "", "sort" -> "", "select" -> "", "additional_result_filter" -> "", "additional_table_filters" -> "{}",
+    "implicit_table_at_top_level" -> "", "data_type_default_nullable" -> "0")
   /** `JSONEachRow` lines hold no raw line break, so a line break followed by this boundary cannot occur in them. */
   private val Boundary = "ponygirls-clickhouse-external-data"
 }

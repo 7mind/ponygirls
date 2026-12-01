@@ -17,12 +17,18 @@ final class ClientSuite extends munit.FunSuite {
     client(wire).execute(statement)
     wire.requests.head
   }
-  // The statement's query id; its bounds; and every statement fails at a limit: no profile of the server may answer 200
-  // with a part of a result.
+  // The statement's query id; its bounds; every statement fails at a limit (no profile of the server may answer 200 with
+  // a part of a result); and every statement is answered as it is written (no profile or session may answer it from an
+  // earlier one, before it ran, in another format or framing, without its row, with rows left out or reordered).
   private val Common = List("query_id" -> Asked, "database" -> "db", "wait_end_of_query" -> "1", "max_execution_time" -> "7", "async_insert" -> "0",
     "timeout_overflow_mode" -> "throw", "timeout_overflow_mode_leaf" -> "throw", "read_overflow_mode" -> "throw", "read_overflow_mode_leaf" -> "throw",
     "result_overflow_mode" -> "throw", "group_by_overflow_mode" -> "throw", "sort_overflow_mode" -> "throw", "set_overflow_mode" -> "throw",
-    "join_overflow_mode" -> "throw", "transfer_overflow_mode" -> "throw", "distinct_overflow_mode" -> "throw")
+    "join_overflow_mode" -> "throw", "transfer_overflow_mode" -> "throw", "distinct_overflow_mode" -> "throw",
+    "use_query_cache" -> "0", "run_query_in_background" -> "0", "http_response_headers" -> "{}",
+    "format" -> "", "input_format" -> "", "output_format" -> "", "output_format_json_array_of_rows" -> "0", "framing_output_format" -> "None", "compression" -> "",
+    "empty_result_for_aggregation_by_empty_set" -> "0", "aggregate_functions_null_for_empty" -> "0",
+    "limit" -> "0", "offset" -> "0", "order" -> "", "sort" -> "", "select" -> "", "additional_result_filter" -> "", "additional_table_filters" -> "{}",
+    "implicit_table_at_top_level" -> "", "data_type_default_nullable" -> "0")
 
   test("a statement alone travels in the body, with the bounds of every statement, its settings and its parameters") {
     val request = sent(Statement("SELECT {a:String}, {b:UInt64}", List("a" -> Parameter.Text("x"), "b" -> Parameter.Whole(-5L)), List("max_threads" -> "1"), Payload.Alone))

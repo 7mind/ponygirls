@@ -209,9 +209,21 @@ private[clickhouse] object Statements {
   def register(session: String): Statement = Statement("INSERT INTO incarnation FORMAT JSONEachRow", Nil, Nil,
     Payload.Rows((Json.obj("session" -> Json.fromString(session), "ok" -> Json.fromInt(1)).noSpaces + "\n").getBytes(StandardCharsets.UTF_8)))
 
+  /** One block for each token, whatever the profile or the session. On 26.10 `deduplicate_insert` decides before
+    * `insert_deduplicate` is asked: with `disable` there a second block landed under a slot's token (observed, the
+    * design's experiment 21). */
+  private val Deduplicated = List("insert_deduplicate" -> "1", "deduplicate_insert" -> "enable")
+  /** One body is one block, whatever the profile or the session: the thresholds at which the server cuts the rows of an
+    * `INSERT` into blocks, at the values a unit's own bounds are taken from (design 2.1). With smaller ones a unit of
+    * 40 row versions came in 40 blocks (observed, the same experiment). */
+  private val OneBlock = List("max_insert_block_size" -> (UnitLimits.MaxRows + 1).toString, "max_insert_block_size_bytes" -> "0",
+    "min_insert_block_size_rows" -> (UnitLimits.MaxRows + 1).toString, "min_insert_block_size_bytes" -> (UnitLimits.MaxBytes + 1).toString,
+    "use_strict_insert_block_limits" -> "0")
+  private val OneThread = List("max_threads" -> "1", "max_insert_threads" -> "1")
+
   /** One block into `control` under the slot's token (design 5.2 step 3). */
   def commit(slot: Long, block: Array[Byte]): Statement = Statement("INSERT INTO control FORMAT JSONEachRow", Nil,
-    List("insert_deduplication_token" -> Rows.token(slot), "insert_deduplicate" -> "1", "max_threads" -> "1", "max_insert_threads" -> "1"), Payload.Rows(block))
+    ("insert_deduplication_token" -> Rows.token(slot)) :: Deduplicated ++ OneBlock ++ OneThread, Payload.Rows(block))
 
   /** The read-back (step 4): the commit ids of the headers in a slot. An aggregate, so that the answer is one row
     * whatever the slot holds: an empty slot is a row with no id, and a 200 without a row is no answer at all (what an
@@ -271,7 +283,7 @@ private[clickhouse] object Statements {
   /** One staged `INSERT` under a token of its own, with one thread as the commit (design 2.7: threads derived from the
     * cores cost a small statement milliseconds; 8 to 14 ms per staged `INSERT` on 128 cores in experiment 19). */
   def stage(table: StagedTable, token: String, lines: Array[Byte]): Statement = Statement(s"INSERT INTO ${table.name} FORMAT JSONEachRow", Nil,
-    List("insert_deduplication_token" -> token, "insert_deduplicate" -> "1", "max_threads" -> "1", "max_insert_threads" -> "1"), Payload.Rows(lines))
+    ("insert_deduplication_token" -> token) :: Deduplicated ++ OneThread, Payload.Rows(lines))
 
   def staged(at: Snapshot, table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Statement = Statement(
     s"SELECT ordinal, ${table.columns.map(_.name).mkString(", ")} FROM ${table.name} WHERE namespace = {namespace:String} AND source = {source:String} AND stage = {stage:String} " +

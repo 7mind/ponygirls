@@ -212,7 +212,7 @@ final class FaultSuite extends ServerSuite {
   }
 
   // A 200 of the server without a row is well-formed: what a server answers whose profile breaks a statement off at a
-  // limit instead of failing it.
+  // limit instead of failing it, or leaves an aggregate over nothing without its row (ProfileSuite).
   store.test("an empty 200 on the read-back after the block landed is no answer: the unit is committed once, in its own slot") { db =>
     run(proxied(db, Engines.Units).use { (engine, proxy) =>
       for {
