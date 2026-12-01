@@ -3,7 +3,7 @@ package haystack
 import cats.effect.{IO,IOApp,ExitCode,Resource}
 import cats.syntax.all.*
 import distage.*
-import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseStart,ClickHouseWait,EngineConfig}
+import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,EngineConfig}
 import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcPoolSizing,CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,staged,unstage}
 import ponygirls.retrieval.{EmbeddingClient,EmbeddingTelemetry,RetrievalProfile}
@@ -29,9 +29,9 @@ object Main extends IOApp {
     case List(command,path) if Set("serve","migrate","check-config").contains(command)=>
       stage("config",IO.blocking { val file=Path.of(path);val c=Config.load(file);Auth.load(c.auth);(file,c,Option.when(command=="serve")(listener(c))) }).flatMap { (file,config,address)=>
         if(command=="check-config")IO.unit
-        else opened(config,address.nonEmpty).use { storage=>
-          stage("migrate",storage.migrate(config.auth.activityProjectId)) *>
-          address.fold(IO.unit)(serve(config,file,storage,_))
+        else opened(config,address.nonEmpty).use { store=>
+          stage("migrate",store.storage.migrate(config.auth.activityProjectId)) *>
+          address.fold(IO.unit)(serve(config,file,store,_))
         }
       }.as(ExitCode.Success)
     case _=>IO.println("usage: haystack-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json").as(ExitCode.Error)
@@ -43,17 +43,23 @@ object Main extends IOApp {
     * pool, ClickHouse as the process's one engine with production's bounds, which opens no connection of its own
     * before its first statement. The report lines of the wait and the stages are the same for both; the codes are
     * each store's. */
-  private def opened(config:Config,serving:Boolean):Resource[IO,HaystackStorage]={
+  /** The storage of the selected store, and what ends a serving process from below the ports: `fault` fails when the
+    * store can no longer be continued from. The ClickHouse engine says so when its log contradicts itself
+    * (`store-fault`: every unit fails from then on, and the service must stop, design 5.2 step 1); PostgreSQL has no
+    * such state, and its `fault` never ends. */
+  private final class Opened(val storage:HaystackStorage,val fault:IO[Nothing])
+  private def opened(config:Config,serving:Boolean):Resource[IO,Opened]={
     def waitLine(line:String):Unit=System.err.println("haystack "+line)
     config.store match {
       case StoreConfig.Postgresql(section)=>
         Resource.eval(stage("database-wait",IO.interruptibleMany(DatabaseWait.await(section.database,section.startWait,waitLine)))) *>
           JdbcDatabase.service(section.database,poolSizing(section,serving)).adaptError(staged("database"))
-            .map(database=>PostgresStorage(database,config.retrieval.policy,profile(config),config.indexingPolicy))
+            .map(database=>new Opened(PostgresStorage(database,config.retrieval.policy,profile(config),config.indexingPolicy),IO.never))
       case StoreConfig.ClickHouse(section)=>
         Resource.eval(stage("database-wait",IO.interruptibleMany(ClickHouseWait.await(section.endpoint,section.startWait,waitLine)))) *>
           ClickHouseEngine.resource(EngineConfig.production(section.endpoint)).adaptError(staged("database"))
-            .map(engine=>ClickHouseStorage(engine,config.retrieval.policy,profile(config),config.indexingPolicy))
+            .map(engine=>new Opened(ClickHouseStorage(engine,config.retrieval.policy,profile(config),config.indexingPolicy),
+              engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault))))
     }
   }
 
@@ -81,8 +87,9 @@ object Main extends IOApp {
     (Host.fromString(config.listenHost).getOrElse(throw Fault("config","invalid listen host")),Port.fromInt(config.listenPort).getOrElse(throw Fault("config","invalid port")))
   /** The embedding profile of the index: none without an embedding endpoint (a lexical-only server). */
   private def profile(config:Config):Option[RetrievalProfile]=config.retrieval.embedding.map(e=>RetrievalProfile(e.space,config.retrieval.policy.id))
-  private def serve(config:Config,file:Path,storage:HaystackStorage,address:(Host,Port)):IO[Unit]=GracefulShutdown.resource.use(stop=>serveOwned(config,file,storage,address).race(stop).void)
-  private def serveOwned(config:Config,file:Path,storage:HaystackStorage,address:(Host,Port)):IO[Unit]={
+  private def serve(config:Config,file:Path,store:Opened,address:(Host,Port)):IO[Unit]=GracefulShutdown.resource.use(stop=>serveOwned(config,file,store,address).race(stop).void)
+  private def serveOwned(config:Config,file:Path,store:Opened,address:(Host,Port)):IO[Unit]={
+    val storage=store.storage
     val client:Resource[IO,Option[EmbeddingClient]]=config.retrieval.embedding match{
       case None=>Resource.pure(None)
       case Some(endpoint)=>EmbeddingClient.resource(endpoint,config.retrieval.maxConcurrent,config.retrieval.maxQueued,EmbeddingTelemetry.noop).map(Some(_))
@@ -111,7 +118,7 @@ object Main extends IOApp {
       _<-stage("wiring",CatsIOInjector().produceGet[Services](graph).use { services=>
         stage("bind",EmberServerBuilder.default[IO].withHost(address._1).withPort(address._2)
           .withShutdownTimeout(2.seconds).withMaxConnections(128).withMaxHeaderSize(16384).withMaxWebSocketMessageSize(1024*1024).withHttpWebSocketApp(ws=>services.http.routes(ws).orNotFound).build.use { _=>
-            IO(unobserved.settle(None)) *> IO.println("haystack: ready") *> stage("serve",(reload,services.retrieval.run(event=>IO.println("haystack: "+event.line))).parTupled.void)
+            IO(unobserved.settle(None)) *> IO.println("haystack: ready") *> stage("serve",(reload,services.retrieval.run(event=>IO.println("haystack: "+event.line)),store.fault).parTupled.void)
           },Some(config.listenPort))
       })
     }yield()}

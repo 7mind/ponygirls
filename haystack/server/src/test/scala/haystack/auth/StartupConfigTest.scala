@@ -214,6 +214,7 @@ class StartupConfigTest extends munit.FunSuite {
     "database empty" -> (unreachable(_, "database" -> Json.fromString(""))),
     "user empty" -> (unreachable(_, "user" -> Json.fromString(""))),
     "user not a string" -> (unreachable(_, "user" -> Json.fromInt(1))),
+    "user with a character no HTTP header carries" -> (unreachable(_, "user" -> Json.fromString("пользователь"))),
     "password file that is not absolute" -> (unreachable(_, "passwordFile" -> Json.fromString("clickhouse.password"))),
     "password file null" -> (unreachable(_, "passwordFile" -> Json.Null)),
     "start wait below a second" -> (unreachable(_, "startWaitMs" -> Json.fromInt(999))),
@@ -236,6 +237,16 @@ class StartupConfigTest extends munit.FunSuite {
       val path = file(dir, onClickHouse(set(valid(dir), key, value), unreachable(dir)))
       intercept[Exception](Config.load(path))
       assertEquals(Main.run(List("check-config", path.toString)).unsafeRunSync(), ExitCode.Error, key)
+    }
+  } }
+  test("a ClickHouse password that cannot be the value of an HTTP header ends a start at once, in the stage database-wait, as a credential failure with its fixed text; no line holds the password") { directory { dir =>
+    Vector("synthetic-пароль-not-a-secret", "synthetic\u0001control-not-a-secret").foreach { password =>
+      val section = clickhouse("http://127.0.0.1:1", "haystack_synthetic", "synthetic", "passwordFile" -> Json.fromString(write(dir, "clickhouse.password", password)))
+      Vector("migrate", "serve").foreach { command =>
+        val (exit, err, out) = captured(command, file(dir, onClickHouse(valid(dir), section)).toString)
+        assert(!err.contains(password) && !out.contains(password), command)
+        assertEquals((exit, err, out), (ExitCode.Error, "haystack failure stage=database-wait code=credential-file error=RuntimeFailure message=\"credential-file\"\n", ""), command)
+      }
     }
   } }
   test("a ClickHouse server that is away is waited for until clickhouse.startWaitMs, then the start fails the database-wait stage with what the wait met and without the URL; the database section beside it is not asked") { directory { dir =>

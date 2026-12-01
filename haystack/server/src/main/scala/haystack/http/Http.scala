@@ -339,30 +339,29 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
 object Http {
   /** The code of the answer to a failure of the store itself, by its class.
     *
-    * `unit-too-long` and `unit-too-large` are `too-large` (413), the reply the API has for a request beyond a bound of
-    * the service: nothing of the unit exists, and the same request, sent again as it is, meets the same bound. The
-    * clients take a 4xx for a final answer (the CLI and the dashboard drop the write they kept for a replay), where
-    * `unavailable` (503) has them keep and send it again. The account plane answers the same code without
-    * `Retry-After`, an MCP tool as a tool error.
+    * `unit-too-large` is `too-large` (413), the reply the API has for a request beyond a size bound of the service:
+    * nothing of the unit exists, and the same request sent again is as large. The clients take a 4xx for a final
+    * answer (the CLI and the dashboard drop the write they kept for a replay). No request reaches the bound: with the
+    * ClickHouse engine's production bounds a unit is one block of 1 048 448 row versions and 256 MiB, and the largest
+    * unit a request makes is an item commit, six row versions of Haystack's and two of the index with a document of
+    * at most 1 MiB twice among them, about 2.1 MiB by the engine's measure (chunks are staged and do not count);
+    * a unit of start-up reads at most 32 items of 8 MiB together and writes only the index's rows for them.
     *
-    * Which of the two a request can reach on a store that bounds its units, with the ClickHouse engine's production
-    * bounds (60 s from a unit's opening read; one block of 1 048 448 row versions and 256 MiB):
-    *  - `unit-too-large`: none. The largest unit a request makes is an item commit: six row versions of Haystack's and
-    *    two of the index, with a document of at most 1 MiB twice among them, about 2.1 MiB by the engine's measure;
-    *    chunks are staged and do not count. Start-up does not reach it either: a unit reads at most 32 items of 8 MiB
-    *    together and writes only the index's rows for them.
-    *  - `unit-too-long`: any request, when the store answers so slowly that the statements of its unit take the
-    *    bound together (a statement may take 20 s on the server; an item commit is ten). And `search`, `complete` and
-    *    `values`, in the routes and in the MCP tool, on a store whose current items, with their history until old
-    *    versions are collected, take the bound to read: every page of them is read in the one unit, at about 24 ms
-    *    for 1 000 items of 940 bytes.
+    * `unit-too-long` is `unavailable` (503), as every other failure of the store: what a statement that PostgreSQL
+    * ends at `statementTimeoutMs` and a wait for a connection beyond `queueTimeoutMs` are answered
+    * (`PostgresTimeBoundsHttpTest`). Nothing of the unit exists, so the request may be sent again, and it succeeds
+    * when the store was slow for a while: any request reaches the bound (60 s from a unit's opening read) while the
+    * statements of its unit take that long together. A read that is too slow by what it reads is answered so each
+    * time, as a statement that always times out is on PostgreSQL: `search`, `complete` and `values`, in the routes
+    * and in the MCP tool, on a store whose current items, with their history until old versions are collected, take
+    * the bound to read (every page is read in the one unit, at about 24 ms for 1 000 items of 940 bytes).
     *
-    * `outcome-unknown` and `conflict-with-writer` are `unavailable`: the request is to be sent again. PostgreSQL
-    * raises none of the four classes, so its answers are as they were. The live socket closes as before for every
-    * failure of the store (1013): a socket is opened again, no request is sent again. */
+    * `outcome-unknown` and `conflict-with-writer` are `unavailable` too. PostgreSQL raises none of the four classes,
+    * so its answers are as they were. The account plane answers the same codes, `unavailable` with `Retry-After`; an
+    * MCP tool answers them as a tool error, the `/mcp` route itself as a JSON-RPC error under the code's status. */
   private[http] def storeFailure(failure:StorageFailure):String=failure.failureClass match {
-    case StorageFailureClass.UnitTooLong|StorageFailureClass.UnitTooLarge=>"too-large"
-    case StorageFailureClass.OutcomeUnknown|StorageFailureClass.ConflictWithWriter=>"unavailable"
+    case StorageFailureClass.UnitTooLarge=>"too-large"
+    case StorageFailureClass.UnitTooLong|StorageFailureClass.OutcomeUnknown|StorageFailureClass.ConflictWithWriter=>"unavailable"
   }
   /** How long a request body may take to arrive. */
   private val BodyTimeout=30.seconds

@@ -10,7 +10,7 @@ import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.file.Path
 import java.time.Duration as JavaDuration
-import ponygirls.clickhouse.{Answer, ClickHouseEngine, Columns, EngineConfig, OwnedServer, Payload, Row, Statement, TestDatabase, execute}
+import ponygirls.clickhouse.{Answer, ClickHouseEngine, Columns, EngineConfig, Engines, OwnedServer, Payload, Row, Statement, TestDatabase, execute}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -31,6 +31,8 @@ final class ClickHouseMainTest extends munit.FunSuite {
     * whose server never is. */
   private val ServingBound = 60.seconds
   private val Project = "agent-activity"
+  /** What is not the service's on the stderr of a child that came to serve. */
+  private val Serving = KnownJvmNotices ++ BoundListenerNotices
 
   /** A directory and a database of the case's own; the owned server answers again before the database is removed,
     * whatever the case met. */
@@ -119,9 +121,23 @@ final class ClickHouseMainTest extends munit.FunSuite {
       assertEquals(held(db, HaystackKinds.Item).map(_._1), Vector("p:first", "p:later"))
 
       server.terminate()
-      assertEquals((server.exited(ExitBound), server.errors), (Some(0), Nil))
+      assertEquals((server.exited(ExitBound), server.errors(Serving)), (Some(0), Nil))
       // Besides the access log, one JSON object for each request, the server said that it was ready and nothing else.
       assertEquals(server.output.linesIterator.filterNot(_.startsWith("{")).toList, List("haystack: ready"))
+    } finally server.close()
+  }
+
+  store.test("a serving process whose engine meets its fault, a log that contradicts itself, ends by itself: one failure line of the stage serve with the code store-fault, and exit 1") { case (dir, db) =>
+    val port = freePort()
+    val server = start(dir, Vector.empty, "serve", configuration(dir, db, db.name, port).toString)
+    try {
+      ready(server)
+      assertEquals(written(post(port, "/api/v1/put", putBody("p:before", "before"))), (200, Some((1, false))))
+      // A header that names another prev than the head before it: what a slot written twice would leave.
+      Engines.breakChain(db)
+      // The next unit of the process that may write meets it: the reload of the accounts, within its interval.
+      assertEquals(server.exited(ExitBound), Some(1))
+      assertEquals(server.errors(Serving), List("haystack failure stage=serve code=store-fault error=ClickHouseFailure message=\"store-fault\""))
     } finally server.close()
   }
 
