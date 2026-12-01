@@ -81,10 +81,14 @@ private[storage] object Mutation {
   * project into; a commit then runs inside one unit of work of that index and keeps nothing when the index refuses the
   * projection. `indexing`: the accounts' indexing preferences that `search` reads for free-text atoms.
   *
+  * What it keeps of a revision is what every store keeps, the canonical text, and each read returns the item as that
+  * text reads (`DocumentCodec.decodeStored`), never the document of the request that wrote it: the members of a
+  * request's objects are in the order they were sent, those of the text in the order of their keys.
+  *
   * Where it differs from PostgreSQL: commits run one at a time and take no time, so nothing waits for a lock, no
   * commit fails by the store itself and no failure leaves an outcome unknown; nothing survives the process; a stored
-  * text is the document it was accepted as, so the PostgreSQL adapter's refusals of rows stored under an earlier codec
-  * do not occur; `complete` and `observedValues` are computed from all current items, where PostgreSQL bounds what it
+  * text is one this codec accepted, so the PostgreSQL adapter's refusals of rows stored under an earlier codec do not
+  * occur; `complete` and `observedValues` are computed from all current items, where PostgreSQL bounds what it
   * reads. */
 final class MemoryItemRepository(rows: MemoryItemRepository.Rows, projection: Option[(ProjectionPolicy, MemoryRetrieval)], indexing: Option[IndexingAllowance]) extends ItemRepository {
   import MemoryItemRepository.*
@@ -120,7 +124,7 @@ final class MemoryItemRepository(rows: MemoryItemRepository.Rows, projection: Op
         // Before anything is kept: a projection the index refuses leaves neither the revision nor its recorded outcome.
         for (stored <- decision; (policy, index) <- projected) index.put(policy.project(stored))
         val result = decision.map(stored => CommitSuccess(stored.revision, stored.metadata, false))
-        rows.state = State(decision.fold(_ => held.items, stored => held.items.updated(operation.key, held.items.getOrElse(operation.key, Vector.empty) :+ (stored -> principal.tokenId))),
+        rows.state = State(decision.fold(_ => held.items, stored => held.items.updated(operation.key, held.items.getOrElse(operation.key, Vector.empty) :+ (kept(stored) -> principal.tokenId))),
           held.replays.updated(identity, operation.digest -> result))
         result
     }
@@ -139,6 +143,8 @@ final class MemoryItemRepository(rows: MemoryItemRepository.Rows, projection: Op
   }
 }
 object MemoryItemRepository {
+  /** The revision as the rows keep it: its canonical text, and the document that text reads as. */
+  private def kept(decided: StoredItem): StoredItem = decided.copy(document = DocumentCodec.decodeStored(decided.documentCanonical))
   private final case class State(items: Map[ItemKey, Vector[(StoredItem, String)]], replays: Map[(String, String, String), (OperationDigest, Either[Fault, CommitSuccess])])
   /** What repositories store: every revision of every item with the token that wrote it, and the recorded outcome of
     * every write. A commit replaces the whole state at once, so a read sees the state between two commits. */

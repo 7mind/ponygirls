@@ -27,6 +27,12 @@ let
   json = pkgs.formats.json { };
   accounts = import ../lib/service-account-options.nix { inherit lib; };
   indexingPolicy = import ../lib/service-indexing-options.nix { inherit lib; };
+  # Haystack's store: PostgreSQL (`database`) or ClickHouse (`clickhouse`), by `storage`. Each section is rendered when
+  # its options are given; the units wait for the selected store's readiness unit, and PostgreSQL's backup exists only
+  # while PostgreSQL is selected.
+  store = import ../lib/service-clickhouse-options.nix { inherit lib; };
+  haystackOnPostgresql = stores.haystack.enable && !(store.selected cfg.haystack);
+  haystackReadiness = store.readiness cfg.haystack;
   # Null keyFile: setup provisions the key once under the credentials directory.
   accountsKeyFile = service: if cfg.${service}.accounts.keyFile == null
     then "${credentials}/${service}-accounts.key"
@@ -113,8 +119,13 @@ let
     authReloadMs = 1000;
     webRoot = "${cfg.haystack.package}/share/haystack/web";
     auth = haystackAuth.value;
-    database = builtins.removeAttrs cfg.haystack.database [ "readinessUnit" ];
     retrieval = cfg.haystack.retrieval;
+  } // lib.optionalAttrs (cfg.haystack.database != null) {
+    database = builtins.removeAttrs cfg.haystack.database [ "readinessUnit" ];
+  } // store.render {
+    inherit (cfg.haystack) storage clickhouse;
+    # All units share one Unix account: the file is named by its path (NixOS loads it as a credential instead).
+    passwordFile = cfg.haystack.clickhouse.passwordFile;
   } // indexingPolicy.render cfg.haystack.indexing);
   manureConfig = json.generate "agentic-services-manure.json" ( {
     database = builtins.removeAttrs cfg.manure.database [ "readinessUnit" ];
@@ -244,7 +255,7 @@ let
     ${pkgs.coreutils}/bin/mkdir -p ${shellState}/{credentials,nginx,crawl4ai/{home,cache,outputs}}
     ${lib.optionalString cfg.static.enable "${pkgs.coreutils}/bin/mkdir -p ${lib.escapeShellArg cfg.static.root}"}
     ${lib.optionalString stores.manure.enable "${pkgs.coreutils}/bin/mkdir -p ${lib.escapeShellArg cfg.manure.dataDirectory}"}
-    ${lib.optionalString stores.haystack.enable ''
+    ${lib.optionalString haystackOnPostgresql ''
       ${pkgs.coreutils}/bin/mkdir -p ${shellState}/{backups}
     ''}
     # nginx recreates its request-body/proxy temp dirs on start; drop any left
@@ -474,9 +485,10 @@ let
 in
 {
   imports = [
-    ./service-postgres.nix (import ./agentic-services-server-options.nix { inherit inputs; }) ];
+    ./service-postgres.nix ./service-clickhouse.nix (import ./agentic-services-server-options.nix { inherit inputs; }) ];
   config = lib.mkIf cfg.enable {
     assertions = import ./agentic-services-server-assertions.nix { inherit cfg lib pkgs serviceUsers accountsKeyFile blabberOrigins blabberRules; };
+    warnings = lib.optional (stores.haystack.enable && store.selected cfg.haystack) (store.backupWarning "smind.hm.services.agentic.haystack");
     # Retain the actual renderer records for no-build configuration checks.
     lib.ponygirls.agenticServices = {
       proxyConfig = nginxConfig;
@@ -523,13 +535,16 @@ in
     }
     // lib.optionalAttrs stores.haystack.enable {
       "${cfg.unitPrefix}-haystack-migrate" = {
-        Unit = { Description = "Haystack database-scoped migrations"; After = setupDeps ++ lib.optional (cfg.haystack.database.readinessUnit != null) cfg.haystack.database.readinessUnit; Requires = lib.optional (cfg.haystack.database.readinessUnit != null) cfg.haystack.database.readinessUnit; Wants = setupDeps; };
+        Unit = { Description = "Haystack database-scoped migrations"; After = setupDeps ++ haystackReadiness; Requires = haystackReadiness; Wants = setupDeps; };
         Service = { Type = "oneshot"; ExecStartPre = "${cfg.haystack.package}/bin/haystack-server check-config ${haystackConfig}"; ExecStart = "${cfg.haystack.package}/bin/haystack-server migrate ${haystackConfig}"; RemainAfterExit = true; UMask = "0077"; TimeoutStartSec = 180; };
         Install.WantedBy = [ "default.target" ];
       };
       "${cfg.unitPrefix}-haystack" =
         (unit "Agentic services native Haystack" (setupDeps ++ [ "${cfg.unitPrefix}-haystack-migrate.service" ])
           "${cfg.haystack.package}/bin/haystack-server serve ${haystackConfig}") // { Unit = { Description = "Agentic services native Haystack"; After = setupDeps ++ [ "${cfg.unitPrefix}-haystack-migrate.service" ]; Wants = setupDeps; Requires = [ "${cfg.unitPrefix}-haystack-migrate.service" ]; }; };
+    }
+    # PostgreSQL's dump: only while PostgreSQL is Haystack's store.
+    // lib.optionalAttrs haystackOnPostgresql {
       "${cfg.unitPrefix}-haystack-backup" = {
         Unit = {
           Description = "Back up private Haystack";
@@ -587,7 +602,7 @@ in
           Service = base.Service // { ExecStartPre = "${pkgs.python3}/bin/python3 -I ${blabberPortFree} ${blabber.listenAddress} ${toString blabber.port}"; };
         };
     };
-    systemd.user.timers = lib.optionalAttrs stores.haystack.enable {
+    systemd.user.timers = lib.optionalAttrs haystackOnPostgresql {
       "${cfg.unitPrefix}-haystack-backup" = {
         Unit.Description = "Daily private Haystack backup";
         Timer = {
