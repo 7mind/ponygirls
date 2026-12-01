@@ -63,6 +63,11 @@ let
       true
       false
     ];
+    # Haystack's store: PostgreSQL (the legacy binding's `database`) or ClickHouse alone.
+    clickhouse = [
+      false
+      true
+    ];
   };
   testCombo =
     flags:
@@ -71,7 +76,7 @@ let
         haystack = {
           enable = lib.mkForce flags.haystack;
           agentTokenFile = lib.mkForce (if flags.haystack then "/run/secrets/haystack" else null);
-        };
+        } // lib.optionalAttrs flags.clickhouse clickhouseAlone;
         manure = {
           enable = lib.mkForce flags.manure;
           agentTokenFile = lib.mkForce (if flags.manure then "/run/secrets/manure" else null);
@@ -89,8 +94,11 @@ let
     assert allAssertions c;
     assert builtins.elem "ivm-haystack" names == flags.haystack;
     assert !(builtins.elem "ivm-postgres" names);
-    assert builtins.elem "ivm-haystack-backup" names == flags.haystack;
-    assert (c.systemd.user.timers ? ivm-haystack-backup) == flags.haystack;
+    assert builtins.elem "ivm-haystack-migrate" names == flags.haystack;
+    # PostgreSQL's dump, its timer and its directory exist only while PostgreSQL is Haystack's store.
+    assert builtins.elem "ivm-haystack-backup" names == (flags.haystack && !flags.clickhouse);
+    assert (c.systemd.user.timers ? ivm-haystack-backup) == (flags.haystack && !flags.clickhouse);
+    assert (c.warnings != [ ]) == (flags.haystack && flags.clickhouse);
     assert builtins.elem "ivm-manure" names == flags.manure;
     assert lib.hasInfix ":8445" proxy == flags.haystack;
     assert lib.hasInfix ":8446" proxy == flags.manure;
@@ -102,11 +110,37 @@ let
     assert builtins.elem "ivm-blabber-setup" names == flags.blabber;
     assert !(lib.hasInfix "blabber" setup);
     assert (c.lib.ponygirls.agenticServices ? blabberConfig) == flags.blabber;
-    assert lib.hasInfix "backups" setup == flags.haystack;
+    assert lib.hasInfix "backups" setup == (flags.haystack && !flags.clickhouse);
     assert lib.hasInfix "redis-password"
       c.systemd.user.services.ivm-crawl4ai-redis.Service.ExecStart.text;
     true;
   http = extend { host.scheme = lib.mkForce "http"; };
+  # Haystack on ClickHouse (`storage`, `clickhouse`), beside the legacy binding's PostgreSQL rendering.
+  stores = import ./haystack-hm-store-variants.nix { inherit lib; };
+  inherit (stores) keyUnit;
+  clickhouseConnection = stores.connection;
+  clickhouseAlone = stores.alone;
+  externalSection = stores.external;
+  onStore = lib.mapAttrs (_: settings: extend { haystack = settings; }) stores.settings;
+  onClickhouse = onStore.clickhouse;
+  bothOnClickhouse = onStore.clickhouseWithDatabase;
+  bothOnPostgresql = onStore.postgresqlWithClickhouse;
+  externalClickhouse = onStore.external;
+  # Wired to the managed provider, whose adapter the module imports: the key's connection is the option's value.
+  managedClickhouse = (legacy.extendModules { modules = [ ({ config, ... }: {
+    ponygirls.serviceClickhouse = { enable = true; databases.haystack.passwordFile = "/run/secrets/haystack-clickhouse"; };
+    smind.hm.services.agentic.haystack = clickhouseAlone // { clickhouse = config.ponygirls.serviceClickhouse.connections.haystack; };
+  }) ]; }).config;
+  haystackValue = config: config.lib.ponygirls.agenticServices.haystackConfig.value;
+  haystackUnits = config: lib.filterAttrs (name: _: lib.hasPrefix "ivm-haystack" name) config.systemd.user.services;
+  clickhouseSection = stores.section;
+  storeRefusal = settings: failedMessages (extend { haystack = settings; });
+  storeTypeRefused = settings: !(builtins.tryEval (builtins.deepSeq (extend { haystack = settings; }).smind.hm.services.agentic.haystack.clickhouse null)).success;
+  # What the server admits and refuses of each member; haystack-module-config gives the same values to check-config.
+  values = import ./haystack-clickhouse-values.nix;
+  urls = values.url;
+  memberRefused = member: value: storeTypeRefused { clickhouse = clickhouseConnection // { ${member} = value; }; };
+  urlMessage = "smind.hm.services.agentic.haystack: clickhouse.url must be http://HOST[:PORT] or https://HOST[:PORT] (a host name or an address, a port from 1 to 65535) without user information, path, query or fragment: the password comes from clickhouse.passwordFile, never from the URL.";
   moved = extend {
     unitPrefix = lib.mkForce "custom";
     stateDirectory = lib.mkForce "/srv/private-agent-state";
@@ -250,6 +284,66 @@ assert http.lib.ponygirls.agenticServices.haystackAuth.value.cookieSecure == fal
 assert builtins.elem "http://services.example.test:8445"
   http.lib.ponygirls.agenticServices.haystackAuth.value.insecureHttpOrigins;
 assert !(lib.hasInfix " ssl;" http.lib.ponygirls.agenticServices.proxyConfig.text);
+# The legacy binding names no store: PostgreSQL, its configuration without `storage` and `clickhouse`, no warning.
+assert cfg.smind.hm.services.agentic.haystack.storage == "postgresql" && cfg.smind.hm.services.agentic.haystack.clickhouse == null;
+assert !(artifacts.haystackConfig.value ? storage) && !(artifacts.haystackConfig.value ? clickhouse) && cfg.warnings == [ ];
+# On ClickHouse: the selection and the section with the password file's path, nothing of PostgreSQL, every other member as it was.
+assert allAssertions onClickhouse && allAssertions bothOnClickhouse && allAssertions bothOnPostgresql && allAssertions externalClickhouse && allAssertions managedClickhouse;
+assert haystackValue onClickhouse == builtins.removeAttrs artifacts.haystackConfig.value [ "database" ] // { storage = "clickhouse"; clickhouse = clickhouseSection; };
+assert haystackValue bothOnClickhouse == artifacts.haystackConfig.value // { storage = "clickhouse"; clickhouse = clickhouseSection; };
+assert haystackValue bothOnPostgresql == artifacts.haystackConfig.value // { storage = "postgresql"; clickhouse = clickhouseSection; };
+assert haystackValue externalClickhouse == builtins.removeAttrs artifacts.haystackConfig.value [ "database" ] // { storage = "clickhouse"; clickhouse = externalSection; };
+assert haystackValue managedClickhouse == haystackValue onClickhouse && managedClickhouse.systemd.user.services ? ponygirls-clickhouse-database-haystack;
+assert haystackUnits managedClickhouse == haystackUnits onClickhouse;
+# The migrate unit (check-config, then migrate) waits for the key's readiness unit and for nothing of PostgreSQL; serve requires migrate.
+assert (haystackUnits onClickhouse).ivm-haystack-migrate.Unit.After == [ "ivm-services-setup.service" keyUnit ];
+assert (haystackUnits onClickhouse).ivm-haystack-migrate.Unit.Requires == [ keyUnit ] && (haystackUnits onClickhouse).ivm-haystack-migrate.Unit.Wants == [ "ivm-services-setup.service" ];
+assert lib.hasSuffix " check-config ${onClickhouse.lib.ponygirls.agenticServices.haystackConfig}" (haystackUnits onClickhouse).ivm-haystack-migrate.Service.ExecStartPre;
+assert lib.hasSuffix " migrate ${onClickhouse.lib.ponygirls.agenticServices.haystackConfig}" (haystackUnits onClickhouse).ivm-haystack-migrate.Service.ExecStart;
+assert (haystackUnits onClickhouse).ivm-haystack.Unit.Requires == [ "ivm-haystack-migrate.service" ];
+assert lib.hasSuffix " serve ${onClickhouse.lib.ponygirls.agenticServices.haystackConfig}" (haystackUnits onClickhouse).ivm-haystack.Service.ExecStart;
+assert builtins.attrNames (haystackUnits onClickhouse) == [ "ivm-haystack" "ivm-haystack-migrate" ] && onClickhouse.systemd.user.timers == { };
+assert !(lib.hasInfix "ponygirls-database-" (builtins.toJSON (haystackUnits onClickhouse))) && !(lib.hasInfix "postgres" (builtins.unsafeDiscardStringContext (builtins.toJSON (haystackValue onClickhouse))));
+assert !(lib.hasInfix "backups" onClickhouse.systemd.user.services.ivm-services-setup.Service.ExecStart.text);
+# Every other unit of the stack is the unit it was.
+assert builtins.removeAttrs onClickhouse.systemd.user.services [ "ivm-haystack" "ivm-haystack-migrate" "ivm-services-setup" ]
+  == builtins.removeAttrs units [ "ivm-haystack" "ivm-haystack-migrate" "ivm-haystack-backup" "ivm-services-setup" ];
+# No backup of a ClickHouse store, and a warning that says what a cold copy needs.
+assert builtins.length onClickhouse.warnings == 1 && lib.all (part: lib.hasInfix part (builtins.head onClickhouse.warnings))
+  [ "smind.hm.services.agentic.haystack: storage = \"clickhouse\"" "cold copy" "ponygirls-clickhouse.service" "state root"
+    # What to start after the copy: the service's unit under this stack's prefix.
+    "then start ivm-haystack.service, which starts the key's unit and the server through Requires" ];
+# Both sections: the units wait for the selected store alone; PostgreSQL's dump exists only while PostgreSQL is selected.
+assert (haystackUnits bothOnClickhouse).ivm-haystack-migrate.Unit.Requires == [ keyUnit ] && !(haystackUnits bothOnClickhouse ? ivm-haystack-backup) && bothOnClickhouse.systemd.user.timers == { };
+assert builtins.attrNames (haystackUnits bothOnPostgresql) == builtins.attrNames (haystackUnits cfg) && (haystackUnits bothOnPostgresql).ivm-haystack-backup == units.ivm-haystack-backup;
+assert (haystackUnits bothOnPostgresql).ivm-haystack-migrate.Unit == units.ivm-haystack-migrate.Unit && (haystackUnits bothOnPostgresql).ivm-haystack.Unit == units.ivm-haystack.Unit;
+assert (haystackUnits bothOnPostgresql).ivm-haystack-migrate.Unit.Requires == [ "ponygirls-database-haystack.service" ] && bothOnPostgresql.systemd.user.timers == cfg.systemd.user.timers && bothOnPostgresql.warnings == [ ];
+# Nothing but the configuration names the password file of the store that is not selected: no unit of Haystack's and
+# not the shared setup (and no command of the server that the units run reads it, as haystack-module-config and
+# haystack-clickhouse-vm show). A file that does not exist yet keeps nothing from starting.
+assert lib.all (config: let named = text: lib.hasInfix (if config == bothOnPostgresql then "/run/secrets/haystack-clickhouse" else "/run/secrets/haystack-database") (builtins.unsafeDiscardStringContext text);
+  in !(named (builtins.toJSON (haystackUnits config))) && !(named config.systemd.user.services.ivm-services-setup.Service.ExecStart.text)) [ bothOnPostgresql bothOnClickhouse ];
+assert (haystackUnits externalClickhouse).ivm-haystack-migrate.Unit.After == [ "ivm-services-setup.service" ] && (haystackUnits externalClickhouse).ivm-haystack-migrate.Unit.Requires == [ ];
+# What the options refuse: ClickHouse selected without its options, PostgreSQL without `database`, a URL the server
+# would refuse (whichever store is selected), a password file that is no runtime path.
+assert storeRefusal { storage = "clickhouse"; } == [ "smind.hm.services.agentic.haystack: storage = \"clickhouse\" requires the clickhouse options (url, database, user; for a managed server: clickhouse = config.ponygirls.serviceClickhouse.connections.<key>)." ];
+assert storeRefusal { database = lib.mkForce null; } == [ "smind.hm.services.agentic.haystack: storage = \"postgresql\" (the default) requires the database options (jdbcUrl, passwordFile)." ];
+assert storeRefusal { database = lib.mkForce null; clickhouse = clickhouseConnection; } == storeRefusal { database = lib.mkForce null; };
+assert lib.all (url: storeRefusal (clickhouseAlone // { clickhouse = clickhouseConnection // { inherit url; }; }) == [ urlMessage ]) urls.refused;
+assert lib.all (url: storeRefusal (clickhouseAlone // { clickhouse = clickhouseConnection // { inherit url; }; }) == [ ]) urls.admitted;
+assert storeRefusal { clickhouse = clickhouseConnection // { url = "http://haystack:synthetic-secret@127.0.0.1:18123"; }; } == [ urlMessage ];
+assert !(builtins.tryEval (builtins.deepSeq (haystackValue (extend { haystack.clickhouse = clickhouseConnection // { url = "http://haystack:synthetic-secret@127.0.0.1:18123"; }; })) null)).success;
+assert lib.all (path: storeRefusal (clickhouseAlone // { clickhouse = clickhouseConnection // { passwordFile = path; }; })
+  == [ "smind.hm.services.agentic.haystack: clickhouse.passwordFile must be an absolute runtime path outside the Nix store, never a password." ]) [ "relative/password" "/nix/store/0000-password" "/nix/store" ];
+# What the option types refuse: a database the server cannot name in a statement, a user that cannot be a header's
+# value, a start wait outside the server's range, a member the server's section does not have.
+assert lib.all (member: lib.all (memberRefused member) values.${member}.refused && !(lib.any (memberRefused member) values.${member}.admitted)) [ "database" "user" "startWaitMs" ];
+assert lib.all (memberRefused "user") values.user.serverOnly;
+assert storeTypeRefused { clickhouse = clickhouseConnection // { jdbcUrl = "jdbc:postgresql://127.0.0.1/haystack"; }; } && storeTypeRefused { clickhouse = clickhouseConnection // { startWaitMs = "30000"; }; };
+assert !(storeTypeRefused { clickhouse = clickhouseConnection // { passwordFile = null; readinessUnit = null; }; });
+assert !(builtins.tryEval (extend { haystack.storage = "sqlite"; }).smind.hm.services.agentic.haystack.storage).success;
+# A disabled Haystack is asked nothing about its store.
+assert allAssertions (extend { haystack = { enable = lib.mkForce false; agentTokenFile = lib.mkForce null; storage = "clickhouse"; database = lib.mkForce null; }; });
 assert allAssertions moved;
 assert moved.systemd.user.services ? custom-crawl4ai;
 assert !(moved.systemd.user.services ? ivm-crawl4ai);
@@ -335,6 +429,14 @@ assert fails { searxng.listenAddress = "0.0.0.0"; };
 pkgs.runCommandLocal "agentic-services-hm-eval"
   {
     nativeBuildInputs = [ pkgs.python3 ];
+    # Haystack's configuration for each store selection, as the files the units name.
+    haystackRenderings = builtins.toJSON (lib.mapAttrs (_: config: config.lib.ponygirls.agenticServices.haystackConfig) onStore);
+    haystackExpected = builtins.toJSON {
+      passwordFile = clickhouseConnection.passwordFile;
+      databasePasswordFile = "/run/secrets/haystack-database";
+      clickhouse = builtins.removeAttrs clickhouseSection [ "passwordFile" ];
+      external = externalSection;
+    };
     haystackAuth = artifacts.haystackAuth;
     manureConfig = artifacts.manureConfig;
     anchoredConfig = bindingArtifact "inode-anchored";
@@ -343,6 +445,7 @@ pkgs.runCommandLocal "agentic-services-hm-eval"
   }
   ''
     python3 ${./agentic-services-snapshot-test.py} ${./fixtures/agentic-services-legacy.json} ${snapshot} "$haystackAuth" "$manureConfig"
+    python3 ${./haystack-store-renderings-test.py} "$haystackRenderings" "$haystackExpected"
     python3 - "$strictConfig" "$anchoredConfig" "$unsafeConfig" <<'PYTEST'
     import json, pathlib, sys
     for path, mode in zip(sys.argv[1:], ["strict", "inode-anchored", "unsafe-off"]):
