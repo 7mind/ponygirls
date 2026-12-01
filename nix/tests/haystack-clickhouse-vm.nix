@@ -5,8 +5,9 @@
 # start attempt of the ClickHouse server fails. Its configuration also holds a PostgreSQL section, for a database and a
 # password file that do not exist: a store that is not selected is not needed. A second VM serves on the managed
 # PostgreSQL and is switched, in one activation, to a configuration that adds the ClickHouse provider (which creates
-# the key's password) and Haystack's `clickhouse` section while PostgreSQL stays selected: the running service must
-# stay up. The API token and the stores' passwords are generated inside the VMs and never printed. No host activation,
+# the key's password) and Haystack's `clickhouse` section while PostgreSQL stays selected: the activation restarts
+# Haystack's two units once (their configuration file changes) and the service must serve again without a start by
+# hand, reading what was written before. The API token and the stores' passwords are generated inside the VMs and never printed. No host activation,
 # store/dir/socket sharing or network.
 { pkgs, haystackModule, haystackPackage }:
 let
