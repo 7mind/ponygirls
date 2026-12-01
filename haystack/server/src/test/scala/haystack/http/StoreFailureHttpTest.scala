@@ -179,7 +179,9 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
     val failures = (today ++ classified).map((label, failure) => (label, failure, FailurePoint.Refused)) ++
       Vector((today.head._1 + " after the commit", today.head._2, FailurePoint.AfterCommit), ("outcome-unknown after the commit", unknown, FailurePoint.AfterCommit))
     failures.zipWithIndex.traverse_ { case ((label, failure, point), i) => for {
-      _ <- s.storage.failures.failNext(StorageOperation.AccountTransaction, failure, point)
+      // A sign-in is two transactions (owner decision Q266: no password is verified while one is open). The first
+      // ends for want of the password's verification and writes nothing; the store fails the second, which decides.
+      _ <- s.storage.failures.failAfter(1, StorageOperation.AccountTransaction, failure, point)
       failed <- s.signIn(s"198.51.100.${10 + i}")
       code = parsed(failed._2).hcursor.downField("error").get[String]("code").toOption
       _ = assertEquals((failed._1.status.code, code, failed._1.headers.get(CIString("Retry-After")).map(_.head.value), failed._1.headers.get(CIString("Set-Cookie")).isEmpty),
