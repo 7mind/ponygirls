@@ -635,8 +635,14 @@ replica), like the pull signals.
   the room list, the live hints' reads, a search page and the reads of a retention pass and of the projection at start
   run in it); exclusion as its effect (of two units that take one room, or name one participant, one takes effect
   after the other); acknowledgements (a pull's, a read mark, a person's report), each a write of its own unit that
-  every later unit reads; `expire`, which a store may answer in parts. PostgreSQL keeps each sentence by the
-  transactions, row locks and statements of "Order" above, unchanged. A store's own failures have four classes
+  every later unit reads; `expire`, which a store may answer in parts. A pull is an operation of the port of its own
+  (`pull`), not a unit of work whose work the store cannot see: its rule (whose pull it is, the judgement of the
+  caller before anything is decided, what is acknowledged, what is delivered) is written once (`PullRule`,
+  `Acknowledgement`) and every store calls it. The port lets a store read the answer in one state and write the
+  acknowledgement in a later one, together with those of other pulls; a pull answers only when its acknowledgement is
+  recorded, so every later unit reads it. PostgreSQL and the in-memory store run a pull as one unit of work.
+  PostgreSQL keeps each sentence by the transactions, row locks and statements of "Order" above, unchanged. A store's
+  own failures have four classes
   (`ponygirls.storage.StorageFailureClass`), none of which PostgreSQL raises:
 
   | Class | What is left of the unit | A route | Retention | A person's report, the live hints' reads |
@@ -887,6 +893,13 @@ nothing again; no answer depends on a hidden message; a change waits for no room
 visibility cases (`LiveContract`) run against both stores, with a stand-in for the account system's standing; the
 socket's protocol (`LiveSuite`) behind the Ember listener with real sessions, with a WebSocket client that answers
 nothing by itself. Time is injected (`ManualTime`): no case waits for a limit, a presence window or a retention period.
+What the port says of a pull is `ChatPullContract`, through the port alone on three stores: the in-memory store,
+PostgreSQL, and `BatchingPullStore` (test sources), which over the in-memory store does what the port allows and
+neither of the two does: it reads a pull's answer in one state and writes the acknowledgements that wait in one unit
+of work later, each pull answering when that unit has ended. The suites named `Batching…` are that third leg: the
+behavioural contract, the store's contracts, the contracts of a failing store, and the route, account and live suites
+run on it unchanged, which shows that no caller of a pull relies on more than the port says; `BatchingPullSuite` holds
+its steps back to place a post, a detach or a returning session between a pull's answer and its acknowledgement.
 The script gates the JUnit XML with `scripts/junit-gate.py` and prints the counts of the whole run, of the suites on
 PostgreSQL (class names containing `Postgres`) and of the others. Without the script's database environment the
 PostgreSQL suites fail; they never skip.

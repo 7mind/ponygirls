@@ -205,6 +205,8 @@ final class PostgresSemanticsSuite extends ChatSuite {
       }, PostgresAdapter.index, NoAccounts))
     }
     def read[A](work: ChatReads => A): IO[A] = transaction(work)
+    /** As the store runs it: the rule in one transaction, here on the watched connection. */
+    def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)
   }
 
   check("a read is one state of the database: retention that commits after any one of its statements neither empties the recipients of a returned direct message nor splits the count from the messages") { (world, database) =>
