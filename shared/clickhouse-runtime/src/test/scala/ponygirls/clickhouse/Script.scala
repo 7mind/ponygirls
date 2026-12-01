@@ -39,16 +39,17 @@ object Sent {
 }
 
 /** The answers of a scripted server, one step per statement, in order. A statement the next step does not expect, or
-  * one after the last step, is recorded and fails the unit. */
+  * one after the last step, is recorded and fails the unit. A step's answer is made for the request it answers
+  * ([[Script.Reply]]): the server's own answers name the request's query id. */
 final class Script extends Wire {
-  private val steps = mutable.Queue.empty[PartialFunction[Sent, WireAnswer]]
+  private val steps = mutable.Queue.empty[PartialFunction[Sent, Script.Reply]]
   private val unexpected = mutable.ListBuffer.empty[String]
   private val seen = mutable.ListBuffer.empty[Sent]
   private val raw = mutable.ListBuffer.empty[WireRequest]
   def sent: List[Sent] = seen.toList
   def requests: List[WireRequest] = raw.toList
   def commits: List[Sent.Commit] = sent.collect { case commit: Sent.Commit => commit }
-  def step(expect: PartialFunction[Sent, WireAnswer]): Script = { steps.enqueue(expect); this }
+  def step(expect: PartialFunction[Sent, Script.Reply]): Script = { steps.enqueue(expect); this }
   /** Nothing unexpected was sent and every step was used. */
   def finished: Boolean = unexpected.isEmpty && steps.isEmpty
   def problems: String = (unexpected.toList ++ Option.when(steps.nonEmpty)(s"${steps.size} step(s) not reached")).mkString("; ")
@@ -61,30 +62,38 @@ final class Script extends Wire {
       unexpected += s"unexpected statement ${seen.size}: $statement"
       throw new AssertionError(unexpected.last)
     }
-    steps.dequeue()(statement)
+    steps.dequeue()(statement)(request)
   }
 }
 object Script {
   val Stamp0 = 1700000000000L
-  private def answer(status: Int, code: Option[String], body: String): WireAnswer = WireAnswer(status, code, None, body.getBytes(StandardCharsets.UTF_8))
-  val done: WireAnswer = answer(200, None, "")
-  def rows(lines: String*): WireAnswer = answer(200, None, lines.map(_ + "\n").mkString)
-  def opened(head: Long, stamp: Long): WireAnswer = rows(s"""{"head":$head,"stamp":$stamp}""")
+  /** What a step answers to the request it met. */
+  type Reply = WireRequest => WireAnswer
+  /** The server's own answer: it names the query id of the request. */
+  private def answer(status: Int, code: Option[String], body: String): Reply =
+    request => WireAnswer(status, code, None, Engines.asked(request), body.getBytes(StandardCharsets.UTF_8))
+  val done: Reply = answer(200, None, "")
+  def rows(lines: String*): Reply = answer(200, None, lines.map(_ + "\n").mkString)
+  def opened(head: Long, stamp: Long): Reply = rows(s"""{"head":$head,"stamp":$stamp}""")
   /** The slot's one row: the commit ids of its headers. */
-  def holders(commitIds: String*): WireAnswer = rows(s"""{"holders":[${commitIds.map("\"" + _ + "\"").mkString(",")}]}""")
-  def holder(commitId: String): WireAnswer = holders(commitId)
+  def holders(commitIds: String*): Reply = rows(s"""{"holders":[${commitIds.map("\"" + _ + "\"").mkString(",")}]}""")
+  def holder(commitId: String): Reply = holders(commitId)
   /** A slot without a header. */
-  val vacant: WireAnswer = holders()
-  /** A 200 without any row. */
-  val empty: WireAnswer = rows()
+  val vacant: Reply = holders()
+  /** A 200 of the server without any row. */
+  val empty: Reply = rows()
   /** A page of the chain: one row of two arrays. */
-  def links(headers: (Long, Long)*): WireAnswer = rows(s"""{"slots":[${headers.map(_._1).mkString(",")}],"prevs":[${headers.map(_._2).mkString(",")}]}""")
-  def refused(constraint: String): WireAnswer = answer(500, Some("469"),
+  def links(headers: (Long, Long)*): Reply = rows(s"""{"slots":[${headers.map(_._1).mkString(",")}],"prevs":[${headers.map(_._2).mkString(",")}]}""")
+  def refused(constraint: String): Reply = answer(500, Some("469"),
     s"Code: 469. DB::Exception: Constraint `$constraint` for table db.control (41af67a0) is violated at row 1. (VIOLATED_CONSTRAINT)")
-  def failed(status: Int, code: Int): WireAnswer = answer(status, Some(code.toString), s"Code: $code. DB::Exception: scripted")
-  def lost: WireAnswer = throw WireLost(WireLost.Reason.Connection)
-  /** A 200 that is not ClickHouse's: what a foreign intermediary answers. */
-  val foreign: WireAnswer = answer(200, None, "<html><body>It works</body></html>")
+  def failed(status: Int, code: Int): Reply = answer(status, Some(code.toString), s"Code: $code. DB::Exception: scripted")
+  def lost: Reply = throw WireLost(WireLost.Reason.Connection)
+  /** A 200 that is not ClickHouse's: what a foreign intermediary answers. No query id. */
+  val foreign: Reply = _ => WireAnswer(200, None, None, None, "<html><body>It works</body></html>".getBytes(StandardCharsets.UTF_8))
+  /** An empty 200 without the server's headers: what an intermediary answers that did not pass the statement on. */
+  val unsent: Reply = _ => WireAnswer(200, None, None, None, Array.emptyByteArray)
+  /** The server's answer to another statement: it names another query id. */
+  def misdirected(reply: Reply): Reply = request => reply(request).copy(queryId = Some("of-another-statement"))
 
   /** One writer over a script, with ids `id-1`, `id-2`, … in the order the writer asks for them and a clock the test
     * moves. */
@@ -95,7 +104,9 @@ object Script {
     var stopping = false
     private var issued = 0
     private val ids = () => { issued += 1; s"id-$issued" }
-    private val client = new ClickHouseClient(script, "db", statements)
+    private var asked = 0
+    /** The statements' query ids, apart from the ids the writer asks for. */
+    private val client = new ClickHouseClient(script, "db", statements, () => { asked += 1; s"query-$asked" })
     private val fault = new FaultLatch
     private val staging = new Staging(client, ids)
     val writer = new Writer(client, statements, limits, pace, ids, staging, fault, () => stopping)
@@ -112,10 +123,7 @@ object Script {
   def outcome[A](answer: CompletableFuture[A]): Either[String, A] = {
     assert(answer.isDone, "the unit ended without an answer")
     try Right(answer.get()) catch {
-      case failed: java.util.concurrent.ExecutionException => failed.getCause match {
-        case failure: ClickHouseFailure => Left(failure.code)
-        case other => throw other
-      }
+      case failed: java.util.concurrent.ExecutionException => Left(Engines.storeCode(failed.getCause).getOrElse(throw failed.getCause))
     }
   }
   val Limits: UnitLimits = UnitLimits.production
