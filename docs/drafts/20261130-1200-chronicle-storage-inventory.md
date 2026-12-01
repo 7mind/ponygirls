@@ -336,15 +336,17 @@ seconds has ended for the next claim). The rows it added to the table say what t
 Slice F8 (2026-12-01) put search behind ports with an in-memory side. `SearchIndex` and `ArchiveIndex` state their
 guarantees; `MemorySearch` (mixed into `DummyArchive`) answers `search`, `facets`, `tags`, `browse` and `sourceSearch`
 over one reading of the archive, from the backend-neutral definitions of 4.12, and evaluates the archive's expression
-language over the rows (`ArchiveRows.holds`) where PostgreSQL generates SQL. `SearchIndexContract` (25 definitions) and
-`ArchiveIndexContract` (27) run on both stores: 33 cases came whole from the PostgreSQL-only suites (`TagSearchTest` 10,
-`ArchiveIndexTest` 15, `ArchiveSearchTest` 6, `ArchivePublishedFormatTest` 2), 19 state the ports' guarantees. Left in
-those suites, each case with its reason: `TagSearchTest` 5, `ArchiveIndexTest` 5, `ArchiveSearchTest` 8,
+language over the rows (`ArchiveRows.holds`) where PostgreSQL generates SQL. `SearchIndexContract` (28 definitions) and
+`ArchiveIndexContract` (29) run on both stores: 34 cases came whole from the PostgreSQL-only suites (`TagSearchTest` 10,
+`ArchiveIndexTest` 15, `ArchiveSearchTest` 7, `ArchivePublishedFormatTest` 2), 23 state the ports' guarantees (the
+counts after the slice's first review, which moved the Historian capsules' case and added the cases of the time rule
+and of the candidate bound). Left in those suites, each case with its reason: `TagSearchTest` 5, `ArchiveIndexTest` 5,
+`ArchiveSearchTest` 7,
 `ArchivePublishedFormatTest` 1; `ArchiveRelevanceTest` (10), `ArchiveApplicationTest` (3), `CursorWebSocketTest` (3),
 `McpSearchGuidanceTest` (6), `McpTagSearchTest` (6) and `IndexingReadPolicyTest` (4) stay whole on PostgreSQL: they
 run through `Application`, `Mcp` or the WebSocket (F5), or assert PostgreSQL's ranking and query language, or arrange
 what the in-memory archive does not model (the rows above); what the ports fix of them is in the two contracts.
-`MemorySearchRulesTest` (3, in memory only) holds the in-memory rules. The rule F1 left open is applied: a contract
+`MemorySearchRulesTest` (4, in memory only) holds the in-memory rules. The rule F1 left open is applied: a contract
 pins a charge only for what the port returns (`MessageContextContract` pins the view and the excerpts; the case of
 PostgreSQL's locator, size and boundary rows is registered by the PostgreSQL leg alone).
 
@@ -699,7 +701,8 @@ equal to the definitions over generated inputs.
 | Archive, the order of a row's tags | `ArchiveRows.tags` | the same case |
 | Tag search | `TagSearchPolicy.matches`, `TagSearchPolicy.order` | `SearchIndexContract` "tag catalog: ..." (10 cases) |
 | Facets | `SearchPolicy.facetOrder` | `SearchIndexContract` "facets list a field's 100 values ..." |
-| Hint values; Activity's text, fields and sort keys | unchanged since F11: `ExpressionHintStore.read`, `ActivityEvaluation` (code point order by UTF-8 bytes) | `ExpressionHintsContract`, `ActivityContract` |
+| Hint values; Activity's text, fields and sort keys | stated since F11 on `ExpressionHintStore.read` and `ActivityIndex`; since the slice's first review the in-memory sides order by `TextOrder.codePoints` (the in-test hint store, `ActivityEvaluation`), where PostgreSQL orders in SQL | `ExpressionHintsContract`, `ActivityContract`; on PostgreSQL also `SearchRulesPostgresTest` (the hint values; Activity's collectors and a job list by a text key) |
+| Search, the times of a filter (`after`, `before` against the published revision's `startedAt`) | `SearchPolicy.microsecond`: what PostgreSQL's cast to `timestamptz` computes, which at half a microsecond is not the decimal rounding (of the 1,000,000 fractions `.dddddd5`, 11,550 are not at the even microsecond), with the cast's reading of a second 60; a bound outside its domain (the year `0000`, a year with a sign, an offset of 16 hours or more) fails the read on both stores | `SearchIndexContract` "a time filter places a start and a bound where SearchPolicy.microsecond does ..."; on PostgreSQL `SearchRulesPostgresTest` (the cast over every half and 240,000 generated texts; the filters through `PostgresSearch`) |
 | The lexical query language, ranking, relevance scores in cursors | backend-defined: `ArchiveRanking` names the rule in a relevance cursor (PostgreSQL's keeps version 3 without a name; any other rule's is version 4 with its name), and each index refuses the other's | `ArchiveIndexContract` "a relevance-ordered page ... names its ranking in a cursor no other order or rule accepts" |
 
 Three rows are fixed in the port and **not enforced in PostgreSQL's SQL**, because enforcing them would change an
@@ -711,6 +714,14 @@ clusters and in clusters the repository's provider creates. To make PostgreSQL o
 `PostgresArchiveIndex.sort`); in a database created with another locale that reorders tags of one fold, moves which
 facet values of a tied count are among the 100, and (for no locale known to order four capitalised ASCII words
 otherwise) nothing for the status. Not changed.
+
+One thing of the time filters the port does **not** fix, because PostgreSQL's answer depends on its plan: a *stored*
+`startedAt` that the cast refuses (an ingest admits every text `java.time.Instant.parse` accepts, so the year `0000`,
+a signed year, an offset of 16 hours or more). Measured through `PostgresSearch` on small tables: the statement that
+casts such a row fails (`StorageFailure` of class `Fault`), and only a statement with a time bound casts one.
+`search` failed for a session of the reader's corpus; `facets` and `tags` failed for a stored revision of any session,
+another owner's unreadable one included, so one such revision fails every reader's time-filtered facets and tag
+catalog. The in-memory index fails `projection` when it compares one in the reader's corpus. Not changed: for the owner.
 
 Outside the search slice the default collation also orders collector reports (`PostgresCollectorProgressStore.status`,
 with a limit of 100), a group's members (`Auth.groups`) and the owners a claim asks in turn (`claimHead` of
