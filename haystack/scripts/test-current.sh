@@ -2,18 +2,35 @@
 # Executable transport suite (tests-current) against an owned disposable
 # PostgreSQL: bootstrap a cluster unless the caller provides an owned one, run,
 # and fail on any failure, error, skip or empty run.
+# HAYSTACK_TEST_STORAGE=clickhouse runs the same suite with servers whose configuration selects ClickHouse, each on a
+# database of its own on a ClickHouse server this run owns (nix/tests/with-owned-clickhouse.py: the caller's, or one
+# started here from CLICKHOUSE_BIN, which the pinned shells set); that lane starts and needs no PostgreSQL. The lane is
+# the caller's choice alone: a lane whose store cannot be had fails.
 set -euo pipefail
 if [[ -n "${POSTGRES_HOME:-}" ]]; then export PATH="$POSTGRES_HOME/bin:$PATH"; fi
 cd "$(dirname "$0")/../.."
 root=$PWD
 : "${HAYSTACK_SERVER_COMMAND:?explicit JVM/native executable command required}"
+storage=${HAYSTACK_TEST_STORAGE-postgresql}
+case "$storage" in
+  postgresql) ;;
+  clickhouse)
+    if [[ -z "${PONYGIRLS_OWNED_CLICKHOUSE_ROOT:-}" ]]; then
+      exec python3 "$root/nix/tests/with-owned-clickhouse.py" bash "$root/haystack/scripts/test-current.sh"
+    fi ;;
+  *) echo 'HAYSTACK_TEST_STORAGE must be postgresql or clickhouse' >&2; exit 2 ;;
+esac
+export HAYSTACK_TEST_STORAGE=$storage
 report="${HAYSTACK_REPORT_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/haystack-current-report.XXXXXX")}"
 if [[ -e "$report" ]]; then
   report_entries="$(ls -A "$report")"
   if [[ -n "$report_entries" ]]; then echo "refusing to overwrite an existing report: $report" >&2; exit 2; fi
 fi
 mkdir -p "$report"
-if [[ -z "${HAYSTACK_TEST_JDBC:-}" ]]; then
+if [[ $storage == clickhouse ]]; then
+  # The fixture's interlock first: it accepts only the server the owner's marker names (and is itself tested here).
+  (cd haystack && node --import ./scripts/register-generated.mjs server/tests-current/clickhouse-lane-interlock.mjs)
+elif [[ -z "${HAYSTACK_TEST_JDBC:-}" ]]; then
   work="$(mktemp -d "${TMPDIR:-/tmp}/haystack-current-pg.XXXXXX")"
   pgport="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
   cleanup(){ pg_ctl -D "$work/pg" -m immediate stop >/dev/null 2>&1 || true; rm -rf "$work"; }
@@ -29,7 +46,7 @@ if [[ -z "${HAYSTACK_TEST_JDBC:-}" ]]; then
   # returns a separate least-privilege runtime identity and is never bypassed.
   if [[ -z "${HAYSTACK_TEST_PROVISION_COMMAND:-}" ]]; then export HAYSTACK_FIXTURE_ADMIN_AUTHORIZED=1; fi
 fi
-[[ "${HAYSTACK_OWNED_TEST_DB:-}" == 1 ]] || { echo 'HAYSTACK_TEST_JDBC must name an owned disposable cluster (HAYSTACK_OWNED_TEST_DB=1)' >&2; exit 2; }
+[[ $storage == clickhouse || "${HAYSTACK_OWNED_TEST_DB:-}" == 1 ]] || { echo 'HAYSTACK_TEST_JDBC must name an owned disposable cluster (HAYSTACK_OWNED_TEST_DB=1)' >&2; exit 2; }
 # Test files run concurrently, each with its own server, database, port and temp
 # directory; HAYSTACK_CURRENT_CONCURRENCY=1 runs them serially. The cap keeps
 # simultaneous servers (and their database connections) bounded: the 65 s
