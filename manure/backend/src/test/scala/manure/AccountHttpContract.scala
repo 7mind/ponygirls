@@ -428,9 +428,11 @@ abstract class AccountHttpContract(postgres: Boolean) extends FunSuite:
       profile <- count(on,onTransactions,withCookie(request(Method.GET,Root + "/profile"),onCookie))
       profileNotASecret <- count(on,onTransactions,withCookie(request(Method.GET,Root + "/profile"),"manure-dev=not-a-secret"))
       _ <- IO {
+        // A declared sign-in takes two: the transaction that ends for want of its password's verification, which is made
+        // between them with no transaction open, and the one that decides and commits.
         assertEquals(Vector(signIn,issue,revoke,bearerIssue,indexing,indexingNotASecret,policyOff,logout),
-          Vector((200,1),(200,2),(200,2),(401,1),(200,2),(401,1),(404,1),(200,2)))
-        assertEquals(Vector(onDeclared,policy,profile,profileNotASecret),Vector((200,1),(200,0),(200,2),(401,1)))
+          Vector((200,2),(200,2),(200,2),(401,1),(200,2),(401,1),(404,1),(200,2)))
+        assertEquals(Vector(onDeclared,policy,profile,profileNotASecret),Vector((200,2),(200,0),(200,2),(401,1)))
       }
     yield ()
   }}
@@ -1029,8 +1031,12 @@ final class AccountHttpPostgresSuite extends AccountHttpContract(true):
         profile <- count(on,withCookie(request(Method.GET,Root + "/profile"),onCookie))
         onRead <- count(on,withCookie(request(Method.GET,Root),onCookie))
         _ <- IO {
+          // A declared sign-in sends the statements of its two transactions. The one that ends for want of its password's
+          // verification sends 4 (the reset of its connection, the metadata lock, the reads of the fingerprints and of the
+          // imperative users) and is rolled back; the one that commits sends those and the owner lock, the read of the
+          // owner's fingerprint and the session's INSERT.
           assertEquals((Vector(declaredLogin,read,issue,revoke,whoamiBearer,whoamiCookie,indexing,indexingSet,logout),Vector(onDeclaredLogin,profile,onRead)),
-            (Vector((200,7),(200,7),(200,17),(200,20),(200,10),(200,12),(200,13),(200,17),(200,20)),Vector((200,7),(200,12),(200,7))))
+            (Vector((200,11),(200,7),(200,17),(200,20),(200,10),(200,12),(200,13),(200,17),(200,20)),Vector((200,11),(200,12),(200,7))))
         }
       yield ()
     }}
