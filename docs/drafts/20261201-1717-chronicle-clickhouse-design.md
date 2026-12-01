@@ -810,8 +810,8 @@ order `[D 6.1]`.
 
 The tables' statements are repeatable and cost milliseconds each when the tables exist. The first unit of a
 process checks the chain of headers from the floor: 1.0 s for a million headers
-`[R shared/clickhouse-runtime/README.md:189]`, so 0.6 s for the ten minutes above a floor at 1 000 blocks a second,
-and nothing that grows with the archive once collection runs. The first phase's unit reads `ch.jobq` (18 ms for
+`[R shared/clickhouse-runtime/README.md:189]`. Once collection runs, what is above the floor is ten minutes of
+blocks, 18 000 headers at 30 blocks a second, and nothing that grows with the archive. The first phase's unit reads `ch.jobq` (18 ms for
 2 000 unfinished jobs), the users, tokens and sessions.
 
 ## 6. Experiments
@@ -831,3 +831,113 @@ at its parts. `lab.py` holds the engine's statements and settings and the two de
 
 Two things in the scripts are not what is designed: experiment 02 runs the members' work again after a refusal by
 `lease` (4.5), and experiment 01 stages inside the measured time (the table of 4.3 subtracts it).
+
+## 7. A slice plan for Chronicle's step 2
+
+Sizes as in the inventory (S up to two days, M about a week, L more); they are estimates without a spike. Every
+slice ends with `scripts/verify` of what it touches and is reviewed as the earlier ones were.
+
+**Engine extensions** (`shared/clickhouse-runtime`; each with cases in `FaultSuite` and `RandomisedSuite` and its
+row in the README's "Settings it relies on"):
+
+| # | Slice | What it builds | Fault tests of its own | Size | After |
+|---|---|---|---|---|---|
+| X4 | A scope inside a unit | `view.attempt(work)`: the puts and deletes made inside are dropped when `work` throws, kept when it returns; stages recorded inside are abandoned with it | a unit with a dropped scope commits exactly the rest; read-your-writes across a dropped scope | S | — |
+| X2 | Reads in one statement | `view.getAll(keys, ranges)` (4.4); a time bound for one statement of an adapter (the admitted reads' 5 s) | held equal to `get` and `range`, with a unit's own rows, at heads of a randomised log; the bound refuses as `unit-too-long` does | S to M | — |
+| X1 | Collection | the floor row and the chain check from it; the two deletes in order and the headers (3.3); staged tables declared with what names their stages; stage ids that begin with the server's clock, `record` refusing an old stage; the horizon recorded and checked against the configuration; `ALTER DELETE` in the provider's grants and its sandbox check (`nix/clickhouse`) | experiment 03c as a suite (readers and writers beside passes; the one-statement form as the mutation that must fail); kills at each step (03b); two passes at once; a stage recorded while a pass runs; an engine without the floor rule refused by the layout version; tokens after a pass | L | X2 (key ranges); Q-C3 |
+| X3 | Group commit | declared reads at submission; groups (4.5); a member's outcome; the block's `valid_until`; the margin for a lease; the bound on a group's work time; the retrieval, account and Haystack adapters unchanged (a unit that declares nothing still works) | every case of `FaultSuite` with a group in place of a unit (answer lost, repeat refused, void header, used-up token, restart exit, the held attempt); a member that throws; a refusal by `lease` with members that did and did not read the leaving member's puts; a second engine; `RandomisedSuite` with groups and the audit of experiment 02 (one version of a key in a slot) | L | X4, X2 |
+
+X1 and X3 can run side by side after X2; both change how a unit opens (`Units.scala`), so the second to deliver
+merges the first in. The adapters below do not wait for X1 or X3: they are correct on the engine as it is and are
+written against a small helper of their own ("the claim's authority at this view") that X2 and X3 then turn into
+one statement and a declaration.
+
+**Port changes for a second store** (as S2-P and S2-PB did; PostgreSQL's statements unchanged, shown by a trace):
+
+| # | Slice | What it changes | Size | Needs |
+|---|---|---|---|---|
+| S2-PC1 | Chronicle's ports that exist | C1 to C8 of 2.6 in `JobClaims`, `SessionArchive`, `IndexCheckpoints`, `StorageMaintenance`, `ArchiveLifecycle`; `chronicle.StorageFailure` unified with `ponygirls.storage.StorageFailure` (the classes `conflict-with-writer` and `unit-too-large`, a bound on a unit's duration), and what the `Worker` and `Http` do for each: a refused unit of a claimed job made again at once within the attempt, as the shared worker does `[D 6.2]`; an idle poll allowed to be a read | M | nothing open |
+| S2-PC2 | The ports of F5, F6, F8 | the same for `Credentials` and `OwnerMutations` (the sign-in's verification outside its unit, Q-C5; a purge in two steps, C7), `UploadStore` and `RawStore`, `SearchIndex` and `ArchiveIndex` (the lexical rule's name in cursors; "exact" for the semantic leg) | M | F5, F6, F8 merged |
+
+**The storage** (`chronicle.storage.clickhouse`: one object over one engine that implements every port, as the
+in-memory archive does; the shared account adapter in the same units). Each slice adds the ClickHouse leg to the
+contract suites named, which then run on three stores; the legs take their server from
+`with-owned-clickhouse.py` and fail without it.
+
+| # | Slice | Ports | Contract suites that verify it | Size | Needs |
+|---|---|---|---|---|---|
+| A0 | Skeleton | tables and kinds, the codec of rows, `ArchiveLifecycle` (its first phase without sessions and tokens), `AccessEpochs`, the three-store fixture | `ArchiveLifecycleContract`, `AccessEpochsContract` (their cases that need no account plane) | M | S2-PC1 |
+| A1 | Ingest and session reads | `ingest` with the staged content, `SessionReads` but the chunks, `ReadBudget` with stored costs, `ClaimedMessages` | `SessionReadsContract`, `SessionReadsBoundaryContract`, the read budget's suites, the ingest cases of `ArchiveContract` | L | A0 |
+| A2 | Jobs | `JobClaims` in both orders, `renew`, `progress`, `defer`, `IndexCheckpoints`, the failure records and holds | the claim-order contracts of F7, the two contracts of `IndexCheckpoints`, the hold and back-off contracts of F3, `ActivityClaimOrderContract` | L | A1 |
+| A3 | Publication | `publishProblems`, `publicationParent`, `retire`, the passages and chunks of `SessionReads`, `sweepStaged` and `retire` of `StorageMaintenance` | the worker contracts under an incremental configuration, the store-neutral cases of `WindowReuseTest`, the staged and retirement cases of `StorageMaintenanceContract` (F9) | L | A2 |
+| A4a | Find, context, hints, Activity | `MessageSearchReader`, `ContextReader`, `ExpressionHintStore`, `ActivityIndex`, `CollectorProgressStore` | their contracts, `ActivityContract` | M | A2; beside A3 |
+| A4b | Search | `SearchIndex`, `ArchiveIndex` | the contracts F8 adds | L | A3, F8, S2-PC2 |
+| A5 | Accounts and owner mutations | `Credentials`, `OwnerMutations` (purge, retry, rebuild, profile switch), `RunAuthorization`, the rest of `ArchiveLifecycle` | the contracts F5 adds, `RunAuthorizationContract`, the session cases of `AccessEpochsContract` | L | F5, X4, A3, S2-PC2 |
+| A6 | Uploads and raw | `UploadStore`, `RawStore`, `sweepUploads`, `deletePurged` | the contracts F6 adds (`UploadProtocolTest`, `RawStreamTest` as contracts), the upload cases of `StorageMaintenanceContract` | M | F6, A1, A5 |
+| A7 | Selection | the configuration that selects the store, the wiring with `engine.faulted` and the start's wait, the verify set, the native image; then the restart, upload-bounds and indexing-recovery acceptances on ClickHouse, and the measurements of 9 against the bounds | the acceptances | M | F10, all above, X1 and X3 |
+
+What can run in parallel: X4, X2, S2-PC1 and A0 at once; then X1, X3 and A1; A3 and A4a; A4b, A5 and A6 as F8,
+F5 and F6 land. What each needs of step 1's open slices: F5 for A5 and for the account sentences of S2-PC2; F6 for
+A6; F8 for A4b; F10 for A7 only. The migration tool (step 4) is after A7 and not planned here.
+
+## 8. Questions only the owner can answer
+
+| # | Question | Options and what each costs | Recommendation |
+|---|---|---|---|
+| Q-C1 | The write load at the account plane's default size (4.2: ρ 1.3 to 1.8 at 100 users on the engine as built) | (a) build X2 and X3 before Chronicle selects ClickHouse: two engine slices, one of them large, and the faults of a group to test. (b) Select ClickHouse for small deployments first (ρ 0.08 at 3 users, 0.54 at 30) and build X3 when a deployment nears it. (c) Change the product: a collector reports when a phase or a counter changed, not four times a cycle; it removes the largest term and changes the dashboard's freshness of an idle collector | (a). Q271's "if measurements of the other services call for it" is met: Chronicle's do. X3 also gives Blabber's pulls what S2-PB2 builds by hand |
+| Q-C2 | More than one process that writes | (a) one: `serve-standby` does not write (it forwards, or serves reads), `migrate` and `reseed-claim-order` beside `serve` are allowed and cost it a few units or groups. (b) The stand-by writes: correct; each side's commits fail the other's open groups, a share that grows with the load. (c) Validation of read sets `[D 5.4]`: another engine slice | (a). Whether a stand-by is deployed beside `serve` at all was not read (inventory 8.3) |
+| Q-C3 | The collector's privilege (3.5) | (a) `ALTER DELETE` on its own database for the service's user: one grant; the user can then delete its own rows by a statement. (b) A second user for each key, for the pass only: a second credential and connection, the serving user as it is. (c) No collection by the service: the log and every list grow without bound | (a) |
+| Q-C4 | What may be collected later (3.6) | A purged source is unreadable at once. Its bytes: (a) with the next pass over the staged tables, daily: up to a day and ten minutes on disk. (b) A pass after each purge: a rewrite of every part that holds a row of the source, 4 to 5 s a GiB. (c) hourly | (a), with (b) as an operator's command |
+| Q-C5 | Chronicle's own sign-in verifies the password inside its transaction (`Auth.scala:153-163`) | (a) verify outside, compare the stored material inside, as Q266 decided for the shared port: PostgreSQL's statement order changes for this path. (b) keep it: on ClickHouse a sign-in holds the queue, and with groups every member, for one derivation | (a), in F5 or right after it |
+| Q-C6 | The semantic leg at Chronicle's size (5.3) | (a) the exact scan with vectors ordered by owner: 40 to 200 ms for an owner of a few thousand to 20 000 pieces, about 0.5 s at 50 000, seconds for a reader whose groups reach all owners of a large archive. (b) the vector index with post-filtering for wide scopes, its answer taken only when the window is full `[D 2.6]`: not built, and it brings back the refusal that `StorageMaintenance` describes for PostgreSQL. (c) a bound on the vectors a scope may hold, and `unavailable` beyond | (a); measure on real vectors and scopes before production |
+| Q-C7 | A source's owner | The vectors and pieces are ordered by owner. If a source can change its owner (the security epoch's list names it, `AccessEpochs.scala:23-24`; no operation that does it was found), its rows must be staged again under the new owner | Say that a source never changes its owner, or accept the copy |
+
+## 9. Not verified
+
+- **No line of Scala was written or run.** The mapping of section 2 is a design read against the ports' texts; no
+  contract suite ran against it. The row kinds and their keys will change where an adapter slice finds a read the
+  design did not foresee.
+- **The census of 4.1** is a helper's reading of the PostgreSQL adapters; 22 of its citations were checked, not its
+  counts. The workload of 4.2 rests on three assumed parameters; no production figure was seen, and
+  `scripts/restart-acceptance.py`, `chronicle/scripts/upload-bounds.py` and `chronicle/tests` were not read beyond
+  their names. The statement traces under `.local/storage-ports/evidence/` were not used.
+- **Experiment 01's units are shapes**, not adapters: the rows read and written follow 2.2, the bodies are
+  placeholders. The queue time of an upload's `open`, of a publication's start and switch, of a purge and of a
+  rebuild over thousands of heads was not measured; nor any unit near the 60 s or the block's bound (C6, C7).
+- **Group commit**: one Python thread as the committer, on one host, 6 s a cell. Not built or measured: the rule for
+  a refusal by `lease` without running work again; the margin for a lease; the time bound of a group; a used-up
+  token and a void header under a group (the kills did not reach them); two processes with groups over time; the
+  saturation rate of Chronicle's own mix; the engine's Scala implementation.
+- **Collection**: the pass was run by hand-written statements on a log of a million versions. Not tried: the floor
+  row and a writer that idled past the horizon; stage ids with the clock and the refusal of an old stage; a staged
+  table of tens of GiB; the vectors' table; a pass beside merges over hours; whether the server's removal of a part
+  left empty frees its tokens; a mutation's rewrite of a large part beside the fsynced inserts of commits; disk
+  space during a rewrite. That a running statement sees each part before or after its rewrite is observed over 789
+  reads, not proved.
+- **Sizes**: one part a table, from the page cache, one query at a time; generated text of eleven characters and
+  random vectors. Not measured: real text and real embeddings; the hybrid query; cold reads; several searches at
+  once; a table of many parts; the fragments' table itself (the messages' folds stood in for it); tags, facets,
+  hints, browse and Activity; a raw file above 64 MiB; the trigram index on real text.
+- **The lexical rule** was not compared with what PostgreSQL finds; under Q254 it need not agree, and the relevance
+  evaluations of `AGENTS.md` would have to say whether it is good enough.
+- **The lineage on rows** (2.4, point 5) was designed from `GenerationRows`' comment and the census; `PassageStorage`
+  was not read by the author.
+- **Power loss**, a replicated cluster and a managed service, as in the engine's design.
+
+## 10. Amendments proposed to other documents
+
+Not made: this task changes only its own files.
+
+- *The engine's design, 5.8.* Replace "by lightweight `DELETE` … or by `ALTER … DELETE` in bulk" by the pass of 3.3:
+  the floor is recorded by a unit before headers go; superseded versions first and tombstones that are alone
+  afterwards (3.2, with the reason); `ALTER DELETE` with the rule as a subquery; staged tables by declared names
+  and stage ids that carry the clock.
+- *The engine's design, 5.2.* I1 and I6 as 4.5 words them, when X3 is built.
+- *The engine's design, 5.9 and 9.* The figures of 4.3 for Chronicle's units; Q11 (renewals) answered by 4.6.
+- *The engine's design, 6.* P15 and P21 are C1 and C2 here; C3 to C8 are new rows for Chronicle.
+- *The engine's design, 10.* "That one server runs on a data directory at a time (not examined)": the server refuses
+  to start on a locked directory `[O 03 E]`. Add: a slot's token after merges, deletes and mutations `[O 03 C]`.
+- *The engine's README, "What is not built".* X1 to X4 with their numbers.
+- *The inventory, 7.1, 7.3, 7.4.* The sentences of C1 and C2.
+- *The plan.* The slices of section 7; "Before production use of ClickHouse": collection is designed here, and
+  group commit joins the list for Chronicle.
