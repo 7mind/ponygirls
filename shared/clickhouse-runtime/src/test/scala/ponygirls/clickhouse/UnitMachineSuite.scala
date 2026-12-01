@@ -573,4 +573,139 @@ final class UnitMachineSuite extends munit.FunSuite {
     intercept[IllegalArgumentException](config.copy(units = config.units.copy(bytes = UnitLimits.MaxBytes + 1)).validate())
     intercept[IllegalArgumentException](config.copy(units = config.units.copy(duration = 1500.millis)).validate())
   }
+
+  // A scope inside a unit (WriteView.attempt), against scripted answers: what the unit sends is stated statement by
+  // statement, and compared with what the same unit sends without the scope.
+
+  private final class Refusal extends RuntimeException("refused by the operation")
+  private def sentBy(bench: Bench): List[(List[(String, String)], String)] = bench.script.requests.map(request => (request.query, new String(request.body, java.nio.charset.StandardCharsets.UTF_8)))
+  private def written(commit: Sent.Commit): Vector[(String, Int, String)] =
+    commit.rows.tail.map(line => (line.hcursor.get[String]("key").toOption.get, line.hcursor.get[Int]("deleted").toOption.get, line.hcursor.get[String]("body").toOption.get))
+
+  test("a unit with a dropped scope sends, statement by statement and byte for byte, what the same unit sends without the scope") {
+    def unit(scoped: Boolean): (Bench, Either[String, (Option[String], Option[String], Option[Row], Option[Row], Vector[String])]) = {
+      val b = bench()
+      begin(b, 0).step { case Sent.Point("item", "d") => empty }.step { case Sent.Other(_) => rows() }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+      b -> b.unit { unit =>
+        unit.relyOnLease(Stamp0 + 9000)
+        unit.put(row("item", "a", "1"))
+        unit.put(row("item", "b", "1"))
+        unit.delete("item", "c")
+        if (scoped) {
+          val thrown = intercept[Refusal](unit.attempt {
+            // Every key the unit wrote is written again, in another order, and a new one beside them.
+            unit.put(row("item", "c", "dropped"))
+            unit.delete("item", "b")
+            unit.put(row("item", "a", "dropped"))
+            unit.put(row("item", "d", "dropped"))
+            unit.relyOnLease(Stamp0 + 1000)
+            assertEquals((unit.get("item", "a").map(_.body), unit.get("item", "b"), unit.get("item", "c").map(_.body), unit.get("item", "d").map(_.body)),
+              (Some("dropped"), None, Some("dropped"), Some("dropped")), "inside the scope the unit reads the scope's writes")
+            throw new Refusal
+          })
+          assertEquals(thrown.getMessage, "refused by the operation")
+        }
+        unit.put(row("item", "e", "1"))
+        (unit.get("item", "a").map(_.body), unit.get("item", "b").map(_.body), unit.get("item", "c"), unit.get("item", "d"), unit.range(KeyRange("item", "", None, 10, reverse = false)).map(_.key))
+      }
+    }
+    val (plain, without) = unit(scoped = false)
+    val (scoped, withScope) = unit(scoped = true)
+    assertEquals(without, Right((Some("1"), Some("1"), None, None, Vector.empty)))
+    assertEquals(withScope, without)
+    List(plain, scoped).foreach(ended)
+    assertEquals(sentBy(scoped), sentBy(plain))
+    assertEquals(written(scoped.script.commits.head), Vector(("a", 0, "1"), ("b", 0, "1"), ("c", 1, ""), ("e", 0, "1")))
+    assertEquals(field(scoped.script.commits.head, "valid_until"), Json.fromString("1700000009.000"), "a lease only the dropped scope relied on is not the unit's")
+  }
+
+  test("a scope that returns is kept: its writes are the unit's, in the order of each key's last write, with the lease it relied on") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit { unit =>
+      unit.put(row("item", "a", "1"))
+      unit.put(row("item", "b", "1"))
+      val result = unit.attempt {
+        unit.put(row("item", "a", "kept"))
+        unit.delete("item", "c")
+        unit.relyOnLease(Stamp0 + 1000)
+        "of the scope"
+      }
+      unit.put(row("item", "d", "1"))
+      (result, unit.get("item", "a").map(_.body), unit.get("item", "c"))
+    }, Right(("of the scope", Some("kept"), None)))
+    ended(b)
+    assertEquals(written(b.script.commits.head), Vector(("b", 0, "1"), ("a", 0, "kept"), ("c", 1, ""), ("d", 0, "1")))
+    assertEquals(field(b.script.commits.head, "valid_until"), Json.fromString("1700000001.000"))
+  }
+
+  test("scopes nest: one dropped inside one that is kept leaves the outer writes, and one kept inside one that is dropped goes with it") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit { unit =>
+      unit.put(row("item", "a", "unit"))
+      unit.attempt {
+        unit.put(row("item", "b", "outer, kept"))
+        intercept[Refusal](unit.attempt { unit.put(row("item", "a", "inner, dropped")); unit.put(row("item", "c", "inner, dropped")); unit.delete("item", "b"); throw new Refusal })
+        assertEquals((unit.get("item", "a").map(_.body), unit.get("item", "b").map(_.body)), (Some("unit"), Some("outer, kept")))
+        unit.put(row("item", "d", "outer, kept"))
+      }
+      intercept[Refusal](unit.attempt {
+        unit.attempt { unit.put(row("item", "e", "inner, kept inside a dropped one")); unit.delete("item", "a") }
+        assertEquals((unit.get("item", "e").map(_.body), unit.get("item", "a")), (Some("inner, kept inside a dropped one"), None))
+        throw new Refusal
+      })
+      unit.get("item", "a").map(_.body)
+    }, Right(Some("unit")))
+    ended(b)
+    assertEquals(written(b.script.commits.head), Vector(("a", 0, "unit"), ("b", 0, "outer, kept"), ("d", 0, "outer, kept")))
+  }
+
+  test("a unit whose every write was in a dropped scope commits nothing and takes no slot; what the scope threw is passed on as it is") {
+    val b = bench()
+    begin(b, 0)
+    val failure = new Refusal
+    assertEquals(b.unit { unit =>
+      val thrown = intercept[Refusal](unit.attempt { unit.put(row("item", "a", "dropped")); unit.delete("item", "b"); throw failure })
+      thrown eq failure
+    }, Right(true))
+    ended(b)
+    assertEquals(b.script.commits, Nil)
+    // A scope that is left otherwise than by an exception of the operation, here by a jump out of it, did not return:
+    // it is dropped as well.
+    b.script.step { case Sent.Open => opened(0, Stamp0) }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit { unit =>
+      unit.put(row("item", "a", "of the unit"))
+      val left = scala.util.boundary[String] { unit.attempt { unit.put(row("item", "a", "dropped")); scala.util.boundary.break("jumped out") }; "returned" }
+      left -> unit.get("item", "a").map(_.body)
+    }, Right("jumped out" -> Some("of the unit")))
+    ended(b)
+    assertEquals(written(b.script.commits.head), Vector(("a", 0, "of the unit")))
+  }
+
+  test("a stage recorded inside a dropped scope is abandoned with it: it takes no rows and no unit records it again; one recorded inside a kept scope is recorded") {
+    val chunks = StagedTable("head_chunks", List(StagedColumn.Text("body")))
+    def chunk(ordinal: Int): StagedRow = StagedRow(ordinal, List(StagedValue.Text("b")))
+    val b = bench()
+    begin(b, 0).step { case Sent.Other(_) => done }.step { case Sent.Other(_) => done }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-4") }
+    var dropped = Option.empty[Stage]
+    assertEquals(b.unit { unit =>
+      val (first, second) = (unit.staging.open(chunks, "ns", "source"), unit.staging.open(chunks, "ns", "source"))
+      first.insert(List(chunk(0)))
+      second.insert(List(chunk(0)))
+      dropped = Some(first)
+      intercept[Refusal](unit.attempt { unit.put(row("head", "source", unit.record(first))); throw new Refusal })
+      intercept[IllegalArgumentException](unit.record(first))
+      intercept[IllegalArgumentException](first.insert(List(chunk(1))))
+      unit.attempt(unit.put(row("head", "source", unit.record(second))))
+      intercept[IllegalArgumentException](unit.record(second))
+      (first.rows, unit.get("head", "source").map(_.body) == Some(second.id))
+    }, Right((1L, true)))
+    ended(b)
+    assertEquals(written(b.script.commits.head).map(_._1), Vector("source"))
+    // No later unit records the abandoned stage either.
+    b.script.step { case Sent.Open => opened(1, Stamp0) }
+    assertEquals(b.unit { unit => intercept[IllegalArgumentException](unit.record(dropped.get)); unit.head }, Right(1L))
+    ended(b)
+  }
 }

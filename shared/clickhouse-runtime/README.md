@@ -24,6 +24,7 @@ view.staged(table, namespace, source, stage, from, limit): Vector[StagedRow]
 view.select(SnapshotQuery(text, tables: List[SnapshotTable(name, kind, prefix)], parameters))(decode: Record => A): Vector[A]
 view.put(Row(kind, key, body, Columns(s1, s2, n1, n2, t1, a1, a2))); view.delete(kind, key)
 view.relyOnLease(until); view.record(stage): String; view.staging.open(table, namespace, source): Stage
+view.attempt(work: => A): A                                        // a scope inside a writing unit: dropped unless work returns
 stage.insert(rows: Seq[StagedRow]); stage.rows; stage.id
 StagedTable(name, columns: List[StagedColumn])                     // Text, SearchableText, Vector(dimension)
 ClickHouseWait.await(endpoint, bound, report: String => Unit): Unit // a start's bounded wait for the server
@@ -52,6 +53,14 @@ In the design's terms; the Scaladoc of each type says the same at the place of u
   its opening read is not older than the bound (60 s), and no lease it relied on has ended.
 - **Staged rows** [5.7] are visible only through a committed unit that recorded their stage; a stage is recorded by at
   most one unit and only if every `INSERT` under it was acknowledged (I5).
+- **A scope inside a unit** (`view.attempt(work)`; X4 of the Chronicle design's section 7) is for an operation that
+  tries a mutation and answers a refusal without failing its unit. `work` runs once, at the call. When it returns,
+  what it wrote is the unit's like any other write. When it does not return (whatever it throws, which is passed on),
+  the unit is as it was when the scope began: its puts and deletes with their versions and their order, and the
+  earliest lease it relies on. Inside the scope a read sees the unit's writes and the scope's own. A unit with a
+  dropped scope reads, and sends in its one block, what the same unit sends without the scope, byte for byte, and the
+  scope's writes do not count for the unit's bounds. Scopes nest. A scope is no unit: nothing is committed when it
+  ends, and a read that failed inside it fails the unit, kept or dropped.
 
 What it does not guarantee: nothing waits between processes (the later commit is refused); a unit can fail although its
 `work` succeeded; after `outcome-unknown` the caller does not learn the outcome from that call.
@@ -97,6 +106,16 @@ code its store gives (`RetrievalStore.failureCode`, `StartFailure`); they never 
 - A port's `failureCode`, and a service's `StartFailure.Known`, name `ClickHouseFailure.code` and `RuntimeFailure.code`
   beside the classes' codes, as `PostgresRetrieval.units` names its own kinds. Without that the engine's own failures
   are logged as `internal`.
+
+### What a dropped scope leaves
+
+Nothing in `control`. In the staged tables, every row that was inserted inside the scope: a staged `INSERT` is sent
+when it is made and is not taken back. A stage that the scope recorded is abandoned with it: it takes no more rows and
+no unit records it again, the same unit included. The put that would have named the stage is dropped with the scope,
+so no row of any state names it, and no reader that keeps I5 (stage ids are taken from rows of the state) reads its
+rows; `view.staged` and an adapter's statement would read them for a caller that passed the id all the same, as they
+read the rows of any stage nothing names. They stay in the table until collection removes the rows of stages that
+nothing names [5.8], which is not built. A stage that the scope opened and did not record is open as before.
 
 ## A start's wait for the server
 
@@ -384,7 +403,15 @@ commit, reads with and without rows and a refused unit under the two settings of
 leaves to the profile (progress headers, `http_wait_end_of_query`): each answer is read as the server's.
 `run_query_in_background` is not among them (no session can set it; experiment 21 sets it in a user's profile).
 `RandomisedSuite` is experiment 11 of the design: two writers that share only the table, a reader, five kills; bounded
-by counts of committed units and of kills.
+by counts of committed units and of kills. In one unit of three a writer first makes a transfer inside a scope that is
+dropped, and half of the transfers are made inside a scope that is kept: the audit finds no row and no delete of a
+dropped scope in the log.
+
+A scope inside a unit: `UnitMachineSuite` holds the statements of a unit with a dropped scope equal, byte for byte, to
+those of the same unit without it, and the order of a kept scope's rows; `EngineSuite` the rows the log holds
+afterwards, the unit's reads before, inside and after a kept and a dropped scope, the bounds and the lease;
+`StagedSuite` what a dropped scope leaves in a staged table; `FaultSuite` a commit in doubt, a lost answer and a lost
+slot of a unit with a dropped scope.
 
 The runner keeps the log of every local run, failed ones too, under `shared/clickhouse-runtime/target/validation-runs/`.
 One failed run there is of a case's first arrangement and not of the engine: `20261130T212256Z.okPHuu`, `FaultSuite`
@@ -419,8 +446,8 @@ For the adapter slices:
 - A lease is an instant of the server's clock in milliseconds, compared with `view.stamp` and passed to
   `relyOnLease`; `lease-ended` is the retrieval port's `stale-claim`.
 - Which failure an adapter passes on and which it turns into its port's own: "What an adapter does with them".
-- A `Stage` is recorded by one unit, whatever becomes of that unit: after a failed unit the rows are staged again under
-  a new stage.
+- A `Stage` is recorded by one unit, whatever becomes of that unit, and of the scope of the unit that recorded it:
+  after a failed unit, and after a dropped scope, the rows are staged again under a new stage.
 - `OwnedServer`, `TestDatabase`, `FaultProxy` and `Script` are test sources of this module: an adapter's module needs a
   test-to-test dependency on it to use them.
 - The check `clickhouse-runtime-jvm` is a member of `verify-haystack` (Haystack's ClickHouse storage is built on the
