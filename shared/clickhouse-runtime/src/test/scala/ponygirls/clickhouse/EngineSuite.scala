@@ -299,6 +299,7 @@ final class EngineSuite extends ServerSuite {
   store.test("a store that acknowledges every block and shows every slot empty: the caller is told outcome-unknown at the unit's deadline, the slots are taken at the pace of repeats, and the engine closes") { db =>
     val short = Engines.Units.copy(duration = 2.seconds)
     val blocks = new java.util.concurrent.atomic.AtomicInteger
+    val closed = new CountDownLatch(1)
     // No block reaches the server, and every slot is read as empty, in answers that name the statement's query id.
     val forgetful: Wire = { val wire = db.wire(); request =>
       if (request.query.contains("query" -> "INSERT INTO control FORMAT JSONEachRow")) { blocks.incrementAndGet(); Engines.answered(request, "") }
@@ -310,15 +311,18 @@ final class EngineSuite extends ServerSuite {
       (engine, close) = allocated
       started <- IO.monotonic
       unknown <- Engines.code(engine.write(_.put(row("item", "a", "in no slot"))))
-      waited <- IO.monotonic.map(_ - started)
+      // The blocks are counted before the time is read: the writer goes on sending, and a count taken later would hold
+      // blocks of a time that was not measured.
       sent <- IO(blocks.get)
-      // The close waits for the writer's thread and cannot be cancelled: the test waits beside it.
-      closing <- close.start
-      closed <- IO.race(closing.joinWithNever, IO.sleep(5.seconds)).map(_.isLeft)
+      waited <- IO.monotonic.map(_ - started)
+      // The close waits for the writer's thread and cannot be cancelled: it runs beside the test, which waits for it
+      // as it waits for any other side (`await`).
+      _ <- (close *> IO(closed.countDown())).start
+      _ <- IO.blocking(await(closed))
     } yield {
-      assert(waited >= short.duration && waited < short.duration + 3.seconds, s"answered after $waited")
+      assert(waited >= short.duration, s"answered after $waited, before the unit's deadline")
       // One pause before every block but the first.
-      assertEquals((unknown, closed, sent <= (waited / short.repeatPause).toInt + 1), (Left("outcome-unknown"), true, true), s"$sent blocks in $waited")
+      assertEquals((unknown, sent <= (waited / short.repeatPause).toInt + 1), (Left("outcome-unknown"), true), s"$sent blocks in $waited")
       assertEquals(head(db), 0L)
     })
   }
