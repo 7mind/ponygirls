@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BORDER_ORDER } from "@ponygirls/pi-ui";
+import { Supervisor } from "../src/supervisor.ts";
 
 type Submission = { message: unknown; options: Parameters<ExtensionAPI["enqueueMessage"]>[1] };
 type ToolExecute = (id: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: unknown) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
@@ -72,6 +73,39 @@ test("the /agents command says what it is for, in at most 60 characters and with
     assert.deepEqual([...commands], [["agents", "Subagents: tree, transcripts, messages, controls"]]);
     assert.ok(commands.get("agents")!.length <= 60);
   } finally { rmSync(agentDir, { recursive: true, force: true }); }
+});
+
+test("root model exemption follows model selection without another governing tool call", async (t) => {
+  const agentDir = mkdtempSync(join(tmpdir(), "subagents-root-model-"));
+  const supervisors: Supervisor[] = [];
+  const list = Supervisor.prototype.listWithCapacity;
+  t.mock.method(Supervisor.prototype, "listWithCapacity", function (this: Supervisor, ...args: Parameters<Supervisor["listWithCapacity"]>) {
+    supervisors.push(this);
+    return list.apply(this, args);
+  });
+  const { tools, handlers, ctx } = await loadExtension(agentDir);
+  const context = ctx as { model: { provider: string; id: string }; modelRegistry: { getAvailable: () => { provider: string; id: string }[] } };
+  const older = { provider: "openai-codex", id: "gpt-6.1-sol" };
+  const latest = { ...older, id: "gpt-6.2-sol" };
+  context.model = older;
+  context.modelRegistry.getAvailable = () => [older, latest];
+  try {
+    await handlers.get("session_start")!({}, ctx);
+    await tools.get("list_agents")!("bind-root-model", {}, undefined, undefined, ctx);
+    assert.equal(supervisors.length, 1);
+    const supervisor = supervisors[0]!;
+    assert.doesNotThrow(() => supervisor.assertLatestModel(older));
+    context.model = latest;
+    const select = handlers.get("model_select");
+    if (select) await select({ model: latest, previousModel: older, source: "set" }, ctx);
+    assert.throws(() => supervisor.assertLatestModel(older), /POLICY_DENIED.*older generation/);
+    context.model = older;
+    await handlers.get("session_start")!({ reason: "reload" }, ctx);
+    assert.doesNotThrow(() => supervisor.assertLatestModel(older));
+  } finally {
+    await handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
+    rmSync(agentDir, { recursive: true, force: true });
+  }
 });
 
 type BadgeWidget = { render(width: number): string[]; renderCompact(width: number): string; handleMouse(event: { type: string; button: string }): { handled: boolean } | undefined };
