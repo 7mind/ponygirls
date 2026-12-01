@@ -458,7 +458,12 @@ Recorded, not built (fix 1):
   hash), replacing the second factor's secret (`POST /profile/totp`: the current
   password's check), setting the administrator flag (`POST /admin/users/{username}/admin`)
   and issuing a reset (`POST /admin/users/{username}/reset`), both a fresh proof of the
-  actor's password. Not decided.
+  actor's password. Since Q266 they are made between units of work, so N concurrent
+  `POST /profile/password` of one session all pass their first unit and derive at once;
+  before, the owner's lock ran them one at a time. The row's failure counter stops none
+  of them: it is counted in the deciding units, after the derivations. A declared
+  administrator's proofs stay bounded by the proof window, whose slot is taken before
+  the first unit. Not decided, not built.
 - A window is identified by its start instant, so a slot is given back to another window
   of the same client if, and only if, the clock returns to exactly that instant after
   the first window was purged; the effect is one more attempt for that client.
