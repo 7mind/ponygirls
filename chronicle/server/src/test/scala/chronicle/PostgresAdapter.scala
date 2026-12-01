@@ -85,6 +85,9 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   def close(): Unit = synchronized { try db.transaction(PostgresFaults.drop) finally lossy.foreach(_._2.close()) }
   val reindex: OwnerReindex = new PostgresOwnerReindex(db)
   val collectors: CollectorProgressStore = new PostgresCollectorProgressStore(db)
+  def activity(view: ActivityClaimOrderView,clock: Clock): ActivityIndex = new PostgresActivity(db,clock,view)
+  def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit =
+    scala.util.Using.resource(new Database(config,executed))(other => run((view,clock) => new PostgresActivity(other,clock,view)))
   /** Sharing is membership of one group: a group of its own for each pair. */
   private def group(owner: String,reader: String): UUID = UUID.nameUUIDFromBytes(Json.arr(Json.fromString(owner),Json.fromString(reader)).noSpaces.getBytes(UTF_8))
   def share(owner: String,reader: String): Unit = db.transaction { c =>
