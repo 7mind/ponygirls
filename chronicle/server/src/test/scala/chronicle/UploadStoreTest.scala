@@ -318,6 +318,14 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     val uploads=s.uploads(s.config,UploadPolicy(lease,UploadPolicy.production.liveAttemptsPerOwner)); val archive=s.archive
     val (identity,_)=ingested(s)
     val whole=head++answer
+    // An attempt holds its source whatever it is to become: a source that does not exist yet, a replacement, an append.
+    val fresh=source()
+    val unborn=uploads.open("a",declaration(fresh,0,head,None)).uploadId
+    assertEquals((code(archive.ingest("a",request(fresh,0,head))),code(uploads.open("a",declaration(fresh,0,head,None)))),("upload-busy","upload-busy"),"a source that does not exist yet")
+    uploads.abort("a",unborn)
+    val replacing=uploads.open("a",declaration(identity,1,whole,None)).uploadId
+    assertEquals((code(archive.ingest("a",request(identity,1,whole))),code(uploads.open("a",declaration(identity,1,whole,Some(head))))),("upload-busy","upload-busy"),"a replacement")
+    uploads.abort("a",replacing)
     val first=uploads.open("a",declaration(identity,1,whole,Some(head))).uploadId
     send(uploads,"a",first,part(0,answer))
     assertEquals(code(uploads.open("a",declaration(identity,1,whole,Some(head)))),"upload-busy","another intent")
