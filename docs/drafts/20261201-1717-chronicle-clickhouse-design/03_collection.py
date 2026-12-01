@@ -149,11 +149,13 @@ for label, statement, settings in (
     if failure:
         print(f'  {label}: refused {failure}'); lab.drop_database(admin, db); continue
     middle = states(db)
+    assert all(before[h] == middle[h] for h in before if h >= FLOOR)
+    print(f'  {label}: {removed} superseded versions in {batches} statements of at most 50 000; listing {listing:.0f} ms, deleting {deleting:.0f} ms')
+    print(f'    before: {start_size}; point read: {reads_before}')
+    print(f'    after these deletes: {size(db)}, visible rows {visible(db)}; point read: {point_reads(db)}')
     _, last = timed(lambda: admin.ok(db, "ALTER TABLE control DELETE WHERE " + LONE, settings=[('mutations_sync', '2')], seconds=600))
     after = states(db)
-    assert all(before[h] == middle[h] for h in before if h >= FLOOR)
-    print(f'  {label}: {removed} superseded versions in {batches} statements of at most 50 000; listing {listing:.0f} ms, deleting {deleting:.0f} ms; then the lone tombstones by ALTER DELETE {last:.0f} ms; {compare(before, after)}')
-    print(f'    before: {start_size}; after: {size(db)}, visible rows {visible(db)}; point read before: {reads_before}; after: {point_reads(db)}')
+    print(f'    then the lone tombstones by ALTER DELETE, {last:.0f} ms: {size(db)}, visible rows {visible(db)}; {compare(before, after)}')
     assert all(before[h] == after[h] for h in before if h >= FLOOR)
     _, ms = timed(lambda: admin.ok(db, 'OPTIMIZE TABLE control FINAL', seconds=600))
     print(f'    OPTIMIZE FINAL {ms:.0f} ms: {size(db)}; point read: {point_reads(db)}; states as before: {states(db) == after}')

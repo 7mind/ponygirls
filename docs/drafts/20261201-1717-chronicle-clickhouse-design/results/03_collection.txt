@@ -27,3 +27,49 @@ B. forms of the delete; load ['26.05', '26.12', '29.61']
   lightweight DELETE, mode alter_update (the default): 650018 superseded versions in 14 statements of at most 50 000; listing 2740 ms, deleting 77421 ms; then the lone tombstones by ALTER DELETE 281 ms; heads from the floor on with the same state 11 of 11; heads whose state changed [25, 29]
     before: 1000160 rows in 8 parts, 22.5 MiB; after: 345233 rows in 6 parts, 7.7 MiB, visible rows 345233; point read before: n=200 p50=9.8 ms p90=10.6 p99=14.6 mean=10.0; after: n=200 p50=9.2 ms p90=12.0 p99=16.1 mean=9.8
     OPTIMIZE FINAL 158 ms: 345233 rows in 1 parts, 7.7 MiB; point read: n=200 p50=7.9 ms p90=8.3 p99=11.1 mean=8.0; states as before: True
+  lightweight DELETE, mode lightweight_update (patch parts): 650020 superseded versions in 14 statements of at most 50 000; listing 3754 ms, deleting 19560 ms; then the lone tombstones by ALTER DELETE 598 ms; heads from the floor on with the same state 11 of 11; heads whose state changed [25, 29]
+    before: 1000160 rows in 4 parts, 22.5 MiB; after: 995360 rows in 8 parts, 14.1 MiB, visible rows 345340; point read before: n=200 p50=9.2 ms p90=10.5 p99=13.5 mean=9.4; after: n=200 p50=9.2 ms p90=10.1 p99=12.7 mean=9.4
+    OPTIMIZE FINAL 235 ms: 995360 rows in 5 parts, 14.0 MiB; point read: n=200 p50=7.3 ms p90=7.8 p99=10.5 mean=7.4; states as before: True
+  lightweight DELETE in mode lightweight_update with the superseded versions as a subquery: answered 200 in 284 ms ; visible rows 350148
+
+D. staged rows; load ['23.44', '27.02', '29.27']
+  staged, values that do not compress: 12000 rows in 1 parts, 137.4 MiB; 1200 stages of 10 rows of 16 KiB, 400 of them named by nothing
+  lightweight DELETE (patch parts) of the unnamed stages: answered 200 in 52 ms; visible rows 8000; on disk 12000 rows in 1 parts, 137.4 MiB
+  read with apply_deleted_mask = 0: {'all_rows': 12000, 'masked': 4000}
+  ALTER TABLE messages APPLY DELETED MASK: answered 200 in 540 ms ; on disk 8000 rows in 1 parts, 91.6 MiB
+  ALTER TABLE messages APPLY PATCHES: answered 200 in 7 ms ; on disk 8000 rows in 1 parts, 91.6 MiB
+  OPTIMIZE TABLE messages FINAL: answered 200 in 309 ms ; on disk 8000 rows in 1 parts, 122.6 MiB
+  ALTER DELETE of the unnamed stages, waited for: answered 200 in 562 ms; visible rows 8000; on disk 8000 rows in 1 parts, 91.6 MiB
+
+E. a kill of the server in the middle of the delete; load ['22.68', '26.81', '29.19']
+  THE START FAILED. The last error lines of the server:
+    2026.12.01 19:12:57.879775 [ 778820 ] {36f4b6146c4541da993f8701684f59c5} <Error> executeQuery: Code: 469. DB::Exception: Constraint `not_stale` for table ponygirls_cd_a_12777345c8aa4cc7.control (cd4b8b65-67f1-4b86-af09-99142c78d20c) is violated at row 1. Expression: (issued_at >= (now64(3) - toIntervalSecond(60))). Column values: issued_at = '1796152316.875'. (VIOLATED_CONSTRAINT) (version 26.10.4.207) (from 127.0.0.1:48358) (in query: INSERT INTO control FORMAT JSONEachRow ), Stack trace (when copying this message, always include the lines below):
+    2026.12.01 19:12:57.880091 [ 778820 ] {36f4b6146c4541da993f8701684f59c5} <Error> DynamicQueryHandler: Code: 469. DB::Exception: Constraint `not_stale` for table ponygirls_cd_a_12777345c8aa4cc7.control (cd4b8b65-67f1-4b86-af09-99142c78d20c) is violated at row 1. Expression: (issued_at >= (now64(3) - toIntervalSecond(60))). Column values: issued_at = '1796152316.875'. (VIOLATED_CONSTRAINT), Stack trace (when copying this message, always include the lines below):
+    2026.12.01 19:17:38.273820 [ 889670 ] {} <Error> Application: Code: 76. DB::Exception: Cannot lock file /tmp/nix-shell.1uie1s/ponygirls-owned-ch-d2aaprb9/data/status. Another server instance in same directory is already running. (CANNOT_OPEN_FILE), Stack trace (when copying this message, always include the lines below):
+    2026.12.01 19:12:57.879775 [ 778820 ] {36f4b6146c4541da993f8701684f59c5} <Error> executeQuery: Code: 469. DB::Exception: Constraint `not_stale` for table ponygirls_cd_a_12777345c8aa4cc7.control (cd4b8b65-67f1-4b86-af09-99142c78d20c) is violated at row 1. Expression: (issued_at >= (now64(3) - toIntervalSecond(60))). Column values: issued_at = '1796152316.875'. (VIOLATED_CONSTRAINT) (version 26.10.4.207) (from 127.0.0.1:48358) (in query: INSERT INTO control FORMAT JSONEachRow ), Stack trace (when copying this message, always include the lines below):
+    2026.12.01 19:12:57.880091 [ 778820 ] {36f4b6146c4541da993f8701684f59c5} <Error> DynamicQueryHandler: Code: 469. DB::Exception: Constraint `not_stale` for table ponygirls_cd_a_12777345c8aa4cc7.control (cd4b8b65-67f1-4b86-af09-99142c78d20c) is violated at row 1. Expression: (issued_at >= (now64(3) - toIntervalSecond(60))). Column values: issued_at = '1796152316.875'. (VIOLATED_CONSTRAINT), Stack trace (when copying this message, always include the lines below):
+    2026.12.01 19:17:38.273820 [ 889670 ] {} <Error> Application: Code: 76. DB::Exception: Cannot lock file /tmp/nix-shell.1uie1s/ponygirls-owned-ch-d2aaprb9/data/status. Another server instance in same directory is already running. (CANNOT_OPEN_FILE), Stack trace (when copying this message, always include the lines below):
+  a second start succeeded
+  the delete of the superseded versions, not waited for, then the kill. Right after the restart: visible rows 1000160 (of 1000160; superseded 650013, garbage 654987); heads from the floor on with the same state 11 of 11; heads whose state changed []
+  later, nothing sent again: visible rows 350147 (expected 350147); mutations [{'mutation_id': 'mutation_61.txt', 'is_done': 1}]
+  then the lone tombstones: visible rows 345173 (expected 345173); heads from the floor on with the same state 11 of 11; heads whose state changed [25, 29]
+  listed form, one statement of 50 000 done, then the kill: visible rows 950160 of 1000160; heads from the floor on with the same state 11 of 11; heads whose state changed [25, 29]
+  the pass run again: 13 more statements and the lone tombstones; visible rows 345158; heads from the floor on with the same state 11 of 11; heads whose state changed [25, 29]
+
+F. privileges; load ['22.87', '25.76', '28.62']
+| statement | the engine's five | with ALTER DELETE | with ALTER DELETE, ALTER UPDATE | with those and OPTIMIZE |
+|---|---|---|---|---|
+| lightweight DELETE on control, mode lightweight_update | refused 403/497 | passes | passes | passes |
+| lightweight DELETE on control, mode alter_update | refused 403/497 | passes | passes | passes |
+| ALTER TABLE control DELETE | refused 403/497 | passes | passes | passes |
+| lightweight DELETE on a staged table | refused 403/497 | passes | passes | passes |
+| ALTER TABLE messages APPLY DELETED MASK | refused 403/497 | passes | passes | passes |
+| ALTER TABLE messages APPLY PATCHES | refused 403/497 | refused 403/497 | passes | passes |
+| OPTIMIZE TABLE messages FINAL | refused 403/497 | refused 403/497 | refused 403/497 | passes |
+| read of masked rows (apply_deleted_mask = 0, _row_exists) | passes | passes | passes | passes |
+| read of system.parts for its own tables | refused 403/497 | refused 403/497 | refused 403/497 | refused 403/497 |
+| read of system.mutations for its own tables | refused 403/497 | refused 403/497 | refused 403/497 | refused 403/497 |
+| TRUNCATE TABLE messages | refused 403/497 | refused 403/497 | refused 403/497 | refused 403/497 |
+| ALTER TABLE messages DROP PARTITION | refused 403/497 | passes | passes | passes |
+load at the end ['22.48', '25.63', '28.57']
+exit 0

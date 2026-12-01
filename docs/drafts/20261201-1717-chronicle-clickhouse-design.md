@@ -166,6 +166,12 @@ ordinal)` keeps one owner's rows together (5.3).
 | `ch_vectors_<d>` | the piece's ordinal | `embedding`, no vector index | the same part, same stage | the same |
 | `ch_values` | part | accepted checkpoint values and kept partial answers, as text | `checkpoint`, `acceptAnnotation`, `continueAnnotation` | a `ch.ckpt` or `ch.partial` row |
 
+The engine's staged tables have text columns, text columns with the text index and one vector column, and their
+order is fixed as above (`shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/Tables.scala:38-75`). `cost`,
+`file` and `byte_offset` are numbers: they travel as digits and are read through `toUInt64` in the adapter's
+statements, or the engine gets a numeric column (a small part of X2, section 7). The experiments' tables are these
+with the owner as `namespace`.
+
 A staged row never changes. An epoch is a list of recorded stages, and a revision holds the first `k` of them: "a
 revision is the rows below its counts" (inventory 7.6) becomes "the rows of the stages it names". There are no
 staged rows "past every committed count", no `tail_upload` and no delete guard (`migrations/024_epoch_layout.sql:
@@ -287,6 +293,19 @@ adapter to it, as it holds the in-memory archive.
 | `sweepStaged` | Units that delete the `ch.sgen`, `ch.gen` and `ch.batch` rows of a staged generation no run continues, each advancing the security epoch |
 | `retire` | The bounded units of retirement |
 | `tune` | The engine's collection pass (3): it changes no answer of any port, only what reads cost, which is this step's definition (`StorageMaintenance.scala:71-74`) |
+
+**The other rows of the inventory's section 2.**
+
+| Integration point | On the engine |
+|---|---|
+| `OwnerTargets`, `IndexProfiles`, `IndexProfileCatalog.register` | `ch.target`, `ch.profile`, `ch.space`; a registration reads, compares and puts if absent (a registered profile is immutable) |
+| `ChronicleIndexing` (an owner's eligibility and its epoch) | the preference rows of the shared account adapter, read in the unit's or the read's own snapshot. The unit that changes a preference is the shared adapter's, entered through Chronicle's bridge (`Auth.scala:190-193`), which puts both `ch.epoch` counters in the same block when the choice switches (M6): what the trigger of `migrations/032` does |
+| `ClaimOrderSeed` (the start's fill, the reseed) | puts of `ch.job` and `ch.jobq` in the first phase's unit; `reseedClaimOrder` one unit over the unfinished jobs |
+| `StaticTokens.reconcile` | in the first phase's unit; the table lock against mint and revoke (`StaticTokens.scala:28`) is the order of units |
+| `RetryFailedJobs`, `ReindexCohort`, `OwnerReindex`, `OwnerProfileSwitch` | inside the owner mutation's unit: the owner's sources and jobs are read under the owner's prefixes at `H`, the selection's hash is computed over them in the JVM (it is today, over rows streamed under locks), no temporary table |
+| `SemanticLeg` (the scan's budgets, the second pass) | nothing: the scan is exact and has no budget |
+| `ReadMaterialization`, `ReadSources`, `IndexedRead` | the read's snapshot, the stored costs, the second reading of the indexing epoch |
+| The account diagnostics of `Main` | reads |
 
 **Start-up (`ArchiveLifecycle`).** `start` makes the tables by repeatable statements (P5 of the engine's design),
 then runs the first phase as one unit: the supersession of unfinished jobs of older revisions (the keys of
@@ -577,8 +596,19 @@ queue's time that they use: `ρ = Σ λᵢ·tᵢ` with the queue time `tᵢ` of 
 | 100 users | 150, 8, 5 s | 29 | **1.77** | **1.32** |
 
 The collectors' reports are the largest part at every size (0.03, 0.32 and 0.96 of the queue), and they do not
-depend on what the users do. The harnesses do not contradict the model and do not give a rate: `scripts/
-restart-acceptance.py` and `chronicle/scripts/upload-bounds.py` drive bursts of one user (not read in full: 9).
+depend on what the users do.
+
+The acceptance harnesses give sizes of single operations, not rates (their constants were read, not their bodies):
+`chronicle/scripts/upload-bounds.py:58-68` uploads one file of a deployment whose limits are 8 GiB and 2 000 000
+messages, in parts of 8 MiB with records up to 32 MiB, and judges pages of 100 messages below 64 MiB, a download
+of at least 5 MB a second and names 1.0 s for an archive search of a rare literal (`:81-87`; how it judges was
+not read);
+`scripts/restart-acceptance.py:60, 71-76` sends 1 000 requests to each service and restarts PostgreSQL under a
+cohort of jobs that must complete within 20 minutes. On the engine such an upload is 1 026 units, one for each
+part, over the minutes it takes, each after its part's staged rows: a share of 0.2 to 0.3 of the queue while it
+runs, by 4.3's 55 ms and a part every 200 to 300 ms (*inferred*, not run); its revision holds 1 024 segments,
+which a page finds by one range read of `ch.seg`. The literal search's second is 8 GiB at 5.3's rate of 40 ms a
+GiB of generated text, which real text may not keep (9).
 Idle lanes are not in `ρ` because their polls are reads; run as units, as Haystack's worker's polls are `[D 6.4,
 P4]`, three idle lanes would add 0.08 to 0.17 (a poll a second each, of an opening read and the candidates
 statement).
@@ -890,7 +920,7 @@ A6; F8 for A4b; F10 for A7 only. The migration tool (step 4) is after A7 and not
 | Q-C4 | What may be collected later (3.6) | A purged source is unreadable at once. Its bytes: (a) with the next pass over the staged tables, daily: up to a day and ten minutes on disk. (b) A pass after each purge: a rewrite of every part that holds a row of the source, 4 to 5 s a GiB. (c) hourly | (a), with (b) as an operator's command |
 | Q-C5 | Chronicle's own sign-in verifies the password inside its transaction (`Auth.scala:153-163`) | (a) verify outside, compare the stored material inside, as Q266 decided for the shared port: PostgreSQL's statement order changes for this path. (b) keep it: on ClickHouse a sign-in holds the queue, and with groups every member, for one derivation | (a), in F5 or right after it |
 | Q-C6 | The semantic leg at Chronicle's size (5.3) | (a) the exact scan with vectors ordered by owner: 40 to 200 ms for an owner of a few thousand to 20 000 pieces, about 0.5 s at 50 000, seconds for a reader whose groups reach all owners of a large archive. (b) the vector index with post-filtering for wide scopes, its answer taken only when the window is full `[D 2.6]`: not built, and it brings back the refusal that `StorageMaintenance` describes for PostgreSQL. (c) a bound on the vectors a scope may hold, and `unavailable` beyond | (a); measure on real vectors and scopes before production |
-| Q-C7 | A source's owner | The vectors and pieces are ordered by owner. If a source can change its owner (the security epoch's list names it, `AccessEpochs.scala:23-24`; no operation that does it was found), its rows must be staged again under the new owner | Say that a source never changes its owner, or accept the copy |
+| Q-C7 | A source's owner | The vectors and pieces are ordered by owner. If a source can change its owner (the security epoch's list names it, `AccessEpochs.scala:19`; no operation that does it was found), its rows must be staged again under the new owner | Say that a source never changes its owner, or accept the copy |
 
 ## 9. Not verified
 
@@ -898,9 +928,10 @@ A6; F8 for A4b; F10 for A7 only. The migration tool (step 4) is after A7 and not
   contract suite ran against it. The row kinds and their keys will change where an adapter slice finds a read the
   design did not foresee.
 - **The census of 4.1** is a helper's reading of the PostgreSQL adapters; 22 of its citations were checked, not its
-  counts. The workload of 4.2 rests on three assumed parameters; no production figure was seen, and
-  `scripts/restart-acceptance.py`, `chronicle/scripts/upload-bounds.py` and `chronicle/tests` were not read beyond
-  their names. The statement traces under `.local/storage-ports/evidence/` were not used.
+  counts. The workload of 4.2 rests on three assumed parameters; no production figure was seen. Of
+  `scripts/restart-acceptance.py` and `chronicle/scripts/upload-bounds.py` the constants were read, not what they
+  drive; `chronicle/tests` only by its README. None of them ran on ClickHouse. The statement traces under
+  `.local/storage-ports/evidence/` were not used.
 - **Experiment 01's units are shapes**, not adapters: the rows read and written follow 2.2, the bodies are
   placeholders. The queue time of an upload's `open`, of a publication's start and switch, of a purge and of a
   rebuild over thousands of heads was not measured; nor any unit near the 60 s or the block's bound (C6, C7).
