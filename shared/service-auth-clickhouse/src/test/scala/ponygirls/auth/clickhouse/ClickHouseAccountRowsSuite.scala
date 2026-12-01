@@ -3,17 +3,15 @@ package ponygirls.auth.clickhouse
 import cats.effect.unsafe.implicits.global
 import java.time.{Clock, Instant, ZoneOffset}
 import ponygirls.auth.{AccountFailure, AccountRepository, IndexingChoice, IndexingPolicy, IndexingPreference, IndexingService, Secrets, StoredSession, StoredToken, StoredUser}
-import ponygirls.clickhouse.{Columns, KeyRange, Parameter, Row, SnapshotQuery, SnapshotTable, WriteView}
-import scala.concurrent.duration.*
+import ponygirls.clickhouse.{Columns, KeyRange, Row, SnapshotQuery, SnapshotTable, WriteView}
 import scala.util.Try
 
 /** What the ClickHouse account storage adds to the contracts it shares with the other stores: the rows it writes and
   * the name space they are in, the texts it keeps and those it refuses beyond PostgreSQL, the end of a unit in which the
   * store refused a call, its layout, set reads beyond one statement, a caller's unit that holds the accounts and rows
-  * of its own, the preferences as another adapter reads them, and the clock. */
+  * of its own, the preferences as another adapter's statement reads them, and the clock. */
 final class ClickHouseAccountRowsSuite extends munit.FunSuite {
   import Synthetic.{declared, head, state, users}
-  override val munitTimeout: Duration = 2.minutes
 
   private val At = Instant.parse("2001-02-03T04:05:06.789012Z")
   private val clock = Clock.fixed(At, ZoneOffset.UTC)
@@ -230,14 +228,50 @@ final class ClickHouseAccountRowsSuite extends munit.FunSuite {
         .map(row => (row.text("key"), row.text("s1"), row.text("s2"), row.whole("n1"))).sortBy(_._1), Vector(
           (s"haystack/${Secrets.digest("A\u0000\u00e9")}", "disabled", "inherit", 1L), (s"haystack/${Secrets.digest("alice")}", "disabled", "enabled", 2L),
           (s"haystack/${Secrets.digest("bob")}", "inherit", "disabled", 1L), (s"manure/${Secrets.digest("alice")}", "disabled", "inherit", 1L)).sortBy(_._1))
-      // What an index bound to the preferences asks in a statement of its own at its snapshot: which owners allow, and
-      // the fence of their epochs. An owner without a row follows the default.
-      val allowance = SnapshotQuery(
-        "SELECT key, multiIf(s2 != 'inherit', s2 = 'enabled', s1 != 'inherit', s1 = 'enabled', {default:UInt8} = 1) AS allows, n1 AS epoch FROM preferences ORDER BY key",
-        List(SnapshotTable("preferences", AccountKinds.IndexingPreference, AccountKinds.preferencePrefix("haystack"))), List("default" -> Parameter.Whole(1)))
-      val asked = engine.read(_.select(allowance)(row => (row.text("key"), row.whole("allows") == 1, row.whole("epoch")))).unsafeRunSync()
-      assertEquals(asked.sortBy(_._1), owners.zip(expected).filter(_._2 != IndexingPreference.inherited)
-        .map((owner, preference) => (s"haystack/${Secrets.digest(owner)}", preference.enabled(policy), preference.epoch)).sortBy(_._1))
+    }
+  }
+
+  // What an index that is bound to the preferences reads in a statement of its own (`IndexingPreferenceLayout`):
+  // PostgreSQL's counterpart is the case on `allowsAllSql` and `epochSql`.
+  Vector(true, false).foreach { default =>
+    test(s"the published expressions over the preference rows, evaluated by ClickHouse at a snapshot, answer what IndexingPreferences answers: every choice and override, indexing ${if (default) "enabled" else "disabled"} by default") {
+      val policy = IndexingPolicy(defaultEnabled = default, allowOptIn = true, allowOptOut = true)
+      val choices = IndexingChoice.values.toVector
+      val accounts = for { choice <- choices; overridden <- choices } yield (s"account/${choice.ordinal} ${overridden.ordinal}", choice, overridden)
+      val (service, other) = (IndexingService.Haystack, IndexingService.Manure)
+      TestStores.engine { (_, engine) =>
+        val storage = TestStores.storage(engine, clock)
+        val answered = storage.transaction { store =>
+          val preferences = store.indexing(service, policy)
+          accounts.foreach { (owner, choice, overridden) =>
+            // Through both explicit choices first: every account has a row, also the one that inherits twice, and the
+            // epochs differ from account to account.
+            preferences.setChoice(owner, IndexingChoice.Disable)
+            preferences.setChoice(owner, IndexingChoice.Enable)
+            preferences.setChoice(owner, choice)
+            preferences.setOverride(owner, overridden)
+          }
+          // Another service's preference of the same account is another row, under another prefix.
+          store.indexing(other, policy).setOverride(accounts.head._1, IndexingChoice.Disable)
+          accounts.map((owner, _, _) => owner -> preferences.get(owner)).toMap
+        }.unsafeRunSync()
+        val statement = SnapshotQuery(
+          s"SELECT key, ifNull(${IndexingPreferenceLayout.Enabled}, 2) AS enabled, ${IndexingPreferenceLayout.Epoch} AS epoch FROM preferences",
+          List(SnapshotTable("preferences", IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(service))), Nil)
+        val evaluated = engine.read(_.select(statement)(row => row.text("key") -> (row.whole("enabled"), row.whole("epoch")))).unsafeRunSync().toMap
+        assertEquals(evaluated.keySet, accounts.map((owner, _, _) => IndexingPreferenceLayout.prefix(service) + IndexingPreferenceLayout.key(owner)).toSet)
+        accounts.foreach { (owner, choice, overridden) =>
+          val (enabled, epoch) = evaluated(IndexingPreferenceLayout.prefix(service) + IndexingPreferenceLayout.key(owner))
+          val preference = answered(owner)
+          assertEquals((preference.choice, preference.overrideChoice), (choice, overridden))
+          // 2 stands for NULL: the service's default decides, exactly when neither chose.
+          assertEquals(enabled == 2, choice == IndexingChoice.Inherit && overridden == IndexingChoice.Inherit, owner)
+          assertEquals((if (enabled == 2) default else enabled == 1, epoch), (preference.enabled(policy), preference.epoch), owner)
+        }
+        // An account that never changed anything has no row: the default, and epoch 0.
+        assertEquals(engine.read(ClickHouseAccounts.preference(_, service, "an account without a row")).unsafeRunSync(), IndexingPreference.inherited)
+        assertEquals(accounts.map((owner, _, _) => answered(owner).epoch).distinct.size > 1, true, "the epochs of the accounts do not differ")
+      }
     }
   }
 

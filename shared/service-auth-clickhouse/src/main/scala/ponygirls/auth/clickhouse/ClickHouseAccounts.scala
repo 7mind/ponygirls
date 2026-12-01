@@ -59,8 +59,8 @@ object ClickHouseAccounts {
   }
   /** The indexing preference of an account of `service` in the state of the caller's unit: `inherited` for an account
     * without a row, `invalid` for an id that UTF-8 cannot encode. For an index that is bound to the accounts'
-    * preferences and reads them in its own unit; a set of them can be read by a statement of the caller at the same
-    * snapshot ([[AccountKinds.IndexingPreference]] says how the rows are keyed and what their typed columns hold). */
+    * preferences and reads one in its own unit; a statement of the caller's reads a set of them at the same snapshot
+    * by [[IndexingPreferenceLayout]]. */
   def preference(view: ReadView, service: IndexingService, owner: String): IndexingPreference =
     PreferenceRows.read(new UnitRows(view, None), PreferenceRows.key(service, owner))
 }

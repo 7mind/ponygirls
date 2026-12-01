@@ -39,7 +39,7 @@ import ponygirls.clickhouse.{ClickHouseEngine, ReadView, WriteView}
 final class ClickHouseAccountStorage(engine: ClickHouseEngine, clock: Clock, history: (ReadView, IdentityHistory) => IdentityHistory) extends AccountStorage {
   /** The engine's tables, where they do not exist yet, and the layout of the account kinds
     * ([[ClickHouseAccounts.initialize]]). Repeatable. A service that composes several adapters creates the tables once,
-    * with its staged ones, and records each adapter's layout in a unit of its own. */
+    * with its staged ones, and records each adapter's layout in a unit that the service runs. */
   def initialize: IO[Unit] = engine.createTables(Nil) *> engine.write(ClickHouseAccounts.initialize)
   def transaction[A](work: AccountStore => A): IO[A] = engine.write(view => ClickHouseAccounts.writing(view, clock, history(view, _))(work))
   def read[A](work: AccountReads => A): IO[A] = engine.read(view => ClickHouseAccounts.reading(view, clock)(work))
