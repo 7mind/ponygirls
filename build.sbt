@@ -150,6 +150,8 @@ lazy val retrievalCore = project.in(file("shared/retrieval-core")).settings(scal
 // The storage engine over ClickHouse's HTTP interface (the JDK's client: no library beyond the services').
 lazy val clickhouseRuntime = project.in(file("shared/clickhouse-runtime")).dependsOn(serviceRuntime).settings(serviceSettings).settings(name := "clickhouse-runtime")
 lazy val retrievalPostgres = project.in(file("shared/retrieval-postgres")).dependsOn(serviceRuntime, serviceAuth, retrievalCore, modelHttp % "compile->compile;test->test").settings(serviceSettings).settings(name := "retrieval-postgres")
+// The retrieval index on the ClickHouse engine. Its suites take the engine's owned-server fixtures and the contract suites by test-to-test dependencies.
+lazy val retrievalClickhouse = project.in(file("shared/retrieval-clickhouse")).dependsOn(serviceRuntime, retrievalCore, modelHttp % "compile->compile;test->test", clickhouseRuntime % "compile->compile;test->test", serviceAuth % "test->compile").settings(serviceSettings).settings(name := "retrieval-clickhouse")
 lazy val haystackServer = project.in(file("haystack/server")).dependsOn(haystackContracts, serviceRuntime, serviceAuth, losslessJson, modelHttp, retrievalCore, retrievalPostgres).settings(serviceSettings ++ baboonAssemblySettings).settings(
   name := "haystack-server",
   Compile / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "migrations",
@@ -208,7 +210,7 @@ lazy val ontologyServer = project.in(file("ontology/server")).dependsOn(ontology
   assembly / mainClass := Some("ontology.Main"),
   assembly / assemblyJarName := "ontology-server.jar"
 )
-lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
+lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, retrievalClickhouse, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
   name := "backend-foundation",
   publish / skip := true,
   cleanFiles += baseDirectory.value / "target" / "contracts-coassembly.jar",

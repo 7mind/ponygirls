@@ -1,0 +1,234 @@
+package ponygirls.retrieval.clickhouse
+
+import ponygirls.clickhouse.{Columns, Parameter, Record, Row, SnapshotQuery, SnapshotTable, StagedTable}
+import ponygirls.retrieval.CandidatePolicy
+
+/** The scope of a query as the statements take it: the terms of its principals and filters ([[SourceRow.principal]],
+  * [[SourceRow.attribute]]) and its time ([[Moment.code]]). */
+private[clickhouse] final case class Scope(principals: Vector[String], filters: Vector[String], includeArchived: Boolean, now: String)
+
+/** A found chunk as a statement returns it: the source (base64url form of its id), the chunk, its score, and the body
+  * of the row a hit takes its names from (the source's for a query by words, the publication's otherwise). */
+private[clickhouse] final case class Found(source: String, ordinal: Int, score: Double, named: String, chunkId: String, text: String, provenance: String)
+private[clickhouse] final case class FoundPage(total: Long, pending: Long, hits: Vector[Found])
+
+/** A job that is due, with its source and the fence of the owners' preferences now. */
+private[clickhouse] final case class DueJob(key: String, policy: Long, job: JobRow, source: SourceRow)
+
+/** The owners' preferences as one statement found them: how many of the owners have a row, how many of those rows
+  * refuse and how many allow by themselves, and the sum of the rows' epochs. */
+private[clickhouse] final case class PreferenceState(refusing: Long, allowing: Long, epoch: Long)
+
+/** The index's own statements at a unit's snapshot (the engine's `select`). Each is one `SELECT` whose answer is one row
+  * whatever it finds, or at most one row for a claim.
+  *
+  * How they are written. A table of the unit's state costs a read of every version of its kind in the namespace, and
+  * the server evaluates a common table expression again at each place that names it. So each table is read once, in a
+  * scalar subquery whose answer (arrays of the rows in scope) the rest of the statement uses as a constant. Staged
+  * rows are read only through `(source, stage) IN (...)` over the stages those rows name (invariant I5 of the design),
+  * which is a condition on the staged tables' primary key.
+  *
+  * What travels as a parameter is text the server's array form need not escape: terms and owner keys are digests,
+  * sources and stages are base64url text and ids of the engine, words are letters and digits.
+  */
+private[clickhouse] final class RetrievalStatements(namespace: String, profile: Option[String], vectors: Option[StagedTable], window: Int, preferences: Option[PreferenceRows]) {
+  private val prefix = namespace + "/"
+  private val sources = SnapshotTable("sources", Names.Source, prefix)
+  private val publications = SnapshotTable("publications", Names.Publication, prefix)
+  private val jobs = SnapshotTable("jobs", Names.Job, prefix)
+  private val preferenceTable = preferences.map(rows => SnapshotTable("preferences", rows.kind, rows.prefix))
+  private val controlled = preferences.nonEmpty
+
+  /** The key of a source's rows. */
+  def key(source: String): String = prefix + source
+  /** The source of a key of this namespace. */
+  def source(key: String): String = key.substring(prefix.length)
+
+  private def array(values: Iterable[String], plain: Boolean): Parameter = {
+    values.foreach(value => require(if (plain) value.matches(Names.Plain) else !value.exists(char => char == '\'' || char == '\\' || char.isControl), "a value of an array parameter needs no escape"))
+    Parameter.Text(values.map("'" + _ + "'").mkString("[", ",", "]"))
+  }
+  private def common: List[(String, Parameter)] = List("namespace" -> Parameter.Text(namespace), "skip" -> Parameter.Whole(prefix.length + 1L)) ++
+    preferences.map(rows => "preference_skip" -> Parameter.Whole(rows.prefix.length + 1L))
+  private def scoped(scope: Scope): List[(String, Parameter)] = List("archived" -> Parameter.Whole(if (scope.includeArchived) 1L else 0L), "now" -> Parameter.Text(scope.now),
+    "principals" -> array(scope.principals, plain = true), "filters" -> array(scope.filters, plain = true))
+
+  private val Id = "substring(key, {skip:UInt64})"
+  /** A source is in the query's scope: eligible, not archived unless the query includes archived sources, not expired at
+    * the query's time, with a principal of the query in its audience and an attribute equal to each filter. */
+  private val InScope = s"bitAnd(n1, ${SourceRow.Eligible}) = ${SourceRow.Eligible} AND ({archived:UInt8} = 1 OR bitAnd(n1, ${SourceRow.Archived}) = 0) AND (s2 = '' OR s2 > {now:String}) " +
+    "AND hasAny(a1, {principals:Array(String)}) AND hasAll(a1, {filters:Array(String)})"
+  private val IsParked = s"bitAnd(n1, ${SourceRow.ParkedHead}) = ${SourceRow.ParkedHead}"
+
+  /** The owners whose rows decide against the service's default: those that refuse where it allows, those that allow
+    * where it refuses. An owner without a row, or whose row leaves the choice open, gets the default. */
+  private val marked: List[String] = preferences.toList.map(rows =>
+    s"(SELECT groupArray(owner) FROM (SELECT substring(key, {preference_skip:UInt64}) AS owner, (${rows.enabled}) AS setting FROM preferences) " +
+      s"WHERE setting = ${if (rows.defaultEnabled) 0 else 1}) AS marked")
+  /** Each of `owners` allows indexing, and there is one: a source without owners is not allowed. */
+  private def allowed(rows: PreferenceRows, owners: String): String =
+    if (rows.defaultEnabled) s"(notEmpty($owners) AND NOT hasAny($owners, marked))" else s"(notEmpty($owners) AND hasAll(marked, $owners))"
+  private def allowedOr(owners: String, otherwise: String): String = preferences.fold(otherwise)(allowed(_, owners))
+  /** The score of a chunk by words: how many of its words are words of the text. */
+  private val Hit = "arrayCount(word -> has({words:Array(String)}, word), splitByChar(' ', words))"
+
+  private def one[A](rows: Vector[A]): A = rows match {
+    case Vector(row) => row
+    case _ => throw new IllegalStateException("retrieval invariant: a statement of one row answered otherwise")
+  }
+  private def aligned(sizes: Int*): Unit = if (sizes.distinct.size > 1) throw new IllegalStateException("retrieval invariant: columns of one answer differ in length")
+
+  /** The page of a query, read from a row of the page's columns and the columns of its chunks. */
+  private def page(record: Record, total: Long, pending: Long): FoundPage = {
+    val found = record.texts("sources")
+    val (ordinals, scores, named) = (record.wholes("ordinals"), record.texts("scores"), record.texts("named"))
+    val (chunkSources, chunkOrdinals, chunkIds, texts, provenances) = (record.texts("chunk_sources"), record.wholes("chunk_ordinals"), record.texts("chunk_ids"), record.texts("texts"), record.texts("provenances"))
+    aligned(found.size, ordinals.size, scores.size, named.size)
+    aligned(chunkSources.size, chunkOrdinals.size, chunkIds.size, texts.size, provenances.size)
+    val chunks = chunkSources.indices.map(i => (chunkSources(i), chunkOrdinals(i)) -> i).toMap
+    FoundPage(total, pending, found.indices.toVector.map { i =>
+      val chunk = chunks.getOrElse((found(i), ordinals(i)), throw new IllegalStateException("retrieval invariant: a found chunk has no row"))
+      Found(found(i), ordinals(i).toInt, scores(i).toDouble, named(i), chunkIds(chunk), texts(chunk), provenances(chunk))
+    })
+  }
+  private val PageColumns = "found.1 AS chunk_sources, arrayMap(ordinal -> toUInt64(ordinal), found.2) AS chunk_ordinals, found.3 AS chunk_ids, found.4 AS texts, found.5 AS provenances"
+
+  /** A query by words: the heads in scope with a chunk that holds every word of `words` (every chunk for None), each by
+    * its best chunk (the most words of the text; among equals the first of the source), ordered by score, then source.
+    * `total` counts every such source. In an account-controlled index only heads whose owners each allow, a parked one
+    * by the chunks it was written with, which no index holds: they are matched by a scan. */
+  def lexical(scope: Scope, words: Option[Vector[String]], offset: Int, limit: Int): (SnapshotQuery, Record => FoundPage) = {
+    // An index without account control does not know parked heads: it reads what was indexed before one.
+    val stage = if (controlled) "s1" else s"if($IsParked, JSONExtractString(body, 'indexed'), s1)"
+    val origin = if (controlled) s"toUInt8($IsParked)" else "toUInt8(0)"
+    val hit = words.fold("toUInt64(0)")(_ => Hit)
+    def stages(parked: Int): String = s"(SELECT z.1, z.2 FROM (SELECT arrayJoin(arrayZip(scoped.1, scoped.2, scoped.4)) AS z) WHERE z.3 = $parked)"
+    def matching(table: StagedTable, parked: Int, holds: String): String =
+      s"SELECT source, ordinal, $hit AS hit, toUInt8($parked) AS origin FROM ${table.name} WHERE namespace = {namespace:String} AND (source, stage) IN ${stages(parked)}" + words.fold("")(_ => s" AND $holds")
+    def chunks(table: StagedTable, parked: Int): String =
+      s"SELECT source, ordinal, chunk_id, body, provenance FROM ${table.name} WHERE namespace = {namespace:String} " +
+        s"AND (source, ordinal) IN (SELECT z.1, z.3 FROM (SELECT arrayJoin(page) AS z) WHERE z.4 = $parked) AND (source, stage) IN ${stages(parked)}"
+    val indexed = (matching(Names.Chunks, 0, "hasAllTokens(words, {words:Array(String)})"), chunks(Names.Chunks, 0))
+    val parked = (matching(Names.Parked, 1, "hasAll(splitByChar(' ', words), {words:Array(String)})"), chunks(Names.Parked, 1))
+    val read = if (controlled) List(indexed, parked) else List(indexed)
+    val steps = marked ++ List(
+      s"""(SELECT (groupArray(id), groupArray(stage), groupArray(head), groupArray(origin)) FROM (
+         |  SELECT $Id AS id, $stage AS stage, body AS head, $origin AS origin FROM sources WHERE $InScope AND ${allowedOr("a2", "1")})) AS scoped""".stripMargin,
+      s"""(SELECT groupArray((source, best, first, parked)) FROM (
+         |  SELECT source, max(hit) AS best, argMax(ordinal, (hit, -toInt64(ordinal))) AS first, any(origin) AS parked FROM (${read.map(_._1).mkString(" UNION ALL ")}) GROUP BY source)) AS matched""".stripMargin,
+      "arraySlice(arraySort(m -> (-toInt64(m.2), m.1), matched), {offset:UInt64} + 1, {limit:UInt64}) AS page",
+      s"(SELECT (groupArray(source), groupArray(ordinal), groupArray(chunk_id), groupArray(body), groupArray(provenance)) FROM (${read.map(_._2).mkString(" UNION ALL ")})) AS found")
+    val text = s"""SELECT * FROM (WITH ${steps.mkString(",\n")}
+      |SELECT toUInt64(length(matched)) AS total, arrayMap(m -> m.1, page) AS sources, arrayMap(m -> toUInt64(m.3), page) AS ordinals, arrayMap(m -> toString(m.2), page) AS scores,
+      |  arrayMap(m -> transform(m.1, scoped.1, scoped.3, ''), page) AS named, $PageColumns)""".stripMargin
+    val parameters = common ++ scoped(scope) ++ words.map(needles => "words" -> array(needles, plain = false)) ++
+      List("offset" -> Parameter.Whole(offset.toLong), "limit" -> Parameter.Whole(limit.toLong))
+    (SnapshotQuery(text, sources :: preferenceTable.toList, parameters), record => page(record, record.whole("total"), 0L))
+  }
+
+  /** A semantic or a hybrid query, over the publications under the index's profile of the sources in scope, in an
+    * account-controlled index those whose own owners each allow. `words`: the words of a hybrid query's text.
+    *
+    * The semantic leg is an exact scan: the cosine distance of every vector the publications in scope name, each source
+    * by its nearest chunk (among equals the first of the source), the nearest `window` sources. A semantic query scores
+    * a source one minus that distance. A hybrid query adds the `window` chunks that match the text best and fuses both
+    * ranks as `Fusion.rank` does: a candidate scores the reciprocal of its rank by distance plus, when it matches, the
+    * reciprocal of its rank by words (each rank over every candidate, `CandidatePolicy.reciprocalRankConstant` added;
+    * equal candidates in the order of their sources, then of their chunks), and a source is found by its best
+    * candidate. `total` counts the sources among the candidates. `pending` counts the sources in scope whose head (in
+    * an account-controlled index: whose owners each allow) has no such publication of its own version. */
+  def ranked(scope: Scope, vector: List[Float], hybrid: Boolean, words: Vector[String], offset: Int, limit: Int): (SnapshotQuery, Record => FoundPage) = {
+    val table = vectors.getOrElse(throw new IllegalStateException("retrieval invariant: a ranked query without a profile")).name
+    val distance = "cosineDistance(arrayMap(x -> toFloat64(x), embedding), wanted)"
+    val servedChunks = "(SELECT z.1, z.2 FROM (SELECT arrayJoin(arrayZip(scoped.1, scoped.3)) AS z))"
+    val servedVectors = "(SELECT z.1, arrayJoin(z.2) FROM (SELECT arrayJoin(arrayZip(scoped.1, scoped.2)) AS z))"
+    val candidates = "(SELECT z.1, z.2 FROM (SELECT arrayJoin(candidates) AS z))"
+    val reciprocal = CandidatePolicy.reciprocalRankConstant
+    val fused =
+      if (!hybrid) List("arrayMap(m -> (m.1, m.3, 1 - m.2), nearest) AS ranked")
+      // No word to match: every candidate is a nearest chunk, and its rank by distance is its place among them.
+      else if (words.isEmpty) List("arraySort(m -> (m.2, m.1), nearest) AS ordered", s"arrayMap((m, rank) -> (m.1, m.3, 1 / ($reciprocal + rank)), ordered, arrayEnumerate(ordered)) AS ranked")
+      else List(
+        s"""(SELECT groupArray((source, ordinal)) FROM (
+           |  SELECT source, ordinal, $Hit AS hit FROM ${Names.Chunks.name} WHERE namespace = {namespace:String} AND (source, stage) IN $servedChunks AND hasAllTokens(words, {words:Array(String)})
+           |  ORDER BY hit DESC, source ASC, ordinal ASC LIMIT {window:UInt64})) AS matching""".stripMargin,
+        "arrayDistinct(arrayConcat(arrayMap(m -> (m.1, m.3), nearest), matching)) AS candidates",
+        s"""(SELECT groupArray((source, ordinal, lex)) FROM (
+           |  SELECT source, ordinal, if(hasAll(splitByChar(' ', words), {words:Array(String)}), $Hit, 0) AS lex FROM ${Names.Chunks.name}
+           |  WHERE namespace = {namespace:String} AND (source, ordinal) IN $candidates AND (source, stage) IN $servedChunks)) AS lexical""".stripMargin,
+        s"""(SELECT groupArray((source, ordinal, d)) FROM (
+           |  SELECT source, ordinal, $distance AS d FROM $table WHERE namespace = {namespace:String} AND (source, ordinal) IN $candidates AND (source, stage) IN $servedVectors)) AS distances""".stripMargin,
+        s"""(SELECT groupArray((entity, chunk, score)) FROM (
+           |  SELECT entity, chunk, if(lex > 0, 1 / ($reciprocal + lr), 0) + 1 / ($reciprocal + vr) AS score FROM (
+           |    SELECT entity, chunk, lex, row_number() OVER (ORDER BY lex DESC, entity ASC, chunk ASC) AS lr, row_number() OVER (ORDER BY d ASC, entity ASC, chunk ASC) AS vr FROM (
+           |      SELECT a.entity AS entity, a.chunk AS chunk, a.lex AS lex, b.d AS d
+           |      FROM (SELECT l.1 AS entity, l.2 AS chunk, l.3 AS lex FROM (SELECT arrayJoin(lexical) AS l)) AS a
+           |      INNER JOIN (SELECT v.1 AS entity, v.2 AS chunk, v.3 AS d FROM (SELECT arrayJoin(distances) AS v)) AS b ON a.entity = b.entity AND a.chunk = b.chunk))
+           |  ORDER BY entity ASC, score DESC, chunk ASC LIMIT 1 BY entity)) AS ranked""".stripMargin)
+    val steps = List("arrayMap(x -> toFloat64(x), {wanted:Array(Float32)}) AS wanted") ++ marked ++ List(
+      s"""(SELECT (groupArrayIf(id, served), groupArrayIf(stages, served), groupArrayIf(chunks, served), groupArrayIf(publication, served), countIf(counted AND NOT (served AND current))) FROM (
+         |  SELECT s.id AS id, p.stages AS stages, p.chunks AS chunks, p.publication AS publication, (p.present = 1 AND ${allowedOr("p.owners", "1")}) AS served,
+         |    p.version = s.version AS current, ${allowedOr("s.owners", "1")} AS counted
+         |  FROM (SELECT key, $Id AS id, JSONExtractString(body, 'version') AS version, a2 AS owners FROM sources WHERE $InScope) AS s
+         |  LEFT JOIN (SELECT key, 1 AS present, a1 AS stages, s1 AS chunks, body AS publication, JSONExtractString(body, 'version') AS version, a2 AS owners
+         |    FROM publications WHERE s2 = {profile:String}) AS p ON p.key = s.key)) AS scoped""".stripMargin,
+      s"""(SELECT groupArray((source, best, first)) FROM (
+         |  SELECT source, min(d) AS best, argMin(ordinal, (d, ordinal)) AS first FROM (
+         |    SELECT source, ordinal, $distance AS d FROM $table WHERE namespace = {namespace:String} AND (source, stage) IN $servedVectors)
+         |  GROUP BY source ORDER BY best ASC, source ASC LIMIT {window:UInt64})) AS nearest""".stripMargin) ++ fused ++ List(
+      "arraySlice(arraySort(m -> (-m.3, m.1), ranked), {offset:UInt64} + 1, {limit:UInt64}) AS page",
+      s"""(SELECT (groupArray(source), groupArray(ordinal), groupArray(chunk_id), groupArray(body), groupArray(provenance)) FROM (
+         |  SELECT source, ordinal, chunk_id, body, provenance FROM ${Names.Chunks.name} WHERE namespace = {namespace:String}
+         |  AND (source, ordinal) IN (SELECT z.1, z.2 FROM (SELECT arrayJoin(page) AS z)) AND (source, stage) IN $servedChunks)) AS found""".stripMargin)
+    // The join leaves a source without a publication its row, with the defaults of the publication's columns.
+    val text = s"""SELECT * FROM (WITH ${steps.mkString(",\n")}
+      |SELECT toUInt64(scoped.5) AS pending, toUInt64(length(ranked)) AS total, arrayMap(m -> m.1, page) AS sources, arrayMap(m -> toUInt64(m.2), page) AS ordinals,
+      |  arrayMap(m -> toString(m.3), page) AS scores, arrayMap(m -> transform(m.1, scoped.1, scoped.4, ''), page) AS named, $PageColumns) SETTINGS join_use_nulls = 0""".stripMargin
+    val needles = Option.when(hybrid && words.nonEmpty)("words" -> array(words, plain = false))
+    val parameters = common ++ scoped(scope) ++ needles ++ List(
+      "profile" -> Parameter.Text(profile.getOrElse(throw new IllegalStateException("retrieval invariant: a ranked query without a profile"))),
+      "wanted" -> Parameter.Text(vector.map(java.lang.Float.toString).mkString("[", ",", "]")), "window" -> Parameter.Whole(window.toLong),
+      "offset" -> Parameter.Whole(offset.toLong), "limit" -> Parameter.Whole(limit.toLong))
+    (SnapshotQuery(text, sources :: publications :: preferenceTable.toList, parameters), record => page(record, record.whole("total"), record.whole("pending")))
+  }
+
+  /** The first source by id whose job is due (`RetrievalUnit.claim`): the job of the head of an eligible source that
+    * targets the profile, is not expired at `now`, and in an account-controlled index is allowed by each owner; queued
+    * with its retry not after `retry`, or running with its lease ended before `stamp` or, in an account-controlled
+    * index, taken under another fence of the owners' preferences than they have now. Answers the key, the two rows and
+    * that fence; no row when no job is due. */
+  def due(now: String, retry: Long, stamp: Long): (SnapshotQuery, Record => DueJob) = {
+    val epochs = preferences.map(rows =>
+      s"(SELECT (groupArray(owner), groupArray(toInt64(epoch))) FROM (SELECT substring(key, {preference_skip:UInt64}) AS owner, (${rows.epoch}) AS epoch FROM preferences)) AS epochs")
+    val policy = if (controlled) "arraySum(owner -> transform(owner, epochs.1, epochs.2, toInt64(0)), s.owners)" else "toInt64(0)"
+    val changed = if (controlled) " OR JSONExtractInt(j.body, 'preference') != policy" else ""
+    val steps = marked ++ epochs
+    val text = s"""SELECT * FROM (${if (steps.isEmpty) "" else steps.mkString("WITH ", ",\n", "\n")}SELECT j.key AS key, $policy AS policy,
+      |  j.body AS job, j.profile AS job_profile, j.state AS job_state, j.due AS job_due, j.epoch AS job_epoch,
+      |  s.head AS source, s.stage AS source_stage, s.expires AS source_expires, s.flags AS source_flags, s.epoch AS source_epoch, s.terms AS source_terms, s.owners AS source_owners
+      |FROM (SELECT key, body, s1 AS profile, s2 AS state, n1 AS due, n2 AS epoch FROM jobs WHERE s1 = {profile:String} AND s2 IN ('${JobState.Queued.code}', '${JobState.Running.code}')) AS j
+      |INNER JOIN (SELECT key, body AS head, s1 AS stage, s2 AS expires, n1 AS flags, n2 AS epoch, a1 AS terms, a2 AS owners FROM sources
+      |  WHERE bitAnd(n1, ${SourceRow.Eligible}) = ${SourceRow.Eligible} AND (s2 = '' OR s2 > {now:String}) AND JSONExtractString(body, 'target') = {profile:String} AND ${allowedOr("a2", "1")}) AS s ON s.key = j.key
+      |WHERE j.epoch = s.epoch AND ((j.state = '${JobState.Queued.code}' AND j.due <= {retry:Int64}) OR (j.state = '${JobState.Running.code}' AND (j.due < {stamp:Int64}$changed)))
+      |ORDER BY key ASC LIMIT 1)""".stripMargin
+    val parameters = common ++ List("profile" -> Parameter.Text(profile.getOrElse(throw new IllegalStateException("retrieval invariant: a claim without a profile"))),
+      "now" -> Parameter.Text(now), "retry" -> Parameter.Whole(retry), "stamp" -> Parameter.Whole(Math.multiplyExact(stamp, JobRow.MicrosPerMilli)))
+    (SnapshotQuery(text, jobs :: sources :: preferenceTable.toList, parameters), record => {
+      val key = record.text("key")
+      DueJob(key, record.whole("policy"),
+        JobRow.of(Row(Names.Job, key, record.text("job"), Columns(record.text("job_profile"), record.text("job_state"), record.whole("job_due"), record.whole("job_epoch"), 0L, Vector.empty, Vector.empty))),
+        SourceRow.of(Row(Names.Source, key, record.text("source"), Columns(record.text("source_stage"), record.text("source_expires"), record.whole("source_flags"), record.whole("source_epoch"), 0L,
+          record.texts("source_terms"), record.texts("source_owners")))))
+    })
+  }
+
+  /** What the preference rows say of `owners` (their keys). */
+  def preferenceState(rows: PreferenceRows, owners: Vector[String]): (SnapshotQuery, Record => PreferenceState) = {
+    val text = s"""SELECT toUInt64(countIf(setting = 0)) AS refusing, toUInt64(countIf(setting = 1)) AS allowing, toInt64(sum(toInt64(epoch))) AS epoch FROM (
+      |  SELECT substring(key, {preference_skip:UInt64}) AS owner, (${rows.enabled}) AS setting, (${rows.epoch}) AS epoch FROM preferences) WHERE has({owners:Array(String)}, owner)""".stripMargin
+    (SnapshotQuery(text, List(SnapshotTable("preferences", rows.kind, rows.prefix)), List("preference_skip" -> Parameter.Whole(rows.prefix.length + 1L), "owners" -> array(owners, plain = true))),
+      record => PreferenceState(record.whole("refusing"), record.whole("allowing"), record.whole("epoch")))
+  }
+
+  def answer[A](rows: Vector[A]): A = one(rows)
+}

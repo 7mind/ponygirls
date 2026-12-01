@@ -1,0 +1,101 @@
+package ponygirls.retrieval.clickhouse
+
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, KeyRange, OwnedServer, ReadView, Row, StagedTable, StagedValue, TestDatabase, WriteView}
+import ponygirls.retrieval.{RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.contract.{Backend, BackendSuite}
+
+/** The accounts' indexing preferences as the cases keep them in the test's `control` table: the stand-in of the
+  * account adapter, which this module does not have. One row for an account that made a choice: `n1` its choice (1
+  * enable, 0 disable, -1 none), `n2` its epoch, which advances as `IndexingPreferenceSql` advances it. */
+private[clickhouse] object TestPreferences {
+  val Kind = "test.indexing-preference"
+  val Prefix = "preference/"
+  private val None = -1L
+  def rows(policy: IndexingPolicy): PreferenceRows = PreferenceRows(Kind, Prefix, Names.digest, s"nullIf(n1, $None)", "n2", policy.defaultEnabled)
+  private def choice(code: Long): IndexingChoice = IndexingChoice.values.find(_.setting == Option.when(code != None)(code == 1L)).get
+  def choose(view: WriteView, policy: IndexingPolicy, owner: String, chosen: IndexingChoice): Unit = {
+    val key = Prefix + Names.digest(owner)
+    val before = view.get(Kind, key).fold(IndexingPreference.inherited)(row => IndexingPreference(choice(row.columns.n1), IndexingChoice.Inherit, row.columns.n2))
+    val requested = before.copy(choice = chosen)
+    if (before != requested) {
+      val epoch = if (before.enabled(policy) == requested.enabled(policy)) before.epoch else before.epoch + 1
+      view.put(Row(Kind, key, "", Columns("", "", chosen.setting.fold(None)(enabled => if (enabled) 1L else 0L), epoch, 0L, Vector.empty, Vector.empty)))
+    }
+  }
+}
+
+/** ClickHouse through `ClickHouseRetrieval`: one engine over a database of the owned server, a unit of the engine for
+  * each unit of work. Every index of the backend shares the database's `control` table, as the namespaces of a service
+  * do. */
+private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engine: ClickHouseEngine) extends Backend {
+  private var created = Set.empty[StagedTable]
+  /** The adapter itself, with its tables in the database. */
+  def adapter(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, policy: Option[IndexingPolicy]): ClickHouseRetrieval = {
+    val index = new ClickHouseRetrieval(namespace, profile, candidatesPerLeg, policy.map(TestPreferences.rows))
+    val missing = synchronized(index.tables.filterNot(created))
+    if (missing.nonEmpty) {
+      engine.createTables(missing).unsafeRunSync()
+      synchronized { created = created ++ missing }
+    }
+    index
+  }
+  def index(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, policy: Option[IndexingPolicy]): RetrievalStore =
+    adapter(namespace, profile, candidatesPerLeg, policy).units(engine)
+  def choose(policy: IndexingPolicy, owner: String, choice: IndexingChoice): Unit = engine.write(TestPreferences.choose(_, policy, owner, choice)).unsafeRunSync()
+  /** A commit that sets the lease of every running job of the namespace into the past of the server's clock. */
+  def endLeases(namespace: String): Unit = engine.write { view =>
+    ClickHouseBackend.rows(view, Names.Job, namespace).map(row => row.key -> JobRow.of(row)).foreach { (key, job) =>
+      if (job.state == JobState.Running) view.put(job.copy(lease = Some(view.stamp - ClickHouseBackend.PastMillis)).row(key))
+    }
+  }.unsafeRunSync()
+
+  def read[A](work: ReadView => A): A = engine.read(work).unsafeRunSync()
+  /** The sources of the namespace by their ids, in the order of their keys. */
+  def sources(namespace: String): Vector[(String, SourceRow)] = read { view =>
+    ClickHouseBackend.rows(view, Names.Source, namespace).map(row => Names.text(row.key.substring(Names.base64(namespace).length + 1)) -> SourceRow.of(row))
+  }
+  /** The bodies of the chunks under one stage of a staged table. */
+  def bodies(table: StagedTable, namespace: String, id: String, stage: String): Vector[String] = read { view =>
+    view.staged(table, Names.base64(namespace), Names.base64(id), stage, 0L, ClickHouseBackend.Page).map(_.values(1)).collect { case StagedValue.Text(body) => body }
+  }
+  /** The live rows of the index's kinds that belong to the source: none after a purge. */
+  def rowsOf(namespace: String, id: String): Vector[Row] = read { view =>
+    val key = Names.base64(namespace) + "/" + Names.base64(id)
+    List(Names.Source, Names.Job, Names.Publication).flatMap(view.get(_, key)).toVector ++ view.range(KeyRange(Names.Accepted, key + "/", None, ClickHouseBackend.Page, reverse = false))
+  }
+}
+private[clickhouse] object ClickHouseBackend {
+  private val Page = 10000
+  private val PastMillis = 1000L
+  private def rows(view: ReadView, kind: String, namespace: String): Vector[Row] = {
+    val page = view.range(KeyRange(kind, Names.base64(namespace) + "/", None, Page, reverse = false))
+    assert(page.size < Page, "a case holds fewer rows than one read returns")
+    page
+  }
+}
+
+/** The cases of a contract suite on ClickHouse: one database of the owned server and one engine for the suite, a
+  * namespace of its own for each fixture. Without the owned server's environment every case fails. */
+private[clickhouse] trait OnClickHouse extends BackendSuite {
+  private var opened = Option.empty[(ClickHouseBackend, IO[Unit])]
+  /** The suite's backend, opened by its first case. */
+  protected def clickhouse: ClickHouseBackend = synchronized {
+    opened.getOrElse {
+      val db = new TestDatabase(OwnedServer.required)
+      val (engine, release) = ClickHouseEngine.resource(Engines.config(db, Engines.Units)).allocated.unsafeRunSync()
+      val started = (new ClickHouseBackend(db, engine), release)
+      opened = Some(started)
+      started
+    }._1
+  }
+  protected def backend(): Backend = clickhouse
+  override def afterAll(): Unit = {
+    synchronized(opened).foreach { (backend, release) =>
+      try release.unsafeRunSync() finally backend.db.close()
+    }
+    super.afterAll()
+  }
+}
