@@ -106,6 +106,8 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
     _ <- world.post(Alice, "pi:a1", "old")
     _ <- world.time.advance((RetentionDays + 1).days)
     _ <- refuse(f, conflict, times = StoreFailures.Repeats)
+    // The read of the room ids is refused as often, and made again too.
+    _ <- f.store.failNext(StoreEntry.Read, conflict, FailurePoint.Refused, times = StoreFailures.Repeats)
     before <- f.store.units(StoreEntry.Transaction)
     swept <- world.service.sweepRooms
     after <- f.store.units(StoreEntry.Transaction)
