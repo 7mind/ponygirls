@@ -20,8 +20,8 @@ until step 3.
 - `main` is at `8c4b711b`: fully verified (`scripts/verify all`, restart acceptance POOL, native indexing
   recovery).
 - The integration branch `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`) is ahead of
-  `main` by slices S2-P, F11, F2, S2-E, F9 and F7, each reviewed and merged; `scripts/verify all` passed on `83282f25`
-  (all six; Log, 01:34 UTC), without landing.
+  `main` by slices S2-P, F11, F2, S2-E, F9 and F7, each reviewed and merged; `scripts/verify all` passed on `ae3734a3`
+  (everything merged so far; Log, 2026-12-01 06:25 UTC), without landing.
   None of it is landed: the last landing run (on `5e90aa4d`) ended with case 6 of the restart acceptance INVALID
   for a reason outside the tree, and the owner has been asked how to proceed (Q264).
 - Running when this was written: S2-H1 (`agent/haystack-clickhouse`), with a review gate. The accounts follow-up
@@ -453,6 +453,14 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   published off as the issuing unit begins, the reply is 401 and yet a token row of the suspended account is
   committed. The secret is not returned, so this is a stray row, not a bypass as far as read; to be reproduced
   on PostgreSQL and brought to the owner before any correction.
+- 2026-12-01 06:25 UTC: `scripts/verify all` on a clean detached worktree at `ae3734a3` (the integration branch
+  with S2-P, F11, F2, S2-E, S2-E2, F9, F7, S2-A, S2-R and the accounts follow-up), under the shared verify lock,
+  **without landing**: exit 0, 57 member checks (22 built, 35 reused), no failure. `chronicle-backend-full` 203
+  suites, 1,989 cases; `haystack-jvm` 60 / 851; `shared-jvm` 68 / 672; `manure-backend` 34 / 505; `blabber-jvm`
+  20 / 670; `clickhouse-runtime-jvm` 12 / 160; `service-auth-clickhouse-jvm` 10 / 159; `retrieval-clickhouse-jvm`
+  11 / 83 (reused: built on the same inputs by its slice's author). Log:
+  `.local/storage-ports/verify-ae3734a3-1/` (untracked). Still missing for a landing of this tree: the restart
+  acceptance (Q264) and the native indexing-recovery acceptance.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
