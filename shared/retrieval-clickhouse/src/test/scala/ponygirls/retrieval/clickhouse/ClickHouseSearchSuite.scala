@@ -69,6 +69,37 @@ final class ClickHouseSearchSuite extends ServerSuite {
     }
   }
 
+  store.test("a text of more words than the server's text function is documented to take in one call (64) is asked whole: by words and in a hybrid query, up to the longest text the port takes, as the in-memory index answers it") { db =>
+    // 409 distinct words of four characters: 2044 characters, four below the port's bound.
+    val vocabulary = Vector.tabulate(409)(i => f"w$i%03d")
+    val longest = vocabulary.mkString(" ")
+    assert(longest.length <= RetrievalUnit.MaxQueryLength && longest.length > RetrievalUnit.MaxQueryLength - 5)
+    // The bound the server's function is documented with, whatever the adapter does about it.
+    val calls = 64
+    // What each source holds: every word; every word twice; all but the last; exactly one call's worth and one more; a
+    // word of each call left out in turn, so that every call of a long text decides for some source.
+    val held = List("all" -> vocabulary, "twice" -> (vocabulary ++ vocabulary), "but-last" -> vocabulary.dropRight(1), "one-call" -> vocabulary.take(calls),
+      "one-call-and-one" -> vocabulary.take(calls + 1)) ++ (0 until vocabulary.size by calls).map(first => f"without-$first%03d" -> vocabulary.patch(first, Nil, 1))
+    val texts = List(calls - 1, calls, calls + 1, 2 * calls, 2 * calls + 1, vocabulary.size).map(count => vocabulary.take(count).mkString(" ")) :+ vocabulary.reverse.mkString(" ")
+    paired(db, Some(ControlledFixtures.profile), CandidatePolicy.candidatesPerLeg) { pair =>
+      pair.each(_.unit(unit => held.foreach((id, words) => unit.put(source(id, words.mkString(" "), Set("reader"))))))
+      val vectors = held.map(_._1).zipWithIndex.map((id, place) => id -> List(1.0, 0.01 * (place + 1), 0.0)).toMap
+      pair.publish((id, _) => vectors(id))
+      for (mode <- List(RetrievalMode.Lexical, RetrievalMode.Hybrid); text <- texts) {
+        val q = query(mode).copy(text = text)
+        val embedded = Option.when(mode != RetrievalMode.Lexical)(vector)
+        val (here, there) = (pair.clickhouse.read(_.search(q, embedded)), pair.memory.read(_.search(q, embedded)))
+        assertEquals(told(here), told(there), s"$mode ${text.take(24)} (${text.length} characters)")
+        here.hits.zip(there.hits).foreach((mine, theirs) => assertEqualsDouble(mine.score, theirs.score, 1e-9, s"$mode ${text.length}"))
+      }
+      // The rule itself for the longest text: the sources that hold all 409 words, and no source that lacks one of any call.
+      val found = pair.clickhouse.search(query(RetrievalMode.Lexical).copy(text = longest))
+      assertEquals(found.hits.map(hit => hit.id -> hit.score), List("twice" -> 818.0, "all" -> 409.0))
+      assertEquals(pair.clickhouse.search(query(RetrievalMode.Lexical).copy(text = vocabulary.take(calls + 1).mkString(" "))).hits.map(_.id).toSet,
+        Set("all", "twice", "but-last", "one-call-and-one") ++ held.map(_._1).filter(id => id.startsWith("without-") && id != "without-000" && id != f"without-$calls%03d"))
+    }
+  }
+
   store.test("the semantic leg, the hybrid legs and their fusion rank a corpus as the in-memory index ranks it: hits, totals, pending and scores, under scopes, windows and pages") { db =>
     val dimensions = 8
     val window = 12
@@ -121,7 +152,8 @@ final class ClickHouseSearchSuite extends ServerSuite {
     * administrator's override and the epoch, each `null` or absent when it is not set. */
   private object JsonPreferences {
     val Kind = "test.account-preference"
-    val Prefix = "indexing/"
+    // Not ASCII: the index cuts an account's key out of a row's key on the server, which counts bytes.
+    val Prefix = "préférence/индекс/"
     def rows(policy: IndexingPolicy): PreferenceRows = PreferenceRows(Kind, Prefix, Names.digest,
       "coalesce(JSONExtract(body, 'override', 'Nullable(UInt8)'), JSONExtract(body, 'choice', 'Nullable(UInt8)'))", "JSONExtractInt(body, 'epoch')", policy.defaultEnabled)
     private def read(body: Json): IndexingPreference = {

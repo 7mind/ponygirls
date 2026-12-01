@@ -81,13 +81,6 @@ private[clickhouse] object ClickHouseBackend {
 /** The cases of a contract suite on ClickHouse: one database of the owned server and one engine for the suite, a
   * namespace of its own for each fixture. Without the owned server's environment every case fails. */
 private[clickhouse] trait OnClickHouse extends BackendSuite {
-  // The bound of a case on this store, in place of munit's default of 30 s (decision Q265). It is a guard against a
-  // hang, not a budget. The arithmetic: a unit that writes is one synced block, 10 to 25 of them a second by the design
-  // (Q261). "caller-owned page limits above 100" makes 805 units that write (201 projections, and for each a claim, an
-  // acceptance and a publication, each a unit as a worker's are): 32 to 80 s before any load of the host. "ACL and typed
-  // filters precede each candidate-window leg" makes 6 units, of which one projects 240 sources (240 synced staged
-  // INSERTs) and one claims, accepts and publishes them (240 more, and about 1 700 statements).
-  override val munitTimeout: Duration = OnClickHouse.CaseBound
   private var opened = Option.empty[(ClickHouseBackend, IO[Unit])]
   /** The suite's backend, opened by its first case. */
   protected def clickhouse: ClickHouseBackend = synchronized {
@@ -107,6 +100,19 @@ private[clickhouse] trait OnClickHouse extends BackendSuite {
     super.afterAll()
   }
 }
-private[clickhouse] object OnClickHouse {
+/** The two contract suites that hold a case which cannot fit munit's default of 30 s on this store (decision Q265),
+  * and no other suite: the other legs keep the default. The bound is a guard against a hang, not a budget.
+  *
+  * The arithmetic: a unit that writes is one synced block, 10 to 25 of them a second by the design (Q261).
+  * `RetrievalContractTest`, "caller-owned page limits above 100", makes 805 units that write (201 projections, and for
+  * each a claim, an acceptance and a publication, each a unit as a worker's are): 32 to 80 s before any load of the
+  * host; measured 41 to 47 s, and 31.5 s with the server's data on a tmpfs. `AuthorizedCandidateTest`, "ACL and typed
+  * filters precede each candidate-window leg", makes 6 units, of which one projects 240 sources (240 synced staged
+  * INSERTs) and one claims, accepts and publishes them (240 more, and about 1 700 statements): measured 28 to 30 s.
+  * The longest case of every other contract suite takes under 5 s here. */
+private[clickhouse] trait ManyUnits extends OnClickHouse {
+  override val munitTimeout: Duration = ManyUnits.CaseBound
+}
+private[clickhouse] object ManyUnits {
   val CaseBound: FiniteDuration = 5.minutes
 }
