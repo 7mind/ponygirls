@@ -69,15 +69,20 @@ final class PostgresTimeBoundsHttpTest extends ContractSuite {
           before <- read(http, ws)
           // Another session holds the items' table: a read of it waits, until PostgreSQL ends its statement.
           _ <- IO.blocking { other.setAutoCommit(false); statement(other, "LOCK TABLE items IN ACCESS EXCLUSIVE MODE") }
-          first <- read(http, ws).start
+          // A read with the instant at which its answer was there.
+          answered = read(http, ws).flatMap(answer => IO.monotonic.map(answer -> _))
+          first <- answered.start
           _ <- untilWaiting(80)
           // The pool's one connection is the first read's: this one waits for it, until the queue's bound.
-          queued <- read(http, ws)
-          ended <- first.joinWithNever
+          (queued, queuedAt) <- answered
+          (ended, endedAt) <- first.joinWithNever
           _ <- IO.blocking(other.rollback())
           after <- read(http, ws)
         } yield {
           assertEquals((before._1._1, queued._1, ended._1, after._1._1), (200, Unavailable, Unavailable, 200))
+          // The queue's bound ended the second read, and not the statement's: it was answered while the first one,
+          // which held the pool's one connection, still waited for the table.
+          assert(queuedAt < endedAt, s"the queued read was answered ${queuedAt - endedAt} after the read that held the connection")
           assert(queued._2 >= QueueBound, s"the queued read was answered after ${queued._2}")
           assert(ended._2 >= StatementBound, s"the read of the held table was answered after ${ended._2}")
         }
