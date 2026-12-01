@@ -107,6 +107,26 @@ evidence = json.loads(server.succeed(FIXTURES + '/restart-evidence after --scope
 assert evidence['count'] > 0 and after[SERVER]['InvocationID'] != before[SERVER]['InvocationID']
 milestone('server-kill-automatic-restart-and-statements-pass')
 
+# A start attempt of the server fails while the start jobs of the keys and of their consumers wait for it: another
+# process holds its port. The server is tried again by itself, and once an attempt succeeds everything that waited is
+# started: every key's readiness unit and every consumer is active, and nothing was started by hand in between.
+server.succeed('systemctl stop ' + SERVER)
+wait(lambda s: all(s[u]['ActiveState'] == 'inactive' for u in UNITS), 'a manual stop did not stop the chain')
+server.succeed('systemd-run --unit=clickhouse-graph-port-holder ' + FIXTURES + '/hold-port')
+server.wait_until_succeeds("ss -H -ltn 'sport = :18123' | grep -q 127.0.0.1", timeout=60)
+before = snapshot()
+reference = json.loads(server.succeed(FIXTURES + '/restart-evidence capture --scope system'))
+server.succeed('systemctl start --no-block ' + ' '.join(CONSUMERS))
+deadline = time.monotonic() + 120
+while json.loads(server.succeed(FIXTURES + '/restart-evidence after --scope system --unit ' + SERVER + ' --cursor ' + shlex.quote(reference['cursor']) + ' --boot ' + shlex.quote(reference['bootId'])))['count'] < 1:
+    assert time.monotonic() < deadline, 'no start attempt of the server failed and was scheduled again while its port was held'
+    time.sleep(1)
+assert snapshot([SERVER])[SERVER]['ActiveState'] != 'active'
+server.succeed('systemctl stop clickhouse-graph-port-holder')
+after = ready(); probes()
+assert all(after[u]['startCount'] > before[u]['startCount'] for u in UNITS)
+milestone('failed-start-attempt-of-the-server-then-a-later-one-brings-keys-and-consumers-up-unaided')
+
 # A manual stop stops what requires the server; starting the server alone brings no key back; a consumer started by
 # hand brings its own key's unit, and the other key's chain stays down.
 server.succeed('systemctl stop ' + SERVER)
