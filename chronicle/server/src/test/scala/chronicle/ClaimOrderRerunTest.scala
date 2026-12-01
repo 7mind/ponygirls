@@ -9,9 +9,10 @@ import scala.concurrent.duration.*
   * TransientPublicationTest A2). The suites themselves stay as they are, under the default order.
   *
   * On both stores (slice F7): every claim of these cases is the port's lane claim (JobClaims.claimInLane: ClaimOrder's
-  * on PostgreSQL, the rule's in memory); a case reads its jobs as the store keeps them, retries one as its owner and sets
-  * a hold's end through the store (ContractStore.job, queueRow, retry, plant). The supersession at a start of the database
-  * is the PostgreSQL leg's (ClaimOrderRerunTest), which also keeps the owner's status read of the jobs. What a hold, a
+  * on PostgreSQL, the rule's in memory); a case reads its jobs through the owner's status read (SessionReads.statuses), as
+  * before the contract, each read held against the store's record of the job; it retries a job as its owner and sets a
+  * hold's end through the store (ContractStore.job, queueRow, retry, plant). The supersession at a start of the database
+  * is the PostgreSQL leg's (ClaimOrderRerunTest). What a hold, a
   * failed attempt and an ended lease are under today's order, JobHoldsContract states on both stores. */
 abstract class ClaimOrderRerunContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ClaimOrderFixtures.*
@@ -19,8 +20,11 @@ abstract class ClaimOrderRerunContract(adapter: StoreAdapter) extends munit.FunS
   protected type JobRead = UUID => (JobState,Option[String])
   /** The job as the store keeps it. */
   protected def kept(s: ContractStore)(id: UUID): (JobState,Option[String]) = { val job=s.job(id); (job.state,job.error) }
-  /** One empty store for one case under the waiting order on four lanes, with the read of its jobs. */
-  protected def rerun(f: (ContractStore,JobRead) => Unit): Unit = store(adapter)(s => f(s,kept(s)))
+  /** One empty store for one case under the waiting order on four lanes, with the read of its jobs: what the owner's
+    * status read shows of a job, which is what the store keeps of it. */
+  protected def rerun(f: (ContractStore,JobRead) => Unit): Unit = store(adapter) { s =>
+    f(s,id => { val shown=s.archive.statuses("a",0,100).jobs.find(_.id==id).map(job => (job.state,job.error)); assertEquals(shown,Some(kept(s)(id))); shown.get })
+  }
   private def revise(a: SessionArchive,request: IngestRequest,head: Int): IngestReceipt = a.ingest("a",request.copy(requestId=UUID.randomUUID(),expectedRevision=head))
   protected def any(c: Config,a: SessionArchive,lease: Int = 300): Option[Claim] = claimAs(c,a,Set(c.profile),ClaimScope.AllOwners,lease)
 
@@ -93,11 +97,6 @@ final class ClaimOrderRerunDummyTest extends ClaimOrderRerunContract(MemoryAdapt
   * database of scripts/test-postgres.sh every case fails, as before the contract. */
 final class ClaimOrderRerunTest extends ClaimOrderRerunContract(PostgresAdapter) with ClaimOrderRequiresPostgres {
   import ClaimOrderFixtures.*
-  /** The contract's cases read their jobs through the owner's status read (PostgresArchive.statuses, which no port has), as
-    * they did before the contract; each read is held against the store's record of the job. */
-  override protected def rerun(f: (ContractStore,JobRead) => Unit): Unit = postgres { (s,_,a) =>
-    f(s,id => { val shown=a.statuses("a",0,100).jobs.find(_.id==id).map(job => (job.state,job.error)); assertEquals(shown,Some(kept(s)(id))); shown.get })
-  }
 
   // PostgreSQL-only: a start of the database (Database.initialize), and the Running job of an older revision that it ends, planted by SQL with a failure's code and stage.
   test("T7 (PostgresBehaviorTest): start-up supersession ends pre-existing obsolete unfinished jobs without rewriting terminal verdicts; the waiting order then claims the head") { postgres { (s,db,a) =>
