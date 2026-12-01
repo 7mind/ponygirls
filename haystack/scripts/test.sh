@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Inner loop: runs Haystack test parts with their existing runners, concurrently where they share no state. Run inside
 # `nix develop .#chronicle` after `npm ci` in haystack and haystack/cli. It is for iteration, not evidence: full
-# verification is `scripts/verify haystack`. `native` and `browser` run against the native ELF built from this tree
-# (`nix build .#haystack.nativeArtifact`: new files must be tracked, `git add -N`); `browser` uses the Chromium and nginx
-# of the flake's pinned nixpkgs. `jvm` runs the server's suites on memory and PostgreSQL, `clickhouse` their ClickHouse
-# legs and the suites of the ClickHouse storage, against a ClickHouse server the runner owns, `provisioned` the storage
-# as the restricted user of a database the managed ClickHouse provider made (nix/clickhouse). Without arguments every
-# part runs.
+# verification is `scripts/verify haystack`. `native`, `clickhouse-native` and `browser` run against the native ELF built
+# from this tree (`nix build .#haystack.nativeArtifact`: new files must be tracked, `git add -N`); `browser` uses the
+# Chromium and nginx of the flake's pinned nixpkgs. `native` is the transport suite on PostgreSQL, `clickhouse-native`
+# the same suite with servers whose configuration selects ClickHouse, on a ClickHouse server the runner owns. `jvm` runs
+# the server's suites on memory and PostgreSQL, `clickhouse` their ClickHouse legs and the suites of the ClickHouse
+# storage, against a ClickHouse server the runner owns, `provisioned` the storage as the restricted user of a database
+# the managed ClickHouse provider made (nix/clickhouse). Without arguments every part runs.
 set -euo pipefail
-usage='Usage: haystack/scripts/test.sh [jvm|clickhouse|provisioned|native|web|browser|cli]...'
-all_parts=(jvm clickhouse provisioned native web browser cli)
-# `browser` reinstalls haystack/node_modules (npm ci --offline), which `native` and `web` read: they run in sequence.
-node_parts=(browser native web)
+usage='Usage: haystack/scripts/test.sh [jvm|clickhouse|provisioned|native|clickhouse-native|web|browser|cli]...'
+all_parts=(jvm clickhouse provisioned native clickhouse-native web browser cli)
+# `browser` reinstalls haystack/node_modules (npm ci --offline), which `native`, `clickhouse-native` and `web` read: they
+# run in sequence.
+node_parts=(browser native clickhouse-native web)
 # The sbt parts share one build (and haystack/server/target/test-reports): they run in sequence.
 sbt_parts=(jvm clickhouse provisioned)
 cd "$(dirname "$0")/../.."
@@ -27,6 +29,11 @@ part_native() {
   HAYSTACK_ARTIFACT_KIND=native HAYSTACK_SERVER_ARTIFACT_FILE="$server" HAYSTACK_SERVER_COMMAND="$server" \
     bash haystack/scripts/test-current.sh
 }
+# The transport suite with the same ELF on ClickHouse (the runner of haystack-clickhouse-native).
+part_clickhouse-native() {
+  HAYSTACK_TEST_STORAGE=clickhouse HAYSTACK_ARTIFACT_KIND=native HAYSTACK_SERVER_ARTIFACT_FILE="$server" \
+    HAYSTACK_SERVER_COMMAND="$server" bash haystack/scripts/test-current.sh
+}
 part_web() { cd haystack/web && npm run typecheck && npm test; }
 part_browser() {
   HAYSTACK_ARTIFACT_KIND=native HAYSTACK_SERVER_ARTIFACT_FILE="$server" HAYSTACK_SERVER_COMMAND="$server" \
@@ -41,7 +48,7 @@ for part in "${parts[@]}"; do
   if ! contains "$part" "${all_parts[@]}" || contains "$part" "${checked[@]}"; then echo "$usage" >&2; exit 2; fi
   checked+=("$part")
 done
-if contains native "${parts[@]}" || contains browser "${parts[@]}"; then
+if contains native "${parts[@]}" || contains clickhouse-native "${parts[@]}" || contains browser "${parts[@]}"; then
   server="$(nix build --no-link --print-out-paths .#haystack.nativeArtifact)/libexec/haystack-server"
 fi
 if contains browser "${parts[@]}"; then
