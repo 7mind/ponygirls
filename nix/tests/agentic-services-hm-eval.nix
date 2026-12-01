@@ -310,7 +310,9 @@ assert builtins.removeAttrs onClickhouse.systemd.user.services [ "ivm-haystack" 
   == builtins.removeAttrs units [ "ivm-haystack" "ivm-haystack-migrate" "ivm-haystack-backup" "ivm-services-setup" ];
 # No backup of a ClickHouse store, and a warning that says what a cold copy needs.
 assert builtins.length onClickhouse.warnings == 1 && lib.all (part: lib.hasInfix part (builtins.head onClickhouse.warnings))
-  [ "smind.hm.services.agentic.haystack: storage = \"clickhouse\"" "cold copy" "ponygirls-clickhouse.service" "state root" ];
+  [ "smind.hm.services.agentic.haystack: storage = \"clickhouse\"" "cold copy" "ponygirls-clickhouse.service" "state root"
+    # What to start after the copy: the service's unit under this stack's prefix.
+    "then start ivm-haystack.service, which starts the key's unit and the server through Requires" ];
 # Both sections: the units wait for the selected store alone; PostgreSQL's dump exists only while PostgreSQL is selected.
 assert (haystackUnits bothOnClickhouse).ivm-haystack-migrate.Unit.Requires == [ keyUnit ] && !(haystackUnits bothOnClickhouse ? ivm-haystack-backup) && bothOnClickhouse.systemd.user.timers == { };
 assert builtins.attrNames (haystackUnits bothOnPostgresql) == builtins.attrNames (haystackUnits cfg) && (haystackUnits bothOnPostgresql).ivm-haystack-backup == units.ivm-haystack-backup;

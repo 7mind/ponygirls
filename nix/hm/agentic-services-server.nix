@@ -488,7 +488,7 @@ in
     ./service-postgres.nix ./service-clickhouse.nix (import ./agentic-services-server-options.nix { inherit inputs; }) ];
   config = lib.mkIf cfg.enable {
     assertions = import ./agentic-services-server-assertions.nix { inherit cfg lib pkgs serviceUsers accountsKeyFile blabberOrigins blabberRules; };
-    warnings = lib.optional (stores.haystack.enable && store.selected cfg.haystack) (store.backupWarning "smind.hm.services.agentic.haystack");
+    warnings = lib.optional (stores.haystack.enable && store.selected cfg.haystack) (store.backupWarning { context = "smind.hm.services.agentic.haystack"; unit = "${cfg.unitPrefix}-haystack.service"; });
     # Retain the actual renderer records for no-build configuration checks.
     lib.ponygirls.agenticServices = {
       proxyConfig = nginxConfig;

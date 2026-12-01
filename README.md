@@ -712,8 +712,11 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
     module warning says so at every evaluation. What an operator can rely on
     is a cold copy: stop `ponygirls-clickhouse.service` (the units that require
     it stop with it), copy the provider's whole state root with ownership and
-    modes, start it again; the password files are kept separately. A copy
-    taken while the server runs is not a backup.
+    modes, then start Haystack's unit, `<prefix>-haystack.service` (NixOS:
+    `haystack.service`), which starts the key's unit and the server through
+    `Requires`. Starting `ponygirls-clickhouse.service` alone is not enough:
+    it brings back neither the key's unit nor Haystack. The password files
+    are kept separately. A copy taken while the server runs is not a backup.
   - Refused at evaluation: `storage = "clickhouse"` without the `clickhouse`
     options, PostgreSQL without `database`, a `clickhouse.url` the server
     would refuse (anything but `http` or `https`, user information, a path, a
