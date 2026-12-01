@@ -558,3 +558,4 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
 
 final class MemoryLiveSuite extends LiveContract(MemoryAdapter)
 final class PostgresLiveSuite extends LiveContract(PostgresAdapter)
+final class BatchingLiveSuite extends LiveContract(BatchingAdapter)
