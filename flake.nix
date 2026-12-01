@@ -1375,6 +1375,9 @@
             haystackPackage = self.packages.${system}.haystack;
             storage = "clickhouse";
           };
+          # `haystack-server migrate-store` as the same executable runs it, on an owned PostgreSQL database and an owned
+          # ClickHouse server in one sandbox.
+          haystack-migrate-store-native = import ./nix/tests/haystack-migrate-store-native.nix { inherit pkgs; haystackPackage = self.packages.${system}.haystack; };
           blabber = self.packages.${system}.blabber;
           blabber-native = import ./nix/tests/blabber-native.nix { inherit pkgs; blabberPackage = self.packages.${system}.blabber; };
           # The contract suite's real-server world against the packaged native executable on the owned fixture (U12).
@@ -1517,8 +1520,9 @@
                 haystack-clickhouse-provisioned-jvm
                 # The native executable serving its HTTP API on ClickHouse: haystack-native's suites on that store.
                 haystack-clickhouse-native
-                # The migration from PostgreSQL to ClickHouse (haystack-server migrate-store) on both owned stores.
-                haystack-both-stores-jvm;
+                # The migration from PostgreSQL to ClickHouse (haystack-server migrate-store) on both owned stores: the
+                # suites of the JVM, and the command as the native executable runs it.
+                haystack-both-stores-jvm haystack-migrate-store-native;
               inherit (packages) haystack-cli;
             };
             manure = {
