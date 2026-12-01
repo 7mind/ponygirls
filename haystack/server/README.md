@@ -488,8 +488,13 @@ PostgreSQL lane, none changed. What `ClickHouseMainTest` holds of a child JVM wa
 while the ClickHouse server is killed, and served again once it is back, the first write after one more `503`; a
 start with the server away ending at `startWaitMs` with the wait's line and the failure line; a database and a user
 the server does not know ending a start at once (`clickhouse-81`, `clickhouse-516`); a broken chain ending the
-serving process with `stage=serve code=store-fault` and exit 1; SIGTERM, exit 0. Not exercised: `https` to the
-server (which certificates the static image trusts).
+serving process with `stage=serve code=store-fault` and exit 1; SIGTERM, exit 0.
+
+`https` to the server is no lane of a suite. One probe of it: before a TLS listener with a certificate made for the
+run, the executable's own trust refuses the certificate, and a start ends as for a server that is away
+(`code=clickhouse-unreachable` at `startWaitMs`, nothing sent); with `-Djavax.net.ssl.trustStore=FILE`,
+`-Djavax.net.ssl.trustStorePassword=…` and `-Djavax.net.ssl.trustStoreType=PKCS12` as its first arguments, `migrate`
+succeeds through the listener. Whether the trust the image was built with holds the public roots was not tested.
 
 Measured on 2026-12-01 on the host of the figures above (1-minute load average 24 to 66): the native executable of
 `2f088dcb` through HTTP on loopback, one request at a time unless said, the items of the measurements above (about
@@ -536,8 +541,8 @@ suites' owned ClickHouse server and a PostgreSQL 18 cluster made by `initdb`. Mi
   The other 41 cases take half as long again on ClickHouse.
 
 Raw output and the probes (not part of the suites): `.local/storage-ports/evidence/haystack-clickhouse-native/` of
-the main checkout (`measure-*.log`, `suite-rss-*.json`, `probe-main-native.txt`, `probe-store-fault-native.txt`),
-outside git.
+the main checkout (`measure-*.log`, `suite-rss-*.json`, `probe-main-native.txt`, `probe-store-fault-native.txt`,
+`probe-https-native.txt`), outside git.
 
 ### Tests
 
@@ -639,8 +644,9 @@ Next, for Haystack:
   the password as a credential; a configuration that selects ClickHouse is written by hand today. A managed
   single-node ClickHouse for the modules is slice S2-H3. Nothing gives the native executable a heap bound either
   ("The native executable").
-- **`https` to the ClickHouse server from the native executable**: the configuration accepts the scheme, and no
-  run was made with it.
+- **`https` to the ClickHouse server**: the configuration accepts the scheme and the native executable speaks it
+  ("The native executable"), but nothing gives it a trust store or tests the path, and a certificate it does not
+  trust reads as a server that is away.
 
 Then:
 
