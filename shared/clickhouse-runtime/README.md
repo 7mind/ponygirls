@@ -3,8 +3,8 @@
 The engine of `docs/drafts/20261130-1730-clickhouse-storage-design.md` (called "the design" below; its section
 numbers are given in brackets): units of work over one database of one self-hosted, non-replicated ClickHouse server,
 committed by one block into a `control` table under a deduplication token. It is the building block of the ClickHouse
-storage adapters (owner decision Q261). It contains no service adapter, no storage port and no service code, and no
-service depends on it yet.
+storage adapters (owner decision Q261). It contains no service adapter, no storage port and no service code. Haystack's
+ClickHouse storage (`haystack.storage.clickhouse`) is built on it; no service is wired to it yet.
 
 ```scala
 import ponygirls.clickhouse.*
@@ -307,7 +307,7 @@ body included.
 shared/clickhouse-runtime/scripts/test-clickhouse.sh            # in nix develop .#backend or .#chronicle
 shared/clickhouse-runtime/scripts/test-clickhouse.sh --docker   # the same against a container (development)
 shared/scripts/test.sh clickhouse                               # the same runner as a part of the shared inner loop
-nix build .#checks.x86_64-linux.clickhouse-runtime-jvm          # the check, a member of verify-all
+nix build .#checks.x86_64-linux.clickhouse-runtime-jvm          # the check, a member of verify-haystack and verify-all
 ```
 
 The suites never start a server. `nix/tests/with-owned-clickhouse.py COMMAND…` owns one and gives the command
@@ -378,8 +378,8 @@ For the adapter slices:
   a new stage.
 - `OwnedServer`, `TestDatabase`, `FaultProxy` and `Script` are test sources of this module: an adapter's module needs a
   test-to-test dependency on it to use them.
-- The check `clickhouse-runtime-jvm` is a member of `verify-all` only. A service that comes to depend on the module
-  adds it to its own verify set.
+- The check `clickhouse-runtime-jvm` is a member of `verify-haystack` (Haystack's ClickHouse storage is built on the
+  module) and of `verify-all`. Another service that comes to depend on the module adds it to its own verify set.
 
 Of the engine:
 

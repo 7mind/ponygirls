@@ -3,7 +3,8 @@
 # parts share one build and run in sequence). Run inside `nix develop .#chronicle` after `npm ci` in chronicle/web (the
 # account-web browser test loads its Playwright). It is for iteration, not evidence: full verification is
 # `scripts/verify all` (the shared-jvm and account-web-browser checks are members of every service's verify target, the
-# clickhouse-runtime-jvm, service-auth-clickhouse-jvm and retrieval-clickhouse-jvm checks of `all`). Without arguments every part runs.
+# clickhouse-runtime-jvm, service-auth-clickhouse-jvm and retrieval-clickhouse-jvm checks of `haystack`, whose ClickHouse
+# storage is built on them, and of `all`). Without arguments every part runs.
 set -euo pipefail
 usage='Usage: shared/scripts/test.sh [jvm|clickhouse|accounts-clickhouse|retrieval-clickhouse|account-web]...'
 all_parts=(jvm clickhouse accounts-clickhouse retrieval-clickhouse account-web)

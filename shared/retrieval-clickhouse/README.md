@@ -4,7 +4,8 @@
 `RetrievalReads`; `RetrievalStore` of `shared/model-http`) on the ClickHouse storage engine of
 `shared/clickhouse-runtime` (called "the engine" below; "the design" is
 `docs/drafts/20261130-1730-clickhouse-storage-design.md`, section numbers in brackets). It is the first adapter on the
-engine (owner decision Q261) and no service uses it yet.
+engine (owner decision Q261). Haystack's ClickHouse storage (`haystack.storage.clickhouse`) puts an item's projection
+through it in the unit that writes the item; no service is wired to that storage yet.
 
 ```scala
 import ponygirls.retrieval.clickhouse.*
@@ -218,7 +219,7 @@ its statements.
 shared/retrieval-clickhouse/scripts/test-clickhouse.sh            # in nix develop .#backend or .#chronicle
 shared/retrieval-clickhouse/scripts/test-clickhouse.sh --docker   # the same against a container (development)
 shared/scripts/test.sh retrieval-clickhouse                       # the same runner as a part of the shared inner loop
-nix build .#checks.x86_64-linux.retrieval-clickhouse-jvm          # the check, a member of verify-all
+nix build .#checks.x86_64-linux.retrieval-clickhouse-jvm          # the check, a member of verify-haystack and verify-all
 shared/retrieval-clickhouse/scripts/measure.sh 768 1000 3 150 50  # the measurement above
 ```
 
@@ -279,5 +280,6 @@ leases on every store).
   space, and an index reads only publications of its own profile.
 - One vector scan for a hybrid query (it reads the candidates' vectors a second time), and a claim that does not read
   every job of the namespace.
-- The composition with a service: Haystack's items, the configuration that selects the store, the native image
-  (slice S2-H). No native image was built with this module; it uses no reflection.
+- A service wired to it: Haystack's storage composes it with its items (`haystack/server/README.md`), but the
+  configuration that selects the store and the native image are not built (slice S2-H2). No native image was built
+  with this module; it uses no reflection.

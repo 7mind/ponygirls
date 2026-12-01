@@ -89,15 +89,21 @@ private[clickhouse] object ItemRow {
   }
   def stored(row: Row): StoredItem = stored(row.key, row.body)
 
+  /** Some current items in key order, and whether more follow the last of them. */
+  final case class Page(items: Vector[StoredItem], more: Boolean)
   /** The rows of [[HaystackKinds.Item]] after the key `after` (`""`: from the first) in key order, as one statement at the
     * unit's snapshot: at most `rows` of them, and as many as fit `bytes` of keys and bodies (always one). A document
     * is up to 1 MiB, so a page is cut by what it weighs and not by a number of rows: an answer stays below the
     * engine's bound whatever the items hold, and a store of small items is read in few statements. */
-  def page(view: ReadView, after: String, rows: Int, bytes: Long): Vector[StoredItem] = view.select(SnapshotQuery(
-    s"""SELECT key, body FROM (SELECT key, body, sum(length(key) + length(body) + $LineBytes) OVER (ORDER BY key ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS reach
-       |FROM items WHERE key > {after:String}) WHERE reach <= {weight:UInt64} OR reach = length(key) + length(body) + $LineBytes ORDER BY key ASC LIMIT {most:UInt64}""".stripMargin,
-    List(SnapshotTable("items", HaystackKinds.Item, "")), List("after" -> Parameter.Text(after), "weight" -> Parameter.Whole(bytes), "most" -> Parameter.Whole(rows.toLong))))(
-    record => (record.text("key"), record.text("body"))).map(stored(_, _))
+  def page(view: ReadView, after: String, rows: Int, bytes: Long): Page = {
+    val read = view.select(SnapshotQuery(
+      s"""SELECT key, body, following FROM (SELECT key, body, count() OVER () AS following,
+         |sum(length(key) + length(body) + $LineBytes) OVER (ORDER BY key ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS reach FROM items WHERE key > {after:String})
+         |WHERE reach <= {weight:UInt64} OR reach = length(key) + length(body) + $LineBytes ORDER BY key ASC LIMIT {most:UInt64}""".stripMargin,
+      List(SnapshotTable("items", HaystackKinds.Item, "")), List("after" -> Parameter.Text(after), "weight" -> Parameter.Whole(bytes), "most" -> Parameter.Whole(rows.toLong))))(
+      record => (record.text("key"), record.text("body"), record.whole("following")))
+    Page(read.map((key, body, _) => stored(key, body)), read.headOption.exists(_._3 > read.size))
+  }
   /** What a row costs in an answer beside its key and its body. */
   private val LineBytes = 64
   /** Every current item, page by page; the pages are of the unit's one state. */
@@ -106,10 +112,10 @@ private[clickhouse] object ItemRow {
     var after = ""
     var more = true
     while (more) {
-      val items = page(view, after, rows, bytes)
-      found ++= items
-      items.lastOption.foreach(last => after = last.key.qualified)
-      more = items.nonEmpty
+      val read = page(view, after, rows, bytes)
+      found ++= read.items
+      read.items.lastOption.foreach(last => after = last.key.qualified)
+      more = read.more
     }
     found.result()
   }
