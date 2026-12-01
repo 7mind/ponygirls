@@ -1,0 +1,283 @@
+# Retrieval index on ClickHouse
+
+`ponygirls.retrieval.clickhouse`: the retrieval index port of `shared/retrieval-core` (`RetrievalUnit`,
+`RetrievalReads`; `RetrievalStore` of `shared/model-http`) on the ClickHouse storage engine of
+`shared/clickhouse-runtime` (called "the engine" below; "the design" is
+`docs/drafts/20261130-1730-clickhouse-storage-design.md`, section numbers in brackets). It is the first adapter on the
+engine (owner decision Q261) and no service uses it yet.
+
+```scala
+import ponygirls.retrieval.clickhouse.*
+val index = new ClickHouseRetrieval(namespace, profile: Option[RetrievalProfile], candidatesPerLeg, preferences: Option[PreferenceRows])
+index.tables: List[StagedTable]                      // for engine.createTables(...): repeatable
+index.on(view: WriteView): RetrievalUnit             // inside the caller's unit of work
+index.reads(view: ReadView): RetrievalReads          // inside a unit of the caller that only reads
+index.units(engine): RetrievalStore                  // unit, read, failureCode: for code with units of its own (the worker)
+PreferenceRows(kind, prefix, key: String => String, enabled: String, epoch: String, defaultEnabled)
+```
+
+`on` and `reads` are the counterparts of `PostgresRetrieval.on(connection)` and `reads(connection)`: they open no unit
+of their own, so a service that commits its own rows with a projection puts both, and the account adapter's reads,
+into one unit of the engine. `ClickHouseRetrieval.CandidatesPerLeg` is the production window (1000).
+
+## What it guarantees
+
+The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence is kept here.
+
+- **One unit, one state.** Every call reads the state at the head its unit opened at, with the unit's own writes;
+  what the unit writes lands in one block or not at all (the engine: I1, I4, I6).
+- **At most one current claim of a job.** A claim is the job's row with a greater fence and a lease on the server's
+  clock (`view.stamp`). Every call with a claim reads the source and the job at the unit's head and compares epoch,
+  version, the digest of the chunks, profile, eligibility, expiry at the server's clock, the fence of the owners'
+  preferences, the job's id, fence and run, and the lease. A call that writes commits relying on that lease
+  (`relyOnLease`): the server refuses its block once the lease has ended, and the engine refuses it when anything was
+  committed since the unit's head. Nothing can change between the check and the write [5.6].
+- **A stale claim writes nothing.** The vectors of an `accept` are staged under a stage of that call alone, and are
+  visible only through the `accepted` row the same unit commits. A unit that is refused (the claim was taken again,
+  the lease ended, another writer committed first) leaves rows under a stage nothing names: `accepted` and every
+  query reach vectors only through stages that rows name [5.6, the correction "B2"].
+- **A publication is all or nothing.** It is one row that names the stage of the head's chunks and the stages of the
+  job's `accepted` rows. Nothing is copied, so a lease cannot end inside a publication.
+- **Scope before every limit, count and `pending`.** Scope (eligibility, archive, exact expiry, audience, filters,
+  and in an account-controlled index the owners' preferences) is evaluated in the statement that ranks, over the
+  sources' rows at the unit's head.
+- **Durable when the unit ends**, against a crash of the server process (the engine; power loss was not tested).
+
+## What it owns
+
+Rows of the service's `control` table. Every kind begins with `retrieval.`; every key begins with the base64url form
+(no padding) of the namespace and `/`, then the base64url form of the source's id. That form holds no `/`: two
+namespaces never share a key, a namespace whose name begins with another's included, and keys of one namespace order
+as the port orders ids. An adapter that shares the table takes another beginning for its kinds.
+
+| Kind | Key after the namespace | Body (JSON) | Typed columns |
+|---|---|---|---|
+| `retrieval.source` | `<id>` | `version`, `digest` (of the chunks), `target` (profile), `generation` (of the head), `count`, `indexed`, `indexedCount` | `s1` the stage of the head's chunks; `s2` the expiry as text that orders as the number; `n1` bits: 1 eligible, 2 archived, 4 parked; `n2` epoch; `a1` scope terms: `p` + digest of an audience label, `f` + digest of `key=value` of an attribute; `a2` the owners' keys |
+| `retrieval.job` | `<id>` | `id`, `run`, `fence`, `attempts`, `lease` (ms, server clock), `retry` (µs, caller's clock), `preference` | `s1` profile; `s2` `queued`, `running`, `complete`, `superseded`; `n1` the instant from which it is due, in µs (a queued job's retry, a running job's lease); `n2` epoch |
+| `retrieval.accepted` | `<id>/<job>/<stage>` | `stage`, `ordinals`, `digests`: what one `accept` added | none |
+| `retrieval.publication` | `<id>` | `id`, `version`, `space` | `s1` the stage of its chunks; `s2` profile; `n1` chunks; `a1` the stages of its vectors; `a2` the keys of the owners of its version |
+
+One job row per source: the job of a new head takes the place of the earlier one, with a new id and run, and the
+earlier job's `accepted` rows are deleted with it. A digest is the base64url form of a SHA-256: audience labels,
+attribute pairs and account ids of any length become terms of 44 characters that need no escaping, and are compared
+by their digests.
+
+Staged tables (`index.tables`), shared by every namespace of the database; a row carries the namespace and the source
+in the forms above:
+
+| Table | Columns beside `namespace, source, stage, ordinal` | Read through |
+|---|---|---|
+| `retrieval_chunks` | `chunk_id`, `body`, `provenance`, `words` (with the server's text index) | a source's `s1` (not parked) or `indexed`; a publication's `s1` |
+| `retrieval_parked` | the same, no index | a parked source's `s1` |
+| `retrieval_vectors_<dimensions>` | `embedding Array(Float32)`, no vector index | an `accepted` row's stage; a publication's `a1` |
+
+A head projected while an owner refuses is parked: its chunks go to `retrieval_parked`, which has no index, and the
+table the text index is over gets no row of it. Once every owner allows, queries by words find it there by a scan; its
+publication, or the next projection of the same version, copies its chunks to `retrieval_chunks` under a new stage.
+
+## Search rules of this store
+
+The port leaves the lexical query language and ranking to the store (owner decision Q254); these are this store's.
+
+- **Words, rule `words-v1`** (`Words`). A word is a longest run of letters and digits (Unicode categories L and N) of
+  the text after `toLowerCase(Locale.ROOT)`; everything else separates words, NUL and a lone surrogate included. No
+  stemming (`run` does not find `running`), no stop words, no query syntax (quotes, `or`, `-` are separators or
+  words). A chunk matches when it holds every word of the text; its score is the number of its words that are words
+  of the text. An empty text matches every chunk with score 0; a text without a word matches none. The JVM applies
+  the rule, when a chunk is written and when a query is asked: a chunk's words are stored beside its text, joined by
+  spaces, and the server's text index (`splitByNonAlpha`, `lower`) splits them at those spaces only. It is the rule
+  of the in-memory index, and `ClickHouseSearchSuite` holds the two equal, query by query. It is not PostgreSQL's
+  (English stemming, stop words, `websearch` syntax, cover-density ranks). A text has as many words as its 2048
+  characters allow. ClickHouse documents the function that asks the text index (`hasAllTokens`) as taking at most 64
+  words, so a longer text is asked in several calls of at most 64 words each, joined by AND
+  (`RetrievalStatements.WordsPerCall`); the pinned server took 400 words in one call, so the bound was not met there.
+- **The semantic leg is exact** (P9 of the design): the cosine distance of every vector that the publications in
+  scope name, computed in double precision over the single-precision components, each source by its nearest chunk,
+  the nearest `candidatesPerLeg` sources. No approximate index: under a scope the server would not use one [2.6].
+  Nothing is missed; the cost is that of reading those vectors.
+- **Hybrid** adds the `candidatesPerLeg` chunks that match the text best and fuses both ranks as `Fusion.rank` does
+  (reciprocal ranks with `CandidatePolicy.reciprocalRankConstant`), in the statement.
+- **Order.** By score, then by the source's id in the port's order. Of one source's chunks with equal scores the first
+  in the source's order is the hit (the in-memory index and PostgreSQL take the first by chunk id), and equal
+  candidates of a hybrid query are ranked in the order of their sources and then of their chunks.
+- **Settings.** A statement of the index adds one setting to those the engine sends with every statement:
+  `join_use_nulls = 0` on the ranked queries, whose join leaves a source without a publication its row. The engine's
+  settings table has the rest; `max_limit_for_vector_search_queries` and `vector_search_filter_strategy` do not
+  matter while no vector index exists.
+
+## Account-controlled indexing
+
+`PreferenceRows` tells the index where the account adapter's preference rows are in `control` and how to read one:
+the kind, the keys' beginning, the key of an account, and two ClickHouse expressions over a row's columns (`enabled`:
+1, 0 or `NULL` for "the service's default"; `epoch`). Its Scaladoc is the contract. The index reads those rows in its
+own statements, through the engine's entry point, at the snapshot of the unit that asks; it keeps the accounts' keys
+with a source and with a publication. A missing row is an account that made no choice.
+
+The account adapter of `shared/service-auth-clickhouse` publishes these values for its own rows
+(`ponygirls.auth.clickhouse.IndexingPreferenceLayout`: choice and override in `s1` and `s2`, the epoch in `n1`, the key
+the SHA-256 of the account's id), and a service that wires both passes them as they are:
+
+```scala
+PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Haystack), IndexingPreferenceLayout.key,
+  IndexingPreferenceLayout.Enabled, IndexingPreferenceLayout.Epoch, policy.defaultEnabled)
+```
+
+This module's main code depends on neither that adapter nor the account library. `ClickHouseAccountLayoutSuite` runs
+the index over rows written through that adapter with that layout; `ClickHouseSearchSuite` runs account control over
+two stand-ins, rows that keep choice and epoch in typed columns and rows that keep choice, override and epoch in a
+JSON body.
+
+## Failures
+
+| What a unit of `index.units(engine)` fails with | Is |
+|---|---|
+| a `RetrievalError` | a refusal of the port; `stale-claim` also when the server refused the unit's block because the claim's lease had ended (the engine's `lease-ended`) |
+| `StorageFailure`: `conflict-with-writer`, `outcome-unknown`, `unit-too-long`, `unit-too-large` | the engine's, passed on unchanged |
+| `ClickHouseFailure`: `store-unavailable`, `store-fault` | the engine's, passed on; nothing of the unit exists. The port has no class for a store that may take the unit later, so its callers take them for an unknown outcome |
+| `RuntimeFailure`: `admission-full`, `admission-timeout`, `runtime-closed` | the engine's queue or admission: the unit did not start |
+
+`failureCode` names all of them. A caller that uses `on` in units of its own maps `lease-ended` the same way.
+
+## Limits, and port sentences this store keeps differently
+
+- **A unit is bounded** (60 s, 1 048 448 row versions, 256 MiB: the engine). `put`, `remove`, `purge`, a claim and a
+  publication write a handful of rows. A `purge` and a new head delete one `accepted` row for each `accept` of the
+  source's job.
+- **What travels as a parameter travels in the request line** (`http_max_uri_size`, 1 MiB by default): a source id (the
+  engine's point reads have the same bound), the words of a query, its vector, the terms of its principals and
+  filters (44 characters each, whatever the labels' length).
+- **One answer is bounded** by the engine's answer bound (64 MiB in production): a page of hits with its chunks, a page
+  of 500 chunks of a claim.
+- **`accepted` of a claim of another profile's job** is `unavailable` ("no profile for the claim"), as `accept` is in
+  every store: the vectors are in the table of the profile's dimension, which an index of another profile does not
+  read. The in-memory index and PostgreSQL return them.
+- **A version's chunks are known by a digest of their UTF-8 bytes**, as in PostgreSQL: chunks that differ only in text
+  that cannot be encoded are the same version here and a `conflict` in the in-memory index.
+- **P8, P9** of the design (ranking, the semantic leg): stated above. **P14**: the lease is on the one server's clock.
+- **`purge` deletes every live row of the source, not its bytes.** The port says it "deletes everything the index
+  holds of the source". Here no query, claim or later projection can reach anything of a purged source, but the
+  chunks' text, the vectors and the earlier versions of its rows stay on disk until the engine collects [5.8, not
+  built]. A service that uses `purge` to erase content must not take the port's sentence as kept by this store.
+  `remove` and a replaced head leave their rows the same way.
+- **Nothing is collected** [5.8]: replaced chunks, the vectors of refused or superseded work and earlier versions of
+  rows stay. Every statement of the index reads every version of the namespace's rows of the kinds it uses, so its
+  cost grows with the history until the engine collects.
+- **A claim reads the head's chunks in pages of 500 rows**, whatever their size. A source whose 500 chunks do not fit
+  the engine's answer bound fails its claim each time, and because the first due source by id is always tried first,
+  every job behind it waits: no size-aware paging is built. Haystack bounds a chunk (`maxChunkBytes`), which keeps a
+  page far below the bound.
+- **A worker's poll is a unit that writes.** `claim` holds the process's queue of writing units while its statement
+  reads every job and every source of the namespace (26 ms at 1 030 sources, growing with the rows and their
+  history), also when nothing is due.
+
+## Measured
+
+On the runner's owned server (nixpkgs ClickHouse 26.10.4.207, a process on this host, 128 cores, data on the root
+disk, ext4 on a virtual disk), through `index.units(engine)` with the engine's production bounds, by
+`scripts/measure.sh` (`MeasureLatency` in the test sources), 2026-12-01, the host's 1-minute load between 23 and 48.
+It is one host at one time, not a benchmark. Haystack's checked-in configuration has no embedding endpoint
+(`"embedding": null`), its JVM fixtures use 3 dimensions and its native test 2; the repository's deployment fixtures
+use 384 and 768. So: 768 and 3.
+
+One small source (3 chunks of 150 words), each step a unit of work of its own, 50 sources, median / 90th percentile:
+
+| Unit | 768 dimensions | 3 dimensions | What it is |
+|---|---|---|---|
+| `put` | 49 / 66 ms | 52 / 85 ms | opening read, one point read, one synced staged `INSERT` (chunks), the synced block, its read-back |
+| `claim` | 57 / 70 ms | 59 / 83 ms | opening read, the due job's statement, the chunks' read, the block, its read-back |
+| `accept` | 64 / 83 ms | 63 / 106 ms | opening read, three reads, one synced staged `INSERT` (vectors), the block, its read-back |
+| `publish` | 48 / 56 ms | 49 / 64 ms | opening read, three reads, the block, its read-back |
+| the four together | 220 / 273 ms | 221 / 340 ms | |
+
+Queries over 1 050 published sources (3 150 chunks; at 768 dimensions 9.6 MB of vectors), one principal that sees
+all of them, 10 hits, 50 queries a mode after one of its shape, median / 90th percentile:
+
+| Query | 768 dimensions | 3 dimensions |
+|---|---|---|
+| lexical, one word (in about 7 % of the chunks) | 70 / 74 ms | 68 / 86 ms |
+| semantic | 102 / 113 ms | 82 / 89 ms |
+| hybrid, one word | 208 / 351 ms | 181 / 241 ms |
+
+Where a query's time goes, from the statements run by hand against such a database (the server's own elapsed time,
+load 20 to 47): the statement is nearly all of it (lexical 54 ms, semantic 88 ms, hybrid 206 ms; the opening read of
+the unit 5 ms). A read of `control` costs 4 to 5 ms whatever it returns, and a table of the unit's state of 1 030
+keys 9 ms each time it is declared: the sources in scope cost 15 ms, with their publications 27 ms. The exact scan of
+the 9.6 MB of vectors is about 25 ms, the chunks of a page of 10 another 15 ms. A hybrid query reads the vectors
+twice and fuses about a thousand candidates. The claim's statement is 26 ms at this size and reads every job and
+every source of the namespace. All of these grow with the namespace's rows and, until the engine collects, with
+their history.
+
+How much of a unit is `fsync`: the two heaviest contract cases with the owned server's data on a tmpfs
+(`TMPDIR=/dev/shm/...` for the unchanged runner; engine and table settings unchanged) took 31.5 s and 22.3 s against
+46.8 s and 29.8 s on disk, the same quiet host. So about a third of a unit that writes is the two syncs; the rest is
+its statements.
+
+## Tests
+
+```
+shared/retrieval-clickhouse/scripts/test-clickhouse.sh            # in nix develop .#backend or .#chronicle
+shared/retrieval-clickhouse/scripts/test-clickhouse.sh --docker   # the same against a container (development)
+shared/scripts/test.sh retrieval-clickhouse                       # the same runner as a part of the shared inner loop
+nix build .#checks.x86_64-linux.retrieval-clickhouse-jvm          # the check, a member of verify-all
+shared/retrieval-clickhouse/scripts/measure.sh 768 1000 3 150 50  # the measurement above
+```
+
+The suites never start a server: the runner owns one (`nix/tests/with-owned-clickhouse.py`, the engine's fixture) and
+they fail without its environment.
+
+- **The contract suites on three stores.** The abstract suites of the index (`RetrievalContractTest`,
+  `PublicationFenceTest`, `PurgeTest`, `IndexingPreferenceGateTest`, `IndexingWorkerTest`, `AuthorizedCandidateTest`,
+  `SemanticWindowTest`) and what they ask of a store (`Backend`, `IndexFixture`, `FailingStore`) are test sources of
+  `shared/model-http` (`ponygirls.retrieval.contract`). `shared/retrieval-postgres` runs them on the in-memory index
+  and on PostgreSQL (`Memory…`, `Postgres…` classes, with the PostgreSQL-only cases), this module on ClickHouse
+  (`ClickHouse…` classes): the same cases, none left out or changed. `ClickHouseBackend` gives each suite one engine
+  over a database of its own and each fixture a namespace; the accounts' preferences are a stand-in of the account
+  adapter (`TestPreferences`); "the end of leases" is a commit that moves the running jobs' leases into the past of
+  the server's clock.
+- **The bound of a case.** Two ClickHouse classes, `ClickHouseRetrievalContractTest` and
+  `ClickHouseAuthorizedCandidateTest`, declare `munitTimeout` of 5 minutes instead of munit's default of 30 s
+  (`ManyUnits`, decision Q265): a unit that writes is one synced block, and each of the two suites holds a case that
+  makes hundreds of units or of statements (the table below). It is a guard against a hang, not a budget; the other
+  legs, whose longest case takes under 5 s, keep the default.
+- **What only this store has** (`ClickHouseRetrievalSuite`): two engines on one database (the unit that commits second
+  is refused `conflict-with-writer`, nothing of it visible, its chunks in their table); vectors staged before an
+  `accept` lost its slot, or before its lease ended at the server, never read; the vectors accepted for a newer head
+  unread until its publication; a claim across a kill of the server; the worker's acceptance refused by a second
+  engine's commit and made again; another adapter's row under the same key, and a namespace whose name begins with
+  another's.
+- **The search rules** (`ClickHouseSearchSuite`): `words-v1` and the ranking of a corpus held against the in-memory
+  index query by query (hits, totals, `pending`, scores); texts of 63 to 409 words, by words and in a hybrid query,
+  held against it the same way; account control over preference rows of both shapes. `RetrievalStatementsTest` reads
+  the statements' text, without a server: a text of any number of words is asked in calls of at most 64.
+- **The account adapter's rows** (`ClickHouseAccountLayoutSuite`, one case, the only one that knows that adapter): an
+  account that opted out is not found and is found again once it opts in, at the snapshot of the unit that asks and
+  inside one unit; its job is due and its claim fenced by the same rows.
+
+Wall time of the contract suites on ClickHouse (the forked test JVM's own figures; the owned server on disk):
+
+| Suite | Cases | Host's load 47 to 73 | Host's load 16 to 24 |
+|---|---|---|---|
+| `RetrievalContractTest` | 22 | 71.7 s | 70.2 s |
+| of it "caller-owned page limits above 100 …": 805 units that write (201 projections; a claim, an acceptance and a publication for each; one claim that finds nothing) and 12 that read | 1 | | 46.8 s |
+| `AuthorizedCandidateTest` | 3 | 49.5 s | 50.6 s |
+| of it "ACL and typed filters precede each candidate-window leg": 6 units, about 2 200 statements, 480 of them synced staged `INSERT`s (240 sources projected in one unit, claimed, accepted and published in another) | 1 | | 29.8 s |
+| `IndexingWorkerTest` | 15 | 16.9 s | |
+| `IndexingPreferenceGateTest` | 9 | 13.7 s | |
+| `PublicationFenceTest` | 16 | 6.7 s | |
+| `PurgeTest` | 3 | 6.0 s | |
+| `SemanticWindowTest` | 1 | 1.1 s | |
+
+The same suites take 0.1 to 9 s on the in-memory index and 1 to 14 s on PostgreSQL (the worker's cases wait for real
+leases on every store).
+
+## What is not built
+
+- Collection of rows nothing names [5.8], and with it any bound on the history a statement reads.
+- A vector index, for wide scopes with post-filtering [2.6, Q7]; an order of the vectors by what scopes are made of
+  (P16).
+- A profile registry (PostgreSQL's `pony_retrieval_profiles`): a publication records the ids of its profile and
+  space, and an index reads only publications of its own profile.
+- One vector scan for a hybrid query (it reads the candidates' vectors a second time), and a claim that does not read
+  every job of the namespace.
+- The composition with a service: Haystack's items, the configuration that selects the store, the native image
+  (slice S2-H). No native image was built with this module; it uses no reflection.

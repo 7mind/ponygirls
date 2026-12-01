@@ -1,5 +1,5 @@
 # Full JVM suites as exact-input checks (Tier F): each runs its suite runner on an owned PostgreSQL cluster in the sandbox
-# (clickhouse-runtime-jvm and service-auth-clickhouse-jvm: on an owned ClickHouse server).
+# (clickhouse-runtime-jvm, service-auth-clickhouse-jvm and retrieval-clickhouse-jvm: on an owned ClickHouse server).
 { pkgs, squishLib }:
 let
   sources = pkgs.callPackage ../pkg/chronicle/source.nix { };
@@ -84,5 +84,14 @@ in {
     nativeBuildInputs = [ ];
     runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash shared/service-auth-clickhouse/scripts/test-clickhouse.sh";
     reports = [ "shared/service-auth-clickhouse/target/test-reports" ];
+  };
+  # The retrieval index on the engine: the contract suites of the index on ClickHouse and what only that store has,
+  # against a server the runner owns as above.
+  retrieval-clickhouse-jvm = suite {
+    name = "retrieval-clickhouse-jvm";
+    source = sources.retrievalClickhouseJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash shared/retrieval-clickhouse/scripts/test-clickhouse.sh";
+    reports = [ "shared/retrieval-clickhouse/target/test-reports" ];
   };
 }
