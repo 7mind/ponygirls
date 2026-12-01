@@ -307,6 +307,26 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     s.disable("b")
     assertEquals(intercept[DomainError](cards(s,"b",card("mode:semantic needle"))).code,"unauthorized")
   }}
+  test("authorization precedes a text operand's candidate bound: more pieces than the bound, of an owner the reader may not read and all nearer to the operand's vector, take no place in the reader's window") { withStore { s =>
+    // The reader's one piece is far from the operand's vector (a cosine distance of 0.29); each of the other owner's is within 0.006 of it.
+    val own=publish(s,"a",source(List("own distant piece")),_ => List(1.0,1.0,0.0))
+    val foreign=s.archive.ingest("b",source(List("private pieces"))).sessionId
+    s.storePublication(claim(s,"b"),List.tabulate(SearchPolicy.candidatesPerLeg+1)(index => IndexedChunk(Chunk(UUID.randomUUID(),foreign,"synthetic piece","synthetic",Nil,Nil,0.0),List(1.0,(index+1)*0.0001,0.0))))
+    // Safe under an approximate vector index: one piece qualifies for the reader, fewer than the bound, and of such a
+    // set the port has all in the window, or the read failed. No head of the reader holds the operand literally.
+    for(mode <- List("semantic","hybrid")) {
+      val q=card(s"mode:$mode needle"); val page=browse(s,"a",q)
+      assertEquals((page.rows.map(_.head.id),page.total),(List(own),1L),mode)
+      assertEquals((page.textScope,page.annChunkLimitPerOperand),(ArchiveTextScope.BoundedCandidateSets,Some(SearchPolicy.candidatesPerLeg)),mode)
+      assertEquals(page.rows.head.matchedView,page.rows.head.publishedView,mode); assert(page.rows.head.matchedView.nonEmpty,mode)
+      val found=cards(s,"a",q)
+      assertEquals(found.page,page,mode); assertEquals(found.evidence.map(evidence => evidence.sessionId -> evidence.matches.map(_.kind)),List(own -> List(ArchiveMatchKind.Semantic)),mode)
+    }
+    // The other owner's pieces are in that owner's window, which they more than fill. Safe: whichever of them it
+    // holds, they are pieces of one session, and a window that came short would fail the read.
+    val theirs=browse(s,"b",card("mode:semantic needle"))
+    assertEquals((theirs.rows.map(_.head.id),theirs.total),(List(foreign),1L))
+  }}
   test("page and semantic witness remain in one state across a publication made while the read is charged") { withStore { s =>
     val original=source(List("old immutable evidence"))
     val id=publish(s,"a",original)

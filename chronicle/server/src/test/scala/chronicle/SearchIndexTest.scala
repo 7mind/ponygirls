@@ -33,6 +33,13 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     s.storePublication(claim(s,owner),tags.map(values => IndexedChunk(Chunk(UUID.randomUUID(),receipt.sessionId,"synthetic tag source","synthetic",values,Nil,0.0),ProblemPublicationFixtures.vector)))
     receipt
   }
+  /** A session of `count` stored pieces, each with the vector `vector` gives its index: more pieces than a publication
+    * of a case's own messages has, at the cost of one statement a piece. */
+  private def storedPieces(s: ContractStore,owner: String,count: Int,vector: Int => List[Double]): UUID = {
+    val receipt=s.archive.ingest(owner,Fixtures.snapshot())
+    s.storePublication(claim(s,owner),List.tabulate(count)(index => IndexedChunk(Chunk(UUID.randomUUID(),receipt.sessionId,"synthetic piece","synthetic",Nil,Nil,0.0),vector(index))))
+    receipt.sessionId
+  }
   /** A session of one message a piece, each published with its vector; the pieces as they were published. */
   private def published(s: ContractStore,owner: String,texts: List[String],vectors: List[List[Double]],change: Metadata => Metadata=identity,generated: List[String]=Nil): (UUID,List[Chunk]) = {
     val base=Fixtures.snapshot()
@@ -107,6 +114,33 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     s.purge(shared)
     assertEquals(found("a"),all(Set(own)))
     assertEquals(s.search.facets("a",none).projects,List(Facet("project",1)))
+  }}
+
+  test("authorization precedes a semantic leg's candidate bound: more pieces than the bound, of an owner the reader may not read and all nearer to the vector, take no place in the reader's window") { withStore { s =>
+    // The reader's one piece is far from the vector (a cosine distance of 0.29); each of the other owner's is within 0.006 of it.
+    val (own,_)=published(s,"a",List("needle own"),List(List(1.0,1.0,0.0)))
+    val foreign=storedPieces(s,"b",SearchPolicy.candidatesPerLeg+1,index => List(1.0,(index+1)*0.0001,0.0))
+    for(mode <- List(SearchMode.Semantic,SearchMode.Hybrid); text <- List("","needle")) {
+      // Safe under an approximate vector index: the reader's corpus is one piece, fewer than the bound, and of such a
+      // corpus the port has every session found and counted, or the read failed. A non-empty text adds a leg of pieces
+      // that match it, whatever a backend's language makes of it, and those are pieces of the same one session.
+      val result=s.search.search("a",SearchQuery(text,mode,none,100,0),Some(east))
+      assertEquals((ids(result),result.total),(List(own),1),s"$mode '$text'")
+    }
+    // The other owner's pieces are searchable and more than a window holds. Safe: whichever of them a window of the
+    // bound's size holds, they are pieces of one session, and a window that came short would fail the read.
+    val theirs=s.search.search("b",SearchQuery("",SearchMode.Semantic,none,100,0),Some(east))
+    assertEquals((ids(theirs),theirs.total,theirs.rankingLimit),(List(foreign),1,Some(SearchPolicy.candidatesPerLeg)))
+  }}
+
+  test("a lexical search has no candidate bound: two sessions, each of more matching pieces than a leg's bound, are both hits, and the count is 2") { withStore { s =>
+    // The empty text matches every piece on every backend, so each session matches with 1,001 pieces: a leg cut at
+    // 1,000 pieces, in an order that keeps a session's pieces together, holds pieces of one session only, whichever
+    // session's id is the lesser. Exact: a lexical search consults no vector index.
+    val sessions=List.fill(2)(storedPieces(s,"a",SearchPolicy.candidatesPerLeg+1,index => List(1.0,(index+1)*0.0001,0.0)))
+    val result=s.search.search("a",lexical(""),None)
+    assertEquals((ids(result).toSet,result.total,result.countScope,result.rankingLimit),(sessions.toSet,2,SearchCountScope.ExactMatches,None))
+    assertEquals(pages(s,"a",lexical("",limit=1),None),(result.hits,Set(2)))
   }}
 
   test("a reader that is no enabled user has an empty corpus, and no semantic leg") { withStore { s =>
