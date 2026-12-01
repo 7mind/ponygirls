@@ -226,7 +226,8 @@ class ClaimOrderColumnsTest extends ClaimOrderColumnsContract(PostgresAdapter) {
   }
   private def sameEpoch(db: Database,source: UUID): Boolean = db.transaction(c => UploadFixtures.epochOf(c,source,2)==UploadFixtures.epochOf(c,source,1))
 
-  // PostgreSQL-only: an upload (Uploads has no in-memory side), and Jobs.switched in a transaction of the case's own, whose now() the case reads.
+  // PostgreSQL-only: Jobs.switched in a transaction of the case's own, whose now() the case reads. (That an upload's commit
+  // queues its job as an ingest's switch does is on both stores in UploadStoreContract.)
   test("T3 r1 on PostgreSQL: a source's first job by upload waits from its transaction's now() as fresh work; the switch itself queues its job at exactly its transaction's now()") { database { (s,db,archive) =>
     val uploads=new PostgresUploads(db,s.config,UploadPolicy.production)
     val before=s.now
@@ -244,7 +245,8 @@ class ClaimOrderColumnsTest extends ClaimOrderColumnsContract(PostgresAdapter) {
     assertEquals(order(s,switchedJob),(Some(switchedAt),Some(false)))
   }}
 
-  // PostgreSQL-only: uploads (Uploads has no in-memory side), and the epochs of the revisions (`ch_revisions.epoch`), which tell an append from a replacement.
+  // PostgreSQL-only: the epochs of the revisions (`ch_revisions.epoch`), which tell an append from a replacement. (An upload's
+  // commit over a Queued, a leased and a lease-ended predecessor is on both stores in UploadStoreContract.)
   test("T3 r2/QA-i on PostgreSQL: an upload's append and full replacement over a Queued, held, deferred or lease-ended Running predecessor inherit its waiting_since and bulk; an append keeps the epoch and a replacement starts one, by upload and by direct ingest") { database { (s,db,archive) =>
     val uploads=new PostgresUploads(db,s.config,UploadPolicy.production)
     for((name,predecessor) <- supersedable(s); append <- List(true,false)) {

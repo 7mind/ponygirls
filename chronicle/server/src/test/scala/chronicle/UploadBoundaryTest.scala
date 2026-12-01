@@ -17,9 +17,14 @@ import scala.concurrent.duration.*
 
 /** Part uploads at their boundaries: the HTTP routes with their body bounds and the large-part permit, the staging owner
   * against the sweep, purge racing writers, and the lease. PostgreSQL only: its cases read the upload tables, hold
-  * transactions on row and advisory locks, count rows per statement and read the index's pending list, and the
-  * in-memory archive has no uploads yet. What a port can tell of a maintenance pass is StorageMaintenanceContract's, on
-  * both stores; its upload cases join it with the uploads' port. */
+  * transactions on PostgreSQL's row and advisory locks and find the statements that wait for them in
+  * `pg_stat_activity`, count rows per statement, read the index's pending list, run the down-script, or go through the
+  * HTTP routes of the production graph (whose accounts are PostgreSQL's until their port exists). What a port can tell
+  * of them is on both stores: of the three races (a purge beside a part and a commit, two opens at an owner's last
+  * place, a part in flight when its lease ends) in UploadStoreContract, through the stores' hooks, where the
+  * in-memory archive holds a unit inside its one lock and cannot run an open beside a held part as the third case
+  * here does; of the sweep, the expiry and the retention in StorageMaintenanceContract. The production defaults of
+  * the lease, the owner's bound and the retention are pinned here and, without a database, in TimingDefaultsTest. */
 final class UploadBoundaryTest extends munit.FunSuite {
   import UploadFixtures.*
   private val mebibyte=1024*1024
