@@ -833,7 +833,7 @@ nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a
   role, and a database of an owned ClickHouse server.
 - The account rows' own contract is the account library's (`shared/service-auth/README.md`).
 
-Twenty-three mutations of the export, the import and the migration each failed cases of these suites (the list and
+Twenty-four mutations of the export, the import and the migration each failed cases of these suites (the list and
 the logs: `.local/storage-ports/evidence/haystack-migrate-store/mutations/`).
 
 ### Tests
