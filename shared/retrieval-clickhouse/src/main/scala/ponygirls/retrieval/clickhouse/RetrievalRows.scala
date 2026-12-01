@@ -54,6 +54,12 @@ private[clickhouse] object Names {
   * server's text index over them splits at those spaces only (its tokenizer splits at ASCII characters that are no
   * letter or digit, and a word here holds none; its preprocessor lowers ASCII letters, of which a folded word holds
   * no capital).
+  *
+  * A text has as many words as its length allows (`RetrievalUnit.MaxQueryLength`: several hundred). The server's
+  * function that asks the text index, `hasAllTokens`, is documented to take at most 64 words in one call, so the
+  * statements ask it for a longer text in several calls of at most 64 words each, joined by AND
+  * (`RetrievalStatements.WordsPerCall`): every word still has to be held. The score and the scan of parked chunks do
+  * not go through that function and have no such bound.
   */
 private[clickhouse] object Words {
   val Rule = "words-v1"

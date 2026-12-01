@@ -1,5 +1,6 @@
 package ponygirls.retrieval.clickhouse
 
+import java.nio.charset.StandardCharsets.UTF_8
 import ponygirls.clickhouse.{Columns, Parameter, Record, Row, SnapshotQuery, SnapshotTable, StagedTable}
 import ponygirls.retrieval.CandidatePolicy
 
@@ -48,8 +49,10 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     values.foreach(value => require(if (plain) value.matches(Names.Plain) else !value.exists(char => char == '\'' || char == '\\' || char.isControl), "a value of an array parameter needs no escape"))
     Parameter.Text(values.map("'" + _ + "'").mkString("[", ",", "]"))
   }
-  private def common: List[(String, Parameter)] = List("namespace" -> Parameter.Text(namespace), "skip" -> Parameter.Whole(prefix.length + 1L)) ++
-    preferences.map(rows => "preference_skip" -> Parameter.Whole(rows.prefix.length + 1L))
+  /** Where the rest of a key begins after `beginning`, for the server's `substring`, which counts bytes from 1. */
+  private def after(beginning: String): Parameter = Parameter.Whole(beginning.getBytes(UTF_8).length + 1L)
+  private def common: List[(String, Parameter)] = List("namespace" -> Parameter.Text(namespace), "skip" -> after(prefix)) ++
+    preferences.map(rows => "preference_skip" -> after(rows.prefix))
   private def scoped(scope: Scope): List[(String, Parameter)] = List("archived" -> Parameter.Whole(if (scope.includeArchived) 1L else 0L), "now" -> Parameter.Text(scope.now),
     "principals" -> array(scope.principals, plain = true), "filters" -> array(scope.filters, plain = true))
 
@@ -71,6 +74,15 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   private def allowedOr(owners: String, otherwise: String): String = preferences.fold(otherwise)(allowed(_, owners))
   /** The score of a chunk by words: how many of its words are words of the text. */
   private val Hit = "arrayCount(word -> has({words:Array(String)}, word), splitByChar(' ', words))"
+  /** A chunk of the indexed table holds every one of `needles`, through the text index. The server's `hasAllTokens` is
+    * documented to take at most [[RetrievalStatements.WordsPerCall]] words in one call, so a text of more words is a
+    * conjunction of calls of at most that many each: the same condition, whatever the server's bound is. */
+  private def holdsAll(needles: Vector[String]): String =
+    needles.grouped(RetrievalStatements.WordsPerCall).toVector.indices.map(group => s"hasAllTokens(words, {words_$group:Array(String)})").mkString(" AND ")
+  /** The words of a text as the statements take them: all of them for the score and for a scan (`has`, `hasAll`: no
+    * bound), and in groups for [[holdsAll]]. */
+  private def wordParameters(needles: Vector[String]): List[(String, Parameter)] =
+    ("words" -> array(needles, plain = false)) :: needles.grouped(RetrievalStatements.WordsPerCall).zipWithIndex.map((group, index) => s"words_$index" -> array(group, plain = false)).toList
 
   /** The one row of a statement whose answer is one row whatever it finds. */
   def answer[A](rows: Vector[A]): A = rows match {
@@ -109,7 +121,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     def chunks(table: StagedTable, parked: Int): String =
       s"SELECT source, ordinal, chunk_id, body, provenance FROM ${table.name} WHERE namespace = {namespace:String} " +
         s"AND (source, ordinal) IN (SELECT z.1, z.3 FROM (SELECT arrayJoin(page) AS z) WHERE z.4 = $parked) AND (source, stage) IN ${stages(parked)}"
-    val indexed = (matching(Names.Chunks, 0, "hasAllTokens(words, {words:Array(String)})"), chunks(Names.Chunks, 0))
+    val indexed = (matching(Names.Chunks, 0, words.fold("")(holdsAll)), chunks(Names.Chunks, 0))
     val parked = (matching(Names.Parked, 1, "hasAll(splitByChar(' ', words), {words:Array(String)})"), chunks(Names.Parked, 1))
     val read = if (controlled) List(indexed, parked) else List(indexed)
     val steps = marked ++ List(
@@ -122,7 +134,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     val text = s"""SELECT * FROM (WITH ${steps.mkString(",\n")}
       |SELECT toUInt64(length(matched)) AS total, arrayMap(m -> m.1, page) AS sources, arrayMap(m -> toUInt64(m.3), page) AS ordinals, arrayMap(m -> toString(m.2), page) AS scores,
       |  arrayMap(m -> transform(m.1, scoped.1, scoped.3, ''), page) AS named, $PageColumns)""".stripMargin
-    val parameters = common ++ scoped(scope) ++ words.map(needles => "words" -> array(needles, plain = false)) ++
+    val parameters = common ++ scoped(scope) ++ words.toList.flatMap(wordParameters) ++
       List("offset" -> Parameter.Whole(offset.toLong), "limit" -> Parameter.Whole(limit.toLong))
     (SnapshotQuery(text, sources :: preferenceTable.toList, parameters), record => page(record, record.whole("total"), 0L))
   }
@@ -151,7 +163,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
       else if (words.isEmpty) List("arraySort(m -> (m.2, m.1), nearest) AS ordered", s"arrayMap((m, rank) -> (m.1, m.3, 1 / ($reciprocal + rank)), ordered, arrayEnumerate(ordered)) AS ranked")
       else List(
         s"""(SELECT groupArray((source, ordinal)) FROM (
-           |  SELECT source, ordinal, $Hit AS hit FROM ${Names.Chunks.name} WHERE namespace = {namespace:String} AND (source, stage) IN $servedChunks AND hasAllTokens(words, {words:Array(String)})
+           |  SELECT source, ordinal, $Hit AS hit FROM ${Names.Chunks.name} WHERE namespace = {namespace:String} AND (source, stage) IN $servedChunks AND ${holdsAll(words)}
            |  ORDER BY hit DESC, source ASC, ordinal ASC LIMIT {window:UInt64})) AS matching""".stripMargin,
         "arrayDistinct(arrayConcat(arrayMap(m -> (m.1, m.3), nearest), matching)) AS candidates",
         s"""(SELECT groupArray((source, ordinal, lex)) FROM (
@@ -185,7 +197,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     val text = s"""SELECT * FROM (WITH ${steps.mkString(",\n")}
       |SELECT toUInt64(scoped.5) AS pending, toUInt64(length(ranked)) AS total, arrayMap(m -> m.1, page) AS sources, arrayMap(m -> toUInt64(m.2), page) AS ordinals,
       |  arrayMap(m -> toString(m.3), page) AS scores, arrayMap(m -> transform(m.1, scoped.1, scoped.4, ''), page) AS named, $PageColumns) SETTINGS join_use_nulls = 0""".stripMargin
-    val needles = Option.when(hybrid && words.nonEmpty)("words" -> array(words, plain = false))
+    val needles = if (hybrid && words.nonEmpty) wordParameters(words) else Nil
     val parameters = common ++ scoped(scope) ++ needles ++ List(
       "profile" -> Parameter.Text(profile.getOrElse(throw new IllegalStateException("retrieval invariant: a ranked query without a profile"))),
       "wanted" -> Parameter.Text(vector.map(java.lang.Float.toString).mkString("[", ",", "]")), "window" -> Parameter.Whole(window.toLong),
@@ -227,7 +239,13 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   def preferenceState(rows: PreferenceRows, owners: Vector[String]): (SnapshotQuery, Record => PreferenceState) = {
     val text = s"""SELECT toUInt64(countIf(setting = 0)) AS refusing, toUInt64(countIf(setting = 1)) AS allowing, toInt64(sum(toInt64(epoch))) AS epoch FROM (
       |  SELECT substring(key, {preference_skip:UInt64}) AS owner, (${rows.enabled}) AS setting, (${rows.epoch}) AS epoch FROM preferences) WHERE has({owners:Array(String)}, owner)""".stripMargin
-    (SnapshotQuery(text, List(SnapshotTable("preferences", rows.kind, rows.prefix)), List("preference_skip" -> Parameter.Whole(rows.prefix.length + 1L), "owners" -> array(owners, plain = true))),
+    (SnapshotQuery(text, List(SnapshotTable("preferences", rows.kind, rows.prefix)), List("preference_skip" -> after(rows.prefix), "owners" -> array(owners, plain = true))),
       record => PreferenceState(record.whole("refusing"), record.whole("allowing"), record.whole("epoch")))
   }
+}
+private[clickhouse] object RetrievalStatements {
+  /** The most words one call of the server's `hasAllTokens` is given: ClickHouse documents 64 as the function's bound.
+    * The pinned server (26.10.4.207) took 400 in one call (observed), so nothing failed there; a server that enforces
+    * the bound refuses the statement, and the port takes a text of up to `RetrievalUnit.MaxQueryLength` characters. */
+  val WordsPerCall = 64
 }

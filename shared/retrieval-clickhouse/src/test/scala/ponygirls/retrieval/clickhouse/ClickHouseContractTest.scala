@@ -5,7 +5,7 @@ import ponygirls.retrieval.contract.*
 // The contract suites of the retrieval index (`ponygirls.retrieval.contract`, the test sources of `shared/model-http`) on
 // ClickHouse: every case that runs on the in-memory index and on PostgreSQL (`shared/retrieval-postgres`) runs here.
 
-class ClickHouseRetrievalContractTest extends RetrievalContractTest with OnClickHouse
+class ClickHouseRetrievalContractTest extends RetrievalContractTest with ManyUnits
 class ClickHousePublicationFenceTest extends PublicationFenceTest with OnClickHouse
 class ClickHouseIndexingWorkerTest extends IndexingWorkerTest with OnClickHouse
 class ClickHousePurgeTest extends PurgeTest with OnClickHouse {
@@ -22,7 +22,7 @@ class ClickHouseIndexingPreferenceGateTest extends IndexingPreferenceGateTest wi
     source.indexed.toList.flatMap(staged => clickhouse.bodies(Names.Chunks, namespace, id, staged.stage))
   })
 }
-class ClickHouseAuthorizedCandidateTest extends AuthorizedCandidateTest with OnClickHouse {
+class ClickHouseAuthorizedCandidateTest extends AuthorizedCandidateTest with ManyUnits {
   protected def parkedHeads(namespace: String): Option[Set[String]] = Some(clickhouse.sources(namespace).collect { case (id, source) if source.parked => id }.toSet)
 }
 class ClickHouseSemanticWindowTest extends SemanticWindowTest with OnClickHouse {
