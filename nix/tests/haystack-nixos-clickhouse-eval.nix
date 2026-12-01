@@ -35,6 +35,20 @@ let
   alone = host { storage = "postgresql"; database = postgresql; clickhouse = null; };
   # A server this host does not provision: no readiness unit, a user without a password, a start wait.
   external = host { clickhouse = { url = "https://clickhouse.example.net:8443"; database = "Haystack_1"; user = "haystack reader"; startWaitMs = 30000; }; };
+  # Everything a deployment can declare, on both sections: a person with a password, imperative accounts with their
+  # key, an embedding endpoint, an indexing flag. For the native check-config (haystack-module-config).
+  everything = host {
+    database = postgresql;
+    publicUrl = "https://memory.example.net";
+    users.alice = { type = "human"; displayName = "Alice"; login = "alice"; passwordHashFile = "/run/secrets/alice-pbkdf2"; admin = true; tokens.laptop.tokenHashFile = "/run/secrets/alice-sha256"; };
+    accounts = { enable = true; keyFile = "/run/secrets/accounts-key"; signup.enable = true; enrollment.enable = true; };
+    retrieval.embedding = {
+      operationUrl = "http://127.0.0.1:8081/v1/embeddings"; model = "fixture-embedding"; revision = "fixture-v1"; dimensions = 384; sendDimensions = false;
+      documentPrefix = "passage: "; queryPrefix = "query: "; normalization = "cosine"; credentialFile = "/run/secrets/embedding-key";
+      deadlineMs = 30000; maxResponseBytes = 1048576; maxBatch = 16; maxInputBytes = 16384; maxRequestBytes = 1048576;
+    };
+    indexing.allowOptIn = true;
+  };
   units = config: config.systemd.services;
   credentials = config: (units config).haystack.serviceConfig.LoadCredential;
   rendered = config: lib.last (lib.splitString " " (units config).haystack.serviceConfig.ExecStart);
@@ -67,6 +81,7 @@ let
   values = import ./haystack-clickhouse-values.nix;
   urls = values.url;
   memberRefused = member: value: typeRefused (section (selecting { ${member} = value; }));
+  selections = { postgresql = alone; clickhouse = onClickhouse; clickhouseWithDatabase = withDatabase; postgresqlWithClickhouse = onPostgresql; inherit external; };
   cases = {
     # The units wait for the key's readiness unit and for nothing of PostgreSQL; set-up and serve load the same credentials.
     readiness = (units onClickhouse).haystack-setup.after == [ keyUnit ] && (units onClickhouse).haystack-setup.requires == [ keyUnit ]
@@ -85,7 +100,7 @@ let
     # A whole system carries assertions of its own that a host without a boot loader fails: the module's and the
     # provider's are the ones read here.
     valid = lib.all (config: lib.filter (message: lib.hasPrefix "smind.services.haystack" message || lib.hasInfix "ClickHouse" message) (failures config) == [ ])
-      [ onClickhouse withDatabase onPostgresql alone external ];
+      [ onClickhouse withDatabase onPostgresql alone external everything ];
     # The provider beside it is the provider alone: Haystack's module adds nothing to its units.
     provider-units = (units onClickhouse) ? ponygirls-clickhouse && (units onClickhouse).${lib.removeSuffix ".service" keyUnit}.requires == [ "ponygirls-clickhouse.service" ];
     # Both sections, ClickHouse selected: PostgreSQL's section is rendered and its password loaded, and the units
@@ -138,7 +153,9 @@ in
 {
   checked = lib.mapAttrsToList (name: passed: if passed then name else throw "haystack-nixos-eval: the ClickHouse case ${name} failed") cases;
   # For haystack-store-renderings-test.py.
-  renderings = lib.mapAttrs (_: rendered) { postgresql = alone; clickhouse = onClickhouse; clickhouseWithDatabase = withDatabase; postgresqlWithClickhouse = onPostgresql; inherit external; };
+  renderings = lib.mapAttrs (_: rendered) selections;
+  # For haystack-module-config: each configuration with the credentials its unit loads.
+  native = lib.mapAttrs (_: config: { configuration = rendered config; credentials = credentials config; }) (selections // { inherit everything; });
   expected = {
     passwordFile = "$CREDENTIALS_DIRECTORY/clickhouse-password";
     databasePasswordFile = "$CREDENTIALS_DIRECTORY/database-password";
