@@ -304,12 +304,14 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       }
     }
   }
+  /** `service` is the hasher of the imperative accounts: PBKDF2, or the test hasher for a case that makes many
+    * derivations and states their number, not their cost. A declared sign-in is PBKDF2 in every world. */
   private def world(choices: Choices = Defaults, gate: Resource[IO, CredentialGate] = CredentialGate.resource, paced: Option[Paced] = None,
-      clock: Clock = FrozenTime.clock)(body: World => Unit): Unit = withStorage { (storage, rowWrites) =>
+      clock: Clock = FrozenTime.clock, service: PasswordHasher = PasswordHasher.Pbkdf2)(body: World => Unit): Unit = withStorage { (storage, rowWrites) =>
     // A declared sign-in's password is verified by the runtime, outside the store: counted there.
     val verifications = new AtomicInteger
     def hasher(underlying: PasswordHasher): PasswordHasher = paced.fold(underlying)(_.over(underlying))
-    val derivations = new PasswordDerivations(hasher(PasswordHasher.Pbkdf2), hasher(counting(verifications)))
+    val derivations = new PasswordDerivations(hasher(service), hasher(counting(verifications)))
     val (runtime, release) = ImperativeRuntime.resource(clock, derivations, gate).allocated.unsafeRunSync()
     try {
       val w = new World(storage, runtime, choices, verifications, rowWrites)
@@ -1112,6 +1114,211 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       paced.afterCheck.set(_ => ())
       (w.service.install(switchedOff) *> IO(w.snapshot.set(switchedOff))).unsafeRunSync()
       assertEquals(attempt(w, "192.0.2.2", BobLogin)._1.status, Status.Ok)
+    }
+  }
+
+  // ---- what a sign-in costs when a lock starts or ends between its two units of work ----
+  //
+  // A sign-in's one derivation is made between its two units of work, and the rules choose its material from the locks
+  // the first unit finds. A lock that starts or ends before the second unit must not show in what the attempt costs: a
+  // second derivation would tell a client what every reply hides (that the password was right, that the name has an
+  // account). Each case below states three counts of a scenario and of its control: the derivations (the hashes
+  // `Paced` saw checked), the units of work the observed store entered, and the leg's count of the writes of imperative
+  // user rows. Their subject is the number of derivations, not what one costs, and a case makes up to thirty-five: the
+  // imperative accounts of these worlds are hashed by the test hasher.
+
+  private val AccountHash = "the account's hash"
+  private val DummyHash = "the dummy hash"
+  /** What attempts cost: the hashes their derivations were made against, in order and named (never an encoded digest),
+    * the units of work they entered and the writes of imperative user rows they made. */
+  private final case class Cost(derivations: Vector[String], units: Int, rowWrites: Long)
+  /** `attempts`, and what they cost; `account` is the stored hash of the account they name. */
+  private def costOf[A](w: World, paced: Paced, account: String)(attempts: => A): (A, Cost) = {
+    val (checked, units, written) = (paced.checked.size, w.store.transactions.get, w.rowWrites())
+    val result = attempts
+    val derivations = paced.checked.asScala.toVector.drop(checked).map { hash =>
+      if (hash == ponygirls.auth.Password.dummyHash) DummyHash else if (hash == account) AccountHash else "another hash"
+    }
+    (result, Cost(derivations, w.store.transactions.get - units, w.rowWrites() - written))
+  }
+  /** What a reply shows its client: the status, every header and the body. */
+  private def shown(reply: (Response[IO], Json)): (Status, Vector[(String, String)], Json) =
+    (reply._1.status, reply._1.headers.headers.map(header => header.name.toString -> header.value).sortBy(_._1).toVector, reply._2)
+  /** The clients of one case, each used for one attempt, so that no attempt meets another's sign-in window. */
+  private def strangers: Iterator[String] = Iterator.from(1).map(n => s"198.51.100.$n")
+  /** The locks that started so far, in order: the account and the counter. */
+  private def locksStarted(w: World): Vector[(Option[String], Option[String])] =
+    w.events.asScala.toVector.filter(_.kind == AccountEventKind.Locked).map(event => (event.target, event.outcome))
+  /** Two sign-ins with one body at once, each from a client of its own, both verified before either is decided: each
+    * derivation is made and held back, with no unit of work open, until both were made; then both go on to their
+    * deciding units, which the store runs one after the other. The two replies. */
+  private def verifiedTogether(w: World, paced: Paced, clients: Iterator[String], name: String, password: String,
+      totp: Option[String]): Vector[(Response[IO], Json)] = {
+    val hold = paced.hold(password, 2)
+    (for {
+      running <- Vector(clients.next(), clients.next()).traverse(client => sending(w, client, name, password, totp).start)
+      _ <- IO.blocking(hold.derived.await())
+      _ <- IO(hold.release.countDown())
+      replies <- running.traverse(_.joinWithNever)
+    } yield replies).unsafeRunSync()
+  }
+  /** One sign-in from a client of its own, verified, then `between`, then decided: its derivation is held back after it
+    * was made, with no unit of work open, while `between` runs. */
+  private def decidedAfter(w: World, paced: Paced, clients: Iterator[String], name: String, password: String, totp: Option[String])(
+      between: IO[Unit]): (Response[IO], Json) = {
+    val hold = paced.hold(password, 1)
+    (for {
+      signing <- sending(w, clients.next(), name, password, totp).start
+      _ <- IO.blocking(hold.derived.await())
+      _ <- between
+      _ <- IO(hold.release.countDown())
+      signed <- signing.joinWithNever
+    } yield signed).unsafeRunSync()
+  }
+
+  test("during a password lock with four failures on the code counter, of a fifth and a sixth attempt with the right password and a wrong code that " +
+      "were verified together, the one decided second finds the code counter locked and makes no second derivation: the pair costs what a pair " +
+      "with a wrong password costs on another account, two derivations against the account's hash, four units of work and two writes of the " +
+      "row, and every reply is the unknown name's") {
+    val paced = new Paced
+    world(paced = Some(paced), service = FastPasswordHasher) { w =>
+      w.snapshot.set(selfService)
+      val clients = strangers
+      /** An account whose password lock holds, with four failures on its code counter: its stored hash. */
+      def lockedWithFourCodeFailures(name: String): String = {
+        assertEquals(signUp(w, name, requireTotp = false).status, Status.Ok)
+        val stored = paced.hashed.asScala.toVector.last
+        (1 to LockSchedule.Password.threshold).foreach(n => assertEquals(answered(signingIn(w, clients.next(), name, "synthetic-wrong-password")), Refused, s"$name, password failure $n"))
+        (1 until LockSchedule.Totp.threshold).foreach(n => assertEquals(answered(signingIn(w, clients.next(), name, ImperativePassword, Some(wrongCode))), Refused, s"$name, code failure $n"))
+        stored
+      }
+      val (carol, dave) = (lockedWithFourCodeFailures("carol"), lockedWithFourCodeFailures("dave"))
+      val (right, rightCost) = costOf(w, paced, carol)(verifiedTogether(w, paced, clients, "carol", ImperativePassword, Some(wrongCode)))
+      val (wrong, wrongCost) = costOf(w, paced, dave)(verifiedTogether(w, paced, clients, "dave", "synthetic-wrong-password", Some(wrongCode)))
+      val pair = Cost(Vector(AccountHash, AccountHash), units = 4, rowWrites = 2)
+      assertEquals(wrongCost, pair, "the control: two attempts with a wrong password and a wrong code")
+      assertEquals(rightCost, pair, "two attempts with the right password and a wrong code, around the fifth failure on the code counter")
+      val unknown = shown(signingIn(w, clients.next(), "nobody", ImperativePassword, Some(wrongCode)))
+      assertEquals((right ++ wrong).map(shown), Vector.fill(4)(unknown), "a reply differs from the unknown name's")
+      // The pair with the right password was the one around the fifth failure: one of the two started the code counter's
+      // lock, and the other was not counted. The pair with a wrong password counted nothing.
+      assertEquals(locksStarted(w), Vector((Some("carol"), Some("password")), (Some("dave"), Some("password")), (Some("carol"), Some("totp"))))
+    }
+  }
+  test("of two wrong passwords verified together for an account one failure short of its password lock, the one decided second finds the lock the " +
+      "first started and makes no second derivation: the pair costs two derivations and four units of work, as the same pair for a name nobody " +
+      "has; the tenth failure is the one write of the row") {
+    val paced = new Paced
+    world(paced = Some(paced), service = FastPasswordHasher) { w =>
+      w.snapshot.set(selfService)
+      val clients = strangers
+      assertEquals(signUp(w, "carol", requireTotp = false).status, Status.Ok)
+      val stored = paced.hashed.asScala.toVector.last
+      (1 until LockSchedule.Password.threshold).foreach(n => assertEquals(answered(signingIn(w, clients.next(), "carol", "synthetic-wrong-password")), Refused, s"failure $n"))
+      val (known, knownCost) = costOf(w, paced, stored)(verifiedTogether(w, paced, clients, "carol", "synthetic-wrong-guess", None))
+      val (unknown, unknownCost) = costOf(w, paced, stored)(verifiedTogether(w, paced, clients, "nobody", "synthetic-wrong-guess", None))
+      assertEquals(unknownCost, Cost(Vector(DummyHash, DummyHash), units = 4, rowWrites = 0), "the control: the pair for a name nobody has")
+      assertEquals(knownCost, Cost(Vector(AccountHash, AccountHash), units = 4, rowWrites = 1), "the pair around the tenth failure of the account")
+      assertEquals(known.map(shown), unknown.map(shown), "a reply differs from the unknown name's")
+      // One of the two was the tenth failure and started the lock; the other found it and was not counted.
+      assertEquals(locksStarted(w), Vector((Some("carol"), Some("password"))))
+    }
+  }
+  test("a sign-in without a code that was verified while the password lock held and is decided after the lock ended is refused at the cost it " +
+      "would have had in the lock, one derivation, two units of work and no write, and counts nothing: the right password then signs in") {
+    val (paced, clock) = (new Paced, new MovedClock)
+    world(paced = Some(paced), clock = clock, service = FastPasswordHasher) { w =>
+      w.snapshot.set(selfService)
+      val clients = strangers
+      assertEquals(signUp(w, "carol", requireTotp = false).status, Status.Ok)
+      val stored = paced.hashed.asScala.toVector.last
+      (1 to LockSchedule.Password.threshold).foreach(n => assertEquals(answered(signingIn(w, clients.next(), "carol", "synthetic-wrong-password")), Refused, s"failure $n"))
+      /** The right password without a code, verified now, in the lock, and decided after `between`. */
+      def attempted(between: IO[Unit]): ((Response[IO], Json), Cost) = costOf(w, paced, stored)(decidedAfter(w, paced, clients, "carol", ImperativePassword, None)(between))
+      // The lock lasts its schedule's base from the tenth failure. The control is decided a second before that instant,
+      // the attempt after it at that instant: the lock has ended then, and not before.
+      val (inLock, inLockCost) = attempted(IO(clock.advance(LockSchedule.Password.base.minusSeconds(1))))
+      val (afterLock, afterLockCost) = attempted(IO(clock.advance(Duration.ofSeconds(1))))
+      val locked = Cost(Vector(DummyHash), units = 2, rowWrites = 0)
+      assertEquals((answered(inLock), inLockCost), (Refused, locked), "the control: verified in the lock and decided a second before it ends")
+      assertEquals((answered(afterLock), afterLockCost), (Refused, locked), "verified a second before the lock ends, decided when it has ended")
+      assertEquals(shown(afterLock), shown(inLock), "the reply differs from the one given in the lock")
+      // The lock had ended, and the refused attempt was not counted as a failure, which would have started it again: the
+      // right password, verified and decided now, signs in.
+      assertEquals(locksStarted(w), Vector((Some("carol"), Some("password"))))
+      assertEquals(signingIn(w, clients.next(), "carol", ImperativePassword)._1.status, Status.Ok)
+    }
+  }
+  test("a sign-in with a code that was verified while the password lock and the code counter's lock held and is decided after the code counter's " +
+      "lock ended, the password lock still holding, is refused at the cost it would have had under both, one derivation, two units of work and " +
+      "one write of the row, and neither counts nor spends the code's step: the same password and code then sign in") {
+    val (paced, clock) = (new Paced, new MovedClock)
+    world(paced = Some(paced), clock = clock, service = FastPasswordHasher) { w =>
+      w.snapshot.set(selfService)
+      val clients = strangers
+      assertEquals(signUp(w, "carol", requireTotp = true).status, Status.Ok)
+      val stored = paced.hashed.asScala.toVector.last
+      // The code counter's lock first: five right passwords, each with a wrong code.
+      (1 to LockSchedule.Totp.threshold).foreach(n => assertEquals(answered(signingIn(w, clients.next(), "carol", ImperativePassword, Some(wrongCode))), Refused, s"code failure $n"))
+      // Half a minute before it ends, the password lock, which lasts a minute: it outlasts the code counter's by half a minute.
+      clock.advance(LockSchedule.Totp.base.minusSeconds(30))
+      (1 to LockSchedule.Password.threshold).foreach(n => assertEquals(answered(signingIn(w, clients.next(), "carol", "synthetic-wrong-password")), Refused, s"password failure $n"))
+      // The code of the step after this instant's: accepted from now on, and the current one when the code counter's lock ends.
+      val code = Totp.code(Totp.decodeSecret(PlaneTotpSecret).getOrElse(fail("secret")), Totp.stepAt(clock.instant()) + 1)
+      /** The right password with that code, verified now, under both locks, and decided after `between`. */
+      def attempted(between: IO[Unit]): ((Response[IO], Json), Cost) = costOf(w, paced, stored)(decidedAfter(w, paced, clients, "carol", ImperativePassword, Some(code))(between))
+      // The control is decided a second before the code counter's lock ends, the attempt after it at the instant it ends:
+      // that lock has ended then, and not before; the password lock holds for half a minute more.
+      val (underBoth, underBothCost) = attempted(IO(clock.advance(Duration.ofSeconds(29))))
+      val (afterCodeLock, afterCodeLockCost) = attempted(IO(clock.advance(Duration.ofSeconds(1))))
+      val locked = Cost(Vector(DummyHash), units = 2, rowWrites = 1)
+      assertEquals((answered(underBoth), underBothCost), (Refused, locked), "the control: verified under both locks and decided a second before the code counter's ends")
+      assertEquals((answered(afterCodeLock), afterCodeLockCost), (Refused, locked), "verified a second before the code counter's lock ends, decided when it has ended")
+      assertEquals(shown(afterCodeLock), shown(underBoth), "the reply differs from the one given under both locks")
+      // The code counter's lock had ended and the password lock holds. The refused attempt counted no failure on the code
+      // counter, which would have started its lock again, and spent no step: the same password and code sign in now.
+      assertEquals(locksStarted(w), Vector((Some("carol"), Some("totp")), (Some("carol"), Some("password"))))
+      assertEquals(signingIn(w, clients.next(), "carol", ImperativePassword, Some(code))._1.status, Status.Ok)
+    }
+  }
+  // The declared sign-in has no lock, and the same rule: its login selects a user or nobody, and a reload between its
+  // two units may change which. With imperative accounts off, where the declared sign-in runs both units.
+  test("a declared sign-in whose login a reload stopped selecting after its verification is unauthorized at the cost it would have had for a login " +
+      "that selects nobody, one derivation and two units of work, and so is one whose login a reload came to select after its verification " +
+      "against the dummy hash") {
+    val paced = new Paced
+    world(paced = Some(paced)) { w =>
+      val clients = strangers
+      val bobHash = declared.users.find(_.id == "bob").flatMap(_.passwordHash).getOrElse(fail("no hash"))
+      val withoutBob = {
+        val users = declared.users.filterNot(_.id == "bob")
+        switchedOff.copy(users = users, declared = DeclaredDirectory(users, declared.directory.admins))
+      }
+      /** A sign-in with the declared users' password, verified, then the reload to `next` installed and published (none
+        * when `next` is empty), then decided: its reply and its cost, the reload's own units of work left out. */
+      def attempted(name: String, next: Option[PlaneSnapshot]): ((Response[IO], Json), Cost) = {
+        val reloading = new AtomicInteger
+        val reload = next.fold(IO.unit) { snapshot =>
+          for {
+            before <- IO(w.store.transactions.get)
+            _ <- w.service.install(snapshot) *> IO(w.snapshot.set(snapshot))
+            _ <- IO(reloading.set(w.store.transactions.get - before))
+          } yield ()
+        }
+        val (reply, cost) = costOf(w, paced, bobHash)(decidedAfter(w, paced, clients, name, Password, None)(reload))
+        (reply, cost.copy(units = cost.units - reloading.get))
+      }
+      val (nobody, nobodyCost) = attempted("nobody", None)
+      val (gone, goneCost) = attempted("bob", Some(withoutBob))
+      val (come, comeCost) = attempted("bob", Some(switchedOff))
+      assertEquals((answered(nobody), nobodyCost), (Refused, Cost(Vector(DummyHash), units = 2, rowWrites = 0)), "the control: a login that selects nobody")
+      assertEquals((answered(gone), goneCost), (Refused, Cost(Vector(AccountHash), units = 2, rowWrites = 0)),
+        "verified against the user's hash, decided when the login selects nobody")
+      assertEquals((answered(come), comeCost), (Refused, Cost(Vector(DummyHash), units = 2, rowWrites = 0)),
+        "verified against the dummy hash, decided when the login selects the user")
+      assertEquals(Vector(gone, come).map(shown), Vector.fill(2)(shown(nobody)), "a reply differs from the one of a login that selects nobody")
+      // The reload that brought Bob back took effect: verified and decided now, his password signs in.
+      assertEquals(signingIn(w, clients.next(), "bob", Password)._1.status, Status.Ok)
     }
   }
 }
