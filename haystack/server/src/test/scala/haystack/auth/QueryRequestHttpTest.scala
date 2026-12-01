@@ -3,7 +3,7 @@ package haystack.auth
 import cats.effect.IO
 import haystack.api
 import haystack.http.{ServerUnderTest,Wire}
-import haystack.storage.{ContractSuite,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter}
+import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter}
 import org.http4s.{Header,Method,Request,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
@@ -35,3 +35,4 @@ abstract class QueryRequestHttpContract(adapter:StorageAdapter) extends Contract
 }
 class MemoryQueryRequestHttpTest extends QueryRequestHttpContract(MemoryStorageAdapter)
 class PostgresQueryRequestHttpTest extends QueryRequestHttpContract(PostgresStorageAdapter)
+class ClickHouseQueryRequestHttpTest extends QueryRequestHttpContract(ClickHouseStorageAdapter)

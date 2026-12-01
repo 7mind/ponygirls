@@ -61,3 +61,4 @@ abstract class RetrievalCorpusContract(adapter: StorageAdapter) extends Contract
 }
 class MemoryRetrievalCorpusTest extends RetrievalCorpusContract(MemoryStorageAdapter)
 class PostgresRetrievalCorpusTest extends RetrievalCorpusContract(PostgresStorageAdapter)
+class ClickHouseRetrievalCorpusTest extends RetrievalCorpusContract(ClickHouseStorageAdapter)

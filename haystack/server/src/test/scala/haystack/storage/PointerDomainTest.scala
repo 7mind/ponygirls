@@ -114,3 +114,4 @@ abstract class PointerDomainContract(adapter:StorageAdapter) extends ContractSui
 }
 class MemoryPointerDomainTest extends PointerDomainContract(MemoryStorageAdapter)
 class PostgresPointerDomainTest extends PointerDomainContract(PostgresStorageAdapter)
+class ClickHousePointerDomainTest extends PointerDomainContract(ClickHouseStorageAdapter)

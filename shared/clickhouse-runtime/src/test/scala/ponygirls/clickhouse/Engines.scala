@@ -19,6 +19,9 @@ object Engines {
   /** The same over a given wire and time. */
   def over(db: TestDatabase, units: UnitLimits, wire: Wire, pace: Pace): Resource[IO, ClickHouseEngine] =
     ClickHouseEngine.over(wire, config(db, units), pace).evalTap(_.createTables(Nil))
+  /** The same over a given wire on the system's time: what the suites of another module build over a wire of their own
+    * (one that counts what the engine sends, or fails a statement), since the time of an engine is this package's. */
+  def over(db: TestDatabase, units: UnitLimits, wire: Wire): Resource[IO, ClickHouseEngine] = over(db, units, wire, Pace.system)
 
   def row(kind: String, key: String, body: String): Row = Row(kind, key, body, Columns.empty)
   /** Starts a writing unit and ends when it has arrived in the queue (or failed to); the inner effect is its answer.

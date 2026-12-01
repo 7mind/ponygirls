@@ -53,3 +53,4 @@ abstract class SearchRepositoryContractTest(adapter:RepositoryAdapter) extends C
 }
 final class MemorySearchRepositoryTest extends SearchRepositoryContractTest(MemoryAdapter)
 final class PostgresSearchRepositoryTest extends SearchRepositoryContractTest(PostgresAdapter)
+final class ClickHouseSearchRepositoryTest extends SearchRepositoryContractTest(ClickHouseAdapter)
