@@ -11,10 +11,18 @@ import scala.util.Try
   * store refused a call, its layout, set reads beyond one statement, a caller's unit that holds the accounts and rows
   * of its own, the preferences as another adapter's statement reads them, and the clock. */
 final class ClickHouseAccountRowsSuite extends munit.FunSuite {
-  import Synthetic.{declared, head, state, users}
+  import Synthetic.{declared, head, state, users, verified}
 
   private val At = Instant.parse("2001-02-03T04:05:06.789012Z")
   private val clock = Clock.fixed(At, ZoneOffset.UTC)
+  /** The check of the synthetic password, and the hash it is made against, before the first unit of work of a case:
+    * nothing is derived while a unit is open (owner decision Q266), and a sign-in of these cases is one unit, the one
+    * that decides. */
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    verified
+    ()
+  }
   private def accounts(view: WriteView): (UnitRows, AccountRepository) = {
     val rows = new UnitRows(view, Some(view))
     (rows, new AccountRows(rows))
@@ -30,7 +38,7 @@ final class ClickHouseAccountRowsSuite extends munit.FunSuite {
     TestStores.engine { (db, engine) =>
       val storage = TestStores.storage(engine, clock)
       storage.transaction(_.installDeclared(declared, users)).unsafeRunSync()
-      val session = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, None)).unsafeRunSync().session
+      val session = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, verified, None)).unsafeRunSync().session
       val issued = storage.transaction(_.issue(users, session.credential, "Synthetic client")).unsafeRunSync()
       val (owner, digest, token) = (Secrets.digest("alice"), session.credential.digest, Secrets.digest(issued.secret))
       val base = Vector("account.layout" -> "version", "account.user" -> "alice", "account.user" -> "bob")
@@ -124,7 +132,7 @@ final class ClickHouseAccountRowsSuite extends munit.FunSuite {
     TestStores.engine { (db, engine) =>
       val storage = TestStores.storage(engine, clock)
       storage.transaction(_.installDeclared(declared, users)).unsafeRunSync()
-      val session = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, None)).unsafeRunSync().session
+      val session = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, verified, None)).unsafeRunSync().session
       val before = (head(db), state(db))
       var later = Option.empty[Throwable]
       val ended = storage.transaction { store =>
@@ -190,7 +198,7 @@ final class ClickHouseAccountRowsSuite extends munit.FunSuite {
         view.put(Row("consumer.item", "a", "the caller's own row", Columns.empty))
         val session = ClickHouseAccounts.writing(view, clock, fingerprints => fingerprints) { store =>
           store.installDeclared(declared, users)
-          store.loginReplacing(users, "alice", Synthetic.Secret, None).session
+          store.loginReplacing(users, "alice", Synthetic.Secret, verified, None).session
         }
         if (fail) throw new IllegalStateException("the caller's work failed after the accounts' part")
         (session, ClickHouseAccounts.reading(view, clock)(_.browser(users, session.secret)))
@@ -278,7 +286,7 @@ final class ClickHouseAccountRowsSuite extends munit.FunSuite {
   test("the creation time of an issued token is the storage's clock, not the server's") {
     TestStores.storage(clock) { storage =>
       storage.transaction(_.installDeclared(declared, users)).unsafeRunSync()
-      val session = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, None)).unsafeRunSync().session
+      val session = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, verified, None)).unsafeRunSync().session
       val issued = storage.transaction(_.issue(users, session.credential, "Synthetic client")).unsafeRunSync()
       assertEquals(issued.token.createdAt, Some(At.toString))
       assertEquals(storage.read(_.tokens("alice")).unsafeRunSync().map(_.createdAt), Vector(Some(At.toString)))
