@@ -89,7 +89,7 @@ rows of many sources together, by ranges of keys with a limit, and never one by 
   source of the namespace lies between are read by one statement for each 1 000 of them; a source that others
   separate from the one before it costs one statement more at the most. A caller whose own order is another one
   (Haystack's items order by their qualified ids, not by the base64url form) asks for runs that the index holds in
-  a few pieces: 11 statements for 8 pages of 3 000 sources were measured there.
+  a few pieces: 11 ranges of the sources for the 8 pages of 3 000 items whose ids end in digits, and 45 for the 25 pages of 20 000 were measured there.
 - **`outstanding`** reads the sources' rows so, makes `put`'s own checks over them (`projecting`, the code `put`
   runs), and reads the publications of the sources that have a row the same way, in an account-controlled index.
   The owners' preferences are read only where a head that is kept is parked, in one statement for all such heads.
@@ -97,7 +97,7 @@ rows of many sources together, by ranges of keys with a limit, and never one by 
   otherwise, whatever their number up to 1 000.
 - **`putAll`** reads the sources' rows so, then for the new heads the owners' preferences in one statement (1 000
   owners a statement, `OwnersPerStatement`) and the jobs they replace by ranges of keys. What is left for each new
-  head is the statement that stages its chunks, synced as every staged `INSERT` is (16 ms at the median here), and,
+  head is the statement that stages its chunks, synced as every staged `INSERT` is (16 to 18 ms at the median here), and,
   where the index has a profile and the source had a head, one range of the rows of its earlier job's accepted
   vectors. A call that names a source twice is made source by source, as `put` of each.
 - **`put`** of one source is as it was: a point read of the source, a statement over the owners' preferences for a
@@ -105,7 +105,9 @@ rows of many sources together, by ranges of keys with a limit, and never one by 
   calls above (`projecting`, `write`).
 
 Measured through Haystack's start (`haystack/server/README.md`, "The projection at a start"): of 3 000 sources of 7
-chunks each, a unit of 32 new heads sends 11 statements beside its 32 staged `INSERT`s.
+chunks each, a unit that projects 32 items again sends ten statements beside its 32 staged `INSERT`s, five of them
+the index's (two ranges for `outstanding`; a range of the sources, the owners' preferences and a range of the jobs
+for `putAll`).
 
 ## Search rules of this store
 
@@ -321,7 +323,7 @@ leases on every store).
 - One vector scan for a hybrid query (it reads the candidates' vectors a second time), and a claim that does not read
   every job of the namespace.
 - One staged `INSERT` for the new heads of a unit. The engine stages under a stage of one source, so each new head
-  of `putAll` costs a synced statement of its own, 16 ms here and four fifths of what a unit of 32 new heads takes.
+  of `putAll` costs a synced statement of its own, 16 to 18 ms here and four fifths of what a unit of 32 new heads takes.
   It needs a stage that holds rows of several sources (the engine's `Staging`; the heads would name one stage, each
   with its own source, and a collector would have to tell a stage's rows apart by source), or staging outside the
   unit by several statements at once (the design's 5.7, which the engine offers, and a port call that stages before
