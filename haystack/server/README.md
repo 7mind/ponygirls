@@ -196,7 +196,8 @@ are to run on ClickHouse behind the same ports, Haystack first). It is a package
 own, because `Main` is where a backend is chosen and it lives here: a module that held the storage would have to depend
 on the server for the ports, the domain and `Mutation.decide`, and `Main` could then not name it. Its code names no
 PostgreSQL class, `java.sql` type or SQL of PostgreSQL, and uses no reflection. The server's configuration selects it
-("Selecting it"); the native image and the Nix modules do not know it yet ("What is not built").
+("Selecting it"), and so do the Nix modules ("From the Nix modules"); the native executable's own suite on this store
+is not built yet ("What is not built").
 
 ```scala
 ClickHouseEngine.resource(EngineConfig.production(Endpoint(uri, database, user, passwordFile)))   // one for a process and a database
@@ -231,6 +232,34 @@ beside the other keys of the configuration, where a PostgreSQL deployment has `"
   will read both). `serve` and `migrate` use the selected one only. An unknown `storage`, `"clickhouse"` without its
   section, PostgreSQL without `database` and a section with a member missing or malformed are configuration faults
   (`stage=config code=config`), at `check-config` too, which reaches no store.
+
+**From the Nix modules.** `smind.services.haystack` (NixOS) and `smind.hm.services.agentic.haystack` (Home Manager)
+render both keys from the options `storage` and `clickhouse.*` (`nix/lib/service-clickhouse-options.nix`); `database`
+is optional there once ClickHouse is selected, and a section whose options are given is rendered whichever store is
+selected. `clickhouse` takes the connection of a key of the managed provider,
+`config.ponygirls.serviceClickhouse.connections.<key>` (`nix/clickhouse/README.md`), or the values of a server the
+host does not provision; the root README has an example for each module family ("Haystack on ClickHouse"). On NixOS
+the password is loaded as the credential `clickhouse-password` and the file names it as
+`$CREDENTIALS_DIRECTORY/clickhouse-password`; under Home Manager the file names the path.
+
+- The unit that runs `check-config` and `migrate` (`haystack-setup`, under Home Manager `<prefix>-haystack-migrate`) is
+  ordered after and requires `clickhouse.readinessUnit`, the provider's `ponygirls-clickhouse-database-<key>.service`:
+  the database exists and the user signs in before a start, so a start does not meet `clickhouse-81` or wait out
+  `startWaitMs` at boot. The server's unit requires that unit, as on PostgreSQL.
+- By that chain a restart of the ClickHouse server's unit, and a death of its process, restart the key's unit, the
+  set-up unit and the server process: under these units Haystack does not ride out a restart of ClickHouse as
+  "In operation" below describes it. What is described there is what the process does when the ClickHouse server
+  stops answering while its unit stays as it is (in the check `haystack-clickhouse-vm`, with the ClickHouse process
+  stopped by a signal: the same Haystack process answered `GET /api/v1/health` 200 and reads `503`, and served again
+  once the server went on).
+- The options refuse at evaluation what `check-config` would refuse at the unit's start: ClickHouse selected without
+  its options, PostgreSQL without `database`, a `url` outside the rule above, a database or user name the section
+  refuses (the options admit visible ASCII in a user's name; the server also admits U+00A0 to U+00FF), a start wait
+  out of range, a member the section does not have, a password file that is no absolute runtime path. The check
+  `haystack-module-config` gives every configuration the two families render, for either store and for both sections,
+  to the native `check-config`, and a table of admitted and refused values of each member to both sides.
+- PostgreSQL's backup units exist only while PostgreSQL is selected; the modules back up nothing of a ClickHouse
+  store and warn so (`nix/clickhouse/README.md`, "Backup": a cold copy).
 
 **What a deployment provides.** One self-hosted, non-replicated ClickHouse server (Q261; the suites run 26.10.4.207)
 reachable at its HTTP interface, a user that may create tables and read and write in the database, and **the
@@ -558,15 +587,14 @@ the revision, the recorded write not read, the projection put in a unit after th
 
 ### What is not built
 
-Next, for Haystack (slice S2-H2b):
+Next, for Haystack (slice S2-H2c):
 
-- **The native image.** The server's native binary is built from the same `Main`, so it will hold this path once
-  it is rebuilt, but no native image was built or run with it: the package and the two adapters use the JDK's HTTP
-  client and circe and no reflection (Manure and Rites ship that client in theirs), and the check `haystack-native`
-  runs on PostgreSQL only.
-- **The Nix modules**: no option of the NixOS or Home Manager module writes `storage` or `clickhouse`, or passes
-  the password as a credential; a configuration that selects ClickHouse is written by hand today. A managed
-  single-node ClickHouse for the modules is slice S2-H3.
+- **The native image.** The server's native binary is built from the same `Main` and holds this path: the package
+  and the two adapters use the JDK's HTTP client and circe and no reflection (Manure and Rites ship that client in
+  theirs). The module checks run it there: `haystack-module-config` its `check-config` on every rendering, and
+  `haystack-clickhouse-vm` its `migrate` and `serve` on a ClickHouse server in a VM (a start, a write and reads
+  through the API, the server away and back). Its transport suite, the check `haystack-native`, runs on PostgreSQL
+  only.
 
 Then:
 

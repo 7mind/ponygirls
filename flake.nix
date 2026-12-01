@@ -1375,6 +1375,8 @@
           # The managed ClickHouse provider's own units under real systemd: the NixOS module's, and Home Manager's user units.
           clickhouse-unit-graph-vm = import ./nix/tests/clickhouse-unit-graph-vm.nix { inherit pkgs; clickhouseModule = self.nixosModules.service-clickhouse; };
           hm-clickhouse-unit-graph-vm = import ./nix/tests/hm-clickhouse-unit-graph-vm.nix { inherit pkgs; clickhouseHmModule = self.homeManagerModules.service-clickhouse; };
+          # What follows an end of the provider's server process by its unit's policy (a start at once, the pause, the start limit).
+          clickhouse-unit-restart-policy-vm = import ./nix/tests/clickhouse-unit-restart-policy-vm.nix { inherit pkgs; clickhouseModule = self.nixosModules.service-clickhouse; };
           # Haystack's NixOS module on that provider, with the native server: the units at boot, the API, the server's restarts.
           haystack-clickhouse-vm = import ./nix/tests/haystack-clickhouse-vm.nix {
             inherit pkgs;
@@ -1551,7 +1553,7 @@
                 provider-credential-transports agentic-services-credentials agentic-services-hm-eval runtime-token oci-images
                 service-unit-graph-vm hm-service-unit-graph-vm
                 # The managed ClickHouse provider (nix/clickhouse), check for check beside the PostgreSQL provider's.
-                shared-clickhouse shared-clickhouse-modules clickhouse-unit-graph-vm hm-clickhouse-unit-graph-vm
+                shared-clickhouse shared-clickhouse-modules clickhouse-unit-graph-vm hm-clickhouse-unit-graph-vm clickhouse-unit-restart-policy-vm
                 # Haystack on that provider under real systemd, beside the unit-graph checks of both providers.
                 haystack-clickhouse-vm;
             };

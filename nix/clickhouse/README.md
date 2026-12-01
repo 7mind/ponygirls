@@ -187,7 +187,8 @@ nothing: a root with `data/` and no marker (`refusing adoption of an unmarked st
 provider did not start, or a lost marker); a marker with another text (`unknown state root ownership marker`: the
 PostgreSQL provider's root, or another version line's); a root that is a symlink or open to group or others. No server
 starts on a refused root, and its unit fails for good: what the provider's script refuses is not tried again
-(`RestartPreventExitStatus=1`), while a server that died is started again after 5 s.
+(`RestartPreventExitStatus=1`), while a start attempt that failed otherwise is tried again after 5 s and a server that
+died is started again ("Lifecycle" says when at once and when after that pause).
 
 **The version rule.** The server is of the 26.10 line (`26.10.x`): the line on which the engine's settings were examined
 one by one (the design's experiment 21). The options assert it, the provider's script refuses another line, and
@@ -221,7 +222,7 @@ configuration names no place for one (`backups.allowed_path`, `backups.allowed_d
   an operator. (With systemd's default the first failed attempt ends those jobs with the result `dependency`, and the
   attempt that succeeds starts the server alone; a systemd older than 254 does not know the setting and behaves so.)
   What the provider's script refuses is not tried again: the unit fails and the queued jobs end with it.
-- **A server that dies** (a crash, a kill, out of memory) is started again by systemd after 5 s, and what requires it
+- **A server that dies** (a crash, a kill, out of memory) is started again by systemd, and what requires it
   is restarted with it. `RestartMode=direct` alone would not do that: it restarts the server by itself and leaves the
   keys' units active over the outage. So when the server's process has ended, the unit's `ExecStopPost` asks for a
   restart of every key's unit that is up or starting (`systemctl try-restart` by the units' name pattern; what requires
@@ -229,6 +230,34 @@ configuration names no place for one (`backups.allowed_path`, `backups.allowed_d
   the server is away. They start again in order once the server answers: each key is provisioned and signed in
   anew, then what requires it starts. If the next start attempt fails as well, their start jobs wait as above. A unit
   that was down, by hand or after a stop of the server, stays down.
+- **When it is started again.** While a key's unit is up or starting, **at once**: that unit's restart holds a start
+  job for the server (its `Requires`), which systemd runs as soon as the units that require the server have stopped,
+  without the pause of `RestartSec` (its log: `Scheduled restart job immediately on client request`). And whatever the
+  end was: an end that systemd counts as clean (the process exits with 0, or is sent SIGTERM itself) is followed by a
+  start too, though `Restart=on-failure` alone would start nothing after it. **Only a stop of the unit**
+  (`systemctl stop ponygirls-clickhouse.service`, a shutdown) **ends the server without a start following**: it stops
+  the keys' units first, so that none is up when the process ends. The pause of 5 s is kept in two cases: before a
+  start attempt that follows a failed one, and after a death while no key's unit is up or starting, where only
+  `Restart=on-failure` acts (a clean end is then followed by no start).
+- **A server that keeps dying** right after it became ready is therefore started again round after round without a
+  pause, and each round restarts the keys' units and their consumers. The unit's start limit ends that, and is set
+  here, not inherited: `StartLimitIntervalSec=60`, `StartLimitBurst=20`. A start at once costs two start requests (the
+  key's restart asks for the start while the unit waits for its own restart, and the hurried restart asks again), so
+  the limit is ten such rounds within a minute: the next request is refused. **What an operator then sees**:
+  `ponygirls-clickhouse.service` is `failed` with the result `start-limit-hit` (its log: `Start request repeated too
+  quickly`), the start jobs of the keys' units and of their consumers have ended with the result `dependency`, those
+  units are down, and nothing is tried again by itself. **What to do**: read the cause of the deaths in the unit's
+  log (`journalctl -u ponygirls-clickhouse.service`: the server's own last lines before each `Main process exited`),
+  remove it, then `systemctl reset-failed ponygirls-clickhouse.service` (a start before that, or before the minute
+  has passed, is refused again) and start what was running: a consumer or a key's unit, which starts the server by its
+  `Requires` (the server started alone brings no key back).
+  Why these numbers: the retry of a start attempt that fails makes one request in 5 s, at most 13 in a minute, and
+  must never be ended, since its cause may pass ("What waits meanwhile"); 20 leaves room beside it for a death that
+  came first and for an operator's own restarts. systemd's default, 5 requests in 10 s, is by the same count a server
+  ended for good at its third death in ten seconds (counted, not run). What the limit does not end: rounds of 6 s or more (a server that needs that
+  long to load before it dies), which never make 21 requests in a minute, and deaths that come before the key's unit
+  starts, each followed by the pause like a failed start attempt. Both go on, at most ten and twelve starts a minute,
+  until the cause is removed or the unit is stopped.
 - **What waits meanwhile.** While the start attempts keep failing for a cause that does not pass (the port taken by
   another service, a store the server cannot load), the server's start job does not end, and whatever waits for it
   or for a job queued behind it waits too: a `systemctl start` without `--no-block`, a configuration switch that
@@ -271,6 +300,15 @@ The provider's script prints one line on failure, a fixed reason without a value
   storage as a key's user, on a server the provider's script started and provisioned.
 - `shared-clickhouse-modules`: both adapters as they evaluate, alone and beside the services' modules and the
   PostgreSQL provider; imported and not enabled they render what was rendered without them.
+- `clickhouse-unit-restart-policy-vm`: what follows an end of the server's process by the NixOS unit's declared policy,
+  under real systemd with a stand-in for the server (a process that reports readiness and then stays, ends as it is
+  told, or dies whenever its key is being provisioned): a start at once after a kill and after a clean end while a
+  key's unit is up, the pause and no start when none is, no start after a stop, failing start attempts that the start
+  limit does not end, a server that keeps dying ended by it after ten rounds, and the recovery by `reset-failed`.
+- `haystack-clickhouse-vm`: a real consumer. Haystack's NixOS module with `storage = "clickhouse"` on this provider,
+  the native server and the real ClickHouse server in one VM: the units' order at boot, the API with a token, a
+  server that does not answer for a while, its unit's restart and its kill, and a boot whose first start attempt of
+  the server fails.
 - `clickhouse-unit-graph-vm`, `hm-clickhouse-unit-graph-vm`: the exported modules' units under real systemd in an owned
   VM, system and user, with explicitly synthetic consumers (the provider's own lifecycle, apart from any service): boot, the
   loaded credential read in its actual unit (NixOS), a consumer's restart, the server's restart, its kill and automatic

@@ -673,8 +673,11 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
   - The migrate unit (`check-config`, then `migrate`) is ordered after and
     requires `clickhouse.readinessUnit` instead of PostgreSQL's, and the server
     requires the migrate unit as before. A restart of the ClickHouse server's
-    unit therefore restarts the key's unit, the migrate unit and the server,
-    as a restart of PostgreSQL's does.
+    unit, and a death of its process, therefore restart the key's unit, the
+    migrate unit and the server (`nix/clickhouse/README.md`, "Lifecycle"), as
+    a restart of PostgreSQL's does; a ClickHouse server that only stops
+    answering for a while leaves the same Haystack process running, which
+    answers `503` for what needs the store and serves again afterwards.
   - `database` is optional. Given too, it is rendered beside the ClickHouse
     section, so that one file names both stores (the migration between them
     will read both), and the service does not use it; not given, nothing of
