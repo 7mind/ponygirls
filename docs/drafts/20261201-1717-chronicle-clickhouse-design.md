@@ -338,3 +338,189 @@ The equivalent, for Chronicle, of section 6 of the engine's design. C1 and C2 ar
 Not a sentence: `SessionArchive.publishProblems` answers "A failure of the store inside a part is a
 `StorageFailure`; whatever its class, the parts written before it stay staged" (`Core.scala:487-488`), which holds:
 recorded parts are committed work of the job, and the next attempt resumes after them `[D 5.7]`.
+
+## 3. Deletion and collection
+
+The engine's design leaves this to one paragraph `[D 5.8]` and the engine builds none of it
+`[R shared/clickhouse-runtime/README.md:399-400]`. What follows is that paragraph worked out as far as Chronicle
+needs it, with one correction that an experiment forced (3.2, the order of the two deletes).
+
+### 3.1 What is deleted logically, and when its bytes go
+
+A logical delete is a version with `deleted = 1` in the block of the unit that deletes `[D 5.8]`. From that slot on
+no reader finds the row. The bytes go later, in two steps: a row version is *garbage* once no snapshot that is still
+in use can read it, and a pass of the collector removes garbage.
+
+| What Chronicle deletes or replaces | The unit | What becomes garbage |
+|---|---|---|
+| A source (purge) | the owner mutation | every version of its logical rows; every staged row of its stages: messages, raw, records, fragments, passages, pieces, vectors, values |
+| A replaced generation's vectors and tag counts; a generation that a rebuild retired | the switch, then `retire` | the `ch.batch`, `ch.lseg`, `ch.gtag` versions; the vectors of a replaced generation (its pieces stay while a view of it can be read); everything of a retired one that no later version of its lineage shares |
+| An ended upload | `abort`, `sweepUploads` | its `ch.part` rows and the staged rows of its parts that no revision holds |
+| A staged generation without a run | the next publication's start, `sweepStaged` | `ch.sgen`, `ch.gen`, `ch.batch`, and what was staged under them |
+| A superseded job's partial answers, a discarded checkpoint | the claim's write that ends it, `discardCheckpoints` | the rows and their staged values |
+| Every rewrite of a row | any unit | the versions before the newest: of `ch.job` and its index rows (each renewal, progress report, checkpoint and failure record), `ch.upload` (each part), `ch.collector` (each report), `ch.epoch`, `ch.src`, `ch.sgen` |
+| A stage that no unit recorded | none | all of it: a refused or failed unit, a crash between staging and recording, an ingest that staged for a head that moved, an attempt that lost its job |
+| A header | none | every header below the floor |
+
+How fast the log grows without collection, by 4.2's formula: at the size of 30 users 9 units a second are 0.8
+million headers and about 2 million row versions a day; the chain check of a starting process reads every header
+(1.0 s for a million `[R shared/clickhouse-runtime/README.md:189]`).
+
+### 3.2 The rule
+
+*The floor.* A pass reads the head and the server's clock and takes as its floor `F` the newest header whose
+`issued_at` is older than the *horizon* by that clock. The horizon is at least twice the longest life of a snapshot:
+a writing unit's block is refused 60 s after its opening read (`not_stale`), and every statement of a unit carries
+the unit's deadline as a server-side check (`snapshot-expired`) `[D 5.5, 11 d]`; a reading unit's life is the
+engine's `UnitLimits.duration`, which its configuration allows up to an hour
+(`shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/Units.scala:140-142`). Proposed: horizon 10
+minutes, and an engine refuses a configuration whose unit duration exceeds half of the horizon recorded in the
+store. So no unit that can still read or commit holds a head below `F`. The rule is time on one clock, the
+server's, as `[D 5.8]` has it; no reader registers anywhere.
+
+*Garbage at `F`:*
+
+1. **Superseded versions**: every version with `seq <= F` that is not the newest version with `seq <= F` of its
+   key. Any subset of them may be removed at any moment: the state at a head from `F` on reads, for each key, a
+   version that is the newest at or below `F`, or a newer one.
+2. **Lone tombstones**: a version with `deleted = 1` that is the *only* version with `seq <= F` of its key. Removing
+   it changes no state from `F` on (absent either way).
+3. **Headers** with `seq < F`, once the floor is recorded (3.3).
+4. **Unnamed stages** of a staged table: a stage that no version left in `control` names, opened longer ago than
+   the *staging horizon* (3.4).
+
+*The order of 1 and 2 is part of the rule.* My first version deleted both by one statement ("every version at or
+below `F` but the newest live one of its key"). Before and after such a statement every state from `F` on is the
+same `[O 03 A]`; **during it, it is not**: a mutation rewrites one part after another, and where a tombstone's part
+is rewritten before the part of an older version of its key, that version is the newest again and a deleted row is
+read. Four readers beside the collector met it: 6 wrong states of 448 in one run, 1 of 482 in another (95 091 keys
+at head 32 where there were 94 921) `[O 03c one]`. With the two deletes in order, the second sent only when the
+first has ended, 789 reads were all right, and 389 units committed beside the pass `[O 03c two]`. The second
+delete protects itself: its condition is evaluated against what the table holds then ("the only version at or
+below `F`"), so a tombstone whose older versions are still there, after a crash of the first delete, stays for
+the next pass.
+
+*Observed of the rule* `[O 03]`, on a log of 1 000 160 versions in 60 slots with `F` = 30:
+
+- 654 943 versions were garbage. The state at each of 11 heads from the floor on was the same before and after;
+  the state at heads 25 and 29 was not, which is why the floor is what it is.
+- A second pass found nothing to do.
+- After the headers below 30 were deleted the chain began at 30 and had no break.
+- **A slot's token stays used** after every operation of a collector that was tried: a merge of all parts; a
+  lightweight `DELETE` in both modes, of the slot's own rows and of another slot's in the same part; `ALTER DELETE`
+  of other rows and of all of the slot's rows; `APPLY DELETED MASK`; a merge after a delete. In each case a block of
+  another unit sent under the slot's token was dropped `[O 03 C]`. So collection does not reopen a slot (I2). Not
+  tried: the server's later removal of a part that a delete left empty. A block for a slot below a floor would in
+  any case be older than 60 s and is refused `not_stale` (observed for one stamped 61 s ago).
+
+### 3.3 A pass, statement by statement
+
+A pass is the engine's (`engine.collect`), run by one process as the store's maintenance step (`tune` for
+Chronicle). Only its second step is a unit of work.
+
+1. *Read* the head, the clock and the recorded floor; choose `F`. If `F` is not above the recorded floor, skip to 5.
+2. *Record the floor*: one unit puts the row `engine.floor` (`n1 = F`, and the horizon). From its slot on, a
+   writer's chain check begins at `F`: "the chain check starts at the first header that is there" `[D 5.8]` becomes
+   "at the recorded floor", so that it does not matter which headers below `F` are still there when a delete of
+   them was interrupted. A writer whose last known head is below `F` (it idled for longer than the horizon) checks
+   from `F` instead of reporting a broken chain.
+3. *Superseded versions*: `ALTER TABLE control DELETE WHERE <range> AND seq <= F AND (kind, key, seq) NOT IN (SELECT
+   kind, key, max(seq) … WHERE <range> AND seq <= F GROUP BY kind, key)`, one statement for each of a bounded number
+   of key ranges, each waited for (`mutations_sync`).
+4. *Lone tombstones*, when 3 has ended for the range: `… DELETE WHERE <range> AND seq <= F AND deleted = 1 AND (kind,
+   key, seq) IN (SELECT kind, key, max(seq) … GROUP BY kind, key HAVING count() = 1 AND argMax(deleted, seq) = 1)`.
+   Then the headers: `… DELETE WHERE kind = 'commit' AND seq < F`.
+5. *Staged tables* (3.4).
+
+Why `ALTER … DELETE` with the rule as a subquery, and not the forms `[D 5.8]` names `[O 03 B]`:
+
+| Form, for the 655 000 superseded versions of that log | Time | After it |
+|---|---|---|
+| `ALTER DELETE`, the rule as a subquery, waited for | 0.5 s for one statement `[O 03 A]` | 345 217 rows, 7.7 MiB (from 22.5 MiB): the bytes are gone |
+| `ALTER DELETE` of versions listed as tuples, 14 statements of 50 000 | 64 to 67 s, and 3 s to list them | the same |
+| lightweight `DELETE` of listed tuples, mode `alter_update` | 80 to 86 s | rows masked, 22.7 MiB until parts merge |
+| lightweight `DELETE` of listed tuples, mode `lightweight_update` (patch parts) | 21 to 24 s | 28.9 MiB; a point read 15 to 16 ms instead of 10 to 11 until the patches are merged in |
+| lightweight `DELETE`, mode `lightweight_update`, the rule as a subquery | accepted | rows masked |
+
+A listed statement of 50 000 tuples is also longer than the server's `max_query_size` (262 144 bytes), which the
+statement has to raise. The 4.1 ms of `[D 2.4]` for a lightweight delete is for one row.
+
+**A crash in the middle.** Nothing of a pass needs another statement of it to be correct: step 3 removes only what
+is shadowed, step 4 checks its own condition, the headers are below a recorded floor. Killed at six random moments
+of step 3, the server started, every state from the floor on was what it had been, and the mutation went on by
+itself to its end `[O 03b]`; killed between two statements of the listed form, the pass was run again and ended
+where an uninterrupted one ends `[O 03 E]`. Twice a start of the fixture's server failed after a kill, with the
+server's own words "Cannot lock file …/data/status. Another server instance in same directory is already
+running": the killed process was not gone yet, and the second start succeeded `[O 03 E]`. (It also shows what the
+engine's design left unexamined: one server runs on a data directory at a time.)
+
+**A second process.** Two passes at once compute the same garbage; a delete of what is gone deletes nothing. Their
+floor rows are units, ordered by the slot. A pass beside writers: 389 units committed during two passes and each
+was found in its slot `[O 03c]`; a writer's block is a new part and no delete names rows above `F`. A process of a
+release that does not know the floor row would report a broken chain on a collected store: the layout version is
+raised when collection is first run, so that such a release refuses to start.
+
+**A reader's snapshot.** Beside what 3.2 says of the order: a statement that is running while a delete replaces
+parts read every state right in `[O 03c two]`. That one statement sees a part either before or after its rewrite is
+how MergeTree replaces parts; here it is observed over 789 reads, not proved.
+
+### 3.4 Staged rows
+
+*Which rows name stages* is today each adapter's own knowledge (the retrieval adapter keeps a stage in `s1`, in
+`a1` and inside a body `[R shared/retrieval-clickhouse/README.md:56-59]`). The collector has to be told: each
+staged table is declared with the kinds that name its stages and an expression over a row's columns that yields
+them (for Chronicle: `s1` of `ch.seg` and `ch.part` for `ch_messages`, `ch_raw`, `ch_records` and `ch_fragments`;
+`s1` of `ch.batch` for the publication's tables, less the batches whose vectors a switch retired for
+`ch_vectors_<d>`; `ch.ckpt` and `ch.partial` for `ch_values`). The *named set* of a table is that expression over
+every version left in `control` after steps 3 and 4: the newest at or below `F` and everything above, which is
+every version a snapshot in use can read (I5: "a staged row is deleted only after no version within the retention
+horizon names its stage").
+
+*A stage that is not named yet* must not be taken for one that never will be. Two rules of the engine close this:
+a stage id begins with the server's clock at its opening, and `record` refuses a stage older than the staging
+horizon (proposed: one hour, the most a publication's statement may last today, `Core.scala:97`). A pass removes an
+unnamed stage only when its id is older than twice that horizon. And once a stage of that age is unnamed it stays
+so: a name is written by the unit that recorded the stage or by a unit that read the name in its own snapshot and
+puts it again in its block (an adapter must not write a stage id from memory). So the delete may be evaluated
+late, or again after a crash, against a later `control`.
+
+*The delete*: `ALTER TABLE <staged> DELETE WHERE stage < '<bound>' AND (namespace, source, stage) NOT IN (<named
+set>)`. Measured on 137 MiB of values that do not compress, a third of the stages unnamed `[O 03 D]`: a lightweight
+`DELETE` masked them in 53 ms and left the bytes; `APPLY DELETED MASK` then took 0.56 s and left 91.6 MiB; the
+`ALTER DELETE` alone 0.63 s. So about 4 to 5 s for each GiB of the parts that hold a matching row, whatever share of
+them goes: a pass over the staged tables is run when the unnamed share is worth it (a count of rows whose stage is
+unnamed is a read of one column), not every minute. The disk needs room for a second copy of the largest part
+while it is rewritten. Not measured: tens of GiB, and the vectors' table.
+
+### 3.5 What the service's user needs
+
+Found by running each statement as a user with exactly the engine's five privileges and then with more
+`[O 03 F]`:
+
+| Statement | The five of `nix/clickhouse/README.md:146-152` | With `ALTER DELETE ON <database>.*` |
+|---|---|---|
+| `ALTER TABLE … DELETE`, lightweight `DELETE` in both modes, `ALTER TABLE … APPLY DELETED MASK` | refused (403, code 497) | pass |
+| `ALTER TABLE … APPLY PATCHES` | refused | refused; needs `ALTER UPDATE` |
+| `OPTIMIZE TABLE … FINAL` | refused | refused; needs `OPTIMIZE` |
+| a read of masked rows (`apply_deleted_mask = 0`, `_row_exists`) | passes | passes |
+| `system.parts`, `system.mutations` | refused | refused |
+| `TRUNCATE` | refused | refused |
+| `ALTER TABLE … DROP PARTITION` | refused | **passes** |
+
+**One privilege more: `ALTER DELETE` on the service's own database.** The recommended pass needs nothing else; it
+does not read `system.parts` (it waits for its mutations by `mutations_sync`, and counts rows by reading). What the
+privilege also allows is to delete any row of the service's own tables and to drop a partition of them, in its own
+database only. Today's "the engine removes and changes nothing in place" (`nix/clickhouse/README.md:157`) is then
+true of units of work and no longer of the user. Two ways (question Q-C3): grant it to the service's user; or a
+second user for each key that holds `SELECT`, `INSERT` (for the floor's unit) and `ALTER DELETE`, used by the
+collection pass alone. `apply_deleted_mask` joins the settings the engine sends with every statement, as its README
+foresees (`:261`), if lightweight deletes are used at all; with `ALTER DELETE` alone no row is ever masked.
+
+### 3.6 What it means for Chronicle's ports
+
+- `StorageMaintenance.tune` is the pass (2.4). It keeps the step's sentences: no answer of any port changes; it is
+  bounded (statements over key ranges), idempotent and resumable; it holds nothing a writer needs.
+- A purged source's rows are unreadable from the purge's slot; their bytes go with the first pass after the
+  horizon (control) and with the next pass over the staged tables (content). Whether "some hours later" is soon
+  enough for a purge is the owner's (Q-C4). A pass on demand after a purge is possible.
+- The security epoch is not touched: collection removes versions, not generations.

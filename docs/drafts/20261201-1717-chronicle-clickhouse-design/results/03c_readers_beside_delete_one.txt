@@ -1,0 +1,7 @@
+warning: Git tree '/home/pavel/work/flakes/ponygirls/.worktrees/wt-ponygirls-chronicle-clickhouse-design' is dirty
+server 26.10.4.207 load ['16.26', '24.66', '30.32']
+before: 1000040 rows; states of 11 heads recorded
+form one: the pass twice (34 statements) in 5.3 s beside 4 readers and a writer: 482 reads of a state from the floor on, of which wrong 1; 245 units committed and found in their slots; states after as before: True
+left: 345451 rows; chain: {'first': 30, 'headers': 256, 'breaks': 0}
+  a wrong read: head 32: keys and hash (95091, 643288878492439047), before the pass (94921, 14129592968090960167)
+load at the end ['19.59', '24.71', '30.18']

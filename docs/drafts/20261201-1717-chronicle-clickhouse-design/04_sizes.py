@@ -100,9 +100,9 @@ print(f'  statuses for a reader who may read 5 of 100 owners, jobs keyed by id (
 text = ' UNION ALL '.join(f'SELECT key FROM j{n}' for n in range(5))
 ms, rows = select(f"SELECT count() AS total, arraySlice(arraySort(groupArray(key)), 1, 100) AS page FROM ({text})", [(f'j{n}', 'jobby', owner + '/') for n, owner in enumerate(five)])
 print(f'  the same over an index kind keyed by owner (5 prefixes, {rows[0]["total"]} keys read): {ms:.0f} ms')
-garbage = "kind != 'commit' AND seq <= {floor} AND (kind, key, seq) NOT IN (SELECT kind, key, max(seq) FROM control WHERE kind != 'commit' AND seq <= {floor} GROUP BY kind, key HAVING argMax(deleted, seq) = 0)".format(floor=slot)
-start = time.perf_counter(); admin.ok(db, 'ALTER TABLE control DELETE WHERE ' + garbage, settings=[('mutations_sync', '2')], seconds=600)
-print(f'  collection at the head (experiment 03\'s rule): {(time.perf_counter() - start) * 1000:.0f} ms; control: {size("control")}')
+start = time.perf_counter()
+for rule in lab.collection_rules(slot): admin.ok(db, 'ALTER TABLE control DELETE WHERE ' + rule, settings=[('mutations_sync', '2')], seconds=600)
+print(f'  collection at the head (the two deletes of 3.2): {(time.perf_counter() - start) * 1000:.0f} ms; control: {size("control")}')
 ms, rows = select(CANDIDATES, [('q', 'jobq', ''), ('u', 'user', '')])
 print(f'  candidates after collection ({OPEN} keys): {ms:.0f} ms')
 

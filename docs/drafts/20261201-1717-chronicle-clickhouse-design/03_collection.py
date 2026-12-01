@@ -3,10 +3,12 @@
 
 A  The rule. A log of 1 000 000 row versions in 40 slots and 20 small later ones; floor F = 30. Garbage at F: every
    version at or below F but the newest one at or below F of its key, and that one too when it is a tombstone; every
-   header below F. The state at every head from F on is compared before and after, and so is a head below F.
-B  The forms of the delete and what each costs: ALTER DELETE with the rule as a subquery; a listed set of versions
-   deleted as tuples by ALTER DELETE and by a lightweight DELETE in both modes; reads beside masked rows; what makes the
-   bytes go.
+   header below F. Deleted by lab.collection_rules: the superseded versions, then the tombstones that are alone (the
+   order matters beside readers: experiment 03c). The state at every head from F on is compared before and after, and
+   so is a head below F.
+B  The forms of the delete and what each costs: ALTER DELETE with the rule as a subquery (part A); the superseded
+   versions listed and deleted as tuples by ALTER DELETE and by a lightweight DELETE in both modes; reads beside masked
+   rows; what makes the bytes go.
 C  A slot's token after its block was collected.
 D  Staged rows: stages nothing names, deleted by (source, stage); bytes before and after.
 E  A kill of the server in the middle of the delete, and the pass run again.
@@ -43,7 +45,13 @@ def build(name):
 STATE = ("SELECT count() AS keys, sum(cityHash64(kind, key, newest.1)) AS hash FROM (SELECT kind, key, argMax((body, deleted), seq) AS newest FROM control "
          "WHERE kind != 'commit' AND seq <= {head:UInt64} GROUP BY kind, key) WHERE newest.2 = 0")
 SURVIVORS = "SELECT kind, key, max(seq) FROM control WHERE kind != 'commit' AND seq <= {floor} GROUP BY kind, key HAVING argMax(deleted, seq) = 0"
-GARBAGE = "kind != 'commit' AND seq <= {floor} AND (kind, key, seq) NOT IN (" + SURVIVORS + ")"
+GARBAGE = "kind != 'commit' AND seq <= {floor} AND (kind, key, seq) NOT IN (" + SURVIVORS + ")"   # for counting only
+SUPERSEDED, LONE = lab.collection_rules(FLOOR)
+def collect(db, wait='2'):
+    """The two deletes, each waited for. Returns their times in ms."""
+    _, first = timed(lambda: admin.ok(db, "ALTER TABLE control DELETE WHERE " + SUPERSEDED, settings=[('mutations_sync', wait)], seconds=600))
+    _, second = timed(lambda: admin.ok(db, "ALTER TABLE control DELETE WHERE " + LONE, settings=[('mutations_sync', wait)], seconds=600))
+    return first, second
 def state(db, head): return tuple(one(db, STATE, parameters=[('head', str(head))]).values())
 def states(db): return {head: state(db, head) for head in [FLOOR - 5, FLOOR - 1] + list(range(FLOOR, SLOTS + 21, 3)) + [SLOTS + 20]}
 def size(db, table='control'):
@@ -62,9 +70,10 @@ print(f'\nA. the rule; {size(db)}; load {lab.load()}')
 before = states(db)
 garbage = int(one(db, "SELECT count() AS n FROM control WHERE " + GARBAGE.format(floor=FLOOR))['n'])
 total = visible(db)
-_, ms = timed(lambda: admin.ok(db, "ALTER TABLE control DELETE WHERE " + GARBAGE.format(floor=FLOOR), settings=[('mutations_sync', '2')], seconds=600))
+first, second = collect(db)
 after = states(db)
-print(f'  versions that are garbage at floor {FLOOR}: {garbage} of {total}; ALTER DELETE with the rule as a subquery, waited for: {ms:.0f} ms; left {visible(db)} ({size(db)})')
+print(f'  versions that are garbage at floor {FLOOR}: {garbage} of {total}; ALTER DELETE of the superseded versions, waited for: {first:.0f} ms; of the tombstones left alone: {second:.0f} ms; '
+      f'left {visible(db)} ({size(db)})')
 print('  ' + compare(before, after))
 assert all(before[h] == after[h] for h in before if h >= FLOOR) and before[FLOOR - 5] != after[FLOOR - 5] and visible(db) == total - garbage
 _, ms = timed(lambda: admin.ok(db, f"ALTER TABLE control DELETE WHERE kind = 'commit' AND seq < {FLOOR}", settings=[('mutations_sync', '2')], seconds=600))
@@ -115,7 +124,7 @@ lab.drop_database(admin, db)
 # -- B ---------------------------------------------------------------------------------------------------------------
 print(f'\nB. forms of the delete; load {lab.load()}')
 BIG = [('max_query_size', str(64 * 1024 * 1024))]   # the listed tuples travel in the statement's text (262 144 bytes by default)
-LIST = "SELECT kind, key, seq FROM control WHERE " + GARBAGE + " ORDER BY kind, key, seq LIMIT {limit} FORMAT JSONEachRow"
+LIST = "SELECT kind, key, seq FROM control WHERE " + SUPERSEDED + " ORDER BY kind, key, seq LIMIT {limit} FORMAT JSONEachRow"
 def tuples(rows): return ', '.join("('%s', '%s', %s)" % (r['kind'], r['key'], r['seq']) for r in rows)
 def point_reads(db, count=200):
     timer = lab.Timer(); conn = lab.Conn()
@@ -139,16 +148,19 @@ for label, statement, settings in (
         batches += 1; removed += len(answer)
     if failure:
         print(f'  {label}: refused {failure}'); lab.drop_database(admin, db); continue
+    middle = states(db)
+    _, last = timed(lambda: admin.ok(db, "ALTER TABLE control DELETE WHERE " + LONE, settings=[('mutations_sync', '2')], seconds=600))
     after = states(db)
-    print(f'  {label}: {removed} versions in {batches} statements of at most 50 000; listing {listing:.0f} ms, deleting {deleting:.0f} ms; {compare(before, after)}')
+    assert all(before[h] == middle[h] for h in before if h >= FLOOR)
+    print(f'  {label}: {removed} superseded versions in {batches} statements of at most 50 000; listing {listing:.0f} ms, deleting {deleting:.0f} ms; then the lone tombstones by ALTER DELETE {last:.0f} ms; {compare(before, after)}')
     print(f'    before: {start_size}; after: {size(db)}, visible rows {visible(db)}; point read before: {reads_before}; after: {point_reads(db)}')
     assert all(before[h] == after[h] for h in before if h >= FLOOR)
     _, ms = timed(lambda: admin.ok(db, 'OPTIMIZE TABLE control FINAL', seconds=600))
     print(f'    OPTIMIZE FINAL {ms:.0f} ms: {size(db)}; point read: {point_reads(db)}; states as before: {states(db) == after}')
     lab.drop_database(admin, db)
 db, writer, stamp = build('b')
-answer = admin.run(db, "DELETE FROM control WHERE " + GARBAGE.format(floor=FLOOR), settings=[('lightweight_delete_mode', 'lightweight_update')], seconds=600)
-print(f'  lightweight DELETE in mode lightweight_update with the rule as a subquery: answered {answer.told()} {answer.text()[:160] if not answer.acknowledged() else ""}; visible rows {visible(db)}')
+answer, ms = timed(lambda: admin.run(db, "DELETE FROM control WHERE " + SUPERSEDED, settings=[('lightweight_delete_mode', 'lightweight_update')], seconds=600))
+print(f'  lightweight DELETE in mode lightweight_update with the superseded versions as a subquery: answered {answer.told()} in {ms:.0f} ms {answer.text()[:160] if not answer.acknowledged() else ""}; visible rows {visible(db)}')
 lab.drop_database(admin, db)
 
 # -- D: staged rows ----------------------------------------------------------------------------------------------------
@@ -188,17 +200,20 @@ if lab.CONTROL:
     db, writer, stamp = build('e')
     before = states(db); total = visible(db)
     garbage = int(one(db, "SELECT count() AS n FROM control WHERE " + GARBAGE.format(floor=FLOOR))['n'])
-    admin.ok(db, "ALTER TABLE control DELETE WHERE " + GARBAGE.format(floor=FLOOR), settings=[('mutations_sync', '0')])
+    superseded = int(one(db, "SELECT count() AS n FROM control WHERE " + SUPERSEDED)['n'])
+    admin.ok(db, "ALTER TABLE control DELETE WHERE " + SUPERSEDED, settings=[('mutations_sync', '0')])
     time.sleep(0.15)
     lab.restart(); admin.close()
     left = visible(db); middle = states(db)
-    mutations = admin.ok('default', f"SELECT mutation_id, is_done, parts_to_do FROM system.mutations WHERE database = '{db}' FORMAT JSONEachRow").rows()
-    print(f'  right after the restart: visible rows {left} (of {total}, garbage {garbage}); {compare(before, middle)}; mutations {mutations}')
+    print(f'  the delete of the superseded versions, not waited for, then the kill. Right after the restart: visible rows {left} (of {total}; superseded {superseded}, garbage {garbage}); {compare(before, middle)}')
     assert all(before[h] == middle[h] for h in before if h >= FLOOR)
     deadline = time.time() + 120
-    while time.time() < deadline and visible(db) != total - garbage: time.sleep(0.5)
+    while time.time() < deadline and visible(db) != total - superseded: time.sleep(0.5)
     mutations = admin.ok('default', f"SELECT mutation_id, is_done FROM system.mutations WHERE database = '{db}' FORMAT JSONEachRow").rows()
-    print(f'  later, nothing sent again: visible rows {visible(db)} (expected {total - garbage}); mutations {mutations}; {compare(before, states(db))}')
+    print(f'  later, nothing sent again: visible rows {visible(db)} (expected {total - superseded}); mutations {mutations}')
+    admin.ok(db, "ALTER TABLE control DELETE WHERE " + LONE, settings=[('mutations_sync', '2')], seconds=600)
+    print(f'  then the lone tombstones: visible rows {visible(db)} (expected {total - garbage}); {compare(before, states(db))}')
+    assert visible(db) == total - garbage
     # the listed form, killed between two statements: the pass is simply run again
     lab.drop_database(admin, db)
     db, writer, stamp = build('e')
@@ -213,7 +228,8 @@ if lab.CONTROL:
         listed = admin.ok(db, LIST.format(floor=FLOOR, limit=50000), seconds=600).rows()
         if not listed: break
         admin.ok(db, 'DELETE FROM control WHERE (kind, key, seq) IN (' + tuples(listed) + ')', settings=[('lightweight_delete_mode', 'lightweight_update')] + BIG, seconds=600); passes += 1
-    print(f'  the pass run again: {passes} more statements; visible rows {visible(db)}; {compare(before, states(db))}')
+    admin.ok(db, "ALTER TABLE control DELETE WHERE " + LONE, settings=[('mutations_sync', '2')], seconds=600)
+    print(f'  the pass run again: {passes} more statements and the lone tombstones; visible rows {visible(db)}; {compare(before, states(db))}')
     assert all(before[h] == states(db)[h] for h in before if h >= FLOOR)
     lab.drop_database(admin, db)
 

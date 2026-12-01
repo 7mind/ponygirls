@@ -233,6 +233,18 @@ def control_command(verb):
     assert done.returncode == 0, (verb, done.stdout, done.stderr)
 
 
+def collection_rules(floor, where='1'):
+    """The conditions of the two deletes of a collection at `floor` (the design's 3.2), within `where` (a key range).
+    First the versions at or below the floor that a newer version at or below the floor supersedes: any subset of them
+    may go at any moment. Then, and only then, the tombstones that are the only version of their key at or below the
+    floor: a tombstone that went before an older version of its key would let that version be read again."""
+    scope = f"kind != 'commit' AND seq <= {floor} AND {where}"
+    newest = f"SELECT kind, key, max(seq) FROM control WHERE {scope} GROUP BY kind, key"
+    superseded = f"{scope} AND (kind, key, seq) NOT IN ({newest})"
+    lone = f"{scope} AND deleted = 1 AND (kind, key, seq) IN ({newest} HAVING count() = 1 AND argMax(deleted, seq) = 1)"
+    return superseded, lone
+
+
 def restart():
     """SIGKILL and a start on the same data. A start that fails is reported with the server's own error lines and tried
     once more."""
