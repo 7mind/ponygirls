@@ -35,7 +35,9 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
   private val imperativeUsers = new MemoryImperativeUsers
   private val preferences = new MemoryIndexingPreferences
   private var open = false
-  private val accounts = new Accounts(rows, clock)
+  /** The view of a unit that only reads: the object itself has no call that writes. */
+  private val reads = new RepositoryAccountReads(rows, imperativeUsers, clock)
+  private val store = new RepositoryAccountStore(rows, imperativeUsers, preferences.store, clock, history)
 
   /** Nothing follows the commit of an in-memory transaction. */
   def afterCommit(failure: Throwable): Boolean = false
@@ -55,57 +57,4 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     try work(reads)
     finally open = false
   })
-
-  /** `AccountSessions` and `IdentityHistory` over the in-memory rows, with owner keys equal to user ids, recording what
-    * they end and change as `RecordingSessions` does over the shared tables. */
-  private final class Sessions(directory: () => Vector[AccountUser], record: LifecycleRecord) extends AccountSessions with IdentityHistory {
-    def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = accounts.lockOwners(declarative, imperative)
-    def sessionOwner(secret: String): Option[String] =
-      Some(secret).filter(Secrets.canonical).flatMap(value => rows.session(Secrets.digest(value))).map(_.owner).filter(owner => directory().exists(_.id == owner))
-    def live(session: AccountCredential): Boolean = accounts.live(directory(), session.userId, session.tokenId, session.digest)
-    def establish(user: AccountUser, replaced: Option[String]): AccountSession = {
-      val login = accounts.establish(directory().filterNot(_.id == user.id) :+ user, user.id, replaced)
-      login.replaced.foreach(previous => record.ended(previous.tokenId))
-      login.session
-    }
-    def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = { accounts.revokeSessions(userId, keep); record.changed(userId) }
-    def revokeTokens(userId: String): Unit = { accounts.revokeTokens(userId); record.changed(userId) }
-    def activated(user: AccountUser): Unit = record.changed(user.id)
-    def updated(user: AccountUser): Unit = record.changed(user.id)
-    override def adminChanged(userId: String): Unit = record.changed(userId)
-    /** A fingerprint row, live or tombstoned, whose id is the name or, lower-cased in ASCII only, equals it: the
-      * comparison `SharedAccountSessions.retained` makes in SQL. */
-    def retained(username: String): Boolean = rows.allUsers.exists(row => row.id == username || ImperativePolicy.fold(row.id) == username)
-  }
-  private def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
-      hasher: PasswordHasher, clock: Clock, record: LifecycleRecord): ImperativeAccounts = {
-    val sessions = new Sessions(directory, record)
-    imperativeUsers.accounts(settings, declared, sessions, history(sessions), hasher, clock)
-  }
-  private class Reads extends AccountReads {
-    def directory(settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser] =
-      core(settings, declared, () => Vector.empty, PasswordHasher.Pbkdf2, clock, new LifecycleRecord).directory
-    def activeImperativeUsers(): Int = imperativeUsers.users.count(_.status == AccountStatus.Active)
-    def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential] = accounts.browser(users, secret)
-    def bearer(users: Vector[AccountUser], secret: String): Option[AccountCredential] = accounts.bearer(users, secret)
-    def tokens(owner: String): Vector[AccountToken] = accounts.tokens(owner)
-    def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
-      core(settings, declared, () => Vector.empty, PasswordHasher.Pbkdf2, clock, new LifecycleRecord).administrator(userId)
-  }
-  private val reads = new Reads
-  private object store extends Reads with AccountStore {
-    def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = {
-      rows.lockDirectory()
-      directory(None, declared)
-      accounts.reconcile(users)
-    }
-    def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin =
-      accounts.loginReplacing(users, login, password, previous)
-    def logout(users: Vector[AccountUser], secret: String): Unit = accounts.logout(users, secret)
-    def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = accounts.issue(users, session, name)
-    def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = accounts.revoke(users, session, id)
-    def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
-        hasher: PasswordHasher, clock: Clock, record: LifecycleRecord): ImperativeAccounts = core(settings, declared, directory, hasher, clock, record)
-    def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = preferences.store(service, policy)
-  }
 }
