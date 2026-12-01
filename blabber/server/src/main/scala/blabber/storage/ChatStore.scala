@@ -5,11 +5,34 @@ import cats.effect.IO
 import java.time.Instant
 import ponygirls.retrieval.{RetrievalHit, RetrievalPage, RetrievalQuery, SourceProjection}
 
-/** The durable state of the service. One `transaction` is atomic and isolated from the effects of unfinished ones;
-  * `work` is synchronous, runs once, and its failure leaves the state unchanged. A time given in whole milliseconds is
-  * stored and read back as given. */
+/** The durable state of the service, whatever keeps it, as units of work, one per call. `work` is synchronous and runs
+  * once. A unit of work is atomic and isolated from the effects of the units that have not ended: what it wrote takes
+  * effect together when it ends, every later unit of work reads it, and of a unit that did not take effect none reads
+  * anything. A time given in whole milliseconds is stored and read back as given.
+  *
+  * '''Failures of the store.''' A unit fails with what `work` threw (a refusal of the service, a write the store
+  * refuses by its invariants), and then nothing of it exists. Every other failure is the store's own. A store may bound
+  * how long one unit lasts and how much it changes (`unit-too-long`, `unit-too-large`) and may fail a unit because
+  * another writer committed first (`conflict-with-writer`, after which the unit may be run again): nothing of such a
+  * unit exists. Any other failure of the store leaves the outcome unknown, the whole unit or nothing, and a read made
+  * right after it may still precede the unit's effect; a store that knows it could not learn the outcome says
+  * `outcome-unknown`. The four codes are those of [[ponygirls.storage.StorageFailureClass]]. After an unknown outcome a
+  * caller makes again only what the store recognises as the same or what is the same when made twice: a post under
+  * its sender and request id ([[ChatReads.postByRequest]]); an attach, a join, a detach, a leave, an archive, an
+  * acknowledgement, a retention pass and a projection, each of which finds what the earlier attempt left.
+  *
+  * '''Bounds.''' What one unit of work changes does not grow with the store, except where a primitive says so: that
+  * primitive may then do a part of its work in one unit and says that more is left ([[ChatTransaction.expire]]). */
 trait ChatStore {
+  /** One unit of work that may write: it takes effect when `work` returns, and nothing of it exists when `work`
+    * throws. */
   def transaction[A](work: ChatTransaction => A): IO[A]
+  /** One unit of work that only reads: its view has no call that writes and none that excludes another unit. It reads
+    * what units of work that ended wrote and nothing of any other unit, each call as [[ChatReads]] states. A store may
+    * answer every call of the unit from the same state and need not: where it does not, a later call can see a unit
+    * that ended after an earlier call. Where the store can run it so, it does not wait for units that write, nor they
+    * for it. It leaves nothing behind, so after any failure it may be run again. */
+  def read[A](work: ChatReads => A): IO[A]
 }
 
 /** `agent` and `sessionKey` are present exactly for kind Agent; `displayName` is empty for kind Agent. */
@@ -77,6 +100,11 @@ object Expired {
   val none: Expired = Expired(0, 0, 0)
 }
 
+/** What one call of [[ChatTransaction.expire]] deleted: messages and left participants. `more`: something the call was
+  * to delete is left, because the store deletes no more of it in one unit of work; the same call in a later unit of
+  * work goes on. */
+final case class ExpiredPart(messages: Int, participants: Int, more: Boolean)
+
 /** How the search index names the source of a message, so that sources of equal score are ordered by room and by
   * numeric sequence (F5): the library orders ties by the base64url form of the id's UTF-8 bytes, compared byte by byte
   * (the databases are `C.UTF-8`). The id is the room, one digit per character padded to the longest room id, then the
@@ -112,30 +140,24 @@ object SearchSource {
   }
 }
 
-/** Storage primitives. They hold no rule of the service except the two visibility predicates of [[Message]], which a
-  * store evaluates inside its own queries. Every primitive that returns messages returns each with its recipients as
-  * one state of the store, whatever commits meanwhile. A store refuses a write that breaks one of its invariants (an
-  * unknown room or participant, a second participant of one owner and session key in a room, a second person of one
-  * owner in a room, a second active holder of one handle, a participant whose kind does not match its columns, a
-  * sequence other than the room head plus one, a second message of one sender and request id, a message whose columns
-  * do not match its kind) by throwing. */
-trait ChatTransaction {
-  /** The account system in this transaction, through which a caller is read again ([[blabber.domain.Caller.current]]):
-    * a caller's standing is judged in the state of the store that this transaction reads and writes, as that state is
-    * when the judgement is asked. It therefore follows every wait the transaction has made until then ([[lockRoom]],
-    * [[lockOrCreateRoom]], [[lockParticipants]]), includes what committed during those waits, and includes nothing of
-    * an unfinished transaction. It is made anew each time it is asked. The transaction is atomic with it as with any of
-    * its reads: when `work` fails on a refusal, nothing of the transaction is kept. */
+/** What a unit of work that only reads may ask of the store: the primitives that write nothing and exclude no other
+  * unit. They hold no rule of the service except the two visibility predicates of [[Message]], which a store evaluates
+  * inside its own queries. Each reads what units of work that ended wrote, in a unit that may write also what that unit
+  * itself wrote before, and nothing of any other unit. Each call answers from one state of the store, whatever takes
+  * effect meanwhile: a primitive that returns messages returns each with its recipients, a list its entries with their
+  * counts, a room or a participant what was read with it. [[standing]] alone may read the parts of one judgement at
+  * different states. */
+trait ChatReads {
+  /** The account system in this unit of work, through which a caller is read again ([[blabber.domain.Caller.current]]):
+    * a caller's standing is judged in the state of the store that this unit reads when the judgement is asked; a store
+    * may read the parts of one judgement (the credential, its account, the role) at different states. In a unit that
+    * may write it follows every exclusion the unit has taken until then ([[ChatTransaction.lockRoom]],
+    * [[ChatTransaction.lockOrCreateRoom]], [[ChatTransaction.lockParticipants]]): a unit that was ordered before this
+    * one there has ended, and what it wrote is included; nothing of a unit that has not ended is. It is made anew each
+    * time it is asked. The unit is atomic with it as with any of its reads: when `work` fails on a refusal, nothing of
+    * the unit is kept. */
   def standing: CallerStanding
   def room(id: String): Option[Room]
-  /** The room, locked against every other `lockRoom` and `lockOrCreateRoom` of it until the transaction ends. */
-  def lockRoom(id: String): Option[Room]
-  /** Locks the rows of the participants `ids` (in the order of their ids) against every other write of them until the
-    * transaction ends: what an operation writes of a participant is locked before the caller's standing is judged, so
-    * that no wait for a participant's row comes after the judgement. */
-  def lockParticipants(ids: Vector[Long]): Unit
-  /** As [[lockRoom]], creating the room (no topic, head 0, not archived) when it is absent. */
-  def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room
   /** Every room id, in order. */
   def roomIds: Vector[String]
   /** The rooms `reader` may read (every room when `reader.anyRoom`, otherwise those in which its account has a
@@ -143,47 +165,18 @@ trait ChatTransaction {
     * and the counts of [[Reading]] follow [[Message.visibleTo]]; a participant counts as online when it was seen at
     * or after `onlineSince`; unread counts stop at `unreadCap`. */
   def rooms(reader: Reader, onlineSince: Instant, unreadCap: Int): Vector[RoomSummary]
-  def setTopic(room: String, topic: String): Unit
-  def setArchived(room: String, archived: Option[Archive]): Unit
 
   /** Active and left participants of the room, in creation order. */
   def participants(room: String): Vector[Participant]
   def participantBySession(room: String, owner: String, sessionKey: String): Option[Participant]
   /** The participant of kind Human of the owner in the room, active or left. */
   def person(room: String, owner: String): Option[Participant]
-  def insertParticipant(participant: NewParticipant): Participant
-  /** Makes the agent participant active with the given description and returns it as it is after that. Its activity is
-    * set only when one is given; its acknowledged sequence is never touched: a pull, which holds no room lock, may
-    * have recorded both since the caller read the participant. */
-  def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant
-  /** Makes the person participant active since `at` with the given display name and description; the read mark and the
-    * last-seen time are kept. */
-  def rejoin(id: Long, displayName: String, about: String, at: Instant): Participant
-  /** Records that a live tab of the active person reports the room at `at`: its report time and its last sight become
-    * `at`, unless a report after `unlessAfter` is recorded already; the room head when it was recorded, empty otherwise. */
-  def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int]
-  /** Ends the person's report (no live tab shows the room any more), leaving its last sight; the room head when a report
-    * was recorded, empty otherwise. */
-  def withdraw(id: Long): Option[Int]
-  def leave(id: Long, at: Instant): Unit
-  /** Records a pull of an active participant: it acknowledges `after`, never backwards and never beyond the head of
-    * its room, read by the same statement and returned with it, and the reported activity when one is given (only a
-    * pull's first read gives one). The participant as it is after that, and as it stays
-    * until the transaction ends (nothing else can change it meanwhile); empty when it is not active (any more). Takes no
-    * lock on the room. */
-  def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen]
-  /** Moves the acknowledged sequence of an active participant forward to `seq`, never backwards and never beyond the
-    * head of its room, in one statement; the value afterwards, or empty when it is not active. */
-  def markRead(id: Long, seq: Int): Option[Int]
 
   def message(room: String, seq: Int): Option[Message]
   def postByRequest(senderId: Long, requestId: String): Option[StoredPost]
-  /** Stores the message with the outlooks its post reports and advances the room head to its sequence, which must be
-    * the head plus one. */
-  def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit
   /** The newest `limit` messages above `after` and not above `head` that are [[Message.deliverableTo]] the participant,
-    * with `head` as the answer's head: what commits above it later is neither returned nor passed. Empty when the room
-    * is gone. */
+    * with `head` as the answer's head: what takes effect above it later is neither returned nor passed. Empty when the
+    * room is gone. */
   def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending]
   /** The messages of `page` that are [[Message.visibleTo]] the reader, at most `limit`, oldest first, with the room head.
     * Empty when the room does not exist or the reader may not read it (no participant, active or left, of its account,
@@ -196,7 +189,7 @@ trait ChatTransaction {
   /** The room and its participants in creation order, under the same condition and as one state of the store. */
   def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])]
   /** The message when the reader may read its room and see it, under the predicates of [[history]] (membership and
-    * [[Message.visibleTo]]), evaluated by one statement. */
+    * [[Message.visibleTo]]), as one state of the store. */
   def visibleMessage(room: String, seq: Int, reader: Reader): Option[Message]
   /** The rooms in which the account has a participant, active or left, each with whether it is archived; one state of
     * the store. */
@@ -205,23 +198,103 @@ trait ChatTransaction {
     * at most `limit`. */
   def chatMessages(room: String, sender: Option[String], after: Int, limit: Int): Vector[Message]
 
-  /** Stores the projection in the search index, replacing what the index held for its source. */
-  def indexSource(source: SourceProjection): Unit
-  /** Removes every row the search index holds for the source; nothing for a source it does not hold. */
-  def purgeSource(id: String): Unit
   /** The Chat messages whose body has at least `bytes` UTF-8 bytes, in no particular order. */
   def chatMessagesOf(bytes: Int): Vector[Message]
   /** One page of the search index for the query: hits, total and pending of one state of the store. */
   def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage
-  /** The search index's check of a hit at delivery, on the state of the store when the check is made: whether the hit,
-    * as the index holds it, is still visible to the query's principals, its source's owners still indexed. */
+  /** The search index's check of a hit at delivery, on the state of the store that this call reads: whether the hit,
+    * as the index holds it, is still visible to the query's principals, its source's owners still indexed. Where a
+    * store answers every call of a unit from one state, that state is the page's. */
   def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean
+}
+
+/** One unit of work that may write: the reads of [[ChatReads]], and the primitives that write or that exclude other
+  * units. A store refuses a write that breaks one of its invariants (an unknown room or participant, a second
+  * participant of one owner and session key in a room, a second person of one owner in a room, a second active holder
+  * of one handle, a participant whose kind does not match its columns, a sequence other than the room head plus one, a
+  * second message of one sender and request id, a message whose columns do not match its kind) by throwing.
+  *
+  * '''Exclusion.''' [[lockRoom]], [[lockOrCreateRoom]] and [[lockParticipants]] order units of work; none of them
+  * names how. A store that excludes by a lock holds it until the unit ends, and the later unit waits at its call. A
+  * store that cannot make a unit wait fails one of the two with its `conflict-with-writer`, and nothing of that unit
+  * exists. Either way a caller reads what it decides from after the call that excludes, never before it.
+  *
+  * '''Acknowledgements.''' [[seen]], [[markRead]], [[touch]] and [[withdraw]] record what a participant's own client
+  * reports of it: how far it has read, when it was seen, what it does. Each is decided against its participant and
+  * the head of that participant's room, read as one state, and writes that participant alone. None takes part in the
+  * exclusion of the room: holding the room orders a unit neither before nor after an acknowledgement; naming the
+  * participant does ([[lockParticipants]]). An acknowledged sequence only grows, whatever the order in which
+  * acknowledgements take effect; a sight and an activity are those of the acknowledgement that took effect last. An
+  * acknowledgement is a write of its unit of work as any other, and no store records it later than its unit ends:
+  * every later unit of work reads it. The roster and the cursor of a returning session show it, the room list counts
+  * by it, and the outlooks of a post, the room list's counts of participants online and the absence sweep are decided
+  * from it inside their units of work. */
+trait ChatTransaction extends ChatReads {
+  /** The room, for exclusion: of two units of work that call `lockRoom` or [[lockOrCreateRoom]] for the same room, one
+    * takes effect after the other and reads, from its call on, what the earlier one left, or one fails with the
+    * store's `conflict-with-writer` and nothing of it exists. Empty when the room does not exist: then the call
+    * excludes nothing. */
+  def lockRoom(id: String): Option[Room]
+  /** The participants `ids`, for exclusion: of two units of work that each call it for, or write, a common participant,
+    * one takes effect after the other, and what the later one reads of that participant after its call, or decides
+    * its write of it against, is what the earlier one left; or one fails with the store's `conflict-with-writer` and
+    * nothing of it exists. An id of no participant is named in vain. A caller names here what its operation writes of
+    * a participant before it asks for its caller's standing ([[standing]]): where a store excludes by making the later
+    * unit wait (it then takes the participants in the order of their ids), no wait for a participant comes after the
+    * judgement. */
+  def lockParticipants(ids: Vector[Long]): Unit
+  /** As [[lockRoom]], creating the room (no topic, head 0, not archived) when it is absent: of two units of work that
+    * call it for an absent room, one creates the room and the other finds it, or fails with the store's
+    * `conflict-with-writer`. */
+  def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room
+  def setTopic(room: String, topic: String): Unit
+  def setArchived(room: String, archived: Option[Archive]): Unit
+
+  def insertParticipant(participant: NewParticipant): Participant
+  /** Makes the agent participant active with the given description and returns it as it is after that. Its activity is
+    * set only when one is given; its acknowledged sequence is never touched: an acknowledgement ([[seen]]) takes no
+    * part in the exclusion of the room, so one may have taken effect, with its activity, since the caller read the
+    * participant, and the result is the participant with it. */
+  def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant
+  /** Makes the person participant active since `at` with the given display name and description; the read mark and the
+    * last-seen time are kept. */
+  def rejoin(id: Long, displayName: String, about: String, at: Instant): Participant
+  /** Records that a live tab of the active person reports the room at `at`: its report time and its last sight become
+    * `at`, unless a report after `unlessAfter` is recorded already; the room head when it was recorded, empty otherwise.
+    * An acknowledgement. */
+  def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int]
+  /** Ends the person's report (no live tab shows the room any more), leaving its last sight; the room head when a report
+    * was recorded, empty otherwise. An acknowledgement. */
+  def withdraw(id: Long): Option[Int]
+  def leave(id: Long, at: Instant): Unit
+  /** Records a pull of an active participant: it acknowledges `after`, never backwards and never beyond the head of
+    * its room, which is read in the same state and returned with it; its sight becomes `at`, and its activity the
+    * reported one when one is given (only a pull's first read gives one). The participant as it is after that; from
+    * this call to the end of the unit no other unit's change of the participant takes effect, as after
+    * [[lockParticipants]] for it. Empty when it is not active (any more). An acknowledgement. */
+  def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen]
+  /** Moves the acknowledged sequence of an active participant forward to `seq`, never backwards and never beyond the
+    * head of its room, read in the same state; the value afterwards, or empty when it is not active. An
+    * acknowledgement. */
+  def markRead(id: Long, seq: Int): Option[Int]
+
+  /** Stores the message with the outlooks its post reports and advances the room head to its sequence, which must be
+    * the head plus one. */
+  def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit
+
+  /** Stores the projection in the search index, replacing what the index held for its source. */
+  def indexSource(source: SourceProjection): Unit
+  /** Removes every row the search index holds for the source; nothing for a source it does not hold. */
+  def purgeSource(id: String): Unit
 
   /** Marks as left at `at` the room's active participants whose last sight (the later of the last-seen time and the time
-    * they became active) is before `seenBefore`; how many. */
+    * they became active) is before `seenBefore`; how many. A sight that an acknowledgement records in a unit of work
+    * that ends first counts. */
   def absent(room: String, seenBefore: Instant, at: Instant): Int
   /** Deletes the room's messages created before `cutoff`, with every row the search index holds for them, and its
     * participants that left before `cutoff`. A remaining message keeps the owner, handle and agent of a sender or
-    * recipient that is deleted. */
-  def expire(room: String, cutoff: Instant): Expired
+    * recipient that is deleted. What it deletes grows with the room: a store may delete a part of it in one call, so
+    * that no unit of work exceeds the store's bounds, and then answers `more`; the call made again in a later unit of
+    * work goes on, and with `more` false nothing of it is left. */
+  def expire(room: String, cutoff: Instant): ExpiredPart
 }

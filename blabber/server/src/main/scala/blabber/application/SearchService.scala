@@ -2,7 +2,7 @@ package blabber.application
 
 import blabber.domain.*
 import blabber.retrieval.{Labels, MessageIndexer, MessageProjection, ProjectionPolicy}
-import blabber.storage.{ChatStore, ChatTransaction, SearchSource}
+import blabber.storage.{ChatReads, ChatStore, SearchSource}
 import cats.effect.IO
 import cats.syntax.all.*
 import ponygirls.retrieval.*
@@ -25,10 +25,12 @@ final case class Capabilities(modes: Vector[RetrievalMode], directModes: Vector[
   *  - per room R: `r:R` and `d:R:<caller's account>`; `x:R` too when the caller asked for others' direct messages and
   *    may (an administrator on a browser session where `othersDirectAllowed`), otherwise the request is `forbidden`.
   *
-  * The caller is read again in each transaction that reads the page (after the query vector, and at each retry), and
-  * that caller reads it ([[Caller.current]]). The scope is read in the transaction of the query and once more after it,
-  * with every hit's message under the reader's own predicates: when the two reads differ or a hit is gone or no longer
-  * readable, the page is discarded whole and read again, at most [[Attempts]] times, then R44. `queries`: the query client of the configured endpoint; without one only
+  * The caller is read again in each unit of work that reads the page (after the query vector, and at each retry), and
+  * that caller reads it ([[Caller.current]]). A page is one unit of work that only reads ([[ChatStore.read]]), and a
+  * store may answer its calls from different states: the scope is read before the query and once more after it, with
+  * every hit's message under the reader's own predicates, and when the two reads differ or a hit is gone or no longer
+  * readable, the page is discarded whole and read again, at most [[Attempts]] times, then R44. A failure of the store
+  * itself is raised as the store gave it, at start ([[reproject]]) too, where it ends the start. `queries`: the query client of the configured endpoint; without one only
   * lexical search is served. `candidatesPerLeg`: the index's ranking window of a leg. `background`: the store through
   * the admission of work no request waits for (the projection at start). */
 final class SearchService(store: ChatStore, background: ChatStore, indexer: MessageIndexer, policy: ProjectionPolicy, time: TimeSource,
@@ -56,7 +58,7 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
     check(command.sender.forall(_.matches(Syntax.UserId)), "invalid sender")
   }
   /** The rooms a request may cover, each with whether it is archived, before `includeArchived` is applied. */
-  private def readable(transaction: ChatTransaction, caller: Caller, command: Search): Map[String, Boolean] = command.room match {
+  private def readable(transaction: ChatReads, caller: Caller, command: Search): Map[String, Boolean] = command.room match {
     case Some(id) => transaction.readable(id, Reader(caller.accountId, caller.administrator, othersDirect = false))
       .map(found => Map(id -> found.archived.nonEmpty)).getOrElse(throw NoSuchRoom)
     case None => transaction.memberRooms(caller.accountId)
@@ -82,7 +84,7 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
   /** One read of the page, or None when the scope changed while it was read or a hit is gone, no longer readable or no
     * longer deliverable. */
   private def attempt(admitted: Caller, command: Search, vector: Option[List[Double]]): IO[Option[SearchPage]] = time.now.flatMap { now =>
-    store.transaction { transaction =>
+    store.read { transaction =>
       // In the transaction that reads the page, after every wait: the credential, and the role this read is decided by.
       val caller = admitted.current(transaction.standing)
       val before = readable(transaction, caller, command)
@@ -114,7 +116,7 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
   def search(caller: Caller, command: Search): IO[SearchPage] = IO.defer {
     check(command.room.forall(_.matches(Syntax.RoomId)), "invalid room id")
     // A first read decides what the request may ask, and answers an empty scope without asking the endpoint.
-    store.transaction { transaction =>
+    store.read { transaction =>
       val checked = caller.current(transaction.standing)
       scope(readable(transaction, checked, command), checked, command)
     }.flatMap { rooms =>
@@ -130,15 +132,16 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
     }
   }
 
-  /** Projects every retained message again, room by room under each room's lock: at start, so that a changed policy, a
-    * changed profile or a changed answer reaches every message. First it refuses, as a configuration fault naming the
+  /** Projects every retained message again, room by room under each room's exclusion, in units of work of at most
+    * [[ProjectionBatch]] messages: at start, so that a changed policy, a changed profile or a changed answer reaches
+    * every message. First it refuses, as a configuration fault naming the
     * limit and the size found, a retained message the library could not accept under the configured chunk size (F10). */
-  def reproject: IO[Unit] = background.transaction { transaction =>
+  def reproject: IO[Unit] = background.read { transaction =>
     transaction.chatMessagesOf(ProjectionLimit.smallestRefusable(policy.maxChunkBytes)).iterator.map(m => MessageProjection.chunkCount(m.body, policy.maxChunkBytes))
       .find(_ > MessageProjection.MaxSourceChunks).foreach { chunks =>
         throw ConfigFault(s"retrieval.maxChunkBytes: a retained message needs $chunks chunks, at most ${MessageProjection.MaxSourceChunks}")
       }
-  } *> background.transaction(_.roomIds).flatMap(_.traverse_ { id =>
+  } *> background.read(_.roomIds).flatMap(_.traverse_ { id =>
     def batch(after: Int): IO[Unit] = background.transaction { transaction =>
       transaction.lockRoom(id).flatMap { room =>
         val messages = transaction.chatMessages(room.id, None, after, ProjectionBatch)
