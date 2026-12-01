@@ -350,4 +350,84 @@ final class FaultSuite extends ServerSuite {
       }
     })
   }
+
+  // A unit with a dropped scope (WriteView.attempt) under the faults of a commit: it is a unit like any other.
+
+  private final class Refusal extends RuntimeException("refused by the operation")
+  /** A unit that writes inside a scope it then drops, and the rest outside it. */
+  private def scoped(rest: String)(unit: WriteView): Unit = {
+    unit.put(row("item", "a", rest))
+    try unit.attempt { unit.put(row("item", "a", "dropped")); unit.put(row("item", "dropped", "dropped")); unit.delete("item", "kept"); throw new Refusal }
+    catch { case _: Refusal => () }
+    unit.put(row("item", "b", rest))
+  }
+  private def dropped(db: TestDatabase): Long = db.rows("SELECT count() AS rows FROM control WHERE body = 'dropped' OR key = 'dropped' OR deleted = 1").head.whole("rows")
+
+  // Real time: the unit's duration, given short through the engine's configuration (and the table's bound with it).
+  store.test("a commit in doubt of a unit with a dropped scope: outcome-unknown at the unit's deadline, its repeats the same block, and what landed is the rest alone") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    run(proxied(db, short).use { (engine, proxy) =>
+      val killed = new CountDownLatch(1)
+      for {
+        _ <- engine.write(_.put(row("item", "kept", "base")))
+        _ <- IO(proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { db.server.kill(); killed.countDown() })))
+        started <- IO.monotonic
+        first <- Engines.code(engine.write(scoped("in doubt"))).start
+        _ <- IO.blocking(await(killed))
+        second <- Engines.arriving(engine)(unit => unit.range(KeyRange("item", "", None, 10, reverse = false)).map(found => found.key -> found.body))
+        // The server stays down beyond the unit's deadline.
+        unknown <- first.joinWithNever
+        answered <- IO.monotonic
+        _ <- IO.blocking(db.server.start())
+        seen <- second
+      } yield {
+        assertEquals(unknown, Left("outcome-unknown"))
+        assert(answered - started >= short.duration, s"answered after ${answered - started}, before the unit's deadline")
+        assertEquals(seen, Vector("a" -> "in doubt", "b" -> "in doubt", "kept" -> "base"), "the unit in doubt had landed: the next unit reads the rest and nothing of the scope")
+        assertEquals(slot(db, 2), Vector(header(2, 0), ("item", "a", "in doubt", 0L), ("item", "b", "in doubt", 0L)))
+        val sent = proxy.calls.filter(FaultProxy.commit).drop(1)
+        assert(sent.size >= 2 && sent.forall(call => java.util.Arrays.equals(call.body, sent.head.body)) && sent.map(FaultProxy.token).distinct == List(Some("slot-2")), "every repeat is the same block under the same token")
+        assertEquals((headers(db), dropped(db)), (Vector((1L, 0L, 0L), (2L, 1L, 0L)), 0L))
+      }
+    })
+  }
+
+  store.test("the answer to the block of a unit with a dropped scope is lost: the block is repeated unchanged and the rest is committed once") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      for {
+        _ <- engine.write(_.put(row("item", "kept", "base")))
+        _ <- IO(proxy.arm(FaultProxy.commit, Fault.DropAnswer(nothing)))
+        answer <- Engines.code(engine.write(scoped("repeated")))
+      } yield {
+        assertEquals((answer, proxy.unused), (Right(()), 0))
+        assertEquals(slot(db, 2), Vector(header(2, 0), ("item", "a", "repeated", 0L), ("item", "b", "repeated", 0L)))
+        val sent = proxy.calls.filter(FaultProxy.commit).takeRight(2)
+        assert(java.util.Arrays.equals(sent(0).body, sent(1).body) && sent.map(FaultProxy.token).distinct == List(Some("slot-2")), "the repeat is the same block under the same token")
+        assertEquals((headers(db), dropped(db)), (Vector((1L, 0L, 0L), (2L, 1L, 0L)), 0L))
+      }
+    })
+  }
+
+  store.test("a unit with a dropped scope that loses its slot to another writer fails conflict-with-writer: nothing of it exists, the rest no more than the scope, and made again it commits the rest") { db =>
+    run((proxied(db, Engines.Units), Engines.engine(db, Engines.Units)).tupled.use { case ((first, proxy), second) =>
+      val (opened, committed) = (new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        _ <- first.write(_.put(row("item", "kept", "base")))
+        slow <- Engines.code(first.write { unit => scoped("of the first, read at " + unit.head)(unit); opened.countDown(); await(committed) }).start
+        _ <- IO.blocking(await(opened))
+        _ <- second.write(_.put(row("item", "a", "of the second")))
+        _ <- IO(committed.countDown())
+        lost <- slow.joinWithNever
+        between <- second.read(unit => (unit.head, unit.range(KeyRange("item", "", None, 10, reverse = false)).map(found => found.key -> found.body)))
+        again <- Engines.code(first.write(unit => scoped("of the first, read at " + unit.head)(unit)))
+        after <- second.read(unit => (unit.head, unit.range(KeyRange("item", "", None, 10, reverse = false)).map(found => found.key -> found.body)))
+      } yield {
+        assertEquals((lost, again), (Left("conflict-with-writer"), Right(())))
+        assertEquals(between, (2L, Vector("a" -> "of the second", "kept" -> "base")))
+        assertEquals(after, (3L, Vector("a" -> "of the first, read at 2", "b" -> "of the first, read at 2", "kept" -> "base")))
+        assertEquals(commits(proxy), 3, "the base, the block that lost its slot, the unit made again")
+        assertEquals((headers(db), dropped(db)), (Vector((1L, 0L, 0L), (2L, 1L, 0L), (3L, 2L, 0L)), 0L))
+      }
+    })
+  }
 }

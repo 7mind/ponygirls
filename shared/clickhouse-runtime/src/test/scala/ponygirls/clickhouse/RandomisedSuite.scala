@@ -24,6 +24,9 @@ final class RandomisedSuite extends ServerSuite {
   override val munitTimeout: Duration = 5.minutes
 
   private enum Outcome { case Committed, Absent, Unknown }
+  /** What the operation of a dropped scope throws, and the mark of the journal row such a scope wrote. */
+  private object Refused extends RuntimeException("refused by the operation", null, false, false)
+  private val Dropped = "-dropped"
 
   /** A wire that counts what the commit protocol met. */
   private final class Counting(inner: Wire) extends Wire {
@@ -52,17 +55,38 @@ final class RandomisedSuite extends ServerSuite {
 
     def writer(name: String, engine: ClickHouseEngine, seed: Int): IO[Unit] = {
       val choice = new Random(seed)
+      // What the scopes of this writer's units do. Drawn apart from the units' own choices, which stay those of a run
+      // without scopes.
+      val scopes = new Random(seed + 100)
       def unit(number: Int): IO[Unit] = {
         val id = s"$name-$number"
         engine.write { view =>
           val held = balances(view)
           val List(from, to) = choice.shuffle((0 until Accounts).toList).take(2)
           val amount = choice.between(1, 51)
-          if (held(from) < amount) false
-          else {
+          // In one unit of three, a transfer that its operation refuses after it was written: a scope that is dropped
+          // (WriteView.attempt). Inside it the unit reads the scope's rows; afterwards nothing of it may be left, in
+          // the unit's reads or in the log, whatever becomes of the unit.
+          if (scopes.nextInt(3) == 0) {
+            try view.attempt {
+              view.put(row("acct", from.toString, (held(from) - amount - 1).toString))
+              view.delete("acct", to.toString)
+              view.put(row("xfer", id + Dropped, s"$from $to ${amount + 1}"))
+              val inside = balances(view)
+              assertEquals((inside.get(from), inside.get(to), inside.size), (Some(held(from) - amount - 1), None, Accounts - 1), s"unit $id read other rows than its scope's")
+              throw Refused
+            } catch { case Refused => () }
+            assertEquals(balances(view), held, s"unit $id reads another state after a dropped scope")
+          }
+          def transfer(): Unit = {
             view.put(row("acct", from.toString, (held(from) - amount).toString))
             view.put(row("acct", to.toString, (held(to) + amount).toString))
             view.put(row("xfer", id, s"$from $to $amount"))
+          }
+          if (held(from) < amount) false
+          else {
+            // Half of the transfers are made inside a scope that is kept.
+            if (scopes.nextBoolean()) view.attempt(transfer()) else transfer()
             true
           }
         }.attempt.flatMap {
@@ -105,6 +129,8 @@ final class RandomisedSuite extends ServerSuite {
       val head = headers.last._1
       assertEquals(db.rows("SELECT seq FROM control GROUP BY seq HAVING uniqExact(_block_number) > 1").size, 0, s"$label: a unit's rows are in more than one block")
       val present = db.rows("SELECT key FROM control WHERE kind = 'xfer'").map(_.text("key")).toSet
+      assertEquals(present.filter(_.endsWith(Dropped)), Set.empty[String], s"$label: rows of dropped scopes are in the log")
+      assertEquals(db.rows("SELECT count() AS rows FROM control WHERE deleted = 1").map(_.whole("rows")), Vector(0L), s"$label: deletes of dropped scopes are in the log")
       assertEquals(answered.collect { case (id, Outcome.Committed) if !present(id) => id }, Nil, s"$label: units answered as committed are missing")
       assertEquals(answered.collect { case (id, Outcome.Absent) if present(id) => id }, Nil, s"$label: units answered as not committed are present")
       val held = db.rows(s"SELECT key, argMax(body, seq) AS balance FROM control WHERE kind = 'acct' AND seq <= $head GROUP BY key").map(r => r.text("key").toInt -> r.text("balance").toLong).toMap

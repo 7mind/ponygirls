@@ -125,6 +125,32 @@ trait WriteView extends ReadView {
   def record(stage: Stage): String
   /** Stages opened here are used as any other; staging inside a unit holds the queue while it lasts. */
   def staging: Staging
+  /** A scope inside the unit: runs `work` once, here and now, and gives its result. What `work` writes is the unit's
+    * like any other write when `work` returns, and is dropped when `work` does not return (whatever it throws, which is
+    * passed on): the operation that tries a mutation and answers a refusal without failing its unit catches what it
+    * threw and goes on.
+    *
+    * Guarantees. Inside the scope every read sees the unit's writes so far and the scope's own. After a dropped scope
+    * the unit is as it was when the scope began: its puts and deletes, with the versions and the order they had, and
+    * the earliest lease it relies on; so it reads, and commits in its one block, exactly what it would have without
+    * the scope. The scope's puts and deletes do not count for the unit's bounds, and a lease only the scope relied on
+    * ([[relyOnLease]]) is not the unit's. Scopes nest: a scope dropped inside a scope that is kept leaves the outer
+    * one's writes, and a scope kept inside one that is dropped is dropped with it.
+    *
+    * What a dropped scope leaves. Nothing in `control`. In the staged tables, every row that was inserted inside it:
+    * a staged `INSERT` is sent when it is made and is not taken back. A stage that the scope recorded ([[record]])
+    * is abandoned with it: it takes no more rows and no unit can record it again, this one included, and the id that
+    * `record` returned must not be written. The put that would have named the stage is dropped, so no committed row
+    * names it and no reader that keeps invariant I5 (stage ids are taken from rows of the state) ever reads its rows;
+    * [[ReadView.staged]] and an adapter's statement would read them for a caller that passed the id all the same. They
+    * stay in the table until collection removes the rows of stages that nothing names (design 5.8: not built). A
+    * stage that was opened inside the scope and not recorded is open as before.
+    *
+    * Limits. A scope does not undo what `work` did elsewhere, and it is no unit: nothing is committed when it ends, and
+    * a failure of the store inside it is the unit's. A read that failed inside a scope ends the unit as any failed
+    * read does, kept or dropped. What the engine checks of a write (a malformed row) is thrown at the write, inside
+    * the scope, like anything else `work` throws. */
+  def attempt[A](work: => A): A
 }
 
 /** The bounds of a unit of work.
@@ -338,13 +364,21 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot) {
   }
 }
 
-/** A unit's view: its snapshot and, when it may write, its own writes. Used by the one thread that runs `work`. */
+/** A unit's view: its snapshot and, when it may write, its own writes. Used by the one thread that runs `work`.
+  *
+  * The unit's own writes are an immutable map, one entry per kind and key with the number of the write that made it: the
+  * order of a unit's rows, in its block and beside a set read, is the order of each key's last write. A scope
+  * ([[attempt]]) keeps the map it began with and puts it back when it is dropped, which restores versions and order at
+  * once and at no cost to a unit without scopes. */
 private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging: Staging, writing: Boolean) extends WriteView {
-  private val own = scala.collection.mutable.LinkedHashMap.empty[(String, String), Change]
+  private var own = Map.empty[(String, String), UnitView.Written]
+  private var writes = 0L
   private var validUntil = Rows.Forever
+  /** The stages this unit recorded, the last one first. */
+  private var recorded = List.empty[Stage]
   private var open = true
 
-  def changes: Vector[Change] = own.values.toVector
+  def changes: Vector[Change] = UnitView.ordered(own.valuesIterator)
   def lease: Long = validUntil
   def close(): Unit = open = false
   private def live(): Unit = if (!open) throw new IllegalStateException("the unit of work has ended")
@@ -352,13 +386,18 @@ private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging
     live()
     if (!writing) throw new IllegalStateException("the unit only reads")
   }
+  private def ownOf(kind: String): Vector[Change] = UnitView.ordered(own.valuesIterator.filter(_.change.kind == kind))
+  private def write(change: Change): Unit = {
+    writes += 1
+    own = own.updated((change.kind, change.key), UnitView.Written(change, writes))
+  }
 
   def head: Long = at.head
   def stamp: Long = at.stamp
   def get(kind: String, key: String): Option[Row] = {
     live()
     Rows.requireName(kind)
-    own.get((kind, key)) match {
+    own.get((kind, key)).map(_.change) match {
       case Some(Change.Put(row)) => Some(row)
       case Some(Change.Delete(_, _)) => None
       case None => reads.point(kind, key)
@@ -367,7 +406,7 @@ private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging
   def range(range: KeyRange): Vector[Row] = {
     live()
     range.validate()
-    reads.range(range, own.values.filter(_.kind == range.kind).toVector)
+    reads.range(range, ownOf(range.kind))
   }
   def staged(table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[StagedRow] = {
     live()
@@ -376,20 +415,18 @@ private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging
   def select[A](query: SnapshotQuery)(decode: Record => A): Vector[A] = {
     live()
     query.validate()
-    reads.select(query, kind => own.values.filter(_.kind == kind).toVector)(decode)
+    reads.select(query, ownOf)(decode)
   }
   def put(row: Row): Unit = {
     mine()
     row.validate()
-    own.remove((row.kind, row.key))
-    own.put((row.kind, row.key), Change.Put(row))
+    write(Change.Put(row))
   }
   def delete(kind: String, key: String): Unit = {
     mine()
     Rows.requireName(kind)
     Rows.requireText(key)
-    own.remove((kind, key))
-    own.put((kind, key), Change.Delete(kind, key))
+    write(Change.Delete(kind, key))
   }
   def relyOnLease(until: Long): Unit = {
     mine()
@@ -398,8 +435,32 @@ private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging
   }
   def record(stage: Stage): String = {
     mine()
-    stage.record()
+    val id = stage.record()
+    recorded = stage :: recorded
+    id
   }
+  def attempt[A](work: => A): A = {
+    mine()
+    val (writesBefore, leaseBefore, recordedBefore) = (own, validUntil, recorded)
+    var kept = false
+    try {
+      val result = work
+      kept = true
+      result
+    } finally if (!kept) {
+      // Dropped, whatever ended `work`: the unit is as it was when the scope began. A stage recorded since is spent.
+      recorded.take(recorded.size - recordedBefore.size).foreach(_.abandon())
+      own = writesBefore
+      validUntil = leaseBefore
+      recorded = recordedBefore
+    }
+  }
+}
+private[clickhouse] object UnitView {
+  /** A write of a unit and its number among the unit's writes. */
+  final case class Written(change: Change, number: Long)
+  /** In the order in which they were made. */
+  def ordered(written: Iterator[Written]): Vector[Change] = written.toVector.sortBy(_.number).map(_.change)
 }
 
 /** Where the answer of a unit goes: completed once, by its result or by its failure. */
