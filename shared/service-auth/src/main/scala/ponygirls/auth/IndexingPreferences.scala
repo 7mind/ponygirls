@@ -16,6 +16,13 @@ final case class IndexingPreference(choice: IndexingChoice, overrideChoice: Inde
 }
 object IndexingPreference {
   val inherited: IndexingPreference = IndexingPreference(IndexingChoice.Inherit, IndexingChoice.Inherit, 0)
+  /** What a change of `before` into `requested` (its choices; its epoch is `before`'s) leaves under `policy`, for a
+    * store that keeps the preference as a row of its own: `before` itself when nothing changes, and then nothing is
+    * written; otherwise `requested`, with the epoch advanced exactly when the change turns effective indexing on or
+    * off. `IndexingPreferenceSql.store` states the same rule beside its statements. */
+  private[auth] def changed(before: IndexingPreference, requested: IndexingPreference, policy: IndexingPolicy): IndexingPreference =
+    if (before == requested) before
+    else requested.copy(epoch = if (before.enabled(policy) == requested.enabled(policy)) before.epoch else Math.incrementExact(before.epoch))
 }
 
 /** The indexing preferences of one service's accounts in the caller's transaction, one per exact account id; an id that

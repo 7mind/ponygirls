@@ -38,13 +38,9 @@ final class MemoryIndexingPreferences {
     def setOverride(owner: String, overrideChoice: IndexingChoice): IndexingPreference = change(owner, _.copy(overrideChoice = overrideChoice))
     private def change(owner: String, select: IndexingPreference => IndexingPreference): IndexingPreference = {
       val before = get(owner)
-      val requested = select(before)
-      if (before == requested) before
-      else {
-        val next = requested.copy(epoch = if (before.enabled(policy) == requested.enabled(policy)) before.epoch else Math.incrementExact(before.epoch))
-        rows = rows.updated(service -> owner, next)
-        next
-      }
+      val next = IndexingPreference.changed(before, select(before), policy)
+      if (next != before) rows = rows.updated(service -> owner, next)
+      next
     }
   }
 }
