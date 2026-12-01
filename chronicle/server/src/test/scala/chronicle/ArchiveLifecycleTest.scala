@@ -8,8 +8,9 @@ import scala.collection.mutable
 /** The archive's lifecycle on both stores (ArchiveLifecycle; slice F4 of the storage ports): what a port can tell of a
   * start and of the reseed. A repeated start changes nothing; a start ends the unfinished jobs of older revisions and
   * leaves the others; it gives the unfinished jobs their missing claim-order values; it reconciles the users with the
-  * declaration and seeds a new user's target; refused in its first phase, it changes nothing; the reseed renews the
-  * claim order and converges. Not here, PostgreSQL-only by nature: the migrations, the guards that refuse a start, the
+  * declaration and seeds a new user's target; refused in its first phase, before its users step, inside it (a login
+  * that another user holds) or after it (tokens that cannot be read), it changes nothing; the reseed renews the claim
+  * order and converges. Not here, PostgreSQL-only by nature: the migrations, the guards that refuse a start, the
   * index builds, the down scripts and the boundaries of the phases (ClaimOrderMigrationTest, EpochSchemaTest,
   * ArchiveProjectionTest, ArchiveHeadCandidateTest and the suites of the migrations). Not here until the accounts have
   * a port (slice F5): the sessions a start deletes, the configured tokens it reconciles and the imperative accounts,
@@ -37,6 +38,17 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     }
   }
   private def order(s: ContractStore,job: UUID): (Option[java.time.Instant],Option[Boolean]) = { val row=s.queueRow(job); (row.waitingSince,row.bulk) }
+  /** A partial answer kept for the first window of the claim's revision, as a worker keeps the parts of an answer
+    * that stopped before the window's end. */
+  private def keep(s: ContractStore,claim: Claim): Unit = {
+    val key=IndexCheckpoints.annotation(claim,0,io.circe.Json.obj())
+    val attempt=s.archive.reserveAnnotation(claim,key,false) match {
+      case AnnotationReservation.Reserved(attempt) => attempt
+      case other => throw new AssertionError(s"the window's first call was to be authorized: $other")
+    }
+    val kept=ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0,0),ProblemPassages.Point(1,0),false,"kept synthetic goal",List("synthetic"))))
+    s.archive.continueAnnotation(claim,key,attempt,AnnotationPartial(kept,2,1,1,Vector(1),UUID.randomUUID())); ()
+  }
   /** The queue as the store keeps it, job by job, and the owners. */
   private def queue(s: ContractStore) = { val snapshot=s.queue; (snapshot.rows.map(row => row.job.id -> s.queueRow(row.job.id)).toMap,snapshot.owners) }
 
@@ -197,6 +209,60 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(started(s,base),filled(1))
     assertEquals(s.job(older.jobId).error,Some(Jobs.supersededRevision))
     assert(order(s,head.jobId)._1.nonEmpty)
+  }}
+  test("a start refused after its users step changes nothing: its declaration's tokens cannot be read, after the phase ended older jobs, filled a job's claim-order values, removed a kept partial answer and wrote its users; the next start does it all") { store { s =>
+    val archive=s.archive; val base=s.config
+    // a: an older revision's job left unfinished, and a head job without its claim-order values.
+    val identity=source(); val older=archive.ingest("a",revision(identity,0,question))
+    val head=archive.ingest("a",revision(identity,1,answered))
+    s.plant(older.jobId)(_.copy(state=JobState.Queued,error=None))
+    unordered(s,head.jobId)
+    // b: an older revision's attempt under a valid lease, with a partial answer kept for its first window.
+    val leasedSource=source(); val leased=archive.ingest("b",revision(leasedSource,0,question))
+    val attempt=claim(s,"b"); keep(s,attempt)
+    archive.ingest("b",revision(leasedSource,1,answered))
+    assertEquals((s.partials(leased.jobId).size,s.chainMarkers(leased.jobId).flatten.size),(1,1))
+    // The declaration disables b and no longer has c, and names a token whose secret cannot be read.
+    val changed=base.copy(users=base.users.filterNot(_.id=="c").map(user => if(user.id=="b") user.copy(enabled=false) else user))
+    val unreadable=changed.copy(staticTokens=List(StaticTokenConfig(UUID.randomUUID(),"a","synthetic",List(Scope.Read),Files.createTempDirectory("chronicle-test-").resolve("absent").toString)))
+    def state()=(List("a","b","c").map(s.queue.owners(_).enabled),s.epochs.security(),s.epochs.indexing(),queue(s),s.partials(leased.jobId),s.chainMarkers(leased.jobId))
+    val before=state()
+    assertEquals(before._1,List(true,true,true))
+    val lines=mutable.ListBuffer.empty[String]
+    assertEquals(code(s.lifecycle.start(s.declaration(unreadable),line => { lines+=line; () })),"config")
+    assertEquals(lines.toList,Nil)
+    assertEquals(state(),before)
+    assert(archive.renew(attempt,300),"the attempt that the phase had ended is current")
+    // The same declaration without the token does it all.
+    assertEquals(started(s,changed),filled(1))
+    assertEquals(List("a","b","c").map(s.queue.owners(_).enabled),List(true,false,false))
+    assert(s.epochs.security()>before._2); assertEquals(s.epochs.indexing(),before._3)
+    List(older.jobId,leased.jobId).foreach(job => assertEquals(s.job(job).error,Some(Jobs.supersededRevision)))
+    assert(order(s,head.jobId)._1.nonEmpty)
+    assertEquals((s.partials(leased.jobId),s.chainMarkers(leased.jobId)),(Nil,Nil))
+    assert(!archive.renew(attempt,300))
+  }}
+  test("a start that gives a user the login another user holds is refused by the store itself, the other declared with it or no longer declared, after it wrote users; it changes nothing, and a start that gives the user a free login is taken") { store { s =>
+    val archive=s.archive; val base=s.config
+    val identity=source(); val older=archive.ingest("a",revision(identity,0,question))
+    val head=archive.ingest("a",revision(identity,1,answered))
+    s.plant(older.jobId)(_.copy(state=JobState.Queued,error=None))
+    unordered(s,head.jobId)
+    def state()=(List("a","b","c").map(s.queue.owners(_).enabled),s.epochs.security(),s.epochs.indexing(),queue(s))
+    val before=state()
+    // b is declared disabled; then c, written after it, is declared with the login that a holds.
+    val twice=base.copy(users=base.users.map(user => if(user.id=="b") user.copy(enabled=false) else if(user.id=="c") user.copy(login="a") else user))
+    // c is no longer declared and keeps its login; b is declared with it.
+    val retained=base.copy(users=base.users.filterNot(_.id=="c").map(user => if(user.id=="b") user.copy(login="c") else user))
+    List("declared with it" -> twice,"no longer declared" -> retained).foreach { (what,declared) =>
+      val refused=intercept[StorageFailure](s.lifecycle.start(s.declaration(declared),line => fail(s"a refused start reported $line")))
+      assertEquals(refused.failureClass,StorageFailureClass.Fault,what)
+      assertEquals(state(),before,what)
+    }
+    assertEquals(started(s,base.copy(users=base.users.filterNot(_.id=="c").map(user => if(user.id=="b") user.copy(login="b-renamed") else user))),filled(1))
+    assertEquals(List("a","b","c").map(s.queue.owners(_).enabled),List(true,true,false))
+    assert(s.epochs.security()>before._2)
+    assertEquals(s.job(older.jobId).error,Some(Jobs.supersededRevision))
   }}
 }
 final class ArchiveLifecycleDummyTest extends ArchiveLifecycleContract(MemoryAdapter)
