@@ -293,6 +293,35 @@ final class EngineSuite extends ServerSuite {
     })
   }
 
+  // Real time: the unit's duration and the pause, given short through the engine's configuration; UnitMachineSuite holds
+  // the same against a clock the test moves, and the production bounds.
+  store.test("a store that acknowledges every block and shows every slot empty: the caller is told outcome-unknown at the unit's deadline, the slots are taken at the pace of repeats, and the engine closes") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    val blocks = new java.util.concurrent.atomic.AtomicInteger
+    // No block reaches the server, and every slot is read as empty, in answers that name the statement's query id.
+    val forgetful: Wire = { val wire = db.wire(); request =>
+      if (request.query.contains("query" -> "INSERT INTO control FORMAT JSONEachRow")) { blocks.incrementAndGet(); Engines.answered(request, "") }
+      else if (new String(request.body, java.nio.charset.StandardCharsets.UTF_8).startsWith("SELECT groupArray(commit_id) AS holders FROM control")) Engines.answered(request, "{\"holders\":[]}\n")
+      else wire.send(request)
+    }
+    run(for {
+      allocated <- Engines.over(db, short, forgetful, Pace.system).allocated
+      (engine, close) = allocated
+      started <- IO.monotonic
+      unknown <- Engines.code(engine.write(_.put(row("item", "a", "in no slot"))))
+      waited <- IO.monotonic.map(_ - started)
+      sent <- IO(blocks.get)
+      // The close waits for the writer's thread and cannot be cancelled: the test waits beside it.
+      closing <- close.start
+      closed <- IO.race(closing.joinWithNever, IO.sleep(5.seconds)).map(_.isLeft)
+    } yield {
+      assert(waited >= short.duration && waited < short.duration + 3.seconds, s"answered after $waited")
+      // One pause before every block but the first.
+      assertEquals((unknown, closed, sent <= (waited / short.repeatPause).toInt + 1), (Left("outcome-unknown"), true, true), s"$sent blocks in $waited")
+      assertEquals(head(db), 0L)
+    })
+  }
+
   store.test("a unit above the row bound or the byte bound is refused before its block is sent; one at the bound commits") { db =>
     val wire = new RecordingWire(db.wire())
     val rows = Engines.Units.copy(rows = 4)
