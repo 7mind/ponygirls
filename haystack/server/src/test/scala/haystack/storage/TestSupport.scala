@@ -288,6 +288,9 @@ object ClickHouseStorageAdapter extends StorageAdapter {
       * acknowledged (a unit commits by one), and the units that ended without one: nothing of those exists. Read
       * while no unit is in progress. */
     def counts: Vector[Int] = Vector(statements.get, opened.get, committed.get, opened.get - committed.get)
+    private val asked = new java.util.concurrent.ConcurrentLinkedQueue[(List[String], Observed.Read)]
+    /** How each statement that read `kind` asked for its rows, in the order they were sent. */
+    def reads(kind: String): Vector[Observed.Read] = asked.asScala.toVector.collect { case (kinds, read) if kinds.contains(kind) => read }
     def send(request: WireRequest): WireAnswer = {
       // The three kinds a session's rows are of are what the sessions table is to PostgreSQL.
       if (sessionsLost.get && Observed.kinds(request).exists(Observed.Sessions)) throw WireLost(WireLost.Reason.Connection)
@@ -298,6 +301,8 @@ object ClickHouseStorageAdapter extends StorageAdapter {
       val text = request.query.collectFirst { case ("query", text) => text }.getOrElse(new String(request.body, java.nio.charset.StandardCharsets.UTF_8))
       statements.incrementAndGet()
       if (text.startsWith(Observed.OpeningRead)) opened.incrementAndGet()
+      val read = Observed.kinds(request)
+      if (read.nonEmpty) asked.add(read -> Observed.Read.of(request))
       val answer = inner.send(request)
       if (text == Observed.Commit && answer.status == 200) committed.incrementAndGet()
       answer
@@ -308,6 +313,23 @@ object ClickHouseStorageAdapter extends StorageAdapter {
     /** The engine's opening read of a unit and its commit, as it sends them (`ponygirls.clickhouse.Statements`). */
     private val OpeningRead = "SELECT ifNull((SELECT seq FROM control WHERE kind = 'commit'"
     private val Commit = "INSERT INTO control FORMAT JSONEachRow"
+    /** How a statement asks for rows of `control`, as the engine sends its reads (`ponygirls.clickhouse.Statements`). */
+    enum Read {
+      /** One row by its key. */
+      case Point
+      /** The keys after a given one in key order, `limit` of them at the most: the server reads on from that key and
+        * stops. */
+      case Range(limit: Long)
+      /** A statement of an adapter's own over tables of whole kinds: the server reads every row of each. */
+      case Tables
+    }
+    object Read {
+      def of(request: WireRequest): Read = {
+        val parameters = request.query.toMap
+        if (parameters.keysIterator.exists(_.startsWith("param_snapshot_kind_"))) Tables
+        else parameters.get("param_limit").flatMap(_.toLongOption).fold(Point)(Range(_))
+      }
+    }
     /** The kinds of `control` a statement reads: of a point or a range read, and of the tables of an adapter's own. */
     def kinds(request: WireRequest): List[String] = request.query.collect { case (name, kind) if name == "param_kind" || name.startsWith("param_snapshot_kind_") => kind }
   }
@@ -340,14 +362,21 @@ object ClickHouseStorageAdapter extends StorageAdapter {
     db <- database
     stores <- Vector.fill(count)(observed(db)).sequence
   } yield (db, stores)
-  /** ClickHouse only: a store whose engine reaches the server through the engine's fault proxy, with `units` as the
-    * bounds of its units of work. */
-  def proxied(units: UnitLimits): Resource[IO, (TestDatabase, FaultProxy, Store)] = for {
-    db <- database
+  private def behindProxy(db: TestDatabase, units: UnitLimits): Resource[IO, (FaultProxy, Store)] = for {
     proxy <- Resource.make(IO.blocking(new FaultProxy(db.server.uri)))(proxy => IO.blocking(proxy.close()))
     config = Engines.config(db, units)
     engine <- ClickHouseEngine.resource(config.copy(endpoint = config.endpoint.copy(uri = proxy.uri))).evalTap(_.createTables(Nil))
-  } yield (db, proxy, new Store(engine, None))
+  } yield (proxy, new Store(engine, None))
+  /** ClickHouse only: a store whose engine reaches the server through the engine's fault proxy, with `units` as the
+    * bounds of its units of work. */
+  def proxied(units: UnitLimits): Resource[IO, (TestDatabase, FaultProxy, Store)] = database.flatMap(db => behindProxy(db, units).map((proxy, store) => (db, proxy, store)))
+  /** ClickHouse only: over one database, a store with production's bounds and then a second one as [[proxied]] gives
+    * it: a second process, the only one whose units have the bounds `units` and meet the proxy's faults. */
+  def proxiedBeside(units: UnitLimits): Resource[IO, (TestDatabase, FaultProxy, Store, Store)] = for {
+    db <- database
+    (steady, _) <- observed(db)
+    (proxy, other) <- behindProxy(db, units)
+  } yield (db, proxy, steady, other)
 }
 
 abstract class ContractSuite extends munit.FunSuite {

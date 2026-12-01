@@ -48,7 +48,7 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     * no item has such a key. */
   private def keyOf(key: ItemKey): Option[String] = try Some(key.qualified) catch { case fault: Fault if fault.code == "invalid-id" => None }
   private def readCurrent(view: ReadView, key: String): Option[StoredItem] = view.get(HaystackKinds.Item, key).map(ItemRow.stored)
-  private def everything(view: ReadView): Vector[StoredItem] = ItemRow.all(view, PageRows, pageBytes)
+  private def everything(view: ReadView): Vector[StoredItem] = ItemRow.all(view, pageBytes)
 
   def current(key: ItemKey): IO[Option[StoredItem]] = keyOf(key).fold(IO.pure(Option.empty[StoredItem]))(item => engine.read(readCurrent(_, item)))
   def revision(key: ItemKey, revision: Long): IO[Option[StoredItem]] = keyOf(key).filter(_ => revision >= 1 && revision <= Int.MaxValue).fold(IO.pure(Option.empty[StoredItem])) { item =>
@@ -67,6 +67,9 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     })
   }
   def allCurrent(): IO[Vector[StoredItem]] = engine.read(everything)
+  /** A set of values the port's definition does not have is refused before the store is read. */
+  override def observedValues(field: String): IO[Vector[String]] =
+    if (ValueSets(field)) super.observedValues(field) else IO.raiseError(Fault("not-found", "unknown value set"))
   /** The whole search in one unit: the items and, for a free-text atom, the preferences of the accounts an item names
     * are of one state. An invalid query, sort, limit or cursor is refused before the store is read. */
   override def search(input: SearchInput): IO[SearchResult] = IO(Search.search(Vector.empty, input)) *> engine.read { view =>
@@ -100,7 +103,9 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
 
   private def write(view: WriteView, item: String, stored: StoredItem, token: String): Unit = {
     val at = Keys.revision(item, stored.revision)
-    view.put(ItemRow.row(stored))
+    val row = ItemRow.row(stored)
+    view.put(row)
+    view.put(WeightRow.row(row))
     view.put(RevisionRow(stored.metadata, token).row(at))
     view.put(Row(HaystackKinds.Document, at, stored.documentCanonical, Columns.empty))
     // In the unit that writes the item: a projection the index refuses leaves neither the revision nor its recorded outcome.
@@ -132,11 +137,11 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
   }
 }
 object ClickHouseItemRepository {
+  /** The sets of values `ItemRepository.observedValues` defines. */
+  private val ValueSets = Set("type", "status", "importance", "tags")
   /** The keys and bodies one statement of a read of all items asks for: an answer of at most twice that and one
     * document, 18 MiB, well below the 64 MiB an engine with production's bounds accepts. */
   val PageBytes: Long = 8L * 1024 * 1024
-  /** The most rows one such statement returns. */
-  private val PageRows = 10000
   /** The items one unit of start-up projects: a unit lasts at most the engine's bound (60 s in production), and an
     * item whose projection changed costs a staged `INSERT` and the index's reads. */
   val ProjectionItems = 32

@@ -38,8 +38,8 @@ final class ClickHouseItemsTest extends ContractSuite {
 
   test("a read of all items is several statements, cut by weight: every item is read once and whole, one heavier than a statement's weight too, and search, complete and the value sets answer as the definition does over them") {
     one { (store, wire) =>
-      val repository = new ClickHouseItemRepository(store.engine, None, None, 600)
-      // The ninth weighs about a kilobyte: more than a statement asks for, and read alone.
+      val repository = new ClickHouseItemRepository(store.engine, None, None, 700)
+      // The ninth weighs more than a kilobyte: more than a statement asks for, and read alone.
       val written = (1 to 9).toVector.map(i => op(f"p:item$i%02d", 0, doc(title = s"title $i", fields = s"""{"weight":"${"x" * (i * 70)}"}""", extra = s""","tags":["tag$i","shared"]""")))
       val byTitle = SearchInput("type:fact", limit = 4, sort = SearchSort("title", "desc"))
       for {
@@ -48,8 +48,9 @@ final class ClickHouseItemsTest extends ContractSuite {
         all <- repository.allCurrent()
         statements <- IO(wire.counts(0) - before)
         _ = assertEquals(all.map(item => item.key.qualified -> item.documentCanonical), written.map(operation => operation.key.qualified -> operation.documentCanonical))
-        // The unit's opening read, and a statement for nearly every item: few two of them weigh 600 bytes together.
-        _ = assert(statements >= 7, s"$statements statements for nine items of 450 to 1000 bytes at 600 a statement")
+        // The unit's opening read and, for each page, a statement for the weights and one for the items: no two of
+        // these items weigh 700 bytes together, and the last five weigh more each.
+        _ = assertEquals(statements, 1 + 2 * written.size, "nine items of 520 to 1 080 bytes at 700 a page")
         first <- repository.search(byTitle)
         second <- repository.search(byTitle.copy(cursor = first.cursor))
         _ = assertEquals((first, second), (Search.search(all, byTitle), Search.search(all, byTitle.copy(cursor = first.cursor))))
@@ -57,6 +58,30 @@ final class ClickHouseItemsTest extends ContractSuite {
         completed <- repository.complete("tag:tag")
         observed <- repository.observedValues("tags")
         _ = assertEquals((completed, observed), (Search.complete(all, "tag:tag"), ("shared" +: (1 to 9).map("tag" + _)).toVector))
+      } yield ()
+    }
+  }
+
+  test("an item's row without its weight, and a weight without its item's row, are a broken store: a read of all items answers unavailable and passes over no item, in the middle or after the last weight") {
+    one { (store, _) =>
+      val repository = new ClickHouseItemRepository(store.engine, None, None, ClickHouseItemRepository.PageBytes)
+      def held: IO[Vector[String]] = repository.allCurrent().map(_.map(_.key.qualified))
+      /** A row of the items' kind under `key` that no commit wrote: the body of another item's row. */
+      def stray(key: String): IO[Unit] = store.engine.write(view => view.put(view.get(HaystackKinds.Item, "p:b").get.copy(key = key)))
+      def removed(kind: String, key: String): IO[Unit] = store.engine.write(_.delete(kind, key))
+      for {
+        _ <- Vector("p:b", "p:d").traverse_(key => repository.commit(op(key, 0, doc()), Alice, Now))
+        whole <- held
+        _ <- stray("p:c")
+        _ <- expectFault(held, "unavailable")
+        _ <- expectFault(repository.search(SearchInput("type:fact")), "unavailable")
+        _ <- removed(HaystackKinds.Item, "p:c") *> stray("p:z")
+        _ <- expectFault(held, "unavailable")
+        _ <- removed(HaystackKinds.Item, "p:z") *> store.engine.write(_.put(Row(HaystackKinds.Weight, "p:c", "", Columns("", "", 300L, 0L, 0L, Vector.empty, Vector.empty))))
+        _ <- expectFault(held, "unavailable")
+        _ <- removed(HaystackKinds.Weight, "p:c")
+        again <- held
+        _ = assertEquals((whole, again), (Vector("p:b", "p:d"), Vector("p:b", "p:d")))
       } yield ()
     }
   }
@@ -79,6 +104,43 @@ final class ClickHouseItemsTest extends ContractSuite {
         _ <- storage.initializeProjection
         again <- IO(wire.counts)
         _ = assertEquals(again(2) - after(2), 0)
+      } yield ()
+    }
+  }
+
+  test("start-up and a read of all items ask the server for bounded ranges of keys only: no statement names a table of all items, so none makes the server read what follows the rows it returns") {
+    one { (store, wire) =>
+      val count = ClickHouseItemRepository.ProjectionItems + 8
+      /** How the statements sent by `work` read the items: their rows and whatever lists them. */
+      def reading[A](work: IO[A]): IO[Vector[Observed.Read]] = {
+        def sent = Vector(HaystackKinds.Item, HaystackKinds.Weight).flatMap(wire.reads)
+        IO(sent.size).flatMap(before => work *> IO(sent.drop(before)))
+      }
+      for {
+        (items, _) <- store.unbound(None)
+        _ <- (1 to count).toVector.traverse_(i => items.commit(op(f"p:item$i%03d", 0, doc(title = s"word$i")), Alice, Now))
+        storage = store.open(Policy, None, IndexingPolicy.defaults)
+        _ <- storage.migrate(Activity)
+        startup <- reading(storage.initializeProjection)
+        whole <- reading(storage.items.allCurrent())
+        searched <- reading(storage.items.search(SearchInput("type:fact")))
+        _ = assert(startup.nonEmpty && whole.nonEmpty && searched.nonEmpty)
+        _ = assertEquals(startup.filterNot { case Observed.Read.Range(limit) => limit <= ClickHouseItemRepository.ProjectionItems + 1; case _ => false }, Vector.empty, "start-up")
+        _ = assertEquals((whole ++ searched).filterNot(_.isInstanceOf[Observed.Read.Range]), Vector.empty, "a read of all items")
+      } yield ()
+    }
+  }
+
+  test("an unknown value set is refused before the store is read: no statement is sent") {
+    one { (store, wire) =>
+      val repository = new ClickHouseItemRepository(store.engine, None, None, ClickHouseItemRepository.PageBytes)
+      for {
+        _ <- repository.commit(op("p:valued", 0, doc()), Alice, Now)
+        known <- repository.observedValues("type")
+        before <- IO(wire.counts)
+        _ <- expectFault(repository.observedValues("owner"), "not-found")
+        after <- IO(wire.counts)
+        _ = assertEquals((known, after), (Vector("fact"), before))
       } yield ()
     }
   }
@@ -143,14 +205,17 @@ final class ClickHouseItemsTest extends ContractSuite {
     }
   }
 
-  // Real time: the unit's duration, given short through the engine's configuration (and the table's bound with it).
+  // Real time: the unit's duration of the one engine whose commit goes into doubt, given short through that engine's
+  // configuration. The storage starts on an engine with production's bounds, and its table keeps production's bound.
   test("an item commit whose block landed while its answer was lost, the server away beyond the unit's deadline, is told outcome-unknown and not that nothing was written; the same request sent again answers the recorded outcome") {
-    run(ClickHouseStorageAdapter.proxied(Engines.Units.copy(duration = 2.seconds)).use { case (db, proxy, store) =>
+    run(ClickHouseStorageAdapter.proxiedBeside(Engines.Units.copy(duration = 2.seconds)).use { case (db, proxy, steady, hurried) =>
       val key = QualifiedId.decodeKey("p:unknown")
       val operation = op("p:unknown", 0, doc(title = "gamma"))
       val killed = new CountDownLatch(1)
       for {
-        storage <- started(store)
+        _ <- started(steady)
+        // A second process on the started store: its units alone last two seconds at the most.
+        storage = hurried.open(Policy, None, IndexingPolicy.defaults)
         _ <- IO(proxy.arm(FaultProxy.commit, WireFault.DropAnswer(() => { db.server.kill(); killed.countDown() })))
         pending <- storage.items.commit(operation, Alice, Now).attempt.start
         _ <- IO.blocking(Engines.await(killed))
@@ -159,7 +224,7 @@ final class ClickHouseItemsTest extends ContractSuite {
         _ <- IO.blocking(db.server.start())
         again <- storage.items.commit(operation, Alice, Now)
         current <- storage.items.current(key)
-        recorded <- store.recordedWrites
+        recorded <- hurried.recordedWrites
         hits <- found(storage, "gamma")
         _ = assertEquals(((again.revision, again.replayed), current.map(_.revision), recorded, hits, proxy.unused), ((1L, true), Some(1L), 1L, List("p:unknown"), 0))
       } yield ()
