@@ -33,7 +33,8 @@ private[clickhouse] final case class PreferenceState(refusing: Long, allowing: L
   * sources and stages are base64url text and ids of the engine, words are letters and digits.
   */
 private[clickhouse] final class RetrievalStatements(namespace: String, profile: Option[String], vectors: Option[StagedTable], window: Int, preferences: Option[PreferenceRows]) {
-  private val prefix = namespace + "/"
+  /** The beginning of every key of this namespace. */
+  val prefix: String = namespace + "/"
   private val sources = SnapshotTable("sources", Names.Source, prefix)
   private val publications = SnapshotTable("publications", Names.Publication, prefix)
   private val jobs = SnapshotTable("jobs", Names.Job, prefix)
@@ -42,6 +43,12 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
 
   /** The key of a source's rows. */
   def key(source: String): String = prefix + source
+  /** The greatest text below `key` that no key of a source lies between: the key with its last character replaced by
+    * the character before it, then `~`. A key of a source is the namespace's beginning, which ends in `/`, and the
+    * source in base64url form, which is letters, digits, `-` and `_`: all of them are below `~`, and a text between
+    * the result and `key` would begin as the result does and go on after its `~`. For a range of keys that begins at
+    * `key` itself, where a range of the engine begins after a key. */
+  def before(key: String): String = key.substring(0, key.length - 1) + (key.last - 1).toChar + "~"
   /** The source of a key of this namespace. */
   def source(key: String): String = key.substring(prefix.length)
 
@@ -233,6 +240,15 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
         SourceRow.of(Row(Names.Source, key, record.text("source"), Columns(record.text("source_stage"), record.text("source_expires"), record.whole("source_flags"), record.whole("source_epoch"), 0L,
           record.texts("source_terms"), record.texts("source_owners")))))
     })
+  }
+
+  /** Which of `owners` (their keys) have a row that refuses, and which a row that allows by itself: what
+    * [[preferenceState]] counts, for owners of many sources in one statement. */
+  def preferenceChoices(rows: PreferenceRows, owners: Vector[String]): (SnapshotQuery, Record => (Vector[String], Vector[String])) = {
+    val text = s"""SELECT groupArrayIf(owner, setting = 0) AS refusing, groupArrayIf(owner, setting = 1) AS allowing FROM (
+      |  SELECT substring(key, {preference_skip:UInt64}) AS owner, (${rows.enabled}) AS setting FROM preferences) WHERE has({owners:Array(String)}, owner)""".stripMargin
+    (SnapshotQuery(text, List(SnapshotTable("preferences", rows.kind, rows.prefix)), List("preference_skip" -> after(rows.prefix), "owners" -> array(owners, plain = true))),
+      record => (record.texts("refusing"), record.texts("allowing")))
   }
 
   /** What the preference rows say of `owners` (their keys). */
