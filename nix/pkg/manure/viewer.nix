@@ -7,7 +7,7 @@ buildNpmPackage {
     filter = path: type: lib.cleanSourceFilter path type && !(builtins.elem (baseNameOf path) [ "node_modules" "dist" "test-results" ]);
   };
   nodejs = nodejs_24;
-  npmDepsHash = "sha256-EDYXF5abeDxkikHpacFvZG/FBlkHVp5vKSPe6WK6Qyc=";
+  npmDepsHash = "sha256-vWW6Rp7+85OPGjfX2MMVV1tcd14LX4GOgVPeQjFg11M=";
   npmFlags = [ "--ignore-scripts" ];
   doCheck = true;
   checkPhase = ''
