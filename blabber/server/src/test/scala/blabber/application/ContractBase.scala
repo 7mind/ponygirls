@@ -43,3 +43,6 @@ abstract class ChatContract(adapter: StoreAdapter) extends ContractBase(adapter)
 
 final class MemoryChatSuite extends ChatContract(MemoryAdapter)
 final class PostgresChatSuite extends ChatContract(PostgresAdapter)
+/** On the store that reads a pull's answer in one state and writes its acknowledgement later, with others
+  * ([[blabber.support.BatchingPullStore]]): the callers of a pull rely on nothing beyond what the port says. */
+final class BatchingChatSuite extends ChatContract(BatchingAdapter)

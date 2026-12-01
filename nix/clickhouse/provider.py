@@ -58,30 +58,36 @@ def decode_secret(raw):
     return value.decode('ascii')
 
 
+def place_whole(path, content):
+    """`content` under the name `path`, whole or not at all, replacing nothing: written and synced beside its place
+    under another name, then given its name, then the directory synced. A process that dies on the way leaves no
+    file of that name, or the whole one; at most a file `.<name>.<random>` stays behind, which nothing reads. A file
+    (or a dangling reference) that got the name meanwhile is kept."""
+    temporary = path.with_name('.' + path.name + '.' + secrets.token_hex(8))
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            pass
+    finally:
+        os.unlink(temporary)
+    directory = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def private_secret(path, create=False):
     path = Path(path)
     if create and not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # Written whole beside its place and then given its name, which replaces nothing: a crash leaves no empty
-        # credential, and a file (or a dangling reference) that appeared meanwhile is kept.
-        temporary = path.with_name('.' + path.name + '.' + secrets.token_hex(8))
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            with os.fdopen(fd, 'wb') as out:
-                out.write(secrets.token_urlsafe(48).encode() + b'\n')
-                out.flush()
-                os.fsync(out.fileno())
-            try:
-                os.link(temporary, path)
-            except FileExistsError:
-                pass
-        finally:
-            os.unlink(temporary)
-        directory = os.open(path.parent, os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        place_whole(path, secrets.token_urlsafe(48).encode() + b'\n')
     # Explicit operator credential paths may be agenix-managed symlinks.
     # Validate the opened target, not the symlink inode.
     resolved = path.resolve(strict=True)
@@ -262,15 +268,13 @@ def initialize(cfg):
     marker = root / MARKER
     if data.exists() and not marker.exists():
         raise ProviderError('refusing adoption of an unmarked state root')
-    if marker.exists() and marker.read_text() != expected:
-        raise ProviderError('unknown state root ownership marker')
     if not marker.exists():
-        # The marker precedes everything the server writes: a crash after it leaves a marked root that the next start
-        # completes, never unmarked data.
-        with marker.open('x') as out:
-            out.write(expected)
-            out.flush()
-            os.fsync(out.fileno())
+        # The marker precedes everything the server writes, and it exists whole or not at all: a start that died
+        # anywhere on the way leaves a root that the next start marks or completes, never unmarked data and never a
+        # marker it would itself refuse.
+        place_whole(marker, expected.encode())
+    if marker.read_text() != expected:
+        raise ProviderError('unknown state root ownership marker')
     data.mkdir(mode=0o700, exist_ok=True)
     # The administrator exists only in the written configuration, by this secret's hash: nothing in the data refers to
     # it, so a missing file is a new secret and not a rotation of anything stored.
@@ -311,7 +315,8 @@ def shown_grants(name, user):
 def conforms(name, user):
     """One row, 1 when the key is as this provider leaves it and nothing of what the storage engine must not find is
     there: the database is a plain one; the user is this provider's kind (a salted SHA-256 of its password, from this
-    host only, stored in the state root), holds no role, and no settings profile, setting or constraint is bound to it;
+    host only, stored in the state root), holds no role, and no settings profile, setting or constraint is bound to it,
+    from its own side (`ALTER USER … SETTINGS`) or from a profile's (`CREATE SETTINGS PROFILE … TO` it or `TO ALL`);
     no quota applies to it; no row policy names a table of its database; the default profile is empty."""
     return f'''SELECT
  (SELECT count() FROM system.databases WHERE name = '{name}' AND engine = 'Atomic') = 1
@@ -320,8 +325,22 @@ def conforms(name, user):
    AND empty(host_names_regexp) AND empty(host_names_like)) = 1
  AND (SELECT count() FROM system.role_grants WHERE user_name = '{user}') = 0
  AND (SELECT count() FROM system.settings_profile_elements WHERE user_name = '{user}' OR profile_name = 'default') = 0
- AND (SELECT count() FROM system.quotas WHERE apply_to_all OR has(apply_to_list, '{user}')) = 0
+ AND (SELECT count() FROM system.settings_profiles WHERE (apply_to_all AND NOT has(apply_to_except, '{user}')) OR has(apply_to_list, '{user}')) = 0
+ AND (SELECT count() FROM system.quotas WHERE (apply_to_all AND NOT has(apply_to_except, '{user}')) OR has(apply_to_list, '{user}')) = 0
  AND (SELECT count() FROM system.row_policies WHERE database = '{name}') = 0'''
+
+
+# Asked as the key's user itself, without a setting of the request's own: 0 settings changed, 0 constrained.
+PLAIN_SETTINGS = 'SELECT countIf(changed), countIf(readonly OR min IS NOT NULL OR max IS NOT NULL) FROM system.settings FORMAT TSV'
+
+
+def plain_settings(server, user, password):
+    """True when the user's statements run under the server's defaults and nothing else: the user's own view of
+    its settings shows none changed and none constrained, by whatever way one could have reached it (the user, a
+    profile bound to it or to all, a role, the default profile). `conforms` names the ways this provider knows; this
+    is what they, and any it does not know, would have done."""
+    done, answer = server.ask(user, password, PLAIN_SETTINGS)
+    return done and answer.strip() == '0\t0'
 
 
 def provision(cfg, key, loaded_credential):
@@ -360,6 +379,8 @@ def provision(cfg, key, loaded_credential):
     done, answer = server.ask(user, password, 'SELECT currentUser()', name)
     if not done or answer.strip() != user:
         raise ProviderError('runtime authentication failed; existing user password was NOT rotated')
+    if not plain_settings(server, user, password):
+        raise ProviderError('provisioned database or user is not as this provider leaves them')
 
 
 def main():

@@ -11,8 +11,8 @@ import ponygirls.retrieval.{RetrievalHit, RetrievalPage, RetrievalQuery, SourceP
 final case class StoreUse(open: Int, ended: Int)
 
 /** A store that counts its units of work and can run one test step right after the next one ends, before the caller
-  * of that unit continues. A unit that only reads is counted and followed as one that may write, and reaches the
-  * underlying store through its own entry. */
+  * of that unit continues. A unit that only reads and a pull are counted and followed as a unit that may write, and
+  * each reaches the underlying store through its own entry. */
 final class ObservedStore private (underlying: ChatStore, use: Ref[IO, StoreUse], next: Ref[IO, Option[IO[Unit]]]) extends ChatStore {
   private def observed[A](unit: IO[A]): IO[A] =
     use.update(u => u.copy(open = u.open + 1)) *>
@@ -20,6 +20,7 @@ final class ObservedStore private (underlying: ChatStore, use: Ref[IO, StoreUse]
       next.getAndSet(None).flatMap(_.sequence_)
   def transaction[A](work: ChatTransaction => A): IO[A] = observed(underlying.transaction(work))
   def read[A](work: ChatReads => A): IO[A] = observed(underlying.read(work))
+  def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = observed(underlying.pull(pull, judge))
   def used: IO[StoreUse] = use.get
   def afterNextTransaction(step: IO[Unit]): IO[Unit] = next.set(Some(step))
 }
@@ -36,6 +37,7 @@ final class ExhaustedStore(underlying: ChatStore) extends ChatStore {
       super.lockOrCreateRoom(id, retentionDays, createdBy, createdAt).copy(lastSeq = Int.MaxValue)
   }))
   def read[A](work: ChatReads => A): IO[A] = underlying.read(work)
+  def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = underlying.pull(pull, judge)
 }
 
 /** Every read of a view, forwarded: a test overrides what it observes or changes. */
@@ -89,7 +91,9 @@ class ForwardingTransaction(underlying: ChatTransaction) extends ForwardingReads
   * lock (the barrier completes before the statement); `afterPendingRead`: the next pull read has read its messages
   * (its last statement); `beforeTransaction`: a step that runs before the next transaction starts; `beforeParticipantLock`:
   * the next statement that writes or locks a participant's row is about to run; `afterSearchIndex`: a step that runs
-  * right after the next read of the search index. */
+  * right after the next read of the search index. A pull through it is the rule in one unit of work of the underlying
+  * store, behind the same barriers, as the in-memory store and PostgreSQL run a pull: a store that runs a pull
+  * otherwise is put around this one, not under it. */
 final class HookedStore(underlying: ChatStore) extends ChatStore {
   private val lock = new java.util.concurrent.atomic.AtomicReference(Option.empty[java.util.concurrent.CompletableFuture[Unit]])
   private val pendingRead = new java.util.concurrent.atomic.AtomicReference(Option.empty[java.util.concurrent.CompletableFuture[Unit]])
@@ -123,6 +127,7 @@ final class HookedStore(underlying: ChatStore) extends ChatStore {
       override def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = { val page = super.searchIndex(query, vector); afterSearch(); page }
       override def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending] = { val read = super.pending(participant, after, head, limit); afterPending(); read }
     }))
+  def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)
   private def armed(slot: java.util.concurrent.atomic.AtomicReference[Option[java.util.concurrent.CompletableFuture[Unit]]]): IO[IO[Unit]] = IO {
     val reached = new java.util.concurrent.CompletableFuture[Unit]
     slot.set(Some(reached))
