@@ -516,9 +516,9 @@ Since `f763a051` the case makes the repeat wait in the proxy until the server is
   touch that adapter. Until then a number is staged as its digits in a text column and read through `toUInt64` in the
   adapter's statement. A tokenizer of the adapter's choice for a text column's index is not built either (the owner's
   decision on the literal search is pending).
-- Canned reads other than a key, a key range, several of both in one statement, and one stage. Everything else (a filter, an order, an aggregate or a
-  join over the typed columns, a lexical or semantic query over staged rows) is an adapter's own statement through
-  `select`; the engine writes none of them.
+- Canned reads other than a key, a key range, several of both in one statement, and one stage. Everything else (a
+  filter, an order, an aggregate or a join over the typed columns, a lexical or semantic query over staged rows) is
+  an adapter's own statement through `select`; the engine writes none of them.
 - Layout changes and their version [P5], a store epoch [P6], a replicated cluster [5.10], ClickHouse Cloud.
 - Logging and metrics. A commit in doubt, a used-up token, a void header and an answer that did not name its query id
   are not reported anywhere but in the answers of the units; what was thrown after a block was sent is told as
@@ -537,6 +537,14 @@ For the adapter slices:
 - Which failure an adapter passes on and which it turns into its port's own: "What an adapter does with them".
 - A `Stage` is recorded by one unit, whatever becomes of that unit, and of the scope of the unit that recorded it:
   after a failed unit, and after a dropped scope, the rows are staged again under a new stage.
+- No adapter uses `view.attempt` or `view.getAll` yet (slices X4 and X2 changed none). Where a scope fits what is
+  there: the account adapter keeps the first refusal of a row store and fails the whole unit once its work has
+  returned (`UnitRows.verify`), because what the refused call had written could not be dropped; Haystack's start-up
+  projection runs 32 items in one unit (`ClickHouseItemRepository.initializeProjection`), and one item whose
+  projection fails ends the unit of all of them; the retrieval port's publication is a savepoint on PostgreSQL
+  (`PostgresRetrieval`), and a row change checked before it is written here. Chronicle's `OwnerMutations.attempt` is
+  the first user planned. Where the reads fit: every unit that compares several rows before it writes (the account
+  adapter's row stores, the retrieval adapter's claim checks, Haystack's item commit).
 - `OwnedServer`, `TestDatabase`, `FaultProxy` and `Script` are test sources of this module: an adapter's module needs a
   test-to-test dependency on it to use them.
 - The check `clickhouse-runtime-jvm` is a member of `verify-haystack` (Haystack's ClickHouse storage is built on the
