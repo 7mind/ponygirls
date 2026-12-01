@@ -153,8 +153,9 @@ lazy val clickhouseRuntime = project.in(file("shared/clickhouse-runtime")).depen
 // shared/service-auth (test->test) on an owned server, with the engine's fixtures (test->test).
 lazy val serviceAuthClickhouse = project.in(file("shared/service-auth-clickhouse")).dependsOn(serviceAuth % "compile->compile;test->test", clickhouseRuntime % "compile->compile;test->test").settings(serviceSettings).settings(name := "service-auth-clickhouse")
 lazy val retrievalPostgres = project.in(file("shared/retrieval-postgres")).dependsOn(serviceRuntime, serviceAuth, retrievalCore, modelHttp % "compile->compile;test->test").settings(serviceSettings).settings(name := "retrieval-postgres")
-// The retrieval index on the ClickHouse engine. Its suites take the engine's owned-server fixtures and the contract suites by test-to-test dependencies.
-lazy val retrievalClickhouse = project.in(file("shared/retrieval-clickhouse")).dependsOn(serviceRuntime, retrievalCore, modelHttp % "compile->compile;test->test", clickhouseRuntime % "compile->compile;test->test", serviceAuth % "test->compile").settings(serviceSettings).settings(name := "retrieval-clickhouse")
+// The retrieval index on the ClickHouse engine. Its suites take the engine's owned-server fixtures and the contract suites by test-to-test dependencies,
+// and the account adapter for one suite (ClickHouseAccountLayoutSuite: the index over that adapter's own preference rows); its main code depends on neither.
+lazy val retrievalClickhouse = project.in(file("shared/retrieval-clickhouse")).dependsOn(serviceRuntime, retrievalCore, modelHttp % "compile->compile;test->test", clickhouseRuntime % "compile->compile;test->test", serviceAuth % "test->compile", serviceAuthClickhouse % "test->compile").settings(serviceSettings).settings(name := "retrieval-clickhouse")
 lazy val haystackServer = project.in(file("haystack/server")).dependsOn(haystackContracts, serviceRuntime, serviceAuth, losslessJson, modelHttp, retrievalCore, retrievalPostgres).settings(serviceSettings ++ baboonAssemblySettings).settings(
   name := "haystack-server",
   Compile / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "migrations",
