@@ -373,7 +373,9 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   an engine unit), not beside it. Its author's runs on `e18517f6`, one after another: shared `jvm` 67 suites, 656
   cases; `clickhouse` 12, 160; the new part `accounts-clickhouse` 10 suites, 154 cases (the six account contracts,
   114 cases as on the other two stores, and 40 of its own); `Test/compile` of the whole build; Haystack 60, 851;
-  Manure 34, 505 (one group); Blabber 20, 670; no failure. The same module suites passed against the Docker server.
+  Manure 34, 505 (one group); Blabber 20, 670; no failure. The same module suites passed against the Docker server,
+  and the check `service-auth-clickhouse-jvm` was built in the sandbox on the clean commit `bfadd0f4` (10 suites, 154
+  cases; a member of `verify-all` and of no service's aggregate). Not run: `scripts/verify`, any other check.
   Mutations on the ClickHouse leg: the uniqueness read of a token's digest removed, 3 cases fail; the standing
   check of a sign-in removed (`Accounts.establish`), 4 cases fail, all in the new race suite: no case of the dual
   contracts holds that check, on any store, and on PostgreSQL `AccountRaceSuite` alone does; a session written
