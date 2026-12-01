@@ -42,12 +42,22 @@ object HaystackKinds {
 
   val LayoutKey = "layout"
   val ActivityKey = "activity-project"
+  /** Key `import` of [[Store]]: the import that fills the store or filled it ([[ImportMarker]]). A store that commits
+    * alone wrote has no such row. */
+  val ImportKey = "import"
+  /** Every kind of Haystack's own. */
+  val All: Vector[String] = Vector(Store, Item, Weight, Revision, Document, Write, Identity)
   /** The layout of these kinds that this code reads and writes. In layout 2 every item's row has its weight row
     * beside it ([[Weight]]), and every read of many items goes by the weights. Layout 1 was these kinds without the
     * weight rows: the storage wrote it before any server could select it, so no store of it has to be carried on, and
     * this code refuses one as it refuses any layout it does not know (`migrate`), instead of failing each of its
     * reads afterwards. */
   val LayoutVersion = 2
+  /** What the layout's row holds from the first unit of an import to its last, in place of the number: no binary
+    * reads the store as laid out, neither this one (`migrate` and `initializeProjection` say that a migration is
+    * unfinished) nor one that does not know imports (to which it is a layout it does not know). The last unit of the
+    * import writes the number. */
+  val ImportingLayout: String = LayoutVersion.toString + "/importing"
 }
 
 private[clickhouse] object Keys {
