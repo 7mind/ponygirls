@@ -1,0 +1,442 @@
+package ponygirls.retrieval.clickhouse
+
+import io.circe.Json
+import java.math.{MathContext, RoundingMode}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+import java.util.UUID
+import ponygirls.clickhouse.{KeyRange, ReadView, StagedRow, StagedTable, StagedValue, WriteView}
+import ponygirls.retrieval.*
+
+/** Single-precision vectors, as the index keeps them. */
+private[clickhouse] object Singles {
+  /** Decimal digits that tell any two single-precision numbers apart. */
+  private val Digits = 9
+  /** The vector as it is stored: each component the single-precision number nearest to its decimal form. `invalid`
+    * unless it has `dimensions` finite components, not all zero. */
+  def of(vector: List[Double], dimensions: Int): Vector[Float] = {
+    Vectors.validate(vector, dimensions)
+    vector.iterator.map(component => java.lang.Float.parseFloat(component.toString)).toVector
+  }
+  /** A stored component as the port returns it: the shortest decimal that names the single-precision number. */
+  def shown(single: Float): Double =
+    if (single == 0.0f) single.toDouble
+    else {
+      val exact = new java.math.BigDecimal(single.toDouble)
+      (1 to Digits).iterator.map(digits => exact.round(new MathContext(digits, RoundingMode.HALF_EVEN))).find(_.floatValue == single).get.doubleValue
+    }
+}
+
+/** The calls of the index that write nothing, over a view of the engine that reads: one state for all of them, the
+  * state at the head the view's unit opened at. */
+private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadView) extends RetrievalReads {
+  protected val statements: RetrievalStatements = index.statements
+  protected val controls: Boolean = index.controlsIndexing
+
+  protected def encodable(value: String): Unit = RetrievalChecks(UTF_8.newEncoder().canEncode(value), "invalid", "invalid Unicode retrieval value")
+  /** The key of the rows of the source `id`, and the form of the id in it. */
+  protected def keyOf(id: String): String = statements.key(Names.base64(id))
+  protected def source(key: String): Option[SourceRow] = view.get(Names.Source, key).map(SourceRow.of)
+  protected def job(key: String): Option[JobRow] = view.get(Names.Job, key).map(JobRow.of)
+  protected def publication(key: String): Option[PublicationRow] = view.get(Names.Publication, key).map(PublicationRow.of)
+
+  /** Every row of `kind` whose key begins with `prefix`, in pages. */
+  protected def rows(kind: String, prefix: String): Vector[ponygirls.clickhouse.Row] = {
+    val found = Vector.newBuilder[ponygirls.clickhouse.Row]
+    var beyond = Option.empty[String]
+    var more = true
+    while (more) {
+      val page = view.range(KeyRange(kind, prefix, beyond, RetrievalViews.RowsPerRead, reverse = false))
+      found ++= page
+      beyond = page.lastOption.map(_.key)
+      more = page.size == RetrievalViews.RowsPerRead
+    }
+    found.result()
+  }
+  protected def acceptedPrefix(key: String): String = key + "/"
+  protected def acceptedKey(key: String, job: String, stage: String): String = s"$key/$job/$stage"
+  /** What the job's `accept` calls added, by this claim or an earlier one. */
+  protected def accepted(key: String, job: JobRow): Vector[AcceptedRow] = rows(Names.Accepted, acceptedPrefix(key) + job.id + "/").map(AcceptedRow.of)
+
+  /** The fence of the owners' preferences: the sum of their epochs. None unless each of them allows indexing and there
+    * is one; in an index without account control every source is allowed, under fence 0. */
+  protected def preference(owners: Vector[String]): Option[Long] = index.preferences match {
+    case None => Some(0L)
+    case Some(_) if owners.isEmpty => None
+    case Some(rows) =>
+      val (query, decode) = statements.preferenceState(rows, owners)
+      val state = statements.answer(view.select(query)(decode))
+      Option.when(if (rows.defaultEnabled) state.refusing == 0L else state.allowing == owners.size.toLong)(state.epoch)
+  }
+  protected def allowed(owners: Vector[String]): Boolean = preference(owners).nonEmpty
+  protected def ownerKeys(owners: Set[String]): Vector[String] = index.preferences.fold(Vector.empty[String]) { rows =>
+    val keys = owners.toVector.map(rows.key).distinct.sorted
+    keys.foreach(key => require(key.matches(Names.Plain), "an owner's key in the preference rows is made of A-Z a-z 0-9 _ -"))
+    keys
+  }
+
+  /** The source and the job of a claim that is current: nothing of what the claim was taken under has changed (epoch,
+    * version, chunks, profile, eligibility, the owners' preferences), the job is the claim's (id, fence, run) and its
+    * lease has not ended on the server's clock, nor has the source expired there. */
+  protected def current(claim: WorkClaim): Option[(String, SourceRow, JobRow)] = {
+    encodable(claim.sourceId); encodable(claim.version)
+    val key = keyOf(claim.sourceId)
+    current(claim, source(key), job(key)).map((held, taken) => (key, held, taken))
+  }
+  /** [[current]] over the rows of the claim's source as they were read. */
+  protected def current(claim: WorkClaim, source: Option[SourceRow], job: Option[JobRow]): Option[(SourceRow, JobRow)] = for {
+    held <- source
+    if held.epoch == claim.epoch && held.target == claim.profile && held.eligible && held.version == claim.version && held.digest == ChunkRows.digest(claim.chunks)
+    if held.expires.isEmpty || held.expires > Moment.ofMillis(view.stamp)
+    taken <- job
+    if taken.id == claim.jobId && taken.epoch == claim.epoch && taken.profile == claim.profile && taken.fence == claim.fence && taken.run == claim.run
+    if (!controls || taken.preference.contains(claim.preferenceEpoch)) && taken.state == JobState.Running && taken.lease.exists(_ > view.stamp)
+    if preference(held.owners).contains(claim.preferenceEpoch)
+  } yield (held, taken)
+  protected def stale: RetrievalError = RetrievalError("stale-claim", "retrieval claim no longer current")
+  protected def claimed(claim: WorkClaim): (String, SourceRow, JobRow) = current(claim).getOrElse(throw stale)
+  /** The index's profile, when it is the claim's. */
+  protected def executable(claim: WorkClaim): RetrievalProfile = index.profile.filter(_.id == claim.profile).getOrElse(throw RetrievalError("unavailable", "retrieval profile not executable"))
+  protected def vectorTable: StagedTable = index.vectors.getOrElse(throw new IllegalStateException("retrieval invariant: vectors without a profile"))
+
+  def requireCurrent(claim: WorkClaim): Unit = { claimed(claim); () }
+
+  def accepted(claim: WorkClaim, firstOrdinal: Int, count: Int): Option[List[List[Double]]] = {
+    val (key, _, taken) = claimed(claim)
+    RetrievalChecks(firstOrdinal >= 0 && count > 0 && firstOrdinal.toLong + count <= claim.chunks.size, "invalid", "invalid accepted batch range")
+    val stages = accepted(key, taken).flatMap(row => row.entries.map(entry => entry._1 -> row.stage)).toMap
+    val wanted = firstOrdinal until firstOrdinal + count
+    Option.when(wanted.forall(stages.contains)) {
+      // The vectors table is that of the index's profile: a claim of another profile's job has no vectors here.
+      executable(claim)
+      val encoded = statements.source(key)
+      val vectors = wanted.map(stages).distinct.flatMap { stage =>
+        // A stage holds the ordinals one `accept` added: those of them in the range are among its first `count` from `firstOrdinal`.
+        view.staged(vectorTable, index.namespaceKey, encoded, stage, firstOrdinal.toLong, count).collect {
+          case StagedRow(ordinal, List(StagedValue.Vector(vector))) if ordinal < firstOrdinal.toLong + count && stages.get(ordinal.toInt).contains(stage) => ordinal.toInt -> vector
+        }
+      }.toMap
+      wanted.toList.map(ordinal => vectors.getOrElse(ordinal, throw new IllegalStateException("retrieval invariant: an accepted vector has no row")).toList.map(Singles.shown))
+    }
+  }
+
+  /** The checks of a query's principals, time and filters that precede every read, and its scope as the statements
+    * take it. */
+  private def scopeOf(query: RetrievalQuery): Scope = {
+    Principals.check(query.principals)
+    val now = Moment.code(query.now)
+    query.principals.values.foreach(encodable)
+    query.filters.foreach { case AttributeFilter.Equal(_, value) => encodable(value.value) }
+    Scope(query.principals.values.toVector.map(SourceRow.principal).sorted, query.filters.map { case AttributeFilter.Equal(key, value) => SourceRow.attribute(key.value, value.value) }.distinct.sorted,
+      query.includeArchived, now)
+  }
+  private def inScope(scope: Scope, held: SourceRow): Boolean =
+    held.eligible && (scope.includeArchived || !held.archived) && (held.expires.isEmpty || held.expires > scope.now) &&
+      held.terms.exists(scope.principals.contains) && scope.filters.forall(held.terms.contains)
+
+  def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
+    Principals.check(query.principals)
+    RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1 && query.filters.size <= RetrievalUnit.MaxFilters, "invalid", "invalid retrieval query")
+    val semantic = query.mode != RetrievalMode.Lexical
+    RetrievalChecks(!semantic || query.offset < index.rankingLimit(query.mode), "invalid", "offset exceeds candidate ranking window")
+    val scope = scopeOf(query)
+    // As the in-memory index: NUL is no part of a text a query holds, and is met after the checks of the mode.
+    def words: Vector[String] = {
+      RetrievalChecks(!query.text.contains('\u0000'), "invalid", "invalid retrieval query")
+      Words.of(query.text).distinct
+    }
+    def chunk(found: Found): InputChunk = ChunkRows.chunk(found.chunkId, found.text, found.provenance)
+    if (!semantic) {
+      val needles = words
+      // A text without a word matches no chunk; an empty text matches every chunk, with score 0.
+      if (query.text.nonEmpty && needles.isEmpty) RetrievalPage(Nil, 0L, CountScope.ExactMatches, None, 0L)
+      else {
+        val (statement, decode) = statements.lexical(scope, Option.when(query.text.nonEmpty)(needles), query.offset, query.limit)
+        val page = statements.answer(view.select(statement)(decode))
+        RetrievalPage(page.hits.toList.map { found =>
+          val head = Bodies.parse(Names.Source, found.named)
+          RetrievalHit(Names.text(found.source), Bodies.string(head, "version"), Bodies.string(head, "generation"), None, None, chunk(found), found.score)
+        }, page.total, CountScope.ExactMatches, None, 0L)
+      }
+    } else {
+      val configured = index.profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
+      val wanted = Singles.of(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)), configured.space.dimensions)
+      val needles = words
+      val hybrid = query.mode == RetrievalMode.Hybrid
+      val (statement, decode) = statements.ranked(scope, wanted.toList, hybrid, if (hybrid) needles else Vector.empty, query.offset, query.limit)
+      val page = statements.answer(view.select(statement)(decode))
+      RetrievalPage(page.hits.toList.map { found =>
+        val named = PublicationRow.named(found.named)
+        RetrievalHit(Names.text(found.source), named.version, named.id, Some(configured.id), Some(named.space), chunk(found), found.score)
+      }, page.total, CountScope.CandidateWindow, Some(index.rankingLimit(query.mode)), page.pending)
+    }
+  }
+
+  def visible(query: RetrievalQuery, id: String): Boolean = visibleSource(query, id, None)
+  def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = visibleSource(query, hit.id, Some(hit))
+  private def visibleSource(query: RetrievalQuery, id: String, hit: Option[RetrievalHit]): Boolean = {
+    val scope = scopeOf(query)
+    def scoped(found: (String, SourceRow) => Boolean): Boolean = {
+      encodable(id)
+      val key = keyOf(id)
+      source(key).filter(inScope(scope, _)).exists(found(key, _))
+    }
+    def pinned(): Unit = hit.foreach(named => encodable(named.version))
+    if (!controls) scoped((_, _) => true)
+    else if (query.mode == RetrievalMode.Lexical) {
+      pinned()
+      scoped((_, held) => allowed(held.owners) && hit.forall(named => held.version == named.version && held.generation == named.generation))
+    } else index.profile.exists { configured =>
+      pinned()
+      scoped((key, _) => publication(key).exists { published =>
+        published.profile == configured.id && allowed(published.owners) && hit.forall(named => published.id == named.generation && published.version == named.version)
+      })
+    }
+  }
+}
+private[clickhouse] object RetrievalViews {
+  /** Rows of one read of a range of `control`. */
+  val RowsPerRead = 1000
+  /** Rows of one read of a stage, and of one `INSERT` under one: chunks of any size up to the engine's answer bound. */
+  val ChunksPerStatement = 500
+  /** The text one staged `INSERT` of chunks carries at the most, in UTF-16 units, unless one chunk alone has more. */
+  val ChunkTextPerStatement = 2 * 1024 * 1024
+  /** Components of the vectors one staged `INSERT` carries at the most, unless one vector alone has more. */
+  val ComponentsPerStatement = 256 * 1024
+}
+
+/** The whole index over a view of the engine that may write. */
+private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view: WriteView) extends RetrievalViews(index, view) with RetrievalUnit {
+  private def newId(): String = UUID.randomUUID().toString
+  private def lease(seconds: Int): Unit = RetrievalChecks(seconds > 0 && seconds <= RetrievalUnit.MaxLeaseSeconds, "invalid", "invalid retrieval lease")
+  /** An instant of the caller's clock in whole microseconds, `invalid` beyond what 64 bits hold. */
+  private def micros(instant: Instant): Long =
+    try Math.addExact(Math.multiplyExact(instant.getEpochSecond, RetrievalWrites.MicrosPerSecond), (instant.getNano / RetrievalWrites.NanosPerMicro).toLong)
+    catch { case _: ArithmeticException => throw RetrievalError("invalid", "retrieval instant outside its bounds") }
+
+  /** Stages `rows` under a stage of their own and records it for the row that will name it. */
+  private def stage(table: StagedTable, source: String, rows: Vector[StagedRow], statements: Vector[StagedRow] => Vector[Vector[StagedRow]]): Option[Staged] =
+    Option.when(rows.nonEmpty) {
+      val opened = view.staging.open(table, index.namespaceKey, source)
+      statements(rows).foreach(opened.insert)
+      Staged(view.record(opened), rows.size)
+    }
+  /** Rows in runs of at most `most` and of at most `weight` by `weigh`, a row heavier than that alone. */
+  private def runs(rows: Vector[StagedRow], most: Int, weight: Long, weigh: StagedRow => Long): Vector[Vector[StagedRow]] = {
+    val out = Vector.newBuilder[Vector[StagedRow]]
+    var run = Vector.newBuilder[StagedRow]
+    var (count, carried) = (0, 0L)
+    rows.foreach { row =>
+      val heavy = weigh(row)
+      if (count > 0 && (count == most || carried + heavy > weight)) { out += run.result(); run = Vector.newBuilder[StagedRow]; count = 0; carried = 0L }
+      run += row; count += 1; carried += heavy
+    }
+    if (count > 0) out += run.result()
+    out.result()
+  }
+  private def chunkRuns(rows: Vector[StagedRow]): Vector[Vector[StagedRow]] = runs(rows, RetrievalViews.ChunksPerStatement, RetrievalViews.ChunkTextPerStatement.toLong,
+    _.values.map { case StagedValue.Text(value) => value.length.toLong; case StagedValue.Vector(value) => value.size.toLong }.sum)
+  private def vectorRuns(rows: Vector[StagedRow]): Vector[Vector[StagedRow]] = runs(rows, RetrievalViews.ComponentsPerStatement, RetrievalViews.ComponentsPerStatement.toLong,
+    _.values.map { case StagedValue.Vector(value) => value.size.toLong; case StagedValue.Text(value) => value.length.toLong }.sum)
+
+  /** The rows of a head's chunks under their stage, in the order of the source. */
+  private def stagedChunks(table: StagedTable, source: String, staged: Option[Staged]): Vector[StagedRow] = staged.fold(Vector.empty[StagedRow]) { held =>
+    val found = Vector.newBuilder[StagedRow]
+    var from = 0L
+    var more = true
+    while (more) {
+      val page = view.staged(table, index.namespaceKey, source, held.stage, from, RetrievalViews.ChunksPerStatement)
+      found ++= page
+      from = page.lastOption.fold(from)(_.ordinal + 1)
+      more = page.size == RetrievalViews.ChunksPerStatement
+    }
+    val rows = found.result()
+    if (rows.size != held.count) throw new IllegalStateException("retrieval invariant: a stage holds another number of chunks than its row names")
+    rows
+  }
+  private def chunksOf(rows: Vector[StagedRow]): List[InputChunk] = rows.toList.map {
+    case StagedRow(_, List(StagedValue.Text(id), StagedValue.Text(text), StagedValue.Text(provenance), StagedValue.Text(_))) => ChunkRows.chunk(id, text, provenance)
+    case _ => throw Bodies.unreadable(Names.Chunks.name)
+  }
+  private def inputTable(held: SourceRow): StagedTable = if (held.parked) Names.Parked else Names.Chunks
+  /** A parked head as it is once every owner allows: its chunks under a stage of the table that is indexed by words. */
+  private def materialized(key: String, held: SourceRow): SourceRow = {
+    val encoded = statements.source(key)
+    val indexed = stage(Names.Chunks, encoded, stagedChunks(Names.Parked, encoded, held.input), chunkRuns)
+    held.copy(parked = false, input = indexed, indexed = indexed)
+  }
+  private def deleteAccepted(key: String): Unit = rows(Names.Accepted, acceptedPrefix(key)).foreach(row => view.delete(Names.Accepted, row.key))
+
+  def put(source: SourceProjection): Unit = {
+    RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size <= RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size == source.chunks.size, "invalid", "invalid source projection")
+    RetrievalChecks(source.attributes.map(_.key).distinct.size == source.attributes.size, "invalid", "duplicate projection attribute")
+    val expires = source.expiresAt.fold("")(Moment.code)
+    val owners = if (controls) source.owners else Set.empty[String]
+    (List(source.id, source.version) ++ owners).foreach(encodable)
+    val keys = ownerKeys(owners)
+    val target = index.profile.fold("")(_.id)
+    val key = keyOf(source.id)
+    val digest = ChunkRows.digest(source.chunks)
+    val old = this.source(key)
+    old.foreach { held =>
+      RetrievalChecks(held.version != source.version || held.digest == digest, "conflict", "source version reused with different retrieval content")
+      RetrievalChecks(!controls || held.version != source.version || held.owners.isEmpty || held.owners == keys, "conflict", "source version reused with different indexing owners")
+    }
+    val changed = old.forall(held => held.version != source.version || held.target != target || held.generation.isEmpty)
+    (source.attributes.map(_.value.value) ++ source.audience).foreach(encodable)
+    if (changed) source.chunks.foreach(chunk => (List(chunk.id, chunk.text, chunk.provenance.field) ++ chunk.provenance.pointer).foreach(encodable))
+    val terms = (source.audience.toVector.map(SourceRow.principal) ++ source.attributes.map(attribute => SourceRow.attribute(attribute.key.value, attribute.value.value))).distinct.sorted
+    val projected = old.getOrElse(SourceRow(source.version, digest, target, 0L, "", eligible = true, archived = false, "", Vector.empty, parked = false, Vector.empty, None, None))
+      .copy(eligible = source.eligible, archived = source.archived, expires = expires, owners = keys, terms = terms)
+    if (changed) {
+      // A head whose owners do not all allow indexing is parked: its chunks go where no index holds them, and what was
+      // indexed before stays beside it.
+      val parked = !allowed(keys)
+      val rows = source.chunks.toVector.zipWithIndex.map((chunk, ordinal) => StagedRow(ordinal.toLong, ChunkRows.values(chunk).map(StagedValue.Text(_))))
+      val staged = stage(if (parked) Names.Parked else Names.Chunks, statements.source(key), rows, chunkRuns)
+      val head = projected.copy(version = source.version, digest = digest, target = target, epoch = projected.epoch + 1, generation = newId(), parked = parked, input = staged,
+        indexed = if (parked) projected.indexed else staged)
+      view.put(head.row(key))
+      index.profile match {
+        // The job of the new head takes the place of the source's earlier job: no claim of that one stays current.
+        case Some(configured) =>
+          if (old.nonEmpty && job(key).nonEmpty) deleteAccepted(key)
+          view.put(JobRow.queued(newId(), newId(), head.epoch, configured.id).row(key))
+        case None => job(key).filter(_.state != JobState.Complete).foreach(unfinished => view.put(unfinished.copy(state = JobState.Superseded, fence = unfinished.fence + 1).row(key)))
+      }
+    } else {
+      val settled = if (projected.parked && allowed(keys)) materialized(key, projected) else projected
+      if (!old.contains(settled)) view.put(settled.row(key))
+    }
+  }
+
+  def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = if (controls) {
+    encodable(id)
+    val key = keyOf(id)
+    for {
+      held <- source(key)
+      published <- publication(key) if published.owners.isEmpty
+    } {
+      val owners = ownersForVersion(published.version)
+      owners.foreach(encodable)
+      val keys = ownerKeys(owners)
+      if (keys.nonEmpty) view.put(published.copy(owners = keys).row(key))
+      else index.profile.foreach { configured =>
+        // No replacement is outstanding when the job of the head is complete: the head is what was published.
+        if (held.target == configured.id && held.owners.nonEmpty && job(key).exists(done => done.epoch == held.epoch && done.state == JobState.Complete)) {
+          view.put(held.copy(epoch = held.epoch + 1).row(key))
+          deleteAccepted(key)
+          view.put(JobRow.queued(newId(), newId(), held.epoch + 1, configured.id).row(key))
+        }
+      }
+    }
+  }
+
+  def remove(id: String): Unit = {
+    encodable(id)
+    val key = keyOf(id)
+    source(key).foreach { held =>
+      view.put(held.copy(eligible = false, epoch = held.epoch + 1, generation = "", parked = false, terms = held.terms.filter(SourceRow.isAttribute), input = None, indexed = None).row(key))
+      job(key).foreach(withdrawn => view.put(withdrawn.copy(state = JobState.Superseded, fence = withdrawn.fence + 1).row(key)))
+      if (publication(key).nonEmpty) view.delete(Names.Publication, key)
+    }
+  }
+
+  def purge(id: String): Unit = {
+    encodable(id)
+    val key = keyOf(id)
+    List(Names.Source, Names.Job, Names.Publication).foreach(kind => if (view.get(kind, key).nonEmpty) view.delete(kind, key))
+    deleteAccepted(key)
+  }
+
+  def claim(leaseSeconds: Int, now: Instant): Option[WorkClaim] = {
+    lease(leaseSeconds)
+    index.profile.flatMap { _ =>
+      // Back-off is kept to the microsecond and `now` read to the nearest one; the source's expiry is compared exactly.
+      val retry = micros(if (now.getNano % RetrievalWrites.NanosPerMicro >= RetrievalWrites.NanosPerMicro / 2) now.plusNanos(RetrievalWrites.NanosPerMicro.toLong) else now)
+      val (statement, decode) = statements.due(Moment.code(EpochSeconds.fromInstant(now)), retry, view.stamp)
+      view.select(statement)(decode).headOption.map { due =>
+        val running = due.job.copy(state = JobState.Running, attempts = due.job.attempts + 1, fence = due.job.fence + 1, preference = Some(due.policy), retry = None,
+          lease = Some(view.stamp + leaseSeconds * RetrievalWrites.MillisPerSecond))
+        view.put(running.row(due.key))
+        val encoded = statements.source(due.key)
+        WorkClaim(running.id, Names.text(encoded), due.source.version, running.epoch, running.fence, running.run, running.profile,
+          chunksOf(stagedChunks(inputTable(due.source), encoded, due.source.input)), running.attempts, due.policy)
+      }
+    }
+  }
+
+  def renew(claim: WorkClaim, leaseSeconds: Int): Unit = {
+    val (key, _, taken) = claimed(claim)
+    lease(leaseSeconds)
+    view.put(taken.copy(lease = Some(view.stamp + leaseSeconds * RetrievalWrites.MillisPerSecond)).row(key))
+    relyOn(taken)
+  }
+  /** The unit commits only while the claim's lease has not ended: the server refuses its block afterwards. */
+  private def relyOn(taken: JobRow): Unit = view.relyOnLease(taken.lease.getOrElse(throw new IllegalStateException("retrieval invariant: a current claim without a lease")))
+
+  def accept(claim: WorkClaim, firstOrdinal: Int, vectors: List[List[Double]]): Unit = {
+    val (key, _, taken) = claimed(claim)
+    val configured = executable(claim)
+    RetrievalChecks(firstOrdinal >= 0 && vectors.nonEmpty && firstOrdinal.toLong + vectors.size <= claim.chunks.size, "invalid", "invalid accepted batch range")
+    val held = accepted(key, taken).flatMap(_.entries).toMap
+    val offered = vectors.toVector.zipWithIndex.flatMap { (vector, position) =>
+      val stored = Singles.of(vector, configured.space.dimensions)
+      val digest = RetrievalChecks.hash(Json.arr(vector.map(Json.fromDoubleOrNull)*).noSpaces)
+      held.get(firstOrdinal + position) match {
+        // An accepted vector is immutable: the same vector again changes nothing.
+        case Some(kept) => RetrievalChecks(kept == digest, "conflict", "accepted embedding batch changed"); None
+        case None => Some((firstOrdinal + position, digest, stored))
+      }
+    }
+    // The vectors go under a stage of this call alone, which only the row committed with it names: of a unit that is
+    // refused, nothing is ever read (design 5.6).
+    stage(vectorTable, statements.source(key), offered.map((ordinal, _, stored) => StagedRow(ordinal.toLong, List(StagedValue.Vector(stored)))), vectorRuns).foreach { staged =>
+      view.put(AcceptedRow(staged.stage, offered.map((ordinal, digest, _) => ordinal -> digest)).row(acceptedKey(key, taken.id, staged.stage)))
+      relyOn(taken)
+    }
+  }
+
+  def publish(claim: WorkClaim): String = {
+    encodable(claim.sourceId); encodable(claim.version)
+    val key = keyOf(claim.sourceId)
+    val (read, queued) = (source(key), job(key))
+    // The same claim again, while nothing has changed since its publication: the same id.
+    val completed = for {
+      held <- read
+      if held.epoch == claim.epoch && held.version == claim.version && held.digest == ChunkRows.digest(claim.chunks) && held.target == claim.profile && held.eligible
+      done <- queued
+      if done.id == claim.jobId && done.fence == claim.fence && done.run == claim.run && done.state == JobState.Complete && (!controls || done.preference.contains(claim.preferenceEpoch))
+      if preference(held.owners).contains(claim.preferenceEpoch)
+      published <- publication(key)
+    } yield published.id
+    completed.getOrElse {
+      val (held, taken) = current(claim, read, queued).getOrElse(throw stale)
+      val configured = executable(claim)
+      val rows = accepted(key, taken)
+      RetrievalChecks(rows.flatMap(_.entries.map(_._1)).distinct.size == claim.chunks.size, "incomplete-generation", "cannot publish partial retrieval generation")
+      val head = if (held.parked) materialized(key, held) else held
+      val generation = newId()
+      // One row that names the stages of the accepted vectors and of the head's chunks: nothing is copied, and every
+      // query moves from the earlier publication to this one at the unit's commit.
+      view.put(PublicationRow(generation, head.version, configured.id, configured.space.id, head.owners, head.indexed, rows.map(_.stage).distinct).row(key))
+      if (head != held) view.put(head.row(key))
+      view.put(taken.copy(state = JobState.Complete, lease = None).row(key))
+      relyOn(taken)
+      generation
+    }
+  }
+
+  def fail(claim: WorkClaim, now: Instant): Option[Instant] = current(claim).map { (key, _, taken) =>
+    val retryAt = now.plusNanos(RetrievalUnit.retryDelay(claim.attempt).toNanos).truncatedTo(ChronoUnit.MICROS)
+    view.put(taken.copy(state = JobState.Queued, lease = None, retry = Some(micros(retryAt))).row(key))
+    relyOn(taken)
+    retryAt
+  }
+}
+private[clickhouse] object RetrievalWrites {
+  val MicrosPerSecond = 1000000L
+  val NanosPerMicro = 1000
+  val MillisPerSecond = 1000L
+}
