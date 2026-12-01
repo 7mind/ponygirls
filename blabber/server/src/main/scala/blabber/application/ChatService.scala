@@ -3,6 +3,7 @@ package blabber.application
 import blabber.domain.*
 import blabber.retrieval.MessageIndexer
 import blabber.storage.{ChatStore, ChatTransaction, Expired, HistoryPage, NewParticipant, RoomSummary}
+import ponygirls.storage.StorageFailureClass
 import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
 import java.nio.charset.StandardCharsets
@@ -29,9 +30,15 @@ final case class Pulled(messages: Vector[Message], omitted: Int, next: Int)
 /** `next`: the cursor of the following forward read (the cursor rule of history). */
 final case class HistoryResult(messages: Vector[Message], head: Int, next: Int)
 final case class Roster(room: Room, participants: Vector[ParticipantView])
+/** One retention pass: what it deleted and marked, and the rooms it left to the next pass because the store refused
+  * their unit of work, each with the class of the refusal. */
+final case class Swept(expired: Expired, left: Vector[(String, StorageFailureClass)])
 
-/** Every rule of the service, over a [[ChatStore]]. Every write (attach, join, detach, leave, post, say, archive) locks
-  * its room, so writes are serial per room; a pull, a read mark and the reads lock no room. A write is not cancelable
+/** Every rule of the service, over a [[ChatStore]]. Every write (attach, join, detach, leave, post, say, archive) takes
+  * the exclusion of its room ([[ChatTransaction.lockRoom]]), so writes are serial per room; a pull, a read mark and a
+  * person's report acknowledge without it, and history, the roster, the room list and the live hints' reads are units
+  * of work that only read ([[ChatStore.read]]). A failure of the store itself is raised as the store gave it
+  * ([[StoreFailures]]): what a route answers for it is the transport's. A write is not cancelable
   * from its admission to the store until its commit has been announced: to the room's waiting pulls (when it stored a
   * message or ended a participant) and to the commit listener (whenever it changed the room). A caller that goes away
   * therefore cannot leave a committed change unannounced. `background` is the same store through the admission reserved
@@ -288,9 +295,11 @@ final class ChatService(
             (Posted(message.seq, message.createdAt, reported, replayed = false), Some(message.seq))
         }
       }
-      // A post that certainly was not stored is not counted. One whose commit failed may be stored: it stays counted,
-      // and its retry (the same request id) is admitted on that count.
-    }.onError { case _ => IO.unlessA(worked.get)(IO(charged.get.foreach(limiter.refund))) }
+      // A post that certainly was not stored is not counted: one whose work failed, and one whose unit the store
+      // refused (another writer committed first, or a bound of the store), of which nothing exists. One whose commit
+      // failed in any other way may be stored: it stays counted, and its retry (the same request id) is admitted on
+      // that count.
+    }.onError { case error => IO.whenA(!worked.get || StoreFailures.nothingExists(error))(IO(charged.get.foreach(limiter.refund))) }
       .flatTap { case (_, stored) => stored.traverse_(head => committed(roomId, head, wake = true)) }.map(_._1))
   }
 
@@ -383,7 +392,7 @@ final class ChatService(
       case (_, Some(after)) => HistoryPage.After(after)
       case _ => HistoryPage.Newest
     }
-    store.transaction { transaction =>
+    store.read { transaction =>
       val checked = caller.current(transaction.standing)
       if (transaction.readable(command.room, reader(checked, othersDirect = false)).isEmpty) throw NoSuchRoom
       check(command.before.forall(_ >= 1), "invalid before")
@@ -403,7 +412,7 @@ final class ChatService(
 
   def roster(caller: Caller, room: String): IO[Roster] = IO.defer {
     check(room.matches(Syntax.RoomId), "invalid room id")
-    clock.flatMap(now => store.transaction { transaction =>
+    clock.flatMap(now => store.read { transaction =>
       val (found, participants) = transaction.roster(room, reader(caller.current(transaction.standing), othersDirect = false)).getOrElse(throw NoSuchRoom)
       Roster(found, ordered(participants).map(view(now)))
     })
@@ -412,16 +421,17 @@ final class ChatService(
   /** The rooms of which the caller's account is a member; every room for an administrator on a browser session. Its
     * counts never include direct messages between other accounts. */
   def rooms(caller: Caller): IO[Vector[RoomSummary]] =
-    clock.flatMap(now => store.transaction(transaction =>
+    clock.flatMap(now => store.read(transaction =>
       transaction.rooms(reader(caller.current(transaction.standing), othersDirect = false), now.minusMillis(presenceWindow.toMillis), UnreadCap)))
 
-  // The live hints' reads go through the admission for work no request waits for.
+  // The live hints' reads go through the admission for work no request waits for. No client makes them again: one
+  // the store refuses for another writer is made again at once ([[StoreFailures.repeated]]).
   def members(rooms: Set[String]): IO[Map[String, Set[String]]] =
-    background.transaction(transaction => rooms.iterator.map(room => room -> transaction.participants(room).map(_.owner).toSet).toMap)
+    StoreFailures.repeated(background.read(transaction => rooms.iterator.map(room => room -> transaction.participants(room).map(_.owner).toSet).toMap))
   /** What the account may read now, with its standing read in the same transaction (the live socket's authorisation of
     * a hint): its role is the one that read gives, whatever the caller was admitted with. */
   def readableRooms(caller: Caller): IO[Map[String, Int]] =
-    background.transaction(transaction => transaction.readableRooms(reader(caller.current(transaction.standing), othersDirect = false)))
+    StoreFailures.repeated(background.read(transaction => transaction.readableRooms(reader(caller.current(transaction.standing), othersDirect = false))))
 
   /** A visible tab of the caller's person shows `room`: the person's report stands and it is seen now. Written at most
     * once per [[PresenceRefreshDivisor]]-th of the presence window while a report stands, at once after a withdrawal; a
@@ -429,7 +439,8 @@ final class ChatService(
   def shows(caller: Caller, room: String): IO[Unit] = IO.defer {
     browser(caller)
     check(room.matches(Syntax.RoomId), "invalid room id")
-    clock.flatMap { now =>
+    // No client makes a report again: a unit the store refuses for another writer is made again at once.
+    StoreFailures.repeated(clock.flatMap { now =>
       val recently = now.minusMillis(presenceWindow.toMillis / PresenceRefreshDivisor)
       store.transaction { transaction =>
         val found = transaction.person(room, caller.accountId)
@@ -438,16 +449,18 @@ final class ChatService(
         caller.current(transaction.standing)
         found.filter(_.active).flatMap(person => transaction.touch(person.id, now, recently))
       }
-    }.flatMap(_.traverse_(head => committed(room, head, wake = false)))
+    }).flatMap(_.traverse_(head => committed(room, head, wake = false)))
   }
 
   /** The last report of a live tab of the caller's person for `room` ended: one statement, no room lock. A person
-    * without a recorded report changes nothing. */
+    * without a recorded report changes nothing. The unit names no participant before `withdraw`, so the head it
+    * answers, which the listener is told, is one the room had no later than this commit and may be older than one
+    * told before (`ChatStore`, "Acknowledgements"; [[CommitListener]]). */
   def withdrawn(caller: Caller, room: String): IO[Unit] = IO.defer {
     browser(caller)
     check(room.matches(Syntax.RoomId), "invalid room id")
     // The end of a report is written whatever the session's standing: a socket whose session ended withdraws it too.
-    store.transaction(transaction => transaction.person(room, caller.accountId).flatMap(person => transaction.withdraw(person.id)))
+    StoreFailures.repeated(store.transaction(transaction => transaction.person(room, caller.accountId).flatMap(person => transaction.withdraw(person.id))))
       .flatMap(_.traverse_(head => committed(room, head, wake = false)))
   }
 
@@ -486,22 +499,41 @@ final class ChatService(
       .map(_._1))
   }
 
-  /** One retention pass through the background admission: each room in a transaction of its own, under the room's
-    * lock. Active participants not seen within the room's retention are marked as left; then messages older than the
-    * retention and participants that left before it are deleted. */
-  def sweep: IO[Expired] = clock.flatMap { now =>
-    IO(limiter.prune(now)) *> background.transaction(_.roomIds).flatMap(_.traverse { id =>
-      background.transaction { transaction =>
-        transaction.lockRoom(id).fold((Expired.none, Option.empty[Room])) { room =>
-          val cutoff = now.minus(Duration.ofDays(room.retentionDays.toLong))
-          val absent = transaction.absent(room.id, cutoff, now)
-          (transaction.expire(room.id, cutoff).copy(absent = absent), Some(room))
-        }
-      }.flatTap {
-        case (expired, Some(room)) if expired.changed => committed(room.id, room.lastSeq, wake = expired.absent > 0)
-        case _ => IO.unit
-      }.map(_._1)
-    }).map(_.foldLeft(Expired.none)(_ + _))
+  /** One retention pass through the background admission: each room in units of work of its own, under the room's
+    * exclusion. Active participants not seen within the room's retention are marked as left; then messages older than
+    * the retention and participants that left before it are deleted, in as many units as the store needs
+    * ([[blabber.storage.ChatTransaction.expire]]). A unit the store refuses for another writer, the read of the room
+    * ids too, is made again at once ([[StoreFailures.repeated]]); a room whose unit the store still refuses, or refuses
+    * as too long or too large, is left to the next pass, and the pass goes on with the next room. Any other failure of
+    * the store ends the pass. */
+  def sweepRooms: IO[Swept] = clock.flatMap { now =>
+    IO(limiter.prune(now)) *> StoreFailures.repeated(background.read(_.roomIds)).flatMap(_.traverse(sweepRoom(_, now)))
+      .map(rooms => Swept(rooms.map(_.expired).foldLeft(Expired.none)(_ + _), rooms.flatMap(_.left)))
+  }
+  /** What a pass deleted and marked. */
+  def sweep: IO[Expired] = sweepRooms.map(_.expired)
+
+  private def sweepRoom(id: String, now: Instant): IO[Swept] = {
+    // One unit: the absences, then what the store deletes of the room in one unit, and whether more is left.
+    val part: IO[(Expired, Boolean)] = StoreFailures.repeated(background.transaction { transaction =>
+      transaction.lockRoom(id).fold((Expired.none, Option.empty[Room], false)) { room =>
+        val cutoff = now.minus(Duration.ofDays(room.retentionDays.toLong))
+        val absent = transaction.absent(room.id, cutoff, now)
+        val deleted = transaction.expire(room.id, cutoff)
+        (Expired(deleted.messages, deleted.participants, absent), Some(room), deleted.more)
+      }
+    }).flatTap {
+      case (expired, Some(room), _) if expired.changed => committed(room.id, room.lastSeq, wake = expired.absent > 0)
+      case _ => IO.unit
+    }.map((expired, _, more) => (expired, more))
+    def parts(done: Expired): IO[Swept] = part.attempt.flatMap {
+      // A part that deleted nothing ends the room's pass, whatever the store says is left: the next pass goes on.
+      case Right((expired, more)) if more && (expired.messages > 0 || expired.participants > 0) => parts(done + expired)
+      case Right((expired, _)) => IO.pure(Swept(done + expired, Vector.empty))
+      case Left(error: ponygirls.storage.StorageFailure) if StoreFailures.nothingExists(error) => IO.pure(Swept(done, Vector(id -> error.failureClass)))
+      case Left(error) => IO.raiseError(error)
+    }
+    parts(Expired.none)
   }
 }
 
