@@ -24,8 +24,8 @@ until step 3.
   (all six; Log, 01:34 UTC), without landing.
   None of it is landed: the last landing run (on `5e90aa4d`) ended with case 6 of the restart acceptance INVALID
   for a reason outside the tree, and the owner has been asked how to proceed (Q264).
-- Running when this was written: S2-E2 (`agent/clickhouse-runtime-answers`), S2-R (`agent/retrieval-clickhouse`)
-  and S2-A (`agent/accounts-clickhouse`), each with a review gate. F7 is merged. To integrate a
+- Running when this was written: S2-R (`agent/retrieval-clickhouse`) and S2-A (`agent/accounts-clickhouse`),
+  each with a review gate. F7 and S2-E2 are merged. To integrate a
   slice: read its report and its review, apply or schedule every advisory, `git merge --no-ff`, add a Log line.
 - Open decisions: Q263 (may one case's log comparison leave out `waitingSeconds`), Q264 (the INVALID case 6).
 - To land: `.local/storage-ports/land-storage-ports-2.sh WORKTREE SHORT_HEAD NEW_OUTDIR` on a clean detached
@@ -358,6 +358,16 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   verification: the id's echo under `send_progress_in_http_headers = 1` shown by a case, and one case's
   wall-clock comparison made exact. Still believed: an intermediary that copies the request's query id; a
   profile's `filter`, which a request cannot replace.
+- 2026-12-01 02:50 UTC: S2-E2's follow-up merged at `66104c76` (tests and documents only): the query id is
+  echoed under `send_progress_in_http_headers = 1` and `http_wait_end_of_query = 1` (two `ProfileSuite` cases;
+  experiment 20 compares the id in every framing: 106 of 106 acknowledged answers, 12 of 12 refusals); three
+  real-time upper bounds removed from the engine's suites. Check in the sandbox: 12 suites, 160 cases.
+- 2026-12-01 02:45 UTC: S2-R reports its first run of the seven retrieval contract suites on ClickHouse: 65 of 67
+  cases pass, no assertion fails; two cases exceed munit's default 30 s per test (805 engine units in one; 475
+  fsynced inserts in the other). Decision Q265; the slice goes on with a declared bound for the ClickHouse legs
+  as a deviation that the owner decides. A seam between the two adapters is fixed: the retrieval adapter takes
+  `PreferenceRows` (where the account adapter's preference rows are in `control` and two ClickHouse expressions
+  for choice and epoch); the account adapter keeps those in typed columns and publishes them; S2-H wires the two.
 
 ## Owner decisions
 
@@ -376,6 +386,8 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   product code).
 - Q261: go on with the ClickHouse design on one self-hosted node; adopt the port changes; Haystack first.
 - Q262: keep `claimHead` as built: no savepoint on an owner's first probe.
+- Pending: Q265 (may the ClickHouse legs of the retrieval contracts declare a per-test bound above munit's 30 s
+  default; options: a tmpfs for the test server, fewer units in two cases, or not running them there).
 - Pending: Q263 (may `normalized` leave out the number after `waitingSeconds=`), Q264 (how to handle the
   INVALID case 6 of the restart acceptance: correct the harness's port choice first, or run again as it is).
   No landing run is started before Q264 is answered.

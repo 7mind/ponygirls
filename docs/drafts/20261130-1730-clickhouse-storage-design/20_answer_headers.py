@@ -6,12 +6,14 @@ The engine of shared/clickhouse-runtime took "a 200 with an empty body" for the 
 that answers a commit so without passing it on leaves the slot's token unused on the server, and the writer, which finds
 the slot empty, commits in the next one from the same head (third review of the engine, ADV-1).
 
-Every statement kind the engine sends, framed as it frames them, under: the settings it sent at 9829b1f7; a `query_id`
-of the client's; `send_progress_in_http_headers` off and on; `wait_end_of_query` off (which the engine never sends); and,
-for an adapter's statement, `readonly = 2`. Then the same on one kept connection, as the JDK client holds one.
+Every statement kind the engine sends, framed as it frames them: once without a `query_id`, with the settings the
+engine sent at 9829b1f7; and five times under a `query_id` of the client's, a fresh one for every statement, which is
+compared with the answer's: with those settings alone; with `send_progress_in_http_headers` off and on; and with
+`wait_end_of_query` off (which the engine never sends), with progress headers off and on. An adapter's statement runs
+under `readonly = 2` in each. Then four statements on one kept connection, as the JDK client holds one.
 
-Expected: `X-ClickHouse-Query-Id` on every 200 without an exception code and on every refusal by a constraint, and equal
-to the id the client sent.
+Expected: `X-ClickHouse-Query-Id` on every 200 without an exception code and on every refusal by a constraint; and,
+wherever the client sent an id, that id.
 Like experiment 19 it takes its server from the fixture of the implementation:
   python3 nix/tests/with-owned-clickhouse.py python3 docs/drafts/20261130-1730-clickhouse-storage-design/20_answer_headers.py [--raw]
 `--raw` prints the head of every answer as it came.
@@ -29,10 +31,14 @@ CANDIDATES = {'X-ClickHouse-Query-Id': 'Q', 'X-ClickHouse-Summary': 'S', 'X-Clic
 ASKED = 'asked-' + uuid.uuid4().hex
 
 
-def sequence(database, variant):
-    """Every statement kind of the engine, in an order in which each meets the state it is named for: (kind, answer)."""
+def sequence(database, variant, sends_id):
+    """Every statement kind of the engine, in an order in which each meets the state it is named for: (kind, answer), the
+    answer with the query id its statement was sent under (`asked`; None when the variant sends none)."""
     def go(text, settings=(), **more):
-        return ch.run(database, text, settings, base=variant(ch.common(database)), **more)
+        asked = 'asked-' + uuid.uuid4().hex if sends_id else None
+        answer = ch.run(database, text, settings, base=variant(ch.common(database)) + ([('query_id', asked)] if asked else []), **more)
+        answer.asked = asked
+        return answer
     yield 'DDL: CREATE TABLE incarnation, absent', go(ch.INCARNATION)
     yield 'DDL: CREATE TABLE incarnation, present', go(ch.INCARNATION)
     yield 'DDL: CREATE TABLE control, absent', go(ch.control(database))
@@ -113,22 +119,23 @@ def add(*pairs): return lambda base: list(base) + list(pairs)
 
 
 PROGRESS = [('send_progress_in_http_headers', '1'), ('http_headers_progress_interval_ms', '1')]
+# (label, what travels with every statement, whether each statement is sent under a query id of the client's)
 VARIANTS = [
-    ('as sent at 9829b1f7', lambda base: base),
-    ('with query_id', add(('query_id', ASKED))),
-    ('progress headers off', add(('send_progress_in_http_headers', '0'))),
-    ('progress headers on', add(*PROGRESS)),
-    ('wait_end_of_query = 0', replace('wait_end_of_query', '0')),
-    ('wait_end_of_query = 0, progress headers on', lambda base: replace('wait_end_of_query', '0')(base) + PROGRESS),
+    ('no query_id, as sent at 9829b1f7', lambda base: base, False),
+    ('query_id', lambda base: base, True),
+    ('query_id, progress headers off', add(('send_progress_in_http_headers', '0')), True),
+    ('query_id, progress headers on', add(*PROGRESS), True),
+    ('query_id, wait_end_of_query = 0', replace('wait_end_of_query', '0'), True),
+    ('query_id, wait_end_of_query = 0, progress headers on', lambda base: replace('wait_end_of_query', '0')(base) + PROGRESS, True),
 ]
 
 server = json.loads(ch.run('default', 'SELECT version() AS version FORMAT JSONEachRow').text())
 print(f"ClickHouse {server['version']}")
 table, kinds = {}, []
-for label, variant in VARIANTS:
+for label, variant, sends_id in VARIANTS:
     database = ch.fresh_database()
     try:
-        for kind, answer in sequence(database, variant):
+        for kind, answer in sequence(database, variant, sends_id):
             if kind not in kinds: kinds.append(kind)
             table[(kind, label)] = answer
             if RAW: print(f'=== [{label}] {kind}\n{answer.raw_head}\n--- body ({len(answer.body)} bytes{", cut" if answer.cut else ""}): {answer.text()[:200]!r}')
@@ -152,16 +159,24 @@ finally:
     ch.drop_database(database)
 
 print()
-print('Q X-ClickHouse-Query-Id (q: not the id the client sent, in the column "with query_id"), S X-ClickHouse-Summary, D X-ClickHouse-Server-Display-Name,')
-print('F X-ClickHouse-Format, T X-ClickHouse-Timezone; after the status, the exception code if the answer carries one.')
+print('Q X-ClickHouse-Query-Id naming the id the statement was sent under; q X-ClickHouse-Query-Id naming another id (in the first column: the')
+print("server's own, no id was sent); S X-ClickHouse-Summary, D X-ClickHouse-Server-Display-Name, F X-ClickHouse-Format, T X-ClickHouse-Timezone;")
+print('after the status, the exception code if the answer carries one.')
 print()
-print('| Statement | ' + ' | '.join(label for label, _ in VARIANTS) + ' |')
+print('| Statement | ' + ' | '.join(label for label, _, _ in VARIANTS) + ' |')
 print('|---|' + '---|' * len(VARIANTS))
+
+
+def named(answer):
+    """True when the answer names the query id its statement was sent under."""
+    return answer.asked is not None and answer.header('X-ClickHouse-Query-Id') == answer.asked
+
+
 for kind in kinds:
     cells = []
-    for label, _ in VARIANTS:
+    for label, _, _ in VARIANTS:
         answer = table[(kind, label)]
-        marks = [('q' if name == 'X-ClickHouse-Query-Id' and label == 'with query_id' and answer.header(name) != ASKED else mark) for name, mark in CANDIDATES.items() if answer.header(name) is not None]
+        marks = [('q' if name == 'X-ClickHouse-Query-Id' and not named(answer) else mark) for name, mark in CANDIDATES.items() if answer.header(name) is not None]
         cells.append(f'{answer.told()} {"".join(marks)}{" (body cut)" if answer.cut else ""}')
     print(f'| {kind} | ' + ' | '.join(cells) + ' |')
 print()
@@ -170,17 +185,23 @@ for name in CANDIDATES:
     missing = sorted({kind for (kind, _), answer in acknowledged if answer.header(name) is None})
     print(f'{name}: on {sum(1 for _, answer in acknowledged if answer.header(name) is not None)} of {len(acknowledged)} answers with status 200 and no exception code' +
           (f'; not on {len(missing)} statement kinds (every INSERT and DDL)' if missing else ''))
-echoing = [kind for kind in kinds if table[(kind, 'with query_id')].header('X-ClickHouse-Query-Id') == ASKED]
-silent = [kind for kind in kinds if kind not in echoing]
 refusals = [kind for kind in kinds if kind.startswith('refused')]
-print(f'the query id the client sent is named in the answer to {len(echoing)} of {len(kinds)} statement kinds; not for: {silent}')
-print(f'on one kept connection: {[answer.told() for answer in on_one]}, each naming its own id: {[answer.header("X-ClickHouse-Query-Id") for answer in on_one] == asked}')
-print('refusals with progress headers on arrive under status: ' + ', '.join(f"{kind} {table[(kind, 'progress headers on')].told()}" for kind in refusals))
-
-ok = (all(answer.header('X-ClickHouse-Query-Id') is not None for _, answer in acknowledged)
-      and all(table[(kind, 'with query_id')].header('X-ClickHouse-Query-Id') == ASKED for kind in kinds if table[(kind, 'with query_id')].acknowledged() or kind in refusals)
-      and all(table[(kind, label)].exception() == '469' and table[(kind, label)].header('X-ClickHouse-Query-Id') is not None for kind in refusals for label, _ in VARIANTS)
+print()
+print('The id the client sent, compared with the id the answer names, per framing:')
+ok = True
+for label, _, sends_id in VARIANTS:
+    if not sends_id: continue
+    answers = [(kind, table[(kind, label)]) for kind in kinds]
+    done = [answer for _, answer in answers if answer.acknowledged()]
+    refused = [answer for kind, answer in answers if kind in refusals]
+    others = [(kind, answer) for kind, answer in answers if not answer.acknowledged() and kind not in refusals]
+    unnamed = [kind for kind, answer in others if not named(answer)]
+    print(f'- {label}: the same id on {sum(map(named, done))} of {len(done)} acknowledgements and on {sum(map(named, refused))} of {len(refused)} refusals '
+          f'(arriving as {", ".join(sorted({answer.told() for answer in refused}))}); of {len(others)} other errors not on: {unnamed}')
+    ok = ok and all(map(named, done)) and all(map(named, refused)) and all(answer.exception() == '469' for answer in refused)
+print(f'- one kept connection: {[answer.told() for answer in on_one]}, each naming the id it was sent under: {[answer.header("X-ClickHouse-Query-Id") for answer in on_one] == asked}')
+ok = (ok and all(answer.header('X-ClickHouse-Query-Id') is not None for _, answer in acknowledged)
       and [answer.header('X-ClickHouse-Query-Id') for answer in on_one] == asked and all(answer.acknowledged() for answer in on_one))
 print()
-print('RESULT: ' + ('as expected: every acknowledgement and every refusal names the query id, and it is the id the client sent' if ok else 'NOT as expected'))
+print('RESULT: ' + ('as expected: every acknowledgement and every refusal names a query id, and wherever the client sent one, that one' if ok else 'NOT as expected'))
 sys.exit(0 if ok else 1)

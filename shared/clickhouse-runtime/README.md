@@ -173,7 +173,7 @@ Readings of the text where it leaves a choice, each the more cautious one:
 | `async_insert = 0` | every statement | the default is 1 in this version [2.1] |
 | `wait_end_of_query = 1` | every statement | the status then tells of an error late in a statement [2.8]; observed here: 500 with the exception code, and without it 200 with a broken body |
 | `max_execution_time` (20 s) | every statement | a statement the client gave up is not stopped by that [2.8] |
-| `query_id`, a fresh one | every statement | an answer counts as the server's only if it names the statement's query id in `X-ClickHouse-Query-Id`. ClickHouse names the id the client sent on every 200 and on every refusal by a constraint: every statement kind the engine sends, with `send_progress_in_http_headers` off and on, under `readonly = 2`, on a kept connection [E20]. A proxy's own 200, and the answer to another statement, do not |
+| `query_id`, a fresh one | every statement | an answer counts as the server's only if it names the statement's query id in `X-ClickHouse-Query-Id`. Measured [E20]: each sent under an id of its own, the engine's 26 kinds of statement (`CREATE TABLE`, `INSERT`, `SELECT`, an adapter's under `readonly = 2`) and its three refusals by a constraint were answered under that id in each of five framings: as the engine sends them; with `send_progress_in_http_headers` off and on; with `wait_end_of_query` off, progress headers off and on. So were four statements on one kept connection. A refusal arrives as 500 with code 469, and as 200 with the code in a header when progress headers are on. A proxy's own 200, and the answer to another statement, name no such id |
 | `timeout_overflow_mode`, `read_overflow_mode`, `result_overflow_mode`, `group_by_overflow_mode`, `sort_overflow_mode`, `set_overflow_mode`, `join_overflow_mode`, `transfer_overflow_mode`, `distinct_overflow_mode`, and the two `…_leaf` modes, all `throw` | every statement | with `break` (or `any`) a statement that reaches a limit answers 200 with a part of its result, or none, which would read as a smaller state; sent explicitly so that no profile of the server decides it |
 | `use_query_cache = 0`, `run_query_in_background = 0` | every statement | an answer is made for this statement, after it ran: with the first a slot was read as it had been read before a block landed in it; with the second an `INSERT` was answered 200 before it was written, and a refused one 200 as well [E21] |
 | `format`, `input_format`, `output_format`, `compression` (all empty), `output_format_json_array_of_rows = 0`, `framing_output_format = None`, `http_response_headers = {}` | every statement | the statement's own `FORMAT` clause holds, for its rows and its answer, and the answer's body and headers are the server's plain ones. Otherwise: answers the engine cannot read, or reads as "no row" (`output_format = Null`); an `INSERT` acknowledged that stored nothing (`input_format = TSVWithNames` and 15 more); a constant where the query id belongs [E21] |
@@ -212,8 +212,11 @@ Examined and not sent:
 - `filter`: a wrapping `WHERE` over every `SELECT`. No parameter of a request replaces a profile's (the server joins
   them by AND, and an empty one is refused); only a `SETTINGS` clause inside the statement does, which the engine does
   not write into an adapter's text. See "What remains".
-- `send_progress_in_http_headers`: with it set the server sends a refusal under status 200 with the exception code in
-  its headers, which the client reads as the refusal it is [E20].
+- `send_progress_in_http_headers`, and `http_wait_end_of_query`, the server's own switch for the `wait_end_of_query`
+  the engine sends: they change how an answer is sent, not what it says. With progress headers the server sends a
+  refusal under status 200 with the exception code in a header, which the client reads as the refusal it is, and it
+  names the statement's query id as without them [E20]. `ProfileSuite` runs a commit, reads with and without rows and a
+  refused unit under each in a session.
 
 Not examined: 79 free-text settings without a chosen value (the experiment lists them: schemas, delimiters and names of
 other formats and engines), every pair of settings but those named above (the scan sets one at a time; the query cache
@@ -263,7 +266,9 @@ Facts about ClickHouse 26.10.4.207 that the code depends on and the design does 
   design, `20_answer_headers.py`: of its own headers ClickHouse sends `X-ClickHouse-Query-Id`, `X-ClickHouse-Summary`,
   `X-ClickHouse-Server-Display-Name` and `X-ClickHouse-Timezone` on every 200, `X-ClickHouse-Format` on a `SELECT`
   only; the query id is the one the client sent, so it also ties an answer to its statement). A 200 that does not is
-  `Answer.Unreadable` whatever its body, and a refusal that does not is a failure: a commit so answered stays in doubt
+  `Answer.Unreadable` whatever its body, and a refusal that does not is a failure (a refusal is believed as finally
+  as a 200, and an intermediary can forge or misdirect one as well: a unit refused by an answer that was not the
+  server's would be told absent while its block may land): a commit so answered stays in doubt
   and its block is sent again under the same token; a read so answered fails its unit, also a read of data (`get`,
   `range`, `staged`, `select`), where a 200 without a row used to read as "nothing found". Before this a proxy that
   answered one commit `INSERT` with an empty 200, without passing it on, made the writer take the slot for used up and
@@ -324,15 +329,17 @@ server, in a database of their own per case, and fail without the fixture's envi
 runs `nix/tests/with-owned-clickhouse-test.py`, the test of the fixture's own interlock (the native server's process
 group is signalled only while its leader is unreaped).
 
-`FaultSuite` forces each fault through a proxy between the engine and the server (an answer dropped after the
-statement ran, a request lost, a request held inside the server without its last bytes, a request paused until the
-test releases it, the server's answer with another body, an answer replaced by a 200 that is not the server's, a 200
-of the proxy's own for a statement it did not pass on) and through the control command. `ProfileSuite` sets, in a
-session of the server, each setting the engine sends with every statement to another value, and the settings of
-deduplication and of block formation, and runs the engine's units through that session: they read and write as
-without it. `run_query_in_background` is not among them (no session can set it; experiment 21 sets it in a user's
-profile). `RandomisedSuite` is experiment 11 of the design: two writers that share only the table, a reader, five
-kills; bounded by counts of committed units and of kills.
+`FaultSuite` forces each fault through a proxy between the engine and the server (an answer dropped after the statement
+ran, a request lost, a request held inside the server without its last bytes, a request paused until the test releases
+it, the server's answer with another body, an answer replaced by a 200 that is not the server's, a 200 of the proxy's
+own for a statement it did not pass on) and through the control command. `ProfileSuite` sets, in a session of the
+server, each setting the engine sends with every statement to another value, and the settings of deduplication and of
+block formation, and runs the engine's units through that session: they read and write as without it. It also runs a
+commit, reads with and without rows and a refused unit under the two settings of how an answer is sent that the engine
+leaves to the profile (progress headers, `http_wait_end_of_query`): each answer is read as the server's.
+`run_query_in_background` is not among them (no session can set it; experiment 21 sets it in a user's profile).
+`RandomisedSuite` is experiment 11 of the design: two writers that share only the table, a reader, five kills; bounded
+by counts of committed units and of kills.
 
 The runner keeps the log of every local run, failed ones too, under `shared/clickhouse-runtime/target/validation-runs/`.
 One failed run there is of a case's first arrangement and not of the engine: `20261130T212256Z.okPHuu`, `FaultSuite`
