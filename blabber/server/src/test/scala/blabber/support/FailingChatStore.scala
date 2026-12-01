@@ -2,7 +2,7 @@ package blabber.support
 
 import blabber.storage.*
 import cats.effect.IO
-import java.time.{Duration, Instant}
+import java.time.Instant
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
@@ -58,24 +58,30 @@ object FailingChatStore {
   val nothingExists: Vector[StorageFailure] = classified.filter(_.failureClass != StorageFailureClass.OutcomeUnknown)
 }
 
-/** A chat store that deletes what retention names in parts, as a store may that bounds what one unit of work changes
-  * ([[ChatTransaction.expire]]): one call of `expire` deletes what is older than a cutoff `step` further than the
-  * call before it reached, never beyond the cutoff it was given, and answers `more` until it has reached that. The
-  * first call for a room starts `parts` steps before its cutoff. `calls`: how many calls of `expire` it has answered.
-  * Tests only. */
-final class PartialExpiryStore(inner: ChatStore, step: Duration, parts: Int) extends ChatStore {
-  private val reached = new AtomicReference(Map.empty[String, Instant])
+/** A chat store that deletes what retention names one row a call, as a store may that bounds what one unit of work
+  * changes ([[ChatTransaction.expire]]): a call deletes the row that is due first, a message by the time it was created
+  * or a participant by the time it left (rows of one instant go together), and answers `more` exactly while something
+  * the call names is left. So an answer with `more` has deleted something, as the port requires. `calls`: how many
+  * calls of `expire` it has answered. It reads at most [[RowByRowExpiryStore.Rows]] messages of a room. Tests only. */
+final class RowByRowExpiryStore(inner: ChatStore) extends ChatStore {
   val calls = new AtomicInteger(0)
   def transaction[A](work: ChatTransaction => A): IO[A] = inner.transaction(transaction => work(new ForwardingTransaction(transaction) {
     override def expire(room: String, cutoff: Instant): ExpiredPart = {
       calls.incrementAndGet()
-      val from = reached.get.getOrElse(room, cutoff.minus(step.multipliedBy(parts.toLong)))
-      val until = if (from.plus(step).isBefore(cutoff)) from.plus(step) else cutoff
-      val part = super.expire(room, until)
-      // Kept only by a unit that takes effect: a case that fails the unit does not use this store.
-      reached.updateAndGet(_.updated(room, until))
-      part.copy(more = part.more || until.isBefore(cutoff))
+      val messages = super.history(room, RowByRowExpiryStore.Everything, HistoryPage.After(0), RowByRowExpiryStore.Rows).fold(Vector.empty[Instant])(_.messages.map(_.createdAt))
+      val due = (messages ++ super.participants(room).flatMap(_.leftAt)).filter(_.isBefore(cutoff)).sorted
+      due.headOption.fold(super.expire(room, cutoff)) { first =>
+        // Everything of the first instant, and nothing later: the store's own cutoff is exclusive.
+        val until = if (first.plusMillis(1).isBefore(cutoff)) first.plusMillis(1) else cutoff
+        val part = super.expire(room, until)
+        part.copy(more = part.more || due.exists(at => !at.isBefore(until)))
+      }
     }
   }))
   def read[A](work: ChatReads => A): IO[A] = inner.read(work)
+}
+object RowByRowExpiryStore {
+  /** How many messages of a room one call looks at: more than a case stores. */
+  val Rows = 1000
+  private val Everything = blabber.domain.Reader("retention", anyRoom = true, othersDirect = true)
 }

@@ -126,21 +126,42 @@ abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
     _ = assertEquals(gone, (None, None))
   } yield () }
 
-  check("expire answers what it deleted; an answer without more leaves nothing that it names, and what it does not name stays") { store =>
+  /** Retention of one room through `store`: three messages and a participant that are due, a message and a participant
+    * that are not. `expire` is called in units of work of its own until it answers that nothing more is left: a store
+    * may delete all of it in one call or a part in each. */
+  private def expires(store: ChatStore): IO[Unit] = {
     val cutoff = Start.plusSeconds(100)
+    val Due = 4
+    def call: IO[ExpiredPart] = store.transaction { t => t.lockRoom(MainRoom); t.expire(MainRoom, cutoff) }
+    def all(done: Vector[ExpiredPart]): IO[Vector[ExpiredPart]] = call.flatMap { part =>
+      val answers = done :+ part
+      val deleted = answers.map(a => a.messages + a.participants).sum
+      // An answer never counts more than there was, so the calls end; one that says more has deleted something.
+      assert(deleted <= Due, s"answers that count more than was due: $answers")
+      if (!part.more) IO.pure(answers)
+      else { assert(part.messages + part.participants > 0, s"an answer with more that deleted nothing: $answers"); all(answers) }
+    }
     for {
       alice <- agent(store, MainRoom, "alice", "pi:a1", "api")
       bob <- agent(store, MainRoom, "bob", "pi:b1", "reviewer")
       _ <- (1 to 3).toList.traverse_(n => store.transaction(append(_, MainRoom, alice, s"harbour old $n", Start.plusSeconds(n.toLong))))
       _ <- store.transaction(append(_, MainRoom, alice, "harbour young", cutoff))
       _ <- store.transaction(_.leave(bob.id, Start.plusSeconds(50)))
-      part <- store.transaction { t => t.lockRoom(MainRoom); t.expire(MainRoom, cutoff) }
-      _ = assertEquals(part, ExpiredPart(3, 1, more = false))
+      answers <- all(Vector.empty)
+      _ = assertEquals((answers.map(_.messages).sum, answers.map(_.participants).sum), (3, 1), answers.toString)
       left <- state(store, MainRoom, "harbour")
       _ = assertEquals(left, (Some(4), Vector(("alice/api", 0, true)), Vector("harbour young"), 1L))
-      again <- store.transaction { t => t.lockRoom(MainRoom); t.expire(MainRoom, cutoff) }
+      again <- call
       _ = assertEquals(again, ExpiredPart(0, 0, more = false))
     } yield ()
+  }
+
+  check("expire, called until it answers that nothing more is left, deletes what it names and nothing else; its answers count what was deleted, and one that says more has deleted something")(expires)
+
+  check("a store that deletes one row a call keeps the same: it is asked once for each row, and each answer but the last says more") { plain =>
+    val store = new RowByRowExpiryStore(plain)
+    // Three messages and a participant, then the call that finds nothing.
+    expires(store).map(_ => assertEquals(store.calls.get, 5))
   }
 
   check("a unit that the store refused for another writer, as too long or as too large leaves nothing: no room, participant, message, row of the index or acknowledgement") { plain =>
