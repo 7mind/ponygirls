@@ -70,7 +70,7 @@ abstract class HttpAuthenticationCountContract(adapter:StorageAdapter) extends C
       decisions<-IO(new AtomicInteger)
       storage=store.open(ServerUnderTest.Policy,None,IndexingPolicy.defaults)
       _<-storage.migrate(TestSupport.Activity)
-      accounts=new AccountService(storage.accounts,()=>{decisions.incrementAndGet();auth},imperative)
+      accounts=new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts),()=>{decisions.incrementAndGet();auth},imperative)
       _<-accounts.install(auth)
       signed<-signIn(accounts,"alice",AlicePassword,None)
       _<-storage.initializeProjection
