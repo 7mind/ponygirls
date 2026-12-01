@@ -23,8 +23,9 @@ import java.time.Clock
   *  - Commit. Nothing follows the commit of a transaction, so `afterCommit` is never true: the failure "committed, but
   *    the connection was not released" cannot occur. No unit fails by the store itself: none is too long or too large,
   *    none meets another writer, and no outcome is unknown. There is no schema to initialize and no schema version.
-  *  - Password-hash cost is the same, not lower: a declared sign-in is verified by the account logic with PBKDF2 at its
-  *    full cost, whatever the store, and imperative accounts use the hasher their caller passes.
+  *  - Password-hash cost is the same, not lower: a declared sign-in is verified with PBKDF2 at its full cost, whatever
+  *    the store, and imperative accounts by the hasher their caller gives `PasswordDerivations`. As on every store,
+  *    nothing is derived while a unit of work is open: the units take `Derived`.
   *  - Installation. `SharedAccountStorage.checked` has no counterpart: a service's own rule on its declared ids runs in
   *    one transaction of this storage with `AccountStore.installDeclared` (`DeclaredInstallation.Own`).
   *  - Order, text and time, as the rows' own Scaladoc lists them: ids compared by code unit, strings and instants kept

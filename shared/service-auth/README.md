@@ -17,8 +17,10 @@ are not copied into the directory table. Never invoke a second database
 transaction from inside an existing callback.
 
 Use `AccountSql.loginReplacing` when password login replaces an existing cookie.
-It acquires the target and prior owners in sorted order, matching reconciliation,
-then creates the new session and revokes only the valid presented old session.
+Its password is verified before the transaction, never on the connection
+("Password derivations outside units of work"). It acquires the target and prior
+owners in sorted order, matching reconciliation, then creates the new session and
+revokes only the valid presented old session.
 Wrong credentials leave the old session intact. Its returned prior credential
 lets the service invalidate derived grants in the same transaction.
 
@@ -48,12 +50,69 @@ contract suite that runs on all three ("Verification").
 | `AccountRepository`, `ImperativeUserRepository` (`private[auth]`) | The rows beneath the module's own logic (`Accounts`, `ImperativeAccounts`), in the caller's transaction, with the keys that are unique and the refusals that are faults; `lockDirectory` and `lockOwner` exclude as `lockOwners` does, by their effect; a backend implements them inside the package (`ponygirls.auth.clickhouse` does, in a module of its own) |
 
 `PasswordHasher` and `DeclarativeLogin` are ports too, of a derivation's cost and of the service's declared login, not of
-storage. The windows and the gate (`AttemptLimiter`, `CredentialGate`) live in the process on every backend.
+storage. The windows and the gate (`AttemptLimiter`, `CredentialGate`) live in the process on every backend, and so do
+the derivations (`PasswordDerivations`), which no unit of work makes.
+
+### Password derivations outside units of work (owner decision Q266)
+
+No password is verified or hashed while a unit of work of the account storage is open, on any store. A derivation is
+PBKDF2, about 140 ms; inside a unit it held one connection and the owner's lock on PostgreSQL, and on ClickHouse, whose
+writing units run one at a time, every other write of the service, for every attempt of an unauthenticated client.
+
+- **The ports have no hasher.** `AccountStore.loginReplacing(users, login, password, derived, previous)`,
+  `AccountStore.imperative(settings, declared, directory, derived, clock, record)`,
+  `ImperativeTransactions.run(derived)(work)`, `IndexingAccountTransactions.run(derived)(work)` and the PostgreSQL
+  building blocks (`AccountSql.login`, `loginReplacing`, `ImperativeAccountSql.accounts`) take `Derived`: the results of
+  the derivations made before the unit began. `Derived` cannot be made outside the module and computes nothing.
+- **Compare-and-set.** A result is keyed by what it was computed from: the password, the encoded hash it was checked
+  against (salt and rounds included; the dummy hash for an account that does not exist), the rule (`Derivation.SignIn`:
+  a declared sign-in, always PBKDF2; `Derivation.Check`: the service's hasher; `Derivation.Hash`: a new password) and
+  whether the service refuses the password as a bearer secret. The account logic names the material itself, from the
+  rows as the unit reads them, and asks `Derived`. A result for other material is not found: the question raises
+  `DerivationRequired` through the unit's work, and the unit ends without writing.
+- **The loop.** `PasswordDerivations(hasher)` runs an operation: `deriving(derived => unit)` (effects) or
+  `blocking(derived => unit)`. When a unit ends `DerivationRequired`, the derivation it named is made with no unit open
+  and the unit runs again, as a new one, with the result added. The dispatcher (`ImperativeAccountApi`) and the
+  declared sign-in of `DeclarativeAccountService` run it; a service with its own declared sign-in or its own calls of
+  the core runs it itself (Manure's `Accounts.signIn`, Chronicle's `legacyLogin` and `accountLogin`).
+- **Everything else is decided inside**, by the unit that needs no further derivation, on the rows as they are then and
+  under the store's exclusion: the lock schedules and their counters, the account's status, the second factor's step,
+  the standing of a declared user against its fingerprint, the replacement of the previous session, the lifecycle
+  record. So several wrong passwords verified at the same time are each counted or meet the lock the earlier ones
+  started; a password verified before a lock started is refused in it (the rules then name the dummy hash, which is
+  derived, and the attempt answers as an unknown name's); a sign-in verified against a hash that was replaced meanwhile
+  (a password change, a reload) is verified again, against the new one; two sign-ins with one code establish one session.
+- **Bound.** One operation is given at most `PasswordDerivations.Maximum` (4) derivations: two for a password change,
+  one for every other operation, and one more each time the material changed under it. An operation that would need a
+  fifth fails `AccountFailure("unavailable")`: `503` with `Retry-After`, nothing written.
+- **Gate and windows.** Where the credential gate brackets an operation it brackets all of it, its units and the
+  derivations between them, so it still bounds the derivations that run at once. The per-client sign-in window is
+  taken before the first unit and settled by the reply, as before.
+
+What an operation costs now. A unit that ends for want of a derivation has made the reads of its operation up to that
+point, taken the locks they take on PostgreSQL and written nothing; "units" below counts those and the one that decides.
+
+| Operation | Derivations | Units of work, before | after | Rows written |
+|---|---|---|---|---|
+| declared sign-in: right password; wrong; a login that selects nobody (dummy hash); a refused bearer secret (random secret) | 1 | 1 | 2 | the session, or nothing |
+| imperative sign-in: right or wrong password; unknown or disabled name (dummy hash) | 1 | 1 | 2 | the row (counter, step) and the session; nothing for an unknown name |
+| imperative sign-in during the password lock: without a code (dummy hash); with a code, whatever the factors | 1 | 1 | 2 | nothing; the row exactly once |
+| a sign-in whose lock started, or whose hash changed, between its derivation and its deciding unit | 2 | - | 3 | as the deciding unit finds it |
+| sign-up; redemption; recovery with an accepted code | 1 | 1 | 2 | as before |
+| recovery with a wrong code, or for an unknown or locked account | 0 | 1 | 1 | as before |
+| password change | 2 (1 when the proof fails) | 1 | 3 (2) | as before |
+| replacement of the second factor's secret; administrator flag; reset; indexing override (a proof) | 1 | 1 | 2 | as before |
+| every operation that derives nothing (tokens, sessions, reads, administration without a proof) | 0 | 1 | 1 | as before |
+
+Attempts the rules make equal in cost stay equal: within each row the derivations, the units and the writes of the row
+are the same whatever the password or the factors. The differences that existed remain (an unknown name writes nothing
+where a wrong password counts; an invalid user name is refused after its dummy derivation without a read).
+A password change that clears a failure counter writes that row in its second unit too, which is rolled back.
 
 In-memory implementations, package `ponygirls.auth`, main sources. Tests and local experiments only: nothing survives
 the process, and production wiring never names them. Each refuses what the tables refuse; its Scaladoc lists where it
 cannot equal PostgreSQL (no lock waits or races: one transaction at a time; ids ordered by code unit; text and
-instants kept as given; password-hash cost unchanged, since verification is the account logic's).
+instants kept as given; password-hash cost unchanged, since the derivations are the runtime's on every store).
 
 | Type | Implements | Use |
 |---|---|---|
@@ -332,8 +391,9 @@ and every service-level sign-in entry takes one and uses it first, once
 (`DeclarativeAccountService.login`, `ImperativeAccountApi.login`, which `imperativeLogin`
 calls; the fallback from the imperative to the declared path is the same use): a second
 use is a violated invariant, raised before anything is verified. The account core's
-`login` and the store's `loginReplacing` beneath them take none: code that holds a
-transaction's core can verify without an admission, and no route does.
+`login` and the store's `loginReplacing` beneath them take none, and verify nothing:
+they use the derivations made before their unit of work (`PasswordDerivations`,
+which takes no admission either: no route runs it outside a service-level entry).
 The account plane puts the bracket at the route's entry, after the boundary and before
 the body, in both modes, around the body read, the gate, the verification, the
 replacement of the previous session and the response; it writes `429` with
@@ -356,9 +416,9 @@ dispatcher's password work (a full gate is `503` with `Retry-After`
 
 Recorded, not built (fix 1):
 
-- The credential gate is held across the whole sign-in transaction, its wait for a
-  database connection included, in both modes (with imperative accounts on it was so
-  before). Per transaction that wait is bounded by the request admission's queue
+- The credential gate is held across the whole sign-in: its two transactions, their
+  waits for a database connection included, and the derivation between them, in both
+  modes. Per transaction that wait is bounded by the request admission's queue
   (`queueTimeoutMs`; beyond `maxConnections + maxQueued` waiting or running the
   admission refuses at once) and then by the pool's acquisition budget
   (`connectTimeoutMs`, rounded up to whole seconds); the transaction's statements by
@@ -368,7 +428,8 @@ Recorded, not built (fix 1):
   40000 ms. So with a slow database or an exhausted pool, sign-ins hold the gate's two
   places for up to about ten seconds before their transaction starts, the next sixteen
   wait, and the rest answer `503`.
-- Password derivations caused by a caller with a session run outside the gate: a
+- Password derivations caused by a caller with a session run outside the gate (and,
+  as every derivation, outside the units of work): a
   password change (`POST /profile/password`: the current password's check and the new
   hash), replacing the second factor's secret (`POST /profile/totp`: the current
   password's check), setting the administrator flag (`POST /admin/users/{username}/admin`)
@@ -490,7 +551,9 @@ unauthorized`, no `Retry-After`). The row is read under its owner's lock, as
 every sign-in's. A sign-in without a code makes one derivation (the dummy hash)
 and writes nothing, as for an unknown name; one with a code makes exactly one
 derivation and exactly one write of the account's row, whatever the factors, the
-code counter or the vault, the row written unchanged where nothing is recorded:
+code counter or the vault, the row written unchanged where nothing is recorded.
+Each of them is two units of work: the derivation is made between them, and the
+first writes nothing whatever the factors:
 
 | The request | Derivation | Written | Answer |
 |---|---|---|---|
@@ -602,7 +665,17 @@ The same contracts run a third time on an owned ClickHouse server, in the suites
 | `ImperativeAccountContract` | `ImperativeUserRepository` under the imperative core | `MemoryImperativeUsers`, `MemoryAccounts` | `PostgresImperativeUsers`, `PostgresAccounts` | `ImperativeRows`, `AccountRows` |
 | `IndexingPreferencesContract` | `IndexingPreferences` | `MemoryIndexingPreferences` | `IndexingPreferenceSql.store` | `PreferenceRows` |
 | `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` | `ClickHouseAccountStorage` |
-| `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage` | `SharedAccountStorage`, a connection for each unit of work | `ClickHouseAccountStorage`, units side by side |
+| `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes, and no call of a unit takes a password hasher (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage` | `SharedAccountStorage`, a connection for each unit of work | `ClickHouseAccountStorage`, units side by side |
+
+The derivations (Q266) are held by `AccountPlaneContract`, on the three stores. PBKDF2 itself is observed
+(`Pbkdf2Probe`: a security provider registered in front of the JDK's reports each computation) against a count of the
+units of work open on the case's store: every operation that derives makes each derivation with none open, and as many
+as its row above says. The orders are forced by holding a derivation back between its computation and its deciding
+unit (no unit is open then, so nothing of the store waits): four guesses verified together are all counted; a right
+password verified before the lock started is refused in it; a sign-in verified against a replaced hash is decided
+against the new one; one code, one session; standing that ended after the verification; the bound's `503`.
+`PasswordDerivationsSuite` holds the loop by itself. The suites that call the logic inside a unit they hold open
+(`AccountContract`, `AccountRaceSuite`, the ClickHouse suites) derive before it (`DerivedBefore`).
 
 PostgreSQL only, each for the reason its source states: `AccountRaceSuite` (one connection waits for a lock another
 holds; what the waiter then decides; no deadlock), `PostgresDeclaredRefusalSuite` (no write to the session table and no
