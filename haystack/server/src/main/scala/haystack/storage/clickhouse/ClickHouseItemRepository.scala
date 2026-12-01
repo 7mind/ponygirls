@@ -36,8 +36,8 @@ final class ClickHouseProjection(val policy: ProjectionPolicy, val index: ClickH
   *
   * '''Failures.''' A refusal of the port is a `Fault`; a stored row this code cannot read is `unavailable`. The
   * store's own failures are the engine's, passed on as they are (`ponygirls.storage.StorageFailure` of the four
-  * classes, `ClickHouseFailure`, `RuntimeFailure`): the routes answer `unit-too-long` and `unit-too-large`
-  * `413 too-large` and each of the others `503 unavailable`.
+  * classes, `ClickHouseFailure`, `RuntimeFailure`): the routes answer `unit-too-large` `413 too-large` and each of
+  * the others `503 unavailable`.
   *
   * `pageBytes`: the keys and bodies one statement of a read of all items asks for. An answer is at most twice that and
   * one more document (the server escapes a body), which must stay below the engine's answer bound. */
