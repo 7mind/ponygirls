@@ -54,8 +54,9 @@ class ProviderCoolDownStateTest extends munit.FunSuite {
 /** The lanes' cool-down of `indexing.providerBackoff` (design note 20261126-1845 §3.5, option c; owner's decision Q177) on
   * both stores, against the loopback provider stub with a cool-down given through the Worker constructor
   * (ProviderCoolDownStateTest asserts the production default). A pause is the worker's own; the store gives the claims and
-  * the holds, whose ends a case lets come by moving the store's time. `orders`: the claim orders of the leg's store. */
-abstract class ProviderCoolDownContract(adapter: StoreAdapter,orders: List[ClaimOrderSetting]) extends munit.FunSuite {
+  * the holds, whose ends a case lets come by moving the store's time. The cases of an order run once per claim order
+  * (ProviderBackoffFixtures.orders). */
+abstract class ProviderCoolDownContract(adapter: StoreAdapter) extends munit.FunSuite {
   private val annotation=IndexingStage.Annotation; private val embedding=IndexingStage.Embedding
   private def lanes(order: ClaimOrderSetting,backoff: Boolean=true)(f: ProviderCase[ContractStore] => Unit): Unit = scenario(adapter,order,continuations=false,backoff)(f)
   private val coolDown=Worker.CoolDown(1.second,2,8.seconds)
@@ -133,9 +134,8 @@ abstract class ProviderCoolDownContract(adapter: StoreAdapter,orders: List[Claim
     assertEquals(List.fill(3)(w.step(lane).unsafeRunSync()),List.fill(3)(Duration.Zero))
     assertEquals(l.log.lines.filter(_.startsWith("indexing lane")),Nil)
   }}
-  // The lanes name themselves to the archive only in their claims of the waiting order (claimInLane): a case of the legs
-  // whose store has that order.
-  if(orders.contains(ClaimOrderSetting.Waiting)) test("Cool-down: a paused lane makes no claim before its pause ends and claims again after it, while the other lanes keep claiming (waiting order, 3 lanes)") {
+  // The lanes name themselves to the archive only in their claims of the waiting order (claimInLane).
+  test("Cool-down: a paused lane makes no claim before its pause ends and claims again after it, while the other lanes keep claiming (waiting order, 3 lanes)") {
     lanes(ClaimOrderSetting.Waiting) { l =>
       val pause=4.seconds
       val claims=new ConcurrentLinkedQueue[(Int,Long,Option[UUID])]()
@@ -191,5 +191,5 @@ abstract class ProviderCoolDownContract(adapter: StoreAdapter,orders: List[Claim
     }
   }
 }
-final class ProviderCoolDownDummyTest extends ProviderCoolDownContract(MemoryAdapter,memoryOrders)
-final class ProviderCoolDownPostgresTest extends ProviderCoolDownContract(PostgresAdapter,postgresOrders)
+final class ProviderCoolDownDummyTest extends ProviderCoolDownContract(MemoryAdapter)
+final class ProviderCoolDownPostgresTest extends ProviderCoolDownContract(PostgresAdapter)

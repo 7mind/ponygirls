@@ -4,24 +4,30 @@ import chronicle.api.*
 import java.time.{Clock,Instant,ZoneOffset}
 import java.time.temporal.ChronoUnit
 import java.util.UUID
-import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
+import ponygirls.auth.{IndexingPreferenceSql,IndexingService}
 
-/** Activity's claim-order view (claim-order spec §7, design note §6, B6) on the full schema: why a job is not running, its
+/** Activity's claim-order view (claim-order spec §7, design note §6, B6) over a real archive: why a job is not running, its
   * waiting age and class, the per-class counts of the owner's own jobs, and "N ahead" — the only value that reads other
   * owners' jobs, as a count. Every order comes from stored fixture values; the read is evaluated at a fixed observation
-  * instant, so leases and back-offs are stored relative to it. */
-final class ActivityClaimOrderTest extends munit.FunSuite {
-  private val now=Instant.now().truncatedTo(ChronoUnit.SECONDS)
-  private def minutes(n: Long): Instant = now.plusSeconds(n*60)
-  private final case class Fixture(config: Config,db: Database,archive: PostgresArchive)
-  private final case class Row(owner: String,session: UUID,job: UUID,title: String,identity: SourceIdentity)
-  private def withFixture(run: Fixture => Unit): Unit = OwnerProfilePostgres.withDatabase { (config,db,archive,_) =>
-    val owners=List("a","b","c")
-    def store(c: java.sql.Connection) = IndexingPreferenceSql.store(c,IndexingService.Chronicle,config.indexingPolicy)
-    val before=db.transaction(c => owners.map(o => o -> store(c).get(o)))
-    try run(Fixture(config,db,archive))
-    finally db.transaction { c => before.foreach { (o,p) => val s=store(c); s.setChoice(o,p.choice); s.setOverride(o,p.overrideChoice) } }
+  * instant, so leases and back-offs are stored relative to it.
+  *
+  * On both stores (slice F7): a case ingests through the archive's port, sets job rows, the owners' indexing choices and
+  * a user's enabled flag through the store's hooks (QueueHooks.plant and chooseIndexing, ContractStore.disable), reads
+  * through the store's Activity index (ActivityHooks: PostgresActivity with the statements of ActivityQueueSql on
+  * PostgreSQL, MemoryActivity with ClaimRule over the queue of the in-memory archive) and, where it shows that the
+  * advertised order is the claim's, claims through the archive's port. */
+abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.FunSuite {
+  /** A case's store with its observation instant: the store's clock when the case began, in whole seconds (PostgreSQL's is
+    * the database's; an in-memory store's stands at its start). Every read of `activity` is judged at it, whatever the
+    * store's clock says by then; the real claims some cases make are judged by the store's clock, at it or shortly after. */
+  private final case class Fixture(store: ContractStore,now: Instant) {
+    def archive: SessionArchive = store.archive
+    def minutes(n: Long): Instant = now.plusSeconds(n*60)
   }
+  /** One empty store for one case, under the default configuration. */
+  protected def withStore(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
+  private def withFixture(run: Fixture => Unit): Unit = withStore(store => run(Fixture(store,store.now.truncatedTo(ChronoUnit.SECONDS))))
+  private final case class Row(owner: String,session: UUID,job: UUID,title: String,identity: SourceIdentity)
   private def source(f: Fixture,owner: String,title: String): Row = {
     val base=Fixtures.snapshot()
     val receipt=f.archive.ingest(owner,base.copy(metadata=base.metadata.copy(title=title)))
@@ -38,23 +44,17 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
     assertEquals(receipt.revision,2)
     row.copy(job=receipt.jobId)
   }
-  private def epoch(f: Fixture,owner: String): Long = f.db.transaction(c => ChronicleIndexing.read(c,f.db.indexingDefaultEnabled,owner).epoch)
+  private def epoch(f: Fixture,owner: String): Long = f.store.queue.owners(owner).indexingEpoch
   /** Stores a job row exactly: state, lease, attempts, waiting age, class, window count and its indexing epoch (the owner's
     * current one, unless `invalidated`). */
   private def set(f: Fixture,row: Row,state: JobState,lease: Option[Instant]=None,attempts: Int=0,waiting: Option[Instant]=None,bulk: Option[Boolean]=Some(false),total: Option[Int]=None,invalidated: Boolean=false): Unit = {
     val e=epoch(f,row.owner)+(if(invalidated) 7 else 0)
-    f.db.transaction { c =>
-      val args=List[Sql.Param](state.toString,attempts,e)++lease.map(_.toString).toList++waiting.map(_.toString).toList++bulk.toList++total.toList++List[Sql.Param](row.job)
-      Sql.exec(c,s"""UPDATE ch_jobs SET state=?,attempts=?,indexing_epoch=?,lease_until=${lease.fold("NULL")(_ => "?::timestamptz")},
-        waiting_since=${waiting.fold("NULL")(_ => "?::timestamptz")},bulk=${bulk.fold("NULL")(_ => "?")},total_windows=${total.fold("NULL")(_ => "?")} WHERE id=?""",args*)
-    }
+    f.store.plant(row.job)(_.copy(state=state,attempts=attempts,indexingEpoch=e,until=lease,waitingSince=waiting,bulk=bulk,total=total))
   }
-  private def preference(f: Fixture,owner: String,choice: IndexingChoice): Unit =
-    f.db.transaction(c => IndexingPreferenceSql.store(c,IndexingService.Chronicle,f.config.indexingPolicy).setChoice(owner,choice))
-  /** Activity of a deployment with `lanes` worker lanes (the default four unless a case needs one). */
-  private def activity(f: Fixture,mode: ClaimOrderMode,lanes: Int=4): PostgresActivity = new PostgresActivity(f.db,Clock.fixed(now,ZoneOffset.UTC),ActivityClaimOrderView(mode,lanes))
-  private val waiting=ClaimOrderMode.Waiting(1)
-  private def query(scope: ActivityJobScope=ActivityJobScope.All): ActivityJobsQuery = ActivityJobsQuery(None,scope,"",ActivityJobSort.JobId,SortDirection.Asc,None,100)
+  /** Activity of a deployment with `lanes` worker lanes (the default four unless a case needs one), observing at the case's instant. */
+  private def activity(f: Fixture,mode: ClaimOrderMode,lanes: Int=4): ActivityIndex = f.store.activity(ActivityClaimOrderView(mode,lanes),Clock.fixed(f.now,ZoneOffset.UTC))
+  protected val waiting=ClaimOrderMode.Waiting(1)
+  protected def query(scope: ActivityJobScope=ActivityJobScope.All): ActivityJobsQuery = ActivityJobsQuery(None,scope,"",ActivityJobSort.JobId,SortDirection.Asc,None,100)
   /** A job of the claim-order read: the job list's row and its claim-order entry (the dashboard merges them by job id). */
   private final case class Claimed(item: ActivityJob,claim: ActivityJobClaimOrder) {
     def job: JobInfo = item.job
@@ -69,12 +69,16 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
     assertEquals(result.jobs.map(_.jobId),result.page.jobs.map(_.job.id),"one claim-order entry per job, in the page's order")
     result.page.jobs.zip(result.jobs).map(Claimed.apply)
   }
-  private def claimQuery(q: ActivityJobsQuery=query(),order: Option[ActivityClaimOrderSort]=None): ActivityClaimOrderJobsQuery = ActivityClaimOrderJobsQuery(q,order)
+  protected def claimQuery(q: ActivityJobsQuery=query(),order: Option[ActivityClaimOrderSort]=None): ActivityClaimOrderJobsQuery = ActivityClaimOrderJobsQuery(q,order)
   private def jobs(f: Fixture,mode: ClaimOrderMode,owner: String,lanes: Int=4): Map[UUID,Claimed] =
     merged(activity(f,mode,lanes).claimOrderJobs(owner,claimQuery())).map(j => j.job.id -> j).toMap
-  private def user(owner: String): UserInfo = UserInfo(owner,owner,List(Scope.Read))
+  protected def user(owner: String): UserInfo = UserInfo(owner,owner,List(Scope.Read))
   private def summary(f: Fixture,mode: ClaimOrderMode,owner: String,lanes: Int=4): ActivityQueue = activity(f,mode,lanes).claimOrderSummary(user(owner)).queue
-  private val collectors=ActivityQuery("",ActivityCollectorSort.CollectorId,SortDirection.Asc,None,100)
+  protected val collectors=ActivityQuery("",ActivityCollectorSort.CollectorId,SortDirection.Asc,None,100)
+  /** Every Activity read of `owner` through `read`, by its name. */
+  protected def reads(read: ActivityIndex,owner: String): List[(String,() => Any)] = List(
+    "summary" -> (() => read.summary(user(owner),collectors)),"jobs" -> (() => read.jobs(owner,query())),
+    "claimOrderSummary" -> (() => read.claimOrderSummary(user(owner))),"claimOrderJobs" -> (() => read.claimOrderJobs(owner,claimQuery())))
 
   test("defaults: today's claim order unless configured") {
     assertEquals(ClaimOrderMode.of(Fixtures.config()),ClaimOrderMode.SourceId)
@@ -84,25 +88,25 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
     val queued=source(f,"a","queued"); val held=source(f,"a","held"); val sized=source(f,"a","sized"); val expired=source(f,"a","expired")
     val exhausted=source(f,"a","exhausted"); val invalidated=source(f,"a","invalidated"); val running=source(f,"a","running")
     val failed=source(f,"a","failed")
-    set(f,queued,JobState.Queued,waiting=Some(minutes(-50)))
-    set(f,held,JobState.Queued,lease=Some(minutes(30)),attempts=2,waiting=Some(minutes(-40)))
-    set(f,sized,JobState.Queued,waiting=Some(minutes(-30)),bulk=Some(true),total=Some(150))
-    set(f,expired,JobState.Running,lease=Some(minutes(-5)),attempts=2,waiting=Some(minutes(-20)))
-    set(f,exhausted,JobState.Running,lease=Some(minutes(-5)),attempts=Jobs.attemptLimit,waiting=Some(minutes(-10)))
-    set(f,invalidated,JobState.Running,lease=Some(minutes(10)),attempts=1,waiting=Some(minutes(-8)),invalidated=true)
-    set(f,running,JobState.Running,lease=Some(minutes(10)),attempts=1,waiting=Some(minutes(-6)))
-    set(f,failed,JobState.Failed,attempts=5,waiting=Some(minutes(-4)))
+    set(f,queued,JobState.Queued,waiting=Some(f.minutes(-50)))
+    set(f,held,JobState.Queued,lease=Some(f.minutes(30)),attempts=2,waiting=Some(f.minutes(-40)))
+    set(f,sized,JobState.Queued,waiting=Some(f.minutes(-30)),bulk=Some(true),total=Some(150))
+    set(f,expired,JobState.Running,lease=Some(f.minutes(-5)),attempts=2,waiting=Some(f.minutes(-20)))
+    set(f,exhausted,JobState.Running,lease=Some(f.minutes(-5)),attempts=Jobs.attemptLimit,waiting=Some(f.minutes(-10)))
+    set(f,invalidated,JobState.Running,lease=Some(f.minutes(10)),attempts=1,waiting=Some(f.minutes(-8)),invalidated=true)
+    set(f,running,JobState.Running,lease=Some(f.minutes(10)),attempts=1,waiting=Some(f.minutes(-6)))
+    set(f,failed,JobState.Failed,attempts=5,waiting=Some(f.minutes(-4)))
     // A source whose older revision is still Running with a valid lease: its next revision's job waits for it, and the
     // older job is not current.
     val blocked=source(f,"a","blocked")
-    set(f,blocked,JobState.Running,lease=Some(Instant.now().plusSeconds(3600)),attempts=1,waiting=Some(minutes(-3)))
+    set(f,blocked,JobState.Running,lease=Some(f.store.now.plusSeconds(3600)),attempts=1,waiting=Some(f.minutes(-3)))
     val blockedHead=revise(f,blocked)
-    set(f,blockedHead,JobState.Queued,waiting=Some(minutes(-3)))
+    set(f,blockedHead,JobState.Queued,waiting=Some(f.minutes(-3)))
     List(ClaimOrderMode.SourceId -> ActivityJobWaiting.AwaitingLargePermit(),waiting -> ActivityJobWaiting.AwaitingLargeLane()).foreach { (mode,large) =>
       val read=jobs(f,mode,"a")
       def reason(row: Row): Option[ActivityJobWaiting] = read(row.job).waiting
       assertEquals(reason(queued),Some(ActivityJobWaiting.Queued()),mode.toString)
-      assertEquals(reason(held),Some(ActivityJobWaiting.Held(minutes(30).toString)))
+      assertEquals(reason(held),Some(ActivityJobWaiting.Held(f.minutes(30).toString)))
       assertEquals(reason(sized),Some(large),mode.toString)
       assertEquals(reason(expired),Some(ActivityJobWaiting.LeaseExpiredAwaitingReclaim()))
       assert(!read(expired.job).leaseActive)
@@ -113,7 +117,7 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
       assertEquals(reason(failed),None)
       assertEquals(reason(blockedHead),Some(ActivityJobWaiting.BlockedByOlderRevision(1)))
       assertEquals(reason(blocked),None,"an older revision has no scheduler reason")
-      assertEquals(read(queued.job).waitingSince,Some(minutes(-50).toString)); assertEquals(read(queued.job).bulk,Some(false))
+      assertEquals(read(queued.job).waitingSince,Some(f.minutes(-50).toString)); assertEquals(read(queued.job).bulk,Some(false))
       assertEquals(read(sized.job).bulk,Some(true))
       // Only candidates have a position.
       List(held,exhausted,running,failed,blockedHead).foreach(row => assertEquals(read(row.job).ahead,None,row.title))
@@ -124,7 +128,7 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
     }
     // The older revision's lease ends: still not current, no reason; the claim's first phase supersedes it before it
     // selects, so its head is no longer held: Queued.
-    set(f,blocked,JobState.Running,lease=Some(minutes(-1)),attempts=1,waiting=Some(minutes(-3)))
+    set(f,blocked,JobState.Running,lease=Some(f.minutes(-1)),attempts=1,waiting=Some(f.minutes(-3)))
     val after=jobs(f,ClaimOrderMode.SourceId,"a")
     assertEquals(after(blocked.job).waiting,None)
     assertEquals(after(blockedHead.job).waiting,Some(ActivityJobWaiting.Queued()))
@@ -133,12 +137,12 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
   test("an owner whose indexing is off: IndexingOff before reclaim, hold or size, and no position") { withFixture { f =>
     val expired=source(f,"a","expired"); val invalidated=source(f,"a","invalidated"); val held=source(f,"a","held"); val sized=source(f,"a","sized")
     val queued=source(f,"a","queued")
-    set(f,expired,JobState.Running,lease=Some(minutes(-5)),attempts=2,waiting=Some(minutes(-20)))
-    set(f,held,JobState.Queued,lease=Some(minutes(30)),waiting=Some(minutes(-10)))
-    set(f,sized,JobState.Queued,waiting=Some(minutes(-30)),total=Some(150))
-    set(f,queued,JobState.Queued,waiting=Some(minutes(-40)))
-    set(f,invalidated,JobState.Running,lease=Some(minutes(10)),attempts=1,waiting=Some(minutes(-8)),invalidated=true)
-    preference(f,"a",IndexingChoice.Disable)
+    set(f,expired,JobState.Running,lease=Some(f.minutes(-5)),attempts=2,waiting=Some(f.minutes(-20)))
+    set(f,held,JobState.Queued,lease=Some(f.minutes(30)),waiting=Some(f.minutes(-10)))
+    set(f,sized,JobState.Queued,waiting=Some(f.minutes(-30)),total=Some(150))
+    set(f,queued,JobState.Queued,waiting=Some(f.minutes(-40)))
+    set(f,invalidated,JobState.Running,lease=Some(f.minutes(10)),attempts=1,waiting=Some(f.minutes(-8)),invalidated=true)
+    f.store.chooseIndexing("a",false)
     List(ClaimOrderMode.SourceId,waiting).foreach { mode =>
       val read=jobs(f,mode,"a")
       List(expired,invalidated,held,sized,queued).foreach { row =>
@@ -146,17 +150,17 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
         assertEquals(read(row.job).ahead,None,row.title)
       }
       val counts=summary(f,mode,"a")
-      assertEquals(counts.fresh,ActivityClassQueue(5,0,0,0,Some(minutes(-40).toString)))
+      assertEquals(counts.fresh,ActivityClassQueue(5,0,0,0,Some(f.minutes(-40).toString)))
       assertEquals(counts.awaitingLarge,0L); assertEquals(counts.largeAhead,None)
     }
   }}
 
   test("the 25 Nov case: two head jobs Running with ended leases behind queued work read as awaiting reclaim, never running or queued") { withFixture { f =>
     val behind=(1 to 6).map(n => source(f,"a",s"queued-$n")).toList
-    behind.zipWithIndex.foreach((row,n) => set(f,row,JobState.Queued,waiting=Some(minutes(-10L-n))))
+    behind.zipWithIndex.foreach((row,n) => set(f,row,JobState.Queued,waiting=Some(f.minutes(-10L-n))))
     val small=source(f,"a","small"); val large=source(f,"a","large")
-    set(f,small,JobState.Running,lease=Some(minutes(-30)),attempts=1,waiting=Some(minutes(-120)))
-    set(f,large,JobState.Running,lease=Some(minutes(-30)),attempts=1,waiting=Some(minutes(-110)),total=Some(150))
+    set(f,small,JobState.Running,lease=Some(f.minutes(-30)),attempts=1,waiting=Some(f.minutes(-120)))
+    set(f,large,JobState.Running,lease=Some(f.minutes(-30)),attempts=1,waiting=Some(f.minutes(-110)),total=Some(150))
     List(ClaimOrderMode.SourceId,waiting).foreach { mode =>
       val read=jobs(f,mode,"a")
       List(small,large).foreach { row =>
@@ -165,7 +169,7 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
         assertEquals(job.job.state,JobState.Running); assert(!job.leaseActive)
       }
       assertEquals(activity(f,mode).summary(user("a"),collectors).current.activeRunning,0L)
-      assertEquals(summary(f,mode,"a").fresh,ActivityClassQueue(8,8,0,2,Some(minutes(-120).toString)))
+      assertEquals(summary(f,mode,"a").fresh,ActivityClassQueue(8,8,0,2,Some(f.minutes(-120).toString)))
     }
     // Waiting: the oldest of their class. Both are fresh: the small one first, the large one behind it.
     val ordered=jobs(f,waiting,"a")
@@ -178,22 +182,22 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
   private final case class Planted(a: Map[String,Row],b: Map[String,Row])
   private def plantA(f: Fixture): Map[String,Row] = {
     val rows=List("a-fresh","a-bulk","a-reclaim","a-sized","a-held","a-unclassified").map(t => t -> source(f,"a",t)).toMap
-    set(f,rows("a-fresh"),JobState.Queued,waiting=Some(minutes(-10)))
-    set(f,rows("a-bulk"),JobState.Queued,waiting=Some(minutes(-20)),bulk=Some(true))
-    set(f,rows("a-reclaim"),JobState.Running,lease=Some(minutes(-1)),attempts=1,waiting=Some(minutes(-30)))
-    set(f,rows("a-sized"),JobState.Queued,waiting=Some(minutes(-5)),bulk=Some(true),total=Some(150))
-    set(f,rows("a-held"),JobState.Queued,lease=Some(minutes(20)),waiting=Some(minutes(-60)))
+    set(f,rows("a-fresh"),JobState.Queued,waiting=Some(f.minutes(-10)))
+    set(f,rows("a-bulk"),JobState.Queued,waiting=Some(f.minutes(-20)),bulk=Some(true))
+    set(f,rows("a-reclaim"),JobState.Running,lease=Some(f.minutes(-1)),attempts=1,waiting=Some(f.minutes(-30)))
+    set(f,rows("a-sized"),JobState.Queued,waiting=Some(f.minutes(-5)),bulk=Some(true),total=Some(150))
+    set(f,rows("a-held"),JobState.Queued,lease=Some(f.minutes(20)),waiting=Some(f.minutes(-60)))
     set(f,rows("a-unclassified"),JobState.Queued,waiting=None,bulk=None)
     rows
   }
   private def plantB(f: Fixture): Map[String,Row] = {
     val rows=List("b-fresh-old","b-fresh-mid","b-bulk","b-sized","b-fresh-new","b-held").map(t => t -> source(f,"b",t)).toMap
-    set(f,rows("b-fresh-old"),JobState.Queued,waiting=Some(minutes(-40)))
-    set(f,rows("b-fresh-mid"),JobState.Queued,waiting=Some(minutes(-15)))
-    set(f,rows("b-bulk"),JobState.Queued,waiting=Some(minutes(-25)),bulk=Some(true))
-    set(f,rows("b-sized"),JobState.Queued,waiting=Some(minutes(-50)),total=Some(150))
-    set(f,rows("b-fresh-new"),JobState.Queued,waiting=Some(minutes(-1)))
-    set(f,rows("b-held"),JobState.Queued,lease=Some(minutes(20)),waiting=Some(minutes(-70)))
+    set(f,rows("b-fresh-old"),JobState.Queued,waiting=Some(f.minutes(-40)))
+    set(f,rows("b-fresh-mid"),JobState.Queued,waiting=Some(f.minutes(-15)))
+    set(f,rows("b-bulk"),JobState.Queued,waiting=Some(f.minutes(-25)),bulk=Some(true))
+    set(f,rows("b-sized"),JobState.Queued,waiting=Some(f.minutes(-50)),total=Some(150))
+    set(f,rows("b-fresh-new"),JobState.Queued,waiting=Some(f.minutes(-1)))
+    set(f,rows("b-held"),JobState.Queued,lease=Some(f.minutes(20)),waiting=Some(f.minutes(-70)))
     rows
   }
 
@@ -208,7 +212,7 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
     assertEquals(queue.claimOrder,ActivityClaimOrder.Waiting)
     assertEquals(queue.awaitingLarge,1L); assertEquals(queue.largeAhead,Some(1L))
     // An owner whose indexing is off is not eligible: its jobs are not ahead of anyone's.
-    preference(f,"b",IndexingChoice.Disable)
+    f.store.chooseIndexing("b",false)
     assertEquals(ahead("a")("a-fresh"),Some(1L))
   }}
 
@@ -258,11 +262,11 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
 
   test("candidates follow the claim's predicates: an older revision whose lease ended does not hold its head (the claim supersedes it first); a Running head without a lease is never a candidate") { withFixture { f =>
     val freed=source(f,"a","freed"); val unleased=source(f,"a","unleased"); val held=source(f,"a","held-by-older")
-    List(freed,held).foreach(row => set(f,row,JobState.Running,lease=Some(Instant.now().plusSeconds(3600)),attempts=1,waiting=Some(minutes(-30))))
+    List(freed,held).foreach(row => set(f,row,JobState.Running,lease=Some(f.store.now.plusSeconds(3600)),attempts=1,waiting=Some(f.minutes(-30))))
     val freedHead=revise(f,freed); val heldHead=revise(f,held)
-    set(f,freed,JobState.Running,lease=Some(minutes(-5)),attempts=1,waiting=Some(minutes(-30)))
-    set(f,freedHead,JobState.Queued,waiting=Some(minutes(-20))); set(f,heldHead,JobState.Queued,waiting=Some(minutes(-25)))
-    set(f,unleased,JobState.Running,lease=None,attempts=1,waiting=Some(minutes(-40)))
+    set(f,freed,JobState.Running,lease=Some(f.minutes(-5)),attempts=1,waiting=Some(f.minutes(-30)))
+    set(f,freedHead,JobState.Queued,waiting=Some(f.minutes(-20))); set(f,heldHead,JobState.Queued,waiting=Some(f.minutes(-25)))
+    set(f,unleased,JobState.Running,lease=None,attempts=1,waiting=Some(f.minutes(-40)))
     List((ClaimOrderMode.SourceId,1),(waiting,4)).foreach { (mode,lanes) =>
       val read=jobs(f,mode,"a",lanes)
       assertEquals((read(freedHead.job).waiting,read(freedHead.job).ahead),(Some(ActivityJobWaiting.Queued()),Some(0L)),mode.toString)
@@ -327,43 +331,45 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
   test("per-class counts read the owner's own jobs only") { withFixture { f =>
     plantA(f); plantB(f)
     val queue=summary(f,waiting,"a")
-    assertEquals(queue.fresh,ActivityClassQueue(3,2,1,1,Some(minutes(-60).toString)))
-    assertEquals(queue.bulk,ActivityClassQueue(2,2,0,0,Some(minutes(-20).toString)))
+    assertEquals(queue.fresh,ActivityClassQueue(3,2,1,1,Some(f.minutes(-60).toString)))
+    assertEquals(queue.bulk,ActivityClassQueue(2,2,0,0,Some(f.minutes(-20).toString)))
     assertEquals(queue.unclassified,ActivityClassQueue(1,1,0,0,None))
     assertEquals(summary(f,ClaimOrderMode.SourceId,"a").copy(claimOrder=ActivityClaimOrder.Waiting,largeAhead=None),queue.copy(largeAhead=None))
   }}
 
   test("an owner whose retained target this deployment does not execute: both claim-order reads answer, its jobs ProfileNotRun (IndexingOff when its indexing is also off) without a rank (the existing reads keep their answer)") { withFixture { f =>
     val queued=source(f,"a","queued"); val expired=source(f,"a","expired")
-    set(f,queued,JobState.Queued,waiting=Some(minutes(-10)))
-    set(f,expired,JobState.Running,lease=Some(minutes(-5)),attempts=1,waiting=Some(minutes(-20)))
-    val rotated=f.config.copy(annotation=f.config.annotation.copy(revision="synthetic-rotation"))
+    set(f,queued,JobState.Queued,waiting=Some(f.minutes(-10)))
+    set(f,expired,JobState.Running,lease=Some(f.minutes(-5)),attempts=1,waiting=Some(f.minutes(-20)))
+    val rotated=f.store.config.copy(annotation=f.store.config.annotation.copy(revision="synthetic-rotation"))
     val catalog=IndexProfileCatalog.current(rotated)
-    assert(!catalog.knownProfiles(f.db.profiles.preferred.profile))
-    scala.util.Using.resource(new Database(rotated,catalog)) { other =>
+    assert(!catalog.knownProfiles(f.store.catalog.preferred.profile))
+    // Another deployment on the same store: it executes the rotated catalog's profile, not the owners' target.
+    f.store.activityOf(catalog) { other =>
+      val observed=Clock.fixed(f.now,ZoneOffset.UTC)
       List(ClaimOrderMode.SourceId -> 1,waiting -> 4).foreach { (mode,lanes) =>
-        val read=new PostgresActivity(other,Clock.fixed(now,ZoneOffset.UTC),ActivityClaimOrderView(mode,lanes))
+        val read=other(ActivityClaimOrderView(mode,lanes),observed)
         val listed=merged(read.claimOrderJobs("a",claimQuery())).map(j => j.job.id -> j).toMap
         List(queued,expired).foreach { row =>
           assertEquals((listed(row.job).waiting,listed(row.job).ahead),(Some(ActivityJobWaiting.ProfileNotRun()),None),s"$mode ${row.title}")
         }
         val queue=read.claimOrderSummary(user("a")).queue
-        assertEquals(queue.fresh,ActivityClassQueue(2,0,0,0,Some(minutes(-20).toString)),mode.toString)
+        assertEquals(queue.fresh,ActivityClassQueue(2,0,0,0,Some(f.minutes(-20).toString)),mode.toString)
         assertEquals((queue.awaitingLarge,queue.largeAhead),(0L,None),mode.toString)
         assertEquals(intercept[DomainError](read.jobs("a",query())).code,"unavailable","the existing job list answers as before")
       }
-      preference(f,"a",IndexingChoice.Disable)
-      val off=merged(new PostgresActivity(other,Clock.fixed(now,ZoneOffset.UTC),ActivityClaimOrderView(waiting,4)).claimOrderJobs("a",claimQuery()))
+      f.store.chooseIndexing("a",false)
+      val off=merged(other(ActivityClaimOrderView(waiting,4),observed).claimOrderJobs("a",claimQuery()))
       assertEquals(off.map(_.waiting).distinct,List(Some(ActivityJobWaiting.IndexingOff())),"indexing off comes first")
     }
   }}
 
   test("one observation instant of microseconds: observedAt, the lease flags, reasons, candidates and ranks all at it, also between two microseconds") { withFixture { f =>
     val row=source(f,"a","ended")
-    val lease=minutes(-1)
-    set(f,row,JobState.Running,lease=Some(lease),attempts=1,waiting=Some(minutes(-20)))
+    val lease=f.minutes(-1)
+    set(f,row,JobState.Running,lease=Some(lease),attempts=1,waiting=Some(f.minutes(-20)))
     def read(at: Instant): (ActivityClaimOrderJobsResult,ActivityClaimOrderSummaryResult) = {
-      val activity=new PostgresActivity(f.db,Clock.fixed(at,ZoneOffset.UTC),ActivityClaimOrderView(ClaimOrderMode.SourceId,1))
+      val activity=f.store.activity(ActivityClaimOrderView(ClaimOrderMode.SourceId,1),Clock.fixed(at,ZoneOffset.UTC))
       (activity.claimOrderJobs("a",claimQuery()),activity.claimOrderSummary(user("a")))
     }
     // At the lease's own microsecond (and 500 ns into it) the lease is no longer valid and a claim, which needs an earlier
@@ -407,27 +413,27 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
   test("the summary's running count is the claim-order read's own: current Running jobs with a valid lease and no waiting reason, in its snapshot") { withFixture { f =>
     val running=source(f,"a","running"); val expired=source(f,"a","expired"); val invalidated=source(f,"a","invalidated"); val unleased=source(f,"a","unleased")
     val older=source(f,"a","older")
-    set(f,running,JobState.Running,lease=Some(minutes(10)),attempts=1,waiting=Some(minutes(-5)))
-    set(f,expired,JobState.Running,lease=Some(minutes(-5)),attempts=1,waiting=Some(minutes(-6)))
-    set(f,invalidated,JobState.Running,lease=Some(minutes(10)),attempts=1,waiting=Some(minutes(-7)),invalidated=true)
-    set(f,unleased,JobState.Running,lease=None,attempts=1,waiting=Some(minutes(-8)))
-    set(f,older,JobState.Running,lease=Some(Instant.now().plusSeconds(3600)),attempts=1,waiting=Some(minutes(-9)))
-    set(f,revise(f,older),JobState.Queued,waiting=Some(minutes(-9)))
+    set(f,running,JobState.Running,lease=Some(f.minutes(10)),attempts=1,waiting=Some(f.minutes(-5)))
+    set(f,expired,JobState.Running,lease=Some(f.minutes(-5)),attempts=1,waiting=Some(f.minutes(-6)))
+    set(f,invalidated,JobState.Running,lease=Some(f.minutes(10)),attempts=1,waiting=Some(f.minutes(-7)),invalidated=true)
+    set(f,unleased,JobState.Running,lease=None,attempts=1,waiting=Some(f.minutes(-8)))
+    set(f,older,JobState.Running,lease=Some(f.store.now.plusSeconds(3600)),attempts=1,waiting=Some(f.minutes(-9)))
+    set(f,revise(f,older),JobState.Queued,waiting=Some(f.minutes(-9)))
     List(ClaimOrderMode.SourceId,waiting).foreach { mode =>
       val listed=jobs(f,mode,"a").values.toList
       val shownRunning=listed.count(j => j.item.classification==ActivityJobClass.Current && j.job.state==JobState.Running && j.waiting.isEmpty).toLong
       assertEquals((summary(f,mode,"a").activeRunning,shownRunning),(1L,1L),mode.toString)
     }
-    preference(f,"a",IndexingChoice.Disable)
+    f.store.chooseIndexing("a",false)
     assertEquals(summary(f,waiting,"a").activeRunning,0L,"a job whose owner's indexing is off is not counted running")
   }}
 
   test("a lease that ends between two reads: every claim-order summary counts the job once — running before, awaiting reclaim after — never both") { withFixture { f =>
     val row=source(f,"a","ending")
-    val lease=minutes(1)
-    set(f,row,JobState.Running,lease=Some(lease),attempts=1,waiting=Some(minutes(-10)))
+    val lease=f.minutes(1)
+    set(f,row,JobState.Running,lease=Some(lease),attempts=1,waiting=Some(f.minutes(-10)))
     def read(at: Instant): (ActivityQueue,ActivityResult) = {
-      val activity=new PostgresActivity(f.db,Clock.fixed(at,ZoneOffset.UTC),ActivityClaimOrderView(waiting,4))
+      val activity=f.store.activity(ActivityClaimOrderView(waiting,4),Clock.fixed(at,ZoneOffset.UTC))
       (activity.claimOrderSummary(user("a")).queue,activity.summary(user("a"),collectors))
     }
     val (before,activityBefore)=read(lease.minusSeconds(1))
@@ -439,17 +445,40 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
     List(before,after).foreach(q => assertEquals(q.activeRunning+q.fresh.awaitingReclaim,1L,"one summary counts the job exactly once"))
   }}
 
-  test("every Activity read tests the owner's enabled row in one statement, the one that reads its target; a disabled or unknown owner is unauthorized") { withFixture { f =>
+  test("a disabled or unknown owner is unauthorized for every Activity read") { withFixture { f =>
     source(f,"a","read")
+    val read=activity(f,waiting)
+    f.store.disable("c")
+    try List("c","nobody").foreach { owner => reads(read,owner).foreach { (label,run) =>
+      val refused=intercept[DomainError](run())
+      assertEquals((refused.code,refused.detail),("unauthorized","owner disabled"),s"$label of $owner")
+    }} finally f.store.enable("c")
+  }}
+}
+final class ActivityClaimOrderDummyTest extends ActivityClaimOrderContract(MemoryAdapter)
+/** The PostgreSQL leg, with the case that only PostgreSQL has: the statements a read prepares. */
+final class ActivityClaimOrderTest extends ActivityClaimOrderContract(PostgresAdapter) {
+  /** A case's emptied database. As before the contract, the owners' indexing preferences that a case set are put back
+    * afterwards: the next suite of the group's database finds them as this one did. */
+  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config()) { store =>
+    val owners=List("a","b","c")
+    def preferences(c: java.sql.Connection) = IndexingPreferenceSql.store(c,IndexingService.Chronicle,store.config.indexingPolicy)
+    val before=store.db.transaction(c => owners.map(o => o -> preferences(c).get(o)))
+    try run(store)
+    finally store.db.transaction { c => before.foreach { (o,p) => val s=preferences(c); s.setChoice(o,p.choice); s.setOverride(o,p.overrideChoice) } }
+  }
+  override protected def withStore(run: ContractStore => Unit): Unit = database(run)
+
+  // PostgreSQL-only: the statements a read prepares, as a probing JDBC driver sees them (SourceProbe), and which of them reads ch_users.
+  test("every Activity read tests the owner's enabled row in one statement, the one that reads its target; a disabled or unknown owner is unauthorized") { database { store =>
+    val db=store.db; val now=store.now.truncatedTo(ChronoUnit.SECONDS)
+    val base=Fixtures.snapshot(); store.archive.ingest("a",base.copy(metadata=base.metadata.copy(title="read")))
     val probe=new SourceProbe
     java.sql.DriverManager.registerDriver(probe)
     try {
-      val probed=Fixtures.database(f.config.copy(jdbcUrl=probe.url(f.config.jdbcUrl)),f.db.profiles)
+      val probed=Fixtures.database(store.config.copy(jdbcUrl=probe.url(store.config.jdbcUrl)),db.profiles)
       try {
         val read=new PostgresActivity(probed,Clock.fixed(now,ZoneOffset.UTC),ActivityClaimOrderView(waiting,4))
-        def reads(owner: String): List[(String,() => Any)] = List(
-          "summary" -> (() => read.summary(user(owner),collectors)),"jobs" -> (() => read.jobs(owner,query())),
-          "claimOrderSummary" -> (() => read.claimOrderSummary(user(owner))),"claimOrderJobs" -> (() => read.claimOrderJobs(owner,claimQuery())))
         // The statements of one read whose rows come from ch_users, as the read prepared them.
         def ownerStatements(run: () => Any): List[String] = {
           val before=probe.observations.size
@@ -458,12 +487,12 @@ final class ActivityClaimOrderTest extends munit.FunSuite {
             if(sql.startsWith("SELECT t.profile,t.epoch,p.embedding_space,e.descriptor FROM ch_users u")) "target of the enabled owner" else sql
           }
         }
-        f.db.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='c'"))
-        try List("c","nobody").foreach { owner => reads(owner).foreach { (label,run) =>
+        db.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='c'"))
+        try List("c","nobody").foreach { owner => reads(read,owner).foreach { (label,run) =>
           val refused=intercept[DomainError](run())
           assertEquals((refused.code,refused.detail),("unauthorized","owner disabled"),s"$label of $owner")
-        }} finally f.db.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=true WHERE id='c'"))
-        reads("a").foreach { (label,run) => assertEquals(ownerStatements(run),List("target of the enabled owner"),label) }
+        }} finally db.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=true WHERE id='c'"))
+        reads(read,"a").foreach { (label,run) => assertEquals(ownerStatements(run),List("target of the enabled owner"),label) }
       } finally probed.close()
     } finally java.sql.DriverManager.deregisterDriver(probe)
   }}
