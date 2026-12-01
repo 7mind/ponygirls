@@ -23,7 +23,7 @@ until step 3.
 - The integration branch `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`) is ahead of
   `main` by S2-P, F11, F2, S2-E with S2-E2, F9, F7, S2-A with its follow-up, S2-R and S2-H1, each reviewed and
   merged.
-  `scripts/verify all` passed on `ae3734a3` without landing (Log, 2026-12-01 06:25 UTC), which is before S2-H1.
+  `scripts/verify all` passed on `f4208ae8`, which holds all of them, without landing (Log, 2026-12-01 07:42 UTC).
 - None of that is landed. A landing also needs the restart acceptance, whose last run (on `5e90aa4d`) ended with
   case 6 INVALID for a reason outside the tree (a foreign listener on the IPv6 loopback). The owner has been
   asked how to proceed (Q264); no landing run is started before the answer.
@@ -507,6 +507,13 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   New observable behaviour on this store, for S2-H2: the first writing unit of a process after a ClickHouse
   server restart fails `store-unavailable` (one 503); `unit-too-long` and `unit-too-large` are still answered
   with a retryable 503.
+- 2026-12-01 07:42 UTC: `scripts/verify all` on a clean detached worktree at `f4208ae8` (the integration branch
+  with S2-H1), **without landing**: exit 0, 58 member checks (22 built, 36 reused), no failure. New member:
+  `haystack-clickhouse-jvm`, 18 suites, 221 cases (reused: built on the same inputs by the slice's author, as
+  was `haystack-jvm`, 60 / 851). `chronicle-backend-full` 203 / 1,989; `shared-jvm` 68 / 672;
+  `clickhouse-runtime-jvm` 12 / 160; `service-auth-clickhouse-jvm` 10 / 159; `retrieval-clickhouse-jvm` 11 / 83.
+  Log: `.local/storage-ports/verify-f4208ae8-1/` (untracked). For a landing, the restart acceptance (Q264) and
+  the native indexing-recovery acceptance are still missing.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
