@@ -898,9 +898,11 @@ PostgreSQL, and `BatchingPullStore` (test sources), which over the in-memory sto
 neither of the two does: it reads a pull's answer in one state and writes the acknowledgements that wait in one unit
 of work later, each pull answering when that unit has ended. The suites named `Batching…` are that third leg: the
 behavioural contract, the store's contracts, the contracts of a failing store, and the route, account and live suites
-run on it unchanged, which shows that no caller of a pull relies on more than the port says; `BatchingPullSuite` holds
-its steps back to place a post, a detach, a returning session or a cancellation between a pull's answer and its
-acknowledgement. `EmberSuite` has no such leg: a client that disconnects cancels a pull where it waits outside the
+run on it unchanged. What those legs show is that every case holds when each pull's acknowledgement is written in a
+unit of work after the one that read its answer; they place nothing between the two. `BatchingPullSuite` does: it
+holds the steps back and puts a post, a detach, an archive, a returning session, the end of a credential or a
+cancellation between a pull's answer and its acknowledgement, through the port and through the service, and
+`BatchingRoutesSuite` fails one step under two requests. `EmberSuite` has no such leg: a client that disconnects cancels a pull where it waits outside the
 store, between two reads, on every store alike; a cancellation that meets a pull inside the store is the held case.
 The script gates the JUnit XML with `scripts/junit-gate.py` and prints the counts of the whole run, of the suites on
 PostgreSQL (class names containing `Postgres`) and of the others. Without the script's database environment the
