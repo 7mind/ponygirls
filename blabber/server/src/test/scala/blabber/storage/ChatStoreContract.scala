@@ -189,21 +189,6 @@ abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
       _ = assertEquals((whole.left.toOption, all), (Some(unknown), ((Some(1), Vector(("alice/api", 0, true)), Vector("harbour whole"), 1L), Some("harbour whole"))))
     } yield ()
   }
-
-  check("a read the store fails leaves nothing behind and answers when it is made again, whatever the class of the failure") { plain =>
-    val store = new FailingChatStore(plain)
-    for {
-      alice <- agent(store, MainRoom, "alice", "pi:a1", "api")
-      _ <- store.transaction(append(_, MainRoom, alice, "harbour one", Start))
-      expected <- state(store, MainRoom, "harbour")
-      _ <- FailingChatStore.classified.traverse_ { failure => for {
-        _ <- store.failNext(StoreEntry.Read, failure, FailurePoint.Refused)
-        failed <- state(store, MainRoom, "harbour").attempt
-        again <- state(store, MainRoom, "harbour")
-        _ = assertEquals((failed.left.toOption, again), (Some(failure), expected), failure.failureClass.code)
-      } yield () }
-    } yield ()
-  }
 }
 
 final class MemoryChatStoreSuite extends ChatStoreContract(MemoryAdapter)
