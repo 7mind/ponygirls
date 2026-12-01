@@ -56,7 +56,10 @@ own statements. To bound the server's memory, bound its unit (`MemoryMax=` on `p
 - **A database and a user per key**, the user with rights in its own database only ("The restricted user").
 - **Nothing between the engine and its statements.** The default profile is empty; no setting, constraint, quota,
   row policy or role is bound to a key's user or database. Provisioning verifies this each time and fails if it finds
-  one; it does not remove what somebody else added.
+  one; it does not remove what somebody else added. It looks twice: as the administrator, at what is bound to the
+  user from the user's side and from a profile's (`CREATE SETTINGS PROFILE … TO` the user or `TO ALL`), at quotas,
+  roles and row policies; and as the user itself, at its own view of its settings, where none may be changed and none
+  constrained, by whatever way one reached it.
 - **A password is created once and never rotated** ("Passwords").
 - **A state root is this provider's or it is refused** ("The state root").
 - **Readiness.** `ponygirls-clickhouse-database-KEY.service` is active only after the server answered, the database

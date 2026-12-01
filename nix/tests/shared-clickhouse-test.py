@@ -426,21 +426,32 @@ def main():
         lane.as_admin(f'ALTER USER {user} HOST ANY')
         status, output = run('provision', subject)
         check('user-is-bound-to-this-host-again', status == 0 and lane.as_admin(f"SELECT host_names, host_ip, host_names_like FROM system.users WHERE name = '{user}'") == "['localhost']\t[]\t[]", output)
+        # The last field: whether the user's own view of its settings shows the change (a setting or a constraint
+        # that reached it), which the provider asks as the user beside what it reads as the administrator.
         nonconforming = [
-            ('a-quota', f'CREATE QUOTA probe FOR INTERVAL 1 hour MAX queries = 1000000 TO {user}', 'DROP QUOTA probe'),
-            ('a-quota-for-all', 'CREATE QUOTA probe FOR INTERVAL 1 hour MAX queries = 1000000 TO ALL', 'DROP QUOTA probe'),
-            ('a-row-policy', f'CREATE ROW POLICY probe ON {database}.control USING 1 TO ALL', f'DROP ROW POLICY probe ON {database}.control'),
-            ('a-setting-of-the-user', f'ALTER USER {user} SETTINGS max_threads = 1', f'ALTER USER {user} SETTINGS NONE'),
-            ('a-constraint-of-the-user', f'ALTER USER {user} SETTINGS max_execution_time = 20 READONLY', f'ALTER USER {user} SETTINGS NONE'),
-            ('a-role', f'CREATE ROLE probe; GRANT probe TO {user}', 'DROP ROLE probe'),
+            ('a-quota', f'CREATE QUOTA probe FOR INTERVAL 1 hour MAX queries = 1000000 TO {user}', 'DROP QUOTA probe', False),
+            ('a-quota-for-all', 'CREATE QUOTA probe FOR INTERVAL 1 hour MAX queries = 1000000 TO ALL', 'DROP QUOTA probe', False),
+            ('a-row-policy', f'CREATE ROW POLICY probe ON {database}.control USING 1 TO ALL', f'DROP ROW POLICY probe ON {database}.control', False),
+            ('a-setting-of-the-user', f'ALTER USER {user} SETTINGS max_threads = 1', f'ALTER USER {user} SETTINGS NONE', True),
+            ('a-constraint-of-the-user', f'ALTER USER {user} SETTINGS max_execution_time = 20 READONLY', f'ALTER USER {user} SETTINGS NONE', True),
+            ('a-role', f'CREATE ROLE probe; GRANT probe TO {user}', 'DROP ROLE probe', False),
+            # Bound from the profile's side: nothing of these is recorded with the user.
+            ('a-settings-profile-bound-to-the-user', f'CREATE SETTINGS PROFILE probe SETTINGS max_threads = 1 TO {user}', 'DROP SETTINGS PROFILE probe', True),
+            ('a-settings-profile-bound-to-all', 'CREATE SETTINGS PROFILE probe SETTINGS max_threads = 1 TO ALL', 'DROP SETTINGS PROFILE probe', True),
+            ('a-constraint-of-a-profile-bound-to-all', 'CREATE SETTINGS PROFILE probe SETTINGS max_execution_time = 20 READONLY TO ALL', 'DROP SETTINGS PROFILE probe', True),
+            ('a-filter-of-a-profile-bound-to-the-user', f"CREATE SETTINGS PROFILE probe SETTINGS filter = '1' TO {user}", 'DROP SETTINGS PROFILE probe', True),
         ]
-        for name, change, undo in nonconforming:
+        seen = {}
+        for name, change, undo, reaches_settings in nonconforming:
             for statement in change.split('; '):
                 lane.as_admin(statement)
             status, output = run('provision', subject)
+            # The provider's own question to the user's settings, alone: it must not depend on the administrator's view.
+            seen[name] = provider.plain_settings(provider.Server(lane.config), user, lane.password(subject)) if hasattr(provider, 'plain_settings') else None
             lane.as_admin(undo)
             check(f'provisioning-refuses-{name}', status == 1 and 'provisioned database or user is not as this provider leaves them' in output, output)
-        check('provisioning-passes-once-they-are-gone', run('provision', subject)[0] == 0)
+        check('the-user-itself-sees-every-setting-and-constraint-that-reached-it', seen == {name: not reaches for name, _, _, reaches in nonconforming}, seen)
+        check('provisioning-passes-once-they-are-gone', run('provision', subject)[0] == 0 and provider.plain_settings(provider.Server(lane.config), user, lane.password(subject)))
 
         # A password that does not match is a failure, never a rotation.
         file = Path(lane.config['databases'][subject]['passwordFile'])

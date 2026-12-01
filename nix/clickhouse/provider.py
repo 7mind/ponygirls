@@ -315,7 +315,8 @@ def shown_grants(name, user):
 def conforms(name, user):
     """One row, 1 when the key is as this provider leaves it and nothing of what the storage engine must not find is
     there: the database is a plain one; the user is this provider's kind (a salted SHA-256 of its password, from this
-    host only, stored in the state root), holds no role, and no settings profile, setting or constraint is bound to it;
+    host only, stored in the state root), holds no role, and no settings profile, setting or constraint is bound to it,
+    from its own side (`ALTER USER … SETTINGS`) or from a profile's (`CREATE SETTINGS PROFILE … TO` it or `TO ALL`);
     no quota applies to it; no row policy names a table of its database; the default profile is empty."""
     return f'''SELECT
  (SELECT count() FROM system.databases WHERE name = '{name}' AND engine = 'Atomic') = 1
@@ -324,8 +325,22 @@ def conforms(name, user):
    AND empty(host_names_regexp) AND empty(host_names_like)) = 1
  AND (SELECT count() FROM system.role_grants WHERE user_name = '{user}') = 0
  AND (SELECT count() FROM system.settings_profile_elements WHERE user_name = '{user}' OR profile_name = 'default') = 0
+ AND (SELECT count() FROM system.settings_profiles WHERE apply_to_all OR has(apply_to_list, '{user}')) = 0
  AND (SELECT count() FROM system.quotas WHERE apply_to_all OR has(apply_to_list, '{user}')) = 0
  AND (SELECT count() FROM system.row_policies WHERE database = '{name}') = 0'''
+
+
+# Asked as the key's user itself, without a setting of the request's own: 0 settings changed, 0 constrained.
+PLAIN_SETTINGS = 'SELECT countIf(changed), countIf(readonly OR min IS NOT NULL OR max IS NOT NULL) FROM system.settings FORMAT TSV'
+
+
+def plain_settings(server, user, password):
+    """True when the user's statements run under the server's defaults and nothing else: the user's own view of
+    its settings shows none changed and none constrained, by whatever way one could have reached it (the user, a
+    profile bound to it or to all, a role, the default profile). `conforms` names the ways this provider knows; this
+    is what they, and any it does not know, would have done."""
+    done, answer = server.ask(user, password, PLAIN_SETTINGS)
+    return done and answer.strip() == '0\t0'
 
 
 def provision(cfg, key, loaded_credential):
@@ -364,6 +379,8 @@ def provision(cfg, key, loaded_credential):
     done, answer = server.ask(user, password, 'SELECT currentUser()', name)
     if not done or answer.strip() != user:
         raise ProviderError('runtime authentication failed; existing user password was NOT rotated')
+    if not plain_settings(server, user, password):
+        raise ProviderError('provisioned database or user is not as this provider leaves them')
 
 
 def main():
