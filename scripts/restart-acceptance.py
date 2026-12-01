@@ -206,7 +206,7 @@ PORT_CANDIDATES = 16
 
 
 def free_port(candidates=None):
-    """A loopback port number for a listener of this run (PostgreSQL, a service, case 5's own): the kernel finds it free on
+    """A loopback port number for a listener of this run (PostgreSQL, the stub model server, a service, case 5's own): the kernel finds it free on
     127.0.0.1 and, by the interlock's own scan (`listeners`), no process listens on it on any address. The kernel's choice
     alone is not enough: it also gives out a number on which another process listens on [::1] or another address, and the
     interlock (`holds_listener`) then refuses every request to the service that got it. `candidates`: the numbers to ask
@@ -1092,20 +1092,24 @@ class Run:
         self.start_stub()
 
     def start_stub(self):
-        """Chronicle's stub models: the STUB server of chronicle/scripts/upload-bounds.py (read from the tree, not executed)."""
+        """Chronicle's stub models: the STUB server of chronicle/scripts/upload-bounds.py (read from the tree, not executed), on a
+        number of the port choice like every service of the run (the STUB's fifth argument; without it the STUB asks the kernel)."""
         tree = ast.parse((REPO / 'chronicle/scripts/upload-bounds.py').read_text())
         code = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign) and any(getattr(t, 'id', None) == 'STUB' for t in node.targets))
         stub = self.root.path / 'stub'
         stub.mkdir(mode=0o700)
         (stub / 'delay').write_text('0')
         (stub / 'shape').write_text('default')
-        self.stub = spawn([sys.executable, '-c', code, str(DIMENSIONS), str(stub / 'delay'), str(stub / 'port'), str(stub / 'shape')],
+        port = free_port()
+        self.stub = spawn([sys.executable, '-c', code, str(DIMENSIONS), str(stub / 'delay'), str(stub / 'port'), str(stub / 'shape'), str(port)],
                           stdin=subprocess.DEVNULL)
         deadline = now() + 30
         while not (stub / 'port').exists() or not (stub / 'port').read_text():
-            assert self.stub.poll() is None and now() < deadline, 'stub model server start'
+            assert self.stub.poll() is None and now() < deadline, f'stub model server start on port {port}: ' + (
+                'no port file within 30 s' if self.stub.poll() is None else f'it exited with status {self.stub.returncode} (its own error is on stderr)')
             time.sleep(0.1)
         self.stub_port = int((stub / 'port').read_text())
+        assert self.stub_port == port, f'the stub model server listens on {self.stub_port}, not on the number it was given ({port})'
         owned_listener(self.stub_port, self.stub.pid)
         note(f'stub models on port {self.stub_port}')
 
@@ -2778,10 +2782,20 @@ def enforcement_checks(m):
 
 def self_check():
     """The interlocks refuse what this run does not own, the port choice hands out no number on which another process
-    listens (on any address), PostgreSQL tools get no inherited override, the set table is rule set r7's, r7's enforcement
-    holds (enforcement_checks), and the line patterns take the spec's formats and nothing near them. No packages, no
-    cluster, loopback stubs only; seconds."""
-    failures = []
+    listens (on any address), also to the stub model server, PostgreSQL tools get no inherited override, the set table is
+    rule set r7's, r7's enforcement holds (enforcement_checks), and the line patterns take the spec's formats and nothing
+    near them. No packages, no cluster, loopback stubs only; seconds."""
+    failures, stops = [], (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+    def stopped(signum, frame):
+        """TERM, INT or HUP ends the self-check as it ends a run: through the cleanups below, which stop the processes it started (the
+        stub model server has no end of its own) and remove its directories. Once: a second signal must not interrupt them, and
+        `timeout` signals its child and then the child's group."""
+        for each in stops:
+            signal.signal(each, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+    for signum in stops:
+        signal.signal(signum, stopped)
 
     def refused(label, action):
         try:
@@ -2793,6 +2807,8 @@ def self_check():
         print(f'not ok - accepted: {label}', flush=True)
 
     root, other, foreign, listener, loopback6 = Root(), Root(), Path(tempfile.mkdtemp(prefix='restart-acc-foreign.', dir=SHORT_TMP)), None, None
+    stubbed = object.__new__(Run)  # start_stub alone: no cluster
+    stubbed.stub = stubbed.stub_port = None
     try:
         refused('a directory outside this run\'s root', lambda: root.owned(foreign))
         refused('another run\'s root', lambda: root.owned(other.path / 'pg/data'))
@@ -2851,7 +2867,30 @@ def self_check():
               f'({exhausted[1]})', flush=True)
         if not exhausted[0]:
             failures.append('port choice: no candidate left')
-        stop_group(loopback6, KILL_WAIT_S)
+        # The stub model server is a service this run starts: its number comes from the port choice too. Left to the stub, the kernel's
+        # choice can be a number on which another process listens on another address, and the run ends in its setup (Refused).
+        handed, real_choice, module = [], free_port, sys.modules[__name__]
+
+        def choosing():
+            handed.append(real_choice(candidates=(number,) + (0,) * PORT_CANDIDATES))
+            return handed[-1]
+        stubbed.root, module.free_port = root, choosing
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                stubbed.start_stub()
+            fault = ''
+        except (AssertionError, Refused) as error:
+            fault = f'; {type(error).__name__}: {error}'
+        finally:
+            module.free_port = real_choice
+        own = not fault and handed == [stubbed.stub_port] and stubbed.stub_port != number and holds_listener(stubbed.stub_port, stubbed.stub.pid)
+        print(f'{"ok" if own else "not ok"} - port choice: the stub model server listens on the number the port choice handed out for it, not on one of '
+              f'its own choice (candidates: {number}, then the kernel\'s choices; handed out: {handed}; the stub listens on: {stubbed.stub_port}{fault})', flush=True)
+        if not own:
+            failures.append('port choice: the stub model server')
+        for process in (stubbed.stub, loopback6):
+            if process is not None:
+                stop_group(process, KILL_WAIT_S)
         os.environ.update(PGHOSTADDR='192.0.2.1', PGSERVICE='elsewhere', PONYGIRLS_PASSWORD_FILE='/elsewhere')
         leaked = sorted(k for k in clean_env() if k.startswith(('PG', 'PONYGIRLS_')))
         print(f'{"not ok" if leaked else "ok"} - PostgreSQL tools and the provider get no PG*/PONYGIRLS_* override: {leaked}', flush=True)
@@ -2868,12 +2907,15 @@ def self_check():
         if not unsignalled:
             failures.append('forced stop without identity')
     finally:
-        for process in (listener, loopback6):
+        signal.pthread_sigmask(signal.SIG_BLOCK, stops)  # a stop that comes during this cleanup waits for its end
+        for process in (listener, loopback6, stubbed.stub):
             if process is not None:
                 stop_group(process, KILL_WAIT_S)
         shutil.rmtree(foreign)
         other.remove()
+        (root.path / MARKER).write_text(root.nonce + '\n')  # a stop may have come while the marker was another's (the row above)
         root.remove()
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, stops)
     small = ('1', '2b', '2', '5', '6', '4', '3a', '3b')
     for label, held in ((f'rule set {RULE_SET} = r7', RULE_SET == 'r7'),
                         (f'sets {SETS} = the set table\'s {tuple(CASES_OF)} (no FULL: rev 4)', SETS == tuple(CASES_OF) == ('SMALL', 'POOL')),
