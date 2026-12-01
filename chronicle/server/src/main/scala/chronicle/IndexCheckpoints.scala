@@ -47,7 +47,17 @@ trait IndexCheckpoints {
   /** Phase W's read: the run's accepted work at the key's coordinates, else (ingest-limits spec §5.4) the output another
     * run of the claim's source and profile accepted for the key's content hash, the published generation's run first,
     * recorded as this run's reference at the key's coordinates; a confirmed owner rebuild's run takes no other run's work.
-    * The publication never reads this way. */
+    * The publication never reads this way.
+    *
+    * Reuse: a window's decision, or an embedding part, that another run accepted is taken instead of a model call when
+    * its input is the same content, by the key's content hash: for a decision the profile, the window's source fragments
+    * with their message positions and the passage carried into the window; for an embedding part the embedding space and
+    * the texts. A key without a content hash is never reused. Among several the published generation's is taken first (one
+    * accepted by the run of a version of the published lineage up to the published one, or one that the run of that
+    * lineage's root took by reference), then the newest revision's. The reference names the exact checkpoint and the
+    * output it held when it was taken; every later read of the run at these coordinates (`checkpoint`: a resumed job's,
+    * the publication's) answers that output, and one that no longer finds it there is an `internal` fault, never another
+    * lookup or a model call. */
   def windowWork(claim: Claim,key: CheckpointKey): Option[WindowWork]
   /** Removes the accepted work (own checkpoints and references) of one window and stage of the claimed run while the claim is current; a corrupt part is an internal fault and keeps all. Returns the number of parts removed. */
   def discardCheckpoints(claim: Claim,stage: IndexingStage,window: Int): Int

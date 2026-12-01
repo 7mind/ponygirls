@@ -7,7 +7,9 @@ import java.util.UUID
 
 /** A finished job's publication, produced step by step from its persisted window results (ingest-limits spec §5.2.4):
   * the steps are its windows in order, then the finishing step that closes the last passage. An archive stages the rows
-  * in bounded batches, resumes at a step, and switches to the generation once every row is written. */
+  * in bounded batches, resumes at a step, and switches to the generation once every row is written. A step's rows are
+  * the same each time they are produced for a run (an archive that resumes writes the step it stopped in again, over what
+  * it kept of it); the publication of another run produces rows of its own. */
 trait ProblemRows {
   /** The published generation this publication continues (ingest-limits spec §5.6.2): its steps are the windows from the
     * parent's cut on, and its rows are those the parent's lineage does not hold; None: a root, from window 0. */

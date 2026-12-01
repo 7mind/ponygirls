@@ -52,6 +52,7 @@ chronicle.ProviderCoolDownDummyTest
 chronicle.ProviderCoolDownStateTest
 chronicle.ProviderHoldDummyTest
 chronicle.ProviderUsageTest
+chronicle.PublicationDummyTest
 chronicle.ReadBudgetTest
 chronicle.ReadSourcesTest
 chronicle.RecordedYoloProfileTest
@@ -62,3 +63,4 @@ chronicle.SessionReadsDummyTest
 chronicle.TextFoldTest
 chronicle.TimingDefaultsTest
 chronicle.TransientRecordDummyTest
+chronicle.WindowReuseDummyTest

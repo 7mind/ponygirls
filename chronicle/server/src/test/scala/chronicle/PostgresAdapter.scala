@@ -181,6 +181,12 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   }
   def failureStage(job: UUID): Option[IndexingStage] = db.transaction(c => Sql.one(c,"SELECT failure_stage FROM ch_jobs WHERE id=?",job)(r => Option(r.getString(1)).map(IndexingStage.valueOf)).flatten)
   def acceptedParts(job: UUID,stage: IndexingStage): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_index_checkpoints WHERE job_id=? AND stage=?",job,stage.toString)(_.getInt(1)).get)
+  def references(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = db.transaction(c => Sql.rows(c,"""SELECT r.stage,r.window_ordinal,r.part,r.source_job,r.source_window,r.source_part
+      FROM ch_index_checkpoint_refs r JOIN ch_jobs j ON j.id=r.job_id AND j.run_id=r.run_id WHERE r.job_id=?""",job) { r =>
+    (IndexingStage.valueOf(r.getString(1)),r.getInt(2),r.getInt(3)) -> (r.getObject(4,classOf[UUID]),r.getInt(5),r.getInt(6))
+  }.toMap)
+  def resumeHint(job: UUID): Option[String] = db.transaction(c => Sql.one(c,"SELECT transient_range::text FROM ch_jobs WHERE id=?",job)(r => Option(r.getString(1))).flatten)
+  def staged(job: UUID): Option[UUID] = db.transaction(c => Sql.one(c,"SELECT st.generation FROM ch_staged_generations st JOIN ch_jobs j ON j.id=st.job_id AND j.run_id=st.run_id WHERE st.job_id=?",job)(_.getObject(1,classOf[UUID])))
   def evidence(job: UUID): WorkerEvidence = db.transaction { c =>
     val claims=Sql.one(c,"SELECT attempts FROM ch_jobs WHERE id=?",job)(_.getInt(1)).get
     Sql.one(c,"SELECT count(*),count(rejection_reason) FROM ch_annotation_attempts WHERE job_id=?",job)(r => WorkerEvidence(claims,r.getInt(1),r.getInt(2))).get
@@ -196,6 +202,8 @@ private object PostgresFaults {
     * without one are the runtime's and the adapter's own (a closing runtime, a deadline's try, a job's leftover staging):
     * no statement of these operations ends with them. */
   def state(fault: StoreFault): Option[String] = (fault.effect,fault.failureClass) match {
+    // A part of a publication is refused whole: a lost reply is told by the statement's text alone, which names no part.
+    case (FaultEffect.Lost,_) if StoreOperation.staged(fault.operation) => throw DomainError("test",s"PostgreSQL loses no reply of ${fault.operation}")
     case (_,StorageFailureClass.Unavailable) => Some("08006")
     case (FaultEffect.Lost,StorageFailureClass.Fault) => None
     case (FaultEffect.Refused,StorageFailureClass.Fault) => Some("XX000")
@@ -215,6 +223,10 @@ private object PostgresFaults {
     case StoreOperation.HoldProvider => ("ch_jobs","UPDATE",Some(s"$held AND NEW.error<>'${Jobs.transientCode}'"))
     case StoreOperation.ReserveAnnotation => ("ch_annotation_attempts","INSERT",None)
     case StoreOperation.RejectAnnotation => ("ch_annotation_attempts","UPDATE",Some("OLD.rejection_reason IS NULL AND NEW.rejection_reason IS NOT NULL AND NEW.continued_kept_hash IS NULL"))
+    // The parts of a publication: the statement that inserts the row of that ordinal ends its part's transaction.
+    case StoreOperation.StagePassages(ordinal) => ("ch_problem_passages","INSERT",Some(s"NEW.ordinal=$ordinal"))
+    case StoreOperation.StagePieces(ordinal) => ("ch_chunks","INSERT",Some(s"NEW.ordinal=$ordinal"))
+    case StoreOperation.SearchEntries(ordinal) => ("ch_search_chunks","INSERT",Some(s"NEW.ordinal=$ordinal"))
   }
   /** The text with which each operation's statement starts, for a connection that only sees SQL. */
   def starts(operation: StoreOperation)(sql: String): Boolean = operation match {
@@ -224,6 +236,7 @@ private object PostgresFaults {
     case StoreOperation.RejectAnnotation => sql.startsWith("UPDATE ch_annotation_attempts SET rejection_reason=?") && !sql.startsWith("UPDATE ch_annotation_attempts SET rejection_reason=?,")
     case StoreOperation.HoldTransient => sql.startsWith("UPDATE ch_jobs SET state='Queued',attempts=attempts-1,error=?") || sql.startsWith("UPDATE ch_jobs SET state='Failed',attempts=attempts-1,lease_until=NULL,error=?")
     case StoreOperation.HoldProvider => sql.startsWith("UPDATE ch_jobs SET state='Queued',attempts=attempts-?,error=?") || sql.startsWith("UPDATE ch_jobs SET state='Failed',lease_until=NULL,attempts=attempts-?,error=?")
+    case StoreOperation.StagePassages(_) | StoreOperation.StagePieces(_) | StoreOperation.SearchEntries(_) => false
   }
   def drop(c: java.sql.Connection): Unit = { Sql.exec(c,"DROP FUNCTION IF EXISTS ch_test_fault() CASCADE"); Sql.exec(c,"DROP SEQUENCE IF EXISTS ch_test_faults"); () }
   def refuse(c: java.sql.Connection,fault: StoreFault): Unit = {

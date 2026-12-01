@@ -10,7 +10,9 @@ import ProblemPassages.{Decision,Part,Point}
 /** The streamed publication (ingest-limits spec §5.2.4) against the in-memory publication of the release before it, the
   * oracle (§5.3) given the metadata horizon (§5.6.2): the same claim and the job's accepted checkpoints give every
   * generation table the same rows, up to the generation's id. Nothing an existing session published changes, so none is
-  * indexed again. */
+  * indexed again.
+  *
+  * PostgreSQL only: it compares two ways of writing PostgreSQL's generation tables, table by table. */
 final class StreamedPublicationDifferentialTest extends munit.FunSuite {
   override val munitTimeout=scala.concurrent.duration.DurationInt(3).minutes
   private def database(config: Config)(f: Database => Unit): Unit = {
