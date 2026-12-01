@@ -11,8 +11,10 @@ final case class MemorySource(owner: String,revision: Int,indexed: Option[Int])
 /** The reads [[SessionReads]] adds to the three narrower read traits, as the in-memory archive answers them. The
   * archive gives its state through the members below, each called under the archive's lock, and refuses there what
   * the port refuses of an id and of a view; what is charged here is what the port states for each read, a row by
-  * ReadBudget.bytes and a derived value by JsonUtf8Size. The in-memory archive has no indexing choice of an owner: no
-  * read of it fails for a changed one, and a job is shown as it is kept. */
+  * ReadBudget.bytes and a derived value by JsonUtf8Size. The archive answers of an owner's indexing choice as the port
+  * states it (the default view, a view with a generation, the revision of the published generation, a job whose
+  * Running attempt the choice no longer admits). It runs one operation at a time, so no choice changes while a read
+  * runs: no read of it fails `unavailable` for a changed one. */
 trait MemorySessionReads extends SessionReads {
   /** The source if `reader` may read it, else the port's `not-found`. */
   protected def visibleSource(reader: String,id: UUID): MemorySource
