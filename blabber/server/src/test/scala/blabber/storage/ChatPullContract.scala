@@ -46,6 +46,9 @@ trait PullFixture extends ChatSuite {
 
 abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
   private def check(name: String)(body: ChatStore => IO[Unit]): Unit = test(s"$name [${adapter.label}]") { run(adapter.store.use(body)) }
+  /** A case over a store that fails where the case says: the store the pulls go to, and the failing store. */
+  private def failing(name: String)(body: (ChatStore, FailingChatStore) => IO[Unit]): Unit =
+    test(s"$name [${adapter.label}]") { run(adapter.around(new FailingChatStore(_)).use(body.tupled)) }
   /** The outcomes of pulls that ran at once: those that took effect, and how many the store refused for another writer
     * (a store that cannot order two pulls of one participant may). Any other failure fails the case. */
   private def raced[A](pulls: List[IO[A]]): IO[(List[A], Int)] = pulls.parTraverse(_.attempt).map { outcomes =>
@@ -160,6 +163,31 @@ abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
     } yield ()
   }
 
+  check("a pull and an attach of its session at the same time take effect one after the other: the attach is given the pull's acknowledgement, or the pull answers by what its participant accepts after the attach") { store =>
+    val Rounds = 20
+    for {
+      alice <- agent(store, "alice", "pi:a1", "api")
+      outcomes <- (1 to Rounds).toList.traverse { n =>
+        for {
+          session <- agent(store, "bob", s"pi:b$n", s"reviewer-$n")
+          first <- post(store, alice, s"first of round $n")
+          _ <- post(store, alice, s"second of round $n")
+          // The pull acknowledges the first message and is to get the second; the attach makes the session accept its
+          // own account alone, and answers the acknowledged sequence it found, as an attach gives it for a cursor.
+          (answer, cursor) <- (pull(store, session, after = first), store.transaction { t =>
+            t.lockRoom(MainRoom)
+            t.lockParticipants(Vector(session.id))
+            t.reattach(session.id, session.nick, agentOf(s"pi:b$n"), "", Accept.Own, None, Start).ackedSeq
+          }).parTupled
+        } yield (cursor - (first - 1), answer.map(_.messages.map(_.seq - first)))
+      }
+      // The pull first: it answered what its participant accepted then, and the attach read its acknowledgement. The
+      // attach first: it read none, and the pull delivers nothing of another account. Never the one's half with the
+      // other's.
+      _ = outcomes.foreach(outcome => assert(Set((1, Option(Vector(1))), (0, Option(Vector.empty[Int]))).contains(outcome), outcome.toString))
+    } yield ()
+  }
+
   check("a pull beside posts answers nothing at or below its cursor and nothing above its head; followed by its head it meets every message once, and what it acknowledged never passes the head of the room") { store =>
     val Posts = 40
     /** Follows the room by the head of each answer, telling `heads` the head of every answer, until the posts have
@@ -194,8 +222,7 @@ abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
     } yield ()
   }
 
-  check("a pull that the store refused for another writer, as too long or as too large leaves nothing of itself: no acknowledgement, no sight, no activity; the failure is the store's, and the pull made again takes effect") { plain =>
-    val store = new FailingChatStore(plain)
+  failing("a pull that the store refused for another writer, as too long or as too large leaves nothing of itself: no acknowledgement, no sight, no activity; the failure is the store's, and the pull made again takes effect") { (store, failing) =>
     val later = Start.plusSeconds(60)
     for {
       alice <- agent(store, "alice", "pi:a1", "api")
@@ -203,7 +230,7 @@ abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
       _ <- post(store, alice, "one")
       before <- recorded(store, bob.id)
       _ <- FailingChatStore.nothingExists.traverse_ { failure => for {
-        _ <- store.failNext(StoreEntry.Transaction, failure, FailurePoint.Refused)
+        _ <- failing.failNext(StoreEntry.Transaction, failure, FailurePoint.Refused)
         refused <- pull(store, bob, after = 1, at = later, activity = Some(Activity.Busy)).attempt
         after <- recorded(store, bob.id)
         _ = assertEquals((refused.left.toOption, after), (Some(failure), before), failure.failureClass.code)
@@ -214,8 +241,7 @@ abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
     } yield ()
   }
 
-  check("a pull whose outcome the store could not tell recorded all of its acknowledgement or nothing of it, and the next unit of work reads which") { plain =>
-    val store = new FailingChatStore(plain)
+  failing("a pull whose outcome the store could not tell recorded all of its acknowledgement or nothing of it, and the next unit of work reads which") { (store, failing) =>
     val unknown = FailingChatStore.failure(StorageFailureClass.OutcomeUnknown)
     val later = Start.plusSeconds(60)
     for {
@@ -223,11 +249,11 @@ abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
       bob <- agent(store, "bob", "pi:b1", "reviewer")
       _ <- post(store, alice, "one")
       before <- recorded(store, bob.id)
-      _ <- store.failNext(StoreEntry.Transaction, unknown, FailurePoint.Refused)
+      _ <- failing.failNext(StoreEntry.Transaction, unknown, FailurePoint.Refused)
       absent <- pull(store, bob, after = 1, at = later, activity = Some(Activity.Busy)).attempt
       nothing <- recorded(store, bob.id)
       _ = assertEquals((absent.left.toOption, nothing), (Some(unknown), before))
-      _ <- store.failNext(StoreEntry.Transaction, unknown, FailurePoint.AfterCommit)
+      _ <- failing.failNext(StoreEntry.Transaction, unknown, FailurePoint.AfterCommit)
       whole <- pull(store, bob, after = 1, at = later, activity = Some(Activity.Busy)).attempt
       all <- recorded(store, bob.id)
       _ = assertEquals((whole.left.toOption, all), (Some(unknown), (1, Some(later), Activity.Busy, true)))
