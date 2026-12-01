@@ -199,3 +199,4 @@ abstract class ServiceContract(adapter: RepositoryAdapter) extends ContractSuite
 }
 class MemoryServiceContractTest extends ServiceContract(MemoryAdapter)
 class PostgresServiceContractTest extends ServiceContract(PostgresAdapter)
+class ClickHouseServiceContractTest extends ServiceContract(ClickHouseAdapter)

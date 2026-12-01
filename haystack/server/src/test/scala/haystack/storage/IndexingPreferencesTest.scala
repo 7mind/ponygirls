@@ -121,6 +121,7 @@ abstract class IndexingPreferencesContract(adapter: StorageAdapter) extends Inde
 }
 class MemoryIndexingPreferencesTest extends IndexingPreferencesContract(MemoryStorageAdapter)
 class PostgresIndexingPreferencesTest extends IndexingPreferencesContract(PostgresStorageAdapter)
+class ClickHouseIndexingPreferencesTest extends IndexingPreferencesContract(ClickHouseStorageAdapter)
 
 /** PostgreSQL only: legacy data. The history of an item loses a revision's row by SQL, which no port can arrange. */
 class PostgresIncompleteHistoryTest extends IndexingPreferenceCases {

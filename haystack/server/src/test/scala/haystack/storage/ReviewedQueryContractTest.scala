@@ -72,3 +72,4 @@ abstract class ReviewedQueryContract(adapter: RepositoryAdapter) extends Contrac
 }
 class MemoryReviewedQueryTest extends ReviewedQueryContract(MemoryAdapter)
 class PostgresReviewedQueryTest extends ReviewedQueryContract(PostgresAdapter)
+class ClickHouseReviewedQueryTest extends ReviewedQueryContract(ClickHouseAdapter)

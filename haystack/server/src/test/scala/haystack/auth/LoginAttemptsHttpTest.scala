@@ -4,7 +4,7 @@ import cats.effect.IO
 import cats.syntax.all.*
 import com.comcast.ip4s.{IpAddress,Port,SocketAddress}
 import haystack.http.ServerUnderTest
-import haystack.storage.{ContractSuite,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter}
+import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter}
 import java.time.{Clock,Duration,Instant,ZoneId,ZoneOffset}
 import org.http4s.{Header,Method,Request,Response,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
@@ -84,3 +84,4 @@ abstract class LoginAttemptsHttpContract(adapter:StorageAdapter) extends Contrac
 }
 class MemoryLoginAttemptsHttpTest extends LoginAttemptsHttpContract(MemoryStorageAdapter)
 class PostgresLoginAttemptsHttpTest extends LoginAttemptsHttpContract(PostgresStorageAdapter)
+class ClickHouseLoginAttemptsHttpTest extends LoginAttemptsHttpContract(ClickHouseStorageAdapter)

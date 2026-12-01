@@ -2,8 +2,9 @@
 
 The storage ports of `shared/service-auth` on the ClickHouse engine of `shared/clickhouse-runtime` (owner decisions
 Q252, Q261): browser sessions, issued tokens, the fingerprints of the declared directory, imperative accounts and
-enrollments, indexing preferences. No service is wired to it yet; the configuration that selects a store is the
-Haystack slice's.
+enrollments, indexing preferences. Haystack's ClickHouse storage (`haystack.storage.clickhouse`) composes it with its
+items and the retrieval index over one engine. No service is wired to it yet: the configuration that selects a store
+is slice S2-H2's.
 
 ```scala
 import ponygirls.auth.clickhouse.*
@@ -202,7 +203,7 @@ checkout (`measure-native-run1.txt`, `measure-probe.scala.txt`), outside git.
 shared/service-auth-clickhouse/scripts/test-clickhouse.sh            # in nix develop .#backend or .#chronicle
 shared/service-auth-clickhouse/scripts/test-clickhouse.sh --docker   # the same against a container (development)
 shared/scripts/test.sh accounts-clickhouse                           # the same runner as a part of the shared inner loop
-nix build .#checks.x86_64-linux.service-auth-clickhouse-jvm          # the check, a member of verify-all
+nix build .#checks.x86_64-linux.service-auth-clickhouse-jvm          # the check, a member of verify-haystack and verify-all
 ```
 
 The suites never start a server: the runner owns one through the engine's fixture
@@ -240,8 +241,9 @@ answer that is not the server's, a store that is not there.
 
 ## What is not built
 
-- A service on it: the configuration that selects the store, Haystack's items in the same unit, the native image (no
-  native image was built with this module; it uses no reflection), the migration of existing rows from PostgreSQL.
+- A service wired to it: the configuration that selects the store and the native image (no native image was built
+  with this module; it uses no reflection), the migration of existing rows from PostgreSQL. Haystack's storage on it,
+  with its items in the same unit, is `haystack.storage.clickhouse`.
 - An account boundary with a mapping of owner keys (Manure's, Chronicle's own tables): `RepositoryAccountStore` keys
   owners by their ids, as `SharedAccountStorage` does for Haystack and Blabber.
 - Fewer statements for a unit: a unit reads a row again each time the logic asks (the engine keeps no read cache), and

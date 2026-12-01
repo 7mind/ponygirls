@@ -3,7 +3,7 @@ package haystack.auth
 import cats.effect.IO
 import haystack.{api}
 import haystack.http.{Http,ServerUnderTest,Wire}
-import haystack.storage.{ContractSuite,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
+import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
 import cats.effect.Deferred
 import cats.syntax.all.*
 import fs2.Stream
@@ -345,3 +345,4 @@ abstract class AccountHttpContract(adapter:StorageAdapter) extends ContractSuite
 }
 class MemoryAccountHttpTest extends AccountHttpContract(MemoryStorageAdapter)
 class PostgresAccountHttpTest extends AccountHttpContract(PostgresStorageAdapter)
+class ClickHouseAccountHttpTest extends AccountHttpContract(ClickHouseStorageAdapter)
