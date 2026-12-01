@@ -124,6 +124,10 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     * deleted, a purge, the retirement an explicit rebuild's publication makes). */
   def dropped(generation: UUID): Unit = { entries.filterInPlace((_,origin) => origin!=generation); ownTags.remove(generation); () }
 
+  /** What the store keeps to answer searches from (ContractStore.searchRows): its search entries, and the generated
+    * tags it reads for published generations, one for each distinct tag of a lineage and of a generation without one. */
+  def searchRows: SearchRows = SearchRows(entries.size,tagCounts.valuesIterator.map(_.size).sum+ownTags.valuesIterator.map(_.size).sum)
+
   // Revisions and their epochs (EpochWriter).
   /** A revision's epoch (None: no line-aligned layout, as a legacy revision) and its message count. */
   private val revisions=mutable.Map.empty[(UUID,Int),(Option[UUID],Int)]
