@@ -426,6 +426,42 @@ they expect an answer on both sides of a pass (6.5, "F4 as built", point 5). Sti
 read under a choice that changes while it runs (the third row of the table), and `browse` under the fence (it
 charges nothing, so no case can change a choice inside one).
 
+The follow-up of F8's review (slice F8b, 2026-12-01) changed no statement of the adapters: the slice's statement
+trace, run on the integration branch at `e30d2404` and on the follow-up's last commit, is byte-identical (27,175
+lines, 10,363 statements), and the PostgreSQL leg of `SearchIndexContract` executes in each of its 28 earlier cases
+the same statements the same number of times as before (the server's statement log of both trees). What it changed:
+
+- `SearchIndex` says whose stored start may fail a time-filtered read, and `PostgresSearch` states its deviation
+  from it (4.12; owner decision Q282). `MemorySearchRulesTest` has a fifth case, for the stored starts
+  outside the reader's corpus that its third does not hold.
+- The empty text lists the sessions of the filtered corpus that have a piece, not the whole filtered corpus as
+  `SearchIndex.search` said. A session whose published generation has no piece (`publish(claim, Nil)`, which the
+  contracts use) is in the corpus, counted by facets and by the tag catalog, and is a hit of no text on either
+  store. `SearchIndexContract` holds it in a case of its own (29 definitions now), which fails on each leg under a
+  store that lists such a session and under one that counts it.
+- `SearchMaintenanceContract` and `IndexingReadPolicyContract` had been mutated in memory only. Fifteen mutations
+  of the PostgreSQL adapters, one a guarantee, are each caught by a case of the contract they are for: a
+  retirement that leaves a replaced generation's rows of `ch_search_chunks` (the maintenance's alone, and the step
+  the worker shares), a superseded range's, a replaced lineage's tags, a rebuild's retired chunks or own tags; a
+  worker's retirement without the ranges; a purge that leaves the source's generations, or their tags;
+  `IndexedRead.verify` removed under `sourceSearch`, `search`, `facets` and `tags`, one at a time;
+  `IndexedJobRead.effective` without the parked reading; `selectView` without `indexed-view-disabled`.
+- Two mutations stay caught by no case, and no contract on both stores can catch them. A rebuild's switch that
+  does not queue the generations it retires: on PostgreSQL the rebuild's case catches it (the own tags of a retired
+  generation stored without a lineage stay); in memory only the count of `ContractStore.retirements` differs, and
+  no port can tell, because a retirement is invisible to every read by the port's own words. PostgreSQL's pass
+  through the vector index authorizing after its `LIMIT`: a read cannot tell where that pass authorizes, since the
+  exact second pass completes whatever it returned while the reader may read at most 20,000 pieces, and above that
+  the difference is `unavailable`, which the port allows. Measured beside it: in the corpus of the contract's case
+  "authorization precedes a semantic leg's candidate bound" (one piece of the reader beside 1,001 nearly identical
+  ones she may not read) the unchanged index pass does not deliver the reader's piece either, so that case holds
+  on PostgreSQL through the exact pass alone; and over a spread corpus, with a `SemanticLegBudget` that ranks no
+  visible set exactly, the edit is caught (`unavailable` where the unchanged pass answers). A PostgreSQL-only case
+  of that shape would hold the first pass; none was added.
+
+The mutation table, the scratch suites and the traces are outside the repository:
+`.local/storage-ports/evidence/chronicle-search-followup/` of the main checkout.
+
 ### 3.3 Runner facts that bear on rule R4
 
 - A PostgreSQL case without `CHRONICLE_TEST_JDBC` is skipped by `assume(false)` unless `CHRONICLE_REQUIRE_POSTGRES` is
@@ -800,13 +836,45 @@ database of the ICU locale `und`, with the two columns as the migrations declare
 a row without generated tags, and `TAG b B Tag tag` come out `B b TAG Tag tag`, where the default collation would
 give `b B tag Tag TAG`.
 
-One thing of the time filters the port does **not** fix, because PostgreSQL's answer depends on its plan: a *stored*
-`startedAt` that the cast refuses (an ingest admits every text `java.time.Instant.parse` accepts, so the year `0000`,
-a signed year, an offset of 16 hours or more). Measured through `PostgresSearch` on small tables: the statement that
-casts such a row fails (`StorageFailure` of class `Fault`), and only a statement with a time bound casts one.
-`search` failed for a session of the reader's corpus; `facets` and `tags` failed for a stored revision of any session,
-another owner's unreadable one included, so one such revision fails every reader's time-filtered facets and tag
-catalog. The in-memory index fails `projection` when it compares one in the reader's corpus. Not changed: for the owner.
+**A stored `startedAt` that the cast refuses** (an ingest admits every text `java.time.Instant.parse` accepts, so the
+year `0000`, a signed year, an offset of 16 hours or more, a second 60 with a fraction). Until the follow-up of F8's
+review (2026-12-01) the port left all of it to the backend, because PostgreSQL's answer depends on its plan. It now
+fixes one half (`SearchIndex`, *Times*):
+
+- *The start a session of the reader's corpus is filtered by* (its published revision's). A backend may refuse a
+  time-filtered read that has to compare it: the in-memory index refuses `projection`, PostgreSQL's statement fails
+  (`StorageFailure` of class `Fault`). The port fixes no more of it.
+- *Any other stored start*: of a session outside the reader's corpus (another owner's that the reader may not read,
+  one with nothing published, one whose owner's indexing is off) or of a revision that is not the published one. No
+  backend may fail a read for it. **PostgreSQL's `facets` and `tags` do: a known deviation**, stated on
+  `PostgresSearch` and recorded with owner decision Q282 (2026-12-01: correct it in a slice of its own, F8c, after
+  this follow-up; the plan's Log has the answer). It is not corrected here, and no statement was changed for it.
+  Their corpus relation casts the start of every row of `ch_revision_info` that its plan scans, so while one such
+  revision is stored, one owner's upload takes the time-filtered facets and tag catalog from every reader, those who
+  may not read that session included. No other backend may share it.
+
+Reproduced on PostgreSQL 18.7 by two scratch suites that are not committed (sources and outputs:
+`.local/storage-ports/evidence/chronicle-search-followup/reproduction/` of the main checkout). Owner a uploads one
+session with such a start (`POST /api/ingest` answers 200 with a receipt); owner b has three published sessions and
+no right to a's. For each of the four kinds of text, b's `facets` and `tags` under `after`, under `before` and under
+both fail with `StorageFailure(Fault)`: state 22008 for the year `0000` and for a second 60 with a fraction, 22009
+for `+10000` and for an offset of 17 hours, 22007 for `-0001`. Through the HTTP layer her WebSocket answers
+`Operation.Facets` with `Error(unavailable, "operation failed")` and stays open, and `POST /mcp` answers `list_facets`
+and `search_tags` with HTTP 200 and a tool result marked `isError` that carries the same failure; neither path
+writes a log line (by reading `Http` and `Mcp`). Her reads without a time bound answer; so do her time-filtered
+`search` in every mode, and her time-filtered `facets` and `tags` under a project filter that a's revision does not
+pass. It is the same when a's session is published, and on tables of 300 and of 600 sessions with statistics, where
+a reader without a published session was answered under one bound and failed under two: the plan decides which reads
+fail. On the in-memory archive every read of b answers, and a's own time-filtered reads fail `projection` once her
+session is published.
+
+`MemorySearchRulesTest` holds the in-memory index to both halves: "a stored start outside the domain of the port's
+time rule fails `projection` the time-filtered reads that compare it ..." (the reader's own published session fails
+her reads; another reader, who may not read it, is answered) and, added with the rewording, "a stored start outside
+the domain that is not of the reader's corpus fails no read ..." (her own unpublished head, a head newer than her
+publication, a revision her publication replaced, a purged session, another owner's unpublished head, a shared
+session whose owner's indexing is off). No contract holds the second half on both stores while PostgreSQL deviates;
+the slice that corrects it is to add that case.
 
 Outside the search slice the default collation also orders collector reports (`PostgresCollectorProgressStore.status`,
 with a limit of 100), a group's members (`Auth.groups`) and the owners a claim asks in turn (`claimHead` of
@@ -976,7 +1044,7 @@ guarantees. R3: PostgreSQL adapter, strict in-memory implementation, one contrac
 | `SessionReads` (F2) | clean | stated: one state, visibility, views, indexing choices, budget, pages, and each read's charges | yes: `MemorySessionReads`, `SessionReadsContract` (32), `SessionReadsBoundaryContract` (2) | the whole-file read `raw` (F6); `Application` still takes `Auth` and `Database` (for its two credential transactions) and, for `GetRaw`, `PostgresArchive` (F5, F6) |
 | `PassageReader` | clean | the general guarantees are `SessionReads`'s (F2); none of its own | yes | Scaladoc |
 | `MessageSearchReader`, `ContextReader` | clean since F1 (they take `ReadBudget`); before: both took `ReadMaterialization`, whose methods take a `Connection` and a SQL selection | their charges (F1); the general guarantees are `SessionReads`'s (F2) | yes (26 definitions) | none |
-| `SearchIndex`, `ArchiveIndex` | clean since F1 (they take `ReadBudget`); since F8 `searchLegacy`, the PostgreSQL adapter's exact oracle that no production code calls, is off the port, and `ArchiveIndex` has `ranking` (`ArchiveRanking`: the rule its relevance cursors name) | stated since F8: one state and the indexing fence, authorization before ranking, counting and limits, the count scope and the candidate window, every order and its ties, what a cursor is bound to, a semantic window complete or `unavailable`, the charges and where a backend charges selections of its own | yes since F8: `MemorySearch` in the shared in-memory archive; `SearchIndexContract` (25), `ArchiveIndexContract` (27); beside F4's ports `SearchMaintenanceContract` (5) and `IndexingReadPolicyContract` (2) | the suites through `Application`, `Mcp` and the WebSocket on both stores (F5); an expression hint store over the in-memory archive; the Historian case of `ArchiveSearchTest`; the two orders of 4.12 that PostgreSQL leaves to the default collation (owner) |
+| `SearchIndex`, `ArchiveIndex` | clean since F1 (they take `ReadBudget`); since F8 `searchLegacy`, the PostgreSQL adapter's exact oracle that no production code calls, is off the port, and `ArchiveIndex` has `ranking` (`ArchiveRanking`: the rule its relevance cursors name) | stated since F8: one state and the indexing fence, authorization before ranking, counting and limits, the count scope and the candidate window, every order and its ties, what a cursor is bound to, a semantic window complete or `unavailable`, the charges and where a backend charges selections of its own | yes since F8: `MemorySearch` in the shared in-memory archive; `SearchIndexContract` (25 at the slice's first delivery, 29 definitions since the follow-up of its review), `ArchiveIndexContract` (27, now 29); beside F4's ports `SearchMaintenanceContract` (5) and `IndexingReadPolicyContract` (2) | the suites through `Application`, `Mcp` and the WebSocket on both stores (F5); an expression hint store over the in-memory archive; the Historian case of `ArchiveSearchTest`; the two orders of 4.12 that PostgreSQL leaves to the default collation (owner); PostgreSQL's `facets` and `tags` failing for a stored start outside the reader's corpus, against the port (4.12; to be corrected under owner decision Q282) |
 | `ActivityIndex` | clean | partly | `DummyActivity`, over a planted seed, refuses the claim-order reads; since F7 `MemoryActivity` answers every read over the in-memory archive's state, and `ActivityClaimOrderContract` runs on the real schema; the PostgreSQL leg of `ActivityContract` still builds its own schema instead of the migrations (`test/ActivityTest.scala:440`) | the PostgreSQL leg of `ActivityContract` on the real schema; one in-memory index for both contracts |
 | `ExpressionHintStore` | clean | none | yes | Scaladoc |
 | `CollectorProgressStore` | clean | none | yes | Scaladoc (the 100-collector limit is atomic) |

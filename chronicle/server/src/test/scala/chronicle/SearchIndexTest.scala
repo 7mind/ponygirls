@@ -247,6 +247,35 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     List(lexical("",limit=0),lexical("",limit=101),lexical("",offset= -1),lexical("",offset=100001),lexical("x"*2049)).foreach(q => assertEquals(intercept[DomainError](s.search.search("a",q,None)).code,"invalid",q.toString))
   }}
 
+  test("a publication without pieces is in the corpus and is a hit of no text: facets and the tag catalog count its metadata, and the empty text lists the sessions that have a piece, its total unchanged") { withStore { s =>
+    val (withPiece,_)=published(s,"a",List("needle"),List(east),_.copy(project=Some("with-piece"),tags=List("has-piece")))
+    def counted(): (FacetsResult,List[Facet]) = (s.search.facets("a",none),s.search.tags("a",tagQuery("",None,100)))
+    /** The sessions the empty text finds under the filter, with their count, in every mode. */
+    def found(filter: SearchFilter): Map[SearchMode,(List[UUID],Int)] = SearchMode.all.map { mode =>
+      val result=s.search.search("a",SearchQuery("",mode,filter,100,0),Option.when(mode!=SearchMode.Lexical)(east))
+      mode -> (ids(result),result.total)
+    }.toMap
+    val one=SearchMode.all.map(_ -> (List(withPiece),1)).toMap; val nothing=SearchMode.all.map(_ -> (List.empty[UUID],0)).toMap
+    assertEquals(found(none),one)
+    assertEquals(counted(),(FacetsResult(List(Facet("with-piece",1)),List(Facet("main",1)),List(Facet("has-piece",1))),List(Facet("has-piece",1))))
+    // A second session, whose published generation has no piece.
+    val base=Fixtures.snapshot()
+    val empty=s.archive.ingest("a",base.copy(metadata=base.metadata.copy(project=Some("without-piece"),tags=List("no-piece")))).sessionId
+    val taken=claim(s,"a"); assertEquals(taken.sessionId,empty)
+    assert(s.archive.publish(taken,Nil))
+    val view=s.archive.session("a",empty).view
+    assert(view.generationId.nonEmpty,"the session has a published generation"); assertEquals(s.chunks("a",empty,view).total,0)
+    // It is in the corpus: facets and the tag catalog count its metadata.
+    assertEquals(counted(),(FacetsResult(List(Facet("with-piece",1),Facet("without-piece",1)),List(Facet("main",2)),List(Facet("has-piece",1),Facet("no-piece",1))),List(Facet("has-piece",1),Facet("no-piece",1))))
+    // And it is no hit: the empty text answers what it answered before, the count too.
+    assertEquals(found(none),one)
+    // Under filters that leave that session alone the corpus is not empty, and the empty text lists nothing.
+    List(none.copy(project=Some("without-piece")),none.copy(tags=List("no-piece"))).foreach { alone =>
+      assertEquals((s.search.facets("a",alone).projects,s.search.tags("a",TagSearchQuery("",alone,None,100))),(List(Facet("without-piece",1)),List(Facet("no-piece",1))),alone.toString)
+      assertEquals(found(alone),nothing,alone.toString)
+    }
+  }}
+
   test("a semantic or hybrid search finds and counts every session of a corpus that fits its window, one hit a session, and bounds the offset by the window") { withStore { s =>
     val vectors=List(List(1.0,0.0,0.0),List(0.0,1.0,0.0),List(0.0,0.0,1.0),List(-1.0,0.0,0.0),List(1.0,1.0,0.0))
     val sessions=vectors.zipWithIndex.map((vector,index) => published(s,"a",List(s"copper $index",s"bridge $index"),List(vector,List(0.5,0.5,0.5))))
