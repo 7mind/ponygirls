@@ -1,0 +1,253 @@
+# Managed single-node ClickHouse provider
+
+Exports: `homeManagerModules.service-clickhouse` and `nixosModules.service-clickhouse`. Both configure
+`ponygirls.serviceClickhouse`: one ClickHouse server on loopback and, per key, one database with one restricted user.
+It is the store of the ClickHouse storage adapters (`shared/clickhouse-runtime` and what is built on it), as
+`ponygirls.servicePostgres` (`nix/postgres`) is the store of the PostgreSQL ones; the two are independent and can run
+side by side with the same keys. Applications **consume explicit connections**; no service module enables a server of
+its own, and none is wired to this provider yet. The provider and its database set stay enabled independently of
+application flags. There is no OCI image (owner decision Q270).
+
+```nix
+# Home Manager                                             # NixOS
+ponygirls.serviceClickhouse = {                            ponygirls.serviceClickhouse = {
+  enable = true;                                             enable = true;
+  databases.haystack = {                                     databases.haystack.passwordFile = "/run/secrets/haystack-clickhouse";
+    passwordFile = "/home/me/.secrets/haystack-clickhouse";  databases.manure = {
+    createPassword = true;                                     name = "manure_store"; user = "manure_service";
+  };                                                           passwordFile = "/run/secrets/manure-clickhouse";
+};                                                           };
+                                                           };
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `enable` | `false` | the provider |
+| `package` | `pkgs.clickhouse` | the server; asserted to be of the 26.10 line ("The version rule") |
+| `port` | `18123` | the HTTP interface on `127.0.0.1`, the server's only listener |
+| `stateDirectory` | HM `$XDG_STATE_HOME/ponygirls-clickhouse`, NixOS `/var/lib/ponygirls-clickhouse` | the state root ("The state root") |
+| `logLevel` | `information` | one of `information`, `warning`, `error`, `fatal` ("What reaches the log") |
+| `databases.KEY.name`, `.user` | `KEY` | the database and its user: `[a-z_][a-z0-9_]{0,62}`, distinct, not `default`, `system`, `information_schema`, `ponygirls_provider` |
+| `databases.KEY.passwordFile` | none | a private runtime file with the user's password, outside the store |
+| `databases.KEY.createPassword` | `false` | permission to create a missing password file; an existing one is never replaced |
+
+Read-only, for the services' modules: `connections.KEY = { url; database; user; passwordFile; readinessUnit; }`, the
+fields of `ponygirls.clickhouse.Endpoint` and of a service's `clickhouse` configuration block, and the unit after which
+the database exists and its user signs in with that file; and `manifestFile`, the provider's nonsecret manifest.
+`connections.haystack` of the examples: `url = "http://127.0.0.1:18123"`, `database = "haystack"`, `user = "haystack"`,
+`passwordFile` as given, `readinessUnit = "ponygirls-clickhouse-database-haystack.service"`.
+
+What PostgreSQL's options have and these do not: schemas and extensions (the engine creates its own tables), limits
+on connections and statement, lock and idle timeouts, and memory per statement. Here each of them would be a setting or
+a constraint of a profile, or a quota, which the engine must not find ("What the server sets"); the engine bounds its
+own statements. To bound the server's memory, bound its unit (`MemoryMax=` on `ponygirls-clickhouse.service`): a
+`max_server_memory_usage` below what the unit's control group already holds makes the server refuse every statement
+(seen while this was written: code 241 on each).
+
+## What it guarantees
+
+- **One node, one listener.** The server listens on `127.0.0.1:<port>`, HTTP, and on nothing else: no native protocol,
+  no MySQL or PostgreSQL wire, no interserver port, no Keeper, no cluster. A replicated table cannot be created.
+- **No account without a secret.** The only accounts are the provider's administrator and the keys' users. The stock
+  server's passwordless `default` user does not exist: a request that names no user, or `default` with any password or
+  none, is answered 401 (code 194), a known user with a wrong or missing password 403 (code 516). The server refuses to
+  create an account without a password, or with one stored in clear (`allow_no_password`, `allow_implicit_no_password`,
+  `allow_plaintext_password` are 0).
+- **A database and a user per key**, the user with rights in its own database only ("The restricted user").
+- **Nothing between the engine and its statements.** The default profile is empty; no setting, constraint, quota,
+  row policy or role is bound to a key's user or database. Provisioning verifies this each time and fails if it finds
+  one; it does not remove what somebody else added.
+- **A password is created once and never rotated** ("Passwords").
+- **A state root is this provider's or it is refused** ("The state root").
+- **Readiness.** `ponygirls-clickhouse-database-KEY.service` is active only after the server answered, the database
+  and the user exist as above, and a sign-in with the key's password file succeeded.
+
+What it does not:
+
+- **No replication, no backup.** One process on one directory ("Backup").
+- **No isolation of load.** Keys share the server's memory, threads and disk; no quota or limit separates them, since
+  those are what the engine must not find. A key's user may send any setting with its own statements.
+- **No confidentiality on the wire.** HTTP on loopback carries each password in a header of each request. Every local
+  account can connect to the port and try a password; a process that holds the port while the server is down would be
+  sent the passwords of whoever connects (a service's engine; this provider's provisioning sends none until the
+  server's unauthenticated `/ping` answers, and under systemd starts only after the server reported itself ready).
+- **No removal.** A key taken out of the configuration keeps its database and its user, who still signs in; drop them
+  by hand as the administrator. Nothing is deleted or rotated automatically.
+- **Home Manager: no isolation between services.** All units share one Unix account; a user's privileges in ClickHouse
+  do not keep its password file from a process of the same account. Use NixOS's separate users for that boundary.
+
+## What the server sets
+
+The written configuration (`policy.nix`, `settings`) is one file and the whole of what the server reads: nothing of the
+package's sample configuration is merged in, so a listener, an account, a profile or a log table exists only if it is
+in this table. Every entry is a setting of the server; **none is a setting of statements**: the default profile is
+empty, so every statement runs under the server's defaults and what the statement itself sends. That is why none can
+conflict with what the engine sends (`shared/clickhouse-runtime/README.md`, "Settings it relies on"): the engine's
+settings travel with each statement and there is no profile value for them to differ from; `shared-clickhouse` asks
+`system.settings` as each key's user and finds no setting changed and none constrained.
+
+| Entry | Value | Why |
+|---|---|---|
+| `listen_host`, `http_port` | `127.0.0.1`, `port` | the one listener: the interface the engine and this provider speak. No other port is written, so none is opened; the provider needs none (it provisions over the same interface) |
+| `path` | `<state root>/data/` | everything the server stores: tables, metadata, its temporary and user-file directories, the processed configuration |
+| `access_control_path` | `<state root>/data/access/` | where users and grants made by statements are kept: the keys' users, each as a salted hash |
+| `timezone` | `UTC` | the server's clock zone does not depend on the host (`/etc/localtime` is absent in a sandbox and on a NixOS without a zone). The engine sends and reads instants as epoch numbers, never as local time |
+| `umask` | `077` | the server would otherwise create its files group-readable (027) inside the private root |
+| `core_dump.size_limit` | `0` | a crash writes no memory image: the server's memory holds the passwords of requests under way |
+| `send_crash_reports.enabled` | `false` | nothing leaves the host |
+| `logger.level`, `logger.console` | `logLevel`, `1` | the log goes to the unit's standard error, that is the journal; no log file |
+| `logger.levels` | four loggers at `none` | "What reaches the log" |
+| `allow_no_password`, `allow_implicit_no_password`, `allow_plaintext_password` | `0` | the server itself refuses an account without a hashed secret, whoever asks for it |
+| `access_control_improvements.select_from_system_db_requires_grant`, `.select_from_information_schema_requires_grant` | `true` | a key's user reads no system table that tells of others (users, grants, processes, parts, server settings) |
+| `access_control_improvements.table_engines_require_grant` | `true` | a key's user creates tables of the engines it was granted and of no other |
+| `access_control_improvements.users_without_row_policies_can_read_rows` | `true` | were a row policy ever written for another user, a key's user would still read every row: with the server's default it would read none, which the engine would take for an empty state. Provisioning refuses a row policy on a key's database in any case |
+| `profiles.default` | empty | the profile every user has must exist; it holds no setting and no constraint |
+| `users.ponygirls_provider` | hash from the environment, `127.0.0.1`, profile `default`, `access_management` | the administrator ("Accounts") |
+
+Not written, and therefore absent: `tcp_port`, `mysql_port`, `postgresql_port`, `interserver_http_port`, `grpc_port`,
+`prometheus`; `remote_servers`, `zookeeper`, `keeper_server`; `query_log`, `text_log` and the other log tables (no
+table keeps a statement); `quotas`; a `default` user; `dictionaries_config`, `user_directories`; TLS. What the server
+does by default and this configuration leaves alone: its request handlers (the interface also answers, without
+credentials, `/ping`, `/replicas_status` and the built-in static pages `/play`, `/dashboard`, `/merges`, `/binary`,
+`/jemalloc`, none of which reads the store), its memory bound (0.9 of the memory it finds), its caches and thread
+pools.
+
+## Accounts
+
+**The administrator**, `ponygirls_provider`, is defined in the written configuration, reachable from `127.0.0.1` only,
+by a secret that `init` creates in the state root (`admin-password`, mode 0600). The configuration holds no secret: it
+names an environment variable, and `serve` puts the secret's SHA-256 there before it becomes the server. Whoever owns
+the state root administers the server, as with PostgreSQL's peer-authenticated owner. Nothing in the data refers to
+this secret: a lost file is replaced by a new secret at the next start.
+
+**Passwords.** A key's password is one line of visible ASCII (`!` to `~`, at most 4096 bytes): it travels in an HTTP
+header, which carries nothing else reliably (the JDK's client sends other characters as Latin-1 or refuses them).
+Another file is refused before anything is made. With `createPassword` a missing file is created (64 characters from
+48 random bytes, mode 0600, written whole and then named, replacing nothing); an existing file is read and never
+written. The server gets `SHA-256(password ‖ salt)` and the salt in the statement that creates the user, never the
+password. An existing user keeps its hash: no statement of the provider changes one. After every provisioning the
+provider signs in as the user with the file; a file that does not match **fails** the unit
+(`runtime authentication failed; existing user password was NOT rotated`) and no stored hash is changed. To change a
+password, an operator alters the user as the administrator and replaces the file.
+
+Password files follow `nix/postgres`: a managed symlink (agenix) is followed and its target checked; a file readable by
+group or others, a FIFO, a directory or a device is refused, each without blocking. On NixOS a key without
+`createPassword` gets its file through `LoadCredential`, read by the same strict reader as the PostgreSQL provider's
+(the unit's credential directory, root-owned ancestors, exactly systemd's access list for the provider's own user),
+bound to `/run/credentials/ponygirls-clickhouse-database-KEY.service/database-password`. A key with `createPassword`
+has its file created by that unit, as the user `ponygirls-clickhouse`: the directory must be that user's to write, and
+a service of another user reads the file through its own `LoadCredential`.
+
+## The restricted user
+
+`provision` leaves a key's user with exactly these privileges, replacing whatever it held (one statement, `GRANT … WITH
+REPLACE OPTION`), from this host only (`HOST LOCAL`):
+
+| Privilege | Statement of the engine that the server refuses without it (code 497) |
+|---|---|
+| `CREATE TABLE ON <database>.*` | `CREATE TABLE IF NOT EXISTS incarnation…`, the first statement of `createTables`, also when the table exists: `ClickHouseStorage.migrate` fails `store-unavailable` |
+| `INSERT ON <database>.*` | `INSERT INTO incarnation` (a writer's registration), then every commit and every staged `INSERT` |
+| `SELECT ON <database>.*` | the opening read of every unit (`SELECT … FROM control`); and the commit `INSERT` itself, whose constraint `registered` reads `incarnation` through `joinGet` (`SELECT(session, ok) ON <database>.incarnation`): reading `control` alone commits nothing |
+| `TABLE ENGINE ON Join` | `CREATE TABLE incarnation … ENGINE = Join` |
+| `TABLE ENGINE ON MergeTree` | `CREATE TABLE control … ENGINE = MergeTree`, and every staged table |
+
+Found by running, not by reading: `shared-clickhouse` revokes each in turn and sends the statement; the provisioned
+lane (`haystack-clickhouse-provisioned-jvm`) runs the engine and Haystack's storage with all five and nothing else.
+Not needed, and not granted: `CREATE TEMPORARY TABLE` (a unit's own rows travel as external data, which needs none),
+`ALTER`, `DROP`, `TRUNCATE`, `OPTIMIZE` (the engine removes and changes nothing in place), `SHOW` (implied for what a
+user may read), any source (`FILE`, `URL`, `REMOTE`, …), and everything of access management.
+
+What the user cannot do (each refused with code 497 in `shared-clickhouse`): read, write or create anything in another
+key's database, or use a table of it through `joinGet`; drop, truncate, alter, optimise or rename its own tables;
+create a database, a user, a role, a quota, a row policy, a settings profile, a function or a dictionary; grant
+anything; alter itself; create a table of another engine (`Memory`, `Log`, `URL`, `File`, a temporary one); read a
+file, a URL or another server; read `system.users`, `grants`, `processes`, `parts`, `server_settings` or
+`information_schema`; `SYSTEM` commands, `BACKUP`, `KILL QUERY`. It sees one database, its own.
+
+What it can do beyond what the engine needs, by the privileges above: create a view over its own tables (`CREATE VIEW`
+goes with `CREATE TABLE`), call functions that reach nothing (`numbers`, `values`, `format`), and send any setting
+with its own statements.
+
+## The state root
+
+```
+<stateDirectory>/            0700, the owner's
+  ponygirls-provider-v1      the marker: "clickhouse-26.10"
+  admin-password             the administrator's secret
+  data/                      the server's `path`
+```
+
+`init` (the first step of `serve`) marks a new root before anything else is written to it. It refuses, and writes
+nothing: a root with `data/` and no marker (`refusing adoption of an unmarked state root`: a server's directory this
+provider did not start, or a lost marker); a marker with another text (`unknown state root ownership marker`: the
+PostgreSQL provider's root, or another version line's); a root that is a symlink or open to group or others. No server
+starts on a refused root, and its unit fails for good: what the provider's script refuses is not tried again
+(`RestartPreventExitStatus=1`), while a server that died is started again after 5 s.
+
+**The version rule.** The server is of the 26.10 line (`26.10.x`): the line on which the engine's settings were examined
+one by one (the design's experiment 21). The options assert it, the provider's script refuses another line, and
+provisioning refuses a server that answers with another version. A root is run by the line that marked it. Moving to
+another line is a change of this provider, not of an option: the engine's examination is run again on the new server,
+the assertion and the marker rule are changed with it, and only then is it decided whether a root of the old line is
+taken over in place (ClickHouse reads an older server's directory; it does not go back) or loaded anew.
+
+**Moving a state root.** Stop `ponygirls-clickhouse.service`, move or copy the whole directory with its ownership and
+modes, set `stateDirectory`, start. The configuration's paths follow the option and nothing inside the root names its
+own place (`shared-clickhouse` copies a stopped root and serves from the copy, at another path and port).
+
+## Backup
+
+None exists yet: no tool, no schedule, no restore procedure. What an operator can rely on today is a **cold copy**:
+stop `ponygirls-clickhouse.service` (the units that require it stop with it), copy the whole state root with ownership
+and modes, start. The copy is a complete store, as above; the passwords' files are the operator's own to keep. A copy
+taken while the server runs is not a backup, and the server's own `BACKUP` to a file or a disk is refused: this
+configuration names no place for one (`backups.allowed_path`, `backups.allowed_disk`).
+
+## Lifecycle
+
+- Home Manager: `ponygirls-clickhouse.service` and `ponygirls-clickhouse-database-KEY.service`, user units.
+- NixOS: the same two, system units under the system user `ponygirls-clickhouse`, which owns the state root.
+- The server's unit is `Type=notify`: it is active when the server listens, so a database unit (`Requires`, `After`)
+  starts against a server that answers; `provision` still waits up to 60 s for it, as when it is run by hand.
+- The server's unit names no database and a key's unit names that key only: adding, changing or removing a key
+  changes neither the server's unit nor another key's, and no application package is an input of either.
+- A service's own migration unit is ordered after its key's readiness unit, as with PostgreSQL. A restart of the
+  server is a restart for every key; the engine registers anew with the new incarnation (its `registered` constraint).
+
+**NixOS: a unit of its own, not `services.clickhouse`.** NixOS's module copies the package's sample configuration
+(five listeners, the passwordless administrator `default` open to every address the server listens on, sample
+clusters, log tables) and offers only files merged over it. Closing that would be a list of removals to keep in step
+with each release's sample file, and the server would run a configuration that no check of this repository ran. Here
+the written configuration is the whole configuration, the same file under Home Manager, under NixOS and in the checks.
+The two do not touch: another unit, another user, another state root, another port; a host can run both.
+The unit runs with `ProtectSystem=strict` and the state root as its only writable path.
+
+## What reaches the log
+
+The server writes to its unit's log at `logLevel`. Four loggers are off: `executeQuery`, `DynamicQueryHandler`,
+`AsynchronousInsertQueue` and the parallel parser's own. Through them a failed statement reached the log with its text
+and with the values its error quotes (a value that does not parse, a parameter, a row, the columns of a violated
+constraint). `shared-clickhouse` sends such statements with seven canaries, one in a body cut short, and finds none
+of them in the log. This is a list of loggers seen to do it on 26.10.4.207, not a property of the server: treat the
+log as possibly holding fragments of statements. A failed sign-in is logged with the user's name and without a
+password. The levels `debug` and `trace` are not offered: they log request addresses, which carry parameters.
+The provider's script prints one line on failure, a fixed reason without a value, and exits 1.
+
+## Checks
+
+- `shared-clickhouse`: the provider's script with the written configuration and the manifest of `policy.nix`, on
+  servers the build owns: the state root's marks and refusals, the one listener, requests without a secret, what the
+  server sets, provisioning and its repetition, the privileges one by one, isolation between four keys, passwords,
+  the log, stop, kill and restart, a copied root; and the password-file and loaded-credential contracts.
+- `haystack-clickhouse-provisioned-jvm` (`haystack/scripts/test-clickhouse-provisioned.sh`): the engine and Haystack's
+  storage as a key's user, on a server the provider's script started and provisioned.
+- `shared-clickhouse-modules`: both adapters as they evaluate, alone and beside the services' modules and the
+  PostgreSQL provider; imported and not enabled they render what was rendered without them.
+- `clickhouse-unit-graph-vm`, `hm-clickhouse-unit-graph-vm`: the exported modules' units under real systemd in an owned
+  VM, system and user, with explicitly synthetic consumers (no service is wired to the provider yet): boot, the
+  loaded credential read in its actual unit (NixOS), a consumer's restart, the server's restart, its kill and automatic
+  restart, manual stop and start, a replaced password (NixOS), a key added and taken out by a configuration switch
+  without a restart of anything else, a state root without its marker.
+
+All are members of `verify-all`, beside the PostgreSQL provider's; the provisioned lane is also a member of
+`verify-haystack`.

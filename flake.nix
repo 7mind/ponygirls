@@ -390,6 +390,8 @@
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # The server nix/tests/with-owned-clickhouse.py owns for the suites of shared/clickhouse-runtime.
           CLICKHOUSE_BIN = "${pkgs.clickhouse}/bin/clickhouse";
+          # The managed provider's manifest for the server nix/tests/with-provisioned-clickhouse.py starts (the provisioned lane).
+          PONYGIRLS_CLICKHOUSE_MANIFEST = "${(import ./nix/tests/provisioned-clickhouse-fixture.nix { inherit pkgs; }).manifest}";
         });
         packages = {
           llm-skills = skills.package;
@@ -1333,8 +1335,8 @@
           chronicle-backend = self.packages.${system}.chronicle.backendValidation;
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
-            chronicle-backend-full haystack-jvm haystack-clickhouse-jvm blabber-jvm shared-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm
-            retrieval-clickhouse-jvm;
+            chronicle-backend-full haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm blabber-jvm shared-jvm clickhouse-runtime-jvm
+            service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
           chronicle-account-e2e = pkgs.callPackage ./nix/tests/chronicle-account-e2e.nix {
             chroniclePackage = self.packages.${system}.chronicle;
@@ -1355,6 +1357,9 @@
             haystackModule=self.nixosModules.haystack;
             manureModule=self.nixosModules.manure;
           };
+          # The managed ClickHouse provider's own units under real systemd: the NixOS module's, and Home Manager's user units.
+          clickhouse-unit-graph-vm = import ./nix/tests/clickhouse-unit-graph-vm.nix { inherit pkgs; clickhouseModule = self.nixosModules.service-clickhouse; };
+          hm-clickhouse-unit-graph-vm = import ./nix/tests/hm-clickhouse-unit-graph-vm.nix { inherit pkgs; clickhouseHmModule = self.homeManagerModules.service-clickhouse; };
           haystack-browser = import ./nix/tests/haystack-browser.nix {
             inherit pkgs;
             haystackPackage = self.packages.${system}.haystack;
@@ -1383,6 +1388,8 @@
           shared-postgres-modules = import ./nix/tests/shared-postgres-modules.nix { inherit pkgs nixpkgs; };
           provider-credential-transports = import ./nix/tests/provider-credential-transports.nix { inherit pkgs; };
           shared-postgres = import ./nix/tests/shared-postgres.nix { inherit pkgs; };
+          shared-clickhouse = import ./nix/tests/shared-clickhouse.nix { inherit pkgs; };
+          shared-clickhouse-modules = import ./nix/tests/shared-clickhouse-modules.nix { inherit pkgs nixpkgs inputs; };
           chronicle-modules = import ./nix/tests/chronicle-modules.nix { inherit pkgs nixpkgs; chronicleModule = self.nixosModules.chronicle; };
           chronicle-hm-server = import ./nix/tests/chronicle-hm-server.nix { inherit pkgs; chronicleModule = self.homeManagerModules.chronicleServer; };
           agentic-services-hm-eval = import ./nix/tests/agentic-services-hm-eval.nix { inherit pkgs inputs; agenticServicesModule = self.homeManagerModules.agenticServicesServer; };
@@ -1497,7 +1504,9 @@
                 haystack-hm-eval haystack-run-check shared-jvm account-web-browser
                 # Haystack's ClickHouse storage, and the engine and the two shared adapters it is built on
                 # (shared/clickhouse-runtime, shared/service-auth-clickhouse, shared/retrieval-clickhouse).
-                haystack-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
+                haystack-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm
+                # The same storage as the restricted user of a database the managed ClickHouse provider made (nix/clickhouse).
+                haystack-clickhouse-provisioned-jvm;
               inherit (packages) haystack-cli;
             };
             manure = {
@@ -1511,7 +1520,9 @@
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules
                 provider-credential-transports agentic-services-credentials agentic-services-hm-eval runtime-token oci-images
-                service-unit-graph-vm hm-service-unit-graph-vm;
+                service-unit-graph-vm hm-service-unit-graph-vm
+                # The managed ClickHouse provider (nix/clickhouse), check for check beside the PostgreSQL provider's.
+                shared-clickhouse shared-clickhouse-modules clickhouse-unit-graph-vm hm-clickhouse-unit-graph-vm;
             };
           in {
             verify-chronicle = pkgs.linkFarm "verify-chronicle" chronicle;
@@ -1540,6 +1551,8 @@
         homeManagerModules.manure = import ./nix/hm/manure.nix;
         homeManagerModules.service-postgres = import ./nix/hm/service-postgres.nix;
         nixosModules.service-postgres = import ./nix/nixos/service-postgres.nix;
+        homeManagerModules.service-clickhouse = import ./nix/hm/service-clickhouse.nix;
+        nixosModules.service-clickhouse = import ./nix/nixos/service-clickhouse.nix;
         # OCI image packaging: `lib.oci` exposes one spec per service plus the
         # generic mkServiceImage builder (see nix/pkg/oci/default.nix).
         lib.oci = { pkgs }: pkgs.callPackage ./nix/pkg/oci/default.nix { };

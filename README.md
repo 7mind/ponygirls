@@ -706,6 +706,12 @@ Haystack and Manure.
   host's single `postgresql.service`, with isolated application roles/databases,
   explicit schemas and logical backup/restore tooling. It does not adopt an
   existing unmarked cluster or rotate existing role passwords.
+- **`nixosModules.service-clickhouse`**, **`homeManagerModules.service-clickhouse`** —
+  a managed single-node ClickHouse on loopback, with one database and one
+  restricted user per key (`ponygirls.serviceClickhouse`): the store of the
+  ClickHouse storage adapters. It refuses a state root it did not mark and never
+  rotates a password; see `nix/clickhouse/README.md`. No service module consumes
+  it yet.
 - **`nixosModules.chronicle`** — the native archive/search server, consuming an
   explicit database connection, runtime credentials and optional reverse proxy.
   `homeManagerModules.chronicle` configures MCP access and the opt-in Linux
