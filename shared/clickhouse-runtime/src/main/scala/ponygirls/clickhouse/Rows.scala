@@ -91,7 +91,12 @@ private[clickhouse] object Rows {
         (row.columns.a1 ++ row.columns.a2).map(item => utf8(item) + ArrayItemBytes).sum
     case Change.Delete(kind, key) => RowOverheadBytes + utf8(kind) + utf8(key)
   }
-  private val ArrayItemBytes = 16L
+  val ArrayItemBytes = 16L
+
+  /** The order of keys: by their UTF-8 bytes, as the server compares and orders a `String`. It is the order of the
+    * code points, and not that of a JVM string's units (U+FFFF is before U+1F600 here and after it there). */
+  val keyOrder: Ordering[String] = (one: String, other: String) =>
+    java.util.Arrays.compareUnsigned(one.getBytes(StandardCharsets.UTF_8), other.getBytes(StandardCharsets.UTF_8))
 
   private def common(header: Header): List[(String, Json)] = List(
     "commit_id" -> Json.fromString(header.commitId), "prev" -> Json.fromLong(header.prev), "void" -> Json.fromInt(if (header.void) 1 else 0),
