@@ -80,12 +80,15 @@ object HaystackRetrieval {
     * of a revision of this item from the same unit of work; none for a revision the store no longer holds. */
   private[haystack] def reproject(index: RetrievalUnit, policy: ProjectionPolicy, item: StoredItem, authorOf: Long => Option[String]): Unit = {
     index.put(policy.project(item))
+    attribute(index, item, authorOf)
+  }
+  /** The second half of [[reproject]], for a store that asks the index first which publications have no owners. */
+  private[haystack] def attribute(index: RetrievalUnit, item: StoredItem, authorOf: Long => Option[String]): Unit =
     // The publication can lag the head, including across projection policy changes.
     // Use only its exact revision's author; missing history leaves the publication hidden.
     index.backfillPublishedOwners(item.key.qualified) { version =>
       originatingRevision(version).flatMap(authorOf).fold(Set.empty[String])(author => Set(item.metadata.createdBy, author))
     }
-  }
 }
 
 /** Ranked retrieval over the index of Haystack's storage, whatever keeps it: the queries of `/api/v1/retrieve` and of
