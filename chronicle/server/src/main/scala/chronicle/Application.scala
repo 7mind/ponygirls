@@ -3,8 +3,10 @@ import chronicle.api.*
 import cats.effect.IO
 import cats.syntax.all.*
 import java.util.UUID
-/** `rawArchive`: the whole-file read of GetRaw, which is on no port yet (the raw reads get theirs with the raw stream). */
-final class Application(archive: SessionReads,rawArchive: PostgresArchive,searchIndex: SearchIndex,embedder: Embedder,auth: Auth,db: Database,collectors: CollectorProgress,archiveIndex: ArchiveIndex,activityIndex: ActivityIndex,hints: ExpressionHintIndex,usage: ModelUsageView) {
+/** `rawArchive`: the whole-file read of GetRaw, which is on no port yet (the raw reads get theirs with the raw stream).
+  * `db`: for the two transactions in which a browser's credential is read again (the credentials get their port with
+  * the accounts); the epochs are read through `epochs`. */
+final class Application(archive: SessionReads,rawArchive: PostgresArchive,searchIndex: SearchIndex,embedder: Embedder,auth: Auth,db: Database,epochs: AccessEpochs,collectors: CollectorProgress,archiveIndex: ArchiveIndex,activityIndex: ActivityIndex,hints: ExpressionHintIndex,usage: ModelUsageView) {
   def collectorProgress(i: Identity,r: CollectorProgressUpdate): CollectorProgressAck = collectors.update(i,r)
   private val emptyFilter = SearchFilter(None,None,None,None,Nil)
   def operationVersion(i: Identity,e: ClientEnvelope,version: String): IO[Result] = {
@@ -48,10 +50,10 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
     }
   }
   def contextReadAccess(expected: Identity,fresh: IO[Identity]): IO[ReadAccess] =
-    IO.blocking(db.transaction(SecurityEpoch.current)).map { epoch =>
+    IO.blocking(epochs.security()).map { epoch =>
       val current=fresh.flatTap { identity => IO.blocking {
         Check(identity.user.id==expected.user.id && identity.browser==expected.browser && identity.credentialHash==expected.credentialHash,"unauthorized","context credential changed")
-        Check(db.transaction(SecurityEpoch.current)==epoch,"authorization-changed","access changed during context read")
+        Check(epochs.security()==epoch,"authorization-changed","access changed during context read")
       }}
       ReadAccess(current,ReadBudget.unrestricted)
     }
@@ -78,11 +80,11 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
       case Operation.Related(id,limit) =>
         Check.page(0,limit)
         // The seed and retrieval use separate snapshots. Results still depend on the seed's generation.
-        IO.blocking(db.transaction(IndexedRead.epoch)).flatMap { epoch =>
+        IO.blocking(epochs.indexing()).flatMap { epoch =>
           access.blocking(i => archive.pageChunks(i.user.id,id,0,1,None,budget).chunks.headOption.map(_.summary).getOrElse("")).flatMap { text =>
             if(text.isEmpty) IO.pure(Result.Related(RelatedResult(Nil)))
             else query(access,SearchQuery(text.take(2048),SearchMode.Lexical,emptyFilter,math.min(limit+1,100),0)).map(r => Result.Related(RelatedResult(r.hits.filterNot(_.session.id==id).take(limit))))
-          }.flatTap(_ => IO.blocking(IndexedRead.verify(db,epoch)))
+          }.flatTap(_ => IO.blocking(epochs.requireIndexing(epoch)))
         }
       case Operation.Facets(f) => access.blocking(i => Result.Facets(searchIndex.facets(i.user.id,f,budget)))
       case Operation.IngestStatus(offset,limit) => access.blocking(i => Result.Status(archive.statuses(i.user.id,offset,limit,budget)))
