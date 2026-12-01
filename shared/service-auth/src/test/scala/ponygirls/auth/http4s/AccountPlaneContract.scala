@@ -1450,6 +1450,61 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       assertEquals(signingIn(w, clients.next(), "bob", Password)._1.status, Status.Ok)
     }
   }
+
+  // ---- and when it comes to be one: the check that was made is of the password itself, and it is right ----
+  //
+  // The other direction. A sign-in is verified while the service accepts its password: the check is made of the
+  // password itself, against the user's hash, and finds it right. Before the deciding unit a reload publishes a
+  // configuration in which that password is the secret of a configured token. The unit finds a password the service
+  // refuses now, and the check that was made is not one of a refused password: used as the answer it would sign in,
+  // with a bearer secret as the password, a caller the service refuses from that reload on. The attempt is refused as
+  // the refused password it has become, without a second derivation (`Derived`, rule 2).
+  test("a declared sign-in whose password was verified as the user's own, and right, and is the secret of a configured token when it is decided is " +
+      "unauthorized without a cookie, at one derivation and two units of work: the check that was made is not used, and none is made in its place") {
+    val paced = new Paced
+    world(refusingBearers, paced = Some(paced)) { w =>
+      val clients = strangers
+      // Dora's password has the form of a bearer secret; at first no token has it as its secret.
+      val secret = Secrets.generate()
+      val doraFile = write("dora.password", ponygirls.auth.Password.hash(secret.toCharArray))
+      /** The configuration with Dora; `configured`: Bob has a configured token whose secret is Dora's password. */
+      def declaring(configured: Boolean): PlaneSnapshot = {
+        val late = if (configured) Vector(DeclaredTokenConfig("late", write("late.sha", Secrets.digest(secret)))) else Vector.empty
+        val loaded = DeclaredUsers.load(Vector(
+            DeclaredUserConfig("alice", "human", "Alice", Vector(DeclaredTokenConfig("browser", write("alice.sha", Secrets.digest(Configured)))),
+              Some("alice"), Some(passwordFile), true, true),
+            DeclaredUserConfig("bob", "human", "Bob", late, Some("bob"), Some(passwordFile), true, false),
+            DeclaredUserConfig("dora", "human", "Dora", Vector.empty, Some("dora"), Some(doraFile), true, false)),
+          DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Bounded).fold(r => fail(s"refused: $r"), identity)
+        PlaneSnapshot(loaded.users, loaded.directory, None, loaded.tokens)
+      }
+      /** `snapshot` installed and published, as a reload does; the units of work it took. */
+      def reloaded(snapshot: PlaneSnapshot): IO[Int] = for {
+        before <- IO(w.store.transactions.get)
+        _ <- w.service.install(snapshot) *> IO(w.snapshot.set(snapshot))
+      } yield w.store.transactions.get - before
+      val (accepted, refusing) = (declaring(configured = false), declaring(configured = true))
+      val doraHash = accepted.users.find(_.id == "dora").flatMap(_.passwordHash).getOrElse(fail("no hash"))
+      reloaded(accepted).unsafeRunSync()
+      // The control: verified and decided while the service accepts the password, it signs in.
+      val (signed, signedCost) = costOf(w, paced, doraHash)(signingIn(w, clients.next(), "dora", secret))
+      assertEquals((signed._1.status, cookieOf(signed._1).nonEmpty, signedCost), (Status.Ok, true, Cost(Vector(AccountHash), units = 2, rowWrites = 0)),
+        "the control: verified and decided while the service accepts the password")
+      // Verified while the service accepts the password (the hold is of the password itself: the hasher was given it,
+      // not a random secret in its place), decided after the reload that makes it a configured token's secret.
+      val reloading = new AtomicInteger
+      val (late, lateCost) = costOf(w, paced, doraHash)(decidedAfter(w, paced, clients, "dora", secret, None)(reloaded(refusing).map(reloading.set)))
+      assertEquals((answered(late), lateCost.copy(units = lateCost.units - reloading.get)), (Refused, Cost(Vector(AccountHash), units = 2, rowWrites = 0)),
+        "verified as the user's own password, decided when the service refuses it as a bearer secret")
+      // What the same sign-in is answered and costs when it is verified and decided under the refusal: the same.
+      val (refused, refusedCost) = costOf(w, paced, doraHash)(signingIn(w, clients.next(), "dora", secret))
+      assertEquals((answered(refused), refusedCost), (Refused, Cost(Vector(AccountHash), units = 2, rowWrites = 0)), "verified and decided under the refusal")
+      assertEquals(shown(late), shown(refused), "the reply differs from the one of the sign-in verified and decided under the refusal")
+      // Nothing of the attempt remained: once the reload is taken back, the password signs in.
+      reloaded(accepted).unsafeRunSync()
+      assertEquals(signingIn(w, clients.next(), "dora", secret)._1.status, Status.Ok)
+    }
+  }
 }
 
 /** BA: the types this stage added print no credential. */
