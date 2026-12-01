@@ -212,6 +212,57 @@ abstract class IndexingWorkerTest extends BackendSuite {
     assertEquals(again.map(claim => (claim.sourceId,claim.attempt)),Some(("one",2)))
     assertEquals(f.index.unit(_.accepted(again.get,0,1)),None)
   }
+  // A short pause through the worker's constructor: the production pacing is IndexingWorkerRepeatsTest's.
+  private val pacing=IndexingWorker.Repeats(40.millis,3)
+  /** A plan that refuses nothing: what a case arms once the store is to take every unit again. */
+  private def settled(store: FailingStore,call: IndexCall): Unit = store.refuse(call,StorageFailureClass.ConflictWithWriter,_ => false,_ => ())
+  test("Blackbox-GoodCommunication: a step that the store goes on refusing while the claim stays current is made again a bounded number of times, after a pause each time: then the attempt ends under conflict-with-writer and the job is returned with its back-off") {
+    val f=fixture(); val calls=new AtomicInteger(); val refusals=new AtomicInteger(); val clock=new ManualClock(start); val events=new ConcurrentLinkedQueue[IndexingEvent]()
+    f.index.put(source("one","alpha",Set("reader")))
+    val store=new FailingStore(f.index.store)
+    val worker=new IndexingWorker(store,counting(calls),1,30,100.millis,clock.now,recorded(events),pacing)
+    store.refuse(IndexCall.Accept,StorageFailureClass.ConflictWithWriter,_ => true,_ => { refusals.incrementAndGet(); () })
+    val began=System.nanoTime()
+    assertEquals(worker.once.attempt.unsafeRunSync(),Left(StorageFailure(StorageFailureClass.ConflictWithWriter,None)))
+    val elapsed=(System.nanoTime()-began).nanos
+    // The acceptance was made once and again `limit` times, each repeat after the pause and none before it.
+    assertEquals(refusals.get(),pacing.limit+1)
+    assert(elapsed>=pacing.pause*pacing.limit.toLong,elapsed)
+    assertEquals(calls.get(),1)
+    val repeated=IndexingEvent.UnitRepeated(f.namespace,"one",1,"conflict-with-writer")
+    assertEquals(events.asScala.toList,List.fill(pacing.limit)(repeated):+IndexingEvent.AttemptFailed(f.namespace,"one",1,Some(start.plusSeconds(2)),"conflict-with-writer"))
+    // The job was returned, with the back-off of its first attempt; once the store takes the unit, the next attempt publishes.
+    settled(store,IndexCall.Accept)
+    assertEquals(worker.once.unsafeRunSync(),false)
+    clock.advance(RetrievalUnit.RetryBase)
+    assertEquals(worker.once.unsafeRunSync(),true)
+    assertEquals(calls.get(),2)
+    assertEquals(f.index.search(query(RetrievalMode.Semantic)).total,1L)
+  }
+  test("Blackbox-GoodCommunication: the return of a job that the store goes on refusing is given up after the same bound: the event names no retry time, and the job is claimed again when its lease has ended") {
+    val f=fixture(); val refusals=new AtomicInteger(); val clock=new ManualClock(start); val events=new ConcurrentLinkedQueue[IndexingEvent]()
+    f.index.put(source("one","alpha",Set("reader")))
+    val store=new FailingStore(f.index.store)
+    val outage=new EmbeddingClient {
+      def documents(text: List[String]): IO[List[List[Double]]] = IO.raiseError(RetrievalError("model-http","controlled fixture outage"))
+      def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("not a query"))
+    }
+    val worker=new IndexingWorker(store,outage,1,30,100.millis,clock.now,recorded(events),pacing)
+    store.refuse(IndexCall.Fail,StorageFailureClass.ConflictWithWriter,_ => true,_ => { refusals.incrementAndGet(); () })
+    val began=System.nanoTime()
+    assertEquals(worker.once.attempt.unsafeRunSync().left.map(refusal),Left("model-http"))
+    val elapsed=(System.nanoTime()-began).nanos
+    assertEquals(refusals.get(),pacing.limit+1)
+    assert(elapsed>=pacing.pause*pacing.limit.toLong,elapsed)
+    val repeated=IndexingEvent.UnitRepeated(f.namespace,"one",1,"conflict-with-writer")
+    assertEquals(events.asScala.toList,List.fill(pacing.limit)(repeated):+IndexingEvent.AttemptFailed(f.namespace,"one",1,None,"model-http"))
+    // Nothing returned the job: no back-off makes it due, and it is claimed again as any job whose lease has ended.
+    settled(store,IndexCall.Fail)
+    clock.advance(RetrievalUnit.RetryCap)
+    assertEquals(worker.once.unsafeRunSync(),false)
+    f.endLeases()
+    assertEquals(f.index.claim().map(claim => (claim.sourceId,claim.attempt)),Some(("one",2)))
+  }
   test("Blackbox-GoodCommunication: a claim the store refuses because another writer committed first gives the worker no job and costs the job nothing: its next claim is its first") {
     val f=fixture(); val calls=new AtomicInteger(); val events=new ConcurrentLinkedQueue[IndexingEvent]()
     f.index.put(source("one","alpha",Set("reader")))

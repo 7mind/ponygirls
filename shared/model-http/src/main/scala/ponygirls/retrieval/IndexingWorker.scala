@@ -28,13 +28,19 @@ enum IndexingEvent {
   * `publish` and `fail` are units of their own that write.
   *
   * '''A unit the store refuses because another writer committed first''' (`conflict-with-writer`,
-  * [[ponygirls.storage.StorageFailureClass]]) costs a claimed job nothing. Nothing of such a unit exists, so the worker
-  * makes it again at once, within the attempt: the acceptance with the vectors it holds (the batch is not sent to the
-  * embedding endpoint again), the publication, the renewal of the lease beside a step in progress, the return of the
-  * job. No attempt and no back-off is charged, and every repeat reaches `events` as `UnitRepeated`. The repeats are
-  * bounded by the claim: once it is no longer current (its lease has ended unrenewed, or the job was superseded) the
-  * unit fails `stale-claim` instead, and the attempt ends as a lost lease ends it. A refused claim gives the worker no
-  * job and costs the job nothing either: it asks again after `pollInterval`.
+  * [[ponygirls.storage.StorageFailureClass]]) costs a claimed job nothing while the refusals are few. Nothing of such a
+  * unit exists, so the worker makes it again within the attempt: the acceptance with the vectors it holds (the batch is
+  * not sent to the embedding endpoint again), the publication, the renewal of the lease beside a step in progress, the
+  * return of the job. No attempt and no back-off is charged, and every repeat reaches `events` as `UnitRepeated`. The
+  * repeats are paced and bounded (`repeats`, [[IndexingWorker.Repeats]]): the worker waits `repeats.pause` before each,
+  * and makes one unit again at most `repeats.limit` times. A unit the store still refuses then has failed
+  * `conflict-with-writer`, and is handled as every other failure of a step is: the attempt ends under that code and
+  * the job is returned with the back-off of its attempt; the return itself, refused that often, is given up, and the
+  * job is claimed again when its lease has ended. So a store that goes on refusing neither occupies a processor nor
+  * keeps a claim for ever. The repeats are bounded by the claim as well: once it is no longer current (its lease has
+  * ended unrenewed, or the job was superseded) the unit fails `stale-claim` instead, and the attempt ends as a lost
+  * lease ends it. A refused claim gives the worker no job and costs the job nothing either: it asks again after
+  * `pollInterval`.
   *
   * '''Every other failure of the store''' is handled as every other failure of a step and named in the event by the
   * store's code: a unit whose outcome is unknown is never made again in place. A failed claim gives the worker no job:
@@ -44,21 +50,28 @@ enum IndexingEvent {
   * runs out with its lease, a vector accepted again changes nothing, a publication is made once, and `fail` returns no
   * time once the claim is no longer current. No number of attempts is final.
   */
-final class IndexingWorker(store: RetrievalStore,embedder: EmbeddingClient,batchSize: Int,leaseSeconds: Int,pollInterval: FiniteDuration,clock: IO[Instant],events: IndexingEvent => IO[Unit]) {
-  RetrievalChecks(batchSize>=1 && batchSize<=1024 && leaseSeconds>=3 && leaseSeconds<=86400 && pollInterval>Duration.Zero,"config","invalid retrieval worker limits")
+final class IndexingWorker(store: RetrievalStore,embedder: EmbeddingClient,batchSize: Int,leaseSeconds: Int,pollInterval: FiniteDuration,clock: IO[Instant],events: IndexingEvent => IO[Unit],val repeats: IndexingWorker.Repeats) {
+  /** The worker with the production pacing of its repeats ([[IndexingWorker.Repeats.production]]). */
+  def this(store: RetrievalStore,embedder: EmbeddingClient,batchSize: Int,leaseSeconds: Int,pollInterval: FiniteDuration,clock: IO[Instant],events: IndexingEvent => IO[Unit]) =
+    this(store,embedder,batchSize,leaseSeconds,pollInterval,clock,events,IndexingWorker.Repeats.production)
+  RetrievalChecks(batchSize>=1 && batchSize<=1024 && leaseSeconds>=3 && leaseSeconds<=86400 && pollInterval>Duration.Zero && repeats.pause>Duration.Zero && repeats.limit>=1,"config","invalid retrieval worker limits")
   /** A retrieval error's own code, the store's code for a failure of the store, otherwise `internal`. */
   private def code(error: Throwable): String = error match {
     case e: RetrievalError => e.code
     case other => store.failureCode(other).getOrElse("internal")
   }
-  /** A unit of work of the claimed job, made again for as long as the store refuses it because another writer
-    * committed first: nothing of a refused unit exists, so the attempt goes on. It ends with the unit's result or with
-    * its first other failure; a claim that is no longer current fails the unit `stale-claim`, so the repeats end with
-    * the lease at the latest. Each repeat reaches `events`. */
-  private def unrefused[A](claim: WorkClaim,unit: IO[A]): IO[A] = unit.recoverWith {
-    case refused if StorageFailure.classOf(refused).contains(StorageFailureClass.ConflictWithWriter) =>
-      events(IndexingEvent.UnitRepeated(store.namespace,claim.sourceId,claim.attempt,StorageFailureClass.ConflictWithWriter.code)) *>
-        IO.cede *> unrefused(claim,unit)
+  /** A unit of work of the claimed job, made again while the store refuses it because another writer committed first:
+    * nothing of a refused unit exists, so the attempt goes on. Before each repeat the worker waits `repeats.pause`, and
+    * it makes the unit again at most `repeats.limit` times: the refusal after the last repeat is the unit's failure. It
+    * ends with the unit's result or with its first other failure; a claim that is no longer current fails the unit
+    * `stale-claim`, so the repeats end with the lease at the latest. Each repeat reaches `events`. */
+  private def unrefused[A](claim: WorkClaim,unit: IO[A]): IO[A] = {
+    def made(repeated: Int): IO[A] = unit.recoverWith {
+      case refused if repeated<repeats.limit && StorageFailure.classOf(refused).contains(StorageFailureClass.ConflictWithWriter) =>
+        events(IndexingEvent.UnitRepeated(store.namespace,claim.sourceId,claim.attempt,StorageFailureClass.ConflictWithWriter.code)) *>
+          IO.sleep(repeats.pause) *> made(repeated+1)
+    }
+    made(0)
   }
   private def process(claim: WorkClaim): IO[Unit] = {
     def again[A](unit: IO[A]): IO[A] = unrefused(claim,unit)
@@ -101,4 +114,15 @@ final class IndexingWorker(store: RetrievalStore,embedder: EmbeddingClient,batch
     case Right(true) => IO.cede
     case _ => IO.sleep(pollInterval)
   }.foreverM
+}
+object IndexingWorker {
+  /** How the worker makes a unit of work again that the store refused because another writer committed first: it waits
+    * `pause` before each repeat and makes one unit again at most `limit` times. */
+  final case class Repeats(pause: FiniteDuration,limit: Int)
+  object Repeats {
+    /** A refused unit is made again after 50 ms, at most 20 times: a second of waiting for one unit, beside what the
+      * unit itself takes. A unit is refused only when another process committed between its first read and its commit;
+      * twenty refusals in a row say that the other writer does not stop. */
+    val production: Repeats = Repeats(50.millis,20)
+  }
 }
