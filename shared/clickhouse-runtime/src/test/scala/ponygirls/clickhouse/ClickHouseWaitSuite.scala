@@ -85,6 +85,15 @@ final class ClickHouseWaitSuite extends ServerSuite {
     assertEquals(waited(wire, 60.seconds), (Left(RuntimeFailure("credential-file")), Nil, Duration.Zero))
   }
 
+  test("an interrupt ends the attempt in flight and the wait with it: nothing is reported and no further attempt is made") {
+    // As the wire ends an exchange whose thread was interrupted: the attempt is lost and the interrupt is kept.
+    val wire = new Answers(_ => { Thread.currentThread().interrupt(); throw WireLost(WireLost.Reason.Connection) }, ready)
+    val (outcome, lines, moved) = waited(wire, 60.seconds)
+    val interrupted = Thread.interrupted()
+    assert(outcome.left.exists(_.isInstanceOf[InterruptedException]), outcome.toString)
+    assertEquals((lines, moved, wire.requests.size, interrupted), (Nil, Duration.Zero, 1, false))
+  }
+
   test("a start names the wait's failure and the engine's own by their codes; without the module's names they are internal") {
     def line(error: Throwable, known: StartFailure.Known): String = StartFailure.line("service", "database-wait", StartFailure.classify(error, known), None)
     assertEquals(line(ClickHouseWaitFailure("clickhouse-unreachable", timedOut = true), ClickHouseStart.known),
