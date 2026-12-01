@@ -452,7 +452,7 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   search reads the corpus for every query (0.56 to 0.88 s at 20 000 items; the query language's exact numbers have no
   counterpart in ClickHouse's SQL, and a statement for the queries without them took 66 ms); a query of the index
   pays about 27 ms for each hit it delivers (the port's delivery check, hit by hit); start-up reads the index three
-  times for each item (8 minutes at 20 000 items). No port sentence had to be weakened. One addition outside
+  times for each item (at the measured rate, 8 minutes for 20 000 items). No port sentence had to be weakened. One addition outside
   Haystack: `Engines.over(db, units, wire)` in the engine's test support. Record: `haystack/server/README.md`,
   "Storage on ClickHouse"; the design's 6.4. Evidence: `.local/storage-ports/evidence/haystack-clickhouse/`.
 
