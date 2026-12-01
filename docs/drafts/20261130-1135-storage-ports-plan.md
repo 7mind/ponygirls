@@ -29,8 +29,13 @@ until step 3.
   `--no-ff`, add a Log line, then land with `land-storage-ports-2.sh` on a clean detached worktree of the head.
   Q265 is answered: option 1 (the longer per-test bound of the two ClickHouse legs stays, as built) and option 2
   in addition if a measurement shows that fsync is most of the time: **that measurement is not made yet**
-  (read the options with `decisions get Q265`). Still open: Q266. The session that wrote this ran out of
-  context here.
+  (read the options with `decisions get Q265`). Q266 is answered (option 1): change the account port now, for
+  all three stores (the password is verified outside the unit, a compare-and-set inside), as its own reviewed
+  slice with the account contracts and a statement trace showing what changes on PostgreSQL; Haystack on
+  ClickHouse is then built on the corrected port. **Not started**: it comes before S2-H2. No decision is open.
+  The session that wrote this ran out of context here. The harness slice: agent
+  `da6dffab-4953-4c66-a0f4-b367868be3bc`, task run `2ce15a3c-7b4a-489a-9ae4-23f39c83ae73`, worktree
+  `~/.pi/agent/subagents/01a22aa1-8b9d-76bd-a6ef-7fe0c298b82b/worktrees/wt-ponygirls-70aa569a0a61-1796118967471`.
 - `main` is at `8c4b711b`: fully verified (`scripts/verify all`, restart acceptance POOL, native indexing
   recovery). It holds step 1 for the shared libraries, Haystack, Manure and Blabber (slices A, B, D, E, E2, G1),
   for Chronicle the slices C, F0, F1, F3a and F3b, the corrections H1 and H2, and the ClickHouse design.
