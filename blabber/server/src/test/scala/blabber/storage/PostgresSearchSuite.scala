@@ -178,6 +178,7 @@ final class PostgresSearchSuite extends ChatSuite {
           if (failing.get) throw new IllegalStateException("synthetic commit failure, rolled back") else result
         }
         def read[A](work: ChatReads => A): IO[A] = transaction(work)
+        def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)
       }
       withEmbedded(database, store, othersDirectAllowed = true) { e => for {
         _ <- e.world.attach(Alice, "pi:a1", "api")
@@ -317,6 +318,7 @@ final class PostgresSearchSuite extends ChatSuite {
           }
         }))
         def read[A](work: ChatReads => A): IO[A] = transaction(work)
+        def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)
       }
       withEmbedded(database, store, othersDirectAllowed = true) { e => for {
         _ <- e.world.attach(Erin, "pi:e1", "scout")
@@ -604,6 +606,7 @@ final class PostgresSearchSuite extends ChatSuite {
       val store: ChatStore = new ChatStore {
         def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction(connection => work(PostgresChatStore.on(recording(connection), embeddedIndex, NoAccounts)))
         def read[A](work: ChatReads => A): IO[A] = transaction(work)
+        def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)
       }
       withEmbedded(database, store, store, embeddedIndex, othersDirectAllowed = true, None,
         CandidatePolicy.candidatesPerLeg) { e => for {

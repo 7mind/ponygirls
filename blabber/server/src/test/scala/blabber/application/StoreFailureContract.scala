@@ -285,3 +285,4 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
 
 final class MemoryStoreFailureSuite extends StoreFailureContract(MemoryAdapter)
 final class PostgresStoreFailureSuite extends StoreFailureContract(PostgresAdapter)
+final class BatchingStoreFailureSuite extends StoreFailureContract(BatchingAdapter)

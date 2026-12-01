@@ -70,6 +70,11 @@ final class PostgresChatStore(database: JdbcDatabase, index: PostgresRetrieval, 
     * statement and so one state (the caller's standing is several); the unit waits for no row lock, and no unit that
     * writes waits for it. */
   def read[A](work: ChatReads => A): IO[A] = database.transaction(connection => work(PostgresChatStore.reads(connection, index, accounts)))
+  /** The rule in one transaction, the answer's state being that of the statement that writes the acknowledgement: the
+    * statements, their order and their transaction are those the service made of a pull before the port had the
+    * operation (the participant, the lock of its row, the caller's standing, the acknowledgement, the messages). A pull
+    * that answers empty rolls its transaction back, as its refusal did. */
+  def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)
 }
 
 object PostgresChatStore {
@@ -81,6 +86,19 @@ object PostgresChatStore {
   def on(connection: Connection, index: PostgresRetrieval, accounts: ConnectionStanding): ChatTransaction = new Transaction(connection, index, accounts)
   /** The reading primitives alone on such a connection. */
   def reads(connection: Connection, index: PostgresRetrieval, accounts: ConnectionStanding): ChatReads = new Reads(connection, index, accounts)
+
+  /** The rule of an acknowledgement ([[Acknowledgement]]) for the statements that decide it inside the database: its
+    * values are terms of the statement, and what it leaves is rendered into the statement's assignments. */
+  private type Term[A] = String
+  private given Acknowledgement.Values[Term] with {
+    def larger(left: String, right: String): String = s"GREATEST($left,$right)"
+    def smaller(left: String, right: String): String = s"LEAST($left,$right)"
+    def orKept[A](reported: String, kept: String): String = s"COALESCE($reported,$kept)"
+  }
+  /** What `seen` assigns: three parameters in this order, the acknowledged cursor, the sight and the activity. */
+  private val SeenLeaves = Acknowledgement.left[Term](stored = "p.acked_seq", kept = "p.activity", head = "room.last_seq", after = "?", at = "?", reported = "?")
+  /** What `markRead` assigns: one parameter, the mark. */
+  private val MarkLeaves = Acknowledgement.sequence[Term](stored = "p.acked_seq", after = "?", head = "(SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id)")
 
   /** A write that did not change exactly the row it names: the caller's view of the state is wrong. */
   private def refuse(invariant: String): Nothing = throw new IllegalStateException("store invariant: " + invariant)
@@ -321,12 +339,12 @@ object PostgresChatStore {
       // acknowledgement can be above that head; a caller that locked the row before (lockParticipants) meets none.
       rows(c,
         s"""WITH room AS (SELECT r.last_seq FROM rooms r JOIN participants q ON q.room_id=r.id WHERE q.id=?)
-            UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,room.last_seq)),last_seen_at=?,activity=COALESCE(?,p.activity)
+            UPDATE participants p SET acked_seq=${SeenLeaves.ackedSeq},last_seen_at=${SeenLeaves.lastSeenAt},activity=${SeenLeaves.activity}
             FROM room WHERE p.id=? AND p.state='active' RETURNING ${ParticipantColumns.split(',').map("p." + _).mkString(",")},room.last_seq AS head""",
         id, after, at, activity.map(Activities), id)(r => Seen(participant(r), r.getInt("head"))).headOption
     def markRead(id: Long, seq: Int): Option[Int] =
       rows(c,
-        """UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,(SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id)))
+        s"""UPDATE participants p SET acked_seq=$MarkLeaves
             WHERE p.id=? AND p.state='active' RETURNING p.acked_seq""", seq, id)(_.getInt("acked_seq")).headOption
 
     def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit = {

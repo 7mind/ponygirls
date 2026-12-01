@@ -2,7 +2,7 @@ package blabber.application
 
 import blabber.domain.*
 import blabber.retrieval.MessageIndexer
-import blabber.storage.{ChatStore, ChatTransaction, Expired, HistoryPage, NewParticipant, RoomSummary}
+import blabber.storage.{ChatStore, ChatTransaction, Expired, HistoryPage, NewParticipant, RoomSummary, SessionPull}
 import ponygirls.storage.StorageFailureClass
 import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
@@ -36,8 +36,8 @@ final case class Swept(expired: Expired, left: Vector[(String, StorageFailureCla
 
 /** Every rule of the service, over a [[ChatStore]]. Every write (attach, join, detach, leave, post, say, archive) takes
   * the exclusion of its room ([[ChatTransaction.lockRoom]]), so writes are serial per room; a pull, a read mark and a
-  * person's report acknowledge without it, and history, the roster, the room list and the live hints' reads are units
-  * of work that only read ([[ChatStore.read]]). A failure of the store itself is raised as the store gave it
+  * person's report acknowledge without it, a pull through the store's own operation for it ([[ChatStore.pull]]), and
+  * history, the roster, the room list and the live hints' reads are units of work that only read ([[ChatStore.read]]). A failure of the store itself is raised as the store gave it
   * ([[StoreFailures]]): what a route answers for it is the transport's. A write is not cancelable
   * from its admission to the store until its commit has been announced: to the room's waiting pulls (when it stored a
   * message or ended a participant) and to the commit listener (whenever it changed the room). A caller that goes away
@@ -324,23 +324,16 @@ final class ChatService(
     check(command.after >= 0, "invalid after")
     check(command.limit >= 1 && command.limit <= limits.pullMaxLimit, s"limit must be 1 to ${limits.pullMaxLimit}")
     check(command.waitMs >= 0 && command.waitMs <= limits.pullMaxWait.toMillis, s"waitMs must be 0 to ${limits.pullMaxWait.toMillis}")
-    // `next` is the head of the state the messages were read in: what commits later is neither returned nor passed.
+    // One operation of the store, whose rule is the store's port's ([[blabber.storage.PullRule]]): in every read, after
+    // every wake and at the deadline, the credential is judged again before anything is decided or written (where a
+    // store waits for the participant, after that wait); the acknowledgement is decided against the answer's head, and
+    // it is recorded when the store answers. Without an active participant the store answers nothing and wrote nothing.
+    // `next` is the answer's head: what is stored after the answer's state is neither returned nor passed.
     // The activity is recorded by the first read only, at admission (R34): a later read of a waiting pull must not
     // replace what a newer pull of the session reported meanwhile.
     def read(report: Option[Activity]): IO[Pulled] = clock.flatMap { now =>
-      store.transaction { transaction =>
-        // Every read, after every wake and at the deadline, and after the participant's row is locked (a read mark or an
-        // attach may hold it): the credential still authenticates, before anything is written.
-        val session = transaction.participantBySession(command.room, caller.accountId, command.sessionKey)
-        transaction.lockParticipants(session.map(_.id).toVector)
-        caller.current(transaction.standing)
-        val found = session.filter(_.active).getOrElse(throw NotParticipating)
-        // The participant as recorded, which nothing changes before this transaction ends: what it accepts now. The head
-        // its acknowledgement was clamped to is the answer's head: a commit after it is neither returned nor passed.
-        val seen = transaction.seen(found.id, command.after, now, report).getOrElse(throw NotParticipating)
-        val pending = transaction.pending(seen.participant, command.after, seen.head, command.limit).getOrElse(throw NotParticipating)
-        Pulled(pending.messages, pending.omitted, pending.head)
-      }
+      store.pull(SessionPull(command.room, caller.accountId, command.sessionKey, command.after, command.limit, now, report), standing => { caller.current(standing); () })
+        .flatMap(_.fold(IO.raiseError[Pulled](NotParticipating))(pending => IO.pure(Pulled(pending.messages, pending.omitted, pending.head))))
     }
     if (command.waitMs == 0) read(Some(command.activity))
     else signals.subscribe(command.room).use { subscription =>
