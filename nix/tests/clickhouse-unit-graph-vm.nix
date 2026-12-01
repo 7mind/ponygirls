@@ -63,9 +63,9 @@ in pkgs.testers.runNixOSTest {
       "clickhouse-graph/haystack-password" = { text = password "haystack" + "\n"; mode = "0400"; };
       "clickhouse-graph/blabber-password" = { text = password "blabber" + "\n"; mode = "0400"; };
       "clickhouse-graph/snapshot" = { source = pkgs.writeShellScript "clickhouse-graph-snapshot" ''exec ${pkgs.python3}/bin/python3 ${./service-unit-graph-snapshot.py} "$@"''; mode = "0555"; };
-      # Another process on the server's port: with it there, a start attempt of the server fails (and is tried again).
+      # Another process on the server's port, taken as soon as it is free: with it there, a start attempt of the server fails.
       "clickhouse-graph/hold-port" = { source = pkgs.writeShellScript "clickhouse-graph-hold-port" ''
-        exec ${pkgs.python3}/bin/python3 -c 'import socket, time; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 18123)); s.listen(); time.sleep(3600)'
+        exec ${pkgs.python3}/bin/python3 ${./clickhouse-unit-graph-hold-port.py}
       ''; mode = "0555"; };
       "clickhouse-graph/restart-evidence" = { source = pkgs.writeShellScript "clickhouse-graph-restart-evidence" ''exec ${pkgs.python3}/bin/python3 ${./service-unit-graph-restart-evidence.py} "$@"''; mode = "0555"; };
     };

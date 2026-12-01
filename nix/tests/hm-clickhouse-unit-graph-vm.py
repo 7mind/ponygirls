@@ -95,7 +95,32 @@ wait(lambda s: s[SERVER]['ActiveState'] == 'active' and s[SERVER]['MainPID'] not
 after = ready(); probes()
 evidence = json.loads(user('/etc/clickhouse-graph-user/restart-evidence after --scope user --unit ' + SERVER + ' --cursor ' + shlex.quote(reference['cursor']) + ' --boot ' + shlex.quote(reference['bootId'])))
 assert evidence['count'] > 0 and after[SERVER]['InvocationID'] != before[SERVER]['InvocationID']
+# What requires the server was restarted with it, as by an explicit restart: every key's unit provisioned again after
+# the server started, every consumer started again after its key.
+assert all(after[u]['startCount'] > before[u]['startCount'] and after[u]['InvocationID'] != before[u]['InvocationID'] for u in DATABASES + CONSUMERS), after
+started = lambda unit: after[unit]['ExecMainStartTimestampMonotonic']
+assert all(started(SERVER) < started(key) < started(consumer) for key, consumer in zip(DATABASES, CONSUMERS)), {u: started(u) for u in UNITS}
 milestone('server-kill-automatic-restart-and-statements-pass')
+
+# The server dies and its next start attempt fails: another process takes its port the moment it is free. While the
+# server is away no key's unit is active and no consumer runs. Once the port is free an attempt succeeds, and every
+# key's unit and every consumer is started again in order, nothing having been started by hand.
+before = snapshot()
+reference = json.loads(user('/etc/clickhouse-graph-user/restart-evidence capture --scope user'))
+home.succeed('systemd-run --unit=clickhouse-graph-port-holder /etc/clickhouse-graph-user/hold-port')
+ctl('kill --kill-whom=main --signal=KILL ' + SERVER)
+deadline = time.monotonic() + 120
+while json.loads(user('/etc/clickhouse-graph-user/restart-evidence after --scope user --unit ' + SERVER + ' --cursor ' + shlex.quote(reference['cursor']) + ' --boot ' + shlex.quote(reference['bootId'])))['count'] < 2:
+    assert time.monotonic() < deadline, 'the death of the server and a failed start attempt after it were not both followed by a scheduled restart'
+    time.sleep(1)
+away = snapshot()
+assert all(away[u]['ActiveState'] != 'active' for u in UNITS), {u: away[u]['ActiveState'] for u in UNITS}
+home.succeed('systemctl stop clickhouse-graph-port-holder')
+after = ready(); probes()
+assert all(after[u]['startCount'] > before[u]['startCount'] and after[u]['InvocationID'] != before[u]['InvocationID'] for u in UNITS), after
+started = lambda unit: after[unit]['ExecMainStartTimestampMonotonic']
+assert all(started(SERVER) < started(key) < started(consumer) for key, consumer in zip(DATABASES, CONSUMERS)), {u: started(u) for u in UNITS}
+milestone('server-death-then-a-failed-attempt-then-a-later-one-restarts-keys-and-consumers-in-order')
 
 # A start attempt of the server fails while the start jobs of the keys and of their consumers wait for it: another
 # process holds its port. The server is tried again by itself, and once an attempt succeeds everything that waited is
