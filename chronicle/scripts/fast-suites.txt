@@ -34,6 +34,7 @@ chronicle.FailureRecordTest
 chronicle.JobHoldsDummyTest
 chronicle.JsonUtf8SizeTest
 chronicle.McpTestWireTest
+chronicle.MemorySearchRulesTest
 chronicle.MessageContextDummyTest
 chronicle.MessageContextFailureTest
 chronicle.ModelAdmissionTest
@@ -59,6 +60,7 @@ chronicle.ReadBudgetTest
 chronicle.ReadSourcesTest
 chronicle.RecordedYoloProfileTest
 chronicle.RevisionSortAnchorTest
+chronicle.SearchIndexDummyTest
 chronicle.SessionMessageSearchDummyTest
 chronicle.SessionReadsBoundaryDummyTest
 chronicle.SessionReadsDummyTest

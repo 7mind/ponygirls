@@ -91,6 +91,14 @@ trait ContractStore extends QueueHooks with ActivityHooks {
   def opened(): SessionArchive
   def reindex: OwnerReindex
   def collectors: CollectorProgressStore
+  /** Search over what the store has published, and the archive of its heads: PostgreSQL's adapters on the store's
+    * database; in memory the archive itself, which answers every port from one state. */
+  def search: SearchIndex
+  def archiveIndex: ArchiveIndex
+  /** Stores `chunks` as the claim's current-format publication and completes its job, without the publication's
+    * validation (no passages, spans or context; a generation without a lineage): the payloads a read boundary must
+    * bear and no publication writes, an empty or an oversized tag among them. */
+  def storePublication(claim: Claim,chunks: List[IndexedChunk]): Unit
   /** An owner rebuild: its plan, confirmed. */
   def rebuild(owner: String): OwnerReindexOutcome = { val plan=reindex.preview(owner); reindex(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true) }
 
@@ -191,6 +199,9 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def opened(): SessionArchive = value
   def reindex: OwnerReindex = value
   val collectors: CollectorProgressStore = new DummyCollectorProgressStore
+  def search: SearchIndex = value
+  def archiveIndex: ArchiveIndex = value
+  def storePublication(claim: Claim,chunks: List[IndexedChunk]): Unit = value.storePublication(claim,chunks)
   def activity(view: ActivityClaimOrderView,observed: Clock): ActivityIndex = new MemoryActivity(value,collectors,catalog,view,observed)
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => new MemoryActivity(value,collectors,executed,view,observed))
   def share(owner: String,reader: String): Unit = value.share(owner,reader)
