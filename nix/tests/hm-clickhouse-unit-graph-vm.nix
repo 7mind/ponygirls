@@ -1,6 +1,7 @@
 # The managed ClickHouse provider's ACTUAL exported Home Manager module in the user manager of a lingering user, in one
 # owned VM: the real server, the provider's script, a given and a created password. No system ClickHouse or PostgreSQL.
-# The consumers are explicitly synthetic (clickhouse-unit-graph-consumer.py): no service is wired to this provider yet.
+# The consumers are explicitly synthetic (clickhouse-unit-graph-consumer.py): this is the provider's own lifecycle,
+# apart from any service's module.
 # Every unit shares alice's account: a user's privileges in ClickHouse do not keep its password file from another unit.
 { pkgs, clickhouseHmModule }:
 let

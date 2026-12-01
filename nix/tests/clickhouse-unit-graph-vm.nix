@@ -1,7 +1,8 @@
 # The managed ClickHouse provider's ACTUAL exported NixOS module under real systemd in one owned VM: its own unit and
 # system user, the per-key units with a real loaded credential and with a created password, and the real server. The
-# consumers are explicitly synthetic (clickhouse-unit-graph-consumer.py): no service is wired to this provider yet, so
-# no application module, HTTP API or protocol is in the VM. No host activation, store/dir/socket sharing or network.
+# consumers are explicitly synthetic (clickhouse-unit-graph-consumer.py): this is the provider's own lifecycle, so no
+# application module, HTTP API or protocol is in the VM (Haystack's module on this provider, with its native server, is
+# haystack-clickhouse-vm). No host activation, store/dir/socket sharing or network.
 { pkgs, clickhouseModule }:
 let
   lib = pkgs.lib;

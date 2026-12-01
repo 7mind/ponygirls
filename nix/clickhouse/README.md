@@ -5,8 +5,9 @@ Exports: `homeManagerModules.service-clickhouse` and `nixosModules.service-click
 It is the store of the ClickHouse storage adapters (`shared/clickhouse-runtime` and what is built on it), as
 `ponygirls.servicePostgres` (`nix/postgres`) is the store of the PostgreSQL ones; the two are independent and can run
 side by side with the same keys. Applications **consume explicit connections**; no service module enables a server of
-its own, and none is wired to this provider yet. The provider and its database set stay enabled independently of
-application flags. There is no OCI image (owner decision Q270).
+its own. Haystack's modules are wired to this provider (`storage = "clickhouse"` with `clickhouse =
+connections.KEY`: the root README, "Haystack on ClickHouse"); Manure, Blabber and Chronicle are not yet. The provider
+and its database set stay enabled independently of application flags. There is no OCI image (owner decision Q270).
 
 ```nix
 # Home Manager                                             # NixOS
@@ -244,7 +245,7 @@ The provider's script prints one line on failure, a fixed reason without a value
 - `shared-clickhouse-modules`: both adapters as they evaluate, alone and beside the services' modules and the
   PostgreSQL provider; imported and not enabled they render what was rendered without them.
 - `clickhouse-unit-graph-vm`, `hm-clickhouse-unit-graph-vm`: the exported modules' units under real systemd in an owned
-  VM, system and user, with explicitly synthetic consumers (no service is wired to the provider yet): boot, the
+  VM, system and user, with explicitly synthetic consumers (the provider's own lifecycle, apart from any service): boot, the
   loaded credential read in its actual unit (NixOS), a consumer's restart, the server's restart, its kill and automatic
   restart, manual stop and start, a replaced password (NixOS), a key added and taken out by a configuration switch
   without a restart of anything else, a state root without its marker.
