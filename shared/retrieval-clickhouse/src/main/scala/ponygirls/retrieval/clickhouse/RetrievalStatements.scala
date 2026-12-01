@@ -72,7 +72,8 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   /** The score of a chunk by words: how many of its words are words of the text. */
   private val Hit = "arrayCount(word -> has({words:Array(String)}, word), splitByChar(' ', words))"
 
-  private def one[A](rows: Vector[A]): A = rows match {
+  /** The one row of a statement whose answer is one row whatever it finds. */
+  def answer[A](rows: Vector[A]): A = rows match {
     case Vector(row) => row
     case _ => throw new IllegalStateException("retrieval invariant: a statement of one row answered otherwise")
   }
@@ -229,6 +230,4 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     (SnapshotQuery(text, List(SnapshotTable("preferences", rows.kind, rows.prefix)), List("preference_skip" -> Parameter.Whole(rows.prefix.length + 1L), "owners" -> array(owners, plain = true))),
       record => PreferenceState(record.whole("refusing"), record.whole("allowing"), record.whole("epoch")))
   }
-
-  def answer[A](rows: Vector[A]): A = one(rows)
 }
