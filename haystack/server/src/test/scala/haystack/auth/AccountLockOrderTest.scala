@@ -34,7 +34,7 @@ class AccountLockOrderTest extends ContractSuite {
     val gateHeld=new CountDownLatch(1);val release=new CountDownLatch(1)
     run(TestSupport.emptyDatabase.use { db=>for{
       _<-Migrations.initialize(db,TestSupport.Activity)
-      accounts=new AccountService(PostgresStorage.accounts(db),()=>auth,imperative)
+      accounts=new AccountService(ponygirls.auth.UnitsOpen.counted(PostgresStorage.accounts(db)),()=>auth,imperative)
       _<-accounts.install(auth)
       old<-signIn(accounts,"alice",AlicePassword,None)
       _<-db.transaction { c=>

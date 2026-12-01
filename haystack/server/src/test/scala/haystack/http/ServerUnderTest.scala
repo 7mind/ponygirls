@@ -27,7 +27,7 @@ object ServerUnderTest {
     val storage = store.open(Policy, None, indexing)
     for {
       _ <- storage.migrate(TestSupport.Activity)
-      accounts = new AccountService(storage.accounts, getAuth, runtime, indexing)
+      accounts = new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts), getAuth, runtime, indexing)
       _ <- accounts.install(initial)
       hub <- LiveHub.create
       _ <- storage.initializeProjection

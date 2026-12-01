@@ -59,7 +59,7 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
     run(adapter.store.use { store => ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2).use { runtime => for {
       storage <- IO(new FailingStorage(store.open(ServerUnderTest.Policy, None, IndexingPolicy.defaults), new StoreFailures))
       _ <- storage.migrate(TestSupport.Activity)
-      accounts = new AccountService(storage.accounts, () => auth, runtime, IndexingPolicy.defaults)
+      accounts = new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts), () => auth, runtime, IndexingPolicy.defaults)
       _ <- accounts.install(auth)
       _ <- storage.initializeProjection
       hub <- LiveHub.create

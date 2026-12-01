@@ -12,7 +12,7 @@ import java.nio.file.Path
 import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
-import ponygirls.auth.{AccountCredential, AccountIssued, AccountLogin, AccountReads, AccountStorage, AccountStore, AccountUser, Derived, IndexingPolicy}
+import ponygirls.auth.{AccountCredential, AccountIssued, AccountLogin, AccountReads, AccountStorage, AccountStore, AccountUser, Derived, DerivationsOutsideUnits, IndexingPolicy, UnitsOpen}
 import ponygirls.auth.clickhouse.AccountKinds
 import ponygirls.clickhouse.{ClickHouseEngine, Engines, FaultProxy, OwnedServer, SnapshotQuery, SnapshotTable, TestDatabase, UnitLimits, Wire, WireAnswer, WireLost, WireRequest}
 import ponygirls.retrieval.{CandidatePolicy, MemoryRetrieval, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit}
@@ -120,6 +120,10 @@ trait StoreUnderTest {
   /** From now on the store cannot read a browser session: a unit of work that looks one up fails, every other one
     * goes on. */
   def loseSessions: IO[Unit]
+  /** How many writes of imperative user rows the store has made so far, one for each row inserted, updated or deleted,
+    * as each leg of the account plane's contract counts them (`AccountPlaneContract.withStorage`); asked after
+    * `migrate`, while no unit of work is in progress. */
+  def imperativeUserWrites: IO[Long]
 }
 /** A backend of the suites that run on both stores: an abstract suite takes one, and a `Memory...` and a `Postgres...`
   * class give it [[MemoryStorageAdapter]] and [[PostgresStorageAdapter]]. */
@@ -168,6 +172,8 @@ object MemoryStorageAdapter extends StorageAdapter {
       RetrievalStore.memory(new MemoryRetrieval(HaystackStorage.IndexNamespace, profile, CandidatePolicy.candidatesPerLeg, None, state.index, () => Instant.now())))
     def recordedWrites: IO[Long] = IO(state.items.recorded.toLong)
     def loseSessions: IO[Unit] = IO(sessionsLost.set(true))
+    /** Counted by the in-memory rows themselves, those of a unit that threw included. */
+    def imperativeUserWrites: IO[Long] = IO(UnitsOpen.imperativeUserWrites(state.accounts))
   }
   def store: Resource[IO, StoreUnderTest] = Resource.eval(IO(new Store(identity)))
   /** Counted at the ports: every call of a member of a storage, and the units of work of the accounts, those that only
@@ -222,6 +228,18 @@ object PostgresStorageAdapter extends StorageAdapter {
     }
     def recordedWrites: IO[Long] = database.transaction(c => Sql.rows(c, "SELECT count(*) FROM write_requests")(_.getLong(1)).head)
     def loseSessions: IO[Unit] = database.transaction(c => Sql.update(c, "ALTER TABLE ponygirls_account_sessions RENAME TO ponygirls_account_sessions_unavailable")).void
+    /** Counted by the database, as the account module's own PostgreSQL leg counts them: a trigger on the imperative
+      * users' table moves a sequence for each row inserted, updated or deleted, which a rollback does not undo. The
+      * first call puts the trigger in place: what a case compares was written after a call. */
+    def imperativeUserWrites: IO[Long] = database.transaction { c =>
+      val probe = "imperative_user_writes_probe"
+      if (Sql.rows(c, s"SELECT count(*) FROM pg_trigger WHERE tgname='$probe'")(_.getInt(1)).head == 0) {
+        Sql.update(c, s"CREATE SEQUENCE $probe")
+        Sql.update(c, s"CREATE FUNCTION $probe() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN PERFORM nextval('$probe'); RETURN NULL; END $$$$")
+        Sql.update(c, s"CREATE TRIGGER $probe AFTER INSERT OR UPDATE OR DELETE ON ponygirls_imperative_users FOR EACH ROW EXECUTE FUNCTION $probe()")
+      }
+      Sql.rows(c, s"SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM $probe")(_.getLong(1)).head
+    }
   }
   def store: Resource[IO, StoreUnderTest] = TestSupport.emptyDatabase.map(new Store(_))
   /** Counts what the connections it opens do. */
@@ -341,7 +359,7 @@ object ClickHouseStorageAdapter extends StorageAdapter {
     def kinds(request: WireRequest): List[String] = request.query.collect { case (name, kind) if name == "param_kind" || name.startsWith("param_snapshot_kind_") => kind }
   }
   /** A store: an engine with production's bounds (or `units`) over a database, and what the suites ask beyond the port. */
-  final class Store(val engine: ClickHouseEngine, val wire: Option[Observed]) extends StoreUnderTest {
+  final class Store(val engine: ClickHouseEngine, val wire: Option[Observed], db: TestDatabase) extends StoreUnderTest {
     def open(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): ClickHouseStorage = ClickHouseStorage(engine, policy, profile, indexing)
     def unbound(profile: Option[RetrievalProfile]): IO[(ItemRepository, RetrievalStore)] = {
       val index = new ClickHouseRetrieval(HaystackStorage.IndexNamespace, profile, ClickHouseRetrieval.CandidatesPerLeg, None)
@@ -351,11 +369,15 @@ object ClickHouseStorageAdapter extends StorageAdapter {
     /** Below the ports, as PostgreSQL loses its table: the statement that reads a session fails on its way to the
       * server, and the engine fails the unit `store-unavailable`. */
     def loseSessions: IO[Unit] = IO(wire.getOrElse(throw new IllegalStateException("this store's engine has no observed wire")).loseSessions())
+    /** The row versions of the imperative users' kind in `control`, read straight from the table, as the account
+      * adapter's own leg counts them: one for each row a unit that committed put or deleted. */
+    def imperativeUserWrites: IO[Long] =
+      IO.blocking(db.rows(s"SELECT count() AS versions FROM control WHERE kind = '${AccountKinds.ImperativeUser}'").head.whole("versions"))
   }
   private def database: Resource[IO, TestDatabase] = Resource.make(IO.blocking(new TestDatabase(OwnedServer.required)))(db => IO.blocking(db.close()))
   private def observed(db: TestDatabase): Resource[IO, (Store, Observed)] = {
     val wire = new Observed(db.wire())
-    Engines.over(db, Engines.Units, wire).map(engine => new Store(engine, Some(wire)) -> wire)
+    Engines.over(db, Engines.Units, wire).map(engine => new Store(engine, Some(wire), db) -> wire)
   }
   /** The engine of an empty store of its own, alone. */
   private[storage] def engine: Resource[IO, ClickHouseEngine] = database.flatMap(observed).map(_._1.engine)
@@ -373,7 +395,7 @@ object ClickHouseStorageAdapter extends StorageAdapter {
     proxy <- Resource.make(IO.blocking(new FaultProxy(db.server.uri)))(proxy => IO.blocking(proxy.close()))
     config = Engines.config(db, units)
     engine <- ClickHouseEngine.resource(config.copy(endpoint = config.endpoint.copy(uri = proxy.uri))).evalTap(_.createTables(Nil))
-  } yield (proxy, new Store(engine, None))
+  } yield (proxy, new Store(engine, None, db))
   /** ClickHouse only: a store whose engine reaches the server through the engine's fault proxy, with `units` as the
     * bounds of its units of work. */
   def proxied(units: UnitLimits): Resource[IO, (TestDatabase, FaultProxy, Store)] = database.flatMap(db => behindProxy(db, units).map((proxy, store) => (db, proxy, store)))
@@ -386,7 +408,11 @@ object ClickHouseStorageAdapter extends StorageAdapter {
   } yield (db, proxy, steady, other)
 }
 
-abstract class ContractSuite extends munit.FunSuite {
+/** The base of the server's suites. Every case of them runs under the guard of owner decision Q266
+  * (`DerivationsOutsideUnits`): one in which a password is verified or hashed inside the work of a unit of work of the
+  * account storage fails, on whatever store and behind whatever wrapper the case runs. The units are counted where a
+  * suite hands the storage's accounts to its account service (`UnitsOpen.counted`). */
+abstract class ContractSuite extends munit.FunSuite with DerivationsOutsideUnits {
   override val munitTimeout = 60.seconds
   def run[A](program: IO[A]): A = program.unsafeRunSync()
   def expectFault[A](program: IO[A], code: String, revision: Option[Long] = None): IO[Fault] = program.attempt.map {
