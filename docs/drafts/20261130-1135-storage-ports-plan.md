@@ -20,8 +20,8 @@ until step 3.
 - `main` is at `8c4b711b`: fully verified (`scripts/verify all`, restart acceptance POOL, native indexing
   recovery).
 - The integration branch `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`) is ahead of
-  `main` by slices S2-P, F11, F2, S2-E, F9 and F7, each reviewed and merged; an inner loop passed on `25b1471e`
-  (before F7; Log).
+  `main` by slices S2-P, F11, F2, S2-E, F9 and F7, each reviewed and merged; `scripts/verify all` passed on `83282f25`
+  (all six; Log, 01:34 UTC), without landing.
   None of it is landed: the last landing run (on `5e90aa4d`) ended with case 6 of the restart acceptance INVALID
   for a reason outside the tree, and the owner has been asked how to proceed (Q264).
 - Running when this was written: S2-E2 (`agent/clickhouse-runtime-answers`), with a review gate. F7 is merged. To integrate a
@@ -324,6 +324,12 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   has no in-memory case until a fixture with two executable profiles exists (F4, F5); owner order is the JVM's
   string order in memory and the database's collation on PostgreSQL; an in-memory operation judges lease and hold
   ends 1 ns after its clock's reading.
+- 2026-12-01 01:34 UTC: `scripts/verify all` on a clean detached worktree at `83282f25` (the integration branch
+  with S2-P, F11, F2, S2-E, F9 and F7), under the shared verify lock, **without landing**: exit 0, 20 member
+  checks built, 35 reused; `chronicle-backend-full` 203 suites, 1,989 cases; `haystack-jvm` 60 / 851;
+  `shared-jvm` 67 / 656; `clickhouse-runtime-jvm` 11 / 124 (a member of the aggregate); `manure-backend` 34 / 505;
+  `blabber-jvm` 20 / 670; no failure. Log: `.local/storage-ports/verify-83282f25-1/` (untracked). Still missing
+  for a landing of this tree: the restart acceptance (Q264) and the native indexing-recovery acceptance.
 
 ## Owner decisions
 
