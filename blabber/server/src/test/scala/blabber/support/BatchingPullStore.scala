@@ -10,8 +10,9 @@ import ponygirls.auth.IndexingPolicy
 /** A chat store that runs a pull as a store does for which a unit of work that writes is dear, the ClickHouse adapter
   * to come ([[ChatStore.pull]]): it reads the answer in a unit of work of the inner store that only reads, one state,
   * the answer's ([[PullRule.atSnapshot]]); it keeps the acknowledgement the rule decided there; and it writes the
-  * acknowledgements that wait in one unit of work of the inner store, a step, later. A pull returns when the step that
-  * took its acknowledgement has ended. Steps run one at a time, and a step takes every acknowledgement that waits when
+  * acknowledgements that wait in one unit of work of the inner store, a step, later; there each pull is recorded by
+  * [[PullRule.Decided.written]], which decides it again when its participant or the head of its room is no longer
+  * what the answer's state had. A pull returns when the step that took its acknowledgement has ended. Steps run one at a time, and a step takes every acknowledgement that waits when
   * it starts, in the order in which they came; one that the inner store fails fails every pull it took, with the
   * store's failure. Everything else is the inner store's. The inner store's units that only read must answer every
   * call from one state, as the in-memory store's do. A case holds the steps back ([[hold]], [[release]]) so that pulls
@@ -28,16 +29,16 @@ final class BatchingPullStore[S <: ChatStore] private (val inner: S, queue: Ref[
   def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = IO.uncancelable { _ =>
     inner.read(PullRule.atSnapshot(_, pull, judge)).flatMap {
       case None => IO.pure(None)
-      case Some(decided) => Deferred[IO, Either[Throwable, Boolean]].flatMap { written =>
-        queue.update(_ :+ Waiting(decided, written)) *> step *> written.get.rethrow.map(recorded => Option.when(recorded)(decided.answer))
+      case Some(decided) => Deferred[IO, Either[Throwable, Option[Pending]]].flatMap { written =>
+        queue.update(_ :+ Waiting(decided, judge, written)) *> step *> written.get.rethrow
       }
     }
   }
   /** One step: what waits now, in one unit of work. A pull whose acknowledgement an earlier step took finds nothing. */
   private val step: IO[Unit] = writer.permit.surround {
     held.get.flatMap(_.traverse_(_.get)) *> queue.getAndSet(Vector.empty).flatMap { waiting =>
-      IO.whenA(waiting.nonEmpty)(inner.transaction(unit => waiting.map(_.decided.written(unit))).attempt.flatMap {
-        case Right(recorded) => taken.update(_ :+ waiting.size) *> waiting.zip(recorded).traverse_((pull, written) => pull.written.complete(Right(written)))
+      IO.whenA(waiting.nonEmpty)(inner.transaction(unit => waiting.map(pull => pull.decided.written(unit, pull.judge))).attempt.flatMap {
+        case Right(outcomes) => taken.update(_ :+ waiting.size) *> waiting.zip(outcomes).traverse_((pull, outcome) => pull.written.complete(outcome))
         case Left(error) => waiting.traverse_(_.written.complete(Left(error)))
       })
     }
@@ -53,7 +54,7 @@ final class BatchingPullStore[S <: ChatStore] private (val inner: S, queue: Ref[
   def steps: IO[Vector[Int]] = taken.get
 }
 object BatchingPullStore {
-  private final case class Waiting(decided: PullRule.Decided, written: Deferred[IO, Either[Throwable, Boolean]])
+  private final case class Waiting(decided: PullRule.Decided, judge: CallerStanding => Unit, written: Deferred[IO, Either[Throwable, Option[Pending]]])
   def over[S <: ChatStore](inner: S): BatchingPullStore[S] = {
     import cats.effect.unsafe.implicits.global
     new BatchingPullStore(inner, Ref.unsafe(Vector.empty), Semaphore[IO](1).unsafeRunSync(), Ref.unsafe(None), Ref.unsafe(Vector.empty))
@@ -67,4 +68,7 @@ object BatchingAdapter extends StoreAdapter {
   val label = "batching"
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = batching(indexing).widen
   def batching(indexing: IndexingPolicy): Resource[IO, BatchingPullStore[ChatStore]] = MemoryAdapter.store(indexing).map(BatchingPullStore.over)
+  /** The test store under the store that writes later: a failure it is armed with meets a step. */
+  override def around[S <: ChatStore](inside: ChatStore => S): Resource[IO, (ChatStore, S)] =
+    MemoryAdapter.store.map { plain => val made = inside(plain); (BatchingPullStore.over(made), made) }
 }

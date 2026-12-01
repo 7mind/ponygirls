@@ -520,11 +520,11 @@ read against both stores and against a store that writes later:
 
 | Sentence of `ChatStore.pull` | PostgreSQL | In memory | A store that writes later (`BatchingPullStore`; the ClickHouse adapter) |
 |---|---|---|---|
-| The participant is the one of the room, owner and session key; `judge` is called once in every call the store does not fail before, with the account system of the unit, before anything is decided and whatever the pull finds; where a store waits for the participant, after that wait; what it throws fails the pull and nothing of it exists | `SELECT … WHERE room_id=? AND owner=? AND session_key=?`, `SELECT id … FOR NO KEY UPDATE`, then the standing on the transaction's connection; a throw rolls back | one unit under the store's lock | the participant and the standing read in the snapshot; nothing is written before the judgement |
+| The participant is the one of the room, owner and session key; `judge` is called each time the pull is decided (once; once more where a store decides it again, 9.9), with the account system of the unit, before anything is decided and whatever the pull finds; where a store waits for the participant, after that wait; what it throws fails the pull and nothing of it exists | `SELECT … WHERE room_id=? AND owner=? AND session_key=?`, `SELECT id … FOR NO KEY UPDATE`, then the standing on the transaction's connection; a throw rolls back | one unit under the store's lock | the participant and the standing read in the snapshot; nothing is written before the judgement |
 | The participant and the head of its room are of one state, the answer's, which is the judgement's or a later one | the statement of `seen` (the row is locked, so its version is that statement's) | the unit's one state | the snapshot |
 | The answer: that head, and the newest `limit` of the messages above `after` and not above it that are deliverable to the participant as that state has it, with the count of those left out, read in one state, the answer's or a later one; what `expire` deleted between the two is not returned | the statement of `pending`, later than `seen`'s and bounded by its head (the case "a read is one state of the database …" of `PostgresSemanticsSuite` shows a pull whose messages retention deleted between the two: `next` 2, no message) | the same state | the snapshot |
 | The acknowledgement is decided in the answer's state: the larger of what the participant has when it is written and the smaller of `after` and the answer's head; the sight `at`; the activity where one is given | `GREATEST(p.acked_seq,LEAST(?,room.last_seq))`, `last_seen_at=?`, `COALESCE(?,p.activity)`, rendered from the rule | the rule evaluated | decided in the snapshot (`min(after, head)` kept), written by `seen` in a later unit, where the larger is taken against the participant as it is then |
-| A store may write it in the answer's state or in a later one, with the acknowledgements of other pulls; another unit can then take effect in between: what it left of the participant stays but for the acknowledgement's three values, and the answer is the one read before it. A pull is not one step among the units that write its participant | writes in the answer's state; the row lock makes the pull one step among those units, which the port no longer promises | one step | the case of this column |
+| A pull and a unit of work that names its participant, or writes it otherwise than by an acknowledgement, take effect one after the other: that unit reads the pull's acknowledgement, or the pull is decided wholly after it. A store may read the answer earlier than it writes the acknowledgement, with the acknowledgements of other pulls, as long as it keeps this; between the two states only acknowledgements, posts above the answer's head and retention can have taken effect (section 9.9; the sentence of the first delivery, which let the answer precede such a unit, was withdrawn) | the participant's row lock, taken before the judgement | one unit | `PullRule.Decided.written` in the writing unit: the answer stands where the participant is as it was in everything but what acknowledgements write and the head is the answer's; otherwise the pull is decided again there |
 | Empty when the room has no active participant of that owner and session key, when the pull reads it or when the acknowledgement is decided or written; nothing of an empty pull exists | no row, or `p.state='active'` fails; the transaction is rolled back | the unit's state is dropped | none in the snapshot, or `seen` answers empty in the step: nothing is written for it |
 | When the call returns an answer, the acknowledgement is recorded as durably as a unit that ended: every unit of work that begins afterwards reads it; the call may wait for other pulls' acknowledgements | the commit | the unit's end | the pull returns when its step has ended |
 | Pulls of one participant at the same time all take effect, in the store's order: the acknowledged sequence is at least what each decided, the sight is that of the one written last, the activity the one given last; or one fails `conflict-with-writer` | the row lock orders them | one at a time | the order in which the steps take them |
@@ -569,12 +569,9 @@ a person's pace and are not the same mechanism:
 | The caller's standing (`unauthorized` before anything else; nothing written for a caller that no longer stands) | the judgement before anything is decided, whatever the pull finds | `judge` |
 | The routes and the live hub on a failing store | a failed pull is raised as the store gave it, nothing is announced | "Failures" |
 
-Nothing relied on a pull being one step among the units that write its participant. What PostgreSQL's row lock gives
-beyond the port (an archive waits for a pull that has recorded itself) stays in `PostgresSemanticsSuite`, as
-PostgreSQL's. One thing a store that writes later can show and PostgreSQL cannot, to a client that has two requests
-of one session in flight at once: the pull's answer of the state before an attach of that session (what it accepted
-then) together with the pull's sight written after the attach's. Each of the two alone is what PostgreSQL gives in
-one of its two orders; no client knows the order of two requests it has not seen answered.
+The first delivery let a store's pull answer from the state before a unit that names its participant while its
+acknowledgement followed that unit, which a client with two requests of one session in flight could tell from
+PostgreSQL. Its review had the port tightened: section 9.9.
 
 **PostgreSQL: the statement trace.** The method is S2-PB's (section 9.5): the fixture's cluster logs every
 statement of the test role, never a parameter; each suite runs in an sbt run of its own; a unit is a transaction of one
@@ -639,12 +636,11 @@ delay is shown by a mutation below (the store answers before its step: seven of 
   and nothing is recorded; empty and nothing recorded without an active participant); twelve pulls of one participant
   at once; a pull followed by its head beside forty posts; a pull the store refused in each of the three classes; a
   pull whose outcome the store could not tell.
-- `BatchingPullSuite`, 6 cases with the steps held back: three pulls that wait are written in one step and none
-  answers before it (through the service); a message stored between the answer and the step is neither returned nor
-  passed nor acknowledged; a participant ended in between is acknowledged nothing and its pull is empty; what a
-  returning session changed in between stays but for the three values, and the answer is the one read before; four
-  pulls of one participant in one step are written in their order; a step that the store fails fails each of its
-  pulls, refused or unknown.
+- `BatchingPullSuite`, 6 cases with the steps held back at the first delivery (11 after the follow-up, section 9.9,
+  which replaced the two that pinned an answer of the state before a post or an attach): three pulls that wait are
+  written in one step and none answers before it (through the service); a participant ended in between is
+  acknowledged nothing and its pull is empty; four pulls of one participant in one step are written in their order;
+  a step that the store fails fails each of its pulls, refused or unknown.
 
 **Cases that pinned a pull as a `transaction` call.** None needed a new assertion. The test stores got the port's
 new entry, and each keeps its meaning: `ObservedStore` counts a pull as one unit of work and runs the step after it
@@ -678,8 +674,9 @@ answered the one before, and fails under that mutation on every store.
 
 **For the ClickHouse adapter (S2-B).** `pull` is `PullRule.atSnapshot` in a unit that only reads (the engine's
 `read`: one snapshot, outside the queue), then a queue of `Decided`, then one writing unit that calls
-`Decided.written` for each (its `seen` evaluates `Acknowledgement.recorded` on the participant read at the unit's
-head) and commits one block; each pull returns when its block is committed. A block refused for another writer may be
+`Decided.written(unit, judge)` for each and commits one block; each pull returns when its block is committed, with
+the outcome `written` gave it (section 9.9: the answer, nothing, or what the judgement threw at a pull decided
+again). A block refused for another writer may be
 made again by the adapter itself, the participants read again (acknowledgements commute with every unit that does
 not end their participant; the pulls need not fail), or its pulls fail `conflict-with-writer`, which the routes
 answer with `Retry-After: 1`; a step is bounded by the block's bounds (one row a pull). The read unit must answer
@@ -699,3 +696,120 @@ person's report stay writing units of the queue.
   text is its owner's.
 - `Pending` said "All of it is one state of the store": true of the messages and the count, the head being the one
   the read was given. Its Scaladoc now says so.
+
+### 9.9 Follow-up of the review of S2-PB2 (2026-12-01)
+
+The slice was approved at `c3069628` with six advisories and merged (`6434479b`); the follow-up is `6434479b..HEAD`
+of `agent/blabber-coarse-pull`, one commit an advisory. PostgreSQL's adapter is untouched.
+
+**ADV-4: the port permitted what a client can tell apart.** The first delivery let a store answer a pull from the
+state before a unit of work that names its participant and write the acknowledgement after that unit. With an attach
+of the same session in flight the attach is then given a cursor without the pull's acknowledgement, and the pull
+answers what the participant accepted before the attach: PostgreSQL never gives the two together
+(`PostgresSemanticsSuite`, "a pull applies what its participant accepts now"). The sentence of `ChatStore.pull` now:
+
+> A pull and a unit of work that names its participant or writes it otherwise than by an acknowledgement (an attach
+> of its session, a detach, an archive, the absence sweep, retention's deletion of it) take effect one after the
+> other: that unit reads the pull's acknowledgement, or the pull is decided wholly after that unit, its caller judged
+> and its participant, the head and the messages read as that unit left them or later. So a pull is as if it had
+> been one unit of work at the moment its acknowledgement is written, in everything it reads of its participant: the
+> session it is bound to, whether it is active, what it accepts.
+
+- *What may still differ between the answer's state and the acknowledgement's*, where a store writes later:
+  acknowledgements, of this participant or of others; a post, whose message lies above the answer's head and is
+  neither returned nor passed; retention, so that a message it deleted in between can still be in the answer.
+- *Why no client can tell.* None of the three is ordered with a pull on PostgreSQL either. A pull's transaction
+  reads the head in its acknowledgement's statement and commits later; a post or a retention pass commits in
+  between, waiting for nothing of the pull, and under READ COMMITTED the post reads the participants without the
+  pull's uncommitted acknowledgement while the pull does not read the post's message: both halves occur there. And
+  no answer of a pull depends on an acknowledgement, so pulls show no order among themselves beyond what the port
+  says of pulls of one participant.
+- *How a store that writes later keeps it* (`PullRule.Decided.written(unit, judge)`, the rule's one place for it): in
+  the unit that writes, the answer stands where the participant of the session is as the answer's state had it in
+  everything but what acknowledgements write (`Acknowledgement.alone`) and the head of the room is the answer's;
+  otherwise the pull is decided again there, as one unit of work decides it. `judge` is then called again, as
+  PostgreSQL judges after its wait for the participant's row; what it throws fails that pull alone, of which nothing
+  was written, and the unit goes on with the other pulls.
+- *Found: the participant alone is not enough to compare.* A session that attaches again as it is, at the instant
+  of its last attach, changes no value of its participant (a case shows it: the participant read after such an
+  attach equals the one before but for its sight). With a message stored before that attach, the attach reports a
+  head the pull's answer does not have and a cursor without the pull's acknowledgement, which PostgreSQL's row lock
+  excludes. The rule cannot see that a participant was named unless something changed, so it asks the head too, and
+  therefore decides a pull again whenever a message was stored between its answer and its acknowledgement: more
+  often than the port requires. An adapter that can tell from the versions of the participant's row that only
+  acknowledgements wrote it since the answer's state could keep the answer although the head moved; that second
+  form belongs in `PullRule`, with a case, when S2-B has measured the need (under steady posting the form of today
+  decides the room's waiting pulls again inside the writer queue).
+- *Where PostgreSQL itself gives less than the wire contract's "one state of the store gives the room head, the
+  acknowledgement and the messages"*; the port is worded as what it gives: (1) retention between a pull's two
+  statements: a message deleted after the head was read is not returned although `next` passes it (pinned by "a read
+  is one state of the database …"); (2) the acknowledgement can be read only once the pull has committed, by which
+  time the head can be beyond `next`, and a post in between stores outlooks decided without it; (3) the caller is
+  judged in a statement before the acknowledgement's, so a credential that ends between the two is not noticed by
+  the pull (the route checks once more before it answers).
+- *Cases.* `BatchingPullSuite`, the steps held: an attach of the session between a pull's answer and its step is
+  given a cursor without the pull's acknowledgement, and the pull is decided again after it, judged twice, answering
+  by what the participant accepts now (this replaces the case that pinned the answer of the state before); a
+  message stored in between, and the session that attaches again as it is after such a message, likewise (the
+  first replaces the case that pinned a head older than the room's at the write). `ChatPullContract`, on the three
+  stores: a pull and an attach of its session at the same time, twenty rounds, meet only the two outcomes of the two
+  orders (the attach has the pull's acknowledgement and the pull answered what was accepted then; or neither). On
+  PostgreSQL and in memory the pull is one unit of work: there the case shows that the participant's exclusion
+  leaves no third outcome, in whichever order a round falls; what forces the order on PostgreSQL is the existing
+  interleaved case.
+
+**ADV-1: what takes effect between a pull's answer and its step, through the service.** `BatchingPullSuite`, the
+steps held, through `ChatService`: a post between a waiting pull's empty answer and its step is returned by the same
+request without the clock moving; a detach or an archive there ends the pull forbidden with nothing recorded; a
+credential that ends there leaves a pull that nothing else touched answered and recorded (it was judged while its
+caller stood, as on PostgreSQL after the judgement's statement), and one that is decided again judged again,
+refused, with nothing recorded. The README no longer says that the legs on that store show that no caller relies
+on more than the port says: they show that every case holds when a pull's acknowledgement is written in a unit after
+the one that read its answer, and place nothing between the two; the held cases do.
+
+**ADV-2: cancellation.** The port: a pull whose caller is cancelled leaves its whole acknowledgement or nothing and
+never gives an answer without it; a store may defer the cancellation until what the pull decided is written. A held
+case cancels a queued pull: the cancellation does not end and no unit reads the acknowledgement until the release;
+then it is recorded whole. `EmberSuite` gets no leg on that store: a disconnect cancels a pull where it waits
+outside the store, between two reads, on every store alike, and its cases measure real sockets in real time.
+
+**ADV-3: the failure meets the step.** `StoreAdapter.around` puts a case's failing store under the store that writes
+later: the batching legs of `StoreFailureContract`, `StoreFailureHttpContract` and of the two failure cases of
+`ChatPullContract` are `BatchingPullStore` over `FailingChatStore`, so an armed refusal of a pull is the refusal of
+the unit that writes the acknowledgements. `BatchingRoutesSuite`: two requests whose acknowledgements one step took
+are each answered as that step ended (another writer: `503`, `Retry-After: 1`, no line; too large: an outage's
+answer and a line each; made: `200`).
+
+**ADV-5.** The port says outright that the answer's state holds what every unit of work, and every pull, that ended
+before the call began wrote.
+
+**ADV-6.** `PullRule` says that which messages of its window a pull returns is selected by `ChatReads.pending`, each
+store's own query, held together by the cases that run on all stores and not by a call; the rule decides what that
+read is asked. `MemoryChatStore.seen` no longer filters the active participant before it asks the rule, which
+answers nothing for one that is not.
+
+**Mutations of the follow-up** (`mutations/summary-followup.txt`). 26 changes of behaviour, each applied alone and reverted: 18
+of product code (those of the first round that still apply, and for the follow-up: the writing unit never deciding
+again; not comparing the participant; not asking the head; deciding again without the judgement; answering nothing
+where it would decide again; keeping the earlier answer unconditionally; the rule delivering by the participant as
+first read; the routes answering a unit refused for another writer as an outage) and 8 of the test stores (the store
+that writes later answering before its step, giving every pull of a step the first one's outcome, calling a failed
+step written, letting a queued pull be cancelled; the failing store's two). All 36 cases of the five suites of a
+pull (8 of `ChatPullContract` on each store, 11 of `BatchingPullSuite`, 1 of `BatchingRoutesSuite`) failed under at
+least one. The case of a pull and an attach at the same time fails in memory under units that do not exclude each
+other and under the rule ignoring the cursor, on the store that writes later under four of the mutations of the
+writing unit, and on PostgreSQL under the rule delivering by the participant as first read (races: a run could pass
+by chance; the held cases and PostgreSQL's interleaved case force the order). One mutation fails none of these
+cases: a participant that is not active acknowledged all the same, which the rule's decision at the write now
+catches before the store's guard is reached; it fails the base's store-contract case of `seen` and, on PostgreSQL,
+the interleaved case of `PostgresSemanticsSuite`.
+
+**Trace.** One more run of the statement trace of the eleven PostgreSQL suites, on the follow-up's tree
+(`b96da7f5`; `trace/after3`, `trace/comparison-followup.txt`, `trace/pull-path-followup.txt`), against both runs of
+the tree of `6d9adb66`: every suite has the same shapes (658); the pull path has the same seven shapes, statement by
+statement, with the same counts but for the answering pull in `PostgresSemanticsSuite`'s racing cases (393, 398 and
+415); two suites differ by one `SET application_name`, `PostgresSemanticsSuite` in seven or eight shapes of its
+racing cases.
+
+**Counts.** Blabber's runner: 38 suites, 967 cases (37 and 958 before the follow-up): `BatchingRoutesSuite` (1 case), one
+case more in `ChatPullContract` on each of its three stores, and `BatchingPullSuite` with 11 cases in place of 6.
