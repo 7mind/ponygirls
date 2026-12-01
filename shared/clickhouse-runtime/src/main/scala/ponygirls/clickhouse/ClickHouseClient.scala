@@ -133,6 +133,11 @@ final class Record private (fields: JsonObject) {
     val strings = items.flatMap(_.asString)
     Option.when(strings.size == items.size)(strings)
   }).getOrElse(wrong(name))
+  /** An array of arrays of text, each read as [[texts]] reads one. */
+  def textArrays(name: String): Vector[Vector[String]] = field(name).asArray.flatMap(arrays => {
+    val read = arrays.flatMap(_.asArray.flatMap(items => { val strings = items.flatMap(_.asString); Option.when(strings.size == items.size)(strings) }))
+    Option.when(read.size == arrays.size)(read)
+  }).getOrElse(wrong(name))
   def decimals(name: String): Vector[Float] = field(name).asArray.flatMap(items => {
     val numbers = items.flatMap(_.asNumber.map(_.toFloat))
     Option.when(numbers.size == items.size)(numbers)

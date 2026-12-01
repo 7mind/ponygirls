@@ -15,6 +15,44 @@ final case class KeyRange(kind: String, prefix: String, beyond: Option[String], 
     (prefix :: beyond.toList).foreach(Rows.requireText)
     require(limit >= 1, "a range read is bounded")
   }
+  /** Whether a key of `ofKind` is one the range reads, whatever the limit: decided on this side of the wire as the
+    * server decides it in [[ReadView.range]], by the UTF-8 bytes of the keys. */
+  private[clickhouse] def holds(ofKind: String, key: String): Boolean =
+    ofKind == kind && key.startsWith(prefix) && beyond.forall(bound => if (reverse) Rows.keyOrder.lt(key, bound) else Rows.keyOrder.gt(key, bound))
+  /** The rows of the range among `rows` of its kind, each of which [[holds]]: in the range's order, at most its limit. */
+  private[clickhouse] def first(rows: Iterable[Row]): Vector[Row] = {
+    val ordered = rows.toVector.sortBy(_.key)(using Rows.keyOrder)
+    (if (reverse) ordered.reverse else ordered).take(limit)
+  }
+}
+
+/** What [[ReadView.getAll]] read: `rows` holds, at the place of each key asked, its row or None; `ranges`, at the place
+  * of each range asked, its rows in the range's order. */
+final case class Found(rows: Vector[Option[Row]], ranges: Vector[Vector[Row]])
+
+/** What one [[ReadView.getAll]] may ask and be answered. Beyond any of them the call is refused with an
+  * `IllegalArgumentException` that names the bound; nothing is wrong with the unit, which may read otherwise.
+  *
+  * @param keys the keys of one call
+  * @param ranges the ranges of one call
+  * @param statementBytes the statement as it travels: its text, and its parameters (the kinds, keys, prefixes and
+  *   bounds asked) in the form they have in the request line
+  * @param answerBytes the engine's measure of the rows found (that of a block: 512 bytes a row and its text in UTF-8)
+  */
+final case class ReadLimits(keys: Int, ranges: Int, statementBytes: Int, answerBytes: Long)
+object ReadLimits {
+  /** A group of 64 units that each compare eight rows and read two ranges (the Chronicle design's 4.1 and 4.5) asks
+    * 512 keys and 128 ranges. */
+  val MaxKeys = 1024
+  val MaxRanges = 128
+  /** ClickHouse's default `max_query_size`, the text the server's parser takes; a request line of that size is a
+    * quarter of the server's default bound for one (`http_max_uri_size`). */
+  val MaxStatementBytes = 262144
+  /** JSON may write one byte of text as six (`\u0000`), and 512 bytes a row cover what else a row costs there: rows
+    * that measure a sixth of the client's answer bound arrive within it. */
+  val AnswerShare = 6
+  /** The bounds of an engine whose client accepts answers of `maxAnswerBytes` ([[EngineConfig.maxAnswerBytes]]). */
+  def of(maxAnswerBytes: Long): ReadLimits = ReadLimits(MaxKeys, MaxRanges, MaxStatementBytes, ((maxAnswerBytes - Rows.RowOverheadBytes) / AnswerShare).max(0L))
 }
 
 /** A table of a snapshot statement: under `name`, the rows of `kind` in the unit's state whose keys start with `prefix`
@@ -69,6 +107,32 @@ trait ReadView {
   def get(kind: String, key: String): Option[Row]
   /** The rows of a range in the unit's state, in key order. */
   def range(range: KeyRange): Vector[Row]
+  /** Several reads in one statement: every key of `keys` (a kind and a key each) as [[get]] reads it and every range of
+    * `ranges` as [[range]] reads it, in the unit's state. A writing unit's own puts and deletes are applied as `get`
+    * and `range` apply them: a key the unit wrote is answered by that write, and a range holds the unit's puts and
+    * lacks its deletes, within its limit. So `getAll(keys, ranges)` is `Found(keys.map(get), ranges.map(range))`.
+    *
+    * Cost. One statement and one pass over `control` by a condition on its primary key, whatever the numbers of keys
+    * and ranges, where `get` and `range` cost a statement each (the Chronicle design's 4.4). No statement at all when
+    * the unit's own writes answer every key and no range is asked. As a declared table, a range costs a read of every
+    * version under its prefix (and beyond its bound), whatever its limit.
+    *
+    * Framing. The answer is one row, whatever was found: a key that is absent is told by that row not holding it, and
+    * never by a row that is missing. No row, more than one, a body cut short, a row that holds a key that was not
+    * asked for, the same key with two values, or rows that do not measure what the server says they measure, is no
+    * answer: the read fails `store-unavailable` and the unit with it, as for every read answered otherwise than by the
+    * server's answer to its statement.
+    *
+    * Bounds ([[ReadLimits]]). A call asks at most 1 024 keys and 128 ranges, its statement travels in at most
+    * 262 144 bytes, and the rows its statement returns measure at most a sixth of the engine's answer bound (512 bytes
+    * a row and its text): the rows of the keys the unit did not write itself and, of each range, its first rows, as
+    * many as its limit and the unit's own writes inside it. A call beyond one of them is refused with an
+    * `IllegalArgumentException` that names it, the first three before anything is sent. Such a refusal is no failed
+    * read: the unit may go on and read in smaller calls.
+    *
+    * Failures. Those of [[get]] and [[range]]: `unit-too-long` after the snapshot's deadline, `store-unavailable`
+    * otherwise; each ends the unit. */
+  def getAll(keys: Seq[(String, String)], ranges: Seq[KeyRange]): Found
   /** The rows of one stage of a staged table from ordinal `from` on, in ordinal order, at most `limit`. A staged row is
     * part of the unit's state only through a row of that state that names its stage (invariant I5): the caller passes
     * stage ids it read from such rows and no others. */
@@ -290,6 +354,52 @@ private[clickhouse] object Statements {
       Nil, if (own.isEmpty) Payload.Alone else Payload.Tables(List(ExternalTable("overlay", Rows.OverlayStructure, Rows.overlay(at.head + 1, own)))))
   }
 
+  /** The columns of an answer of [[all]], in the order of the tuple a row travels in inside the statement. */
+  val Columns = List("kinds", "keys", "bodies", "s1s", "s2s", "n1s", "n2s", "t1s", "a1s", "a2s")
+
+  /** Several reads in one pass over `control` (the Chronicle design's 4.4): the newest version at the snapshot of each
+    * of `keys` and, for each of `ranges`, of the first keys of the range in its order, as many as the number beside
+    * it; without the deleted ones. The keys are one set of `(kind, key)` tuples and each range a term of its own, all
+    * on the primary key.
+    *
+    * The answer is one row whatever is found (an aggregate without a key): `weight`, the engine's measure of the rows
+    * found ([[Rows.measure]]), and the rows as ten arrays of equal length, a key once for each read that found it.
+    * When the rows measure more than `most` the arrays are empty and the weight says so. No tuple leaves the
+    * statement, so no setting of how one is written shapes the answer. */
+  def all(at: Snapshot, keys: Vector[(String, String)], ranges: Vector[(KeyRange, Long)], most: Long): Statement = {
+    val kinds = keys.map(_._1).distinct.zipWithIndex.toMap
+    val asked = keys.zipWithIndex.map { case ((kind, _), index) => s"({k${kinds(kind)}:String}, {v$index:String})" }.mkString(", ")
+    val points = Option.when(keys.nonEmpty)(s"(kind, key) IN ($asked)")
+    val spans = ranges.zipWithIndex.map { case ((range, _), index) =>
+      s"kind = {rk$index:String} AND startsWith(key, {rp$index:String})" + range.beyond.fold("")(_ => s" AND key ${if (range.reverse) "<" else ">"} {rb$index:String}")
+    }
+    val picks = points.map(is => s"groupArrayIf(row, $is)").toList ++ spans.zip(ranges).zipWithIndex.map { case ((span, (range, _)), index) =>
+      s"arraySlice(${if (range.reverse) "arrayReverseSort" else "arraySort"}(r -> r.2, groupArrayIf(row, $span)), 1, {rl$index:UInt64})"
+    }
+    val wanted = (points.toList ++ spans.map(span => s"($span)")).mkString(" OR ")
+    val weight = s"arraySum(arrayMap(r -> ${Rows.RowOverheadBytes} + length(r.1) + length(r.2) + length(r.3) + length(r.4) + length(r.5) + " +
+      s"arraySum(arrayMap(item -> ${Rows.ArrayItemBytes} + length(item), r.9)) + arraySum(arrayMap(item -> ${Rows.ArrayItemBytes} + length(item), r.10)), found))"
+    val text = s"SELECT weight, ${Columns.zipWithIndex.map((name, index) => s"arrayMap(r -> r.${index + 1}, kept) AS $name").mkString(", ")} " +
+      s"FROM (SELECT weight, arrayFilter(r -> weight <= {most:UInt64}, found) AS kept FROM (SELECT found, $weight AS weight FROM (" +
+      s"SELECT arrayConcat(${picks.mkString(", ")}) AS found FROM (" +
+      "SELECT kind, key, (toString(kind), key, newest.2, newest.3, newest.4, newest.5, newest.6, newest.7, newest.8, newest.9) AS row FROM (" +
+      "SELECT kind, key, argMax((deleted, body, s1, s2, n1, n2, toUnixTimestamp64Micro(t1), a1, a2), seq) AS newest FROM control " +
+      s"WHERE ($wanted) AND seq <= {head:UInt64} AND $Alive GROUP BY kind, key) WHERE newest.1 = 0)))) FORMAT JSONEachRow"
+    val parameters = kinds.toList.sortBy(_._2).map((kind, index) => s"k$index" -> Parameter.Text(kind)) ++
+      keys.zipWithIndex.map { case ((_, key), index) => s"v$index" -> Parameter.Text(key) } ++
+      ranges.zipWithIndex.flatMap { case ((range, reach), index) =>
+        List(s"rk$index" -> Parameter.Text(range.kind), s"rp$index" -> Parameter.Text(range.prefix)) ++ range.beyond.map(bound => s"rb$index" -> Parameter.Text(bound)) ++
+          List(s"rl$index" -> Parameter.Whole(reach))
+      } ++ List("most" -> Parameter.Whole(most)) ++ snapshot(at)
+    Statement(text, parameters, Point, Payload.Alone)
+  }
+
+  /** The bytes a statement travels in besides its settings and its rows: its text, and each parameter as the request
+    * line holds it. */
+  def travelled(statement: Statement): Long = statement.text.getBytes(StandardCharsets.UTF_8).length.toLong + statement.parameters.map { (name, value) =>
+    "param_".length + name.length + 2L + java.net.URLEncoder.encode(Parameter.encode(value), StandardCharsets.UTF_8).length
+  }.sum
+
   /** An adapter's statement at the snapshot: each declared table is a common table expression, the newest version per
     * key over the committed versions of its kind and the unit's own (which travel as `snapshot_own_<n>`), without the
     * deleted keys. The aggregation by key keeps a filter of the statement above it: it is evaluated on newest versions
@@ -331,19 +441,58 @@ private[clickhouse] object Statements {
 }
 
 /** The reads of a unit at its snapshot. The first failure is kept: a unit whose read failed must not commit. */
-private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot) {
+private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, limits: ReadLimits) {
   private var first: Option[RuntimeException] = None
   def failure: Option[RuntimeException] = first
 
   private def rows[A](statement: Statement)(decode: Record => A): Vector[A] = client.rows(statement)(decode) match {
     case Answer.Done(rows) => rows
-    case other =>
-      val failed = other match {
-        case Answer.Failed(_, Some(Statements.Expired)) => ClickHouseFailure.common(StorageFailureClass.UnitTooLong)
-        case _ => Statements.unavailable(other)
-      }
-      if (first.isEmpty) first = Some(failed)
-      throw failed
+    case other => failed(other)
+  }
+  /** The read has no answer: it fails, and the unit with it. */
+  private def failed(answer: Answer[Any]): Nothing = {
+    val failure = answer match {
+      case Answer.Failed(_, Some(Statements.Expired)) => ClickHouseFailure.common(StorageFailureClass.UnitTooLong)
+      case _ => Statements.unavailable(answer)
+    }
+    if (first.isEmpty) first = Some(failure)
+    throw failure
+  }
+
+  /** The rows of [[Statements.all]] for `keys` and `ranges`, by kind and key: a key that is not among them has no row
+    * in the unit's snapshot, and each range's first rows, as many as the number beside it, are among them. `keys` and
+    * `ranges` are not both empty.
+    *
+    * The answer is one row that holds, in arrays of one length, rows that were asked for (one of `keys`, or a key of
+    * one of `ranges`), a key with one value however often it is held, and that measure what the row says they
+    * measure. Anything else is no answer ([[Answer.Unreadable]]), in particular no row at all: absence is told by the
+    * one row, never by its lack.
+    * @throws IllegalArgumentException when the statement or the rows found are beyond the bounds of one call; the read
+    *   has not failed then */
+  def all(keys: Vector[(String, String)], ranges: Vector[(KeyRange, Long)]): Map[(String, String), Row] = {
+    val statement = Statements.all(at, keys, ranges, limits.answerBytes)
+    require(Statements.travelled(statement) <= limits.statementBytes, s"getAll: the statement is longer than ${limits.statementBytes} bytes")
+    val asked = keys.toSet
+    def unreadable(what: String): Nothing = throw new UnreadableAnswer(what)
+    val answers = rows(statement) { record =>
+      val weight = record.whole("weight")
+      val (kinds, names, bodies, s1s, s2s) = (record.texts("kinds"), record.texts("keys"), record.texts("bodies"), record.texts("s1s"), record.texts("s2s"))
+      val (n1s, n2s, t1s, a1s, a2s) = (record.wholes("n1s"), record.wholes("n2s"), record.wholes("t1s"), record.textArrays("a1s"), record.textArrays("a2s"))
+      if (List(names, bodies, s1s, s2s, n1s, n2s, t1s, a1s, a2s).exists(_.size != kinds.size)) unreadable("arrays of several lengths")
+      val found = kinds.indices.map(index => Row(kinds(index), names(index), bodies(index), Columns(s1s(index), s2s(index), n1s(index), n2s(index), t1s(index), a1s(index), a2s(index)))).toVector
+      if (weight > limits.answerBytes) { if (found.nonEmpty) unreadable("rows beyond the bound") }
+      else if (found.iterator.map(row => Rows.measure(Change.Put(row))).sum != weight) unreadable("the rows do not measure what the answer says")
+      found.foreach(row => if (!asked((row.kind, row.key)) && !ranges.exists((range, _) => range.holds(row.kind, row.key))) unreadable("a row that was not asked for"))
+      val byKey = found.groupMapReduce(row => (row.kind, row.key))(identity)((one, other) => if (one == other) one else unreadable("a key with two values"))
+      weight -> byKey
+    }
+    answers match {
+      case Vector((weight, _)) if weight > limits.answerBytes =>
+        throw new IllegalArgumentException(s"getAll: the rows found measure $weight bytes, more than ${limits.answerBytes}")
+      case Vector((_, found)) => found
+      // One row is the answer, also when nothing was found: none, or several, is no answer.
+      case _ => failed(Answer.Unreadable)
+    }
   }
   private def row(kind: String, record: Record): Row = Row(kind, record.text("key"), record.text("body"), Columns(record.text("s1"), record.text("s2"),
     record.whole("n1"), record.whole("n2"), record.whole("t1"), record.texts("a1"), record.texts("a2")))
@@ -370,7 +519,7 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot) {
   * order of a unit's rows, in its block and beside a set read, is the order of each key's last write. A scope
   * ([[attempt]]) keeps the map it began with and puts it back when it is dropped, which restores versions and order at
   * once and at no cost to a unit without scopes. */
-private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging: Staging, writing: Boolean) extends WriteView {
+private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging: Staging, writing: Boolean, limits: ReadLimits) extends WriteView {
   private var own = Map.empty[(String, String), UnitView.Written]
   private var writes = 0L
   private var validUntil = Rows.Forever
@@ -407,6 +556,32 @@ private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging
     live()
     range.validate()
     reads.range(range, ownOf(range.kind))
+  }
+  def getAll(keys: Seq[(String, String)], ranges: Seq[KeyRange]): Found = {
+    live()
+    val (points, spans) = (keys.toVector, ranges.toVector)
+    require(points.size <= limits.keys, s"getAll: more than ${limits.keys} keys")
+    require(spans.size <= limits.ranges, s"getAll: more than ${limits.ranges} ranges")
+    points.foreach { (kind, key) => Rows.requireName(kind); Rows.requireText(key) }
+    spans.foreach(_.validate())
+    // The unit's own writes that the ranges reach, by kind: they are applied here, to what the statement returns.
+    val mine = spans.map(_.kind).distinct.map(kind => kind -> own.valuesIterator.map(_.change).filter(_.kind == kind).toVector).toMap
+    val reached = spans.map(range => mine(range.kind).filter(change => range.holds(change.kind, change.key)))
+    // What is asked of the server: the keys the unit did not write, and of each range as many rows as its limit and
+    // the unit's own writes inside it, each of which can take one of the committed rows out of the range.
+    val asked = points.filterNot(own.contains).distinct
+    val state = if (asked.isEmpty && spans.isEmpty) Map.empty[(String, String), Row] else reads.all(asked, spans.zip(reached).map((range, changes) => range -> (range.limit.toLong + changes.size)))
+    val committed = state.valuesIterator.toVector.groupBy(_.kind).withDefaultValue(Vector.empty)
+    Found(
+      points.map(point => own.get(point).map(_.change) match {
+        case Some(Change.Put(row)) => Some(row)
+        case Some(Change.Delete(_, _)) => None
+        case None => state.get(point)
+      }),
+      spans.zip(reached).map { (range, changes) =>
+        val written = changes.map(_.key).toSet
+        range.first(committed(range.kind).filter(row => range.holds(row.kind, row.key) && !written(row.key)) ++ changes.collect { case Change.Put(row) => row })
+      })
   }
   def staged(table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[StagedRow] = {
     live()
@@ -472,12 +647,13 @@ private[clickhouse] final class Delivery[A](answer: CompletableFuture[A]) {
 }
 
 /** Units that only read: the opening read and `work`, at a snapshot, without the queue and without registration. */
-private[clickhouse] final class Reader(client: ClickHouseClient, limits: UnitLimits, pace: Pace, staging: Staging, fault: FaultLatch) {
+private[clickhouse] final class Reader(client: ClickHouseClient, limits: UnitLimits, pace: Pace, staging: Staging, fault: FaultLatch,
+  readLimits: ReadLimits = ReadLimits.of(EngineConfig.ProductionAnswerBytes)) {
   def run[A](work: ReadView => A): A = {
     fault.check()
     val at = Snapshot.open(client, limits, pace)
-    val reads = new Reads(client, at)
-    val view = new UnitView(reads, at, staging, writing = false)
+    val reads = new Reads(client, at, readLimits)
+    val view = new UnitView(reads, at, staging, writing = false, readLimits)
     val result = try work(view) finally view.close()
     reads.failure.foreach(throw _)
     result
@@ -493,7 +669,7 @@ private[clickhouse] final class Reader(client: ClickHouseClient, limits: UnitLim
   * registered before its snapshot was read.
   */
 private[clickhouse] final class Writer(client: ClickHouseClient, statements: StatementLimits, limits: UnitLimits, pace: Pace, ids: () => String,
-  staging: Staging, fault: FaultLatch, stopping: () => Boolean) {
+  staging: Staging, fault: FaultLatch, stopping: () => Boolean, readLimits: ReadLimits = ReadLimits.of(EngineConfig.ProductionAnswerBytes)) {
   private var session: Option[String] = None
   /** The last header up to which the chain was checked. */
   private var known: Option[Long] = None
@@ -507,8 +683,8 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       fault.check()
       if (session.isEmpty) register()
       val at = open()
-      val reads = new Reads(client, at)
-      val view = new UnitView(reads, at, staging, writing = true)
+      val reads = new Reads(client, at, readLimits)
+      val view = new UnitView(reads, at, staging, writing = true, readLimits)
       val result = try work(view) finally view.close()
       reads.failure.foreach(throw _)
       val changes = view.changes
