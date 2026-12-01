@@ -196,7 +196,8 @@ are to run on ClickHouse behind the same ports, Haystack first). It is a package
 own, because `Main` is where a backend is chosen and it lives here: a module that held the storage would have to depend
 on the server for the ports, the domain and `Mutation.decide`, and `Main` could then not name it. Its code names no
 PostgreSQL class, `java.sql` type or SQL of PostgreSQL, and uses no reflection. The server's configuration selects it
-("Selecting it"); the native image and the Nix modules do not know it yet ("What is not built").
+("Selecting it"), and the native executable, built from the same `Main`, serves on it ("The native executable"); the
+Nix modules do not know it yet ("What is not built").
 
 ```scala
 ClickHouseEngine.resource(EngineConfig.production(Endpoint(uri, database, user, passwordFile)))   // one for a process and a database
@@ -476,6 +477,73 @@ Raw output and the probes (not part of the suites): `.local/storage-ports/eviden
 checkout (`followup-measure-1000-20000.txt` and the other `followup-*` files for the numbers above; the files without
 that prefix are of the first measurement, before a page was two ranges), outside git.
 
+### The native executable
+
+The static executable (`nix build .#haystack.nativeArtifact`, `nix/pkg/services/native.nix`) holds this storage
+without a flag or reachability metadata of its own: the engine and the two adapters reach the server through the
+JDK's HTTP client, and nothing of them is found by reflection or read as a resource. The check
+`haystack-clickhouse-native` runs the transport suite against it on ClickHouse ("Tests"): the 42 cases of the
+PostgreSQL lane, none changed. What `ClickHouseMainTest` holds of a child JVM was observed of the executable by hand
+(probes, not suites), with the same lines and exit codes: `migrate` and a second `migrate`; requests answered `503`
+while the ClickHouse server is killed, and served again once it is back, the first write after one more `503`; a
+start with the server away ending at `startWaitMs` with the wait's line and the failure line; a database and a user
+the server does not know ending a start at once (`clickhouse-81`, `clickhouse-516`); a broken chain ending the
+serving process with `stage=serve code=store-fault` and exit 1; SIGTERM, exit 0.
+
+`https` to the server is no lane of a suite. One probe of it: before a TLS listener with a certificate made for the
+run, the executable's own trust refuses the certificate, and a start ends as for a server that is away
+(`code=clickhouse-unreachable` at `startWaitMs`, nothing sent); with `-Djavax.net.ssl.trustStore=FILE`,
+`-Djavax.net.ssl.trustStorePassword=…` and `-Djavax.net.ssl.trustStoreType=PKCS12` as its first arguments, `migrate`
+succeeds through the listener. Whether the trust the image was built with holds the public roots was not tested.
+
+Measured on 2026-12-01 on the host of the figures above (1-minute load average 24 to 66): the native executable of
+`2f088dcb` through HTTP on loopback, one request at a time unless said, the items of the measurements above (about
+940 bytes, one revision each), the transport fixture's configuration (every string leaf approved, no embedding), the
+suites' owned ClickHouse server and a PostgreSQL 18 cluster made by `initdb`. Milliseconds are the median with the
+90th percentile in brackets, of 20 requests or of the writes named; memory is the process's resident set
+(`VmRSS`), with its peak (`VmHWM`) in brackets.
+
+| | PostgreSQL | ClickHouse |
+|---|---|---|
+| `migrate`: an empty database; again; at 200 items; at 3 000 | 129; 114; 122; 124 ms | 165; 138; 120; 128 ms |
+| `serve` until ready: an empty store | 0.17 s | 0.32 s |
+| `serve` until ready: 200 items | 0.86 s | 4.6 s |
+| `serve` until ready: 3 000 items | 11.4 s | 71.9 s |
+| `put`, the first 100 | 6.9 (8.7) | 98 (118) |
+| 2 800 `put`s, eight at a time | 6.4 s | 285 s, 9.8 a second |
+| `get` at 3 000 items | 1.5 (2.0) | 17 (21) |
+| `search`: `tag:t7 AND status:actual` by `modified-at` | 3.4 (5.9) | 189 (255) |
+| `search`: `word123 AND field["/estimate"] >= 40` by `title` | 70 (120) | 296 (353) |
+| `complete`: `tag:t`; `values`: `tags` | 3.2 (5.6); 6.1 (9.4) | 204 (244); 189 (205) |
+| `retrieve`: a lexical query, 10 hits | 35 (43) | 414 (533) |
+| that second search, eight at once | 120 (186) | 717 (1 112) |
+| Memory: ready on an empty store | 46 MB | 46 MB |
+| at 3 000 items, after the writes | 77 MB (79) | 64 MB (73) |
+| after the requests above, one at a time | 77 MB (79) | 58 to 84 MB (90) |
+| after eight searches at once, and 5 s later | 77 MB (79) | 439 MB (470) |
+| after a start at 3 000 items; then five searches | 69 MB; 73 MB | 77 MB; 86 MB (102) |
+| The transport suite, 19 server processes: the largest peak, the median peak | 93, 84 MB | 93, 85 MB |
+| The transport suite: the run; its cases but the two heartbeats' (61 s), added up | 63.0 s; 37 s | 63.0 s; 54 s |
+
+- **A start** costs 24 ms for each item on ClickHouse, the projection at start that the routes' table has at 23 ms
+  on the JVM, and 3.8 ms on PostgreSQL; `migrate` itself does not grow with the store. Whatever waits for `haystack:
+  ready` has to allow for it: the transport fixture waits 15 s, which a ClickHouse store of about 600 items would
+  pass (the suite's stores hold a few items, and none of its restarts is of a store with items), and a supervisor
+  with a start timeout meets the same at its bound.
+- **Memory follows the searches that run at once**, as "Heap" above says of the JVM. The executable has the serial
+  collector and, without a bound, a heap of up to 80 % of the memory it sees (`-XX:MaximumHeapSizePercent`, of the
+  machine or of its control group; 1.5 TB here); what the heap took stays resident. One search at a time left the
+  process below 100 MB at 3 000 items; eight at once, the engine's readers, left 439 MB. The executable takes the
+  bound as its first argument: with `haystack-server -Xmx256m serve CONFIG.json` the same run answered every
+  request and ended at 179 MB (peak 240 MB), the eight searches at once at 1 190 (1 298) ms. The sizing rule of
+  "Heap" stands; nothing sets a bound today (the Nix modules, "What is not built").
+- **The suite takes as long on both stores**: its floor is the case that watches two real 30-second heartbeats.
+  The other 41 cases take half as long again on ClickHouse.
+
+Raw output and the probes (not part of the suites): `.local/storage-ports/evidence/haystack-clickhouse-native/` of
+the main checkout (`measure-*.log`, `suite-rss-*.json`, `probe-main-native.txt`, `probe-store-fault-native.txt`,
+`probe-https-native.txt`), outside git.
+
 ### Tests
 
 ```
@@ -504,6 +572,18 @@ haystack/scripts/test-clickhouse-provisioned.sh                        # in nix 
 haystack/scripts/test-clickhouse-provisioned.sh --withhold=INSERT      # development: which statement needs a privilege
 haystack/scripts/test.sh provisioned                                   # the same runner as a part of the inner loop
 nix build .#checks.x86_64-linux.haystack-clickhouse-provisioned-jvm    # the check, a member of verify-haystack and verify-all
+```
+
+**The native executable's lane** is the transport suite ("Executable acceptance runner" below), the same seven files
+and 42 cases as on PostgreSQL, none changed, against servers whose configuration selects ClickHouse, each on a
+database of its own on a ClickHouse server the runner owns; "The ClickHouse lane" there says how it is selected and
+what its fixture does.
+
+```
+HAYSTACK_TEST_STORAGE=clickhouse HAYSTACK_SERVER_COMMAND=/absolute/path/haystack-server \
+  bash haystack/scripts/test-current.sh                        # in nix develop .#chronicle
+haystack/scripts/test.sh clickhouse-native                     # the same, with the ELF built from this tree
+nix build .#checks.x86_64-linux.haystack-clickhouse-native     # the check, a member of verify-haystack and verify-all
 ```
 
 The suites of the ClickHouse storage are the classes of the server's test sources whose names hold `ClickHouse`. The
@@ -558,15 +638,15 @@ the revision, the recorded write not read, the projection put in a unit after th
 
 ### What is not built
 
-Next, for Haystack (slice S2-H2b):
+Next, for Haystack:
 
-- **The native image.** The server's native binary is built from the same `Main`, so it will hold this path once
-  it is rebuilt, but no native image was built or run with it: the package and the two adapters use the JDK's HTTP
-  client and circe and no reflection (Manure and Rites ship that client in theirs), and the check `haystack-native`
-  runs on PostgreSQL only.
 - **The Nix modules**: no option of the NixOS or Home Manager module writes `storage` or `clickhouse`, or passes
   the password as a credential; a configuration that selects ClickHouse is written by hand today. A managed
-  single-node ClickHouse for the modules is slice S2-H3.
+  single-node ClickHouse for the modules is slice S2-H3. Nothing gives the native executable a heap bound either
+  ("The native executable").
+- **`https` to the ClickHouse server**: the configuration accepts the scheme and the native executable speaks it
+  ("The native executable"), but nothing gives it a trust store or tests the path, and a certificate it does not
+  trust reads as a server that is away.
 
 Then:
 
@@ -645,6 +725,36 @@ with strict stdout `{}` within10seconds. The fixture calls it after stopping the
 server, including failed startup/provisioning; restart does not drop the database.
 Invalid/nonzero/timeout cleanup fails the gate. There is no fallback to runtime
 credentials for cleanup. Helpers must never drop an unregistered/external DB.
+
+### The ClickHouse lane
+
+`HAYSTACK_TEST_STORAGE=clickhouse` runs the same files, unchanged, against servers whose configuration says
+`"storage": "clickhouse"`. Without the variable, or with `postgresql`, the lane is PostgreSQL's as described above;
+any other value ends the runner with status 2. The lane is the caller's choice alone: nothing is chosen by what is
+installed, and a lane whose store cannot be had fails.
+
+- **The server** is one that `nix/tests/with-owned-clickhouse.py` owns: the caller's (the check
+  `haystack-clickhouse-native` wraps the runner in it), or one the runner starts through it from `CLICKHOUSE_BIN`,
+  which the pinned shells set; without either the runner ends with status 2. The lane starts no PostgreSQL and
+  uses none of its tools: Node, the locked npm tree, Python 3 and coreutils are what it needs besides.
+- **The fixture** creates, for each server it starts, a database `haystack_current_<16 hex>` on that server (the
+  engine makes tables, never a database), writes `storage` and a `clickhouse` section naming it into the
+  configuration, which then has no `database` section, and drops the database once the server has stopped, after a
+  failed start too.
+- **The interlock** (`tests-current/clickhouse-lane.mjs`, as `OwnedServer` of the Scala suites): only the server
+  whose URL the owner's marker file names (`$PONYGIRLS_OWNED_CLICKHOUSE_ROOT/.owned-test-only`) is accepted, and
+  the fixture refuses before it creates or asks anything. Its test is `tests-current/clickhouse-lane-interlock.mjs`
+  (every refusal, and that a refused server is sent nothing), which the runner runs before the suite. It is not a
+  case of the suite: both lanes count the same 42 cases.
+- **A server's store, to a case,** is its configuration's `database`: one case starts a second process on the first
+  one's store by copying that member. On this lane the member of the fixture's configuration object is the
+  `clickhouse` section; it is not written to the file.
+- **The bounds** are the PostgreSQL lane's: readiness 15 s, the per-case bounds, the whole-run deadline.
+
+The CLI's real-server leg (`haystack/cli/tests/run-real.sh`, on demand) starts its server through the same fixture,
+so the variable selects the store for it too, inside the owner:
+`HAYSTACK_TEST_STORAGE=clickhouse HAYSTACK_OWNED_TEST_DB=1 python3 nix/tests/with-owned-clickhouse.py bash
+haystack/cli/tests/run-real.sh`.
 
 ## Recorded port acceptance
 
