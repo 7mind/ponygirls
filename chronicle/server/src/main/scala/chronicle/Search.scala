@@ -37,12 +37,13 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
   *       not read, one with nothing published, one whose owner's indexing is off), or of a revision that is not the
   *       published one. It is nothing of the reader's corpus, so no read may fail for it; otherwise one owner's
   *       upload could take the time-filtered reads from every reader. PostgreSQL's `facets` and `tags` do fail for
-  *       it: a known deviation of [[PostgresSearch]], stated there, recorded with the owner's pending question Q282
-  *       and not yet corrected. No other backend may share it. The in-memory index is held to both halves by
-  *       MemorySearchRulesTest: "a stored start outside the domain of the port's time rule fails `projection` the
-  *       time-filtered reads that compare it ..." (the reader's own published session fails her reads; another
-  *       reader, who may not read it, is answered) and "a stored start outside the domain that is not of the
-  *       reader's corpus fails no read ..." (the other kinds of the list above).
+  *       it: a known deviation of [[PostgresSearch]], stated there and recorded with owner decision Q282, which
+  *       has it corrected in a slice of its own; it is not corrected yet. No other backend may share it. The
+  *       in-memory index is held to both halves by MemorySearchRulesTest: "a stored start outside the domain of
+  *       the port's time rule fails `projection` the time-filtered reads that compare it ..." (the reader's own
+  *       published session fails her reads; another reader, who may not read it, is answered) and "a stored start
+  *       outside the domain that is not of the reader's corpus fails no read ..." (the other kinds of the list
+  *       above).
   *  - '''What a backend defines''' (owner decision Q254): which pieces a non-empty text matches (the lexical query
   *    language) and every score. So two backends may answer one text with different sessions in a different order.
   *    What follows holds for each of them.
@@ -209,9 +210,10 @@ private[chronicle] final case class SearchStatement(sql: String,args: List[Sql.P
   *    another owner's that the reader may not read, an unpublished head, a revision before or after the published one,
   *    a session whose owner's indexing is off (not a purged one, whose revisions are gone).
   *
-  * '''A known deviation from the port''' (the owner's pending question Q282; not corrected, and no statement changed
-  * for it). The port lets a time-filtered read fail for the start that a session of the reader's corpus is filtered
-  * by, and for no other stored start ([[SearchIndex]], ''Times''). `search` kept to that in every measurement.
+  * '''A known deviation from the port''' (owner decision Q282: to be corrected by a slice of its own; not corrected
+  * yet, and no statement changed for it). The port lets a time-filtered read fail for the start that a session of
+  * the reader's corpus is filtered by, and for no other stored start ([[SearchIndex]], ''Times''). `search` kept to
+  * that in every measurement.
   * `facets` and `tags` do not: wherever their corpus relation (`facetCorpus`) is planned with the cast as a filter
   * of a scan of `ch_revision_info`, every stored revision's start is cast, whoever owns it and whether or not it is
   * published. An ingest admits such a start (UploadValidation.metadata admits what `java.time.Instant.parse`
