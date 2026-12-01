@@ -53,8 +53,10 @@ trait SearchIndex {
   /** The sessions of the reader's corpus that `q` finds, one hit a session.
     *
     *  - '''Lexical''' (`vector` unused): the sessions with a piece that matches `q.query` in the backend's language; the
-    *    empty text matches every piece, so it lists the whole filtered corpus. `total` is the exact count of those
-    *    sessions (`ExactMatches`, no `rankingLimit`).
+    *    empty text matches every piece, so it lists the sessions of the filtered corpus that have a piece. A session
+    *    whose published generation has no piece is in the corpus all the same ([[facets]] and [[tags]] count its
+    *    metadata) and is a hit of no text, the empty one included. `total` is the exact count of the sessions found
+    *    (`ExactMatches`, no `rankingLimit`).
     *  - '''Semantic''' and '''Hybrid''' need `vector`, the query's embedding in the configured space (`unavailable`
     *    without one, `invalid` for one of another dimension, not finite or all zero). The ''candidate window'' is at most
     *    [[SearchPolicy.candidatesPerLeg]] pieces of the corpus nearest to the vector; Hybrid with a non-empty text adds at
