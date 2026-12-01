@@ -453,7 +453,9 @@ final class ChatService(
   }
 
   /** The last report of a live tab of the caller's person for `room` ended: one statement, no room lock. A person
-    * without a recorded report changes nothing. */
+    * without a recorded report changes nothing. The unit names no participant before `withdraw`, so the head it
+    * answers, which the listener is told, is one the room had no later than this commit and may be older than one
+    * told before (`ChatStore`, "Acknowledgements"; [[CommitListener]]). */
   def withdrawn(caller: Caller, room: String): IO[Unit] = IO.defer {
     browser(caller)
     check(room.matches(Syntax.RoomId), "invalid room id")
