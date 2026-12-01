@@ -2,7 +2,7 @@ package blabber.http
 
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
-import blabber.application.{ChatService, SearchService}
+import blabber.application.{ChatService, SearchService, StoreFailures}
 import blabber.domain.{Caller, Fault, FaultCode, Limits}
 import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
@@ -31,9 +31,18 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
   private def json(status: Status, value: Json): Response[IO] = Http.json(status, value)
   private def ok[A](codec: BaboonJsonCodec[A], value: A): Response[IO] = json(Status.Ok, Wire.encode(codec, value))
 
+  /** What a request is answered when it failed. A refusal of the service is itself. A unit of work that the store
+    * refused because another writer committed first ([[StoreFailures.refusedForWriter]]) is no fault and is logged as
+    * none: nothing of it exists, and the same request made again can succeed, so the answer is `unavailable` with the
+    * shortest wait and a message of its own (as R44's). Everything else has nothing the caller may be told: an outage's
+    * `unavailable`, and one log line that names the store's code where the failure has one (`outcome-unknown`: the
+    * request may have taken effect, and a post is sent again under its request id; `unit-too-long`, `unit-too-large`:
+    * no request of this service changes more than its own bounds allow, so either says that the store was too slow
+    * or that a bound is wrong), otherwise the class of the error. */
   private def failure(route: String, error: Throwable): IO[Response[IO]] = {
     val (fault, unexpected) = error match {
       case fault: Fault => (fault, false)
+      case refused if StoreFailures.refusedForWriter(refused) => (RefusedForWriter, false)
       // Everything else (admission, pool and database failures included) has nothing the caller may be told.
       case _ => (Unavailable, true)
     }
@@ -41,7 +50,7 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
     val retryAfter = fault.retryAfterSeconds.orElse(Option.when(fault.code == FaultCode.Unavailable)(UnavailableRetryAfterSeconds))
     val response = json(status(fault.code), Wire.encode(api.Failure.codecJson, Wire.failure(fault)))
       .putHeaders(retryAfter.toList.map(seconds => Header.Raw(CIString("Retry-After"), seconds.toString))*)
-    IO.whenA(unexpected)(log(s"blabber failure route=$route error=${error.getClass.getSimpleName}")).as(response)
+    IO.whenA(unexpected)(log(s"blabber failure route=$route error=${StoreFailures.name(error)}")).as(response)
   }
 
   /** At most one `X-Blabber-Version`, and only the version this server speaks; a request without it is admitted. */
@@ -234,6 +243,10 @@ object Http {
   /** The request header that names the contract version a client speaks. */
   val VersionHeader = "X-Blabber-Version"
   private val Unavailable = Fault(FaultCode.Unavailable, "service unavailable", None, None)
+  /** The wait a request is told after the store refused its unit of work for another writer: it may be made again at once. */
+  val RefusedRetryAfterSeconds = 1L
+  /** The answer to such a request. */
+  val RefusedForWriter: Fault = Fault(FaultCode.Unavailable, "the store was written by another process first; retry", Some(RefusedRetryAfterSeconds), None)
   /** The wait an outage's `503` names: the account protocol's (`ImperativeAccountApi.UnavailableRetryAfterSeconds`). */
   val UnavailableRetryAfterSeconds: Long = ponygirls.auth.ImperativeAccountApi.UnavailableRetryAfterSeconds
   private val VersionMismatch = Fault(FaultCode.VersionMismatch, "unsupported API version", None, None)

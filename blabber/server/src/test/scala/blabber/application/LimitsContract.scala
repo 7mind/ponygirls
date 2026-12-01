@@ -1,7 +1,7 @@
 package blabber.application
 
 import blabber.domain.*
-import blabber.storage.{ChatStore, ChatTransaction}
+import blabber.storage.{ChatReads, ChatStore, ChatTransaction}
 import blabber.support.{ForwardingTransaction, World}
 import blabber.support.Fixtures.*
 import cats.effect.IO
@@ -16,11 +16,13 @@ private final class RollingBackStore(underlying: ChatStore, failing: AtomicBoole
     val result = work(transaction)
     if (failing.get) throw new IllegalStateException("synthetic commit failure, rolled back") else result
   }
+  def read[A](work: ChatReads => A): IO[A] = transaction(work)
 }
 /** While `failing` is set, commits a transaction and then reports an error: a commit whose answer was lost. */
 private final class LostAnswerStore(underlying: ChatStore, failing: AtomicBoolean) extends ChatStore {
   def transaction[A](work: ChatTransaction => A): IO[A] =
     underlying.transaction(work).flatMap(result => if (failing.get) IO.raiseError(new IllegalStateException("synthetic lost commit answer")) else IO.pure(result))
+  def read[A](work: ChatReads => A): IO[A] = transaction(work)
 }
 
 /** Fails the storing of a message while `failing` is set, after every check of the service has passed. */
@@ -29,6 +31,7 @@ private final class RefusingStore(underlying: ChatStore, failing: AtomicBoolean)
     override def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit =
       if (failing.get) throw new IllegalStateException("synthetic storage failure") else super.appendMessage(message, requestId, outlooks)
   }))
+  def read[A](work: ChatReads => A): IO[A] = underlying.read(work)
 }
 
 trait LimitsContract { self: ContractBase =>
