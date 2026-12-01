@@ -24,8 +24,8 @@ until step 3.
   (all six; Log, 01:34 UTC), without landing.
   None of it is landed: the last landing run (on `5e90aa4d`) ended with case 6 of the restart acceptance INVALID
   for a reason outside the tree, and the owner has been asked how to proceed (Q264).
-- Running when this was written: S2-H1 (`agent/haystack-clickhouse`) and a test-only follow-up of S2-A
-  (`agent/accounts-standing-case`), each with a review gate. F7, S2-E2, S2-A and S2-R are merged: both shared ClickHouse adapters exist; S2-H (Haystack) is next. To integrate a
+- Running when this was written: S2-H1 (`agent/haystack-clickhouse`), with a review gate. The accounts follow-up
+  is merged. F7, S2-E2, S2-A and S2-R are merged: both shared ClickHouse adapters exist; S2-H (Haystack) is next. To integrate a
   slice: read its report and its review, apply or schedule every advisory, `git merge --no-ff`, add a Log line.
 - Open decisions: Q263 (may one case's log comparison leave out `waitingSeconds`), Q264 (the INVALID case 6).
 - To land: `.local/storage-ports/land-storage-ports-2.sh WORKTREE SHORT_HEAD NEW_OUTDIR` on a clean detached
@@ -443,6 +443,16 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   ClickHouse composed from the engine and both adapters (an item commit, its ledger, its projection and the
   account reads in one unit), and Haystack's contract suites on three stores. Not in it, for S2-H2: the
   configuration that selects the store, `Main`, the native image, the Nix module options.
+- 2026-12-01 06:15 UTC: the accounts follow-up merged at `2fd33e74` (tests only, two review rounds). Five cases
+  in `AccountPlaneContract`, on memory, PostgreSQL and ClickHouse, hold the standing checks made inside a unit
+  (declared sign-in, imperative sign-in, a token of a declared and of an imperative user); each fails on all
+  three stores with its check removed. The race case no longer requires that both commit orders occur. Suites:
+  shared `jvm` 67 suites, 666 cases; `accounts-clickhouse` 10 suites, 159 cases.
+  **Finding in main code, not changed and not reproduced on PostgreSQL** (an in-memory probe by the follow-up's
+  author): `DeclarativeAccountService.issue` reads the configuration before its unit; when the master switch is
+  published off as the issuing unit begins, the reply is 401 and yet a token row of the suspended account is
+  committed. The secret is not returned, so this is a stray row, not a bypass as far as read; to be reproduced
+  on PostgreSQL and brought to the owner before any correction.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
