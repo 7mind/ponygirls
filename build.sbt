@@ -143,11 +143,13 @@ lazy val baboonAssemblySettings = Seq(
 )
 lazy val serviceRuntime = project.in(file("shared/service-runtime")).settings(serviceSettings).settings(name := "service-runtime")
 lazy val serviceAuth = project.in(file("shared/service-auth")).dependsOn(serviceRuntime, losslessJson).settings(serviceSettings).settings(name := "service-auth")
-lazy val modelHttp = project.in(file("shared/model-http")).dependsOn(serviceRuntime, retrievalCore).settings(serviceSettings).settings(name := "model-http")
+// Its test sources hold the contract suites of the retrieval index (ponygirls.retrieval.contract), which name the account
+// library's indexing policy: the modules that run them on a store take them by a test-to-test dependency.
+lazy val modelHttp = project.in(file("shared/model-http")).dependsOn(serviceRuntime, retrievalCore, serviceAuth % "test->compile").settings(serviceSettings).settings(name := "model-http")
 lazy val retrievalCore = project.in(file("shared/retrieval-core")).settings(scala3LibrarySettings).settings(name := "retrieval-core", libraryDependencies ++= Seq("io.circe" %% "circe-core" % "0.14.17" cross CrossVersion.for3Use2_13, "io.circe" %% "circe-parser" % "0.14.17" cross CrossVersion.for3Use2_13))
 // The storage engine over ClickHouse's HTTP interface (the JDK's client: no library beyond the services').
 lazy val clickhouseRuntime = project.in(file("shared/clickhouse-runtime")).dependsOn(serviceRuntime).settings(serviceSettings).settings(name := "clickhouse-runtime")
-lazy val retrievalPostgres = project.in(file("shared/retrieval-postgres")).dependsOn(serviceRuntime, serviceAuth, retrievalCore, modelHttp).settings(serviceSettings).settings(name := "retrieval-postgres")
+lazy val retrievalPostgres = project.in(file("shared/retrieval-postgres")).dependsOn(serviceRuntime, serviceAuth, retrievalCore, modelHttp % "compile->compile;test->test").settings(serviceSettings).settings(name := "retrieval-postgres")
 lazy val haystackServer = project.in(file("haystack/server")).dependsOn(haystackContracts, serviceRuntime, serviceAuth, losslessJson, modelHttp, retrievalCore, retrievalPostgres).settings(serviceSettings ++ baboonAssemblySettings).settings(
   name := "haystack-server",
   Compile / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "migrations",
