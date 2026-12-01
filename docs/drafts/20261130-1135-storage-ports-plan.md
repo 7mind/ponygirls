@@ -268,6 +268,9 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   (`329f67dc`) into its own and ran on that result: complete Chronicle runner 190 suites, 1,864 cases, 0 failed;
   fast 56 suites, 616 cases. For F7's merge, from its author: `MemoryAttempt` takes the job's hint, so claims must
   pass `j.range`; `StoreOperation` has parameterised cases, so matches on it need the three new ones.
+- 2026-12-01 00:07 UTC: inner loop on a detached worktree at `25b1471e` (S2-P + F11 + F2 + S2-E + F9), clean at
+  start and end: `Test/compile` exit 0; shared `jvm` and `clickhouse` suites pass; Chronicle fast 56 suites, 616
+  cases, 0 failed. Not a verification of record: the landing run waits for Q264.
 
 ## Owner decisions
 
