@@ -686,8 +686,10 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
     selected. A store that is configured and not selected is not waited for,
     and its password file is not read: to prepare a cut-over, a host that
     serves on PostgreSQL can be given the ClickHouse provider (with a password
-    the provider creates) and the `clickhouse` section in one activation, and
-    it keeps serving.
+    the provider creates) and the `clickhouse` section in one activation. That
+    activation restarts Haystack's set-up and server units once, because their
+    configuration file changes, and the service serves again without a start
+    by hand; nothing of the unselected store is waited for or read.
   - Selecting a store moves no data: a start on a new store starts empty (the
     migration tool is not built yet).
   - **A start takes time that grows with the store.** On ClickHouse the
