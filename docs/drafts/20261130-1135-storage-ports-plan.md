@@ -38,10 +38,10 @@ until step 3.
 - Next in step 1 (Chronicle): F4, then F5, F6, F8, F10 (inventory 6.5, as amended by what the slices reported, see
   the Log and "Open points"); G2 and G3 for the account library and Manure.
 - Next in step 2 (decision Q261: Haystack first), after S2-E2, in this order:
-  - S2-A1: the retrieval index on the engine (`RetrievalUnit` and `RetrievalStore` over
+  - S2-R (called S2-A1 in an earlier note; running): the retrieval index on the engine (`RetrievalUnit` and `RetrievalStore` over
     `shared/clickhouse-runtime`), with a ClickHouse leg of the retrieval contract suites; the semantic leg is an
     exact scan; the lexical rule gets a name of its own (Q254).
-  - S2-A2: the account storage on the engine (the ports of `shared/service-auth`), with a ClickHouse leg of its
+  - S2-A (called S2-A2 in an earlier note; running): the account storage on the engine (the ports of `shared/service-auth`), with a ClickHouse leg of its
     contracts.
   - S2-H: Haystack's items on the engine (`HaystackStorage`), the configuration that selects the store (step 3
     of the owner's plan), a ClickHouse leg of Haystack's contract suites, the native image.
@@ -108,6 +108,10 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | S2-E | Step 2: `shared/clickhouse-runtime`, the ClickHouse storage engine of the design's section 5 (the commit protocol of 5.2, snapshot reads, a unit's own writes, staged tables, an adapter's own `SELECT` at a snapshot), no adapter and no port; an owned test server (`nix/tests/with-owned-clickhouse.py`: the nixpkgs binary, or Docker for development); check `clickhouse-runtime-jvm`, a member of `verify-all` only | `agent/clickhouse-runtime` | on `agent/storage-ports` (merged at `9829b1f7`), not on `main` |
 | G3 | Manure: its hand-written in-memory accounts replaced by the library's logic over in-memory rows (needs a public facade in the library; G1's report lists the steps) | | not started |
 | S2-P | Step 2 (Q261): the port changes of the ClickHouse design for the shared retrieval port, the shared account port and Haystack. A failure vocabulary for stores (`ponygirls.storage.StorageFailure`: `outcome-unknown`, `conflict-with-writer`, `unit-too-long`, `unit-too-large`) and what Haystack's callers and the shared worker do for each class; units of work that only read (`RetrievalStore.read` over `RetrievalReads`, `AccountStorage.read` over `AccountReads`) and their callers; the sentences of the design's section 6 restated (its 6.2 says row by row what was adopted, what differently and what is open); `EpochSeconds` bounded to 38 digits on each side of the decimal point. PostgreSQL's statements and transactions are as before (a statement trace of Haystack is identical). Record: `docs/drafts/20261130-2100-ports-for-second-store.md`. Open: Blabber's and Manure's ports, Chronicle | `agent/ports-for-second-store` | on `agent/storage-ports` (merged at `42a2c78b`), not on `main` |
+| S2-E2 | Step 2: the engine's answers (a 200 counts as the server's only with ClickHouse's own headers; the next-slot loop bounded; profile-independent framing; the four shared failure classes raised as `ponygirls.storage.StorageFailure`) | `agent/clickhouse-runtime-answers` | started 2026-11-30 23:55 UTC |
+| S2-R | Step 2: the retrieval index on the engine (`shared/retrieval-clickhouse`: `RetrievalUnit`, `RetrievalReads`, `RetrievalStore`; the contract suites on three stores; the worker's pacing) | `agent/retrieval-clickhouse` | started 2026-12-01 01:45 UTC |
+| S2-A | Step 2: the account storage on the engine (`shared/service-auth-clickhouse`: the ports of `shared/service-auth`; the contract suites on three stores) | `agent/accounts-clickhouse` | started 2026-12-01 01:45 UTC |
+| S2-H, S2-M | Step 2 to 4 for Haystack: its items on the engine with both adapters in one unit, the configuration that selects the store, its contract suites on ClickHouse, the native image; then the migration tool from PostgreSQL | | not started |
 
 Integration branch: `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`). Slice branches start
 from it and are merged into it; it is merged into `main` after `scripts/verify all` passes on its final tree.
