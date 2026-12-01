@@ -5,15 +5,17 @@ import java.sql.Connection
 import java.util.UUID
 import ponygirls.runtime.ServerTimeout
 
-/** The source text around an anchor of one message. What the read charges its budget ([[ReadBudget]]), in this order,
-  * on every backend: the session's view, a derived value (the JSON `{"revision","published","indexed"}`: the head
-  * revision, the published generation and its revision, absent as `null`); the anchor's locator row
+/** The source text around an anchor of one message. What the read charges its budget ([[ReadBudget]]) on every backend:
+  * first the session's view, a derived value (the JSON `{"revision","published","indexed"}`: the head revision, the
+  * published generation and its revision, absent as `null`); last, in one charge, the excerpt rows it returns,
+  * `{"source": {"messageId","messagePosition","start","end"},"role","text"}`. Between the two a backend charges, by the
+  * same measure, the rows it selects to find the anchor and to bound the excerpts: they are its own, not the port's, and
+  * one store charges the same read of the same state the same. PostgreSQL's, in this order: the anchor's locator row
   * `{"position","bytes","total","valid"}` (nothing when the session has no such message); for each side that has a byte
   * budget, the side before the anchor first, the size rows `{"position","bytes"}` of the up to four messages next to
   * the anchor's on that side, one charge a side; then for each such side, in the same order, a row `{"boundary"}` for
-  * every message the side reads, each its own charge; then the excerpt rows
-  * `{"source": {"messageId","messagePosition","start","end"},"role","text"}` in one charge. Whatever the caller's budget,
-  * these sources are at most MessageContextPolicy.maximumSourceBytes ([[MessageContextPolicy.budget]]). */
+  * every message the side reads, each its own charge. Whatever the caller's budget, all of these
+  * sources are at most MessageContextPolicy.maximumSourceBytes ([[MessageContextPolicy.budget]]). */
 trait ContextReader {
   final def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int): MessageContextResult =
     readMessageContext(reader,id,view,anchor,beforeBytes,afterBytes,ReadBudget.unrestricted)
