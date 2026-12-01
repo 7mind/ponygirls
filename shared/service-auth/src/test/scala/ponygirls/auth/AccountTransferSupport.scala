@@ -103,6 +103,18 @@ object AccountTransferSupport {
       Map("kept" -> kept.secret, "revoked" -> revoked.secret), invitation, clock.now)
   }
 
+  /** A sign-up under `name` on a store that holds the corpus, a minute after the corpus ended: whether the account was
+    * made, or why not. A name the service retains (the accounts' own rows, or an identity the service's own data
+    * names) is refused as unavailable. */
+  def signUp(storage: AccountStorage, corpus: Corpus, name: String): Either[String, String] = {
+    val clock = new MovableClock(corpus.ended.plusSeconds(60))
+    val credentials = NewCredentials(Password, SecondFactor, Ports.code(SecondFactor, clock.now), requireTotp = false)
+    told(storage.transaction(store => Ports.imperative(store, corpus.settings, corpus.declared, clock).signup(name, name + "@example.test", credentials, None)).unsafeRunSync()).map {
+      case SignupResult.Active(_) => "active"
+      case SignupResult.Pending => "pending"
+    }
+  }
+
   private def told[A](outcome: AccountOutcome[A]): Either[String, A] = outcome match {
     case AccountOutcome.Completed(value) => Right(value)
     case AccountOutcome.Rejected(reason, locked) => Left(reason.toString + locked.fold("")(" locked " + _))

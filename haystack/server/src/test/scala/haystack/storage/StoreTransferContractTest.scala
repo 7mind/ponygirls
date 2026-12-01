@@ -49,6 +49,33 @@ abstract class StoreExportContract(adapter: StorageAdapter) extends ContractSuit
     } yield () })
   }
 
+  test("a piece is cut where its bounds fall, also at an item's current revision while items follow: by the number of records and by the weight of the texts every revision is given once, and no piece of several records passes its weight [" + adapter.label + "]") {
+    run(adapter.store.use { store => for {
+      storage <- started(store)
+      heavy = doc("heavy", fields = s"""{"note":"${"word " * 6000}"}""")
+      operations = Vector(op("p:a"), op("p:a", 1L, doc("a second")), op("p:b"), op("p:c"), op("p:d", document = heavy))
+      _ <- operations.traverse_(storage.items.commit(_, Alice, Now))
+      size = (index: Int) => operations(index).documentCanonical.getBytes("UTF-8").length.toLong
+      pieces = (bounds: PieceBounds) => storage.exporting(bounds)(view => all(view.revisions)).map { found =>
+        assert(found.forall(piece => piece.size == 1 || piece.map(_.documentCanonical.getBytes("UTF-8").length.toLong).sum <= bounds.bytes), found.map(_.size))
+        // A store that cannot tell that nothing follows a full piece ends with a piece that holds nothing; no other piece is empty.
+        assert(found.dropRight(1).forall(_.nonEmpty), found.map(_.size))
+        found.filter(_.nonEmpty).map(_.map(revision => revision.key.qualified -> revision.revision))
+      }
+      (a, b, c, d) = (Vector("p:a" -> 1L, "p:a" -> 2L), "p:b" -> 1L, "p:c" -> 1L, "p:d" -> 1L)
+      // Three records: the piece ends on the only revision of `p:b`, and two items follow.
+      records <- pieces(PieceBounds(3, 1L << 30)); _ = assertEquals(records, Vector(a :+ b, Vector(c, d)))
+      // The weight of exactly the first three texts: the same cut by weight; then the light text alone, since the
+      // heavy one would pass the weight behind it, and the heavy one alone, which passes it by itself.
+      weighed <- pieces(PieceBounds(100, size(0) + size(1) + size(2))); _ = assertEquals(weighed, Vector(a :+ b, Vector(c), Vector(d)))
+      // One byte less: the third text no longer fits behind the first two.
+      lighter <- pieces(PieceBounds(100, size(0) + size(1) + size(2) - 1)); _ = assertEquals(lighter, Vector(a, Vector(b, c), Vector(d)))
+      // A piece for each record, and one piece for all.
+      single <- pieces(PieceBounds(1, 1L << 30)); _ = assertEquals(single, (a :+ b :+ c :+ d).map(Vector(_)))
+      whole <- pieces(PieceBounds(100, 1L << 30)); _ = assertEquals(whole, Vector(a :+ b :+ c :+ d))
+    } yield () })
+  }
+
   test("an export is of one state: what is committed while it is open is in none of its pieces, or it fails as written to [" + adapter.label + "]") {
     run(adapter.store.use { store => for {
       storage <- started(store)
@@ -245,7 +272,8 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
       _ <- body(first, source, new Corpus(written, accounts), second, second.target(policy, profile, indexing))
     } yield () })
   /** Every answer of the two ports about the corpus: the items' and the accounts'. */
-  private def everything(storage: HaystackStorage, written: Corpus): IO[Vector[(String, Any)]] = (answers(storage.items, written.items), accountAnswers(storage, written.accounts)).mapN(_ ++ _)
+  private def everything(storage: HaystackStorage, written: Corpus): IO[Vector[(String, Any)]] =
+    (answers(storage.items, written.items), accountAnswers(storage, written.accounts), identityAnswers(storage, written.accounts)).mapN(_ ++ _ ++ _)
   private def refusal(result: Either[Throwable, StoreMigration.Summary]): Option[String] = result.left.toOption.map(ponygirls.runtime.StartFailure.unstage(_)._3).collect {
     case StoreMigrationRefused(refusal) => refusal.toString
     case TransferRefused(refusal) => refusal.toString
@@ -269,6 +297,9 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
       found <- everything(server, written)
       _ = expected.zip(found).foreach((first, second) => assertEquals(second, first))
       _ = assertEquals(found.size, expected.size)
+      // The identities the items and the ledger name came along with them: nobody registers under an author's name
+      // or under the name of a refused write's principal, whatever its capitals were; a name nothing holds is free.
+      _ = assertEquals(found.takeRight(3).map(_._2), Vector[Any](Left("UsernameUnavailable"), Left("UsernameUnavailable"), Right("active")))
       // The index is rebuilt by the start: every current item is projected, and a lexical query finds what the source's finds.
       words <- Vector("restored", "zed", "tilde", "alpha", "percent").traverse(word => (retrieved(source, word), retrieved(server, word)).tupled)
       _ = words.foreach((first, second) => assertEquals(second, first))
@@ -278,6 +309,34 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
       // A second run finds a completed target and does nothing.
       again <- migration(source, target, small, lines).run.attempt
       _ = assertEquals(refusal(again), Some("TargetComplete"))
+    } yield () }
+  }
+
+  test("a migration in pieces of three records of any weight, which end at items' ends while items follow: the target's own export gives in several pieces what it holds, and the run completes [" + label + "]") {
+    pair { (_, source, written, second, target) => for {
+      lines <- IO(new ConcurrentLinkedQueue[String])
+      summary <- migration(source, target, PieceBounds(3, 1L << 20), lines).run
+      _ = assertEquals(summary.content.count(StoreMigration.Revisions), written.items.count(_.answer.isRight).toLong)
+      // The target's content was counted through its export in pieces of three: every piece of revisions of the
+      // copy but the last was full, so the verification read as many.
+      _ = assert(lines.asScala.count(_.matches("copy kind=revisions piece=[0-9]+ records=3")) >= 5, lines.asScala.toVector)
+      server = second.open(policy, profile, indexing)
+      _ <- server.migrate(Activity) *> server.initializeProjection
+      expected <- answers(source.items, written.items)
+      found <- answers(server.items, written.items)
+      _ = expected.zip(found).foreach((first, second) => assertEquals(second, first))
+    } yield () }
+  }
+
+  test("a source of which a row is changed in place while a run copies it, nothing added and nothing removed, fails the run: an account's preference, which no answer of the items shows [" + label + "]") {
+    pair { (first, source, _, second, target) => for {
+      lines <- IO(new ConcurrentLinkedQueue[String])
+      // The corpus's `alice` has a preference: another choice changes its row and its epoch, and adds no row.
+      changed <- migration(source, target, small, lines, step => IO.whenA(step == StoreMigration.Step.Piece(2L))(first.open(policy, profile, indexing).accounts.transaction { store =>
+        store.indexing(ponygirls.auth.IndexingService.Haystack, indexing).setChoice("alice", ponygirls.auth.IndexingChoice.Enable); () })).run.attempt
+      _ = assertEquals(refusal(changed), Some("SourceChanged"))
+      _ <- target.importState.map(state => assert(state.isInstanceOf[ImportState.Unfinished], state))
+      refused <- second.open(policy, profile, indexing).migrate(Activity).attempt; _ = assertEquals(refused, Left(Fault("config", StoreImport.UnfinishedText)))
     } yield () }
   }
 

@@ -18,6 +18,8 @@ object TransferSupport {
   /** The policy the account corpus's preferences were chosen under. */
   val indexing: IndexingPolicy = AccountTransferSupport.Policy
   val Creator = Principal("Créator/雪", "human", "creator-token")
+  val FormerAuthor = Principal("FormerAuthor", "human", "former-token")
+  val RefusedOnly = Principal("RefusedOnly", "agent", "refused-token")
 
   /** A write the corpus made: the operation, its principal and what the commit answered (the revision, or the code and
     * the current revision of a refusal). */
@@ -45,6 +47,9 @@ object TransferSupport {
       ("a:x", 0L, document("in a"), Alice, 4L), ("a1:y", 0L, document("in a1"), Bot, 5L), ("a-b:z", 0L, document("in a-b"), Alice, 6L),
       ("p:~tilde", 0L, document("tilde"), Bot, 7L), ("%D0%B6:%D0%BA%D0%BB%D1%8E%D1%87", 0L, document("кириллица"), Creator, 8L), ("p:100%25", 0L, document("percent"), Alice, 9L),
       ("p:archived", 0L, document("Gone", status = "archived"), Bot, 10L),
+      // An author and the principal of a refused write that no account row names, spelt with capitals: identities the
+      // accounts retain by what the items and the ledger hold alone.
+      ("p:authored", 0L, document("Authored"), FormerAuthor, 11L), ("p:nothing-of-hers", 3L, document("Nothing"), RefusedOnly, 12L),
       // Refused, each recorded: a conflict with the revision found, an item that is not there, a document outside the rules.
       ("p:a", 0L, document("Alpha again"), Alice, 200L), ("p:a", 1L, document("Alpha stale"), Bot, 201L),
       ("p:none", 4L, document("Nothing"), Alice, 202L),
@@ -110,6 +115,12 @@ object TransferSupport {
   def accountCorpus(storage: HaystackStorage): IO[AccountTransferSupport.Corpus] = IO.blocking(AccountTransferSupport.corpus(storage.accounts, vault))
   /** Every answer of the account port about that corpus. */
   def accountAnswers(storage: HaystackStorage, written: AccountTransferSupport.Corpus): IO[Vector[(String, Any)]] = IO.blocking(AccountTransferSupport.answers(storage.accounts, written))
+
+  /** What a sign-up answers under the names that only the items and the ledger hold (an author, the principal of a
+    * refused write, each in lower case), and under a name nothing holds: a store retains the first two, whichever
+    * rows it keeps them in, and takes the third. */
+  def identityAnswers(storage: HaystackStorage, written: AccountTransferSupport.Corpus): IO[Vector[(String, Any)]] =
+    IO.blocking(Vector("formerauthor", "refusedonly", "freshname").map(name => s"sign-up as $name" -> AccountTransferSupport.signUp(storage.accounts, written, name)))
 
   /** The sources of the corpus a lexical query of the index finds on a started storage, by id. */
   def retrieved(storage: HaystackStorage, text: String): IO[Vector[String]] =

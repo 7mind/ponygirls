@@ -63,7 +63,9 @@ private[clickhouse] final class ClickHouseExport(engine: ClickHouseEngine, bound
     var taken = 0
     var weight = 0L
     var last = before
-    def full: Boolean = taken >= bounds.records || (taken > 0 && weight >= bounds.bytes)
+    // The piece takes no more: it holds its number of records, or the next text would pass its weight.
+    var closed = false
+    def full: Boolean = closed || taken >= bounds.records
     /** The revisions of an item from `from` on, while the piece has room. */
     def emit(item: StoredItem, from: Long): Unit = {
       val key = item.key.qualified
@@ -77,6 +79,9 @@ private[clickhouse] final class ClickHouseExport(engine: ClickHouseEngine, bound
         val texts = view.range(KeyRange(HaystackKinds.Document, Keys.revisions(key), beyond, want, reverse = false))
         if (metas.size != want || texts.map(_.key) != metas.map(_.key)) inconsistent()
         metas.zip(texts).foreach { (meta, document) =>
+          val size = document.body.getBytes(UTF_8).length.toLong
+          // Always one record; another one only while the texts weigh the bound together at the most.
+          if (!full && taken > 0 && weight + size > bounds.bytes) closed = true
           if (!full) {
             val held = RevisionRow.of(meta)
             val current = next == item.revision
@@ -85,7 +90,7 @@ private[clickhouse] final class ClickHouseExport(engine: ClickHouseEngine, bound
             DocumentCodec.decodeStored(document.body)
             out += RevisionSnapshot(item.key, next, document.body, held.metadata, held.token, current)
             taken += 1
-            weight += document.body.getBytes(UTF_8).length.toLong
+            weight += size
             last = Some((key, next, current))
             next += 1
           }
@@ -97,9 +102,18 @@ private[clickhouse] final class ClickHouseExport(engine: ClickHouseEngine, bound
     var more = true
     while (more && !full && last.forall(_._3)) {
       val page = ItemRow.page(view, last.fold("")(_._1), bounds.records, pageBytes)
-      page.items.foreach(item => if (!full && last.forall(_._3)) emit(item, 1L))
-      more = page.more
+      // An item of the page that the piece had no room for is still to be given: only a page whose every item was
+      // given to its current revision is behind the export.
+      var emitted = 0
+      page.items.foreach { item =>
+        if (!full && last.forall(_._3)) {
+          emit(item, 1L)
+          if (last.contains((item.key.qualified, item.revision, true))) emitted += 1
+        }
+      }
+      more = page.more || emitted < page.items.size
     }
+    // Nothing follows this piece when the store's last page of items was given whole.
     val ended = !more && last.forall(_._3)
     ExportPiece(out.result(), if (ended) None else last.map((key, revision, complete) => Json.arr(Json.fromString(key), Json.fromLong(revision), Json.fromBoolean(complete)).noSpaces))
   }
