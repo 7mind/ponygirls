@@ -9,6 +9,7 @@
 }:
 let
   accounts = import ../lib/service-account-options.nix { inherit lib; };
+  store = import ../lib/service-clickhouse-options.nix { inherit lib; };
   runtimePath =
     path:
     path != null
@@ -142,7 +143,7 @@ in
   (assertThat (!cfg.manure.enable || cfg.manure.rootBindingMode == "strict" || cfg.manure.migrationReceiptDirectory == null) "Manure migrationReceiptDirectory requires strict rootBindingMode.")
   (assertThat (!cfg.manure.enable || (runtimePath cfg.manure.dataDirectory && (cfg.manure.migrationReceiptDirectory == null || runtimePath cfg.manure.migrationReceiptDirectory))) "Manure payload/control roots must be explicit absolute runtime paths, independent of existing credentials.")
   (assertThat (!cfg.manure.enable || runtimePath cfg.manure.database.passwordFile) "Manure database credentials must be runtime file references.")
-  (assertThat (!cfg.haystack.enable || runtimePath cfg.haystack.database.passwordFile) "Haystack database credentials must be runtime file references.")
+  (assertThat (!cfg.haystack.enable || cfg.haystack.database == null || runtimePath cfg.haystack.database.passwordFile) "Haystack database credentials must be runtime file references.")
   (assertThat pkgs.stdenv.hostPlatform.isLinux "user servers require Linux.")
   (assertThat (runtimePath cfg.stateDirectory) "stateDirectory must be an absolute runtime path outside the Nix store, without whitespace or config metacharacters.")
   (assertThat (runtimePath cfg.crawl4ai.tokenFile) "crawl4ai.tokenFile must be an absolute runtime path outside the Nix store.")
@@ -177,6 +178,7 @@ in
       "manure"
       "blabber"
     ]
+++ lib.optionals cfg.haystack.enable (store.assertions "smind.hm.services.agentic.haystack" cfg.haystack)
 ++ map cpuTargetAssertion (lib.filter (name: cfg.${name}.enable) nativeServices)
 ++ lib.optionals cfg.blabber.enable blabberAssertions
 ++ lib.concatMap (name:
