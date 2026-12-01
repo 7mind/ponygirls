@@ -1286,3 +1286,43 @@ previous release kept from starting on a moved database (4.3); the way back copi
   `PostgresLifecycle` or the start's list before these begin.
 - The old release's answers in 4.3, and that its start fails on a moved database, are read from this base's code
   and its migration files, not from the release that will be deployed before the move; no old server was started.
+
+## 11. Amendments from the review of revision 3 (binding; the body above is not edited for them)
+
+The third review approved this document with seven advisories. They were added here by the integrator on 2026-12-01
+and bind every slice that implements the design; where the body says otherwise, this section holds.
+
+- **A1 (rows 24 and 30 of section 3, P6c and P6d, C2a's operations).** A deployment whose declaration the library's
+  directory rule refuses and that takes C2a is refused by the new release's `migrate` unit (at `Config.load` if the
+  rule is in `Config.validate`, otherwise in the start's first phase); Chronicle's units have no `check-config`
+  step, so nothing warns before the switch, the server unit then does not start, and the service is down until the
+  configuration is corrected or the previous generation is started (which needs no script, since nothing was
+  written). The stated cost of P6c and P6d is that, not "an operator changes a login". P6c is recommended only if
+  the production counts `users.login_empty` and `users.outside_library_rule` are 0; ids over 128 characters are
+  counted separately, since such an id has no remedy by configuration either. C2a's operations section tells the
+  operator to run the check script and compare it with the configuration before the upgrade; or a `check-config`
+  for Chronicle and its units is added as a named part of a slice. The same unit files answer part of 6.7's open
+  point: the server unit requires the migrate unit, and `serve-standby` is a second process.
+- **A2 (row 21, sessions).** The accepted difference also covers sessions: a session of a user that a newer start
+  added or enabled again, or of an imperative account while the older process has the master switch off, is
+  answered 401 by the older process, where today it is accepted once the newer start has committed. It fails
+  closed and ends when the older process stops; a user notices it.
+- **A3 (4.2 step 2, the 4.6 count `tokens.info_not_carriable`, the check script).** One predicate for all three: the
+  complement of what the `INSERT` and the library's row rules accept, that is a name that is a non-empty string,
+  scopes that are an array of 1 to 16 distinct non-empty strings, the creation time's form and the hash's form.
+  (`info ? 'name'` is true for a null name; a row that passes the check and then fails the copy makes PostgreSQL
+  write the row, digest included, to its log.)
+- **A4 (2.3, `OwnerTokens.Gated`; 7.3 case 3; 7.4; slices C2b and C3).** The port sentence states that `Gated` does
+  not fence a process whose declaration is older, and that a service choosing it must gate every check by state
+  the installing unit writes. A case per store in C2b and C3: after a start with another declaration disabled the
+  owner, the process that still declares the owner enabled refuses the owner's token, at resolution and at a job
+  mutation.
+- **A5 (2.8 (b)).** `sessionOwner` (`Auth.scala:69`) is the eighth member of `AccountSessions`: the call passes on
+  to the library's, whose narrower answer (only for a canonical secret whose owner is in the directory) is accepted;
+  it changes which owner of a dead presented session enters `lockOwners`.
+- **A6 (2.8 (c), `installing`; 7.3 case 12).** `installing` is called once in every installation, including one
+  that finds every fingerprint current and takes no exclusion and writes nothing of its own. Chronicle needs it at
+  every start: switching the master switch off changes the projection and no fingerprint.
+- **A7 (2.5, `AccountRules.bearerForm` for Chronicle).** Chronicle's form is the canonical form or the token file's
+  characters and lengths, without the count of distinct characters, so that it covers every stored row.
+
