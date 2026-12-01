@@ -111,11 +111,16 @@ final class ClickHouseItemsTest extends ContractSuite {
   test("start-up and a read of all items ask the server for bounded ranges of keys only: no statement names a table of all items, so none makes the server read what follows the rows it returns") {
     one { (store, wire) =>
       val count = ClickHouseItemRepository.ProjectionItems + 8
-      /** How the statements sent by `work` read the items: their rows and whatever lists them. */
-      def reading[A](work: IO[A]): IO[Vector[Observed.Read]] = {
-        def sent = Vector(HaystackKinds.Item, HaystackKinds.Weight).flatMap(wire.reads)
-        IO(sent.size).flatMap(before => work *> IO(sent.drop(before)))
-      }
+      val listed = Set(HaystackKinds.Item, HaystackKinds.Weight)
+      /** How the statements sent by `work` read the items' rows and their weights: each read with its kind, in the
+        * order in which the statements were sent. */
+      def reading[A](work: IO[A]): IO[Vector[(String, Observed.Read)]] =
+        IO(wire.readsOf(listed).size).flatMap(before => work *> IO(wire.readsOf(listed).drop(before)))
+      /** A page: the weights of the next items, then exactly the items that fit, each a range of keys with a limit. */
+      def page(weights: Long, items: Long): Vector[(String, Observed.Read)] =
+        Vector(HaystackKinds.Weight -> Observed.Read.Range(weights), HaystackKinds.Item -> Observed.Read.Range(items))
+      // A statement of a read of all items asks for 8 192 weights and one more (`WeightRow.PerRead`).
+      val weightsOfAll = 8193L
       for {
         (items, _) <- store.unbound(None)
         _ <- (1 to count).toVector.traverse_(i => items.commit(op(f"p:item$i%03d", 0, doc(title = s"word$i")), Alice, Now))
@@ -124,9 +129,13 @@ final class ClickHouseItemsTest extends ContractSuite {
         startup <- reading(storage.initializeProjection)
         whole <- reading(storage.items.allCurrent())
         searched <- reading(storage.items.search(SearchInput("type:fact")))
-        _ = assert(startup.nonEmpty && whole.nonEmpty && searched.nonEmpty)
-        _ = assertEquals(startup.filterNot { case Observed.Read.Range(limit) => limit <= ClickHouseItemRepository.ProjectionItems + 1; case _ => false }, Vector.empty, "start-up")
-        _ = assertEquals((whole ++ searched).filterNot(_.isInstanceOf[Observed.Read.Range]), Vector.empty, "a read of all items")
+        // Two units of start-up: the weights of 32 items and one more, the 32 items; then the weights after them,
+        // of which 8 are left, and those 8 items with one more asked for, since no weight says that none follows.
+        _ = assertEquals(startup, page(ClickHouseItemRepository.ProjectionItems + 1, ClickHouseItemRepository.ProjectionItems) ++
+          page(ClickHouseItemRepository.ProjectionItems + 1, count - ClickHouseItemRepository.ProjectionItems + 1), "start-up")
+        // One page holds these items: their weights, then the items and one more.
+        _ = assertEquals(whole, page(weightsOfAll, count + 1), "a read of all items")
+        _ = assertEquals(searched, page(weightsOfAll, count + 1), "a search")
       } yield ()
     }
   }

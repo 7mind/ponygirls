@@ -291,6 +291,9 @@ object ClickHouseStorageAdapter extends StorageAdapter {
     private val asked = new java.util.concurrent.ConcurrentLinkedQueue[(List[String], Observed.Read)]
     /** How each statement that read `kind` asked for its rows, in the order they were sent. */
     def reads(kind: String): Vector[Observed.Read] = asked.asScala.toVector.collect { case (kinds, read) if kinds.contains(kind) => read }
+    /** Every read of one of `kinds` with the kind it read, in the one order in which the statements were sent: what a
+      * case compares when the reads of several kinds follow each other. */
+    def readsOf(kinds: Set[String]): Vector[(String, Observed.Read)] = asked.asScala.toVector.flatMap((read, how) => read.filter(kinds).map(_ -> how))
     def send(request: WireRequest): WireAnswer = {
       // The three kinds a session's rows are of are what the sessions table is to PostgreSQL.
       if (sessionsLost.get && Observed.kinds(request).exists(Observed.Sessions)) throw WireLost(WireLost.Reason.Connection)
