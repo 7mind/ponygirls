@@ -287,8 +287,10 @@ is optional there once ClickHouse is selected, and a section whose options are g
 selected. `clickhouse` takes the connection of a key of the managed provider,
 `config.ponygirls.serviceClickhouse.connections.<key>` (`nix/clickhouse/README.md`), or the values of a server the
 host does not provision; the root README has an example for each module family ("Haystack on ClickHouse"). On NixOS
-the password is loaded as the credential `clickhouse-password` and the file names it as
-`$CREDENTIALS_DIRECTORY/clickhouse-password`; under Home Manager the file names the path.
+the selected store's password is loaded as a credential (ClickHouse's as `clickhouse-password`, which the file names as
+`$CREDENTIALS_DIRECTORY/clickhouse-password`); the other section, when given, names its place there too, and the
+units that set up and serve do not load it, since no command they run reads it. Under Home Manager the file names the
+paths.
 
 - The unit that runs `check-config` and `migrate` (`haystack-setup`, under Home Manager `<prefix>-haystack-migrate`) is
   ordered after and requires `clickhouse.readinessUnit`, the provider's `ponygirls-clickhouse-database-<key>.service`:

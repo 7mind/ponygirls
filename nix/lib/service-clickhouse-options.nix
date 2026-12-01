@@ -155,6 +155,8 @@ rec {
       } // lib.optionalAttrs (clickhouse.passwordFile != null) { inherit passwordFile; }
         // lib.optionalAttrs (clickhouse.startWaitMs != null) { inherit (clickhouse) startWaitMs; };
     };
-  # For a module's `warnings` when ClickHouse is selected: what nix/clickhouse/README.md ("Backup") says.
-  backupWarning = context: "${context}: storage = \"${clickhouse}\": this module makes no backup of a ClickHouse store, and the PostgreSQL backup units are not created. No backup tool exists for ClickHouse yet. What an operator can rely on is a cold copy: stop the ClickHouse server (with ponygirls.serviceClickhouse: ponygirls-clickhouse.service, and the units that require it stop with it), copy its whole state root with ownership and modes, start it again; the password files are kept separately. A copy taken while the server runs is not a backup (nix/clickhouse/README.md, \"Backup\").";
+  # For a module's `warnings` when ClickHouse is selected: what nix/clickhouse/README.md ("Backup") says. `unit` is the
+  # service's own unit, which an operator starts after the copy: the server's unit started alone brings back neither
+  # the key's unit nor the service.
+  backupWarning = { context, unit }: "${context}: storage = \"${clickhouse}\": this module makes no backup of a ClickHouse store, and the PostgreSQL backup units are not created. No backup tool exists for ClickHouse yet. What an operator can rely on is a cold copy: stop the ClickHouse server (with ponygirls.serviceClickhouse: ponygirls-clickhouse.service, and the units that require it stop with it), copy its whole state root with ownership and modes, then start ${unit}, which starts the key's unit and the server through Requires (starting ponygirls-clickhouse.service alone is not enough: it brings back neither the key's unit nor this service); the password files are kept separately. A copy taken while the server runs is not a backup (nix/clickhouse/README.md, \"Backup\").";
 }

@@ -70,7 +70,10 @@ def accepted(name, path, environment):
 
 exercised = set()
 # NixOS: the file as it is rendered, and in $CREDENTIALS_DIRECTORY exactly the credentials the unit loads. A
-# credential the configuration names and the unit does not load, or the reverse, fails here.
+# credential the configuration names and the unit does not load, or the reverse, fails here, with one exception that
+# is required: the password of a section whose store is not selected is named by the file and loaded by no unit that
+# sets up or serves, and it is absent from the directory when check-config accepts the file.
+UNSELECTED = {'postgresql': 'clickhouse', 'clickhouse': 'database'}
 directories = {}
 for name, case in sorted(spec['nixos'].items()):
     configuration = json.loads(pathlib.Path(case['configuration']).read_text())
@@ -80,13 +83,18 @@ for name, case in sorted(spec['nixos'].items()):
     for holder, member in files(configuration, []):
         assert holder[member].startswith(PLACE), (name, member)
         named[holder[member][len(PLACE):]] = member
-    if set(named) != set(loaded):
-        sys.exit(f'nixos {name}: the configuration names {sorted(named)} and the unit loads {sorted(loaded)}')
+    other = configuration.get(UNSELECTED[configuration.get('storage', 'postgresql')], {}).get('passwordFile')
+    absent = {other[len(PLACE):]} if other else set()
+    if set(named) - absent != set(loaded):
+        sys.exit(f'nixos {name}: the configuration names {sorted(named)}, the unit loads {sorted(loaded)}, and the store that is not selected has {sorted(absent)}')
     directory = root / f'nixos-{name}'
     directory.mkdir()
     for index, (credential, member) in enumerate(sorted(named.items())):
-        provide(directory / credential, member, index)
-        exercised.add(member)
+        if credential not in absent:
+            provide(directory / credential, member, index)
+            exercised.add(member)
+    if absent:
+        print(f'nixos {name}: the store that is not selected has no credential in the directory ({", ".join(sorted(absent))})')
     directories[name] = {**ENVIRONMENT, 'CREDENTIALS_DIRECTORY': str(directory)}
     accepted(f'nixos {name}', case['configuration'], directories[name])
 # Without the unit's credential directory the same file is refused: its paths are places in that directory.
@@ -97,12 +105,17 @@ if result.returncode != 1 or 'stage=config' not in result.stderr:
 # Home Manager: the paths are runtime paths of the user's account; each is replaced by a fixture file.
 for name, case in sorted(spec['hm'].items()):
     configuration = json.loads(pathlib.Path(case['configuration']).read_text())
+    other = configuration.get(UNSELECTED[configuration.get('storage', 'postgresql')])
     for index, (holder, member) in enumerate(files(configuration, [])):
         assert holder[member].startswith('/'), (name, member)
         path = root / f'hm-{name}-{index}'
-        provide(path, member, index)
+        if holder is other and member == 'passwordFile':
+            # The password file of the store that is not selected: a path at which nothing exists.
+            print(f'hm {name}: the store that is not selected names a password file that does not exist')
+        else:
+            provide(path, member, index)
+            exercised.add(member)
         holder[member] = str(path)
-        exercised.add(member)
     path = root / f'hm-{name}.json'
     path.write_text(json.dumps(configuration))
     accepted(f'hm {name}', path, ENVIRONMENT)
