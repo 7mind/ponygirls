@@ -324,13 +324,13 @@ final class ChatService(
     check(command.after >= 0, "invalid after")
     check(command.limit >= 1 && command.limit <= limits.pullMaxLimit, s"limit must be 1 to ${limits.pullMaxLimit}")
     check(command.waitMs >= 0 && command.waitMs <= limits.pullMaxWait.toMillis, s"waitMs must be 0 to ${limits.pullMaxWait.toMillis}")
-    // `next` is the head of the state the messages were read in: what commits later is neither returned nor passed.
-    // The activity is recorded by the first read only, at admission (R34): a later read of a waiting pull must not
-    // replace what a newer pull of the session reported meanwhile.
     // One operation of the store, whose rule is the store's port's ([[blabber.storage.PullRule]]): in every read, after
     // every wake and at the deadline, the credential is judged again before anything is decided or written (where a
     // store waits for the participant, after that wait); the acknowledgement is decided against the answer's head, and
     // it is recorded when the store answers. Without an active participant the store answers nothing and wrote nothing.
+    // `next` is the answer's head: what is stored after the answer's state is neither returned nor passed.
+    // The activity is recorded by the first read only, at admission (R34): a later read of a waiting pull must not
+    // replace what a newer pull of the session reported meanwhile.
     def read(report: Option[Activity]): IO[Pulled] = clock.flatMap { now =>
       store.pull(SessionPull(command.room, caller.accountId, command.sessionKey, command.after, command.limit, now, report), standing => { caller.current(standing); () })
         .flatMap(_.fold(IO.raiseError[Pulled](NotParticipating))(pending => IO.pure(Pulled(pending.messages, pending.omitted, pending.head))))

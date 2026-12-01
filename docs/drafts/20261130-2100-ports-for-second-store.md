@@ -440,7 +440,7 @@ from run to run.
   figures on the engine (the design's 6.4: 24 ms an item whose projection is unchanged, 88 ms at the median for an
   item commit) a batch is 6 to 23 s, before load; the adapter slice must measure a batch of Blabber's messages
   against the bound, and make the size the store's to give if it does not fit.
-- **P11**: the three options of the design's 6.5.
+- **P11**: the three options of the design's 6.5. (Decided since by Q271 and applied: section 9.8.)
 - **PostgreSQL code of Blabber outside `ChatStore`**, which takes a `java.sql.Connection`: `blabber.auth.DeclaredIds`
   (the table `declared_ids`), `ChatIdentityHistory` and `ChatData`, and the caller's standing (`SqlStanding`,
   `ConnectionStanding`). A ClickHouse storage of Blabber needs them behind ports; this slice changed none.
@@ -579,7 +579,8 @@ one of its two orders; no client knows the order of two requests it has not seen
 **PostgreSQL: the statement trace.** The method is S2-PB's (section 9.5): the fixture's cluster logs every
 statement of the test role, never a parameter; each suite runs in an sbt run of its own; a unit is a transaction of one
 session or a statement outside one. Two runs of the tree of `6d9adb66` and two of the slice at `818e1abf` (the commits
-after it change test sources and documents), over the eleven PostgreSQL suites that existed before the slice (258
+after it change test sources, documents and comment lines of `ChatService.scala`), over the eleven PostgreSQL suites
+that existed before the slice (258
 cases, to which the slice added none; about 168,000 statements and 43,000 units a run; `trace/` in the evidence).
 
 - *The pull path, statement by statement.* A unit of a pull is a transaction whose first statement reads a
