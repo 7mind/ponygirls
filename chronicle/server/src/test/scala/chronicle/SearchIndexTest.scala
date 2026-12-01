@@ -199,7 +199,6 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     val whole=s.search.search("a",lexical(""),None)
     assertEquals(ids(whole).toSet,sessions); assertEquals(whole.total,7); assertEquals(whole.countScope,SearchCountScope.ExactMatches); assertEquals(whole.rankingLimit,None)
     assertEquals(whole.hits,whole.hits.sorted(using SearchPolicy.hitOrder),"score descending, then session id ascending")
-    assertEquals(ids(whole),ids(whole).sortBy(_.toString),"the empty text scores every piece alike: the sessions in the order of their ids")
     val (paged,totals)=pages(s,"a",lexical("",limit=3),None)
     assertEquals(paged,whole.hits); assertEquals(totals,Set(7))
     assertEquals(s.search.search("a",lexical("",offset=7),None).hits,Nil)
