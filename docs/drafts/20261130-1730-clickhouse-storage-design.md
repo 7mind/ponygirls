@@ -824,8 +824,8 @@ for each and the evidence are in `docs/drafts/20261130-2100-ports-for-second-sto
 | P1 | After `conflict-with-writer`, `unit-too-long` and `unit-too-large` nothing of the unit exists; any other failure of the store leaves the outcome unknown, the whole unit or nothing; `outcome-unknown` is the code of a store that knows it could not tell. `work` runs once | As for the account and Haystack adapters (6.3, 6.4): the engine's failures pass through. A post is recognised by its sender and request id, so the request sent again after an unknown outcome is stored or replayed |
 | P2, P17 | `lockRoom`, `lockOrCreateRoom`, `lockParticipants`: of two units that call one of them for the same room, or name or write a common participant, one takes effect after the other and reads, from its call on, what the earlier left, or one fails `conflict-with-writer` and nothing of it exists. Empty for an absent room, which excludes nothing | Kept, and coarser: every two units that write are ordered, in a process by the queue, between processes by the slot. The calls take nothing and need read nothing more than the room: a unit reads one state from its opening read |
 | P3 | `ChatStore.read` over `ChatReads` (the primitives without a write or an exclusion; `ChatTransaction` extends it): a unit that only reads sees what units that ended wrote; each call answers from one state, a caller's standing may be read at several; a store may give the whole unit one state and need not; it waits for no writer where the store can run it so | `ClickHouseEngine.read`: one snapshot for the unit, outside the queue. History, the roster, the room list, the live hints' reads, each page of a search and the reads of retention and of the projection at start run in it. A search's own check of its scope before and after the index then compares one state with itself: correct, and never a retry |
-| P11 | Not adopted. An acknowledgement (`seen`, `markRead`, `touch`, `withdraw`) is a write of its unit: decided against its participant and the head of the room in one state, writing that participant alone, outside the exclusion of the room; the acknowledged sequence only grows; every later unit reads it | Each pull, read mark and report is a writing unit in the queue, at the cost E16 measured (22 to 38 ms at the least). The sentences state what would let the engine commit several in one block without showing any of them late: they commute with every unit that does not write the same participant (5.4's validation, 5.9's lever; an extension of the engine, no change of the port). A later durability is the owner's to allow (below) |
-| P19 | A store may bound how long a unit lasts: `unit-too-long`, nothing exists | 60 s from the opening read. No unit of a request does more than its request's bounds; the longest is a batch of the projection at start, 256 messages |
+| P11 | Not adopted. An acknowledgement (`seen`, `markRead`, `touch`, `withdraw`) is a write of its unit: it writes its participant alone, as that participant is when it is written, against a head the room had no later than that (one state where the unit named the participant first; PostgreSQL gives no more under READ COMMITTED), outside the exclusion of the room; the acknowledged sequence only grows; every later unit reads it | Each pull, read mark and report is a writing unit in the queue, at the cost E16 measured (22 to 38 ms at the least). The sentences state what would let the engine commit several in one block without showing any of them late: they commute with every unit that does not write the same participant (5.4's validation, 5.9's lever; an extension of the engine, no change of the port). A later durability is the owner's to allow (below) |
+| P19 | A store may bound how long a unit lasts: `unit-too-long`, nothing exists | 60 s from the opening read. No unit of a request does more than its request's bounds; the longest is a batch of the projection at start, 256 messages (`SearchService.ProjectionBatch`, a constant of the service): by the figures of 6.4, 24 to 88 ms an item, that is 6 to 23 s before load, which the adapter slice must measure against the bound |
 | P20 | A store may bound what a unit changes: `unit-too-large`, nothing exists. `expire` grows with the room: a store may delete a part in one call and answers `more`, having deleted something; the retention pass asks again, each part in a unit of its own | One block. An archive ends at most `limits.participantsPerRoom` (1024 at most) participants; a post writes one message, at most 256 recipients and one index source, whose chunks are staged. `expire` deletes a bounded number of messages and left participants in a call and answers `more` |
 
 **P11, what was found.** A pull's acknowledgement, sight and activity, a read mark and a person's report are each
@@ -857,15 +857,20 @@ the route and the store's code; a post whose outcome is unknown stays counted on
 replayed when it is sent again. Work that no client makes again repeats a refused unit at once, at most three times:
 a room's retention (then the room is left to the next pass, as a room refused as too long or too large is, and the
 other rooms are swept), a person's report and its end (then the report is dropped and the socket stays open), the
-live hints' reads (then the socket closes with 1013). The projection at start ends the start with the store's code,
-as Haystack's does. The shared indexing worker is as S2-P left it.
+live hints' reads (then the socket closes with 1013), and a unit of the projection at start (then the start ends
+with the store's code, as it does at once for every other class, and as Haystack's does). The shared indexing worker
+is as S2-P left it.
 
 **Open after the slice.** P11's three options. Blabber's PostgreSQL code outside `ChatStore`: the binding of declared
 ids (`blabber.auth.DeclaredIds`, the table `declared_ids`), the names chat data retains (`ChatIdentityHistory`,
 `ChatData`) and the caller's standing on the chat connection (`SqlStanding`, `ConnectionStanding`) take a
 `java.sql.Connection`; a ClickHouse storage of Blabber needs them behind ports. A reload of the accounts that the
 store refuses for another writer is published as a refused reload until the next one (`authReloadMs`); the account
-service is the shared module's.
+service is the shared module's. A route answers `unit-too-long` and `unit-too-large` as an outage (`503` with
+`Retry-After`), so a client sends the same request again, and the wire contract has no code for a failure that is
+not to be repeated: the adapter slice has to measure that no route's unit nears a bound, and whether such a failure
+gets a code of its own is the contract owner's. The batch of the projection at start (256 messages a unit) is to be
+measured against the 60 s of a unit.
 
 ### 6.1 Owner decision Q254
 

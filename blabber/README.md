@@ -647,7 +647,10 @@ replica), like the pull signals.
 
   No request changes more than its own bounds (an archive ends at most `participantsPerRoom` participants, a post
   writes one message and its recipients), so only retention can exceed a store's bound on a unit, and `expire` then
-  proceeds in parts. At start a failure of the store ends the process with one line naming the stage and the code.
+  proceeds in parts. At start the projection makes a unit again that the store refused for another writer, at most 3
+  times; a store that goes on refusing, and any other failure of the store, ends the process with one line naming the
+  stage and the code. An acknowledgement that the unit makes without naming its participant first (the end of a
+  person's report) can use a head of the room that is older than the participant it writes, never a higher one.
 - **Signals and the commit listener.** After a commit that stored a message or ended a participant the room's waiting
   pulls are woken (process-local, one replica). After every commit that changed a room (a message, the roster, a
   presence report, the topic, an archive) the service tells its `CommitListener` the room and its head, through which

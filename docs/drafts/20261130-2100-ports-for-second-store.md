@@ -273,7 +273,7 @@ and two documents changed.
 | P17 | `lockParticipants` | "Locks the rows of the participants `ids` (in the order of their ids) against every other write of them until the transaction ends: … so that no wait for a participant's row comes after the judgement" | of two units that each call it for, or write, a common participant, one takes effect after the other, and what the later one reads of that participant after its call, or decides its write of it against, is what the earlier left; or one fails `conflict-with-writer`. The order of ids and the rule on the judgement are said of a store that waits | PG: `SELECT id FROM participants WHERE id=? FOR NO KEY UPDATE`, ids sorted: it waits for, and makes wait, every `UPDATE` and `DELETE` of the row (`seen`, `markRead`, `touch`, `withdraw`, `reattach`, `rejoin`, `leave`, `absent`, `expire`) and every other such call, not the key-share lock of a message that names the participant. An `UPDATE` that waited decides against the new row version. Memory: a no-op, units run one at a time | yes, and coarser |
 | P17 | `lockOrCreateRoom` | "As `lockRoom`, creating the room … when it is absent" | and: of two units that call it for an absent room one creates it and the other finds it, or fails `conflict-with-writer` | PG: `INSERT … ON CONFLICT (id) DO NOTHING` waits for a concurrent creator's row, then `lockRoom` | yes |
 | P2 | `ChatReads.standing` | "judged in the state of the store that this transaction reads and writes, as that state is when the judgement is asked. It therefore follows every wait the transaction has made until then …, includes what committed during those waits" | judged in the state the unit reads when the judgement is asked; a store may read the parts of one judgement at different states; in a unit that may write it follows every exclusion taken until then: a unit ordered before this one there has ended and what it wrote is included | PG: `SqlStanding` on the unit's connection: up to three statements (`ImperativeAccountSql.directory`, `AccountSql.browser` or `bearer`, `ImperativeAccountSql.administrator`), each at its own state, none with a lock. The old "that state" was one state too many. Memory (tests): the account service's own reading unit | yes: one state for the unit; a unit that writes after another process changed the standing is refused |
-| P2 | `ChatTransaction.seen` | "The participant as it is after that, and as it stays until the transaction ends (nothing else can change it meanwhile) … Takes no lock on the room" | from this call to the end of the unit no other unit's change of the participant takes effect, as after `lockParticipants` for it; the head is read in the same state | PG: one `UPDATE … FROM (the room's head) … RETURNING`: the row lock of the update | yes |
+| P2 | `ChatTransaction.seen` | "The participant as it is after that, and as it stays until the transaction ends (nothing else can change it meanwhile) … Takes no lock on the room" | from this call to the end of the unit no other unit's change of the participant takes effect, as after `lockParticipants` for it; the head it acknowledges up to and answers is the room's in the state in which the participant is written where the unit named the participant before, otherwise one the room had no later than that (section 9.7, A1) | PG: one `UPDATE … FROM (the room's head) … RETURNING`: the row lock of the update. A row that another unit holds or changed since the statement's start is written in its newest version, the head stays that of the start | yes: one state for the unit |
 | P3 | `ChatStore.read`, `ChatReads` | no entry; every unit was a `transaction` | section 9.2 | | yes: `ClickHouseEngine.read` |
 | P11 | `seen`, `markRead`, `touch`, `withdraw`, `reattach` | "in one statement"; "Takes no lock on the room"; "a pull, which holds no room lock, may have recorded both since the caller read the participant" | the paragraph "Acknowledgements" (section 9.3): not adopted as proposed | section 9.3 | yes, at the cost of one writing unit each |
 | P19, P20 | `ChatStore` | nothing | a store may bound how long a unit lasts and how much it changes (`unit-too-long`, `unit-too-large`; nothing exists); what a unit changes does not grow with the store except where a primitive says so | PG has no bound of its own; the role's statement and lock timeouts fail a unit with an unclassified `JdbcFailure`. Memory has none | yes |
@@ -342,8 +342,9 @@ the contract suite, the Pi extension and the service):
 
 **Decision.** A store may not record an acknowledgement so that a later unit of work does not read it: that would
 change what the roster, the attach, the room list and a post answer, and the contract suite's cases. The port does
-not allow it. The sentences now state what an acknowledgement is ("Acknowledgements" in `ChatTransaction`): decided
-against its participant and the head of the room in one state, writing that participant alone, outside the room's
+not allow it. The sentences now state what an acknowledgement is ("Acknowledgements" in `ChatTransaction`): it writes
+its participant alone, as that participant is when it is written, against a head the room had no later than that
+(the two are one state where the unit named the participant first; section 9.7, A1), outside the room's
 exclusion (holding the room orders a unit neither before nor after it; naming the participant does), the sequence only
 growing, a write of its unit that every later unit reads. PostgreSQL records them when it did. The options that
 remain are in the design's 6.5: a later durability with the acknowledgement visible in the process (a client can
@@ -364,7 +365,7 @@ the bounded repeat (3) and the name a log line gives a failure (the store's code
 | Retention (`sweepRooms`, `Sweeper`) | the unit (a room's, or the read of the room ids) is made again at once, at most 3 times; a room still refused is left to the next pass and the others are swept; `sweep left rooms=N code=…` | the room is left to the next pass, the others are swept; the same line | the pass ends, `sweep failed error=<code or class>`, the loop goes on |
 | A person's report and its end (`shows`, `withdrawn`, the live hub) | made again at once, at most 3 times; still refused, the hub drops it: the socket stays open, no line; the next ping reports again, a withdrawal ages out with the presence window | the socket closes with 1013, `blabber live failure step=… error=<code>` | the same, as before |
 | The live hints' reads (`members`, `readableRooms`) | made again at once, at most 3 times; then as the other classes | the batch is offered to every socket (`members`), or the socket closes with 1013 (`readableRooms`), with a line | as before |
-| The projection at start (`reproject`) | raised: the start ends with one line naming the stage and the code (`StartFailure`); the next start projects again | the same | the same |
+| The projection at start (`reproject`) | each unit (a batch, the two reads) is made again at once, at most 3 times; still refused, the start ends with one line naming the stage and the code (`StartFailure`), and the next start projects again | the start ends so at once | the same |
 | The indexing worker | the shared `IndexingWorker`, as S2-P left it | | |
 
 No request can exceed a store's bound on what a unit changes: an archive ends at most `limits.participantsPerRoom`
@@ -375,16 +376,18 @@ as an outage: `unit-too-long` then says that the store was slow, and `unit-too-l
 
 Kept in `.local/storage-ports/evidence/blabber-ports-second-store/` (index `verification.txt`).
 
-**New cases**, 21 on each store, in suites of their own (no existing suite got a case, and no existing case was
-changed, split or skipped): `ChatStoreContract` 8 (through the port alone), `StoreFailureContract` 9 (through the
-service over `FailingChatStore`, a store that fails where a case says, and `PartialExpiryStore`), and
-`StoreFailureHttpContract` 4 (through the routes and the live hub). Nine test stores inside existing suite files and
+**New cases**, 24 on each store after the follow-up of the review (21 before it; section 9.7), in suites of their own
+(no existing suite got a case, and no existing case was changed, split or skipped): `ChatStoreContract` 10 (through
+the port alone), `StoreFailureContract` 10 (through the service over `FailingChatStore`, a store that fails where a
+case says, and `RowByRowExpiryStore`, a store that deletes one row a call), and `StoreFailureHttpContract` 4 (through
+the routes and the live hub). Nine test stores inside existing suite files and
 `ExhaustedStore` got the port's new entry, one line each (`read` runs as their `transaction` does, or fails as it
 does, or reaches the underlying `read`); `ObservedStore`
 counts units of both kinds and reaches the underlying `read`; `HookedStore` passes the barriers of the reads.
 
-**Mutations** (`mutations/summary.txt`, with each diff): 27 changes of the behaviour, each applied alone and
-reverted; each failed at least one new case, and every new case failed under at least one. The adapter's mutations
+**Mutations** (`mutations/summary.txt`, and `mutations/summary-followup.txt` for the follow-up, with each diff): 27
+changes of the behaviour before the follow-up and 8 more with it, each applied alone and reverted; each failed at
+least one new case, and every new case failed under at least one. The adapter's mutations
 ran on the leg of the adapter (PostgreSQL: the reading view, `lockRoom` without its lock, the room's creation,
 `lockParticipants`, the acknowledgement's `GREATEST`, `expire`'s purge), the service's and the transport's on the
 in-memory leg. Two change the failing store itself (it commits a unit it refuses; it rolls back a unit it failed
@@ -415,7 +418,28 @@ from run to run.
 
 - **Sentences that were stronger than PostgreSQL**, now as weak: `standing`'s "that state" (several statements);
   `lockRoom`'s exclusion of an absent room (nothing is locked); "nothing else can change it meanwhile" of `seen`, said
-  as a fact of every store.
+  as a fact of every store; and one that this slice itself had written and its review found: an acknowledgement's
+  participant and head "read as one state" (the base said "by the same statement", which is true and names a
+  mechanism). Under READ COMMITTED they are one state only where the unit locked the participant first (section 9.7,
+  A1).
+- **`ChatService.withdrawn` names no participant** (the end of a report is written whatever the session's standing),
+  so the head it announces to the commit listener can be lower than the room's when the report's end is written, and
+  lower than one announced before it. Forced once on PostgreSQL (the evidence's `followup/a1-two-states-on-postgres.txt`:
+  head 0 announced after a post had announced head 1). Not changed: naming the person would add a statement to
+  PostgreSQL's transaction; the live hints keep the highest head announced for a room and read the head again when
+  they write a frame, so no client is told a lower head. `CommitListener` says "its head after that commit", which a
+  withdrawal does not keep.
+- **`unit-too-long` and `unit-too-large` on a route** are answered as an outage: `503` with `Retry-After`, so a client
+  sends the same request again, which fails again while the request is the same. The wire contract has no code for a
+  failure that is not to be repeated (`unavailable` is its only code for a failure of the service). No request of
+  today can reach a bound by what it changes (section 9.4). Open for the adapter slice: to measure that no route's
+  unit nears the store's bounds on duration and size. Open for the contract's owner: whether such a failure gets a
+  code of its own.
+- **The projection at start works in batches of 256 messages a unit** (`SearchService.ProjectionBatch`, a constant of
+  the service that no store can lower). The store's bound on a unit is 60 s from its opening read. By Haystack's
+  figures on the engine (the design's 6.4: 24 ms an item whose projection is unchanged, 88 ms at the median for an
+  item commit) a batch is 6 to 23 s, before load; the adapter slice must measure a batch of Blabber's messages
+  against the bound, and make the size the store's to give if it does not fit.
 - **P11**: the three options of the design's 6.5.
 - **PostgreSQL code of Blabber outside `ChatStore`**, which takes a `java.sql.Connection`: `blabber.auth.DeclaredIds`
   (the table `declared_ids`), `ChatIdentityHistory` and `ChatData`, and the caller's standing (`SqlStanding`,
@@ -427,3 +451,53 @@ from run to run.
   until the report ages out.
 - **The in-memory store** still runs a unit that only reads under the lock of the units that write, so no case on it
   shows that a read waits for no writer; a ClickHouse leg can.
+
+### 9.7 Follow-up of the review (2026-12-01)
+
+The slice was approved at `14bc2527` with four advisories. What each changed, on the same branch:
+
+- **A1, the head of an acknowledgement.** The slice had written that an acknowledgement is decided against its
+  participant and the head of the room "read as one state" (`seen`: "read in the same state"). PostgreSQL keeps that
+  only where the unit named the participant first. Its statements `seen`, `markRead`, `touch` and `withdraw` are each
+  one `UPDATE` that reads the head by a sub-select or a common table expression. Under READ COMMITTED an `UPDATE` that
+  meets a row which another transaction holds, or has changed since the statement started, waits and then applies
+  itself to the row's newest version, and re-evaluates its condition and its assignments on it; everything else it
+  reads stays of the statement's start. So the participant can be newer than the head. The sentences now say what both
+  stores keep: an acknowledgement writes its participant as it is when it is written, against a head the room had no
+  later than that, so that no acknowledged sequence exceeds the head of its room; the two are one state where the
+  unit named the participant before the call (`lockParticipants`); `seen` adds that the participant's acknowledged
+  sequence can then be above the head it answers, never above the room's. The note in `PostgresChatStore` on READ
+  COMMITTED is said of its statements that only read, with what a statement that writes does. In the service a pull,
+  a read mark and `shows` name their participant first; `withdrawn` does not (section 9.6).
+  *Forced once on PostgreSQL* by a probe that is not committed (`followup/a1-two-states-on-postgres.txt`, with its
+  source): a unit holds the participant; the observed `seen` starts (the head is 1) and waits for the row; a message
+  is appended and ends (the head is 2); the holder acknowledges everything and ends; the observed call answers
+  acknowledged 2 with head 1. After `lockParticipants` the same call answers 2 and 2.
+  *A case on both stores* (`ChatStoreContract`, "acknowledgements that race with posts …"): 24 posts and 24
+  acknowledgements of everything, half of them after `lockParticipants`, all at once; every answer's head is at most
+  its acknowledged sequence, which is at most the head a later unit reads; named first, the two are equal; what is
+  kept in the end is the head and at least every answer. It holds under every interleaving, so it does not depend on
+  timing; it fails when a pull acknowledges beyond the head or answers another head than it used. Its half on naming
+  first is not what a single run fails when `lockParticipants` locks nothing (that needs the interleaving the probe
+  forces); the case "of the units that name one participant …" fails then.
+- **A2, the projection at start.** A batch of `SearchService.reproject`, and each of its two reads, is made again at
+  once when the store refused it for another writer (`StoreFailures.repeated`, at most 3 times), as every other unit
+  without a client is: a batch is the same when it is made twice, and nothing of a refused one exists. A store that
+  goes on refusing, and every other class, ends the start as before. The case of `StoreFailureContract` on the
+  projection counts the units for each class; it failed first against the projection as it was
+  (`followup/a2-failing-first.memory.txt`).
+- **A3**: recorded as open in section 9.6, with no change of code.
+- **A4, the case on `expire`.** It asserted that the first call answers everything, which a store that deletes in
+  parts would have failed. It now calls `expire` in units of work of their own until the store answers that nothing
+  more is left, requires that an answer with `more` has deleted something, and asserts the sums and what is left. A
+  second case runs the same through `RowByRowExpiryStore`, which deletes one row a call and is asked five times
+  (three messages, a participant, and the call that finds nothing). That store replaces the one that stepped by
+  time, which could answer `more` without having deleted anything, against the port's sentence; the retention pass's
+  case uses it. Both cases fail under the mutation that failed the case before (`expire` keeps the index's rows), and
+  under two more (`expire` always answers `more`; `expire` leaves the participants that left), on both stores.
+
+The statement trace was taken once more on the follow-up's last change of a source file (`e0752e1b`; `trace/after3`,
+`trace/comparison-followup.txt`): every suite has the same shapes as both runs of the base. The five suites whose
+counts were the same in all runs have them again; `PostgresAccountsSuite` and `PostgresLiveSuite` differ from a run of
+the base by one `SET application_name` (a connection opened) at most; `PostgresSemanticsSuite` differs in its racing
+cases, as the base's two runs do from each other.
