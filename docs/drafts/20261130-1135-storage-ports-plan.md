@@ -27,7 +27,10 @@ until step 3.
   run** (verify all, POOL, indexing recovery) on the integration tree. The correction was started as a gated
   slice on branch `agent/restart-acceptance-ports` (a harness-managed worktree); when it is approved: merge it
   `--no-ff`, add a Log line, then land with `land-storage-ports-2.sh` on a clean detached worktree of the head.
-  Still open: Q265 and Q266. The session that wrote this ran out of context here.
+  Q265 is answered: option 1 (the longer per-test bound of the two ClickHouse legs stays, as built) and option 2
+  in addition if a measurement shows that fsync is most of the time: **that measurement is not made yet**
+  (read the options with `decisions get Q265`). Still open: Q266. The session that wrote this ran out of
+  context here.
 - `main` is at `8c4b711b`: fully verified (`scripts/verify all`, restart acceptance POOL, native indexing
   recovery). It holds step 1 for the shared libraries, Haystack, Manure and Blabber (slices A, B, D, E, E2, G1),
   for Chronicle the slices C, F0, F1, F3a and F3b, the corrections H1 and H2, and the ClickHouse design.
