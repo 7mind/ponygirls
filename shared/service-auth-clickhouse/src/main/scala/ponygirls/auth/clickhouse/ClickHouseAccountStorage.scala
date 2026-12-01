@@ -3,8 +3,7 @@ package ponygirls.auth.clickhouse
 import cats.effect.IO
 import java.time.Clock
 import ponygirls.auth.{AccountReads, AccountSnapshot, AccountStorage, AccountStore, DeclaredInstallation, IdentityHistory}
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ReadView, WriteView}
-import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import ponygirls.clickhouse.{ClickHouseEngine, ReadView, WriteView}
 
 /** [[AccountStorage]] on the ClickHouse engine: `transaction` is one unit of work of the engine that may write, `read`
   * one that only reads. The account logic and its rows are [[ClickHouseAccounts]]'s. `clock` stamps the creation time
@@ -22,27 +21,28 @@ import ponygirls.storage.{StorageFailure, StorageFailureClass}
   *    owner's sessions and tokens and about two installations holds for every pair of transactions.
   *  - '''A unit that only reads''' answers every call from one state, the one at its opening read, and neither waits
   *    for transactions nor holds one back.
-  *  - '''Failures of the store.''' `conflict-with-writer`, `unit-too-long`, `unit-too-large` (nothing of the unit
-  *    exists) and `outcome-unknown` are raised as [[ponygirls.storage.StorageFailure]]. A unit lasts at most the
-  *    engine's bound from its opening read (60 s in production) and changes at most one block of rows. Other failures
-  *    are the engine's own (`ClickHouseFailure`: `store-unavailable`, `store-fault`) and its queue's
-  *    (`RuntimeFailure`): after `store-unavailable` and after a failure of the queue nothing of the unit exists, but
-  *    the port has no class that says so, and a caller takes them as an unknown outcome.
+  *  - '''Failures of the store''' are the engine's, passed on as they are. `conflict-with-writer`, `unit-too-long`,
+  *    `unit-too-large` (nothing of the unit exists) and `outcome-unknown` are [[ponygirls.storage.StorageFailure]]s of
+  *    their classes. A unit lasts at most the engine's bound from its opening read (60 s in production) and changes at
+  *    most one block of rows. `store-unavailable` and `store-fault` (`ClickHouseFailure`) and the failures of the
+  *    engine's queue and admission (`RuntimeFailure`) carry no class, because the port has none for a store that may
+  *    take the unit later: after each of them nothing of the unit exists, a caller takes them for an unknown outcome,
+  *    which is less than the engine knows and safe, and the account plane answers them as it answers a database that
+  *    is not there (`503 unavailable`). None of them is ever turned into `conflict-with-writer`. A data read counts
+  *    only if the server answered it: "no such session" and "no such token" are answers of the server, never an empty
+  *    reply of something between.
   *  - `afterCommit` is never true: nothing follows the commit of a unit.
   *
   * `work` runs on the engine's thread of the unit and must not start another unit of this storage and wait for it: a
   * transaction would wait for itself.
   */
 final class ClickHouseAccountStorage(engine: ClickHouseEngine, clock: Clock, history: (ReadView, IdentityHistory) => IdentityHistory) extends AccountStorage {
-  import ClickHouseAccountStorage.classified
-
   /** The engine's tables, where they do not exist yet, and the layout of the account kinds
     * ([[ClickHouseAccounts.initialize]]). Repeatable. A service that composes several adapters creates the tables once,
     * with its staged ones, and records each adapter's layout in a unit of its own. */
-  def initialize: IO[Unit] = engine.createTables(Nil) *> classified(engine.write(ClickHouseAccounts.initialize))
-  def transaction[A](work: AccountStore => A): IO[A] =
-    classified(engine.write(view => ClickHouseAccounts.writing(view, clock, history(view, _))(work)))
-  def read[A](work: AccountReads => A): IO[A] = classified(engine.read(view => ClickHouseAccounts.reading(view, clock)(work)))
+  def initialize: IO[Unit] = engine.createTables(Nil) *> engine.write(ClickHouseAccounts.initialize)
+  def transaction[A](work: AccountStore => A): IO[A] = engine.write(view => ClickHouseAccounts.writing(view, clock, history(view, _))(work))
+  def read[A](work: AccountReads => A): IO[A] = engine.read(view => ClickHouseAccounts.reading(view, clock)(work))
   def afterCommit(failure: Throwable): Boolean = false
 
   /** The installation of a declared directory with the service's own rule on what is being installed, as
@@ -51,18 +51,9 @@ final class ClickHouseAccountStorage(engine: ClickHouseEngine, clock: Clock, his
     * error `check` raises refuses the installation, and nothing of it is written, neither what `check` wrote through
     * the view. */
   def checked[S <: AccountSnapshot[S]](check: (WriteView, S) => Unit): DeclaredInstallation[S] = DeclaredInstallation.Own(s =>
-    classified(engine.write { view =>
+    engine.write { view =>
       val rows = new UnitRows(view, Some(view))
       ClickHouseAccounts.store(rows, clock, history(view, _)).installChecked(s.declared, s.users)(check(view, s))
       rows.verify()
-    }))
-}
-object ClickHouseAccountStorage {
-  /** The engine's failures of the four shared classes as the port names them: a failure of the store that carries one
-    * of their codes is raised as that class, with the engine's failure as its origin. Until the engine raises the
-    * shared type itself. */
-  private def classified[A](unit: IO[A]): IO[A] = unit.adaptError {
-    case failure: ClickHouseFailure =>
-      StorageFailureClass.values.find(_.code == failure.code).fold[Throwable](failure)(found => StorageFailure(found, Some(failure)))
-  }
+    })
 }

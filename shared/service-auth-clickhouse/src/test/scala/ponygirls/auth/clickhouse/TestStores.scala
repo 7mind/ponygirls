@@ -3,6 +3,7 @@ package ponygirls.auth.clickhouse
 import cats.effect.unsafe.implicits.global
 import java.time.Clock
 import java.util.concurrent.LinkedBlockingQueue
+import ponygirls.auth.{AccountOrigin, AccountUser, DeclaredDirectory, Password}
 import ponygirls.clickhouse.{ClickHouseEngine, Engines, OwnedServer, TestDatabase, UnitLimits, WriteView}
 import scala.concurrent.{Await, ExecutionContext}
 import scala.concurrent.duration.Duration
@@ -54,4 +55,21 @@ object TestStores {
         Await.result(unit, Duration.Inf)
     }
   }
+}
+
+/** The declared directory of the adapter's own suites: synthetic names and one synthetic password. */
+object Synthetic {
+  val Secret = "synthetic-clickhouse-password-not-a-secret"
+  /** A declared sign-in is verified with PBKDF2 at its full cost, whatever the store: derived once for the suites. */
+  lazy val Hash: String = Password.hash(Secret.toCharArray)
+  def user(id: String): AccountUser = AccountUser(id, "human", id, Some(id), Some(Hash), true, AccountOrigin.Declarative)
+  lazy val users: Vector[AccountUser] = Vector(user("alice"), user("bob"))
+  lazy val declared: DeclaredDirectory = DeclaredDirectory(users, Set.empty)
+
+  /** The account rows of the log's last state, read straight from the table: kind, key and body, in that order. */
+  def state(db: TestDatabase): Vector[(String, String, String)] = db.rows(
+    "SELECT kind, key, argMax(body, seq) AS body, argMax(deleted, seq) AS gone FROM control WHERE startsWith(kind, 'account.') " +
+      "GROUP BY kind, key HAVING gone = 0 ORDER BY kind, key").map(row => (row.text("kind"), row.text("key"), row.text("body")))
+  /** The slot of the newest header: units that committed nothing took none. */
+  def head(db: TestDatabase): Long = db.rows("SELECT ifNull(max(seq), 0) AS head FROM control WHERE kind = 'commit'").head.whole("head")
 }
