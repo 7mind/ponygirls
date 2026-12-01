@@ -82,6 +82,6 @@ failed=0
 for part in "${parts[@]}"; do
   read -r status seconds < "$logs/$part.status"
   if (( status == 0 )); then outcome=PASS; else outcome="FAIL (exit $status)"; failed=1; fi
-  printf '%-10s %-15s %5ss  %s\n' "$part" "$outcome" "$seconds" "$logs/$part.log"
+  printf '%-17s %-15s %5ss  %s\n' "$part" "$outcome" "$seconds" "$logs/$part.log"
 done
 exit "$failed"
