@@ -146,6 +146,8 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
     for {
       reports <- Ref.of[IO, Vector[String]](Vector.empty)
       sweeper <- new Sweeper(world.service, world.time, Interval, line => reports.update(_ :+ line)).run.start
+      // The sweeper waits for its first interval before the clock moves: a barrier, not a poll.
+      _ <- world.time.sleeping(_ == Start.plusMillis(Interval.toMillis))
       pass = (passes: Int) => eventually(s"$passes sweeps ended")((world.time.sleepers, world.time.now, world.store.used).mapN((timers, now, used) =>
         timers == Vector(now.plusMillis(Interval.toMillis)) && used.open == 0)) *> reports.getAndSet(Vector.empty)
       _ <- world.attach(Alice, "pi:a1", "api")
