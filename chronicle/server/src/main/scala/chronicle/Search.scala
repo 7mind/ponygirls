@@ -20,10 +20,17 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
   *    was replaced or is still staged. The corpus of a reader that is not an enabled user is empty.
   *  - '''Filters.''' A [[chronicle.api.SearchFilter]] narrows the corpus before ranking, counting and limits, as
   *    authorization does: `project` and `gitBranch` are the metadata's values, exactly; `after` and `before` bound its
-  *    `startedAt` as instants to the microsecond ([[SearchPolicy.microsecond]]: each side is taken to its nearest
-  *    microsecond first), both inclusively, and a session without one passes neither; each of `tags` is one of the
-  *    session's tags, exactly, and all of them must be. [[SearchPolicy.validate]] refuses a malformed filter as `invalid`
-  *    before the store is asked.
+  *    `startedAt`, both inclusively, and a session without one passes neither; each of `tags` is one of the session's
+  *    tags, exactly, and all of them must be. [[SearchPolicy.validate]] refuses a malformed filter as `invalid` before
+  *    the store is asked.
+  *  - '''Times.''' A start and a bound are compared as the microseconds [[SearchPolicy.microsecond]] gives each text:
+  *    what PostgreSQL's `timestamptz` makes of it, which is the nearest microsecond except at half a microsecond, where
+  *    it is not the decimal rounding. A bound that [[SearchPolicy.validate]] admits and that rule does not place (one
+  *    outside its domain: a year other than `0001` to `9999`, an offset of 16 hours or more) cannot be compared: the
+  *    read fails, whatever its corpus, with `invalid` from a backend that refuses the bound itself, or with a
+  *    [[StorageFailure]] from one whose own statement fails on it. What a time-filtered read does when a ''stored''
+  *    start is outside the domain (an ingest admits every instant) the port does not fix: a backend may fail the
+  *    read, and not only for a session of the reader's corpus ([[PostgresSearch]] says what PostgreSQL does).
   *  - '''What a backend defines''' (owner decision Q254): which pieces a non-empty text matches (the lexical query
   *    language) and every score. So two backends may answer one text with different sessions in a different order.
   *    What follows holds for each of them.
@@ -104,15 +111,49 @@ object SearchPolicy {
   val hitOrder: Ordering[SearchHit] = Ordering.by((hit: SearchHit) => (-hit.score,hit.session.id.toString))
   /** The order of a field's facet values: by count descending, values of equal count by code point. */
   val facetOrder: Ordering[Facet] = Ordering.by((facet: Facet) => (-facet.count.toLong,facet.value))(using Ordering.Tuple2(using Ordering.Long,TextOrder.codePoints))
-  /** An instant as a filter's time bounds compare it: its microseconds since the epoch, the nanoseconds beyond them
-    * taken to the nearest microsecond (half a microsecond to the even one). None for a text that is no ISO-8601
-    * instant. PostgreSQL compares `timestamptz` values, which hold microseconds. */
-  def microsecond(text: String): Option[Long] = scala.util.Try(java.time.Instant.parse(text)).toOption.map { instant =>
-    val rounded=java.math.BigDecimal.valueOf(instant.getNano.toLong).divide(java.math.BigDecimal.valueOf(1000L),0,java.math.RoundingMode.HALF_EVEN).longValueExact
-    Math.addExact(Math.multiplyExact(instant.getEpochSecond,1000000L),rounded)
+  /** The fields of an instant's text that [[microsecond]] reads beside the instant: the year with its sign, the second,
+    * the digits of the fraction and the hours of the offset. Every text `java.time.Instant.parse` accepts has this form. */
+  private val instantFields = java.util.regex.Pattern.compile("([+-]?[0-9]{4,10})-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:([0-9]{2})(?:\\.([0-9]{0,9}))?(?:[Zz]|[+-]([0-9]{2}):[0-9]{2}(?::[0-9]{2})?)")
+  /** Where a time filter places `text`, a bound or a session's stored `startedAt`: its microseconds since
+    * 1970-01-01T00:00:00Z. The definition is what PostgreSQL's cast of the text to `timestamptz` computes (the two
+    * sides of the comparison in PostgresSearch.filter), stated here so that any backend can compute it. None for a
+    * text outside the ''domain''.
+    *
+    *  - '''Domain.''' The texts `java.time.Instant.parse` accepts (what [[validate]] and an ingest admit: a date, `T`,
+    *    a time with its seconds and at most nine digits of a fraction, then `Z` or an offset `+HH:MM` or `+HH:MM:SS`),
+    *    less those the cast refuses: a year not written as the four digits `0001` to `9999` (the year `0000`, any year
+    *    with a sign); an offset of 16 hours or more; the second `60` with a fraction that the rule below takes to one
+    *    microsecond or more.
+    *  - '''The second.''' The date and the time of the text's own fields, less its offset. `24:00:00` is the start of
+    *    the next day. The second `60`, which the JVM accepts as `23:59:60` only and reads as `23:59:59`, is the start
+    *    of the next minute: `2026-02-03T23:59:60Z` is `2026-02-04T00:00:00Z`.
+    *  - '''The fraction''' is ''not'' rounded as a decimal number. Its digits with the point before them are read as
+    *    the nearest IEEE 754 binary64 number (`strtod`), that number is multiplied by 1,000,000 in binary64 arithmetic
+    *    (to the nearest, a tie to the even one), and the product is rounded to the nearest whole number, a half to the
+    *    even one (`rint`). The result, 0 to 1,000,000 microseconds, is added to the second: 1,000,000 is the next
+    *    second. For a fraction that is not a whole number of microseconds and a half this is the nearest microsecond,
+    *    as any rounding gives it. At a half the two binary steps decide: `.0001265` is 127 microseconds (its binary64
+    *    number times 1,000,000 is 126.50000000000001), where the decimal rounding to the even one gives 126, and
+    *    `.0001255` is 125 (125.49999999999999), where that gives 126. Of the 1,000,000 fractions `.dddddd5`, 11,550 are
+    *    not at the even microsecond, 5,776 of them above it. Zeros after the last digit change nothing: `.0001265`
+    *    and `.000126500` are one number.
+    *
+    * So a start `2026-02-03T00:00:00.000127Z` passes `before` `2026-02-03T00:00:00.0001265Z`. SearchRulesPostgresTest
+    * holds PostgreSQL's cast equal to this function over every such half and over generated texts, and its time
+    * filters over generated starts and bounds. */
+  def microsecond(text: String): Option[Long] = scala.util.Try(java.time.Instant.parse(text)).toOption.flatMap { instant =>
+    val fields=instantFields.matcher(text)
+    if(!fields.matches()) None else {
+      val year=fields.group(1); val leap=fields.group(2)=="60"
+      val digits=Option(fields.group(3)).getOrElse(""); val offsetHours=Option(fields.group(4)).fold(0)(_.toInt)
+      val fraction=if(digits.isEmpty) 0L else Math.rint(java.lang.Double.parseDouble("0."+digits)*1000000.0).toLong
+      // The JVM's instant of a second 60 is that of the second 59.
+      Option.when(year.length==4 && year!="0000" && offsetHours<16 && !(leap && fraction>0))((instant.getEpochSecond+(if(leap) 1L else 0L))*1000000L+fraction)
+    }
   }
   /** Refuses a malformed filter (`invalid`): a project or a branch that is empty or longer than 256 characters, a time
-    * that is no ISO-8601 instant, more than 32 tags, a tag that is empty or longer than 128 characters. */
+    * that is no ISO-8601 instant, more than 32 tags, a tag that is empty or longer than 128 characters. A time it
+    * admits may still be one that a time filter cannot compare ([[microsecond]]: outside the domain). */
   def validate(f: SearchFilter): Unit = {
     List(f.project,f.gitBranch).foreach(_.foreach(Check.text(_,256)))
     List(f.after,f.before).foreach(_.foreach(s => Check(scala.util.Try(java.time.Instant.parse(s)).isSuccess,"invalid","invalid time filter")))
@@ -138,6 +179,21 @@ object SearchPolicy {
 }
 /** `ann`: the statement holds a semantic leg (CTE `ann`) whose rows the page reports. */
 private[chronicle] final case class SearchStatement(sql: String,args: List[Sql.Param],ann: Boolean=false)
+/** [[SearchIndex]] on PostgreSQL.
+  *
+  * '''Time filters.''' Both sides of `after` and `before` are casts of a text to `timestamptz` (`filter`): the cast is
+  * the definition of [[SearchPolicy.microsecond]]. What a text outside that rule's domain does, as measured on
+  * PostgreSQL 18.7 through this adapter:
+  *
+  *  - A bound the cast refuses fails every read that carries it, in an empty database too, with a [[StorageFailure]]
+  *    of class `Fault` whose state is the cast's SQLSTATE: 22008 for the year `0000` and for a second 60 with a
+  *    fraction, 22009 for an offset of 16 hours or more, 22009 or 22007 for a year with a sign.
+  *  - A ''stored'' start the cast refuses fails, the same way, the statement that casts it, and only a statement
+  *    with a time bound casts one. Which rows a statement casts is the planner's choice. Measured on small tables:
+  *    `search` failed for a session of the reader's corpus that the filter's project did not exclude, in every mode;
+  *    `facets` and `tags` failed for a stored revision of ''any'' session that the filter's project did not exclude:
+  *    another owner's that the reader may not read, an unpublished head, a revision before or after the published one,
+  *    a session whose owner's indexing is off (not a purged one, whose revisions are gone). */
 final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config,budget: SemanticLegBudget) extends SearchIndex {
   def this(db: Database,archive: PostgresArchive,config: Config) = this(db,archive,config,SemanticLegBudget.production)
   /** The filters of a relation with ch_sources `s`, the published revision's metadata `r.metadata` and the published

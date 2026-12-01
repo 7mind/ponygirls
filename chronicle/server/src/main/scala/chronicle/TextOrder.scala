@@ -12,8 +12,12 @@ package chronicle
   * sequence from its composed form.
   *
   * Used for: the tags of a tag page and its cursor (TagSearchPolicy), facet values of equal count (SearchPolicy), the
-  * text keys of the archive's columns and the tags of an archive row (ArchiveRows), the values of expression hints
-  * (ExpressionHintStore.read). SearchRulesPostgresTest holds PostgreSQL's orders equal to this one. */
+  * text keys of the archive's columns and the tags of an archive row (ArchiveRows). It is also the order that
+  * ExpressionHintStore.read states for hint values and [[ActivityIndex]] for its text sort keys and its collectors'
+  * ids. No production code calls this function for those: PostgresExpressionHintStore and PostgresActivity order in
+  * SQL, and the in-memory sides, which are test sources, call it (the hint store of ExpressionHintsTest,
+  * ActivityEvaluation). SearchRulesPostgresTest holds PostgreSQL's orders equal to this one: the two collations, and
+  * the orders of the tag catalog, the facets, the archive, the hint values and Activity's pages. */
 object TextOrder {
   val codePoints: Ordering[String] = new Ordering[String] {
     def compare(left: String,right: String): Int = {
