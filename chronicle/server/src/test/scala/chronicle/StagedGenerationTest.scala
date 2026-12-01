@@ -70,7 +70,7 @@ final class StagedGenerationTest extends munit.FunSuite {
   /** Runs one pass of the maintenance loop: answers its first wait and returns once it waits again. */
   private def maintenancePass(db: Database): Unit = (for {
     sleeps <- Queue.unbounded[IO,Deferred[IO,Unit]]
-    _ <- EpochMaintenance.resource(db,logstage.IzLogger(),EpochMaintenance.interval,_ => Deferred[IO,Unit].flatMap(gate => sleeps.offer(gate) *> gate.get)).use { _ =>
+    _ <- EpochMaintenance.resource(new PostgresMaintenance(db),logstage.IzLogger(),EpochMaintenance.interval,_ => Deferred[IO,Unit].flatMap(gate => sleeps.offer(gate) *> gate.get)).use { _ =>
       sleeps.take.timeout(10.seconds).flatMap(gate => gate.complete(()) *> sleeps.take.timeout(60.seconds))
     }
   } yield ()).unsafeRunSync()

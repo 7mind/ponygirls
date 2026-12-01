@@ -14,7 +14,9 @@ import java.util.concurrent.{Callable,ExecutionException,Executors,TimeUnit}
 import scala.concurrent.duration.*
 import scala.util.Using
 
-/** The epoch writer of `/api/ingest` on PostgreSQL (append-only ingest spec §3), asserted on its tables. */
+/** The epoch writer of `/api/ingest` on PostgreSQL (append-only ingest spec §3), asserted on its tables: PostgreSQL only
+  * for that. Its maintenance case reads the candidate flags and the epochs' rows; what a port can tell of a pass (a
+  * purged source's content removed, no reader's answer changed, the loop's interval) is StorageMaintenanceContract's. */
 final class EpochIngestTest extends munit.FunSuite {
   private def database(f: (Config,Database,PostgresArchive) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
@@ -258,7 +260,7 @@ final class EpochIngestTest extends munit.FunSuite {
       sleep=(duration: FiniteDuration) => Deferred[IO,Unit].flatMap(gate => sleeps.offer(duration -> gate) *> gate.get)
       // The loop asks for its next interval once a pass ended; only a loop that stopped leaves this wait unanswered.
       next=sleeps.take.timeout(10.seconds)
-      _ <- EpochMaintenance.resource(db,logstage.IzLogger(),interval,sleep).use { _ =>
+      _ <- EpochMaintenance.resource(new PostgresMaintenance(db),logstage.IzLogger(),interval,sleep).use { _ =>
         for {
           (waited,elapsed) <- next
           _ <- IO { assertEquals(waited,interval); assertEquals(state(),initial,"nothing before the interval") }

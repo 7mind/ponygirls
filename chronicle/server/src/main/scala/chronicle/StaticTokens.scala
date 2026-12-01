@@ -20,29 +20,34 @@ object StaticTokens {
       Wire.hash(secret)
     } catch { case d: DomainError => throw d; case _: Exception => throw DomainError("config","cannot load static token credential") }
   }
-  def reconcile(c: Connection,config: Config): Unit = {
+  /** The tokens `config` configures, each with the hash of its token file's secret, after the configuration's own
+    * validation: what a start is declared (ArchiveDeclaration.tokens). */
+  def configured(config: Config): List[ConfiguredToken] = {
     config.validate()
-    val entries=config.staticTokens.map(t => (t,hash(t)))
-    Check(entries.map(_._2).distinct.size==entries.size,"config","duplicate static token values")
+    val entries=config.staticTokens.map(t => ConfiguredToken(t.id,t.userId,t.name,t.scopes,t.operateJobs,hash(t)))
+    Check(entries.map(_.hash).distinct.size==entries.size,"config","duplicate static token values")
+    entries
+  }
+  def reconcile(c: Connection,entries: List[ConfiguredToken]): Unit = {
     // Serializes startup reconciliation with mint/revoke, including identities not yet present.
     Sql.exec(c,"LOCK TABLE ch_tokens IN SHARE ROW EXCLUSIVE MODE")
-    entries.groupBy(_._1.userId).foreach { case (owner,tokens) =>
+    entries.groupBy(_.owner).foreach { case (owner,tokens) =>
       val issued=Sql.one(c,"SELECT count(*) FROM ch_tokens WHERE owner=? AND NOT static_config AND NOT revoked",owner)(_.getInt(1)).get
       Check(issued+tokens.size<=TokenPolicy.maximumPerOwner,"config","active issued and configured token owner limit")
     }
-    entries.foreach { case (t,h) =>
+    entries.foreach { t =>
       Sql.one(c,"SELECT owner,static_config FROM ch_tokens WHERE id=?",t.id) { r =>
-        Check(r.getString(1)==t.userId && r.getBoolean(2),"config","static token ID collision")
+        Check(r.getString(1)==t.owner && r.getBoolean(2),"config","static token ID collision")
       }
-      Check(!Sql.one(c,"SELECT id FROM ch_tokens WHERE hash=? AND id<>?",h,t.id)(_ => true).contains(true),"config","static token value collision")
+      Check(!Sql.one(c,"SELECT id FROM ch_tokens WHERE hash=? AND id<>?",t.hash,t.id)(_ => true).contains(true),"config","static token value collision")
     }
-    val configured=entries.map(_._1.id).toSet
+    val configured=entries.map(_.id).toSet
     Sql.rows(c,"SELECT id FROM ch_tokens WHERE static_config")(_.getObject(1,classOf[UUID])).filterNot(configured).foreach(id => Sql.exec(c,"DELETE FROM ch_tokens WHERE id=?",id))
-    entries.foreach { case (t,h) =>
+    entries.foreach { t =>
       val created=Sql.one(c,"SELECT info FROM ch_tokens WHERE id=?",t.id)(r => Wire.decode(TokenInfo.codecJson,Sql.json(r,"info")).createdAt).getOrElse(Instant.now().toString)
       val info=TokenInfo(t.id,t.name,t.scopes,created,false)
       // Configuration is authoritative for OperateJobs too: a removed grant is cleared on the next start.
-      Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info,static_config,operate_jobs) VALUES(?,?,?,?::jsonb,true,?) ON CONFLICT(id) DO UPDATE SET hash=excluded.hash,info=excluded.info,revoked=false,operate_jobs=excluded.operate_jobs",t.id,t.userId,h,Wire.encode(TokenInfo.codecJson,info).noSpaces,t.operateJobs)
+      Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info,static_config,operate_jobs) VALUES(?,?,?,?::jsonb,true,?) ON CONFLICT(id) DO UPDATE SET hash=excluded.hash,info=excluded.info,revoked=false,operate_jobs=excluded.operate_jobs",t.id,t.owner,t.hash,Wire.encode(TokenInfo.codecJson,info).noSpaces,t.operateJobs)
     }
   }
 }

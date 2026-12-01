@@ -47,6 +47,12 @@ object DeclaredUsers {
     Check(ponygirls.auth.Password.validHash(credential),"config","invalid password hash")
     user -> credential
   }
+  /** The configured users as a start is declared them (ArchiveDeclaration.users). */
+  def declared(config: Config): List[DeclaredUser] = load(config).map { case (user,credential) => DeclaredUser(user.id,user.login,user.enabled,user.admin,credential) }
+  /** [[directory]] of declared users. */
+  def directoryOf(declared: List[DeclaredUser]): DeclaredDirectory = DeclaredDirectory(
+    declared.map(user => AccountUser(user.id,"human",user.login,Some(user.login),Some(user.credential),user.enabled,AccountOrigin.Declarative)).toVector,
+    declared.collect { case user if user.admin => user.id }.toSet)
   def directory(configured: List[(UserConfig,String)]): DeclaredDirectory = DeclaredDirectory(
     configured.map { case (user,credential) => AccountUser(user.id,"human",user.login,Some(user.login),Some(credential),user.enabled,AccountOrigin.Declarative) }.toVector,
     configured.collect { case (user,_) if user.admin => user.id }.toSet)

@@ -1,0 +1,134 @@
+package chronicle
+
+import java.sql.Connection
+import scala.util.Using
+import ponygirls.auth.{AccountFailure,ImperativeAccountSql,IndexingPreferenceSql}
+
+/** [[ArchiveLifecycle]] on PostgreSQL: the start that migrates `db` and reconciles it with a declaration, the reseed and
+  * the diagnostics. `config` is the deployment's, for what the declaration does not carry and only this backend builds
+  * (the vector index of the configured dimensions); `startupCandidateIndexBytes` is the largest heap a start builds the
+  * candidate index on.
+  *
+  * How the port's guarantees are kept here. The first phase and the last are one transaction each; the middle one, the
+  * backfill, is a transaction that checks and can refuse the start, then one committed transaction for each batch of
+  * revisions. The first phase and the last take the start lock first (`pg_advisory_xact_lock(71393721)`, as the
+  * reseed does): a second process's such unit waits for the lock, and it is released at the unit's commit, so the lock
+  * never spans the start. Each batch of the backfill takes a lock of its own (`archive-projection-backfill`); nothing
+  * but the table locks of their statements orders a batch and another process's first phase. A statement that waits
+  * longer than the pool's lock timeout fails its transaction, which then leaves nothing. Every statement of the
+  * migrations is written to be run again. */
+final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexBytes: Long) extends ArchiveLifecycle {
+  def this(db: Database,config: Config) = this(db,config,Database.startupCandidateIndexBytes)
+  private def migrate(c: Connection,name: String): Unit = {
+    val stream=getClass.getResourceAsStream(s"/$name")
+    Check(stream!=null,"config","missing migration resource")
+    val sql=Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString)
+    Using.resource(c.createStatement())(_.execute(sql))
+  }
+  /** Model identity v1 is retired: rows that migration 021 would discard refuse the start instead. */
+  private def requireRetiredModelIdentityMigrated(c: Connection): Unit = {
+    List("ch_retained_profile_reads","ch_checkpoint_namespaces","ch_model_identity_migrations").foreach { table =>
+      val remaining=Sql.one(c,"SELECT to_regclass(?) IS NOT NULL",table)(_.getBoolean(1)).contains(true) && Sql.one(c,s"SELECT 1 FROM $table LIMIT 1")(_ => true).nonEmpty
+      Check(!remaining,"migration-required",s"model identity v1 rows remain in $table; migrate them with the legacy-retirement procedure before starting this release")
+    }
+    // The singleton only seeded the owner targets of users that had none (an archive from before owner targets).
+    val unseeded=Sql.one(c,"SELECT to_regclass('ch_profile') IS NOT NULL AND EXISTS(SELECT 1 FROM ch_users u WHERE NOT EXISTS(SELECT 1 FROM ch_owner_targets t WHERE t.owner=u.id))")(_.getBoolean(1)).contains(true)
+    Check(!unseeded,"migration-required","users without an owner target in an archive from before owner targets; start the previous release once to seed them, then migrate with the legacy-retirement procedure")
+  }
+  /** The old publication formats are retired: until migration 022 has added its check, a generation that is not retired
+    * and not in a current format (including one without a format) refuses the start instead of failing the check. */
+  private def requireRetiredPassageFormatsMigrated(c: Connection): Unit = {
+    val checked=Sql.one(c,"SELECT 1 FROM pg_constraint WHERE conrelid='ch_generations'::regclass AND conname='ch_generations_current_format_check'")(_ => true).nonEmpty
+    val remaining= !checked && Sql.one(c,s"SELECT 1 FROM ch_generations WHERE NOT retired AND (passage_format IS NULL OR passage_format NOT IN ${GenerationRows.formatsSql}) LIMIT 1")(_ => true).nonEmpty
+    Check(!remaining,"migration-required","generations that are not retired remain in an old publication format; retire them with the legacy-retirement procedure before starting this release")
+  }
+  /** Migration 017 builds [[Database.candidateIndex]] inside the start's transaction only on a heap of at most `inlineBytes`;
+    * above it a missing index, and an invalid one (an interrupted concurrent build) at any size, refuse the start with the
+    * operator's psql commands. */
+  private def requireCandidateIndex(c: Connection,inlineBytes: Long): Unit = {
+    val (index,bytes)=Sql.one(c,"SELECT coalesce((SELECT CASE WHEN indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index WHERE indexrelid=to_regclass(?)),'missing'),coalesce(pg_relation_size(to_regclass('ch_archive_fragments')),0)",Database.candidateIndex)(r => (r.getString(1),r.getLong(2))).get
+    val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
+    Check(index!="invalid","migration-required",s"index ${Database.candidateIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.candidateIndex}; ${Database.candidateIndexBuild};")
+    Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_archive_fragments has $bytes bytes, more than the $inlineBytes a start builds index ${Database.candidateIndex} on; before starting this release, $psql ${Database.candidateIndexBuild};")
+  }
+  /** The progress lines (the claim-order start fill's count) are reported after the whole start succeeded: a start that
+    * fails reports none (its first transaction, the fill's, may have rolled back). */
+  def start(declaration: ArchiveDeclaration,report: String => Unit): Unit = {
+    var filled=Option.empty[String]
+    db.transaction { c =>
+    Sql.exec(c,"SELECT pg_advisory_xact_lock(71393721)")
+    requireCandidateIndex(c,startupCandidateIndexBytes)
+    List("001.sql","002.sql","003_index_progress.sql","004_collector_progress.sql","005_static_tokens.sql","006_archive_projection.sql","007_owner_profiles.sql","008_problem_passages.sql","009_transient_security_epoch.sql","010_index_checkpoints.sql","011_context_coverage.sql","012_reindex_cohorts.sql","013_revision_bindings.sql","014_renewable_sessions.sql","015_annotation_attempts.sql","020_persistent_sessions.sql").foreach(migrate(c,_))
+    requireRetiredModelIdentityMigrated(c)
+    migrate(c,"021_model_identity_retired.sql")
+    requireRetiredPassageFormatsMigrated(c)
+    migrate(c,"022_passage_formats_retired.sql")
+    migrate(c,"024_epoch_layout.sql")
+    migrate(c,"025_uploads.sql")
+    migrate(c,"026_staged_generations.sql")
+    migrate(c,"027_window_reuse.sql")
+    migrate(c,"028_generation_lineage.sql")
+    migrate(c,"029_transient_failures.sql")
+    migrate(c,"030_operate_jobs.sql")
+    migrate(c,"031_annotation_provenance.sql")
+    IndexingPreferenceSql.initialize(c)
+    migrate(c,"032_indexing_eligibility.sql")
+    migrate(c,"033_claim_order.sql")
+    // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
+    filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
+    // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
+    AnnotationPartials.supersededAtStart(c)
+    val dimensions=SearchPolicy.dimensions(config)
+    Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ch_search_hnsw_d$dimensions ON ch_search_chunks USING hnsw ((l2_normalize(embedding)::halfvec($dimensions)) halfvec_cosine_ops) WHERE vector_dims(embedding)=$dimensions")
+    // The declaration's profiles, registered by this adapter's own statements (as IndexProfileCatalog.register runs them).
+    declaration.profiles.profiles.foreach(IndexProfiles.register(c,_))
+    val configured=declaration.users
+    try {
+      ImperativeAccountSql.initialize(c)
+      // A configured id or login equal to an imperative account that has been active fails closed, with the
+      // master switch on or off, before the upsert below could adopt that account's row.
+      ImperativeAccountSql.installDeclared(c,DeclaredUsers.directoryOf(configured)) {
+        Sql.exec(c,"UPDATE ch_users SET enabled=false")
+        configured.foreach { u =>
+          Sql.exec(c,"DELETE FROM ch_sessions WHERE owner=? AND EXISTS(SELECT 1 FROM ch_users WHERE id=? AND credential<>?)",u.id,u.id,u.credential)
+          Sql.exec(c,"INSERT INTO ch_users(id,login,enabled,credential) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET login=excluded.login,enabled=excluded.enabled,credential=excluded.credential",u.id,u.login,u.enabled,u.credential)
+        }
+      }
+    } catch { case failure: AccountFailure => throw DomainError(failure.code,"configured users conflict with imperative accounts or their schema") }
+    // Master switch off: the projections stay disabled by the statement above (suspended; rows, tokens and data kept).
+    if(declaration.accountsEnabled) {
+      Check(Sql.one(c,"SELECT count(*) FROM ponygirls_imperative_users i WHERE i.status='active' AND NOT EXISTS(SELECT 1 FROM ch_users u WHERE u.id=i.id)")(_.getInt(1)).contains(0),"internal","active imperative account without a user row")
+      // Update only: a projection is created by the activating transaction, never here.
+      Sql.exec(c,"UPDATE ch_users u SET enabled=true,credential=i.password_hash FROM ponygirls_imperative_users i WHERE i.id=u.id AND i.status='active'")
+    }
+    StaticTokens.reconcile(c,declaration.tokens)
+    Sql.exec(c,"DELETE FROM ch_sessions WHERE owner IN(SELECT id FROM ch_users WHERE NOT enabled) OR expires <= clock_timestamp()")
+    Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) SELECT id,? FROM ch_users ON CONFLICT DO NOTHING",declaration.profiles.preferred.profile)
+    }
+    ArchiveProjection.backfill(db)
+    db.transaction { c =>
+      Sql.exec(c,"SELECT pg_advisory_xact_lock(71393721)")
+      // Again: the backfill since the first check can have grown the table.
+      requireCandidateIndex(c,startupCandidateIndexBytes)
+      migrate(c,"017_head_literal_candidates.sql")
+    }
+    filled.foreach(report)
+  }
+  /** Under the start lock (ClaimOrderSeed.reseed takes it first). */
+  def reseedClaimOrder(): ClaimOrderReseed = db.transaction(ClaimOrderSeed.reseed)
+  def activeImperativeAccounts(): Int = db.transaction(Database.activeImperativeAccounts)
+  def imperativeAccountsSealedByAnotherKey(keyId: String): Int = db.transaction(Database.imperativeAccountsSealedByAnotherKey(_,keyId))
+}
+object PostgresLifecycle {
+  /** A one-shot command's archive: its lifecycle on a pool of its own (Database.command: the process's service pool in
+    * the compatible sizing, opened on use, so a migration beside a serving process stays within the role's headroom),
+    * with what `config` declares. Closing it closes the pool. */
+  final class Command private[PostgresLifecycle] (db: Database,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration) extends AutoCloseable {
+    def close(): Unit = db.close()
+  }
+  def command(config: Config): Command = {
+    val catalog=IndexProfileCatalog.current(config)
+    val db=Database.command(config,catalog)
+    new Command(db,new PostgresLifecycle(db,config),ArchiveDeclaration.of(config,catalog))
+  }
+}

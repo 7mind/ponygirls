@@ -673,11 +673,59 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertNotEquals(kept,before)
     assertEquals(s.reader.statuses("b",0,100).jobs.head.error,Some("lease-exhausted")); assertEquals(s.reader.statuses("b",0,100).jobs.head.state,JobState.Failed)
   }}
+  // The owner's indexing choice in the reads (slice F4: the in-memory archive answers of it as the port states it).
+  private val indexingOff=("indexed-view-disabled","indexing is off for this session")
+  test("while its owner's indexing is off a session is read by its head: the default view has no generation and tells no published revision, a view with a generation is indexed-view-disabled, a view without one reads on; switched on again, the published view is the default again") { withStore { s =>
+    val (id,view,original)=published(s)
+    s.share("a","b")
+    val head=ContentView(1,None)
+    s.chooseIndexing("a",false)
+    List("a","b").foreach { reader =>
+      val info=s.reader.session(reader,id)
+      assertEquals((info.view,info.revision,info.indexedRevision),(head,1,None))
+      val read=s.reader.readSession(reader,id,None)
+      assertEquals((read.session.view,read.session.indexedRevision,read.chunks),(head,None,Nil))
+      assertEquals(s.reader.pageChunks(reader,id,0,100,None),ChunksResult(Nil,0,0,head))
+      assertEquals(s.reader.messages(reader,id,0,100,None).view,head)
+      assertEquals(s.reader.passages(reader,id,0,100,None).view,head)
+      List[() => Any](() => s.reader.readSession(reader,id,Some(view)),() => s.reader.pageChunks(reader,id,0,100,Some(view)),() => s.reader.messages(reader,id,0,100,Some(view)),
+        () => s.reader.passages(reader,id,0,100,Some(view)),() => s.reader.locateMessage(reader,id,view,"m1"),() => s.reader.searchSessionMessages(reader,id,view,"source",None,10,ReadBudget.unrestricted))
+        .foreach(read => assertEquals(refused(read()),indexingOff))
+      assertEquals(s.reader.messages(reader,id,0,100,Some(head)).messages.map(_.text),original.messages.map(_.text))
+      assertEquals(s.reader.locateMessage(reader,id,head,"m1").position,1)
+    }
+    // Another owner's choice changes nothing of this session; the owner's own, on again, returns the published view.
+    s.chooseIndexing("b",false)
+    assertEquals(s.reader.session("b",id).view,head)
+    s.chooseIndexing("a",true)
+    List("a","b").foreach { reader =>
+      val info=s.reader.session(reader,id)
+      assertEquals((info.view,info.indexedRevision),(view,Some(1)))
+      assert(s.reader.pageChunks(reader,id,0,100,Some(view)).total>0)
+    }
+  }}
+  test("a Running job whose attempt its owner's indexing no longer admits is shown as its parking would leave it, Queued, the attempt not counted, without progress: while the indexing is off, and on again in another indexing epoch; a choice that switches nothing shows it as it is kept") { withStore { s =>
+    val receipt=s.archive.ingest("a",request(List("first source text")))
+    val claimed=claim(s); assert(s.archive.progress(claimed,1,3))
+    def shown: (JobState,Int,Int,Option[Int]) = { val found=job(s,"a",receipt.jobId); (found.state,found.attempts,found.completedWindows,found.totalWindows) }
+    val kept=(JobState.Running,1,1,Some(3)); val parked=(JobState.Queued,0,0,None)
+    assertEquals(shown,kept)
+    s.chooseIndexing("a",true)
+    assertEquals(shown,kept)
+    s.chooseIndexing("a",false)
+    assertEquals(shown,parked)
+    s.chooseIndexing("a",true)
+    assertEquals(shown,parked)
+    assertEquals(s.job(receipt.jobId).state,JobState.Running,"the store keeps the job as the claim left it")
+    // The next claim takes the job in the owner's indexing epoch, the replaced attempt not charged.
+    assertEquals(claim(s).jobId,receipt.jobId)
+    assertEquals(shown,(JobState.Running,1,0,None))
+  }}
 }
 final class SessionReadsDummyTest extends SessionReadsContract(MemoryAdapter)
 final class SessionReadsPostgresTest extends SessionReadsContract(PostgresAdapter) {
   import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
-  // PostgreSQL-only: the in-memory archive has no indexing choice of an owner, so none changes under its reads.
+  // PostgreSQL-only: the in-memory archive runs one operation at a time, so no owner's choice changes under one of its reads.
   test("Blackbox GoodCommunication: a read that can return indexed content is unavailable when an owner's indexing is switched off or on while it runs, any owner's; a read of a view without a generation is answered, and so is any read across a choice that switches nothing") {
     PostgresAdapter.database(Fixtures.config()) { s =>
       val id=s.archive.ingest("a",request(List("first source text","second source text"))).sessionId
