@@ -45,13 +45,13 @@ trait ChatStore {
     * a unit of work then: before anything of the pull is decided and whatever the pull will find, so that a caller who
     * no longer stands learns nothing of the room; where a store waits for the participant
     * ([[ChatTransaction.lockParticipants]]), after that wait. What `judge` throws fails the pull, and then nothing of
-    * the pull exists. After the judgement the participant and the head of its room are read in one state of the store,
-    * the answer's state. The answer has that head, and of the messages above `after` and not above that head that are
-    * [[blabber.domain.Message.deliverableTo]] the participant as that state has it the newest `limit`, oldest first,
-    * with the number of those the limit left out: read as [[ChatReads.pending]] reads them, each with its recipients
-    * and all of them with the count in one state of the store, the answer's or a later one. What is stored after the
-    * answer's state lies above its head and is neither returned nor passed; what [[ChatTransaction.expire]] deleted
-    * between the two states is not returned.
+    * the pull exists. The participant and the head of its room are then taken from one state of the store, the
+    * answer's state, which is the one the judgement read or a later one. The answer has that head, and of the messages
+    * above `after` and not above that head that are [[blabber.domain.Message.deliverableTo]] the participant as that
+    * state has it the newest `limit`, oldest first, with the number of those the limit left out: read as
+    * [[ChatReads.pending]] reads them, each with its recipients and all of them with the count in one state of the
+    * store, the answer's or a later one. What is stored after the answer's state lies above its head and is neither
+    * returned nor passed; what [[ChatTransaction.expire]] deleted between the two states is not returned.
     *
     * '''The acknowledgement''' is decided in the answer's state and from nothing later: the acknowledged sequence
     * becomes the larger of what the participant has when the acknowledgement is written and the smaller of `after`
@@ -108,8 +108,10 @@ final case class NewParticipant(
   activeSince: Instant
 )
 
-/** One read of a room for a participant: the room head, the newest deliverable messages above the cursor, oldest
-  * first, and how many older ones the limit left out. All of it is one state of the store. */
+/** One read of a room for a participant: a head of the room, the newest deliverable messages above the cursor and
+  * not above that head, oldest first, and how many older ones the limit left out. The messages, their recipients and
+  * the count are one state of the store; the head is the one the read was given ([[ChatReads.pending]]): a head the
+  * room had in that state or an earlier one. */
 final case class Pending(head: Int, messages: Vector[Message], omitted: Int)
 
 /** Which messages a history read selects: the newest, the newest below a sequence, or the oldest above one. */
