@@ -8,11 +8,22 @@ import cats.effect.IO
   * what made a replaced generation searchable) stays until a step removes it, because removing it there would make the
   * write as long as its leftovers are large. Every step guarantees, whatever its backend:
   *
-  *  - '''Invisible to the readers of the archive's content.''' No read of content answers otherwise because a step
-  *    ran, runs or did not run: the reads of a session ([[SessionReads]]: its description, messages, chunks, passages,
-  *    Find, the context of a message, the statuses of its jobs), the raw files of a revision, and search. A step
-  *    removes or rewrites only what none of these can select any more, or what they never select, and none of them
-  *    depends on a pass (they select by the source's head and by its published generation).
+  *  - '''Invisible to the readers of the archive's content.''' No read of a session answers otherwise because a step
+  *    ran, runs or did not run ([[SessionReads]]: its description, messages, chunks, passages, Find, the context of a
+  *    message, the statuses of its jobs), nor does the read of a revision's raw files. A step removes or rewrites only
+  *    what none of these can select any more, or what they never select, and none of them depends on a pass (they
+  *    select by the source's head and by its published generation).
+  *  - '''Search: a pass changes no hit; a semantic search may be refused until its leftovers are gone.''' A step
+  *    changes no hit that a search can answer: what it removes can no longer be a hit when it removes it (the entries
+  *    of staged generations, which never were, and of replaced or retired ones, which no longer are), and it changes
+  *    no entry that can be. Whether a semantic search is answered at all is another matter where the store bounds how many
+  *    entries a scan examines. On PostgreSQL a semantic search's scan spends its budget on the entries it rejects
+  *    ([[SemanticLegBudget]]), among them the entries of staged and of replaced generations that a pass has not yet
+  *    removed, and those a pass removed that the store has not yet reclaimed. While such entries fill the budget
+  *    before the scan reaches the nearest matching ones, the search is refused `unavailable`, never answered in part.
+  *    So a semantic search that is refused before a pass may be answered only after it, and only once the store has
+  *    reclaimed what the pass removed. A store whose semantic search examines every entry it may answer has no such
+  *    budget and no such refusal.
   *  - '''The security epoch tells of one step.''' `sweepStaged` deletes generations: staged ones, which no reader
   *    could select. A deleted generation is of the security epoch's list ([[AccessEpochs]]), so the epoch advances in
   *    the unit that removes one. A caller that holds a reading of that epoch across a pass that removed a staged
@@ -57,8 +68,10 @@ trait StorageMaintenance {
     * content its source's revisions hold; an ended attempt that was not committed is forgotten once it is older than
     * the retention, with the receipts of its parts. */
   def sweepUploads: IO[Unit]
-  /** What only this backend has to do, and what no port observes at all: a store without such work does nothing.
-    * PostgreSQL merges the pending list of the fragments' trigram index, which every literal search otherwise scans. */
+  /** What only this backend has to do: it changes no answer of any port, only what reads cost the store, and a store
+    * without such work does nothing. PostgreSQL merges the pending list of the fragments' trigram index, which every
+    * literal search otherwise scans (a search that the store bounds in time can be refused `deadline` for that cost
+    * as for any other). */
   def tune: IO[Unit]
   /** Staged generations that no run will continue ([[SessionArchive]], ''A claim that is no longer current publishes
     * nothing''): one whose job ended (Complete, Failed) or was queued again as another run, and one that a
@@ -69,6 +82,8 @@ trait StorageMaintenance {
   def sweepStaged: IO[Unit]
   /** Completes the retirement that the switches of all sources left ([[SessionArchive]], ''Retirement''): what a worker
     * that stopped after its switch did not remove, as [[SessionArchive.retire]] removes it for one source. It deletes
-    * no generation and advances no epoch. */
+    * no generation and advances no epoch. What it removes made replaced generations searchable: no hit of a search,
+    * and on PostgreSQL entries that cost a semantic search's scan its budget until the store has reclaimed them
+    * (above). */
   def retire: IO[Unit]
 }
