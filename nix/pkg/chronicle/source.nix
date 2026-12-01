@@ -83,7 +83,7 @@ in {
   haystackServer = backendSource "haystack-native-source" (common ++ shared ++ [ "haystack/generated/scala" "haystack/models" "haystack/server/src/main" "haystack/migrations" ]);
   manureServer = backendSource "manure-native-source" (common ++ shared ++ [ "manure/generated/scala" "manure/models" "manure/migration/schema.sql" "manure/backend/src/main" "manure/migrations" "manure/server/src/main" "manure/server/native-image" ]);
   haystackTests = backendSource "haystack-native-tests-source" (common ++ shared ++ [ "haystack/generated/scala" "haystack/migrations" "haystack/tests" "haystack/server/tests-current"
-    "haystack/scripts/test-current.sh" "haystack/scripts/register-generated.mjs" "scripts/junit-gate.py"
+    "haystack/scripts/test-current.sh" "haystack/scripts/test-migrate-store-native.sh" "haystack/scripts/register-generated.mjs" "scripts/junit-gate.py"
     "haystack/docs/scala-config.example.json" "haystack/generated/typescript" "haystack/package.json" "haystack/package-lock.json" "haystack/web/package.json" "haystack/server/package.json" ]);
   # The server's test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures
   # (sbt test->test): they compile here and run in haystack-clickhouse-jvm.
