@@ -747,7 +747,7 @@ this was changed by F11. "Covered" says whether `TextFold` already states what t
 | Archive and Activity, a field's text (tag, project, branch, producer, model, format; Activity's reason) | `lower(column)=lower(?)` | equal folds | yes |
 | Activity, a bare text of an expression (`PostgresActivity.text`) | `lower(value) LIKE lower(pattern)` over the row's values and tags | the fold of the text occurs in the fold of a value | yes; the in-memory index does so since F11 |
 | Archive and Activity, sort keys of text (title, owner, project, branch, producer, format, model, first tag; state, reason, classification, phase) | `lower(value COLLATE pg_unicode_fast)`, ordered under that collation; a cursor carries the key, or an anchor from which the key is read again | the key is the fold; the order is by code point (measured: `pg_unicode_fast` orders all scalar values by code point, as `"C"` does), which is not the order of UTF-16 units; nulls last, ties by id; a cursor's key is the fold | the key. The order and the cursor formats are F8's |
-| Archive, the order of a row's tags (the `corpus` of `PostgresArchiveIndex`) | `ORDER BY lower(tag COLLATE pg_unicode_fast),tag`: the second key under the database's default collation | an order for tags of one fold (`Tag`, `tag`): by code point | the first key; the second is the deployment's today (below) |
+| Archive, the order of a row's tags (the `corpus` of `PostgresArchiveIndex`) | `ORDER BY lower(tag COLLATE pg_unicode_fast),tag`: both keys under `pg_unicode_fast`. The tags are a `UNION` of the metadata's tags (default collation) and the generated ones, whose columns are declared `COLLATE "pg_unicode_fast"` (`ch_generation_tags.tag`, migration 006; `ch_lineage_tags.tag`, migration 028), and that collation prevails for the union's column | an order for tags of one fold (`Tag`, `tag`): by code point | the first key; the second needs none: it is by code point in every database already (below) |
 | Tag search (`PostgresSearch.tags`) | match: `strpos(lower(tag),lower(?))>0`, so the empty query matches every tag; distinct values, order and cursor under `COLLATE "C"` | match: Find's rule; values distinct as stored; ordered by code point of the tag itself; the cursor is the last tag | the match. The order needs no fold |
 | Facets (`PostgresSearch.facets`) | `GROUP BY value ORDER BY n DESC,value LIMIT 100`: the values of equal count, and which of them the limit keeps, by the database's default collation | an order for values of equal count: by code point | not a fold |
 | Hint values (`PostgresExpressionHintStore.read`) | `starts_with(lower(value),lower(?))`; `DISTINCT` and both order keys under `COLLATE "C"` | prefix under the fold; distinct as stored; ordered by fold, then by value, both by code point | yes; stated on `ExpressionHintStore.read`, and the in-test store does so since F11 |
@@ -758,9 +758,10 @@ this was changed by F11. "Covered" says whether `TextFold` already states what t
 
 The database's default collation is `C` in the test clusters (`initdb --no-locale`) and `C.UTF-8` in a cluster that the
 repository's provider creates (`nix/postgres/provider.py`). Both order single code points by code point (measured for
-`C.utf8` over all scalar values), so fixing code point order for the tags of one fold, for facet values of equal count
-and for Archive's sort by status (four ASCII names) changes neither kind. A database created with another locale
-orders them otherwise; no production database was inspected.
+`C.utf8` over all scalar values), so fixing code point order for facet values of equal count and for Archive's sort
+by status (four ASCII names) changes neither kind. A database created with another locale orders those two
+otherwise; no production database was inspected. The tags of one fold are not among them: their second key is
+under `pg_unicode_fast`, which orders by code point whatever the database (the row above).
 
 **After slice F8 (2026-12-01): the rows of the table are the port's.** Each is defined in backend-neutral code that
 the in-memory indexes apply and the contracts check on both stores; `SearchRulesPostgresTest` holds PostgreSQL's SQL
@@ -778,15 +779,23 @@ equal to the definitions over generated inputs.
 | Hint values; Activity's text, fields and sort keys | unchanged since F11: `ExpressionHintStore.read`, `ActivityEvaluation` (code point order by UTF-8 bytes) | `ExpressionHintsContract`, `ActivityContract` |
 | The lexical query language, ranking, relevance scores in cursors | backend-defined: `ArchiveRanking` names the rule in a relevance cursor (PostgreSQL's keeps version 3 without a name; any other rule's is version 4 with its name), and each index refuses the other's | `ArchiveIndexContract` "a relevance-ordered page ... names its ranking in a cursor no other order or rule accepts" |
 
-Three rows are fixed in the port and **not enforced in PostgreSQL's SQL**, because enforcing them would change an
-answer in a database whose default collation is not `C` or `C.UTF-8` (the owner's decision): the second key of a row's
-tags (`Tag` before `tag`), facet values of equal count with the 100 the limit keeps, and Archive's sort by status.
-PostgreSQL orders them by the database's default collation, which equals the port's code point order in the test
-clusters and in clusters the repository's provider creates. To make PostgreSQL obey the port everywhere, three
-`ORDER BY` would take `COLLATE "C"` (`PostgresArchiveIndex.corpus`, `PostgresSearch.facets`, the status key of
-`PostgresArchiveIndex.sort`); in a database created with another locale that reorders tags of one fold, moves which
-facet values of a tied count are among the 100, and (for no locale known to order four capitalised ASCII words
-otherwise) nothing for the status. Not changed.
+Two rows are fixed in the port and **not enforced in PostgreSQL's SQL**, because enforcing them would change an
+answer in a database whose default collation is not `C` or `C.UTF-8` (the owner's decision): facet values of equal
+count with the 100 the limit keeps, and Archive's sort by status. PostgreSQL orders them by the database's default
+collation, which equals the port's code point order in the test clusters and in clusters the repository's provider
+creates. To make PostgreSQL obey the port everywhere, two `ORDER BY` would take `COLLATE "C"` (`PostgresSearch.facets`,
+the status key of `PostgresArchiveIndex.sort`); in a database created with another locale that moves which facet
+values of a tied count are among the 100 and how they follow one another, and (for no locale known to order four
+capitalised ASCII words otherwise) nothing for the status. Not changed.
+
+The second key of a row's tags (`Tag` before `tag`) is not a third such row, as this section said until the slice's
+first review: PostgreSQL enforces it in every database, and no edit of `PostgresArchiveIndex.corpus` is proposed. The
+key is sorted under `pg_unicode_fast`, not under the default collation, because the generated tags' columns carry
+that collation and a non-default implicit collation prevails in the `UNION` with the metadata's tags. Measured in a
+database of the ICU locale `und`, with the two columns as the migrations declare them and `corpus`'s own expression:
+`pg_collation_for` of the sorted column is `pg_unicode_fast`, for a generation of a lineage, for one without and for
+a row without generated tags, and `TAG b B Tag tag` come out `B b TAG Tag tag`, where the default collation would
+give `b B tag Tag TAG`.
 
 Outside the search slice the default collation also orders collector reports (`PostgresCollectorProgressStore.status`,
 with a limit of 100), a group's members (`Auth.groups`) and the owners a claim asks in turn (`claimHead` of
@@ -956,7 +965,7 @@ guarantees. R3: PostgreSQL adapter, strict in-memory implementation, one contrac
 | `SessionReads` (F2) | clean | stated: one state, visibility, views, indexing choices, budget, pages, and each read's charges | yes: `MemorySessionReads`, `SessionReadsContract` (32), `SessionReadsBoundaryContract` (2) | the whole-file read `raw` (F6); `Application` still takes `Auth` and `Database` (for its two credential transactions) and, for `GetRaw`, `PostgresArchive` (F5, F6) |
 | `PassageReader` | clean | the general guarantees are `SessionReads`'s (F2); none of its own | yes | Scaladoc |
 | `MessageSearchReader`, `ContextReader` | clean since F1 (they take `ReadBudget`); before: both took `ReadMaterialization`, whose methods take a `Connection` and a SQL selection | their charges (F1); the general guarantees are `SessionReads`'s (F2) | yes (26 definitions) | none |
-| `SearchIndex`, `ArchiveIndex` | clean since F1 (they take `ReadBudget`); since F8 `searchLegacy`, the PostgreSQL adapter's exact oracle that no production code calls, is off the port, and `ArchiveIndex` has `ranking` (`ArchiveRanking`: the rule its relevance cursors name) | stated since F8: one state and the indexing fence, authorization before ranking, counting and limits, the count scope and the candidate window, every order and its ties, what a cursor is bound to, a semantic window complete or `unavailable`, the charges and where a backend charges selections of its own | yes since F8: `MemorySearch` in the shared in-memory archive; `SearchIndexContract` (25), `ArchiveIndexContract` (27); beside F4's ports `SearchMaintenanceContract` (5) and `IndexingReadPolicyContract` (2) | the suites through `Application`, `Mcp` and the WebSocket on both stores (F5); an expression hint store over the in-memory archive; the Historian case of `ArchiveSearchTest`; the three orders of 4.12 that PostgreSQL leaves to the default collation (owner) |
+| `SearchIndex`, `ArchiveIndex` | clean since F1 (they take `ReadBudget`); since F8 `searchLegacy`, the PostgreSQL adapter's exact oracle that no production code calls, is off the port, and `ArchiveIndex` has `ranking` (`ArchiveRanking`: the rule its relevance cursors name) | stated since F8: one state and the indexing fence, authorization before ranking, counting and limits, the count scope and the candidate window, every order and its ties, what a cursor is bound to, a semantic window complete or `unavailable`, the charges and where a backend charges selections of its own | yes since F8: `MemorySearch` in the shared in-memory archive; `SearchIndexContract` (25), `ArchiveIndexContract` (27); beside F4's ports `SearchMaintenanceContract` (5) and `IndexingReadPolicyContract` (2) | the suites through `Application`, `Mcp` and the WebSocket on both stores (F5); an expression hint store over the in-memory archive; the Historian case of `ArchiveSearchTest`; the two orders of 4.12 that PostgreSQL leaves to the default collation (owner) |
 | `ActivityIndex` | clean | partly | `DummyActivity`, over a planted seed, refuses the claim-order reads; since F7 `MemoryActivity` answers every read over the in-memory archive's state, and `ActivityClaimOrderContract` runs on the real schema; the PostgreSQL leg of `ActivityContract` still builds its own schema instead of the migrations (`test/ActivityTest.scala:440`) | the PostgreSQL leg of `ActivityContract` on the real schema; one in-memory index for both contracts |
 | `ExpressionHintStore` | clean | none | yes | Scaladoc |
 | `CollectorProgressStore` | clean | none | yes | Scaladoc (the 100-collector limit is atomic) |
