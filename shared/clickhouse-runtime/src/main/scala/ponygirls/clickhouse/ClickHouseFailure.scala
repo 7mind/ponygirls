@@ -1,40 +1,58 @@
 package ponygirls.clickhouse
 
-/** A failure of the storage engine: a fixed code and, where the server named one, its exception code. It never holds
-  * the server's text, a statement or a value. What a caller may assume after each kind is said at the kind.
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
+
+/** A failure of the storage engine that the stores' common vocabulary has no class for: a fixed code and, where the
+  * server named one, its exception code. It never holds the server's text, a statement or a value.
+  *
+  * What a unit of the engine fails with, and where each failure is stated:
+  *  - what its `work` threw: such a unit commits nothing;
+  *  - a `ponygirls.storage.StorageFailure` of one of the four classes every storage port names, with the guarantee of its
+  *    class: `outcome-unknown`, `conflict-with-writer`, `unit-too-long`, `unit-too-large` ([[ClickHouseFailure.common]]
+  *    says when the engine raises each). A caller and a port's adapter read them by `StorageFailure.classOf`; they pass
+  *    through an adapter unchanged;
+  *  - a [[ClickHouseFailure]], the engine's own: `lease-ended`, `store-unavailable`, `store-fault` ([[Kind]]). After each
+  *    of them nothing of the unit exists. An adapter turns them into what its port says: `lease-ended` into the port's
+  *    refusal of a stale claim, `store-unavailable` into the port's class for a store that may take the unit later;
+  *  - the runtime's `RuntimeFailure`, from the writers' queue and the readers' admission: `admission-full`,
+  *    `admission-timeout`, `runtime-closed`. The unit did not start.
   */
 final case class ClickHouseFailure(kind: ClickHouseFailure.Kind, exception: Option[Int]) extends RuntimeException(kind.code) {
   def code: String = kind.code
 }
 object ClickHouseFailure {
   enum Kind(val code: String) {
-    /** Another writer's commit holds the slot this unit needed (design 5.2 step 4, 5.4): the head moved after the unit
-      * read it. Nothing of the unit exists; run again, it reads the new head. */
-    case ConflictWithWriter extends Kind("conflict-with-writer")
-    /** The commit was sent and the unit's deadline passed before the server said what became of it (5.2 step 6). The
-      * unit is whole in the log or absent, and the caller cannot tell which; the engine goes on resolving it and starts
-      * no other writing unit of this process until it knows. */
-    case OutcomeUnknown extends Kind("outcome-unknown")
-    /** The unit outlived the bound from its opening read: refused here before its block was sent, by the server's
-      * `not_stale` constraint, or by the deadline every snapshot read carries. Nothing of the unit exists. */
-    case UnitTooLong extends Kind("unit-too-long")
-    /** The unit's block would exceed the rows or the bytes one block may have (5.2 step 3): refused before it was sent.
-      * Nothing of the unit exists; large data belongs in a staged table. */
-    case UnitTooLarge extends Kind("unit-too-large")
     /** A lease the unit relied on ended before its block landed: the server's `lease` constraint refused it. Nothing of
-      * the unit exists. The retrieval adapter's `stale-claim`. */
+      * the unit exists or will exist. The retrieval adapter's `stale-claim`: a refusal by the port's own rules, not a
+      * failure of the store. */
     case LeaseEnded extends Kind("lease-ended")
     /** The server or the network failed while no commit of the unit was in doubt (an opening read, a snapshot read, a
       * registration, a staged `INSERT`), or the server restarted and the unit did not land before (its only attempt
       * was refused `registered`, or its commit in doubt ended in the restart exit with the slot not its own: 5.2 steps
       * 5 and 6). Nothing of the unit exists and none of its attempts can land any more; the same call can be made
-      * again. A staged `INSERT` that ends so has an unknown outcome: its stage is abandoned and must not be recorded
-      * (5.2 step 2). */
+      * again, later. A staged `INSERT` that ends so has an unknown outcome: its stage is abandoned and must not be
+      * recorded (5.2 step 2). */
     case Unavailable extends Kind("store-unavailable")
     /** The log contradicts an invariant of the design (a broken chain of headers, a head that moved backwards, a slot
-      * with two headers): never a state to continue from. Every later unit of this engine fails the same way; the
-      * service must stop. */
+      * with two headers): never a state to continue from. A unit fails so before its block is sent, and nothing of it
+      * exists (a unit that meets the fault after its block was sent is told `outcome-unknown`). Every later unit of this
+      * engine fails the same way; the service must stop. */
     case Fault extends Kind("store-fault")
   }
   def apply(kind: Kind): ClickHouseFailure = ClickHouseFailure(kind, None)
+
+  /** A failure of one of the classes every storage port names, as the engine raises it: no failure of the backend's is
+    * behind it. The guarantee is the class's (`ponygirls.storage.StorageFailureClass`); the engine raises
+    *  - `OutcomeUnknown` when the unit's block was sent and the unit's deadline passed before the server said what
+    *    became of it (design 5.2 step 6), when the engine closes while a commit is in doubt, and when anything else
+    *    goes wrong after the block was sent. The unit is whole in the log or absent; while the engine lives it goes on
+    *    resolving it and starts no other writing unit of this process until it knows;
+    *  - `ConflictWithWriter` when another writer's commit holds the slot the unit needed (5.2 step 4, 5.4): the head
+    *    moved after the unit read it. Run again, it reads the new head;
+    *  - `UnitTooLong` when the unit outlived the bound from its opening read: refused here before its block was sent,
+    *    by the server's `not_stale` constraint (after a commit in doubt: once the slot is decided against it), or by
+    *    the deadline every snapshot read carries;
+    *  - `UnitTooLarge` when the unit's block would exceed the rows or the bytes one block may have (5.2 step 3):
+    *    refused before it was sent. Large data belongs in a staged table. */
+  private[clickhouse] def common(failureClass: StorageFailureClass): StorageFailure = StorageFailure(failureClass, None)
 }
