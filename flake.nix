@@ -1382,6 +1382,12 @@
             fixtureTools = self.packages.${system}.service-test-fixture-tools;
           };
           haystack-native = import ./nix/tests/haystack-native.nix { inherit pkgs; haystackPackage = self.packages.${system}.haystack; };
+          # What both module families render for PostgreSQL and for ClickHouse, given to the native check-config.
+          haystack-module-config = import ./nix/tests/haystack-module-config.nix {
+            inherit pkgs nixpkgs;
+            haystackPackage = self.packages.${system}.haystack;
+            haystackModule = self.nixosModules.haystack;
+          };
           blabber = self.packages.${system}.blabber;
           blabber-native = import ./nix/tests/blabber-native.nix { inherit pkgs; blabberPackage = self.packages.${system}.blabber; };
           # The contract suite's real-server world against the packaged native executable on the owned fixture (U12).
@@ -1517,6 +1523,8 @@
             haystack = {
               inherit (checks) haystack haystack-jvm haystack-native haystack-browser haystack-proxy haystack-nixos-eval
                 haystack-hm-eval haystack-run-check shared-jvm account-web-browser
+                # The modules' renderings for both stores against the native check-config.
+                haystack-module-config
                 # Haystack's ClickHouse storage, and the engine and the two shared adapters it is built on
                 # (shared/clickhouse-runtime, shared/service-auth-clickhouse, shared/retrieval-clickhouse).
                 haystack-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm
