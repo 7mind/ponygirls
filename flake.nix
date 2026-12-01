@@ -1367,6 +1367,13 @@
             fixtureTools = self.packages.${system}.service-test-fixture-tools;
           };
           haystack-native = import ./nix/tests/haystack-native.nix { inherit pkgs; haystackPackage = self.packages.${system}.haystack; };
+          # The same transport suites against the same executable, its configuration selecting ClickHouse, on a ClickHouse
+          # server the check owns.
+          haystack-clickhouse-native = import ./nix/tests/haystack-native.nix {
+            inherit pkgs;
+            haystackPackage = self.packages.${system}.haystack;
+            storage = "clickhouse";
+          };
           blabber = self.packages.${system}.blabber;
           blabber-native = import ./nix/tests/blabber-native.nix { inherit pkgs; blabberPackage = self.packages.${system}.blabber; };
           # The contract suite's real-server world against the packaged native executable on the owned fixture (U12).
@@ -1506,7 +1513,9 @@
                 # (shared/clickhouse-runtime, shared/service-auth-clickhouse, shared/retrieval-clickhouse).
                 haystack-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm
                 # The same storage as the restricted user of a database the managed ClickHouse provider made (nix/clickhouse).
-                haystack-clickhouse-provisioned-jvm;
+                haystack-clickhouse-provisioned-jvm
+                # The native executable serving its HTTP API on ClickHouse: haystack-native's suites on that store.
+                haystack-clickhouse-native;
               inherit (packages) haystack-cli;
             };
             manure = {
