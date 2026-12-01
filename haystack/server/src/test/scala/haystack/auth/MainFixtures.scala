@@ -18,7 +18,9 @@ private[haystack] object MainFixtures {
     builder
   }
   /** The known notices a fresh JVM prints on stderr that are not the service's, matched exactly: the JDK's warning about
-    * Scala's LazyVals, SLF4J's no-binding notice and cats-effect's CPU-starvation warning on a loaded host. */
+    * Scala's LazyVals, SLF4J's no-binding notices and cats-effect's CPU-starvation warning on a loaded host. SLF4J has
+    * two such notices: for the logger binding, at the first logger, and for the MDC binding, when Ember's server says
+    * through log4cats that its listener is bound, so only a child that came to serve prints the second. */
   val KnownJvmNotices = Vector(
     """WARNING: A terminally deprecated method in sun\.misc\.Unsafe has been called""",
     """WARNING: sun\.misc\.Unsafe::objectFieldOffset has been called by scala\.runtime\.LazyVals\$ \(file:[^)]+\)""",
@@ -27,6 +29,9 @@ private[haystack] object MainFixtures {
     """SLF4J: Failed to load class "org\.slf4j\.impl\.StaticLoggerBinder"\.""",
     """SLF4J: Defaulting to no-operation \(NOP\) logger implementation""",
     """SLF4J: See http://www\.slf4j\.org/codes\.html#StaticLoggerBinder for further details\.""",
+    """SLF4J: Failed to load class "org\.slf4j\.impl\.StaticMDCBinder"\.""",
+    """SLF4J: Defaulting to no-operation MDCAdapter implementation\.""",
+    """SLF4J: See http://www\.slf4j\.org/codes\.html#no_static_mdc_binder for further details\.""",
     """.+ \[WARNING\] Your app's responsiveness to a new asynchronous event \(such as a new connection, an upstream response, or a timer\) was in excess of .+\. Your CPU is probably starving\. .+""")
   def valid(dir: Path): Json = {
     val auth = config(dir)
@@ -99,7 +104,7 @@ private[haystack] object MainFixtures {
   def child(dir: Path, options: Vector[String], environment: Map[String, String], bound: FiniteDuration, arguments: String*): (Int, List[String], String) = {
     val started = start(dir, options, environment, arguments*)
     try {
-      val exit = started.exited(bound).getOrElse(throw new AssertionError("the child did not exit"))
+      val exit = started.exited(bound).getOrElse(throw new AssertionError("the child did not exit; its stderr so far: " + started.errors.mkString(" | ")))
       (exit, started.errors, started.output)
     } finally started.close()
   }
