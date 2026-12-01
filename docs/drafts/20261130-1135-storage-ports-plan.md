@@ -37,7 +37,8 @@ until step 3.
   reports are the input of the briefs for S2-H2b and S2-H3 (Haystack's configuration, build and deployment
   surface) and for S2-M (the migration tool: what each store holds, designs, questions for the owner). Manure's
   ports for a second store (S2-PM: P2, P4, P5, P6, P13, P18 and the rest) wait for S2-AP, because Manure's unit
-  of work exposes the accounts.
+  of work exposes the accounts. F8 (`agent/chronicle-search-memory`) runs since 13:00 UTC beside F4, as the
+  inventory allows; whichever of the two delivers second merges the integration branch in first.
 - **Order after these:** S2-H2b (the native image with the ClickHouse path, a native check on ClickHouse, the Nix
   module options); S2-H3 (a managed single-node ClickHouse for the NixOS and Home Manager modules, as
   `service-postgres` is for PostgreSQL); S2-M (Haystack's migration tool from PostgreSQL); Chronicle's F5, F6, F8,
@@ -110,7 +111,7 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | F7 | Chronicle: the claim in both orders behind the port (`JobClaims`, a port beside `SessionArchive`, with the guarantees of both orders; `claimInLane` without its default); eligibility and order as one pure rule (`ClaimRule`: a plan per claim; `ClaimOrder` renders its steps from it; the statement trace of claims in both orders identical before and after); the in-memory archive claims by it in both orders (lanes, since when a job waits and its class, the owners' indexing choices, parking); Activity's claim-order reads in memory (`MemoryActivity`); the claim-order suites and the rows F3b left PostgreSQL-only on both stores (the fast suites: 56 suites and 616 cases on the integration branch, 67 and 717 with the slice). Not converted: `AnnotationContinuationContract` under the waiting order in memory (Q263) | `agent/chronicle-claim-order-memory` | on `agent/storage-ports` (merged at `6a18f576`), not on `main` |
 | F9 | Chronicle: the publication's guarantees on `SessionArchive`; its decisions between statements shared by both stores (`PublicationRules`; the statement trace of ten publications identical before and after); the in-memory archive stages, resumes and switches (`MemoryPublications`: incremental parent, lineage membership, reuse across runs, the resume hint); `PublicationContract` (15 cases), `WindowReuseContract` (6) and three more cases of `AnnotationContinuationContract` on both stores; `agent/storage-ports` (`329f67dc`: S2-P, F11, F2) merged into the branch | `agent/chronicle-publication-memory` | on `agent/storage-ports` (merged at `eaabe5d2`), not on `main` |
 | F2 | Chronicle: the session reads behind `SessionReads` (`session`, `readSession`, `messages`, `pageChunks`, `locateMessage`, `statuses`, with `PassageReader`, `MessageSearchReader` and `ContextReader` gathered under it); `Application` takes it, and keeps `PostgresArchive` for `GetRaw` alone, `Database` and `Auth`; the reads in the in-memory archive (`MemorySessionReads`); `SessionReadsContract` and `SessionReadsBoundaryContract` on both stores (34 cases a store: 14 whole from the PostgreSQL-only suites, the reads of 8 more beside their originals, 12 for the port's guarantees; one more on PostgreSQL alone, for a read across a switch of an owner's indexing) | `agent/chronicle-session-reads` | on `agent/storage-ports` (merged at `4966fb71`), not on `main` |
-| F4 (running since 2026-12-01 12:30 UTC, `agent/chronicle-epochs-lifecycle`), F5, F6, F8, F10 | Chronicle: epochs, maintenance and lifecycle (after F2); accounts and owner mutations (after F2, F4); uploads and raw (after F2, F5); search in memory (after F2, F11); the boundary enforced by the build (last). From F9 for F4: the sweep of staged generations no run continues, a purge that removes a source's jobs, checkpoints, references and staged generations, the retirement queues, the owner's indexing choice in a publication; for F8: search entries per piece and tag counts in memory | | not started |
+| F4 (running since 2026-12-01 12:20 UTC, `agent/chronicle-epochs-lifecycle`), F8 (running since 13:00 UTC, `agent/chronicle-search-memory`; under Q254 a contract asserts only what the port fixes, PostgreSQL's ranking stays in PostgreSQL-only cases), F5, F6, F10 | Chronicle: epochs, maintenance and lifecycle (after F2); accounts and owner mutations (after F2, F4); uploads and raw (after F2, F5); search in memory (after F2, F11); the boundary enforced by the build (last). From F9 for F4: the sweep of staged generations no run continues, a purge that removes a source's jobs, checkpoints, references and staged generations, the retirement queues, the owner's indexing choice in a publication; for F8: search entries per piece and tag counts in memory | | not started |
 | H1 | Chronicle product correction (Q257, option A; Q258): `claimHead` asks for the owner's next candidate when the fenced UPDATE changes no row | `agent/claim-head-next-candidate` | on `main` (`ff5e5fac`), 2026-11-30 |
 | H2 | Blabber test correction for `EmberSuite` (Q259: setup in process, last wait `count == 0`, the fixture owns its HTTP client) | `agent/ember-suite-own-connection` | on `main` (`ff5e5fac`), 2026-11-30 |
 | G1 | `shared/service-auth`: the in-memory storage implementations in main code; Haystack and Blabber without a test-to-test dependency; ports and PostgreSQL building blocks named in its README | `agent/service-auth-memory-main` | on `main` (`ff5e5fac`), 2026-11-30 |
@@ -163,6 +164,36 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 - Accepted with the design (Q261): units that write run one at a time per process, roughly 10 to 25 per second
   per service with `fsync`; a semantic search under a filter is an exact scan of the vectors.
 - Not verified: power loss; a replicated cluster; Chronicle-sized data.
+- **Survey for S2-H2b and S2-H3** (2026-12-01, read-only; the full report is the result of subagent
+  `6abb25de-daf9-443a-a6cd-732dbaa10cac`, readable with `read_agent` in the session that ran it). Read: Haystack's
+  `CONFIG.json` is rendered by `nix/nixos/haystack.nix` (`serverConfig`, credentials by `LoadCredential`,
+  `haystack-setup` runs `check-config` and `migrate` after the database's readiness unit) and by
+  `nix/hm/agentic-services-server.nix` with its `-options` and `-assertions` files; the `database.*` options come
+  from `nix/lib/service-database-options.nix` (five call sites: Haystack, Manure and Blabber in both module
+  families; Chronicle has its own). PostgreSQL is provisioned by `ponygirls.servicePostgres` (`nix/postgres/`:
+  options, policy, `provider.py`; one shared cluster, a database and role per key, a readiness unit per key).
+  The native image is built by `nix/pkg/services/native.nix` (the ClickHouse modules are on its class path
+  already; no missing flag is known; no image was ever built or run with that path); `haystack-native` runs the
+  Node suite `haystack/server/tests-current` (7 files, 42 cases) against the native executable on an owned
+  PostgreSQL. Proposed edits: (a) `nix/lib/service-clickhouse-options.nix` and a `storage` enum, used by both
+  module families, the PostgreSQL backup units only when PostgreSQL is selected, a check that gives both
+  renderings to the native `check-config`; (b) `nix/clickhouse/{options,policy,provider.py,README}` with
+  `nix/hm/service-clickhouse.nix` and `nix/nixos/service-clickhouse.nix`, a version assertion, a restricted user
+  per key; (c) a check `haystack-clickhouse-native`: the same Node suite with a ClickHouse lane in
+  `tests-current/fixture.mjs` on the owned ClickHouse. Unknown until tried: the native HTTP client against
+  ClickHouse; HTTPS with the default trust store in a static image; the grants of a restricted user (the suites
+  run as `default`); the server under a written configuration; the heap of the native server.
+- **Survey for S2-M** (2026-12-01, read-only; subagent `190ff96d-4972-4275-b224-be51e1bd9ee0`). Read: what each
+  store holds per table and kind; items, revisions and the ledger are primary, links, words, tags and the whole
+  index are derived; sessions and tokens are found by digests and stay valid when their rows are copied; TOTP
+  secrets open with the same key file; cursors are stateless and not store-bound; the ports cannot read the
+  ledger, identities, account rows or publications, and `commit` cannot restore a refusal or a revision's
+  request id. Recommended: an offline copy through restore operations owned by the storage code
+  (`ClickHouseItemRepository.restore`, `restoreWrites`; a ledger export in the PostgreSQL storage; an opaque
+  account snapshot in the account library; a preference restore), the index rebuilt by `initializeProjection`
+  and the worker, a marker that makes servers refuse a half-filled target, verification by counts, digests and
+  an HTTP comparison; as a command of the server's one binary. The only size on record (an untracked rehearsal
+  of 2026-11-18): 250 items, 359 revisions, 206 recorded writes. Asked of the owner: Q269.
 
 ## Log
 
@@ -610,6 +641,11 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 - Q266 (option 1): change the shared account port now, for all three stores: the password is verified outside
   the unit of work, a compare-and-set inside; its own reviewed slice with the account contracts and a statement
   trace showing what changes on PostgreSQL; Haystack on ClickHouse is built on the corrected port. Slice S2-AP.
+- Pending: Q269 (Haystack's migration tool: offline with everything primary carried and the index rebuilt, as
+  recommended, or without sessions and tokens, with copied vectors, or online). Work goes on with the
+  recommended design; the tool waits for S2-AP and S2-H2a in any case.
+- Pending: Q270 (should the repository provision ClickHouse as it provisions PostgreSQL: a managed provider for
+  NixOS and Home Manager and an OCI image, the provider only, or options only). S2-H3 waits for it.
 - Owner instruction: ClickHouse runs in Docker for development; `distage-framework-docker` may manage it.
 
 ## Open points
