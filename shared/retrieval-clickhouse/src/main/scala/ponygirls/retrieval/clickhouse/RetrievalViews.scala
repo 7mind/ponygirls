@@ -28,6 +28,17 @@ private[clickhouse] object Singles {
     }
 }
 
+/** A projection as `put` finds it once it passed `put`'s checks and before anything is written: the key of the
+  * source's rows, the keys of its owners, the profile it targets and the name of its chunks; the row the index holds
+  * (`old`); whether the projection starts a new head (`changed`); and that row with the projection's scope and owners
+  * in place of its own (`projected`), a row without a head where the index holds none. */
+private[clickhouse] final case class Projecting(source: SourceProjection, key: String, owners: Vector[String], target: String, digest: String, old: Option[SourceRow],
+  changed: Boolean, projected: SourceRow) {
+  /** The projection keeps the head and every value of its row. A head that is kept and parked is still written when
+    * its owners have come to allow indexing. */
+  def kept: Boolean = !changed && old.contains(projected)
+}
+
 /** The calls of the index that write nothing, over a view of the engine that reads: one state for all of them, the
   * state at the head the view's unit opened at. */
 private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadView) extends RetrievalReads {
@@ -54,6 +65,26 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     }
     found.result()
   }
+  /** The rows of `kind` under `keys`, keys of sources of this namespace, in the unit's state: read by ranges of keys
+    * with a limit, never one by one. A read asks for the rows from the first key that is not answered yet on, in key
+    * order, as many as keys are not answered and [[RetrievalViews.RowsPerRead]] at the most. It answers every key up
+    * to the last row it returned, and every key when it returned fewer rows than it asked for. So keys that no other
+    * row of the namespace lies between are answered by one read for each [[RetrievalViews.RowsPerRead]] of them, and
+    * a key that other rows separate from the key before it costs one read more at the most. */
+  protected def held(kind: String, keys: Iterable[String]): Map[String, ponygirls.clickhouse.Row] = {
+    val wanted = keys.toVector.distinct.sorted
+    val read = Map.newBuilder[String, ponygirls.clickhouse.Row]
+    var next = 0
+    while (next < wanted.size) {
+      val asked = math.min(wanted.size - next, RetrievalViews.RowsPerRead)
+      val rows = view.range(KeyRange(kind, statements.prefix, Some(statements.before(wanted(next))), asked, reverse = false))
+      rows.foreach(row => read += row.key -> row)
+      // No row lies between the read's beginning and the first key asked for, so the last row is at or beyond it.
+      next = if (rows.size < asked) wanted.size else wanted.indexWhere(_ > rows.last.key, next) match { case -1 => wanted.size; case beyond => beyond }
+    }
+    val found = read.result()
+    wanted.iterator.flatMap(key => found.get(key).map(key -> _)).toMap
+  }
   protected def acceptedPrefix(key: String): String = key + "/"
   protected def acceptedKey(key: String, job: String, stage: String): String = s"$key/$job/$stage"
   /** What the job's `accept` calls added, by this claim or an earlier one. */
@@ -70,6 +101,19 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       Option.when(if (rows.defaultEnabled) state.refusing == 0L else state.allowing == owners.size.toLong)(state.epoch)
   }
   protected def allowed(owners: Vector[String]): Boolean = preference(owners).nonEmpty
+  /** [[allowed]] of each of `sets` (the owners' keys of a source each), for many sources at once: one statement for
+    * [[RetrievalViews.OwnersPerStatement]] owners, and none where no set has an owner. */
+  protected def allowing(sets: Iterable[Vector[String]]): Vector[String] => Boolean = index.preferences match {
+    case None => _ => true
+    case Some(rows) =>
+      val owners = sets.iterator.flatten.toVector.distinct.sorted
+      val (refusing, alone) = owners.grouped(RetrievalViews.OwnersPerStatement).foldLeft((Set.empty[String], Set.empty[String])) { case ((refuse, allow), group) =>
+        val (query, decode) = statements.preferenceChoices(rows, group)
+        val (refused, allowed) = statements.answer(view.select(query)(decode))
+        (refuse ++ refused, allow ++ allowed)
+      }
+      set => set.nonEmpty && (if (rows.defaultEnabled) !set.exists(refusing) else set.forall(alone))
+  }
   protected def ownerKeys(owners: Set[String]): Vector[String] = index.preferences.fold(Vector.empty[String]) { rows =>
     val keys = owners.toVector.map(rows.key).distinct.sorted
     keys.foreach(key => require(key.matches(Names.Plain), "an owner's key in the preference rows is made of A-Z a-z 0-9 _ -"))
@@ -101,6 +145,50 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   protected def vectorTable: StagedTable = index.vectors.getOrElse(throw new IllegalStateException("retrieval invariant: vectors without a profile"))
 
   def requireCurrent(claim: WorkClaim): Unit = { claimed(claim); () }
+
+  /** The checks of `put`, in `put`'s order, against the row `held` gives for the key of the source: `put`'s refusals
+    * (`invalid`, `conflict`) are raised here, and nothing is written. */
+  protected def projecting(source: SourceProjection, held: String => Option[SourceRow]): Projecting = {
+    RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size <= RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size == source.chunks.size, "invalid", "invalid source projection")
+    RetrievalChecks(source.attributes.map(_.key).distinct.size == source.attributes.size, "invalid", "duplicate projection attribute")
+    val expires = source.expiresAt.fold("")(Moment.code)
+    val owners = if (controls) source.owners else Set.empty[String]
+    (List(source.id, source.version) ++ owners).foreach(encodable)
+    val keys = ownerKeys(owners)
+    val target = index.profile.fold("")(_.id)
+    val key = keyOf(source.id)
+    val digest = ChunkRows.digest(source.chunks)
+    val old = held(key)
+    old.foreach { row =>
+      RetrievalChecks(row.version != source.version || row.digest == digest, "conflict", "source version reused with different retrieval content")
+      RetrievalChecks(!controls || row.version != source.version || row.owners.isEmpty || row.owners == keys, "conflict", "source version reused with different indexing owners")
+    }
+    val changed = old.forall(row => row.version != source.version || row.target != target || row.generation.isEmpty)
+    (source.attributes.map(_.value.value) ++ source.audience).foreach(encodable)
+    if (changed) source.chunks.foreach(chunk => (List(chunk.id, chunk.text, chunk.provenance.field) ++ chunk.provenance.pointer).foreach(encodable))
+    val terms = (source.audience.toVector.map(SourceRow.principal) ++ source.attributes.map(attribute => SourceRow.attribute(attribute.key.value, attribute.value.value))).distinct.sorted
+    val projected = old.getOrElse(SourceRow(source.version, digest, target, 0L, "", eligible = true, archived = false, "", Vector.empty, parked = false, Vector.empty, None, None))
+      .copy(eligible = source.eligible, archived = source.archived, expires = expires, owners = keys, terms = terms)
+    Projecting(source, key, keys, target, digest, old, changed, projected)
+  }
+
+  /** The sources' rows by ranges of keys ([[held]]) and `put`'s own checks over them ([[projecting]]); then, for the
+    * sources that have a row, their publications by ranges of keys. The owners' preferences are read only where a
+    * head that is kept is parked, in one statement for all of them. */
+  def outstanding(sources: Seq[SourceProjection]): Outstanding = {
+    RetrievalChecks(sources.map(_.id).distinct.size == sources.size, "invalid", "a source is asked for once")
+    val keys = sources.map(source => keyOf(source.id))
+    val rows = held(Names.Source, keys)
+    val asked = sources.map(source => try Some(projecting(source, key => rows.get(key).map(SourceRow.of))) catch { case _: RetrievalError => None })
+    // The next projection of a parked head's version indexes it once every owner allows.
+    val allows = allowing(asked.flatten.filter(one => one.kept && one.projected.parked).map(_.owners))
+    val projection = sources.zip(asked).collect { case (source, found) if !found.exists(one => one.kept && !(one.projected.parked && allows(one.owners))) => source.id }
+    val attribution = if (!controls) Nil else {
+      val published = held(Names.Publication, keys.filter(rows.contains))
+      sources.zip(keys).collect { case (source, key) if published.get(key).exists(PublicationRow.of(_).owners.isEmpty) => source.id }
+    }
+    Outstanding(projection.toSet, attribution.toSet)
+  }
 
   def accepted(claim: WorkClaim, firstOrdinal: Int, count: Int): Option[List[List[Double]]] = {
     val (key, _, taken) = claimed(claim)
@@ -198,6 +286,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
 private[clickhouse] object RetrievalViews {
   /** Rows of one read of a range of `control`. */
   val RowsPerRead = 1000
+  /** Owners whose preferences one statement is asked for: their keys travel in the request line, 64 characters each. */
+  val OwnersPerStatement = 1000
   /** Rows of one read of a stage, and of one `INSERT` under one: chunks of any size up to the engine's answer bound. */
   val ChunksPerStatement = 500
   /** The text one staged `INSERT` of chunks carries at the most, in UTF-16 units, unless one chunk alone has more. */
@@ -268,34 +358,35 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   }
   private def deleteAccepted(key: String): Unit = rows(Names.Accepted, acceptedPrefix(key)).foreach(row => view.delete(Names.Accepted, row.key))
 
-  def put(source: SourceProjection): Unit = {
-    RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size <= RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size == source.chunks.size, "invalid", "invalid source projection")
-    RetrievalChecks(source.attributes.map(_.key).distinct.size == source.attributes.size, "invalid", "duplicate projection attribute")
-    val expires = source.expiresAt.fold("")(Moment.code)
-    val owners = if (controls) source.owners else Set.empty[String]
-    (List(source.id, source.version) ++ owners).foreach(encodable)
-    val keys = ownerKeys(owners)
-    val target = index.profile.fold("")(_.id)
-    val key = keyOf(source.id)
-    val digest = ChunkRows.digest(source.chunks)
-    val old = this.source(key)
-    old.foreach { held =>
-      RetrievalChecks(held.version != source.version || held.digest == digest, "conflict", "source version reused with different retrieval content")
-      RetrievalChecks(!controls || held.version != source.version || held.owners.isEmpty || held.owners == keys, "conflict", "source version reused with different indexing owners")
+  def put(source: SourceProjection): Unit = write(projecting(source, this.source), allowed, job)
+
+  /** `put` of each, with what the projections read of the store read together: the sources' rows by ranges of keys
+    * ([[held]]), then, for the new heads, the owners' preferences in one statement and the jobs they replace by ranges
+    * of keys. Each new head still stages its chunks in a statement of its own, and reads the rows of its earlier
+    * job's accepted vectors where the index has a profile. A source given twice is projected the second time over
+    * what the first left: such a call is made source by source. */
+  def putAll(sources: Seq[SourceProjection]): Unit =
+    if (sources.size < 2 || sources.map(_.id).distinct.size != sources.size) sources.foreach(put)
+    else {
+      val rows = held(Names.Source, sources.map(source => keyOf(source.id)))
+      val asked = sources.map(projecting(_, key => rows.get(key).map(SourceRow.of)))
+      val allows = allowing(asked.filter(one => one.changed || one.projected.parked).map(_.owners))
+      // Without a profile a new head supersedes the unfinished job of any earlier head; with one it replaces the job of the head before it.
+      val jobs = held(Names.Job, asked.filter(one => one.changed && (index.profile.isEmpty || one.old.nonEmpty)).map(_.key))
+      asked.foreach(write(_, allows, key => jobs.get(key).map(JobRow.of)))
     }
-    val changed = old.forall(held => held.version != source.version || held.target != target || held.generation.isEmpty)
-    (source.attributes.map(_.value.value) ++ source.audience).foreach(encodable)
-    if (changed) source.chunks.foreach(chunk => (List(chunk.id, chunk.text, chunk.provenance.field) ++ chunk.provenance.pointer).foreach(encodable))
-    val terms = (source.audience.toVector.map(SourceRow.principal) ++ source.attributes.map(attribute => SourceRow.attribute(attribute.key.value, attribute.value.value))).distinct.sorted
-    val projected = old.getOrElse(SourceRow(source.version, digest, target, 0L, "", eligible = true, archived = false, "", Vector.empty, parked = false, Vector.empty, None, None))
-      .copy(eligible = source.eligible, archived = source.archived, expires = expires, owners = keys, terms = terms)
-    if (changed) {
+
+  /** What `put` writes for a projection that passed its checks. `allowed`: whether the owners under these keys each
+    * allow indexing; `job`: the job under a source's key. */
+  private def write(asked: Projecting, allowed: Vector[String] => Boolean, job: String => Option[JobRow]): Unit = {
+    val (source, key, projected, old) = (asked.source, asked.key, asked.projected, asked.old)
+    if (asked.changed) {
       // A head whose owners do not all allow indexing is parked: its chunks go where no index holds them, and what was
       // indexed before stays beside it.
-      val parked = !allowed(keys)
+      val parked = !allowed(asked.owners)
       val rows = source.chunks.toVector.zipWithIndex.map((chunk, ordinal) => StagedRow(ordinal.toLong, ChunkRows.values(chunk).map(StagedValue.Text(_))))
       val staged = stage(if (parked) Names.Parked else Names.Chunks, statements.source(key), rows, chunkRuns)
-      val head = projected.copy(version = source.version, digest = digest, target = target, epoch = projected.epoch + 1, generation = newId(), parked = parked, input = staged,
+      val head = projected.copy(version = source.version, digest = asked.digest, target = asked.target, epoch = projected.epoch + 1, generation = newId(), parked = parked, input = staged,
         indexed = if (parked) projected.indexed else staged)
       view.put(head.row(key))
       index.profile match {
@@ -306,7 +397,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
         case None => job(key).filter(_.state != JobState.Complete).foreach(unfinished => view.put(unfinished.copy(state = JobState.Superseded, fence = unfinished.fence + 1).row(key)))
       }
     } else {
-      val settled = if (projected.parked && allowed(keys)) materialized(key, projected) else projected
+      val settled = if (projected.parked && allowed(asked.owners)) materialized(key, projected) else projected
       if (!old.contains(settled)) view.put(settled.row(key))
     }
   }
