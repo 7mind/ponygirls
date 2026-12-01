@@ -122,12 +122,14 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock) 
   /** The declared user `login` selects, when `derived` holds that `password` is the password of that user's hash.
     * Nothing is derived here, and the unit ends `DerivationRequired`, before any lock and any write, when the sign-in
     * lacks its derivation. The material is named here, from `users` as the unit of work has them. A login that
-    * selects a user is judged against that user's hash, by a result made against exactly it; a sign-in that holds none
-    * and was verified against the dummy hash (the login selected nobody then) is `unauthorized` without a second
-    * derivation, and one verified against another hash only (the hash was replaced) is verified again. A login that
-    * selects nobody is `unauthorized` whatever the password: the check the sign-in already made stands for it, and one
-    * that made none is verified against the dummy hash (`Derived.signInAttempted`, `signInDiscarded`). So a declared
-    * sign-in costs one derivation whether or not the user its login selects came or went between its units. */
+    * selects a user is judged against that user's hash, by a result made against exactly it under the refusal of the
+    * password that `derived` finds now; a sign-in that holds none and was verified against the dummy hash (the login
+    * selected nobody then), or against that hash under the other refusal (its password ceased or came to be one the
+    * service refuses since), is `unauthorized` without a second derivation, and one verified against another hash only
+    * (the hash was replaced) is verified again. A login that selects nobody is `unauthorized` whatever the password:
+    * the check the sign-in already made stands for it, and one that made none is verified against the dummy hash
+    * (`Derived.signInAttempted`, `signInDiscarded`). So a declared sign-in costs one derivation whether or not the user
+    * its login selects came or went, or the refusal of its password changed, between its units. */
   private def verifiedLogin(users: Vector[AccountUser], login: String, password: String, derived: Derived): AccountUser = {
     check(login.nonEmpty && login.length <= 128 && password.nonEmpty && password.length <= 1024, "invalid")
     val all = directory(users)

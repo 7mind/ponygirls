@@ -22,10 +22,10 @@ import java.util.UUID
   * its password, the dummy hash) and ask `derived`; an operation that lacks the derivation ends `DerivationRequired`,
   * which the caller lets end its unit of work (`PasswordDerivations` makes the derivation and runs the operation in a
   * new unit). A yes or no is used only for exactly the material it was made against. A sign-in costs one derivation
-  * whatever lock starts or ends between its two units (`Derived`: `discarded`, `attempted`); a second one remains for
-  * a hash that was replaced, and for a password that became or ceased to be one the service refuses. Every other
-  * decision is taken here, on the rows of the unit that is not ended so: the lock schedules and their counters, the
-  * status, the code and its step, the sessions.
+  * whatever lock starts or ends between its two units, and whether or not its password ceases or comes to be one the
+  * service refuses between them (`Derived`: `discarded`, `attempted`); the core asks for a second one only when the
+  * hash was replaced. Every other decision is taken here, on the rows of the unit that is not ended so: the lock
+  * schedules and their counters, the status, the code and its step, the sessions.
   */
 final class ImperativeAccounts private[auth] (repository: ImperativeUserRepository, settings: Option[ImperativeSettings],
   declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock) {
@@ -188,8 +188,9 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     val name = fold(loginName)
     /** The answer of a name without an account, and of every attempt refused whatever its password: one derivation
       * whose result is discarded. The check this attempt already made stands for it, whatever it was made against (the
-      * account's hash, when its lock started or the account ceased to stand after the check); an attempt that made
-      * none is verified against the dummy hash (`Derived.discarded`). */
+      * account's hash, when its lock started or the account ceased to stand after the check) and whether or not the
+      * service refused the password then as it does now; an attempt that made none is verified against the dummy hash
+      * (`Derived.discarded`). */
     def unknown: Rejected = {
       derived.discarded(password)
       refuse(Unauthorized)
@@ -204,10 +205,12 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
         case Some(row) if LockSchedule.Password.retryAfter(row.passwordFailures, at).nonEmpty =>
           totp.fold[AccountOutcome[SignedIn]](unknown)(code => lockedLogin(active, row, password, code, previous, at))
         case Some(row) => derived.attempted(password, row.passwordHash) match {
-          // Verified as an attempt to be refused, against the dummy hash, and no lock holds now (the lock ended, or
-          // the account came to stand, after the check): it is refused as the locked attempt it was, no factor judged,
-          // nothing counted, and it writes what that attempt would have written, the row unchanged with a code and
-          // nothing without one.
+          // No check the attempt made answers, and none is made (rule 2 of `Derived`). It was verified against the
+          // dummy hash, as an attempt to be refused, and no lock holds now (the lock ended, or the account came to
+          // stand, after the check); or against this hash under the other refusal (its password ceased or came to be
+          // one the service refuses after the check). It is refused as it was verified, no factor judged, nothing
+          // counted, and it writes what an attempt writes that is decided in the lock without being judged: the row
+          // unchanged with a code and nothing without one.
           case None =>
             totp.foreach(_ => store(row, at))
             refuse(Unauthorized)
@@ -229,13 +232,15 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   }
 
   /** A sign-in with a code while the row's password lock holds: exactly one derivation and exactly one write of the
-    * row, whatever the factors, the code counter or the vault, and whatever lock started or ended since the attempt was
-    * verified, so that none of them shows in the attempt's cost. Neither factor is judged while the code counter is
-    * locked or the secret cannot be opened: the result is discarded (the check the attempt already made stands for it,
-    * the dummy hash for an attempt that made none) and the row is written unchanged. Neither is judged for an attempt
-    * that was verified as one to be refused, against the dummy hash, and now finds the code counter free and the
-    * secret open (`Derived.attempted`): the row is written unchanged, nothing is counted, no step is spent. Every
-    * refusal is `Unauthorized`, the unknown account's answer too. The derivation is asked for before anything is
+    * row, whatever the factors, the code counter or the vault, whatever lock started or ended since the attempt was
+    * verified and whether or not the service refuses its password as it did then, so that none of them shows in the
+    * attempt's cost. Neither factor is judged while the code counter is locked or the secret cannot be opened: the
+    * result is discarded (the check the attempt already made stands for it, the dummy hash for an attempt that made
+    * none) and the row is written unchanged. Neither is judged for an attempt that finds the code counter free and the
+    * secret open and holds no check that answers (`Derived.attempted`): one that was verified against the dummy hash,
+    * as an attempt to be refused, or against the row's hash under the other refusal, its password having ceased or
+    * come to be one the service refuses since. The row is written unchanged, nothing is counted, no step is spent.
+    * Every refusal is `Unauthorized`, the unknown account's answer too. The derivation is asked for before anything is
     * written, so the unit that ends for want of it writes nothing, whatever the factors. The opened secret is zeroed
     * on every path.
     */
