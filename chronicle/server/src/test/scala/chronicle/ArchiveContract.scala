@@ -418,16 +418,19 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   val knownProfiles: Set[String] = catalog.knownProfiles
   private def target(owner: String): OwnerTarget = targets.getOrElseUpdate(owner,OwnerTarget(catalog.preferred.profile,0))
   users.keys.foreach(target)
-  /** The registered embedding spaces and profiles (`ch_embedding_spaces`, `ch_index_profiles`): immutable once written. */
-  private val spaces=mutable.Map.empty[String,io.circe.Json]
-  private val profiles=mutable.Map.empty[String,(String,IndexPolicy,io.circe.Json)]
-  /** IndexProfiles.register: written when absent; one that is there must be the same. */
-  private def register(profile: IndexProfile): Unit = {
-    Check(spaces.getOrElseUpdate(profile.embedding.id,profile.embedding.json)==profile.embedding.json,"config","immutable embedding space descriptor mismatch")
+  /** The registered embedding spaces and profiles (`ch_embedding_spaces`, `ch_index_profiles`): immutable once written.
+    * Nothing reads the registry but a registration, and no declaration that a suite can build describes a registered
+    * profile otherwise (a profile's name is the hash of its description): the refusal below has no case. */
+  private type Registry=(Map[String,io.circe.Json],Map[String,(String,IndexPolicy,io.circe.Json)])
+  /** IndexProfiles.register over a registry: the profile written when absent; one that is there must be the same. */
+  private def registered(known: Registry,profile: IndexProfile): Registry = {
+    val (spaces,profiles)=known
+    Check(spaces.getOrElse(profile.embedding.id,profile.embedding.json)==profile.embedding.json,"config","immutable embedding space descriptor mismatch")
     val described=(profile.embedding.id,profile.policy,profile.descriptor)
-    Check(profiles.getOrElseUpdate(profile.profile,described)==described,"config","immutable index profile descriptor mismatch")
+    Check(profiles.getOrElse(profile.profile,described)==described,"config","immutable index profile descriptor mismatch")
+    (spaces.updated(profile.embedding.id,profile.embedding.json),profiles.updated(profile.profile,described))
   }
-  catalog.profiles.foreach(register)
+  private var registry: Registry = catalog.profiles.foldLeft((Map.empty,Map.empty): Registry)(registered)
   def retainTarget(owner: String,profile: String): Unit = synchronized {
     Check.text(profile,256)
     targets(owner)=OwnerTarget(profile,if(sources.values.exists(_.owner==owner)) target(owner).epoch+1 else 0)
@@ -719,8 +722,9 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
       annotationEpochs.getOrElse(j.claim.jobId,0L)>0
   def start(declaration: ArchiveDeclaration,report: String => Unit): Unit = {
     val line=synchronized {
-      // One atomic phase: a refusal at any point of it leaves the archive as it was.
-      val before=(jobs.toList.map((id,job) => id -> job.copy()),waiting.toMap,partials.toMap,activeChains.toMap,spaces.toMap,profiles.toMap,users.toList,targets.toMap,securityEpoch)
+      // One atomic phase: a refusal at any point of it leaves the archive as it was. What the phase changes before its
+      // last point of refusal (the tokens' reading) is put back; the registry and the targets are written after it.
+      val before=(jobs.toList.map((id,job) => id -> job.copy()),waiting.toMap,partials.toMap,activeChains.toMap,users.toList,securityEpoch)
       try {
         // 001.sql: the unfinished jobs of older revisions end superseded, whatever their lease; the stage of a last failure stays.
         jobs.values.filter(j => unfinished(j) && j.claim.revision<headRevision(j.claim)).foreach { j =>
@@ -733,7 +737,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         // AnnotationPartials.supersededAtStart.
         val superseded=jobs.values.filter(j => j.state==JobState.Failed && j.error.contains(Jobs.supersededRevision)).map(_.claim.jobId).toSet
         partials.filterInPlace((slot,_) => !superseded(slot._1)); activeChains.filterInPlace((slot,_) => !superseded(slot._1))
-        declaration.profiles.profiles.foreach(register)
+        // The declaration's profiles, checked against the registry here and registered when the phase ends.
+        val registering=declaration.profiles.profiles.foldLeft(registry)(registered)
         // The users: all disabled, then the declared ones written; a row that a write changes advances the security
         // epoch, at either of the two writes (a new row does not: it is no change of a user). A login is unique among
         // the users (`ch_users.login`): the store refuses a second one.
@@ -748,12 +753,16 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         declaration.accountsEnabled
         // The tokens are read (a declaration that cannot be read refuses the start here) and not kept.
         declaration.tokens
+        // Nothing refuses the phase from here on.
+        registry=registering
         users.keys.foreach(owner => targets.getOrElseUpdate(owner,OwnerTarget(declaration.profiles.preferred.profile,0)))
         ArchiveLifecycle.startFillLine(filled.size)
       } catch { case refused: Throwable =>
         before._1.foreach { (id,was) => val job=jobs(id); job.claim=was.claim; job.state=was.state; job.until=was.until; job.error=was.error }
-        waiting.clear(); waiting++=before._2; partials.clear(); partials++=before._3; activeChains.clear(); activeChains++=before._4
-        spaces.clear(); spaces++=before._5; profiles.clear(); profiles++=before._6; users.clear(); users++=before._7; targets.clear(); targets++=before._8; securityEpoch=before._9
+        waiting.clear(); waiting++=before._2
+        partials.clear(); partials++=before._3; activeChains.clear(); activeChains++=before._4
+        users.clear(); users++=before._5
+        securityEpoch=before._6
         throw refused
       }
     }
