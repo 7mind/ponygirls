@@ -4,7 +4,7 @@ The engine of `docs/drafts/20261130-1730-clickhouse-storage-design.md` (called "
 numbers are given in brackets): units of work over one database of one self-hosted, non-replicated ClickHouse server,
 committed by one block into a `control` table under a deduplication token. It is the building block of the ClickHouse
 storage adapters (owner decision Q261). It contains no service adapter, no storage port and no service code. Haystack's
-ClickHouse storage (`haystack.storage.clickhouse`) is built on it; no service is wired to it yet.
+ClickHouse storage (`haystack.storage.clickhouse`) is built on it, and Haystack's server selects it by configuration.
 
 ```scala
 import ponygirls.clickhouse.*
@@ -25,6 +25,8 @@ view.put(Row(kind, key, body, Columns(s1, s2, n1, n2, t1, a1, a2))); view.delete
 view.relyOnLease(until); view.record(stage): String; view.staging.open(table, namespace, source): Stage
 stage.insert(rows: Seq[StagedRow]); stage.rows; stage.id
 StagedTable(name, columns: List[StagedColumn])                     // Text, SearchableText, Vector(dimension)
+ClickHouseWait.await(endpoint, bound, report: String => Unit): Unit // a start's bounded wait for the server
+ClickHouseStart.known: StartFailure.Known                          // the module's failures for a start's line
 ```
 
 `work` is synchronous, as in the storage ports. It runs once on a thread of the engine, must end, and must not use its
@@ -79,8 +81,8 @@ The callers of the storage ports decide on a failure's class (`StorageFailure.cl
 code its store gives (`RetrievalStore.failureCode`, `StartFailure`); they never read what a backend reported. So:
 
 - The four `StorageFailure`s pass through an adapter as they are. The shared indexing worker makes a unit again at once,
-  within the attempt, after `conflict-with-writer` and after nothing else; Haystack answers every failure of the store
-  `503 unavailable`, whatever its class.
+  within the attempt, after `conflict-with-writer` and after nothing else; Haystack answers `unit-too-long` and
+  `unit-too-large` `413 too-large` and every other failure of the store `503 unavailable`.
 - `lease-ended` is no failure of the store: the adapter raises its port's refusal for it (the retrieval port's
   `stale-claim`).
 - `store-unavailable` becomes the port's class for a store that may take the unit later, where the port has one
@@ -92,6 +94,33 @@ code its store gives (`RetrievalStore.failureCode`, `StartFailure`); they never 
 - A port's `failureCode`, and a service's `StartFailure.Known`, name `ClickHouseFailure.code` and `RuntimeFailure.code`
   beside the classes' codes, as `PostgresRetrieval.units` names its own kinds. Without that the engine's own failures
   are logged as `internal`.
+
+## A start's wait for the server
+
+`ClickHouseWait.await(endpoint, bound, report)` is for a service on this engine what `DatabaseWait.await` is for one
+on PostgreSQL (restart-robustness spec §3): before its first use of the store a start asks `SELECT 1` in the
+endpoint's database, as the endpoint's user, with the settings of every statement of the engine, until the server
+answers with the row or `bound` has passed. One monotonic deadline bounds every attempt and pause; an attempt waits
+5 s at the most and never beyond the deadline; the pause is 1 s; the default bound 120 s and the range one second to
+one hour are `DatabaseWait`'s. It creates and reads nothing.
+
+| The attempt met | Code | The wait |
+|---|---|---|
+| the server's row | | ends; after a wait `report` gets `database-wait ready seconds=<n>` |
+| no complete answer (refused while the server starts, reset when it is killed, the attempt's time) | `clickhouse-unreachable` | goes on; `report` gets `database-wait code=<code>` for the first such attempt |
+| a 200 that does not name the statement's query id, or holds something else than the row | `clickhouse-unreadable` | goes on |
+| 502, 503, 504 | `clickhouse-<exception code>` if the answer names one, else `clickhouse-http-<status>` | goes on |
+| any other answer: 516 a user the server does not know, 194 a wrong password, 81 no such database, 115 a setting the server's version does not know (all observed on 26.10.4.207) | the same two names | ends at once: `ClickHouseWaitFailure(code, timedOut = false)` |
+| the password file cannot be read | `credential-file` | ends at once: the runtime's `RuntimeFailure` |
+
+At the bound it throws `ClickHouseWaitFailure(<the last code>, timedOut = true)`. `ClickHouseStart.known` gives a
+service's `StartFailure.classify` the code and the fixed text of that failure (`database-wait-timeout`,
+`database-unavailable`: PostgreSQL's two texts) and the codes of `ClickHouseFailure`, so that a start line reads
+`<service> failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure
+message="database-wait-timeout"`. A server-side error of another status that would pass by itself (too many
+simultaneous queries under 500, say) ends the wait and the start, as an SQLSTATE outside its list does for
+PostgreSQL; the supervisor starts the service again. `ClickHouseWaitSuite` holds the table against scripted answers
+and a clock the wait moves, and the first, second and fifth row against the owned server.
 
 ## An adapter's own statement
 
