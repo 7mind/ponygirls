@@ -17,9 +17,8 @@ import scala.concurrent.duration.*
 abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
   private final class Failing(val world: World, val store: FailingChatStore)
   private def check(name: String, limits: Limits = Fixtures.limits)(body: Failing => IO[Unit]): Unit = test(s"$name [${adapter.label}]") {
-    run(adapter.store.use { plain =>
-      val failing = new FailingChatStore(plain)
-      World.create(failing, limits).flatMap(world => body(new Failing(world, failing)))
+    run(adapter.around(new FailingChatStore(_)).use { (store, failing) =>
+      World.create(store, limits).flatMap(world => body(new Failing(world, failing)))
     })
   }
   private val conflict = FailingChatStore.failure(StorageFailureClass.ConflictWithWriter)
