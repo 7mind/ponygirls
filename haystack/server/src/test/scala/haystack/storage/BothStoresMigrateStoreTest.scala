@@ -55,12 +55,36 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     val section = clickhouse(at.clickhouse.server.uri.toString, at.clickhouse.name, at.clickhouse.server.user, at.clickhouse.server.passwordFile.map(file => "passwordFile" -> Json.fromString(file.toString)).toVector*)
     val own = Vector("listenPort" -> Json.fromInt(port), "authReloadMs" -> Json.fromInt(200), "auth/cookieSecure" -> Json.False, "auth/allowedHosts" -> Json.arr(Json.fromString("127.0.0.1")),
       "auth/allowedOrigins" -> Json.arr(Json.fromString(s"http://127.0.0.1:$port")), "auth/insecureHttpOrigins" -> Json.arr(), "database" -> database, "clickhouse" -> section)
-    val json = change(own.foldLeft(valid(at.dir)) { case (json, (path, value)) => set(json, path, value) }).mapObject(fields => storage.fold(fields)(value => fields.add("storage", Json.fromString(value))))
+    // The first declared user signs in with a password, as a human of a deployment does.
+    val hash = at.dir.resolve("alice.password")
+    if (!Files.exists(hash)) Files.writeString(hash, PasswordHash)
+    val withLogin = (json: Json) => json.hcursor.downField("auth").downField("users").downArray.withFocus(_.mapObject(_.add("login", Json.fromString("alice")).add("passwordHashFile", Json.fromString(hash.toString)))).top.get
+    val json = change(withLogin(own.foldLeft(valid(at.dir)) { case (json, (path, value)) => set(json, path, value) })).mapObject(fields => storage.fold(fields)(value => fields.add("storage", Json.fromString(value))))
     val path = at.dir.resolve(name + ".json")
     Files.writeString(path, json.noSpaces)
     path.toString
   }
+  /** Derived once: a declared sign-in is verified with PBKDF2 at its full cost. */
+  private lazy val PasswordHash = ponygirls.auth.Password.hash(AlicePassword.toCharArray)
   private def command(at: Stores, arguments: String*): (Int, List[String], String) = child(at.dir, Vector.empty, ExitBound, arguments*)
+  /** The lines of a run that copied everything after the piece `resumed` (0: a run from the beginning): the counts by
+    * kind, a line for each piece (one of revisions, one of recorded writes, one for each kind of account rows) and for
+    * each step of the verification. */
+  private def lines(revisions: Int, writes: Int, items: Int, accounts: Vector[Int], resumed: Int = 0): List[String] = {
+    val counts = s"revisions=$revisions writes=$writes " + ponygirls.auth.AccountRecord.Kinds.zip(accounts).map((kind, count) => s"$kind=$count").mkString(" ")
+    val pieces = (Vector(s"kind=revisions piece=1 records=$revisions", s"kind=writes piece=2 records=$writes") ++ accounts.zipWithIndex.map((count, index) => s"kind=accounts piece=${index + 3} records=$count")).drop(resumed)
+    (Vector("source " + counts, if (resumed == 0) "target begun" else s"target resumed after piece=$resumed") ++ pieces.map("copy " + _) ++
+      Vector("verify content " + counts, s"verify answers items=$items revisions=$revisions", "verify source unchanged", s"complete pieces=${accounts.size + 2}")).map("haystack migrate-store " + _).toList
+  }
+  /** One request of the account plane from a browser at the server's own origin: the status, the body and the cookie
+    * the answer set, if it set one. */
+  private def account(port: Int, method: String, path: String, body: Option[String], cookie: Option[String] = None, actor: Option[String] = None): (Int, String, Option[String]) = {
+    val headers = Vector("Origin" -> s"http://127.0.0.1:$port", "Content-Type" -> "application/json") ++ cookie.map("Cookie" -> _) ++ actor.map(id => "X-Account-Actor" -> ponygirls.auth.AccountJson.actor(id))
+    val request = headers.foldLeft(HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(60)))((builder, header) => builder.header(header._1, header._2))
+      .method(method, body.fold(HttpRequest.BodyPublishers.noBody())(HttpRequest.BodyPublishers.ofString)).build()
+    val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
+    (answer.statusCode, answer.body, Option(answer.headers.firstValue("Set-Cookie").orElse(null)).map(_.takeWhile(_ != ';')))
+  }
   private def failure(stage: String, code: String, error: String, message: String): String = s"haystack failure stage=$stage code=$code error=$error message=\"$message\""
 
   private def eventually[A](what: String)(probe: => Option[A]): A = {
@@ -101,7 +125,8 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
   /** The row versions of the tables whose rows are carried, as PostgreSQL holds them: for each table its name, how
     * many rows, and the place and the inserting transaction of every one. An insert, an update or a delete changes it. */
   private def physical(at: Stores): Vector[(String, Long, String)] = at.database.transaction { c =>
-    Vector("items", "item_revisions", "write_requests", "store_metadata", "schema_migrations").map(table =>
+    Vector("items", "item_revisions", "write_requests", "store_metadata", "schema_migrations", "ponygirls_account_users", "ponygirls_account_sessions", "ponygirls_account_tokens",
+        "ponygirls_imperative_users", "ponygirls_imperative_enrollments", "ponygirls_indexing_preferences").map(table =>
       Sql.rows(c, s"SELECT count(*),coalesce(string_agg(ctid::text||'/'||xmin::text,',' ORDER BY ctid),'') FROM $table")(r => (table, r.getLong(1), r.getString(2))).head)
   }.unsafeRunSync()
 
@@ -141,16 +166,22 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     val (first, second) = (freePort(), freePort())
     val onPostgres = configuration(at, "postgresql", None, first)
     val onClickHouse = configuration(at, "clickhouse", Some("clickhouse"), second)
-    val answered = serving(at, onPostgres)(writes.map((body, token) => post(first, "/api/v1/put", body, token)))
+    val (answered, cookie, issued) = serving(at, onPostgres) {
+      val answered = writes.map((body, token) => post(first, "/api/v1/put", body, token))
+      // A human signs in and issues a token for an agent: a browser session and an issued token of the store.
+      val login = account(first, "POST", "/api/account/v1/login", Some(s"""{"login":"alice","password":"$AlicePassword"}"""))
+      assertEquals(login._1, 200, login._2)
+      val cookie = login._3.getOrElse(fail("the sign-in set no cookie"))
+      val token = account(first, "POST", "/api/account/v1/tokens", Some("""{"name":"agent","scopes":["api"]}"""), Some(cookie), Some("alice"))
+      assertEquals(token._1, 200, token._2)
+      (answered, cookie, io.circe.parser.parse(token._2).toOption.flatMap(_.hcursor.get[String]("secret").toOption).getOrElse(fail("no secret of the issued token")))
+    }
     assertEquals(answered.map(_._1), Vector(200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 409, 404, 400))
     val before = physical(at)
-    assertEquals(before.map(_._2), Vector(6L, 10L, 13L, 1L, 7L))
+    assertEquals(before.map(_._2), Vector(6L, 10L, 13L, 1L, 7L, 2L, 1L, 1L, 0L, 0L, 0L))
     // The server is stopped; the file selects PostgreSQL still, and the command reads both sections whatever it selects.
-    assertEquals(command(at, "migrate-store", onPostgres), (0, List(
-      "haystack migrate-store source revisions=10 writes=13", "haystack migrate-store target begun",
-      "haystack migrate-store copy kind=revisions piece=1 records=10", "haystack migrate-store copy kind=writes piece=2 records=13",
-      "haystack migrate-store verify content revisions=10 writes=13", "haystack migrate-store verify answers items=6 revisions=10",
-      "haystack migrate-store verify source unchanged", "haystack migrate-store complete pieces=2"), ""))
+    // The account rows: the fingerprints of the two declared users, the session, the issued token.
+    assertEquals(command(at, "migrate-store", onPostgres), (0, lines(10, 13, 6, Vector(2, 1, 1, 0, 0, 0)), ""))
     // Nothing was written to PostgreSQL: every row version of what is carried is the one that was there.
     assertEquals(physical(at), before)
     assertEquals(command(at, "migrate-store", onClickHouse), (1, List(failure("target", "target-complete", "StoreMigrationRefused", "the target holds a completed migration: nothing was done")), ""))
@@ -164,7 +195,14 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
         if (original._1 == 200) assertEquals(Wire.decode(api.PutResult.codecJson, target._2), Wire.decode(api.PutResult.codecJson, original._2).copy(replayed = true))
         else assertEquals(target._2, original._2)
       }
-      Vector(AliceToken, BotToken).foreach { token =>
+      // The human is still signed in: the cookie of the session made on PostgreSQL shows the account, with its token, on both.
+      val signedIn = Vector(first, second).map(port => account(port, "GET", "/api/account/v1", None, Some(cookie)))
+      assertEquals(signedIn.map(_._1), Vector(200, 200), signedIn.map(_._2))
+      assertEquals(signedIn(1)._2, signedIn(0)._2)
+      assert(signedIn(1)._2.contains("\"name\":\"agent\""), "the issued token is listed")
+      // A token issued on the migrated store works there, and the session signs out of it.
+      assertEquals(account(second, "POST", "/api/account/v1/tokens", Some("""{"name":"another","scopes":["api"]}"""), Some(cookie), Some("alice"))._1, 200)
+      Vector(AliceToken, BotToken, issued).foreach { token =>
         val who = Vector(first, second).map(port => client.send(HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/whoami")).header("Authorization", "Bearer " + token).GET().build(), HttpResponse.BodyHandlers.ofString()))
         assertEquals(who.map(_.statusCode), Vector(200, 200))
         assertEquals(who(1).body, who(0).body)
@@ -221,11 +259,8 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(command(at, "migrate", onClickHouse), (1, List(Unfinished), ""))
     assertEquals(command(at, "serve", onClickHouse), (1, List(Unfinished), ""))
     val revisions = written.count(_.answer.isRight)
-    assertEquals(command(at, "migrate-store", onPostgres), (0, List(
-      s"haystack migrate-store source revisions=$revisions writes=${written.size}", "haystack migrate-store target resumed after piece=1",
-      s"haystack migrate-store copy kind=writes piece=2 records=${written.size}", s"haystack migrate-store verify content revisions=$revisions writes=${written.size}",
-      s"haystack migrate-store verify answers items=${written.filter(_.answer.isRight).map(_.operation.key).distinct.size} revisions=$revisions",
-      "haystack migrate-store verify source unchanged", "haystack migrate-store complete pieces=2"), ""))
+    val none = Vector(0, 0, 0, 0, 0, 0)
+    assertEquals(command(at, "migrate-store", onPostgres), (0, lines(revisions, written.size, written.filter(_.answer.isRight).map(_.operation.key).distinct.size, none, resumed = 1), ""))
     assertEquals(command(at, "migrate", onClickHouse), (0, Nil, ""))
     // A database of its own with a migration of something else in progress.
     val elsewhere = new TestDatabase(OwnedServer.required)
@@ -235,7 +270,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
         target.beginImport("agent-activity", ImportSource("another store", "other content"), "") *> target.importState.map(state => assert(state.isInstanceOf[ImportState.Unfinished], state))
       }.unsafeRunSync()
       val foreign = configuration(at, "foreign", None, port, set(_, "clickhouse/database", Json.fromString(elsewhere.name)))
-      assertEquals(command(at, "migrate-store", foreign), (1, List(s"haystack migrate-store source revisions=$revisions writes=${written.size}", failure("target", "target-other-source", "StoreMigrationRefused",
+      assertEquals(command(at, "migrate-store", foreign), (1, List(lines(revisions, written.size, 0, none).head, failure("target", "target-other-source", "StoreMigrationRefused",
         "the target holds an unfinished migration of another source, or the source changed since it began: empty the target store and run again")), ""))
     } finally elsewhere.close()
   }

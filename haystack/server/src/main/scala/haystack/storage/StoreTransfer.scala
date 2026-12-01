@@ -6,6 +6,7 @@ import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.time.Instant
+import ponygirls.auth.{AccountImportRefusal, AccountImportRefused, AccountRecord}
 
 /** One revision of an item as a store keeps it, whatever keeps it: what `ItemRepository.revision` answers of it (its
   * text as it was accepted, byte for byte, the item's creation and the revision's own time and author), the token that
@@ -38,8 +39,9 @@ final case class ExportPiece[+A](records: Vector[A], next: Option[String])
 /** What a store holds of what a migration carries, read at one state of the store for as long as the export lasts.
   *
   * `origin` names the store itself and stays the same for as long as the store exists; `activityProject` is the
-  * project the store is bound to. Each kind is read in pieces of a bounded size ([[PieceBounds]]), in an order of the
-  * store's own in which the revisions of one item follow each other from 1 to its current one. A piece answers what
+  * project the store is bound to. Each kind is read in pieces of a bounded size ([[PieceBounds]]; a piece of account
+  * rows may hold fewer than its bound, also none, before the last one), in an order of the store's own in which the
+  * revisions of one item follow each other from 1 to its current one. A piece answers what
   * the store's own readers answer: a text that they do not read, and rows that contradict each other (a history with
   * a gap, an item without its current revision), fail the export with a [[TransferRefused]] and are never passed on.
   */
@@ -48,6 +50,10 @@ trait ExportView {
   def activityProject: String
   def revisions(after: Option[String]): IO[ExportPiece[RevisionSnapshot]]
   def writes(after: Option[String]): IO[ExportPiece[RecordedWrite]]
+  /** The rows of the account storage (`ponygirls.auth.AccountRecord`: opaque rows of the account library, each with
+    * its kind and a fingerprint): the fingerprints of the declared directory, browser sessions, issued tokens,
+    * imperative users, pending enrollments, and the indexing preferences of Haystack's accounts. */
+  def accounts(after: Option[String]): IO[ExportPiece[AccountRecord]]
 }
 
 /** A store that a migration can read. `exporting` runs `work` over one state of the store: every piece of every kind
@@ -89,7 +95,8 @@ enum ImportState {
   *
   * '''What a piece must be.''' The store keeps its own invariants, as its commits do: the revisions of an item arrive
   * in order, from 1, one creation time and one creator among them, the current one last, and an item arrives once; a
-  * recorded write arrives once for an identity; a text must be one the store's readers read. What a commit derives
+  * recorded write arrives once for an identity; a text must be one the store's readers read; the account rows keep
+  * what the account library keeps unique (a session by its digest and its id, a token by its id and its digest). What a commit derives
   * from a revision (what `search` reads, the identities the accounts retain) is derived here by the same code; the
   * retrieval index is left to `HaystackStorage.initializeProjection`. A piece that breaks a rule is refused with a
   * [[TransferRefused]] and nothing of it is kept.
@@ -101,6 +108,9 @@ trait StoreImport {
   def beginImport(activityProjectId: String, source: ImportSource, resume: String): IO[Unit]
   def importRevisions(sequence: Long, records: Vector[RevisionSnapshot], resume: String): IO[Unit]
   def importWrites(sequence: Long, records: Vector[RecordedWrite], resume: String): IO[Unit]
+  /** Rows of the account storage, through the account library's own import (`ponygirls.auth`): a row arrives once
+    * under each key the library keeps unique, and is one its row stores accept. */
+  def importAccounts(sequence: Long, records: Vector[AccountRecord], resume: String): IO[Unit]
   def completeImport(sequence: Long): IO[Unit]
 }
 
@@ -124,6 +134,13 @@ enum TransferRefusal(val code: String, val text: String) {
 }
 /** A refusal of an export or of an import. An import that was refused wrote nothing. */
 final case class TransferRefused(refusal: TransferRefusal) extends RuntimeException(refusal.code)
+object TransferRefused {
+  /** A piece of account rows taken by the account library's import: its refusals as this port tells them. */
+  def accounts[A](take: => A): A = try take catch {
+    case AccountImportRefused(AccountImportRefusal.Duplicate) => throw TransferRefused(TransferRefusal.Duplicate)
+    case AccountImportRefused(AccountImportRefusal.Invalid) => throw TransferRefused(TransferRefusal.InvalidRecord)
+  }
+}
 
 /** A count and a digest of a set of records, whatever order they came in: the digest is the sum, modulo 2^256, of the
   * SHA-256 of each record's encoding. Two sets of the same records have the same; two that differ have the same only

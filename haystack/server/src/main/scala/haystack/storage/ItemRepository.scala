@@ -206,6 +206,9 @@ object MemoryItemRepository {
         current.copy(replays = current.replays.updated(identity, (record.digest, record.outcome, record.at)))
       }
     }
+    /** A piece of what the store keeps beside these rows (its accounts), numbered with the pieces of the rows: `take`
+      * stores it or throws, and the progress is recorded when it is stored. */
+    def restoreBeside(sequence: Long, resume: String)(take: => Unit): Unit = piece(sequence, resume) { (held, _) => take; held }
     def completeImport(sequence: Long): Unit = synchronized {
       val held = state
       val importing = held.imported.filter(!_.complete).getOrElse(refuse(TransferRefusal.NotImporting))

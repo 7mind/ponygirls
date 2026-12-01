@@ -15,11 +15,20 @@ import java.nio.charset.StandardCharsets.UTF_8
   *  - Locks. `lock` returns at once, because nothing else runs: a change never waits for work that was admitted under
   *    the preference before it, and no reader holds it shared (`IndexingPreferenceSql.lockRead`). That wait is stated
   *    on PostgreSQL only (`PostgresIndexingPreferencesSuite`).
-  *  - Keys. A row is kept under the account id itself, where the table keeps the SHA-256 of its UTF-8 bytes; the two
-  *    tell the same ids apart. The SQL forms of the table's rules (`allowsAllSql`, `epochSql`) have no counterpart:
+  *  - Keys. A row is kept under the key the table keeps it by, the SHA-256 of the id's UTF-8 bytes
+  *    (`IndexingPreferenceSql.ownerKey`), so that the rows are what an export gives and an import takes
+  *    ([[StoredPreferences]]). The SQL forms of the table's rules (`allowsAllSql`, `epochSql`) have no counterpart:
   *    an in-memory index reads `preference`. */
 final class MemoryIndexingPreferences {
   private var rows = Map.empty[(IndexingService, String), IndexingPreference]
+  /** The rows under their keys, for an export and an import. */
+  private[auth] val stored: StoredPreferences = new StoredPreferences {
+    def all(service: IndexingService): Vector[(String, IndexingPreference)] = rows.toVector.collect { case ((`service`, ownerKey), row) => ownerKey -> row }.sortBy(_._1)
+    def get(service: IndexingService, ownerKey: String): Option[IndexingPreference] = rows.get(service -> ownerKey)
+    def put(service: IndexingService, ownerKey: String, row: IndexingPreference): Unit = rows = rows.updated(service -> ownerKey, row)
+  }
+  /** Whether no preference of any service was ever changed. */
+  private[auth] def isEmpty: Boolean = rows.isEmpty
 
   /** Runs `work` as one transaction: its changes to these preferences are undone when it throws. */
   def transaction[A](work: => A): A = {
@@ -28,8 +37,9 @@ final class MemoryIndexingPreferences {
   }
   /** `IndexingPreferenceSql.ownerKey`'s refusal. */
   private def encodable(owner: String): String = if (UTF_8.newEncoder().canEncode(owner)) owner else throw AccountFailure("invalid")
+  private def key(owner: String): String = Secrets.digest(encodable(owner))
   /** The preference of `owner` as the rows hold it now; `inherited` for an account without a row. */
-  def preference(service: IndexingService, owner: String): IndexingPreference = rows.getOrElse(service -> encodable(owner), IndexingPreference.inherited)
+  def preference(service: IndexingService, owner: String): IndexingPreference = rows.getOrElse(service -> key(owner), IndexingPreference.inherited)
   /** The preferences of `service` under `policy`: what `IndexingPreferenceSql.store` is on a connection. */
   def store(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = new IndexingPreferences {
     def lock(owner: String): Unit = { encodable(owner); () }
@@ -39,7 +49,7 @@ final class MemoryIndexingPreferences {
     private def change(owner: String, select: IndexingPreference => IndexingPreference): IndexingPreference = {
       val before = get(owner)
       val next = IndexingPreference.changed(before, select(before), policy)
-      if (next != before) rows = rows.updated(service -> owner, next)
+      if (next != before) rows = rows.updated(service -> key(owner), next)
       next
     }
   }

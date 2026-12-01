@@ -5,7 +5,7 @@ import cats.syntax.all.*
 import haystack.domain.*
 import haystack.query.{Search, SearchInput, SearchSort, SearchSummary}
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
-import ponygirls.auth.IndexingPolicy
+import ponygirls.auth.{AccountTransferSupport, IndexingPolicy}
 import ponygirls.retrieval.{RetrievalMode, RetrievalProfile}
 import TestSupport.*
 
@@ -15,7 +15,8 @@ object TransferSupport {
   val policy = ProjectionPolicy("transfer-contract-metadata", true, Vector("/public"), 4096)
   /** No embedding: the index is lexical, as a server without an embedding endpoint has it. */
   val profile: Option[RetrievalProfile] = None
-  val indexing: IndexingPolicy = IndexingPolicy.defaults
+  /** The policy the account corpus's preferences were chosen under. */
+  val indexing: IndexingPolicy = AccountTransferSupport.Policy
   val Creator = Principal("Créator/雪", "human", "creator-token")
 
   /** A write the corpus made: the operation, its principal and what the commit answered (the revision, or the code and
@@ -96,6 +97,19 @@ object TransferSupport {
         .map(s"reuse ${write.operation.requestId}" -> _))
     } yield current ++ history ++ revisions ++ Vector(everything) ++ searches ++ paged ++ values ++ completions ++ retried ++ reused
   }
+
+  /** The key file of the corpus's second factors: every store of a run opens the sealed secrets with it. */
+  private lazy val vault = {
+    val directory = java.nio.file.Files.createTempDirectory("haystack-transfer-keys-")
+    Runtime.getRuntime.addShutdownHook(new Thread(() => { java.nio.file.Files.deleteIfExists(directory.resolve("totp.key")); java.nio.file.Files.deleteIfExists(directory); () }))
+    AccountTransferSupport.vault(directory)
+  }
+  /** The account rows of the corpus, through the storage's account port (the account library's own corpus:
+    * `AccountTransferSupport`): declared users with a tombstone, sessions, issued and revoked tokens, imperative
+    * accounts in each state with a second factor and failures on their counters, an invitation, preferences. */
+  def accountCorpus(storage: HaystackStorage): IO[AccountTransferSupport.Corpus] = IO.blocking(AccountTransferSupport.corpus(storage.accounts, vault))
+  /** Every answer of the account port about that corpus. */
+  def accountAnswers(storage: HaystackStorage, written: AccountTransferSupport.Corpus): IO[Vector[(String, Any)]] = IO.blocking(AccountTransferSupport.answers(storage.accounts, written))
 
   /** The sources of the corpus a lexical query of the index finds on a started storage, by id. */
   def retrieved(storage: HaystackStorage, text: String): IO[Vector[String]] =

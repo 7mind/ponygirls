@@ -6,6 +6,8 @@ import haystack.storage.{ExportPiece, ExportView, ImportProgress, ImportRules, I
 import io.circe.Json
 import io.circe.parser.parse
 import java.nio.charset.StandardCharsets.UTF_8
+import ponygirls.auth.{AccountRecord, IndexingService}
+import ponygirls.auth.clickhouse.ClickHouseAccounts
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, KeyRange, ReadView, Row}
 
 /** The import that fills a store or filled it: the one row of [[HaystackKinds.Store]] under [[HaystackKinds.ImportKey]].
@@ -110,6 +112,13 @@ private[clickhouse] final class ClickHouseExport(engine: ClickHouseEngine, bound
       RecordedWrite(held.user, held.token, held.request, OperationDigest(held.format, held.digest), held.outcome, held.at)
     }
     ExportPiece(records, Option.when(rows.size == bounds.records)(rows.last.key))
+  }
+
+  /** The account adapter's rows, by its own export over the unit's view. */
+  def accounts(after: Option[String]): IO[ExportPiece[AccountRecord]] = at { view =>
+    if (!ClickHouseAccounts.current(view)) throw TransferRefused(TransferRefusal.SourceNotCurrent)
+    val piece = ClickHouseAccounts.exported(view, IndexingService.Haystack).records(after, bounds.records)
+    ExportPiece(piece.records, piece.next)
   }
 }
 private[clickhouse] object ClickHouseExport {

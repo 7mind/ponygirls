@@ -6,6 +6,7 @@ import cats.syntax.all.*
 import haystack.domain.{Fault, ItemKey, StoredItem}
 import io.circe.Json
 import io.circe.parser.parse
+import ponygirls.auth.AccountRecord
 import ponygirls.runtime.StartFailure.stage
 
 /** Why a migration did not go on. `text` is fixed and says what the operator does next. */
@@ -34,11 +35,12 @@ final case class StoreMigrationRefused(refusal: StoreMigrationRefusal) extends R
   *  2. `target`. An empty target begins the import. A target in the middle of an import of the same store with the
   *     same content goes on after the last piece it holds; any other target is refused, and nothing is written (one
   *     that holds a completed import or rows of another origin, before the source is read through).
-  *  3. `copy`. Piece by piece, in the kinds' order (revisions, recorded writes), each piece one unit of the target
-  *     that also records where to go on.
+  *  3. `copy`. Piece by piece, in the kinds' order (revisions, recorded writes, account rows), each piece one unit of
+  *     the target that also records where to go on.
   *  4. `verify`, with the source's export closed. The target is read through its own export, and holds the content
   *     counted in step 1, kind by kind, or the run fails. Then the answers of the two stores' `items` are compared:
-  *     all current items, and of each item its history and every revision, and the four sets of observed values.
+  *     all current items, and of each item its history and every revision, and the four sets of observed values
+  *     (the account rows are compared by their content alone: what a session or a token answers needs its secret).
   *     Last, the source is exported and counted once more: content other than the first is a source that was written
   *     during the run, which fails it (answers that differ are told as that too, when it is the reason).
   *  5. `complete`. The target's last unit of the import.
@@ -68,7 +70,10 @@ final class StoreMigration(source: HaystackStorage & StoreExport, target: Haysta
   private def content(view: ExportView): IO[Content] = for {
     revisions <- digest(view.revisions, StoreDigest.revision)
     writes <- digest(view.writes, StoreDigest.write)
-  } yield Content(Vector(Revisions -> revisions, Writes -> writes))
+    // The account rows come kind after kind; each kind has its count and digest, also one without a row.
+    accounts <- IO.ref(AccountRecord.Kinds.map(_ -> KindDigest.empty).toMap).flatMap(sums =>
+      each(view.accounts)(records => sums.update(held => records.foldLeft(held)((kinds, record) => kinds.updated(record.kind, kinds(record.kind).add(record.fingerprint))))) *> sums.get)
+  } yield Content(Vector(Revisions -> revisions, Writes -> writes) ++ AccountRecord.Kinds.map(kind => kind -> accounts(kind)))
 
   /** The pieces of one kind from `from` on, each a unit of the target under the next number; answers the number of
     * the last one. The last piece of a kind names the next kind as where to go on, also when it is empty. */
@@ -81,10 +86,12 @@ final class StoreMigration(source: HaystackStorage & StoreExport, target: Haysta
   private def copyFrom(view: ExportView, progress: ImportProgress): IO[Long] = {
     val resume = Resume.of(progress.resume)
     def revisions(sequence: Long, from: Option[String]): IO[Long] = copy(Revisions, Writes, view.revisions, target.importRevisions)(sequence, from)
-    def writes(sequence: Long, from: Option[String]): IO[Long] = copy(Writes, Done, view.writes, target.importWrites)(sequence, from)
+    def writes(sequence: Long, from: Option[String]): IO[Long] = copy(Writes, Accounts, view.writes, target.importWrites)(sequence, from)
+    def accounts(sequence: Long, from: Option[String]): IO[Long] = copy(Accounts, Done, view.accounts, target.importAccounts)(sequence, from)
     resume.kind match {
-      case Revisions => revisions(progress.sequence, resume.after).flatMap(writes(_, None))
-      case Writes => writes(progress.sequence, resume.after)
+      case Revisions => revisions(progress.sequence, resume.after).flatMap(writes(_, None)).flatMap(accounts(_, None))
+      case Writes => writes(progress.sequence, resume.after).flatMap(accounts(_, None))
+      case Accounts => accounts(progress.sequence, resume.after)
       case Done => IO.pure(progress.sequence)
       case _ => refuse(StoreMigrationRefusal.TargetOtherSource)
     }
@@ -142,6 +149,8 @@ object StoreMigration {
   /** The kinds a migration carries, in the order it copies them, and what follows the last. */
   val Revisions = "revisions"
   val Writes = "writes"
+  /** The pieces of the account rows; their content is counted by the account library's own kinds (`AccountRecord.Kinds`). */
+  val Accounts = "accounts"
   private val Done = "done"
   private val ValueSets = Vector("type", "status", "importance", "tags")
   /** How many items are asked of both stores at once when their answers are compared. */
