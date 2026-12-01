@@ -73,8 +73,7 @@ final class MemorySearchRulesTest extends munit.FunSuite {
     assertEquals(s.search.search("a",SearchQuery("",SearchMode.Lexical,none,10,0),None).total,3)
     assertEquals(s.search.search("a",SearchQuery("",SearchMode.Lexical,timed.copy(project=Some("p")),10,0),None).hits.map(_.session.id),List(placed))
     assertEquals(s.search.facets("a",timed.copy(project=Some("p"))).projects,List(Facet("p",1))); assertEquals(s.search.tags("a",TagSearchQuery("",timed.copy(project=Some("p")),None,10)),List(Facet("t",1)))
-    // Another reader's corpus has no such start: its reads answer, as the port requires of every backend (PostgreSQL's
-    // facets and tags fail for these too: its known deviation, Q282).
+    // Another reader's corpus has no such start: its reads answer (PostgreSQL's facets and tags fail for these too).
     val other=stored("b","2026-02-03T00:00:00Z","p")
     assertEquals(s.search.search("b",SearchQuery("",SearchMode.Lexical,timed,10,0),None).hits.map(_.session.id),List(other))
     assertEquals(s.search.facets("b",timed).projects,List(Facet("p",1))); assertEquals(s.search.tags("b",TagSearchQuery("",timed,None,10)),List(Facet("t",1)))

@@ -216,15 +216,15 @@ private[chronicle] final case class SearchStatement(sql: String,args: List[Sql.P
   * of a scan of `ch_revision_info`, every stored revision's start is cast, whoever owns it and whether or not it is
   * published. An ingest admits such a start (UploadValidation.metadata admits what `java.time.Instant.parse`
   * accepts), so while one such revision is stored, one owner's upload takes the time-filtered facets and tag catalog
-  * from every reader, those who may not read that session included. Reproduced through this adapter and through the
-  * HTTP layer for the year `0000`, a year with a sign, an offset of 17 hours and a second 60 with a fraction, with
-  * tables of four sessions and of several hundred with statistics: the other owner's `facets` and `tags` under a
-  * time bound failed with a [[StorageFailure]] of class `Fault` (state 22008, 22009 or 22007), which her WebSocket
-  * and her MCP tool call answer as `unavailable`, "operation failed"; her reads without a time bound, her reads
-  * under a project that is not the stored revision's, and her `search` under a time bound answered. Which reads fail
-  * remains the planner's choice: on the larger tables a reader without a published session was answered under one
-  * bound and failed under two. No other backend may fail so, and the in-memory index does not
-  * (MemorySearchRulesTest). */
+  * from every reader, those who may not read that session included. Reproduced for the year `0000`, a year with a
+  * sign, an offset of 17 hours and a second 60 with a fraction: through this adapter with tables of four sessions and
+  * of several hundred with statistics, and through the HTTP layer with four. The other owner's `facets` and `tags`
+  * under a time bound failed with a [[StorageFailure]] of class `Fault` (state 22008, 22009 or 22007), which her
+  * WebSocket and her MCP tool call answer as `unavailable`, "operation failed". Her reads without a time bound, her
+  * `facets` and `tags` under a project filter that the stored revision does not pass, and her `search` under a time
+  * bound answered. Which reads fail remains the planner's choice: on the larger tables a reader without a published
+  * session was answered under one bound and failed under two. No other backend may fail so, and the in-memory index
+  * does not (MemorySearchRulesTest). */
 final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config,budget: SemanticLegBudget) extends SearchIndex {
   def this(db: Database,archive: PostgresArchive,config: Config) = this(db,archive,config,SemanticLegBudget.production)
   /** The filters of a relation with ch_sources `s`, the published revision's metadata `r.metadata` and the published
