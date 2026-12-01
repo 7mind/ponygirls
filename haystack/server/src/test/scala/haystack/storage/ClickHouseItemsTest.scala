@@ -1,0 +1,217 @@
+package haystack.storage
+
+import cats.effect.IO
+import cats.syntax.all.*
+import haystack.domain.QualifiedId
+import haystack.query.{Search, SearchInput, SearchSort}
+import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
+import haystack.storage.ClickHouseStorageAdapter.{Observed, Store}
+import haystack.storage.clickhouse.{ClickHouseItemRepository, ClickHouseStorage, HaystackKinds}
+import java.util.concurrent.CountDownLatch
+import ponygirls.auth.IndexingPolicy
+import ponygirls.clickhouse.{Columns, Engines, Fault as WireFault, FaultProxy, Row, TestDatabase}
+import ponygirls.retrieval.RetrievalMode
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import scala.concurrent.duration.*
+
+/** ClickHouse only: what Haystack's storage does on this store alone, which no port can arrange on the other two. A
+  * second engine over the database is a second server process: nothing waits between them, and the later commit is
+  * refused. The store can fail between the statements of one commit: the engine's proxy loses an answer or holds a
+  * block back, and the fixture kills the server and starts it again on the same data. And a read of all items is
+  * several statements, start-up several units. What the engine does at each fault has its own suite
+  * (`shared/clickhouse-runtime`); these cases hold what follows for an item, its recorded write and its projection. */
+final class ClickHouseItemsTest extends ContractSuite {
+  import TestSupport.*
+  private val Policy = ProjectionPolicy("clickhouse-items", true, Vector.empty, 4096)
+  /** A storage over the store, started as a server starts it. */
+  private def started(store: Store): IO[ClickHouseStorage] = {
+    val storage = store.open(Policy, None, IndexingPolicy.defaults)
+    storage.migrate(Activity) *> storage.initializeProjection.as(storage)
+  }
+  /** The items whose projection a lexical query for `word` finds. */
+  private def found(storage: HaystackStorage, word: String): IO[List[String]] =
+    new HaystackRetrieval(Policy, None, storage.index, storage.background, None, 4).search(word, RetrievalMode.Lexical, None, false, 0, 10).map(_.hits.map(_.id))
+  private def chunks(db: TestDatabase): IO[Long] = IO.blocking(db.rows("SELECT count() AS chunks FROM retrieval_chunks").head.whole("chunks"))
+  private def one[A](body: (Store, Observed) => IO[A]): A = run(ClickHouseStorageAdapter.processes(1).use { case (_, stores) => body(stores.head._1, stores.head._2) })
+  private def two[A](body: ((Store, Observed), (Store, Observed)) => IO[A]): A = run(ClickHouseStorageAdapter.processes(2).use { case (_, stores) => body(stores(0), stores(1)) })
+  private def reads(kind: String): ponygirls.clickhouse.WireRequest => Boolean = Observed.kinds(_).contains(kind)
+
+  test("a read of all items is several statements, cut by weight: every item is read once and whole, one heavier than a statement's weight too, and search, complete and the value sets answer as the definition does over them") {
+    one { (store, wire) =>
+      val repository = new ClickHouseItemRepository(store.engine, None, None, 600)
+      // The ninth weighs about a kilobyte: more than a statement asks for, and read alone.
+      val written = (1 to 9).toVector.map(i => op(f"p:item$i%02d", 0, doc(title = s"title $i", fields = s"""{"weight":"${"x" * (i * 70)}"}""", extra = s""","tags":["tag$i","shared"]""")))
+      val byTitle = SearchInput("type:fact", limit = 4, sort = SearchSort("title", "desc"))
+      for {
+        _ <- written.traverse_(repository.commit(_, Alice, Now))
+        before <- IO(wire.counts(0))
+        all <- repository.allCurrent()
+        statements <- IO(wire.counts(0) - before)
+        _ = assertEquals(all.map(item => item.key.qualified -> item.documentCanonical), written.map(operation => operation.key.qualified -> operation.documentCanonical))
+        _ = assert(statements >= 8, s"$statements statements for nine items of 450 to 1000 bytes at 600 a statement")
+        first <- repository.search(byTitle)
+        second <- repository.search(byTitle.copy(cursor = first.cursor))
+        _ = assertEquals((first, second), (Search.search(all, byTitle), Search.search(all, byTitle.copy(cursor = first.cursor))))
+        _ = assertEquals((first.items.map(_.item), second.items.map(_.item)), (Vector("item09", "item08", "item07", "item06"), Vector("item05", "item04", "item03", "item02")))
+        completed <- repository.complete("tag:tag")
+        observed <- repository.observedValues("tags")
+        _ = assertEquals((completed, observed), (Search.complete(all, "tag:tag"), ("shared" +: (1 to 9).map("tag" + _)).toVector))
+      } yield ()
+    }
+  }
+
+  test("start-up projects every current item, a bounded number in a unit of work: items written before the store projected are found afterwards, and a second start-up writes nothing") {
+    one { (store, wire) =>
+      val count = ClickHouseItemRepository.ProjectionItems * 2 + 3
+      for {
+        (items, _) <- store.unbound(None)
+        _ <- (1 to count).toVector.traverse_(i => items.commit(op(f"p:item$i%03d", 0, doc(title = s"word$i")), Alice, Now))
+        storage = store.open(Policy, None, IndexingPolicy.defaults)
+        _ <- storage.migrate(Activity)
+        before <- IO(wire.counts)
+        _ <- storage.initializeProjection
+        after <- IO(wire.counts)
+        // Three units that project 32, 32 and 3 items, and one that finds no item left and writes nothing.
+        _ = assertEquals((after(1) - before(1), after(2) - before(2)), (4, 3))
+        hits <- Vector(1, ClickHouseItemRepository.ProjectionItems, ClickHouseItemRepository.ProjectionItems + 1, count).traverse(i => found(storage, s"word$i"))
+        _ = assertEquals(hits, Vector("p:item001", "p:item032", "p:item033", f"p:item$count%03d").map(List(_)))
+        _ <- storage.initializeProjection
+        again <- IO(wire.counts)
+        _ = assertEquals(again(2) - after(2), 0)
+      } yield ()
+    }
+  }
+
+  test("a store laid out by a version this binary does not know is refused as a configuration fault, and nothing is written to it") {
+    one { (store, wire) =>
+      for {
+        _ <- store.engine.write(_.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, (HaystackKinds.LayoutVersion + 1).toString, Columns.empty)))
+        before <- IO(wire.counts(2))
+        _ <- expectFault(store.open(Policy, None, IndexingPolicy.defaults).migrate(Activity), "config")
+        bound <- store.engine.read(_.get(HaystackKinds.Store, HaystackKinds.ActivityKey))
+        after <- IO(wire.counts(2))
+        _ = assertEquals((bound, after - before), (None, 0))
+      } yield ()
+    }
+  }
+
+  test("of two processes that migrate an empty store at once, one takes effect and the other fails conflict-with-writer; made again it finds the work done and writes nothing") {
+    two { case ((first, _), (second, wire)) =>
+      for {
+        // The second process's unit has read the head and waits at its first read while the first one commits.
+        (arrived, release) <- IO(wire.hold(reads(HaystackKinds.Store)))
+        late <- second.open(Policy, None, IndexingPolicy.defaults).migrate(Activity).attempt.start
+        _ <- IO.blocking(Engines.await(arrived))
+        _ <- first.open(Policy, None, IndexingPolicy.defaults).migrate(Activity)
+        _ <- IO(release.countDown())
+        refused <- late.joinWithNever
+        _ = assertEquals(refused.left.map(StorageFailure.classOf), Left(Some(StorageFailureClass.ConflictWithWriter)))
+        before <- IO(wire.counts(2))
+        _ <- second.open(Policy, None, IndexingPolicy.defaults).migrate(Activity)
+        _ <- expectFault(second.open(Policy, None, IndexingPolicy.defaults).migrate("other-namespace"), "config")
+        after <- IO(wire.counts(2))
+        _ = assertEquals(after - before, 0)
+      } yield ()
+    }
+  }
+
+  test("of two processes that commit to one item from the same state, one writes and the other fails conflict-with-writer: nothing of its commit exists, neither a revision, a recorded write nor a projection; sent again it is decided against what the first one left") {
+    two { case ((first, _), (second, wire)) =>
+      val key = QualifiedId.decodeKey("p:raced")
+      val (winning, losing) = (op("p:raced", 0, doc(title = "alpha")), op("p:raced", 0, doc(title = "beta")))
+      for {
+        ours <- started(first)
+        theirs <- started(second)
+        (arrived, release) <- IO(wire.hold(reads(HaystackKinds.Write)))
+        late <- theirs.items.commit(losing, Bot, Now).attempt.start
+        _ <- IO.blocking(Engines.await(arrived))
+        won <- ours.items.commit(winning, Alice, Now)
+        _ <- IO(release.countDown())
+        refused <- late.joinWithNever
+        _ = assertEquals((won.revision, refused.left.map(StorageFailure.classOf)), (1L, Left(Some(StorageFailureClass.ConflictWithWriter))))
+        current <- theirs.items.current(key)
+        history <- theirs.items.history(key)
+        recorded <- second.recordedWrites
+        hits <- (found(theirs, "alpha"), found(theirs, "beta")).tupled
+        _ = assertEquals((current.map(item => item.revision -> item.document.title), history.map(meta => meta.revision -> meta.modifiedBy), recorded, hits),
+          (Some(1L -> "alpha"), Vector(1L -> "alice"), 1L, (List("p:raced"), Nil)))
+        _ <- expectFault(theirs.items.commit(losing, Bot, Now), "conflict", Some(1L))
+        recorded <- first.recordedWrites
+        _ = assertEquals(recorded, 2L)
+      } yield ()
+    }
+  }
+
+  // Real time: the unit's duration, given short through the engine's configuration (and the table's bound with it).
+  test("an item commit whose block landed while its answer was lost, the server away beyond the unit's deadline, is told outcome-unknown and not that nothing was written; the same request sent again answers the recorded outcome") {
+    run(ClickHouseStorageAdapter.proxied(Engines.Units.copy(duration = 2.seconds)).use { case (db, proxy, store) =>
+      val key = QualifiedId.decodeKey("p:unknown")
+      val operation = op("p:unknown", 0, doc(title = "gamma"))
+      val killed = new CountDownLatch(1)
+      for {
+        storage <- started(store)
+        _ <- IO(proxy.arm(FaultProxy.commit, WireFault.DropAnswer(() => { db.server.kill(); killed.countDown() })))
+        pending <- storage.items.commit(operation, Alice, Now).attempt.start
+        _ <- IO.blocking(Engines.await(killed))
+        unknown <- pending.joinWithNever
+        _ = assertEquals(unknown.left.map(StorageFailure.classOf), Left(Some(StorageFailureClass.OutcomeUnknown)))
+        _ <- IO.blocking(db.server.start())
+        again <- storage.items.commit(operation, Alice, Now)
+        current <- storage.items.current(key)
+        recorded <- store.recordedWrites
+        hits <- found(storage, "gamma")
+        _ = assertEquals(((again.revision, again.replayed), current.map(_.revision), recorded, hits, proxy.unused), ((1L, true), Some(1L), 1L, List("p:unknown"), 0))
+      } yield ()
+    })
+  }
+
+  test("the server is killed after an item's chunks were staged and before its block reaches it: nothing of the commit exists, neither the revision, the recorded write nor a projection that names the staged chunks; the same request sent again writes all of it") {
+    run(ClickHouseStorageAdapter.proxied(Engines.Units).use { case (db, proxy, store) =>
+      val key = QualifiedId.decodeKey("p:staged")
+      val operation = op("p:staged", 0, doc(title = "delta"))
+      val (parked, gate) = (new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        storage <- started(store)
+        before <- chunks(db)
+        _ <- IO(proxy.arm(FaultProxy.commit, WireFault.Pause(parked, gate)))
+        pending <- storage.items.commit(operation, Alice, Now).attempt.start
+        // The block waits in the proxy: the chunks' INSERT was acknowledged before it was sent.
+        _ <- IO.blocking { Engines.await(parked); db.server.kill(); gate.countDown(); db.server.start() }
+        failed <- pending.joinWithNever
+        _ = assertEquals(failed.left.map(Engines.storeCode), Left(Some("store-unavailable")))
+        staged <- chunks(db)
+        current <- storage.items.current(key)
+        recorded <- store.recordedWrites
+        hits <- found(storage, "delta")
+        // The title and the description of the item are in the table, under a stage that no row names.
+        _ = assertEquals((staged - before, current, recorded, hits), (2L, None, 0L, Nil))
+        again <- storage.items.commit(operation, Alice, Now)
+        current <- storage.items.current(key)
+        hits <- found(storage, "delta")
+        _ = assertEquals(((again.revision, again.replayed), current.map(_.revision), hits, proxy.unused), ((1L, false), Some(1L), List("p:staged"), 0))
+      } yield ()
+    })
+  }
+
+  test("the server is killed after an item's block landed and before its answer: once the server is back the commit is answered as done, and the revision, its recorded write and its projection all exist") {
+    run(ClickHouseStorageAdapter.proxied(Engines.Units).use { case (db, proxy, store) =>
+      val key = QualifiedId.decodeKey("p:landed")
+      val operation = op("p:landed", 0, doc(title = "epsilon"))
+      val killed = new CountDownLatch(1)
+      for {
+        storage <- started(store)
+        _ <- IO(proxy.arm(FaultProxy.commit, WireFault.DropAnswer(() => { db.server.kill(); killed.countDown() })))
+        pending <- storage.items.commit(operation, Alice, Now).attempt.start
+        _ <- IO.blocking { Engines.await(killed); db.server.start() }
+        done <- pending.joinWithNever
+        _ = assertEquals(done.map(success => success.revision -> success.replayed), Right(1L -> false))
+        current <- storage.items.current(key)
+        history <- storage.items.history(key)
+        hits <- found(storage, "epsilon")
+        replay <- storage.items.commit(operation, Alice, Now)
+        recorded <- store.recordedWrites
+        _ = assertEquals((current.map(_.revision), history.map(_.revision), hits, replay.replayed, recorded, proxy.unused), (Some(1L), Vector(1L), List("p:landed"), true, 1L, 0))
+      } yield ()
+    })
+  }
+}
