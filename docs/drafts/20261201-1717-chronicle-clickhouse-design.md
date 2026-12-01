@@ -21,8 +21,8 @@ state (C5 to C8). It does **not** fit the engine as built, in three respects:
    before they write. As the engine runs them today one queue carries 6 to 12 of them a second (a renewal 83 ms, an
    accepted annotation 122 ms, a claim 161 ms, an upload's commit 127 ms; a collector's report 48 ms) `[O 01]`. The
    steady load is dominated by the collectors' progress reports, four each 30 s for every collector whatever it
-   does: by the formula of 4.2 a deployment of 3 users uses 8 % of the queue, one of 30 users 57 %, one of 100 users
-   (`accounts.signup.maxUsers`) 130 to 190 %.
+   does: by the formula of 4.2 a deployment of 3 users uses 8 % of the queue, one of 30 users 54 %, one of 100 users
+   (`accounts.signup.maxUsers`) 130 to 180 %.
 3. **Reads cost a statement each.** A read of `control` costs 6 to 10 ms whatever it returns; the engine offers one
    key or one prefix a statement.
 
@@ -32,8 +32,8 @@ state (C5 to C8). It does **not** fit the engine as built, in three respects:
 validation instead of refusal while one process writes (4.6).
 
 **Group commit, measured with real blocks** `[O 02]`: 64 submitters of a renewal's unit got 28 units a second from
-the engine's protocol as it is and 685 to 729 with groups whose reads are declared and read by one statement (103
-with a statement for each member); a report's unit, which reads nothing new, 43 against 1 050 to 1 113. A renewal
+the engine's protocol as it is and 685 with groups whose reads are declared and read by one statement (103
+with a statement for each member); a report's unit, which reads nothing new, 43 against 1 113. A renewal
 beside 16 busy submitters waited 502 ms at the median as things are and 54 to 81 ms in a group. One header and one
 version of a key in a slot, serial semantics inside a block, a second writer, an ended lease, a failing member and
 eight kills of the server were each checked (4.5).
@@ -524,3 +524,189 @@ foresees (`:261`), if lightweight deletes are used at all; with `ALTER DELETE` a
   horizon (control) and with the next pass over the staged tables (content). Whether "some hours later" is soon
   enough for a purge is the owner's (Q-C4). A pass on demand after a purge is possible.
 - The security epoch is not touched: collection removes versions, not generations.
+
+## 4. The write load against one writer queue
+
+### 4.1 Units and statements per occurrence
+
+"Today" is the census of the PostgreSQL adapters (read by the helper, section 1): transactions that write and their
+statements, reads + writes, without the reset before and the `COMMIT` after each. No statement traces of these
+operations on ClickHouse exist; the traces under `.local/storage-ports/evidence/` are PostgreSQL's and were not used
+beyond the census. "On the engine" counts the queue's time only: a unit is its opening read, its reads, one block
+and its read-back; staged `INSERT`s are before it.
+
+| Operation | Today | On the engine | How often |
+|---|---|---|---|
+| A collector's report (`CollectorProgress.scala:10-19`) | 1 transaction, 3 to 4 + 1; a repeat writes nothing | 1 unit: 2 rows read, 1 written | at least 4 in each cycle of 30 s of every collector, 2 more around each upload (`chronicle/collector/src/collector.ts:195, 227, 282, 469, 473, 534`; `chronicle/collector/src/config.ts:19`) |
+| `ingest` (`Database.scala:268`) | 1, 17 + 7 and a batch for each 128 rows | 1 read, the staged rows, 1 unit: about 9 rows and a range read, 8 to 11 written | where a collector uses `uploadProtocol: "whole"` |
+| Upload `open`, `part`, `commit` (`Uploads.scala:46, 72, 95`) | 1 each: 13 to 15 + 2; 11 + 4 and batches; 13 + 9 | 1 unit each; a part's rows staged first | a file is read once it was quiet for 60 s (`quietMs`): one upload for each pause of a session, `2 + ⌈appended bytes / 8 MiB⌉` units |
+| A claim (`Database.scala:407, 415, 425`) | 2 transactions, 12 to 17 statements, 1 write | 1 read; 1 unit (and one more when older-revision jobs are to be ended) | once a job |
+| An idle lane's poll | 2 transactions that lock and write nothing, 12 to 18 statements | 1 read, no unit | each idle lane every second (`Models.scala:154`); lanes 4, range 1 to 8 (`Core.scala:85`) |
+| `renew` (`Database.scala:666`) | 1, 7 + 1 | 1 unit: 6 rows read, 1 to 3 written | each running job every 30 s (`Models.scala:863`), and after each rejected or continued answer |
+| A window: `windowWork`, `reserveAnnotation`, `checkpoint` or `acceptAnnotation`, for each embedding part `windowWork`, `authorizeModelDispatch`, `checkpoint`, then `progress` (`Models.scala:203-225, 259, 361`) | 4 + 3E transactions of which 3 + E write, 74 + 52E statements (E parts of 16 pieces) | 1 + 2E reads and **3 + E units**, each 6 rows and a range read; values staged | once a window, whose time is the model's |
+| `fail`, `holdTransient`, `holdProvider` | 1, 7 to 8 + 1 | 1 unit | a failed attempt |
+| A publication (`Database.scala:697-889`) | start 1; parts ⌊R1/500⌋ + 1 and ⌊C/Bp⌋ + 1; search rows ⌈C/500⌉; switch 1; retirement | start 1 unit; a unit for each part, its rows staged; switch 1 unit; retirement in bounded units. No search-row phase | once a job: 5 units for a session below 500 passage rows and 337 pieces |
+| Sign-in, sign-out, a token, an owner mutation, a purge, a profile switch | 1 each | 1 unit each (a purge: C7) | a person's pace |
+| A maintenance pass (`EpochMaintenance.scala:23`) | 12 transactions when idle, 3 of them deletes of nothing | reads; units only where there is work | every 60 s |
+| A start | 4 transactions | 1 unit | a start |
+| Every read: sessions, search, Activity, hints, raw, credentials, MCP | no write (census, 12) | no unit | |
+
+### 4.2 The workload assumed
+
+Production figures were not available. The parameters and their defaults are the repository's; the three that are
+not in it are marked *assumed*.
+
+| Parameter | Value | From |
+|---|---|---|
+| Collectors `C` | one to two for each user | *assumed*; at most 100 an owner (`CollectorProgress.scala:38`) |
+| Reports of a collector | 4 a cycle of 30 s: 0.133 a second | above |
+| Uploads of a collector `u` | 20 an hour: one session that pauses for a minute every three | *assumed* |
+| Units of an upload | 3 (one part) | above |
+| Busy lanes `L` | up to `indexing.annotationSessions` (4; at most 8) | `Core.scala:63, 85` |
+| Units of a window | 4 (E = 1) | 4.1 |
+| Time of a window `t_w` | 10 s, 5 s for a fast model | *assumed*; `annotation.timeoutSeconds` is 60 in `chronicle/config.example.json` |
+| Users | at most 100 by default | `accounts.signup.maxUsers` (`Core.scala:41`) |
+
+Writing units a second: `λ = C·(4/30 + 3u/3600) + L·(4/t_w + 1/30)`, plus what people do by hand. The share of the
+queue's time that they use: `ρ = Σ λᵢ·tᵢ` with the queue time `tᵢ` of each kind of unit from 4.3.
+
+| Size | `C`, `L`, `t_w` | Units a second | `ρ`, reads as the engine offers them | `ρ`, reads in one statement (4.4) |
+|---|---|---|---|---|
+| 3 users | 5, 1, 10 s | 1.2 | 0.08 | 0.06 |
+| 30 users | 50, 4, 10 s | 9.2 | 0.54 | 0.40 |
+| 100 users | 150, 8, 5 s | 29 | **1.77** | **1.32** |
+
+The collectors' reports are the largest part at every size (0.03, 0.32 and 0.96 of the queue), and they do not
+depend on what the users do. The harnesses do not contradict the model and do not give a rate: `scripts/
+restart-acceptance.py` and `chronicle/scripts/upload-bounds.py` drive bursts of one user (not read in full: 9).
+Idle lanes are not in `ρ` because their polls are reads; run as units, as Haystack's worker's polls are `[D 6.4,
+P4]`, three idle lanes would add 0.08 to 0.17 (a poll a second each, of an opening read and the candidates
+statement).
+
+### 4.3 What one queue carries today
+
+`[O 01]`: a `control` of 341 000 rows shaped as 2.2 (200 users, 20 000 sources, 2 000 open jobs, 200 000
+checkpoints); 100 units of each shape, one after another; load average 35 to 57. "Queue time" leaves out the
+staged `INSERT`s, which the adapter sends before the unit.
+
+| Unit | Reads as the engine offers them (`get`, `range`) | One declared table for each row (`select`) | One statement for all reads | Queue time, first and last form |
+|---|---|---|---|---|
+| A collector's report: 2 rows read, 1 written | 47.9 ms, 20.9 a second | 42.8 ms | 36.2 ms, 27.6 a second | the same |
+| A renewal: 6 rows read, 1 written | 82.9 ms, 12.1 | 87.2 ms | 48.6 ms, 20.6 | the same |
+| An accepted annotation: a value staged, 6 rows and a range read, 4 written | 121.9 ms, 8.2 | 170.2 ms | 107.5 ms, 9.3 | 96 and 81 ms |
+| A claim: the candidates statement, 6 rows and a range, 2 written | 160.6 ms, 6.2 | 128.9 ms | 93.4 ms, 10.7 | the same |
+| An upload part: 2 staged `INSERT`s, 3 rows and a range read, 3 written | 88.3 ms, 11.3 | 88.9 ms | 80.0 ms, 12.5 | 55 and 47 ms |
+| An upload's commit: 8 rows and 2 ranges read, 11 written | 126.7 ms, 7.9 | 114.7 ms | 46.4 ms, 21.6 | the same |
+
+The statements, at the median: opening read 6.3 ms, a point read 8.4 ms, a range read 9.2 ms, the commit `INSERT`
+16.6 ms (mean 20.2), the read-back 5.6 ms, a staged `INSERT` 13.5 to 24.4 ms, the candidates statement over a queue
+index of 20 000 keys with 2 000 live 47.8 ms. They are somewhat above the second run of `[D E16]` on the same
+binary; the host was loaded and each statement carries the 40 settings the engine now sends.
+
+So **the engine as built carries 6 to 12 of Chronicle's fenced units a second and 21 of its smallest**, below the
+"10 to 25" of `[D 5.9]`, because a fenced unit reads six rows first. The statement of the adapter with a declared
+table for each row is no faster than the reads one by one: a table expression of the unit's state costs what a
+read costs.
+
+### 4.4 Several reads in one statement
+
+The engine's `get` reads one key and `range` one prefix. What is proposed (X2 in section 7): `view.getAll(keys,
+ranges)`, one statement that reads every listed key and prefix in one pass over `control` by a condition on the
+primary key, and returns the newest version of each key at the head. Measured as the third column above: 17.1 ms
+at the median for six to ten rows where a point read is 8.4 ms, with 4 of 43 granules read (the plan is in
+`results/01_unit_costs.txt`). As a set of `(kind, key)` tuples instead of a disjunction it read the 180 to 190 rows
+of a group of 32 renewals in one statement (4.5).
+
+With it, and M7, a unit is four statements whatever it compares: opening read, reads, block, read-back.
+
+### 4.5 Several queued units in one block
+
+**The protocol.** A *group* is the unit of the engine's commit protocol `[D 5.2]`; nothing of its states, its
+steps 3 to 6, its in-doubt handling or its tokens changes.
+
+- *Forming.* The queue's consumer takes the units that wait when it is free, at most a bound (64 here) and no more
+  than fit one block; it waits for none. With one unit waiting a group is that unit and the protocol is today's.
+- *Opening.* One opening read gives the group's head `H` and stamp. One statement reads what the members declared
+  (M7, 4.4).
+- *Work.* The members' `work` functions run one after another, in the order the units arrived, each once. A
+  member's view answers from its own puts, then from the puts of the members before it, then from the state at
+  `H`. A member's read beyond its declaration is a statement of its own. A member whose `work` throws leaves the
+  group: its puts are dropped, its caller gets its failure, the others go on.
+- *The block.* One header (slot `H + 1`, `prev = H`, one commit id, `issued_at` the group's stamp, `valid_until` the
+  earliest lease that any member relied on, and in its body the number of members) and **one version for each key**
+  that members put, the last of them. A version that a later member replaced was read by the members between them
+  and by nobody else.
+- *Outcome.* The read-back of the slot decides for all: the group's commit id, and every member is committed and
+  answered; another id, and every member fails `conflict-with-writer`; an attempt in doubt keeps every member in
+  doubt, each told `outcome-unknown` at its deadline, and the engine resolves the group as it resolves a unit.
+- *A refusal by `lease`* of the only attempt leaves nothing of the block. The members whose lease has ended by the
+  server's clock get `lease-ended`. The others are sent again under the same token, without running any `work`
+  again, if none of them read a put of a member that left; one that did fails `conflict-with-writer`, which is that
+  class's meaning: nothing of it exists, make it again. A member whose lease ends within a margin of the stamp is
+  committed in a block of its own, so that this is rare.
+- *Bounds.* A group commits within the unit's bound of its opening read; the consumer stops adding members when the
+  works so far have taken a set time (proposed: 250 ms), so that one long unit delays the others by no more.
+
+**The invariants.** I1 reads: a block is one header and the row versions of one group, at most one for a key, all
+with the header's `seq`. I2 to I5 and I7 stand as they are. I6 reads: each member read the state at `H` and the puts
+of the members before it; the group lands in slot `H + 1` or nowhere; so the members are serial steps in their
+order of arrival between two heads, and no snapshot lies between two of them.
+
+**What a caller can tell.** Order, atomicity of a unit, durability at the call's return and read-your-writes are
+as before. New: units of a group commit or fail together, so a conflict with another process or an unknown outcome
+is shared by all of them; and a unit waits for the works of the members before it.
+
+**What it asks of an adapter.** Declared reads (M7). Staging before the unit, not inside it: a staged `INSERT`
+inside one member's work (13 to 24 ms) holds every member. No derivation and no call to another system in a unit.
+
+**Measured** `[O 02]`, on a `control` of 307 000 rows, real blocks, one committer thread, a closed loop of
+submitters, 6 s a cell, load 14 to 33:
+
+| Unit | Reads | As the engine is: 4 / 16 / 64 submitters | Groups of at most 64: 4 / 16 / 64 submitters | Statements a unit at 64 | Latency at 64, p50 / p99 |
+|---|---|---|---|---|---|
+| Report, 1 row written | none beyond the view | 41 / 41 / 43 a second | 72 / 302 / **1 113** | 3.00 → 0.09 | 1 477 / 1 548 ms → 55 / 89 ms |
+| Renewal, 6 rows read, 1 written | a statement for each member | 27 / 30 / 28 | 43 / 77 / 103 | 4.00 → 1.10 | 2 246 / 2 338 → 603 / 694 |
+| Renewal | declared: one statement a group | | 57 / 227 / **685** | 0.13 | 91 / 116 |
+
+A block held 2, 8 and 32 members on average. Taking the read-back of a block as the opening read of the next (one
+statement instead of two) changed nothing beyond the noise (1 050, 112 and 717 a second at 64): not proposed.
+
+*A short unit beside a busy queue* `[O 02 D]`: a renewal sent every 100 ms beside 16 submitters of renewals waited
+502 ms at the median (568 at the 99th percentile) as the engine is, 81 ms (98) in groups with a statement for each
+member, 54 ms (86) with declared reads.
+
+*What a block holds and what its faults leave* `[O 02 B, C]`, each with an audit of the log afterwards (no slot with
+two headers, none of more than one block by `_block_number`, no break of the chain, no key with two versions in a
+slot, every group reported committed present with its count of members, none reported absent present):
+
+- 500 increments of one counter submitted at once came back as 1 to 500, each once, in 8 blocks; the log holds 8
+  versions of the counter.
+- A second writer that took the slot between a group's opening read and its block: all 20 members
+  `conflict-with-writer`, the counter unchanged.
+- A lease of member 3 of 6 that ended before the block was evaluated: the server refused the block (code 469,
+  `lease`); member 3 `lease-ended`, the other five committed in the next block. The script runs their work again,
+  which is simpler than what is specified above and gives the three members after the third other answers than
+  "made again by the caller" would; the specified rule was not built.
+- A member whose work threw after a put: nothing of it in the block, the other three committed.
+- Eight `SIGKILL`s of the server under 16 submitters: 1 508 members answered committed and 46 `store-unavailable`;
+  the counter was exactly the sum of those answered committed; one read-back was cut by a kill and asked again.
+  No slot was found used up and no void header was needed.
+
+**What it gives Chronicle.** At 29 units a second (100 users) blocks hold one or two members and the queue's time
+is that of some 20 to 30 blocks a second; the measured capacity with declared reads is 227 units a second with 16
+waiting and 685 with 64. The rate at which the three sizes of 4.2 would saturate was not measured with Chronicle's
+mix (9).
+
+### 4.6 What else, and what not
+
+| Lever | Verdict | Why |
+|---|---|---|
+| Collection (3) | **needed** | the claim's statement, `statuses` and Activity read every version of a kind |
+| Reads in one statement (4.4) | **needed** | 4 statements a unit instead of 4 to 12; alone it leaves 100 users at ρ = 1.3 |
+| Group commit (4.5) | **needed** from some tens of users on | 4.2 |
+| An idle lane's poll as a read | adapter, no engine change | 2.4 |
+| Coarser operations in the ports | not needed | the frequent operations are single rows already; a report is one row. Batching reports in the adapter, as Q271 does for Blabber's pulls, is what group commit does for every unit |
+| Renewals outside the queue `[D 5.6]` | not needed | 54 to 81 ms behind a busy queue in a group, against a margin of 270 s; and a renewal in the log needs no second place where a lease is |
+| Validation instead of refusal `[D 5.4]` | not needed while one process writes | with groups, a commit of a second process fails every member of the group that was open. For `migrate` that is a handful of groups; for a `serve-standby` that writes it is a share of all units (Q-C2). The members' declared reads are what a validation would compare |
+| A cache of rows across units | not designed | sound in principle (the opening read says whether the head is this process's own last commit), and it would make a renewal's unit read nothing; group commit with declared reads already costs one statement a group |
+| A scope inside a unit | **needed** for `OwnerMutations.attempt`, and it is what drops a member's puts | 2.4 |
