@@ -139,7 +139,7 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
     * presented session, which an imperative login replaces. `attempt` is used first. */
   def legacyLogin(attempt: LoginAttempt,r: LoginRequest,previous: Option[String]): LoginOutcome[(LoginResponse,String)] = {
     attempt.use()
-    Auth.derivations.blocking { derived =>
+    Auth.deriving { derived =>
       db.transaction { c =>
         decide(c,derived,r.login,r.password,previous)(login(c,r)) { signedIn =>
           (LoginResponse(UserInfo(signedIn.user.id,signedIn.user.login.getOrElse(signedIn.user.id),allScopes),Wire.versions),signedIn.session.secret)
@@ -181,7 +181,7 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
   /** `attempt` is used first. */
   def accountLogin(attempt: LoginAttempt,loginName: String,password: String): (AccountUser,String) = {
     attempt.use()
-    Auth.established(Auth.derivations.blocking { derived =>
+    Auth.established(Auth.deriving { derived =>
       db.transaction { c =>
         decide(c,derived,loginName,password,None)(configuredAccountLogin(c,loginName,password))(signedIn => (signedIn.user,signedIn.session.secret))
       }
@@ -455,6 +455,15 @@ object Auth {
     * `accountLogin` between theirs. The sign-in of a configured user is not among them: `login` verifies its password
     * itself, inside its transaction. */
   private[chronicle] val derivations: PasswordDerivations = new PasswordDerivations(PasswordHasher.Pbkdf2)
+  /** A sign-in that blocks, in the transactions `unit` runs, with its derivations made between them. One that used up
+    * its derivations (`PasswordDerivations.Maximum`: the material changed under it each time) wrote nothing and is
+    * `unavailable`, as a full credential gate is: `503` on both routes. A failure of a transaction itself passes. */
+  private def deriving[A](unit: Derived => A): A = {
+    var ofUnit = false
+    try derivations.blocking { derived =>
+      try unit(derived) catch { case failure: AccountFailure => ofUnit = true; throw failure }
+    } catch { case AccountFailure("unavailable") if !ofUnit => throw DomainError("unavailable","the sign-in could not be decided") }
+  }
   /** The failure a rejected login is reported as. Unknown, disabled and wrong-password logins read exactly
     * like a configured login with a wrong password. */
   def rejection(reason: AccountRejection): DomainError = reason match {
