@@ -131,6 +131,20 @@ final class ClickHouseItemsTest extends ContractSuite {
     }
   }
 
+  test("an unknown value set is refused before the store is read: no statement is sent") {
+    one { (store, wire) =>
+      val repository = new ClickHouseItemRepository(store.engine, None, None, ClickHouseItemRepository.PageBytes)
+      for {
+        _ <- repository.commit(op("p:valued", 0, doc()), Alice, Now)
+        known <- repository.observedValues("type")
+        before <- IO(wire.counts)
+        _ <- expectFault(repository.observedValues("owner"), "not-found")
+        after <- IO(wire.counts)
+        _ = assertEquals((known, after), (Vector("fact"), before))
+      } yield ()
+    }
+  }
+
   test("a store laid out by a version this binary does not know is refused as a configuration fault, and nothing is written to it") {
     one { (store, wire) =>
       for {

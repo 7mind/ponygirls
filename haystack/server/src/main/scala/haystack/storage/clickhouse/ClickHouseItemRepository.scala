@@ -67,6 +67,9 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     })
   }
   def allCurrent(): IO[Vector[StoredItem]] = engine.read(everything)
+  /** A set of values the port's definition does not have is refused before the store is read. */
+  override def observedValues(field: String): IO[Vector[String]] =
+    if (ValueSets(field)) super.observedValues(field) else IO.raiseError(Fault("not-found", "unknown value set"))
   /** The whole search in one unit: the items and, for a free-text atom, the preferences of the accounts an item names
     * are of one state. An invalid query, sort, limit or cursor is refused before the store is read. */
   override def search(input: SearchInput): IO[SearchResult] = IO(Search.search(Vector.empty, input)) *> engine.read { view =>
@@ -134,6 +137,8 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
   }
 }
 object ClickHouseItemRepository {
+  /** The sets of values `ItemRepository.observedValues` defines. */
+  private val ValueSets = Set("type", "status", "importance", "tags")
   /** The keys and bodies one statement of a read of all items asks for: an answer of at most twice that and one
     * document, 18 MiB, well below the 64 MiB an engine with production's bounds accepts. */
   val PageBytes: Long = 8L * 1024 * 1024
