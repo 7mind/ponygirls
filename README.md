@@ -691,10 +691,12 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
     at 3 000 items against 11.4 s on PostgreSQL (`haystack/server/README.md`,
     "The native executable"). `migrate` does not grow with the store (about
     0.13 s), so the migrate unit, a oneshot with a start bound of 180 s here
-    and none on NixOS, is not concerned. The server's unit is of the type
-    `simple` in both module families: systemd counts it started once its
-    process exists and applies no start timeout after that, so a start of
-    minutes is neither killed nor marked failed. For the same reason the unit
+    and none on NixOS, is not concerned. The server's unit sets no `Type=`
+    in either module family and has no readiness protocol: by systemd's
+    default (`exec` on the pinned NixOS's systemd 262, `simple` on older
+    ones) it counts as started once its process runs, and no start timeout
+    applies after that, so a start of minutes is neither killed nor marked
+    failed. For the same reason the unit
     is `active` before the server listens: until then the proxy answers `503`
     `unavailable` on `/api/` and `/mcp`, a client of the backend port is
     refused the connection, and a unit ordered after it does not wait. Every
