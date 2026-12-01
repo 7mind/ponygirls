@@ -220,10 +220,13 @@ trait ChatReads {
   * exists. Either way a caller reads what it decides from after the call that excludes, never before it.
   *
   * '''Acknowledgements.''' [[seen]], [[markRead]], [[touch]] and [[withdraw]] record what a participant's own client
-  * reports of it: how far it has read, when it was seen, what it does. Each is decided against its participant and
-  * the head of that participant's room, read as one state, and writes that participant alone. None takes part in the
-  * exclusion of the room: holding the room orders a unit neither before nor after an acknowledgement; naming the
-  * participant does ([[lockParticipants]]). An acknowledged sequence only grows, whatever the order in which
+  * reports of it: how far it has read, when it was seen, what it does. Each writes its participant alone, as that
+  * participant is when it is written, and uses a head of the participant's room: one the room had no later than
+  * that, so that no acknowledged sequence exceeds the head of its room. The participant and the head are of one
+  * state where the unit named the participant before the call ([[lockParticipants]]); without that a store may take
+  * the head from an earlier state than the participant, when another unit changed the participant meanwhile. None
+  * takes part in the exclusion of the room: holding the room orders a unit neither before nor after an
+  * acknowledgement; naming the participant does. An acknowledged sequence only grows, whatever the order in which
   * acknowledgements take effect; a sight and an activity are those of the acknowledgement that took effect last. An
   * acknowledgement is a write of its unit of work as any other, and no store records it later than its unit ends:
   * every later unit of work reads it. The roster and the cursor of a returning session show it, the room list counts
@@ -260,22 +263,26 @@ trait ChatTransaction extends ChatReads {
     * last-seen time are kept. */
   def rejoin(id: Long, displayName: String, about: String, at: Instant): Participant
   /** Records that a live tab of the active person reports the room at `at`: its report time and its last sight become
-    * `at`, unless a report after `unlessAfter` is recorded already; the room head when it was recorded, empty otherwise.
-    * An acknowledgement. */
+    * `at`, unless a report after `unlessAfter` is recorded already. When it was recorded it answers a head of the
+    * room, as [[seen]] does; empty otherwise. An acknowledgement. */
   def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int]
-  /** Ends the person's report (no live tab shows the room any more), leaving its last sight; the room head when a report
-    * was recorded, empty otherwise. An acknowledgement. */
+  /** Ends the person's report (no live tab shows the room any more), leaving its last sight. When a report was
+    * recorded it answers a head of the room, as [[seen]] does; empty otherwise. An acknowledgement. */
   def withdraw(id: Long): Option[Int]
   def leave(id: Long, at: Instant): Unit
-  /** Records a pull of an active participant: it acknowledges `after`, never backwards and never beyond the head of
-    * its room, which is read in the same state and returned with it; its sight becomes `at`, and its activity the
-    * reported one when one is given (only a pull's first read gives one). The participant as it is after that; from
-    * this call to the end of the unit no other unit's change of the participant takes effect, as after
-    * [[lockParticipants]] for it. Empty when it is not active (any more). An acknowledgement. */
+  /** Records a pull of an active participant: it acknowledges `after`, never backwards and never beyond a head of its
+    * room, which is returned with it. Where the unit named the participant before ([[lockParticipants]]), that head is
+    * the room's in the state in which the participant is written. Otherwise it is one the room had no later than that:
+    * the participant's acknowledged sequence, which another unit raised meanwhile, can then be above the head
+    * returned, and is never above the room's. Its sight becomes `at`, and its activity the reported one when one is
+    * given (only a pull's first read gives one). The participant as it is after that; from this call to the end of the
+    * unit no other unit's change of the participant takes effect, as after [[lockParticipants]] for it. Empty when it
+    * is not active (any more). An acknowledgement. */
   def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen]
-  /** Moves the acknowledged sequence of an active participant forward to `seq`, never backwards and never beyond the
-    * head of its room, read in the same state; the value afterwards, or empty when it is not active. An
-    * acknowledgement. */
+  /** Moves the acknowledged sequence of an active participant forward to `seq`, never backwards and never beyond a
+    * head of its room: as for [[seen]], the head of the state in which the participant is written where the unit
+    * named the participant before, otherwise one the room had no later than that. The value afterwards, or empty when
+    * it is not active. An acknowledgement. */
   def markRead(id: Long, seq: Int): Option[Int]
 
   /** Stores the message with the outlooks its post reports and advances the room head to its sequence, which must be
