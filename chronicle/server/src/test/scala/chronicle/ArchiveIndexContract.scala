@@ -406,6 +406,22 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
       assertEquals(result.rows.map(_.head.id),expected.map(_.head.id),expression); assertEquals(result.total,expected.size.toLong,expression)
     }
     assertEquals(browse(s,"a",query("tag:TAG",ArchiveSort.Title,SortDirection.Asc,None,100)).total,6L)
+    def total(expression: String): Long = browse(s,"a",query(expression,ArchiveSort.Title,SortDirection.Asc,None,100)).total
+    // In the cases' own values: a row without a key is last in both directions, and rows of one key are in the order of their ids in both.
+    for(direction <- List(SortDirection.Asc,SortDirection.Desc)) {
+      val byProject=browse(s,"a",query("",ArchiveSort.Project,direction,None,100)).rows
+      assertEquals(byProject.map(_.head.metadata.project.nonEmpty),List.fill(5)(true)++List.fill(4)(false),direction.toString)
+      assertEquals(byProject.drop(5).map(_.head.id.toString),byProject.drop(5).map(_.head.id.toString).sorted,direction.toString)
+      val alphas=browse(s,"a",query("",ArchiveSort.Title,direction,None,100)).rows.filter(row => TextFold.fold(row.head.metadata.title)=="alpha").map(_.head.id.toString)
+      assertEquals(alphas,alphas.sorted,direction.toString); assertEquals(alphas.size,2)
+    }
+    // An operand is folded as the stored text is, nothing in it is a wildcard, and the owner is compared exactly.
+    assertEquals(total("mode:lexical MESSAGE"),9L); assertEquals(total("mode:lexical ΟΔΟΣ"),2L)
+    assertEquals(total("mode:lexical \"m_ssage\""),0L); assertEquals(total("mode:lexical \"mes%\""),0L)
+    assertEquals(total("user:a"),9L); assertEquals(total("user:A"),0L)
+    // A purged session leaves the archive.
+    s.purge(everything.head.head.id)
+    assertEquals(browse(s,"a",query("",ArchiveSort.Title,SortDirection.Asc,None,100)).rows.map(_.head.id),everything.drop(1).map(_.head.id))
   }}
   test("a relevance-ordered page has the rows, the count and the provenance of the column-ordered one in every mode, pages without repeating or skipping, and names its ranking in a cursor no other order or rule accepts") { withStore { s =>
     val first=publish(s,"a",source(List("needle first")).copy(metadata=Fixtures.snapshot().metadata.copy(title="first")))

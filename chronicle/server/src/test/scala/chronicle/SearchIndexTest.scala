@@ -311,6 +311,9 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     stored(s,"b",tagged(List("popular")),List(List("popular")))
     stored(s,"b",tagged(List("popular")),List(Nil))
     assertEquals(s.search.facets("b",none).tags,List(Facet("popular",2),Facet("B",1),Facet("Z",1),Facet("a",1),Facet("b",1),Facet("\ufffd",1),Facet("\ud800\udc00",1)))
+    // The tag catalog of the same tags, one a page: by code point of the tag itself, not of its fold (`B` before `a`).
+    val catalog=Iterator.unfold(Option.empty[String])(after => s.search.tags("b",tagQuery("",after,1)).headOption.map(facet => facet.value -> Some(facet.value))).toList
+    assertEquals(catalog,List("B","Z","a","b","popular","\ufffd","\ud800\udc00"))
   }}
 
   // The tag catalog: the cases of TagSearchTest that assert what the port fixes, whole.
