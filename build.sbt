@@ -159,14 +159,20 @@ lazy val retrievalClickhouse = project.in(file("shared/retrieval-clickhouse")).d
 // Haystack's suites on its third store. The suites of the ClickHouse storage (haystack.storage.clickhouse) are the classes of the server's test sources whose
 // names hold "ClickHouse": the ClickHouse legs of the contract suites, beside their Memory and Postgres legs, and what only that store has. They need a
 // ClickHouse server the runner owns and run in this configuration (haystack/scripts/test-clickhouse.sh: haystackServer/ClickHouseSuites/testFull); every other
-// suite runs in Test (haystack/scripts/test-postgres-scala.sh), which needs PostgreSQL only. Each suite is in exactly one of the two; both write their JUnit XML
+// suite runs in Test (haystack/scripts/test-postgres-scala.sh), which needs PostgreSQL only. Each suite is in exactly one configuration; all write their JUnit XML
 // to haystack/server/target/test-reports, which each runner empties first.
 lazy val ClickHouseSuites = config("clickHouseSuites").extend(Test)
-def onClickHouse(suite: String): Boolean = suite.contains("ClickHouse")
+// The provisioned lane: the suites whose names hold "Provisioned" run the engine and Haystack's storage as the restricted user of a database that the managed
+// ClickHouse provider made (nix/clickhouse), on a server started from the provider's written configuration (haystack/scripts/test-clickhouse-provisioned.sh:
+// haystackServer/ProvisionedSuites/testFull). They cannot create a database, so they are in neither of the two configurations above.
+lazy val ProvisionedSuites = config("provisionedSuites").extend(Test)
+def onProvisioned(suite: String): Boolean = suite.contains("Provisioned")
+def onClickHouse(suite: String): Boolean = suite.contains("ClickHouse") && !onProvisioned(suite)
 // The ClickHouse storage composes the engine and the two shared adapters; its suites take the engine's owned-server fixtures by a test-to-test dependency.
-lazy val haystackServer = project.in(file("haystack/server")).dependsOn(haystackContracts, serviceRuntime, serviceAuth, losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse).configs(ClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks)).settings(
-  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite)),
+lazy val haystackServer = project.in(file("haystack/server")).dependsOn(haystackContracts, serviceRuntime, serviceAuth, losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse).configs(ClickHouseSuites, ProvisionedSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(ProvisionedSuites)(Defaults.testTasks)).settings(
+  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite) && !onProvisioned(suite)),
   ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
+  ProvisionedSuites / testOptions := Seq(Tests.Filter(onProvisioned)),
   name := "haystack-server",
   Compile / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "migrations",
   Compile / mainClass := Some("haystack.Main"),

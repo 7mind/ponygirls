@@ -383,6 +383,22 @@ The suites never start a server: the runner owns one through the engine's fixtur
 `ponygirls-ch-test-<token>` for development), and each store of a case is a database of its own on it, with one
 engine. Without the fixture's environment every case fails.
 
+Those suites are the server's administrator in databases they create. **The provisioned lane** runs the engine and this
+storage as a service does in production: as the restricted user of one database that the managed ClickHouse provider
+made (`nix/clickhouse`), on a server started from the provider's written configuration by the provider's own script
+(`nix/tests/with-provisioned-clickhouse.py`). It is one suite, `ProvisionedClickHouseTest`, whose cases share the one
+database the key has: the engine's tables, a unit with staged rows and the text index; `migrate`, an item commit with
+its projection, a search, a declared sign-in, and the index's put, claim, accept and publish; that nothing of another
+key's database is reached; that no statement is answered without the user's secret. A statement that needs a
+privilege the provider does not grant fails here.
+
+```
+haystack/scripts/test-clickhouse-provisioned.sh                        # in nix develop .#backend or .#chronicle
+haystack/scripts/test-clickhouse-provisioned.sh --withhold=INSERT      # development: which statement needs a privilege
+haystack/scripts/test.sh provisioned                                   # the same runner as a part of the inner loop
+nix build .#checks.x86_64-linux.haystack-clickhouse-provisioned-jvm    # the check, a member of verify-haystack and verify-all
+```
+
 The suites of the ClickHouse storage are the classes of the server's test sources whose names hold `ClickHouse`. The
 build runs them in a configuration of their own (`haystackServer/ClickHouseSuites/testFull`) and every other suite in
 `Test` (`haystack/scripts/test-postgres-scala.sh`, the check `haystack-jvm`), so that the in-memory and PostgreSQL

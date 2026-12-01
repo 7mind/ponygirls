@@ -310,6 +310,11 @@ shared/scripts/test.sh clickhouse                               # the same runne
 nix build .#checks.x86_64-linux.clickhouse-runtime-jvm          # the check, a member of verify-haystack and verify-all
 ```
 
+These suites run as the server's administrator, in databases they create, on a server with its embedded configuration.
+The engine as a service's restricted user, on a server with a written configuration, runs in the provisioned lane of
+the managed provider (`haystack/scripts/test-clickhouse-provisioned.sh`, check `haystack-clickhouse-provisioned-jvm`;
+`nix/clickhouse/README.md` says which privileges that user holds and what the server sets).
+
 The suites never start a server. `nix/tests/with-owned-clickhouse.py COMMAND…` owns one and gives the command
 `CLICKHOUSE_TEST_URL`, `CLICKHOUSE_TEST_USER`, `CLICKHOUSE_TEST_PASSWORD_FILE` (Docker only),
 `CLICKHOUSE_TEST_CONTROL` (`kill`: SIGKILL; `start`: the same data and port again) and
