@@ -10,7 +10,9 @@ import java.util.UUID
   * staging of attempts that ended, deletes old terminal attempts); merges the fragment trigram index's pending list;
   * deletes the staged generations no run will continue; completes the retirement of replaced lineages, replaced
   * generations' search rows, explicitly retired generations' derived rows and superseded ranges of search rows. Reads
-  * and search never depend on it (they join on the head's epoch and count, and on the published generation). Each
+  * of a session and of raw files never depend on it, and no hit of a search does (they join on the head's epoch and
+  * count, and on the published generation); whether a semantic search is answered at all can, while the entries a
+  * pass has not yet removed fill its scan's budget ([[StorageMaintenance]], ''Search''). Each
   * statement touches at most `rowsPerStatement` rows, the merge the pending list, in a transaction of its own on `db`
   * (the server's: `Database.maintenance`, every transaction behind the publication gate).
   *

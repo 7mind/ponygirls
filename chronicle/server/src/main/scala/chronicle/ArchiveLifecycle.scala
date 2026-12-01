@@ -80,8 +80,11 @@ final case class ClaimOrderReseed(rows: Int,bulk: Int) {
   *    login, whether it is enabled and its credential (a declared user the store did not know is new; one whose
   *    credential changed loses its browser sessions). So a user that the declaration no longer has, or declares
   *    disabled, is disabled and keeps everything it owns. Each user that this changes advances the security epoch
-  *    ([[AccessEpochs]]). A declared id or login that an imperative account has taken refuses the start. While the
-  *    imperative accounts are switched on, each active one is enabled again with its own credential;
+  *    ([[AccessEpochs]]). A declared id or login that an imperative account has taken refuses the start. A login is
+  *    held by one user of the store, declared now or earlier (a user that is no longer declared is disabled and keeps
+  *    its login): a declaration that gives a user a login another holds is refused by the store itself, a
+  *    [[StorageFailure]] of the class `Fault`, and the phase leaves nothing. While the imperative accounts are switched
+  *    on, each active one is enabled again with its own credential;
   *  - the configured tokens are reconciled: each is added, or written again with its secret's hash, name and grants
   *    (its time of creation kept), and a configured token that the declaration no longer has is removed; issued tokens
   *    stay. Refused, `config`: an owner with more tokens than TokenPolicy.maximumPerOwner, a configured id or secret
@@ -96,8 +99,9 @@ final case class ClaimOrderReseed(rows: Int,bulk: Int) {
   * they prepare. They change nothing that the first phase did. Each may refuse the start, `migration-required`, with
   * the operator's remedy.
   *
-  * A failure of the store itself is a [[StorageFailure]]; a refusal of the start is a DomainError (`config`,
-  * `migration-required`, or the account plane's own code). */
+  * A failure of the store itself is a [[StorageFailure]], its refusal of a login that another user holds among them;
+  * every other refusal of the start is a DomainError (`config`, `migration-required`, or the account plane's own
+  * code). */
 trait ArchiveLifecycle {
   /** Starts the archive for `declaration` (above). `report` receives the start's progress lines once the whole start
     * has succeeded, and none of a start that failed: one line, [[ArchiveLifecycle.startFillLine]], with the number of
