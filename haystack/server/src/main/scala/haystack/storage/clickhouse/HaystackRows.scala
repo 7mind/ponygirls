@@ -7,7 +7,7 @@ import io.circe.parser.parse
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.time.Instant
-import ponygirls.clickhouse.{Columns, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable}
+import ponygirls.clickhouse.{Columns, KeyRange, ReadView, Row}
 
 /** The name space of Haystack's own rows in its `control` table: every kind that starts with `haystack.`, and no other.
   * The account adapter owns `account.` and the retrieval adapter `retrieval.`; a row of theirs is read here only through
@@ -26,6 +26,9 @@ object HaystackKinds {
   val Store = "haystack.store"
   /** The current revision of an item (`items`). Key: the qualified id. Body: [[ItemRow]]. */
   val Item = "haystack.item"
+  /** What a read of the current items goes by: for each item one small row, written with the item's own. Key: the
+    * qualified id. Body: empty; `n1`: what the item's row weighs in an answer ([[WeightRow]]). */
+  val Weight = "haystack.weight"
   /** One row for each revision of an item (`item_revisions` without the text). Key: `<qualified id>/<revision>`.
     * Body: [[RevisionRow]]. */
   val Revision = "haystack.revision"
@@ -91,34 +94,53 @@ private[clickhouse] object ItemRow {
 
   /** Some current items in key order, and whether more follow the last of them. */
   final case class Page(items: Vector[StoredItem], more: Boolean)
-  /** The rows of [[HaystackKinds.Item]] after the key `after` (`""`: from the first) in key order, as one statement at the
-    * unit's snapshot: at most `rows` of them, and as many as fit `bytes` of keys and bodies (always one). A document
-    * is up to 1 MiB, so a page is cut by what it weighs and not by a number of rows: an answer stays below the
-    * engine's bound whatever the items hold, and a store of small items is read in few statements. */
+  /** The current items after the key `after` (`""`: from the first) in key order: at most `rows` of them, and as many
+    * as weigh `bytes` at the most (always one). Two bounded reads of the unit's state, each a range of keys with a
+    * limit, so that the server reads on from `after` and stops, whatever follows: the items' weights
+    * ([[WeightRow]], `rows + 1` small rows), and then exactly the items that fit. A document is up to 1 MiB, so a page
+    * is cut by what it weighs and not by a number of rows: an answer stays below the engine's bound whatever the
+    * items hold, and a store of small items is read in few statements. */
   def page(view: ReadView, after: String, rows: Int, bytes: Long): Page = {
-    val read = view.select(SnapshotQuery(
-      s"""SELECT key, body, following FROM (SELECT key, body, count() OVER () AS following,
-         |sum(length(key) + length(body) + $LineBytes) OVER (ORDER BY key ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS reach FROM items WHERE key > {after:String})
-         |WHERE reach <= {weight:UInt64} OR reach = length(key) + length(body) + $LineBytes ORDER BY key ASC LIMIT {most:UInt64}""".stripMargin,
-      List(SnapshotTable("items", HaystackKinds.Item, "")), List("after" -> Parameter.Text(after), "weight" -> Parameter.Whole(bytes), "most" -> Parameter.Whole(rows.toLong))))(
-      record => (record.text("key"), record.text("body"), record.whole("following")))
-    Page(read.map((key, body, _) => stored(key, body)), read.headOption.exists(_._3 > read.size))
+    val beyond = Option.when(after.nonEmpty)(after)
+    val listed = view.range(KeyRange(HaystackKinds.Weight, "", beyond, rows + 1, reverse = false))
+    var weight = 0L
+    val fitting = listed.take(rows).takeWhile { row => weight += row.columns.n1; weight <= bytes || weight == row.columns.n1 }
+    val more = fitting.size < listed.size
+    // One row more than the weights name where none follows them: an item after the last weight would be read here.
+    val read = view.range(KeyRange(HaystackKinds.Item, "", beyond, fitting.size + (if (more) 0 else 1), reverse = false))
+    // One commit writes an item's row and its weight. Rows that do not name the same items are a broken store, and
+    // an item that a read by the weights would leave out is never passed over in silence.
+    if (read.map(_.key) != fitting.map(_.key)) broken(What)
+    Page(read.map(stored), more)
   }
-  /** What a row costs in an answer beside its key and its body. */
-  private val LineBytes = 64
   /** Every current item, page by page; the pages are of the unit's one state. */
-  def all(view: ReadView, rows: Int, bytes: Long): Vector[StoredItem] = {
+  def all(view: ReadView, bytes: Long): Vector[StoredItem] = {
     val found = Vector.newBuilder[StoredItem]
     var after = ""
     var more = true
     while (more) {
-      val read = page(view, after, rows, bytes)
+      val read = page(view, after, WeightRow.PerRead, bytes)
       found ++= read.items
       read.items.lastOption.foreach(last => after = last.key.qualified)
       more = read.more
     }
     found.result()
   }
+}
+
+/** What an item's row weighs: for each item one small row under the item's key, written with the item's row, by which
+  * a read of many items is cut into answers of a bounded size without the server reading a document to weigh it. */
+private[clickhouse] object WeightRow {
+  /** What a row costs in an answer beside its key and its body. */
+  private val LineBytes = 128
+  /** The weights one statement asks for at the most. A key is at most 6 145 characters of ASCII (two components of
+    * 1 024 bytes, percent-encoded), so an answer of them stays under 50 MiB, and is 1.5 MiB for keys of 100 characters. */
+  val PerRead = 8192
+  private def utf8(text: String): Long = text.getBytes(UTF_8).length.toLong
+  /** The key and the body of the item's row in UTF-8 and the rest of its line: at least half of what the row is in
+    * an answer (the server escapes a body). */
+  def of(item: Row): Long = utf8(item.key) + utf8(item.body) + LineBytes
+  def row(item: Row): Row = Row(HaystackKinds.Weight, item.key, "", Columns("", "", of(item), 0L, 0L, Vector.empty, Vector.empty))
 }
 
 /** One revision of an item, without its text: what `history` lists, and what `revision` adds to the text. */

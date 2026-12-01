@@ -48,7 +48,7 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     * no item has such a key. */
   private def keyOf(key: ItemKey): Option[String] = try Some(key.qualified) catch { case fault: Fault if fault.code == "invalid-id" => None }
   private def readCurrent(view: ReadView, key: String): Option[StoredItem] = view.get(HaystackKinds.Item, key).map(ItemRow.stored)
-  private def everything(view: ReadView): Vector[StoredItem] = ItemRow.all(view, PageRows, pageBytes)
+  private def everything(view: ReadView): Vector[StoredItem] = ItemRow.all(view, pageBytes)
 
   def current(key: ItemKey): IO[Option[StoredItem]] = keyOf(key).fold(IO.pure(Option.empty[StoredItem]))(item => engine.read(readCurrent(_, item)))
   def revision(key: ItemKey, revision: Long): IO[Option[StoredItem]] = keyOf(key).filter(_ => revision >= 1 && revision <= Int.MaxValue).fold(IO.pure(Option.empty[StoredItem])) { item =>
@@ -100,7 +100,9 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
 
   private def write(view: WriteView, item: String, stored: StoredItem, token: String): Unit = {
     val at = Keys.revision(item, stored.revision)
-    view.put(ItemRow.row(stored))
+    val row = ItemRow.row(stored)
+    view.put(row)
+    view.put(WeightRow.row(row))
     view.put(RevisionRow(stored.metadata, token).row(at))
     view.put(Row(HaystackKinds.Document, at, stored.documentCanonical, Columns.empty))
     // In the unit that writes the item: a projection the index refuses leaves neither the revision nor its recorded outcome.
@@ -135,8 +137,6 @@ object ClickHouseItemRepository {
   /** The keys and bodies one statement of a read of all items asks for: an answer of at most twice that and one
     * document, 18 MiB, well below the 64 MiB an engine with production's bounds accepts. */
   val PageBytes: Long = 8L * 1024 * 1024
-  /** The most rows one such statement returns. */
-  private val PageRows = 10000
   /** The items one unit of start-up projects: a unit lasts at most the engine's bound (60 s in production), and an
     * item whose projection changed costs a staged `INSERT` and the index's reads. */
   val ProjectionItems = 32
