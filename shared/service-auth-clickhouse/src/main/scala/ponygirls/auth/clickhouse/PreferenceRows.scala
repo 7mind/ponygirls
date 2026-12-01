@@ -1,7 +1,6 @@
 package ponygirls.auth.clickhouse
 
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference, IndexingPreferences, IndexingService}
-import ponygirls.clickhouse.Columns
 
 /** [[IndexingPreferences]] of one service over the rows of one unit of work of the engine ([[UnitRows]]): one row for
   * each service and exact account id, as `IndexingPreferenceSql` keeps them, and the same rule for the epoch
@@ -9,8 +8,8 @@ import ponygirls.clickhouse.Columns
   *
   * An account id that UTF-8 cannot encode is `invalid`, in a read as in a write, before anything of the store is
   * touched: such a refusal does not end the unit. Any other id is kept apart from every other by its owner key, U+0000
-  * and all. Where the rows are and what their typed columns hold, for a statement of another adapter, is
-  * [[IndexingPreferenceLayout]]'s to say: a row is written with its body and those columns together.
+  * and all. A preference is the typed columns of its row, which is also what a statement of another adapter reads
+  * ([[IndexingPreferenceLayout]]): it has one form in the store.
   *
   * `lock` has nothing to take and nothing to read: the unit reads one state, and a change it makes lands only on that
   * state. Of two units that change one owner's preference, in one process one runs after the other and reads what the
@@ -32,8 +31,7 @@ private[clickhouse] final class PreferenceRows(rows: UnitRows, service: Indexing
     rows.call {
       val before = PreferenceRows.read(rows, key)
       val next = IndexingPreference.changed(before, select(before), policy)
-      if (next != before) rows.put(AccountKinds.IndexingPreference, key, AccountCodecs.encode(next),
-        Columns.empty.copy(s1 = AccountCodecs.choice(next.choice), s2 = AccountCodecs.choice(next.overrideChoice), n1 = next.epoch))
+      if (next != before) rows.put(AccountKinds.IndexingPreference, key, "", AccountCodecs.columns(next))
       next
     }
   }
@@ -43,6 +41,6 @@ private[clickhouse] object PreferenceRows {
   def key(service: IndexingService, owner: String): String = IndexingPreferenceLayout.prefix(service) + IndexingPreferenceLayout.key(owner)
   /** The preference under `key`; `inherited` for an account without a row. */
   def read(rows: UnitRows, key: String): IndexingPreference = rows.call {
-    rows.get(AccountKinds.IndexingPreference, key).fold(IndexingPreference.inherited)(AccountCodecs.preference(AccountKinds.IndexingPreference, _))
+    rows.row(AccountKinds.IndexingPreference, key).fold(IndexingPreference.inherited)(row => AccountCodecs.preference(AccountKinds.IndexingPreference, row.columns))
   }
 }
