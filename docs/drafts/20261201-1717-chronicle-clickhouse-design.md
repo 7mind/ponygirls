@@ -1221,10 +1221,10 @@ A6; F8 for A4b; F10 for A7 only. The migration tool (step 4) is after A7 and not
   rebuild over thousands of heads was not measured; nor any unit near the 60 s or the block's bound (C6, C7).
 - **Group commit**: one Python thread as the committer, on one host, 6 s a cell. Built in the script and forced:
   who is answered when a member throws, and who leaves on a refusal by `lease`. Not built or measured: a member's
-  bounds and units submitted alone; the margin for a lease; the answers of the close (4.5's table, its last two rows
-  but one) and of a group that outlived its bound; a stage recorded again; a used-up token and a void header under
-  a group (the kills did not reach them); two processes with groups over time; the saturation rate of Chronicle's
-  own mix; which reads of an adapter's own statement count as reading a member's put (by declared table and prefix:
+  bounds and units submitted alone; the margin for a lease; the answers of the close and of a group that outlived
+  its bound (the last three rows of 4.5's table); a stage recorded again; a used-up token and a void header under a
+  group (the kills did not reach them); two processes with groups over time; the saturation rate of Chronicle's own
+  mix; which reads of an adapter's own statement count as reading a member's put (by declared table and prefix:
   coarse); the engine's Scala implementation.
 - **Collection**: the pass was run by hand-written statements on a log of a million versions. Not tried: the floor
   row and a writer that idled past the horizon; stage ids with the clock and the refusal of an old stage; a staged
