@@ -140,7 +140,9 @@ abstract class HttpAuthenticationCountContract(adapter:StorageAdapter) extends C
       Observed("account token revoke",200,"unknown",session,3),
       // the session is gone when the row is written: before the body, the logout's transaction, the log's own lookup
       Observed("account logout",200,"logout",None,3),
-      Observed("account login",200,"login",None,2),
+      // the sign-in's two transactions (the one that ends for want of the password's verification, the one that
+      // decides), then the log's own lookup
+      Observed("account login",200,"login",None,3),
       Observed("legacy logout",200,"logout",None,3)).map(_.line))
   }}
 }

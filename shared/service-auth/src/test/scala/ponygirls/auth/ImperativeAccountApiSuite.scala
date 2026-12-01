@@ -65,6 +65,8 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       AccountUser("Robot/%", "agent", "Robot", None, None, false, AccountOrigin.Declarative)), Set("root"))
     var settings: Option[ImperativeSettings] =
       Some(ImperativeSettings("api", true, false, true, 100, Duration.ofHours(24), "Api test", Set.empty, vault))
+    /** The transactions of the dispatcher: each unit of work of an operation is one, the units that end for want of a
+      * password derivation included. */
     var transactionCount = 0
     /** Every password verification of the imperative core, by the encoded hash it checked against, in order. */
     val derivations = scala.collection.mutable.ArrayBuffer.empty[String]
@@ -97,36 +99,39 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
     def accounts: Vector[StoredImperativeUser] = users.users
     val replies = scala.collection.mutable.ArrayBuffer.empty[AccountReply]
     val limiter = new AttemptLimiter(AttemptLimiter.Capacity, AttemptLimiter.RequestsPerAddress, clock)
-    val api = new ImperativeAccountApi(limiter, gate)
+    val api = new ImperativeAccountApi(limiter, gate, new PasswordDerivations(hasher))
     private var addresses = 0
     new Accounts(rows, clock).reconcile(declared.users)
 
-    def transaction[A](work: (ImperativeAccounts, Accounts) => A): A = rows.transaction(users.transaction {
+    def transaction[A](work: (ImperativeAccounts, Accounts) => A): A = transaction(Derived.none)(work)
+    /** One unit of work, whose core holds the derivations made before it and no hasher. */
+    def transaction[A](derived: Derived)(work: (ImperativeAccounts, Accounts) => A): A = rows.transaction(users.transaction {
       val shared = new Accounts(rows, clock)
       lazy val core: ImperativeAccounts = new ImperativeAccounts(recorded, settings, declared, new Sessions(shared, rows, () => core.directory),
-        _ => false, hasher, clock)
+        _ => false, derived, clock)
       work(core, shared)
     })
     val transactions: ImperativeTransactions = new ImperativeTransactions {
       // The stores are not thread-safe; a database serializes the same work through its locks.
-      def run[A](work: ImperativeAccounts => A): IO[A] = IO(Fixture.this.synchronized {
+      def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] = IO(Fixture.this.synchronized {
         transactionCount += 1
-        transaction((core, _) => work(core))
+        transaction(derived)((core, _) => work(core))
       })
     }
     private val preferences = new MemoryIndexingPreferences
     def indexingTransactions(policy: IndexingPolicy): IndexingAccountTransactions = new IndexingAccountTransactions {
-      def run[A](work: (ImperativeAccounts, IndexingPreferences) => A): IO[A] =
-        transactions.run(core => preferences.transaction(work(core, preferences.store(IndexingService.Haystack, policy))))
+      def run[A](derived: Derived)(work: (ImperativeAccounts, IndexingPreferences) => A): IO[A] =
+        transactions.run(derived)(core => preferences.transaction(work(core, preferences.store(IndexingService.Haystack, policy))))
     }
     def indexing(policy: IndexingPolicy, request: AccountRequest): AccountReply =
       record(api.handleIndexing(policy, declared, indexingTransactions(policy), request))
-    /** The service's declarative path, with the test hasher in place of PBKDF2. */
-    val declarative: DeclarativeLogin = (login, secret, previous) => IO(transaction { (core, shared) =>
+    /** The service's declarative path, with the test hasher in place of PBKDF2: the password is checked before the
+      * transaction, as a service's is. */
+    val declarative: DeclarativeLogin = (login, secret, previous) => IO {
       val user = declared.users.find(_.login.contains(login)).filter(found => FastPasswordHasher.verify(secret.toCharArray, found.passwordHash.get))
         .getOrElse(throw AccountFailure("unauthorized"))
-      SignedIn(user, shared.establish(core.directory, user.id, previous).session)
-    })
+      transaction((core, shared) => SignedIn(user, shared.establish(core.directory, user.id, previous).session))
+    }
 
     /** A fresh client address per request, so that the per-address windows stay out of the way. */
     def address(): String = {
@@ -682,8 +687,8 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       val release = Deferred.unsafe[IO, Unit]
       val verifications = new AtomicInteger(0)
       val held: ImperativeTransactions = new ImperativeTransactions {
-        def run[A](work: ImperativeAccounts => A): IO[A] =
-          IO(verifications.incrementAndGet()).flatMap(count => if (count <= limit) entered.release *> release.get else IO.unit) *> fixture.transactions.run(work)
+        def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] =
+          IO(verifications.incrementAndGet()).flatMap(count => if (count <= limit) entered.release *> release.get else IO.unit) *> fixture.transactions.run(derived)(work)
       }
       def attempt(secret: String): IO[AccountReply] = fixture.api.handle(fixture.settings, fixture.declared, held,
         fixture.requestAs(root, E.Post, "/admin/users/alice/admin", json(s"""{"admin":true,"currentPassword":"$secret"}""")))
@@ -694,7 +699,9 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
         _ <- release.complete(())
         failed <- running.traverse(_.joinWithNever)
       } yield (failed, excess)).unsafeRunSync()
-      assertEquals((excess.status, excess.retryAfterSeconds, verifications.get), (429, Some(AttemptLimiter.ProofWindow.getSeconds), limit))
+      // Each of the proofs entered two units of work: the one that asked for its derivation, held above, and the one
+      // that decided. The attempt beyond the window entered none.
+      assertEquals((excess.status, excess.retryAfterSeconds, verifications.get), (429, Some(AttemptLimiter.ProofWindow.getSeconds), 2 * limit))
       failed.foreach { refused =>
         assertError(refused, 403, "proof-rejected")
         assertEquals(refused.events.map(event => (event.kind, event.actor, event.target)), Vector((AccountEventKind.ProofRejected, Some("root"), Some("alice"))))
@@ -712,7 +719,7 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       val fixture = new Fixture(gate)
       val (entered, release) = (Deferred.unsafe[IO, Unit], Deferred.unsafe[IO, Unit])
       val held: ImperativeTransactions = new ImperativeTransactions {
-        def run[A](work: ImperativeAccounts => A): IO[A] = entered.complete(()) *> release.get *> fixture.transactions.run(work)
+        def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] = entered.complete(()) *> release.get *> fixture.transactions.run(derived)(work)
       }
       def login(transactions: ImperativeTransactions): IO[AccountReply] = {
         val address = fixture.address()
@@ -741,7 +748,8 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       assertError(refused, 503, "unavailable")
       assertEquals(refused.retryAfterSeconds, Some(ImperativeAccountApi.UnavailableRetryAfterSeconds))
       assertError(admitted, 401, "unauthorized")
-      assertEquals(fixture.transactionCount, 1)
+      // The admitted sign-in alone entered units of work: the one that asked for its derivation and the one that decided.
+      assertEquals(fixture.transactionCount, 2)
       assert((1 to AttemptLimiter.SignupsPerAddress).forall(_ => fixture.limiter.reserveSignup(address).isRight))
       assert((AttemptLimiter.SignupsPerAddress + 1 to AttemptLimiter.SignupsGlobal).forall(n => fixture.limiter.reserveSignup(s"203.0.113.$n").isRight))
     } finally close.unsafeRunSync()

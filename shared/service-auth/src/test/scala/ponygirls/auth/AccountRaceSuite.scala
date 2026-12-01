@@ -52,6 +52,9 @@ final class AccountRaceSuite extends munit.FunSuite {
     catch { case scala.util.control.NonFatal(error) => c.rollback(); Left(error) }
   }
   private lazy val raceHash = Password.hash("synthetic-race-password".toCharArray)
+  /** The check of the race password against the hash of these users, made before any connection of a case holds a
+    * transaction: nothing is derived on a connection (owner decision Q266). */
+  private lazy val raceVerified: Derived = DerivedBefore.signIn("synthetic-race-password", raceHash)
   private def declared(id: String): AccountUser = AccountUser(id, "human", id, Some(id), Some(raceHash), true, AccountOrigin.Declarative)
   private def reset(users: Vector[AccountUser]): Unit = Using.resource(connection()) { setup =>
     AccountSql.initialize(setup)
@@ -68,7 +71,7 @@ final class AccountRaceSuite extends munit.FunSuite {
     try Using.resource(connection()) { holder =>
       val pid = scalar(holder, "SELECT pg_backend_pid()")
       AccountSql.reconcile(holder, withCarol)
-      val carol = AccountSql.login(holder, withCarol, "carol", "synthetic-race-password")
+      val carol = AccountSql.login(holder, withCarol, "carol", "synthetic-race-password", raceVerified)
       AccountSql.issue(holder, withCarol, carol.credential, "Carol client")
       val waiting = executor.submit(committed(c => AccountSql.reconcile(c, withBob)))
       awaitBlockedBy(pid, 1)
@@ -88,7 +91,7 @@ final class AccountRaceSuite extends munit.FunSuite {
     val restored = Vector(declared("alice"), declared("bob"))
     reset(renamed)
     val previous = Using.resource(connection()) { c =>
-      val session = AccountSql.login(c, renamed, "alice-renamed", "synthetic-race-password")
+      val session = AccountSql.login(c, renamed, "alice-renamed", "synthetic-race-password", raceVerified)
       c.commit()
       session
     }
@@ -96,7 +99,7 @@ final class AccountRaceSuite extends munit.FunSuite {
     try Using.resource(connection()) { holder =>
       val pid = scalar(holder, "SELECT pg_backend_pid()")
       AccountSql.reconcile(holder, restored)
-      val replacing = executor.submit(committed(c => AccountSql.loginReplacing(c, restored, "bob", "synthetic-race-password", Some(previous.secret))))
+      val replacing = executor.submit(committed(c => AccountSql.loginReplacing(c, restored, "bob", "synthetic-race-password", raceVerified, Some(previous.secret))))
       awaitBlockedBy(pid, 1)
       val ordered = executor.submit(committed { c =>
         val owners = new PostgresAccounts(c)
@@ -115,6 +118,7 @@ final class AccountRaceSuite extends munit.FunSuite {
   test(s"Effectual GoodCommunication regression: password login waiting behind $boundary cannot re-create authority") {
     val hash = Password.hash("synthetic-race-password".toCharArray)
     val users = Vector(AccountUser("alice", "human", "Alice", Some("alice"), Some(hash), true, AccountOrigin.Declarative))
+    val verified = DerivedBefore.signIn("synthetic-race-password", hash)
     Using.resource(connection()) { setup =>
       AccountSql.initialize(setup)
       Using.resource(setup.createStatement())(_.execute("TRUNCATE ponygirls_account_sessions,ponygirls_account_tokens"))
@@ -128,7 +132,7 @@ final class AccountRaceSuite extends munit.FunSuite {
       val login = executor.submit(new Callable[Either[Throwable, AccountSession]] {
         def call(): Either[Throwable, AccountSession] = Using.resource(connection()) { waiting =>
           try {
-            val session = AccountSql.login(waiting, users, "alice", "synthetic-race-password")
+            val session = AccountSql.login(waiting, users, "alice", "synthetic-race-password", verified)
             waiting.commit()
             Right(session)
           } catch { case scala.util.control.NonFatal(error) => waiting.rollback(); Left(error) }
@@ -163,6 +167,18 @@ final class AccountRaceSuite extends munit.FunSuite {
   }
 
   private val imperativePassword = "synthetic imperative password"
+  private val recoveredPassword = "synthetic recovered password"
+  private val adamPassword = "synthetic admin password"
+  private lazy val adamHash = FastPasswordHasher.hash(adamPassword.toCharArray)
+  /** What the imperative core asks for in these cases, made by the test hasher before any connection holds a
+    * transaction: the hashes of the two new passwords and the proof of the administrator's. */
+  private lazy val imperativeDerived: Derived = DerivedBefore.imperative(FastPasswordHasher, Vector(imperativePassword, recoveredPassword), Vector(adamPassword -> adamHash))
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    raceVerified
+    imperativeDerived
+    ()
+  }
   private val totpSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
   private val raceStart = Instant.parse("2026-01-01T00:00:00Z")
   private val keyDirectory = Files.createTempDirectory("account-race-")
@@ -186,7 +202,7 @@ final class AccountRaceSuite extends munit.FunSuite {
   /** The imperative core as a Haystack-style adapter wires it: shared sessions and fingerprint history on the same connection. */
   private def imperative(c: Connection, declared: DeclaredDirectory, at: Instant): ImperativeAccounts = {
     val sessions = new SharedAccountSessions(c, owner => owner, () => ImperativeAccountSql.directory(c, settings, declared))
-    ImperativeAccountSql.accounts(c, settings, declared, sessions, sessions, FastPasswordHasher, Clock.fixed(at, ZoneOffset.UTC))
+    ImperativeAccountSql.accounts(c, settings, declared, sessions, sessions, imperativeDerived, Clock.fixed(at, ZoneOffset.UTC))
   }
   private def code(at: Instant): String = Totp.code(Totp.decodeSecret(totpSecret).get, Totp.stepAt(at))
   private def signup(c: Connection, declared: DeclaredDirectory, name: String, at: Instant): AccountOutcome[SignupResult] =
@@ -212,7 +228,7 @@ final class AccountRaceSuite extends munit.FunSuite {
     }
     val executor = Executors.newSingleThreadExecutor()
     try Using.resource(connection()) { recovering =>
-      val recovered = signedIn(imperative(recovering, current, later).recover("ivy", code(later), "synthetic recovered password", None))
+      val recovered = signedIn(imperative(recovering, current, later).recover("ivy", code(later), recoveredPassword, None))
       Using.resource(connection()) { creating =>
         val pid = scalar(creating, "SELECT pg_backend_pid()")
         val created = signedIn(signup(creating, current, "newbie", later))
@@ -262,8 +278,7 @@ final class AccountRaceSuite extends munit.FunSuite {
   }
 
   test("Effectual GoodCommunication regression (C5): an admin mutation, a login replacement across owner classes and a full reconciliation complete without a deadlock") {
-    val adamPassword = "synthetic admin password"
-    val adam = declared("adam").copy(passwordHash = Some(FastPasswordHasher.hash(adamPassword.toCharArray)))
+    val adam = declared("adam").copy(passwordHash = Some(adamHash))
     val current = DeclaredDirectory(Vector(adam, declared("bert"), declared("dora")), Set("adam"))
     resetImperative(current)
     val (ivy, admin) = Using.resource(connection()) { c =>
@@ -284,7 +299,7 @@ final class AccountRaceSuite extends munit.FunSuite {
       awaitWaiting(2)
       // Takes dora, then ivy: neither waiter may hold ivy.
       val replacing = executor.submit(committed(c =>
-        AccountSql.loginReplacing(c, ImperativeAccountSql.directory(c, settings, current), "dora", "synthetic-race-password", Some(ivy.session.secret))))
+        AccountSql.loginReplacing(c, ImperativeAccountSql.directory(c, settings, current), "dora", "synthetic-race-password", raceVerified, Some(ivy.session.secret))))
       val replacement = replacing.get(10, TimeUnit.SECONDS)
       assertEquals(replacement.map(_.replaced.map(_.userId)), Right(Some("ivy")))
       holder.commit()
