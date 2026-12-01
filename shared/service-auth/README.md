@@ -133,6 +133,13 @@ no derivation and no unit. The differences that existed remain (an unknown name 
 where a wrong password counts; an invalid user name is refused after its dummy derivation without a read).
 A password change that clears a failure counter writes that row in its second unit too, which is rolled back.
 
+Recorded, not built: besides a replaced hash, two changes between a sign-in's units still cost it a second derivation.
+A result is bound to whether the service refuses the password as a bearer secret, so with `BearerSecretPasswords.Refused`
+a holder of a live token who sends its secret as a password and revokes the token between the attempt's two units gets
+two derivations where the account is judged and one where the result is discarded (no account, a lock). And with
+imperative accounts on, a reload that makes the login a declared one, or switches imperative accounts off, before the
+second unit hands the attempt to the declared sign-in, which derives for itself. Not decided.
+
 In-memory implementations, package `ponygirls.auth`, main sources. Tests and local experiments only: nothing survives
 the process, and production wiring never names them. Each refuses what the tables refuse; its Scaladoc lists where it
 cannot equal PostgreSQL (no lock waits or races: one transaction at a time; ids ordered by code unit; text and
