@@ -1,6 +1,7 @@
 // Specified viewer feature contracts. Real renderers, real HTTP, no CDN access.
 // Credentials are supplied over stdin and redacted from every failure report.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -259,6 +260,67 @@ await check("markdown renders headings, GFM and both fenced diagrams without exe
   assert.ok(uploaded && uploaded.x >= 0 && uploaded.x + uploaded.width <= 375, "timestamp fits a narrow preview viewport");
 }, true);
 
+await check("Markdown downloads a paginated, selectable PDF directly from Raw", async (page, context) => {
+  const key = "pdf-export", name = "docs/guide ü.MARKDOWN";
+  const pdfWorker = assetURL(key, "markdown-pdf-worker.js");
+  const requested = [];
+  context.on("request", request => requested.push(request.url()));
+  await page.addInitScript(() => { window.print = () => { throw new Error("PDF export must not call print()"); }; });
+  await open(page, key, name);
+  const exportPdf = page.getByRole("button", { name: "Download PDF", exact: true });
+  await exportPdf.waitFor();
+  await imagesRendered(page, 3);
+  assert.ok(!requested.includes(pdfWorker), "the generator must not load before export");
+  await page.setViewportSize({ width: 360, height: 800 });
+  assert.equal((await exportPdf.innerText()).trim(), "PDF", "compact action must remain identifiable");
+  assert.ok(await exportPdf.evaluate(el => el.getBoundingClientRect().right <= innerWidth));
+  await page.getByRole("button", { name: "Raw", exact: true }).click();
+  await page.getByLabel("Raw Markdown", { exact: true }).waitFor();
+  const previouslyRequested = requested.length;
+  const [download] = await Promise.all([page.waitForEvent("download"), exportPdf.click()]);
+  assert.match(download.url(), /^blob:/);
+  assert.equal(download.suggestedFilename(), "guide ü.pdf");
+  assert.ok(await page.getByLabel("Raw Markdown", { exact: true }).isVisible(), "export must not switch tabs");
+  assert.deepEqual(requested.slice(previouslyRequested).filter(url => /^https?:/.test(url)), [pdfWorker],
+    "export must not refetch the Markdown, its images or any external resource");
+  const bytes = await readFile(await download.path());
+  assert.match(bytes.subarray(0, 8).toString(), /^%PDF-/);
+  const inspect = (tool, args) => execFileSync(tool, args, { input: bytes, encoding: "utf8", timeout: 5000 });
+  const text = inspect("pdftotext", ["-layout", "-", "-"]);
+  const pages = text.split("\f").filter(part => part.trim());
+  assert.ok(pages.length > 1, "the long document must paginate");
+  assert.match(pages[0], /Markdown PDF: café Привет/);
+  assert.match(pages.at(-1), /Last section[\s\S]*Last paragraph sentinel/);
+  assert.match(text, /☑\s+checklist item/);
+  assert.match(text, /Rendered\s+PDF table cell/);
+  assert.match(text, /-old code line\s*\n\s*\+new code line/);
+  assert.match(text, /Authored text is not viewer chrome/);
+  assert.match(text, /Image unavailable: Outside the artifact/);
+  assert.match(text, /Visible code/);
+  assert.match(text, /Visible cell/);
+  assert.match(text, /1\. one\s+7\. seven\s+8\. eight/);
+  assert.match(text, /Right column marker/);
+  assert.doesNotMatch(text, /Download original|Copy raw|Zoom in|```diff|\[export guide\]|Hidden code|Hidden cell/);
+  assert.equal(inspect("pdfimages", ["-list", "-"]).match(/^\s*\d+\s+\d+\s+image\s/gm)?.length, 3,
+    "both local image occurrences and the rendered diagram must be embedded");
+  const links = inspect("pdfinfo", ["-url", "-"]);
+  assert.match(links, /https:\/\/example\.com\/export-guide/);
+  assert.doesNotMatch(links, /javascript:|viewer-attacker|#last-section|#section/);
+  assert.equal(inspect("pdfinfo", ["-dests", "-"]).match(/^\s*\d+\s+\[/gm)?.length, 3,
+    "all headings must remain targets, including the image-only heading");
+  await downloadEqual(page, key, name);
+
+  for (const [file, heading, reason] of [["docs/unsupported.md", "会議録", /PDF fonts do not cover/],
+    ["docs/rtl.md", "مرحبا بالعالم", /does not support right-to-left text/]]) {
+    await open(page, key, file);
+    await exportPdf.click();
+    await page.getByRole("status").filter({ hasText: reason }).waitFor();
+    assert.ok(await page.getByRole("heading", { name: heading, exact: true }).isVisible());
+    assert.ok(await exportPdf.isEnabled(), "a failed export must restore the action");
+    await downloadEqual(page, key, file);
+  }
+});
+
 for (const [key, name] of [["markdown", filename("markdown")], ["directory", "docs/guide ü.md"], ["browse", "README.md"]]) {
   await check(`${key} Markdown hyperlinks preserve safe navigation without automatic external requests`, async (page, context, followLink) => {
     const siblingRequests = [];
@@ -275,6 +337,7 @@ for (const [key, name] of [["markdown", filename("markdown")], ["directory", "do
       if (key === "browse") {
         await page.goto(root(key) + "/", { waitUntil: "domcontentloaded" });
         await shell(page, key, name);
+        assert.equal(await page.getByRole("button", { name: "Download PDF", exact: true }).count(), 0);
       } else await open(page, key, name);
       await markdownRendered(page);
       assert.equal(siblingRequests.length, siblingCount, "rendering must not automatically request a sibling artifact");
@@ -535,7 +598,7 @@ await check("external raw and assets deny locked/revoked grants; unlock permits 
   await favicon(page, key);
   const protectedURLs = [rawURL(key, name), rawURL(key, "assets/picture.png"), downloadURL(key, name),
     rawURL(key, castName), downloadURL(key, castName),
-    ...["viewer.js", "styles.css", "graphviz-worker.js", "pdf.worker.min.mjs", "pdf.renderer.min.mjs", ...castAssets]
+    ...["viewer.js", "styles.css", "graphviz-worker.js", "pdf.worker.min.mjs", "pdf.renderer.min.mjs", "markdown-pdf-worker.js", ...castAssets]
       .map((asset) => assetURL(key, asset))];
   for (const url of protectedURLs) {
     const denied = await fetchBytes(page, url);
@@ -553,6 +616,9 @@ await check("external raw and assets deny locked/revoked grants; unlock permits 
   await imagesRendered(page, 1, 'img[alt="local asset"]');
   await rawEqual(page, key, name);
   await rawEqual(page, key, "assets/picture.png");
+  const exportPdf = page.getByRole("button", { name: "Download PDF", exact: true });
+  const [pdfDownload] = await Promise.all([page.waitForEvent("download"), exportPdf.click()]);
+  assert.equal(pdfDownload.suggestedFilename(), "guide ü.pdf", "the lazy worker can load under an active grant");
 
   // The root has an original index, but its docs/ subdirectory is a real listing.
   await page.getByRole("navigation", { name: "Path", exact: true }).getByRole("link", { name: "docs", exact: true }).click();
@@ -589,7 +655,8 @@ await check("external raw and assets deny locked/revoked grants; unlock permits 
   if (rotatedPassword) secrets.add(rotatedPassword);
   const denied = await fetchBytes(page, rawURL(key, name));
   assert.ok(denied.status >= 400, "revoked cookie must deny a new raw request (not cached display)");
-  for (const url of [rawURL(key, "assets/picture.png"), rawURL(key, castName), ...castAssets.map((asset) => assetURL(key, asset))]) {
+  for (const url of [rawURL(key, "assets/picture.png"), rawURL(key, castName),
+    ...[...castAssets, "markdown-pdf-worker.js"].map((asset) => assetURL(key, asset))]) {
     assert.ok((await fetchBytes(page, url)).status >= 400, "revoked cookie must deny fresh raw and viewer asset requests");
   }
 }, true);
@@ -601,6 +668,7 @@ await check("source files preview as exact numbered text; archives get a downloa
   });
   await page.goto(root("code") + "/", { waitUntil: "domcontentloaded" });
   await shell(page, "code");
+  assert.equal(await page.getByRole("button", { name: "Download PDF", exact: true }).count(), 0);
   const text = page.getByLabel("File text", { exact: true });
   await text.waitFor();
   assert.equal(await text.textContent(), expected("code").toString("utf8"), "text preview must be the exact file text");

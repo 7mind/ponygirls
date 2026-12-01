@@ -587,7 +587,7 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
   private def faviconLink(ctx: Context): String =
     "<link rel=\"icon\" type=\"image/svg+xml\" href=\"" + ctx.mount + "/__manure/viewer/favicon.svg\">"
   private val viewerAssets = Set("viewer.js","graphviz-worker.js","pdf.worker.min.mjs","pdf.renderer.min.mjs","styles.css",
-    "asciinema-player.js","asciinema-player.css")
+    "asciinema-player.js","asciinema-player.css","markdown-pdf-worker.js")
   private def viewerBytes(name: String): IO[Array[Byte]] = IO.blocking {
     val root = config.viewerDir.getOrElse(throw DomainError("not-found"))
     Require(name == "index.html" || viewerAssets(name), "not-found")

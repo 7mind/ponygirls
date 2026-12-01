@@ -77,7 +77,9 @@ viewer with an original-file download. Markdown supports GFM and fenced
 `mermaid`, `dot` and `graphviz` diagrams; other fenced code blocks are syntax
 highlighted and have a Copy control. Rendering uses bundled browser code;
 there are no CDN or external rendering-service requests. External resources in
-Markdown are not loaded automatically.
+Markdown are not loaded automatically. **Download PDF** in a Markdown file's
+viewer saves the formatted document directly in the browser, from either tab.
+**Download original** still returns the source bytes.
 
 Text files open as numbered text whose line numbers are links (`#L12`,
 `#L12-L18`): source code and configuration are syntax highlighted (Python, C and
@@ -662,7 +664,8 @@ directories, so only a started `serve` shows the problem. A complete image confi
   from the repository root. It builds `verify-manure`, a set of exact-input Nix
   checks: the package (with the viewer's Node tests), the Scala suites on owned
   PostgreSQL clusters (`manure-backend`), the target suite against the native ELF
-  (`manure-native`), the client, configuration, JNI and POSIX checks, the NixOS
+  (`manure-native`, including Poppler inspection of downloaded browser PDFs), the
+  client, configuration, JNI and POSIX checks, the NixOS
   and Home Manager evaluations and the shared modules. Unchanged checks are reused
   from the store. `nix build .#manure` alone is only the package gate.
 - Inner loop (inside `nix develop .#chronicle`, after `npm ci` in
