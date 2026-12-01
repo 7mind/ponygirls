@@ -119,8 +119,9 @@ chunk bound as they are, and start. The name is part of the policy's identity an
 version, so start-up no longer meets the old heads' versions: it projects every current item afresh, the affected
 ones and all others. What it costs:
 
-- That start writes every item's head again: measured here on 200 items of about 940 bytes, 5.2 ms an item on
-  PostgreSQL (4.1 when nothing changes) and 65 ms an item on ClickHouse (20 when nothing changes).
+- That start writes every item's head again: measured here on 3 000 items of about 940 bytes, 7 to 10 ms an item
+  on PostgreSQL (4.5 to 5.4 when nothing changes) and 22 to 25 ms an item on ClickHouse (0.2 to 0.4 when nothing
+  changes; "The projection at a start" below).
 - With an embedding endpoint every item is embedded again, since the embedding profile is bound to the policy's
   identity. Lexical queries find every item as soon as the server is ready. Semantic and hybrid queries find an item
   once the worker has embedded it again and count the others as `pending` until then.
@@ -302,7 +303,8 @@ paths.
   stops answering while its unit stays as it is (in the check `haystack-clickhouse-vm`, with the ClickHouse process
   stopped by a signal: the same Haystack process answered `GET /api/v1/health` 200 and reads `503`, and served again
   once the server went on).
-- No start timeout supervises the projection at start ("The native executable": 24 ms an item). The set-up unit
+- No start timeout supervises the projection at start ("The projection at a start": a second or two on a store
+  whose items are projected, 22 to 25 ms for each item that has to be projected). The set-up unit
   runs `check-config` and `migrate` only, which do not grow with the store (a oneshot: no start timeout on NixOS, 180 s
   under Home Manager). The server's unit sets no `Type=` and has no readiness protocol: by systemd's default (`exec`
   on the pinned NixOS's systemd 262, `simple` on older ones) it counts as started once its process runs, so a start
@@ -360,8 +362,10 @@ the `clickhouse` section is `code=config`.
 **In operation, against PostgreSQL** (the measurements are below):
 
 - Every request costs more: an item commit 84 ms against 6.6, a read 14 against 1.5, an exact search 64 against 2.3 at
-  1 000 items and linear in the corpus, a lexical query of 10 hits 333 against 12, start-up 23 ms for each
-  unchanged item against 3.3. Units that write run one at a time in a process, 10 to 25 a second.
+  1 000 items and linear in the corpus, a lexical query of 10 hits 333 against 12. A start costs less than on PostgreSQL
+  while the index holds the items as they are projected (0.2 to 0.4 ms an item against 4.5 to 5.4) and more for each item it
+  has to project (22 to 25 ms against 7 to 10: "The projection at a start"). Units that write run one at a time in a
+  process, 10 to 25 a second.
 - The heap follows the corpus: a search holds every current item decoded, eight of them at once at the most
   ("Heap" below). Size `-Xmx` for the store, not for PostgreSQL's footprint.
 - While the ClickHouse server is away every request is answered `503 unavailable`, and a reload of the accounts
@@ -391,7 +395,7 @@ a transaction, two advisory locks and its constraints.
 | An account transaction reads the identities the items name | A row for each identity, written by the first commit that names it, under the name with ASCII letters in lower case; the account storage reads it through its unit's view (`HaystackIdentityHistory`) |
 | A committed preference decides every later query, claim and free-text atom | The index reads the preference rows in its statements, the item search in its unit, each at its snapshot |
 | `migrate`: the layout and the activity project, or both verified; a refused call changes nothing for a reader; of concurrent calls one takes effect | The tables are made by repeatable statements and stay; the layout of Haystack's kinds, the layout of the account kinds and the binding are one unit, which a refusal leaves unwritten. A second process fails `conflict-with-writer` and, called again, finds the work done |
-| `initializeProjection`: every current item, in units of a bounded number of items | The staged tables of this storage's index, then 32 items in a unit (at most 8 MiB of them), in key order, each unit reading its items by two ranges of keys with a limit. A unit that changes nothing takes no slot |
+| `initializeProjection`: every current item, in units of a bounded number of items | The staged tables of this storage's index, then the items in key order, page by page, each page one unit: at most 1 000 items and 8 MiB of them, read by two ranges of keys with a limit, and what the index holds of them by two more. The unit writes the projections the index does not hold, 32 items at the most, and a page with more to do ends there ("The projection at a start"). A unit that changes nothing takes no slot |
 | `background`: with one capacity, requests wait behind no more of the worker than its units in progress | One queue of units that write: `background` is `index`. Each poll of the worker for a job is a unit in that queue, also one that finds none |
 | Durable when the effect ends | The engine's statement: the block was acknowledged and read back and the table syncs every part; a crash of the server process leaves a unit whole or absent. Power loss was not tested |
 | Failures of the store | The engine's, passed on as they are: the four classes as `StorageFailure`; `store-unavailable` and `store-fault` (`ClickHouseFailure`) and the queue's and the admission's (`RuntimeFailure`) without a class. The routes answer `unit-too-large` `413 too-large` and each of the others `503 unavailable`; a serving process ends on `store-fault`; `index.failureCode` names all of them |
@@ -451,8 +455,8 @@ is no step from layout 1 to 2: such a store is made anew.
   - `unit-too-large` is final, `413 too-large`: the same request sent again is as large. No request reaches it. The
     largest unit a request makes is an item commit: six row versions of Haystack's and two of the index, a document
     of at most 1 MiB twice among them, about 2.1 MiB by the engine's measure; chunks are staged and do not count.
-    Start-up does not reach it either: a unit reads at most 32 items of 8 MiB together and writes the index's rows
-    for them.
+    Start-up does not reach it either: a unit reads at most 1 000 items of 8 MiB together and writes the index's
+    rows for 32 of them at the most.
   - `unit-too-long` may succeed later, `503 unavailable`: it is answered as a statement that PostgreSQL ends at
     `statementTimeoutMs` is (`PostgresTimeBoundsHttpTest`). Nothing of the unit exists, and a client that wrote
     sends the same request again. Any request reaches the bound while the server answers so slowly that the
@@ -470,6 +474,115 @@ is no step from layout 1 to 2: such a store is made anew.
   collection exists, the search costs as much as the revisions ever committed, not as the current items.
 - **No constraint of the server stands behind the rows.** What is refused is refused by this code.
 
+### The projection at a start
+
+`initializeProjection` (stage `projection`) visits every current item at every start. On this store a statement
+costs 5 to 15 ms whatever it returns and units that write run one at a time, so a start is made to cost what
+changed, not what the store holds: it decides a page of items at one state and writes only what is left to do.
+
+**A page** is one unit of the engine (`ClickHouseItemRepository.initializeProjection`):
+
+1. the items after the last one handled, by two ranges of keys with a limit: the weights of the next items, then the
+   items that fit, at most `rows` of them and 8 MiB of their rows, always one;
+2. each of them projected under the corpus policy, in the process (`ProjectionPolicy.project`);
+3. the index asked which of these projections it does not hold already (`RetrievalReads.outstanding`,
+   `shared/retrieval-core`). It reads the sources' rows by a range of keys with a limit, makes over them the checks
+   `put` makes, and reads the publications of the sources that have a row by another range. It names the sources
+   `put` would change or refuse, and those whose publication has no owners;
+4. the items it names, and no other, written through the index in that unit: their projections in one call
+   (`putAll`, every check of `put` for each source, so that a version the index holds with other content is
+   refused there as a `conflict` and fails the start: "A start that the index refuses"), and a publication without
+   owners its owners.
+
+So an item the index holds as it is projected costs its share of five statements a page (the unit's opening read,
+two ranges for the items, two for the index) and nothing of its own, and a page of such items changes nothing: its
+unit takes no slot, stages nothing and writes nothing. "Holds as it is projected" is the index's own answer for
+exactly what `put` would do: the same version with the same chunks, attributes, audience, flags, expiry and owners,
+for the storage's profile, a head that was not removed, and no parked head whose owners have come to allow indexing.
+
+**How a page is cut.** A unit projects or attributes at most 32 items (`ProjectionItems`), whose projections have
+at most 20 000 chunks together (`ProjectionChunks`; always one item). Each such item costs a staged `INSERT`,
+synced, so a unit of 32 takes 0.7 s here and stays far inside the engine's 60 s; its block is one or two rows for
+each (a unit is one block of at most 1 048 448 rows). A page that holds more to do ends before the first item
+beyond that, and the next page begins with that item. `rows` is 32 for the first page and after every page that
+had something to do, and twice the page before, up to 1 000 (`SettledItems`), after a page that had nothing to do.
+A store whose items are projected is read in pages of 32, 64, 128 and so on to 1 000 items; a store whose items
+are not is read no further than a unit projects.
+
+**The index is read in its own order.** The index orders its sources by the base64url form of their ids and the
+items order by their qualified ids, which is another order. A page's sources are therefore one run of the index's
+keys or a few. A range answers the sources up to the last row it returned, and a source that other sources
+separate from the one before it costs one range more at the most (`shared/retrieval-clickhouse/README.md`,
+"Sources projected again"): 11 ranges of the sources for the 8 pages of 3 000 items whose ids end in digits, 45
+for the 25 pages of 20 000.
+
+**A start that does not end.** A unit is whole or absent, and each item is with its projection in the unit that
+read it. A start that ends at any point (the process is killed between two pages, the store fails, the outcome of
+a unit is unknown) leaves the pages whose units committed as a complete start leaves them, and nothing of any
+other; the next start finds them projected, reads them and goes on with the rest. A second process that commits
+while a page's unit is under way makes the engine refuse that unit (`conflict-with-writer`): nothing of it exists,
+and the page is decided again from its first read, with what that process committed in the state it reads, and
+with half as many items, so that it is done sooner. After twenty refusals of one page in a row the start fails
+with that code, as it failed at the first before: a writer that does not stop. The supervisor starts the service
+again, and the pages that committed stay. A page that only reads is never refused.
+
+**Measured** on 2026-12-01 on the host of the figures below (128 cores, shared: the 1-minute load average of each
+run is given with its figures, and the runs of this slice were made while it was 25 to 178), the owned server with
+production's bounds, items of about 940 bytes with one revision each, the transport fixture's policy (metadata and
+every string leaf: 7 chunks an item, no embedding). "At the port": `initializeProjection` of a storage opened anew,
+on the JVM, three starts where nothing changed and two under a corpus policy of another name. "Until ready": the
+native executable from its spawn until it is ready, the store written through its own routes; that includes what a
+start does beside the projection, 0.2 to 0.3 s. Milliseconds for each item, with the whole start in brackets.
+
+| | PostgreSQL | ClickHouse before (`a9d86ea7`) | ClickHouse now |
+|---|---|---|---|
+| **At the port, nothing changed**: 200 items | 4.4 to 6.6 (0.9 to 1.3 s; load 73 to 77) | 20 to 22 (4.1 to 4.3 s; load 28 to 33) | 0.8 to 1.0 (0.16 to 0.21 s; load 35 to 38) |
+| 3 000 items | 4.5 to 5.4 (13.5 to 16.2 s; load 57 to 68) | 20 to 26 (60 to 77 s; load 25 to 178) | 0.24 to 0.37 (0.7 to 1.1 s; load 34 to 92) |
+| 20 000 items | 4.1 to 5.6 (82 to 111 s; load 52 to 92) | not run: 3.1 statements an item, seven to eight minutes | 0.20 to 0.25 (4.1 to 5.1 s; load 100 to 112) |
+| **At the port, every item projected again**: 200 items | 5.9 to 6.0 (1.2 s; load 70 to 74) | 59 to 60 (11.7 to 11.9 s; load 31 to 33) | 20 to 22 (4.1 to 4.4 s; load 35 to 38) |
+| 3 000 items | 7.4 to 10.4 (22 to 31 s; load 59 to 93) | 64 to 65 (191 to 194 s; load 26 to 64) | 22 to 25 (67 to 76 s; load 34 to 92) |
+| 20 000 items | 6.2 to 7.8 (124 to 156 s; load 49 to 86) | not run | 30 (597 s; load 60 to 100) |
+| **At the port, the first start of a store**, as after an import: 3 000 items | none: its commits project | 76 (227 s; load 30 to 178); 61 at 200 items (load 29) | 21 (64 s; load 34) |
+| Statements for each item: nothing changed; every item projected again | | 3.1; 5.2 | 0.095 at 200 items, 0.016 at 3 000, 0.007 at 20 000; 1.3 |
+| **Until ready, nothing changed**: 200 items; 3 000 items | 0.86 to 1.2 s; 11.4 to 18 s (load 24 to 84) | 4.6 s; 71.9 s (load 24 to 66) | 0.41 to 0.56 s; 1.5 to 1.8 s (load 39 to 137) |
+| **Until ready, every item projected again**: 200 items; 3 000 items | 1.4 to 1.5 s; 20 to 25 s (load 70 to 104) | not run | 4.9 to 6.7 s; 99 to 115 s (load 57 to 128) |
+
+- **Nothing changed: what remains for an item** is its share of a page and what the process does for it. A page
+  of up to 1 000 items is five statements: 47 statements for 3 000 items (eight pages, and three ranges more where
+  a page's sources lie in two pieces in the index), 149 for 20 000, where it was three statements for each item.
+  The process reads and parses the item's row, projects it and digests its chunks, about 0.1 ms; at 3 000 items
+  that is a third to a half of the start. A small store pays for the first pages of 32 and 64 items: 19
+  statements for 200 items, 0.8 to 1.0 ms an item. A store of 20 000 items, eight minutes before by its
+  statements, starts in 4 to 5 s.
+- **Every item projected again: what remains for an item** is the statement that stages its chunks. The engine
+  stages under a stage of one source and syncs each staged `INSERT` as it syncs a block: 16 to 18 ms at the median
+  here and four fifths of the start, more while the disk is busy (24 ms a statement in the run of 20 000 items).
+  The rest is the unit's ten other statements, shared by its 32 items (3 to 4 ms an item), and the process (0.5
+  ms). Before, each item also cost a point read of its source, of its job and of its publication and a statement
+  over the accounts' preference rows; these are now two ranges and one statement for the unit. With an embedding
+  profile a head that replaces another also reads the rows of its earlier job's accepted vectors, one range more
+  for each item (2.4 statements an item where it was 6.2).
+- **What would take the staged statement away**, neither built: a stage that holds rows of several sources, so that
+  a unit of 32 items stages by one synced statement and an item costs about what it costs on PostgreSQL (the
+  engine's `Staging` has stages of one source; a collector of rows that nothing names would have to tell a stage's
+  rows apart by source); or staging outside the unit by several statements at once (the design's 5.7, which the
+  engine offers), for which the index's port needs a call that stages before the unit that records.
+- **The executable** was measured through its routes, as "The native executable" below measured it before: its
+  start takes 1.5 to 1.8 s at 3 000 items where it took 71.9 s, and 33 to 38 ms for each item it has to project,
+  more than the JVM's 22 to 25 at the port (measured beside the other probes of this run; not examined further).
+  After a start at 3 000 items it has 84 to 92 MB resident, where it had 77 MB: a start holds a page of up to
+  1 000 items with their projections, and no longer 32.
+- **PostgreSQL** projects every item again at each start by `put`, with the statements it had: the statements it
+  receives from the storage's suites are the same before and after this change. Its index answers `outstanding`
+  too, and no service calls it there.
+- **A unit that writes also reads the accounts' preference rows**, in one statement over all of them, as each `put`
+  of a new head did for its item before: the rows of the accounts that made a choice, not of the items.
+- **A publication without owners that cannot be attributed** (its revision is gone, or the server has no embedding
+  profile to rebuild it under) is asked for at every start, three statements for such an item, as before.
+
+Raw output, the probes and their runners: `.local/storage-ports/evidence/haystack-clickhouse-startup/` of the main
+checkout (`before/`, `after/`, `probes/`), outside git.
+
 ### The exact search
 
 `search`, `complete` and `observedValues` are evaluated in the process, by `haystack.query.Search` (the definition the
@@ -477,7 +590,7 @@ in-memory repository answers by, and the oracle of the contract cases), over eve
 `ItemRow.all`, page by page. A page is two bounded reads, each a range of keys with a limit, so that the server reads
 on from a key and stops, whatever follows: the weights of the next items (at most 8 193 small rows), then exactly the
 items that weigh 8 MiB together at the most. A page is cut by weight because a document can be 1 MiB and an answer
-is bounded; start-up reads its batches of 32 items the same way, and no statement of the storage names a table of
+is bounded; start-up reads its pages of items the same way, and no statement of the storage names a table of
 all items. The preferences that bind a free-text atom are read in the same unit, once for each account. An invalid
 query, sort, limit or cursor and an unknown value set are refused before the unit opens.
 
@@ -521,7 +634,8 @@ production's bounds runs eight of them at once and lets 64 more wait (`EngineCon
 together they can hold eight times that: about 0.6 GB at 20 000 items of this size and 3 GB at 100 000, beside what
 the server needs otherwise. S2-H2 sizes the heap for the store it expects (eight calls, each four times the bytes of
 the current items), or gives the engine fewer readers at once: searches then wait for each other, 30 s at the most
-before one fails `admission-timeout`. Start-up holds a batch of 32 items and a commit one item.
+before one fails `admission-timeout`. Start-up holds a page of at most 1 000 items and 8 MiB with their projections,
+and a commit one item.
 
 ### Measured through the routes
 
@@ -539,7 +653,6 @@ of a ClickHouse unit were counted on the engine's wire.
 | `complete`: `tag:t` | 2.2 (2.6) | 52 (57) | as the first search |
 | `values`: `tags` | 2.6 (2.8) | 48 (51) | as the first search |
 | `retrieve`: a lexical query of the index, 10 hits | 11.7 (14.1) | 333 (373) | 23 in two units: the query, and for each hit the source and the owners' preferences |
-| start-up: `initializeProjection` again, nothing changed, for each item | 3.3 | 22.9 | 3 for each item, and 3 for each unit of 32 |
 
 - A statement costs 5 to 7 ms here whatever it returns (the engine's and the adapters' READMEs measured the same), so
   a unit that only reads costs its statements. An item commit is seven reads and three statements that write or
@@ -559,10 +672,8 @@ of a ClickHouse unit were counted on the engine's wire.
   memory there.) A point read of one item reads 8 MB at 100 000 items; in a table made for a probe with granules of
   256 rows it read 0.1 MB at 32 000 items, and the batch 13 MB in place of 53 MB. Not changed here: the granule is
   the engine's table setting.
-- Start-up reads the index three times for each item whose projection is unchanged (the source twice, the publication
-  once) and projects 32 items in a unit: 23 ms an item here, and 20 to 23 ms at 2 000 and 8 000 items. At that rate
-  a store of 20 000 items starts in about 8 minutes, where PostgreSQL's 3.3 ms make 65 s (not run at that size). The
-  first start-up of a store, which projects every item, took 49 to 52 ms an item (a staged `INSERT` for each).
+- Start-up is no row of this table any more: it read the index three times for each item (23 ms an item in this
+  run) and now asks for a page of items at once ("The projection at a start" has the statements and the figures).
 
 Raw output and the probes (not part of the suites): `.local/storage-ports/evidence/haystack-clickhouse/` of the main
 checkout (`followup-measure-1000-20000.txt` and the other `followup-*` files for the numbers above; the files without
@@ -598,8 +709,8 @@ suites' owned ClickHouse server and a PostgreSQL 18 cluster made by `initdb`. Mi
 |---|---|---|
 | `migrate`: an empty database; again; at 200 items; at 3 000 | 129; 114; 122; 124 ms | 165; 138; 120; 128 ms |
 | `serve` until ready: an empty store | 0.17 s | 0.32 s |
-| `serve` until ready: 200 items | 0.86 s | 4.6 s |
-| `serve` until ready: 3 000 items | 11.4 s | 71.9 s |
+| `serve` until ready: 200 items | 0.86 s | 4.6 s; 0.4 to 0.6 s since "The projection at a start" |
+| `serve` until ready: 3 000 items | 11.4 s | 71.9 s; 1.5 to 1.8 s since then |
 | `put`, the first 100 | 6.9 (8.7) | 98 (118) |
 | 2 800 `put`s, eight at a time | 6.4 s | 285 s, 9.8 a second |
 | `get` at 3 000 items | 1.5 (2.0) | 17 (21) |
@@ -612,15 +723,17 @@ suites' owned ClickHouse server and a PostgreSQL 18 cluster made by `initdb`. Mi
 | at 3 000 items, after the writes | 77 MB (79) | 64 MB (73) |
 | after the requests above, one at a time | 77 MB (79) | 58 to 84 MB (90) |
 | after eight searches at once, and 5 s later | 77 MB (79) | 439 MB (470) |
-| after a start at 3 000 items; then five searches | 69 MB; 73 MB | 77 MB; 86 MB (102) |
+| after a start at 3 000 items; then five searches | 69 MB; 73 MB | 77 MB; 86 MB (102). Since "The projection at a start": 84 to 92 MB after a start |
 | The transport suite, 19 server processes: the largest peak, the median peak | 93, 84 MB | 93, 85 MB |
 | The transport suite: the run; its cases but the two heartbeats' (61 s), added up | 63.0 s; 37 s | 63.0 s; 54 s |
 
-- **A start** costs 24 ms for each item on ClickHouse, the projection at start that the routes' table has at 23 ms
-  on the JVM, and 3.8 ms on PostgreSQL; `migrate` itself does not grow with the store. Whatever waits for `haystack:
-  ready` has to allow for it: the transport fixture waits 15 s, which a ClickHouse store of about 600 items would
-  pass (the suite's stores hold a few items, and none of its restarts is of a store with items), and a supervisor
-  with a start timeout meets the same at its bound.
+- **A start** cost 24 ms for each item on ClickHouse in this run and 3.8 ms on PostgreSQL. Since "The projection at
+  a start" (the executable of `this change`, measured again) it takes 1.5 to 1.8 s at 3 000 items whose projection
+  the index holds, and 33 to 38 ms for each item it has to project: after an import, or under a corpus policy
+  of another name. `migrate` itself does not grow with the store. Whatever waits for `haystack: ready` has to allow
+  for a start that projects: the transport fixture waits 15 s, which a ClickHouse store with about 450 items
+  to project would pass (the suite's stores hold a few items, and none of its restarts is of a store with items),
+  and a supervisor with a start timeout meets the same at its bound.
 - **Memory follows the searches that run at once**, as "Heap" above says of the JVM. The executable has the serial
   collector and, without a bound, a heap of up to 80 % of the memory it sees (`-XX:MaximumHeapSizePercent`, of the
   machine or of its control group; 1.5 TB here); what the heap took stays resident. One search at a time left the
@@ -691,7 +804,7 @@ contract suite gets its three classes side by side.
   units opened, the blocks acknowledged: `counted`) and, once the sessions are lost, fails the statements that read a
   session's rows on their way to the server (`loseSessions`), so the routes meet the engine's own
   `store-unavailable`.
-- **`ClickHouseItemsTest`** (12 cases), what only this store has: a read of all items cut into pages by weight,
+- **`ClickHouseItemsTest`** (22 cases), what only this store has: a read of all items cut into pages by weight,
   with an item heavier than a page, and its statements counted; start-up, a read of all items and a search sending
   bounded ranges of keys only, the statements of both kinds compared in the order they were sent, so that a
   statement over a table of all items fails the case; an item without its weight or a weight without its
@@ -703,7 +816,21 @@ contract suite gets its three classes side by side.
   seconds, the storage started under production's bounds: told `outcome-unknown`, and the same request sent again
   answers the recorded outcome); the server killed after an item's chunks were staged and before its block (nothing
   exists, though the chunks are in their table) and after the block landed (the commit is answered as done once the
-  server is back, and all of it exists).
+  server is back, and all of it exists). Ten cases hold a start's projection ("The projection at a start"), with what
+  the engine sent read on its wire and the index's rows read below the ports: a start on a store whose items the
+  index holds sends five statements for a page, with their exact shapes, opens no more units than pages, commits
+  none and stages nothing; the index is read by ranges of keys with a limit also where its order is not the items'
+  (a range more for a page in two pieces), never by a key; a start writes exactly the heads that lack their
+  projection (a source the index lost, a revision that was never projected, a removed source) and leaves every other
+  row; a page that grew and then holds more to project than a unit takes is cut there, and none of its items is
+  passed over; a unit stages no more chunks than its bound, and a heavier item alone; a start whose process ends
+  between two pages (the engine's wire cut at the second unit's opening read) and a start whose unit's outcome is
+  unknown (`FaultProxy`, the server killed after the block) are each continued by the next start, which writes no
+  item twice; what a second process commits between two units of a start, and while a page's unit is under way
+  (an effect run before a statement of the start, no sleep), is not undone: the refused unit leaves nothing, the
+  page is decided again with half as many items, and the item the other process wrote keeps that process's head; a
+  writer that commits during every unit of a page ends the start with `conflict-with-writer` after twenty
+  refusals, at 32, 16, 8, 4, 2 and then one item.
 - **`ClickHouseWritersHttpTest`** (2 cases): the routes answer the commit a second server process refused, a server
   that is away and the first write after its restart `503 unavailable`, and the same request sent again is decided
   anew.
@@ -748,7 +875,8 @@ Then:
   commit protocol; one engine for a process and a database enforced beyond `Main` naming it once; a password
   derivation outside the queue of the units that write (Q266, slice S2-AP).
 - **The costs above, to be accepted or removed**: the search that reads the corpus and the heap it holds, the
-  delivery check of a query's hits, start-up's reads for each item, the granules every read of the table takes.
+  delivery check of a query's hits, the staged statement of each item a start has to project ("The projection at a
+  start"), the granules every read of the table takes.
 ## Executable acceptance runner
 
 From repository root in the pinned Chronicle shell, run:
