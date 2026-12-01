@@ -24,7 +24,8 @@ until step 3.
   (all six; Log, 01:34 UTC), without landing.
   None of it is landed: the last landing run (on `5e90aa4d`) ended with case 6 of the restart acceptance INVALID
   for a reason outside the tree, and the owner has been asked how to proceed (Q264).
-- Running when this was written: S2-E2 (`agent/clickhouse-runtime-answers`), with a review gate. F7 is merged. To integrate a
+- Running when this was written: S2-E2 (`agent/clickhouse-runtime-answers`), S2-R (`agent/retrieval-clickhouse`)
+  and S2-A (`agent/accounts-clickhouse`), each with a review gate. F7 is merged. To integrate a
   slice: read its report and its review, apply or schedule every advisory, `git merge --no-ff`, add a Log line.
 - Open decisions: Q263 (may one case's log comparison leave out `waitingSeconds`), Q264 (the INVALID case 6).
 - To land: `.local/storage-ports/land-storage-ports-2.sh WORKTREE SHORT_HEAD NEW_OUTDIR` on a clean detached
@@ -37,10 +38,10 @@ until step 3.
 - Next in step 1 (Chronicle): F4, then F5, F6, F8, F10 (inventory 6.5, as amended by what the slices reported, see
   the Log and "Open points"); G2 and G3 for the account library and Manure.
 - Next in step 2 (decision Q261: Haystack first), after S2-E2, in this order:
-  - S2-A1: the retrieval index on the engine (`RetrievalUnit` and `RetrievalStore` over
+  - S2-R (called S2-A1 in an earlier note; running): the retrieval index on the engine (`RetrievalUnit` and `RetrievalStore` over
     `shared/clickhouse-runtime`), with a ClickHouse leg of the retrieval contract suites; the semantic leg is an
     exact scan; the lexical rule gets a name of its own (Q254).
-  - S2-A2: the account storage on the engine (the ports of `shared/service-auth`), with a ClickHouse leg of its
+  - S2-A (called S2-A2 in an earlier note; running): the account storage on the engine (the ports of `shared/service-auth`), with a ClickHouse leg of its
     contracts.
   - S2-H: Haystack's items on the engine (`HaystackStorage`), the configuration that selects the store (step 3
     of the owner's plan), a ClickHouse leg of Haystack's contract suites, the native image.
@@ -107,6 +108,10 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | S2-E | Step 2: `shared/clickhouse-runtime`, the ClickHouse storage engine of the design's section 5 (the commit protocol of 5.2, snapshot reads, a unit's own writes, staged tables, an adapter's own `SELECT` at a snapshot), no adapter and no port; an owned test server (`nix/tests/with-owned-clickhouse.py`: the nixpkgs binary, or Docker for development); check `clickhouse-runtime-jvm`, a member of `verify-all` only | `agent/clickhouse-runtime` | on `agent/storage-ports` (merged at `9829b1f7`), not on `main` |
 | G3 | Manure: its hand-written in-memory accounts replaced by the library's logic over in-memory rows (needs a public facade in the library; G1's report lists the steps) | | not started |
 | S2-P | Step 2 (Q261): the port changes of the ClickHouse design for the shared retrieval port, the shared account port and Haystack. A failure vocabulary for stores (`ponygirls.storage.StorageFailure`: `outcome-unknown`, `conflict-with-writer`, `unit-too-long`, `unit-too-large`) and what Haystack's callers and the shared worker do for each class; units of work that only read (`RetrievalStore.read` over `RetrievalReads`, `AccountStorage.read` over `AccountReads`) and their callers; the sentences of the design's section 6 restated (its 6.2 says row by row what was adopted, what differently and what is open); `EpochSeconds` bounded to 38 digits on each side of the decimal point. PostgreSQL's statements and transactions are as before (a statement trace of Haystack is identical). Record: `docs/drafts/20261130-2100-ports-for-second-store.md`. Open: Blabber's and Manure's ports, Chronicle | `agent/ports-for-second-store` | on `agent/storage-ports` (merged at `42a2c78b`), not on `main` |
+| S2-E2 | Step 2: the engine's answers closed before any adapter is built on it (the third review's findings). An answer is the server's only if it names the statement's query id; the next slot after a used-up token is taken at the pace of a repeat and not by a closing engine; every setting by which a profile or a session of the server changed an acknowledged answer or an acknowledged block travels with the statement (the design's experiments 20 and 21, section 11 f); the four classes of S2-P's vocabulary are `ponygirls.storage.StorageFailure`s, and the module's README says what an adapter maps | `agent/clickhouse-runtime-answers` | on `agent/storage-ports` (merged at `29366ce9`), not on `main` |
+| S2-R | Step 2: the retrieval index on the engine (`shared/retrieval-clickhouse`: `RetrievalUnit`, `RetrievalReads`, `RetrievalStore`; the contract suites on three stores; the worker's pacing) | `agent/retrieval-clickhouse` | started 2026-12-01 01:45 UTC |
+| S2-A | Step 2: the account storage on the engine (`shared/service-auth-clickhouse`: the ports of `shared/service-auth`; the contract suites on three stores) | `agent/accounts-clickhouse` | started 2026-12-01 01:45 UTC |
+| S2-H, S2-M | Step 2 to 4 for Haystack: its items on the engine with both adapters in one unit, the configuration that selects the store, its contract suites on ClickHouse, the native image; then the migration tool from PostgreSQL | | not started |
 
 Integration branch: `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`). Slice branches start
 from it and are merged into it; it is merged into `main` after `scripts/verify all` passes on its final tree.
@@ -330,6 +335,29 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   `shared-jvm` 67 / 656; `clickhouse-runtime-jvm` 11 / 124 (a member of the aggregate); `manure-backend` 34 / 505;
   `blabber-jvm` 20 / 670; no failure. Log: `.local/storage-ports/verify-83282f25-1/` (untracked). Still missing
   for a landing of this tree: the restart acceptance (Q264) and the native indexing-recovery acceptance.
+- 2026-12-01 01:45 UTC: started the two shared ClickHouse adapters in parallel from `0800bd0e`: S2-R
+  (`agent/retrieval-clickhouse`, new module `shared/retrieval-clickhouse`) and S2-A
+  (`agent/accounts-clickhouse`, new module `shared/service-auth-clickhouse`). Each runs the port's contract suites
+  on three stores, gives its views over a caller-supplied engine view (so that Haystack can put its item commit,
+  the index projection and the account reads into one unit), and writes its failure mapping against the shared
+  vocabulary; both merge `agent/storage-ports` in once S2-E2 has landed there. Both edit `build.sbt`, `flake.nix`,
+  the Nix source lists and `shared/scripts/test.sh`: the second to be merged merges the integration branch first.
+- 2026-12-01: S2-E2 done on `agent/clickhouse-runtime-answers` (from `9829b1f7`): the two findings of the engine's
+  third review closed, each from a failing case (a proxy's own 200 to a commit: two headers with one `prev`; a store
+  that shows every slot empty: 194 354 blocks in 2 s and an engine that did not close; an empty slot under
+  `empty_result_for_aggregation_by_empty_set`: the read asked 85 times in 2 s). A scan of every server setting found
+  more of the second finding's kind, among them three that broke the commit itself on 26.10.4.207 (the query cache,
+  `deduplicate_insert`, block formation): the engine sends them. `filter` in a profile cannot be replaced by a request
+  and remains. Runner: 12 suites, 158 cases. Not run: `scripts/verify`, any check but the module's own.
+- 2026-12-01 02:25 UTC: S2-E2 merged (reviewed, approved). The engine now sends each statement under a fresh
+  query id and counts an answer as the server's only if `X-ClickHouse-Query-Id` names it; the next-slot loop is
+  paced and bounded; 20 settings travel with every statement so that no server profile decides an answer's shape
+  (a scan of 1,712 settings found four that broke the commit itself, among them `deduplicate_insert = 'disable'`,
+  which supersedes `insert_deduplicate` on 26.10); the four shared failure classes are `StorageFailure`. Check in
+  the sandbox: 12 suites, 158 cases. Two advisories are being applied on the same branch before the next
+  verification: the id's echo under `send_progress_in_http_headers = 1` shown by a case, and one case's
+  wall-clock comparison made exact. Still believed: an intermediary that copies the request's query id; a
+  profile's `filter`, which a request cannot replace.
 
 ## Owner decisions
 

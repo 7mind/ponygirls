@@ -35,8 +35,9 @@ object Endpoint {
 /** One request of ClickHouse's HTTP interface: the query string, the body, and how long the client waits for the whole
   * answer. */
 final case class WireRequest(query: List[(String, String)], body: Array[Byte], contentType: Option[String], within: FiniteDuration)
-/** The answer: the status, `X-ClickHouse-Exception-Code`, `X-ClickHouse-Summary` and the whole body. */
-final case class WireAnswer(status: Int, exceptionCode: Option[String], summary: Option[String], body: Array[Byte])
+/** The answer: the status, `X-ClickHouse-Exception-Code`, `X-ClickHouse-Summary`, `X-ClickHouse-Query-Id` and the whole
+  * body. */
+final case class WireAnswer(status: Int, exceptionCode: Option[String], summary: Option[String], queryId: Option[String], body: Array[Byte])
 /** No complete answer arrived. The request may or may not have reached the server, and a statement the server received
   * runs to its end there whatever the client does (design 2.8). */
 final case class WireLost(reason: WireLost.Reason) extends RuntimeException(reason.toString)
@@ -51,8 +52,8 @@ object WireLost {
   }
 }
 
-/** The one port between the engine and a server (design section 7): a request in; the status, the exception code and
-  * the body out. `send` blocks until the answer is complete or the request's deadline passed, and sends a request at
+/** The one port between the engine and a server (design section 7): a request in; the status, the exception code, the
+  * query id the answer names and the body out. `send` blocks until the answer is complete or the request's deadline passed, and sends a request at
   * most once: an implementation never repeats one on its own.
   */
 trait Wire {
@@ -93,7 +94,7 @@ final class HttpWire private (endpoint: Endpoint, http: HttpClient, maxAnswerByt
     try {
       val answer = pending.get(request.within.toNanos, TimeUnit.NANOSECONDS)
       def header(name: String): Option[String] = { val value = answer.headers.firstValue(name); if (value.isPresent) Some(value.get) else None }
-      WireAnswer(answer.statusCode, header("X-ClickHouse-Exception-Code"), header("X-ClickHouse-Summary"), answer.body)
+      WireAnswer(answer.statusCode, header("X-ClickHouse-Exception-Code"), header("X-ClickHouse-Summary"), header("X-ClickHouse-Query-Id"), answer.body)
     } catch {
       case _: TimeoutException =>
         pending.cancel(true)

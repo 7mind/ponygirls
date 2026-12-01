@@ -65,9 +65,9 @@ final class FakeServer(script: (Int, WireCall) => FakeServer.Reply) extends Auto
       case Right(call) =>
         val index = synchronized { received.add(call); received.size }
         script(index, call) match {
-          case FakeServer.Reply.Status(status, exception, body) =>
+          case FakeServer.Reply.Status(status, exception, queryId, body) =>
             val bytes = body.getBytes(StandardCharsets.UTF_8)
-            val code = exception.fold("")(value => s"X-ClickHouse-Exception-Code: $value\r\n")
+            val code = exception.fold("")(value => s"X-ClickHouse-Exception-Code: $value\r\n") + queryId.fold("")(value => s"X-ClickHouse-Query-Id: $value\r\n")
             out.write((s"HTTP/1.1 $status Scripted\r\nContent-Length: ${bytes.length}\r\n$code\r\n").getBytes(StandardCharsets.ISO_8859_1))
             out.write(bytes)
             out.flush()
@@ -87,14 +87,14 @@ final class FakeServer(script: (Int, WireCall) => FakeServer.Reply) extends Auto
 object FakeServer {
   private val CloseMillis = 10000L
   enum Reply {
-    /** An answer; the connection stays open. */
-    case Status(status: Int, exception: Option[String], body: String)
+    /** An answer, with the exception code and the query id it names in its headers; the connection stays open. */
+    case Status(status: Int, exception: Option[String], queryId: Option[String], body: String)
     /** The connection is closed without an answer. */
     case Close
     /** No answer; the connection stays open until the client closes it. */
     case Silence
   }
-  val ok: Reply = Reply.Status(200, None, "")
+  val ok: Reply = Reply.Status(200, None, None, "")
 }
 
 /** A wire that answers by a script and records its requests: the state machine of a unit without a server. */
