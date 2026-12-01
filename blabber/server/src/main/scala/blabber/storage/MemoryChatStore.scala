@@ -11,8 +11,14 @@ import scala.collection.immutable.SortedMap
   * survives the process. `indexed`: whether an account's messages are found now, the in-memory form of the shared
   * library's account-controlled policy (a source is found while it has owners and each of them is indexed), read by
   * every query. `accounts`: the account system, asked by a transaction that judges a caller
-  * ([[ChatTransaction.standing]]): transactions run one at a time, so the judgement and the operation are one step in
-  * which nothing else changes the chat state. */
+  * ([[ChatReads.standing]]): transactions run one at a time, so the judgement and the operation are one step in
+  * which nothing else changes the chat state.
+  *
+  * How it keeps [[ChatStore]]: units of work run one at a time, those that only read too, so every exclusion holds
+  * without a call (a later unit reads what the earlier one left), a unit reads one state from its first call to its
+  * last, and nothing waits for a lock or is refused for another writer. It takes no time and has no bounds: it fails
+  * no unit by itself, leaves no outcome unknown and deletes everything `expire` names in one call. A case that needs
+  * a store that fails wraps it (the test sources' `FailingChatStore`). */
 final class MemoryChatStore(indexed: String => Boolean, accounts: CallerStanding) extends ChatStore {
   import MemoryChatStore.*
   private var state = State(Map.empty, SortedMap.empty, Map.empty, 1L, Map.empty)
@@ -20,9 +26,15 @@ final class MemoryChatStore(indexed: String => Boolean, accounts: CallerStanding
   def transaction[A](work: ChatTransaction => A): IO[A] = IO.blocking(synchronized {
     val transaction = new Transaction(state, indexed, accounts)
     val result = work(transaction)
-    state = transaction.state
+    state = transaction.ended
     result
   })
+  /** Under the lock of the units that write, over the state as it is: every call of the unit answers from that one
+    * state. */
+  def read[A](work: ChatReads => A): IO[A] = IO.blocking(synchronized(work(new Reads(state, indexed, accounts))))
+  /** The rule in one unit of work, as PostgreSQL runs it: one state for the participant, the judgement, the
+    * acknowledgement and the messages, and nothing of a pull that answers empty or whose judgement throws. */
+  def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)
 }
 
 object MemoryChatStore {
@@ -56,32 +68,15 @@ object MemoryChatStore {
     agentMatchesSender && byKind
   }
 
-  private final class Transaction(var state: State, indexed: String => Boolean, val standing: CallerStanding) extends ChatTransaction {
-    private def existingRoom(id: String): Room = state.rooms.getOrElse(id, refuse("unknown room"))
-    private def existingParticipant(id: Long): Participant = state.participants.getOrElse(id, refuse("unknown participant"))
-    private def stored(room: String): SortedMap[Int, Stored] = state.messages.getOrElse(room, SortedMap.empty)
-    private def update(participant: Participant): Unit = {
-      val others = state.participants.values.filter(p => p.room == participant.room && p.id != participant.id)
-      if (participant.active && others.exists(p => p.active && p.handle == participant.handle)) refuse("active handle taken")
-      if (participant.kind == ParticipantKind.Human && others.exists(p => p.kind == ParticipantKind.Human && p.owner == participant.owner)) refuse("second person")
-      if (!shaped(participant)) refuse("participant columns do not match its kind")
-      if (participant.state == ParticipantState.Left && participant.leftAt.isEmpty) refuse("left without a time")
-      state = state.copy(participants = state.participants.updated(participant.id, participant))
-    }
-    private def member(room: String, account: String): Boolean = state.participants.values.exists(p => p.room == room && p.owner == account)
+  /** The reads over one state: a view with nothing that writes. */
+  private class Reads(protected var state: State, indexed: String => Boolean, val standing: CallerStanding) extends ChatReads {
+    protected def existingRoom(id: String): Room = state.rooms.getOrElse(id, refuse("unknown room"))
+    protected def stored(room: String): SortedMap[Int, Stored] = state.messages.getOrElse(room, SortedMap.empty)
+    protected def member(room: String, account: String): Boolean = state.participants.values.exists(p => p.room == room && p.owner == account)
     def readable(id: String, reader: Reader): Option[Room] = room(id).filter(found => reader.anyRoom || member(found.id, reader.account))
     def readableRooms(reader: Reader): Map[String, Int] = roomIds.flatMap(id => readable(id, reader)).map(found => found.id -> found.lastSeq).toMap
 
     def room(id: String): Option[Room] = state.rooms.get(id)
-    def lockRoom(id: String): Option[Room] = room(id)
-    // Transactions run one at a time: nothing else holds a row.
-    def lockParticipants(ids: Vector[Long]): Unit = ()
-    def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = room(id).getOrElse {
-      if (!id.matches(Syntax.RoomId) || retentionDays < 1) refuse("room shape")
-      val created = Room(id, "", retentionDays, 0, createdBy, createdAt, None)
-      state = state.copy(rooms = state.rooms.updated(id, created))
-      created
-    }
     def roomIds: Vector[String] = state.rooms.keys.toVector.sorted
     def rooms(reader: Reader, onlineSince: Instant, unreadCap: Int): Vector[RoomSummary] = roomIds.flatMap(id => readable(id, reader)).map { found =>
       val present = participants(found.id)
@@ -97,16 +92,69 @@ object MemoryChatStore {
       RoomSummary(found, member(found.id, reader.account), count(ParticipantKind.Human, online = false), count(ParticipantKind.Agent, online = false),
         count(ParticipantKind.Human, online = true), count(ParticipantKind.Agent, online = true), visible.lastOption.map(_.createdAt), reading)
     }
-    def setTopic(room: String, topic: String): Unit =
-      state = state.copy(rooms = state.rooms.updated(room, existingRoom(room).copy(topic = topic)))
-    def setArchived(room: String, archived: Option[Archive]): Unit =
-      state = state.copy(rooms = state.rooms.updated(room, existingRoom(room).copy(archived = archived)))
-
     def participants(room: String): Vector[Participant] = state.participants.values.filter(_.room == room).toVector
     def participantBySession(room: String, owner: String, sessionKey: String): Option[Participant] =
       state.participants.values.find(p => p.room == room && p.owner == owner && p.sessionKey.contains(sessionKey))
     def person(room: String, owner: String): Option[Participant] =
       state.participants.values.find(p => p.room == room && p.owner == owner && p.kind == ParticipantKind.Human)
+    def message(room: String, seq: Int): Option[Message] = stored(room).get(seq).map(_.message)
+    def postByRequest(senderId: Long, requestId: String): Option[StoredPost] =
+      state.messages.valuesIterator.flatMap(_.valuesIterator).find(s => s.message.sender.exists(_.participantId == senderId) && s.requestId.contains(requestId))
+        .map(s => StoredPost(s.message, s.outlooks))
+    def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending] = room(participant.room).map { found =>
+      val visible = stored(found.id).valuesIterator.map(_.message).filter(m => m.seq > after && m.seq <= head && m.deliverableTo(participant)).toVector
+      Pending(head, visible.takeRight(limit), (visible.size - limit).max(0))
+    }
+    def history(room: String, reader: Reader, page: HistoryPage, limit: Int): Option[HistoryRead] = readable(room, reader).map { found =>
+      val visible = stored(found.id).valuesIterator.map(_.message).filter(_.visibleTo(reader)).toVector
+      page match {
+        case HistoryPage.Newest => HistoryRead(found.lastSeq, visible.takeRight(limit), more = false)
+        case HistoryPage.Before(seq) => HistoryRead(found.lastSeq, visible.filter(_.seq < seq).takeRight(limit), more = false)
+        case HistoryPage.After(seq) =>
+          val above = visible.filter(_.seq > seq)
+          HistoryRead(found.lastSeq, above.take(limit), more = above.size > limit)
+      }
+    }
+    def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])] = readable(room, reader).map(found => found -> participants(found.id))
+    def visibleMessage(room: String, seq: Int, reader: Reader): Option[Message] =
+      readable(room, reader).flatMap(found => message(found.id, seq)).filter(_.visibleTo(reader))
+    def memberRooms(account: String): Map[String, Boolean] =
+      roomIds.filter(member(_, account)).map(id => id -> existingRoom(id).archived.nonEmpty).toMap
+    def chatMessages(room: String, sender: Option[String], after: Int, limit: Int): Vector[Message] =
+      stored(room).valuesIterator.map(_.message).filter(m => m.kind == MessageKind.Chat && m.seq > after && sender.forall(_ == m.actor)).take(limit).toVector
+
+    def chatMessagesOf(bytes: Int): Vector[Message] = state.messages.valuesIterator.flatMap(_.valuesIterator).map(_.message)
+      .filter(m => m.kind == MessageKind.Chat && m.body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length >= bytes).toVector
+    def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = MemorySearchIndex.search(state.index.values.filter(source => source.owners.nonEmpty && source.owners.forall(indexed)), query, vector)
+    def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean = state.index.get(hit.id).exists(source => source.owners.nonEmpty && source.owners.forall(indexed))
+  }
+
+  private final class Transaction(start: State, indexed: String => Boolean, standing: CallerStanding) extends Reads(start, indexed, standing) with ChatTransaction {
+    /** The state as the unit leaves it. */
+    def ended: State = state
+    private def existingParticipant(id: Long): Participant = state.participants.getOrElse(id, refuse("unknown participant"))
+    private def update(participant: Participant): Unit = {
+      val others = state.participants.values.filter(p => p.room == participant.room && p.id != participant.id)
+      if (participant.active && others.exists(p => p.active && p.handle == participant.handle)) refuse("active handle taken")
+      if (participant.kind == ParticipantKind.Human && others.exists(p => p.kind == ParticipantKind.Human && p.owner == participant.owner)) refuse("second person")
+      if (!shaped(participant)) refuse("participant columns do not match its kind")
+      if (participant.state == ParticipantState.Left && participant.leftAt.isEmpty) refuse("left without a time")
+      state = state.copy(participants = state.participants.updated(participant.id, participant))
+    }
+    def lockRoom(id: String): Option[Room] = room(id)
+    // Transactions run one at a time: nothing else holds a row.
+    def lockParticipants(ids: Vector[Long]): Unit = ()
+    def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = room(id).getOrElse {
+      if (!id.matches(Syntax.RoomId) || retentionDays < 1) refuse("room shape")
+      val created = Room(id, "", retentionDays, 0, createdBy, createdAt, None)
+      state = state.copy(rooms = state.rooms.updated(id, created))
+      created
+    }
+    def setTopic(room: String, topic: String): Unit =
+      state = state.copy(rooms = state.rooms.updated(room, existingRoom(room).copy(topic = topic)))
+    def setArchived(room: String, archived: Option[Archive]): Unit =
+      state = state.copy(rooms = state.rooms.updated(room, existingRoom(room).copy(archived = archived)))
+
     def insertParticipant(participant: NewParticipant): Participant = {
       existingRoom(participant.room)
       if (participant.sessionKey.exists(key => participantBySession(participant.room, participant.owner, key).nonEmpty)) refuse("session key taken")
@@ -139,22 +187,17 @@ object MemoryChatStore {
       existingRoom(participant.room).lastSeq
     }
     def leave(id: Long, at: Instant): Unit = update(existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at)))
-    def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] = state.participants.get(id).filter(_.active).map { participant =>
-      val head = existingRoom(participant.room).lastSeq
-      val recorded = participant.copy(ackedSeq = participant.ackedSeq.max(after.min(head)), lastSeenAt = Some(at), activity = activity.getOrElse(participant.activity))
-      update(recorded)
-      Seen(recorded, head)
+    def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] = state.participants.get(id).filter(_.active).flatMap { participant =>
+      val seen = Acknowledgement(id, after, at, activity).recorded(participant, existingRoom(participant.room).lastSeq)
+      seen.foreach(recorded => update(recorded.participant))
+      seen
     }
     def markRead(id: Long, seq: Int): Option[Int] = state.participants.get(id).filter(_.active).map { participant =>
-      val marked = participant.ackedSeq.max(seq.min(existingRoom(participant.room).lastSeq))
+      val marked = Acknowledgement.sequence[Acknowledgement.Read](participant.ackedSeq, seq, existingRoom(participant.room).lastSeq)
       update(participant.copy(ackedSeq = marked))
       marked
     }
 
-    def message(room: String, seq: Int): Option[Message] = stored(room).get(seq).map(_.message)
-    def postByRequest(senderId: Long, requestId: String): Option[StoredPost] =
-      state.messages.valuesIterator.flatMap(_.valuesIterator).find(s => s.message.sender.exists(_.participantId == senderId) && s.requestId.contains(requestId))
-        .map(s => StoredPost(s.message, s.outlooks))
     def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit = {
       val room = existingRoom(message.room)
       if (room.lastSeq == Int.MaxValue || message.seq != room.lastSeq + 1) refuse("sequence is not the head plus one")
@@ -168,46 +211,19 @@ object MemoryChatStore {
         rooms = state.rooms.updated(room.id, room.copy(lastSeq = message.seq)),
         messages = state.messages.updated(room.id, stored(room.id).updated(message.seq, Stored(message, requestId, outlooks))))
     }
-    def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending] = room(participant.room).map { found =>
-      val visible = stored(found.id).valuesIterator.map(_.message).filter(m => m.seq > after && m.seq <= head && m.deliverableTo(participant)).toVector
-      Pending(head, visible.takeRight(limit), (visible.size - limit).max(0))
-    }
-    def history(room: String, reader: Reader, page: HistoryPage, limit: Int): Option[HistoryRead] = readable(room, reader).map { found =>
-      val visible = stored(found.id).valuesIterator.map(_.message).filter(_.visibleTo(reader)).toVector
-      page match {
-        case HistoryPage.Newest => HistoryRead(found.lastSeq, visible.takeRight(limit), more = false)
-        case HistoryPage.Before(seq) => HistoryRead(found.lastSeq, visible.filter(_.seq < seq).takeRight(limit), more = false)
-        case HistoryPage.After(seq) =>
-          val above = visible.filter(_.seq > seq)
-          HistoryRead(found.lastSeq, above.take(limit), more = above.size > limit)
-      }
-    }
-    def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])] = readable(room, reader).map(found => found -> participants(found.id))
-    def visibleMessage(room: String, seq: Int, reader: Reader): Option[Message] =
-      readable(room, reader).flatMap(found => message(found.id, seq)).filter(_.visibleTo(reader))
-    def memberRooms(account: String): Map[String, Boolean] =
-      roomIds.filter(member(_, account)).map(id => id -> existingRoom(id).archived.nonEmpty).toMap
-    def chatMessages(room: String, sender: Option[String], after: Int, limit: Int): Vector[Message] =
-      stored(room).valuesIterator.map(_.message).filter(m => m.kind == MessageKind.Chat && m.seq > after && sender.forall(_ == m.actor)).take(limit).toVector
-
     def indexSource(source: SourceProjection): Unit = state = state.copy(index = state.index.updated(source.id, source))
     def purgeSource(id: String): Unit = state = state.copy(index = state.index - id)
-    def chatMessagesOf(bytes: Int): Vector[Message] = state.messages.valuesIterator.flatMap(_.valuesIterator).map(_.message)
-      .filter(m => m.kind == MessageKind.Chat && m.body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length >= bytes).toVector
-    def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = MemorySearchIndex.search(state.index.values.filter(source => source.owners.nonEmpty && source.owners.forall(indexed)), query, vector)
-    def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean = state.index.get(hit.id).exists(source => source.owners.nonEmpty && source.owners.forall(indexed))
-
     def absent(room: String, seenBefore: Instant, at: Instant): Int = {
       val gone = participants(room).filter(p => p.active && p.lastSeenAt.fold(p.activeSince)(seen => if (seen.isAfter(p.activeSince)) seen else p.activeSince).isBefore(seenBefore))
       gone.foreach(p => leave(p.id, at))
       gone.size
     }
-    def expire(room: String, cutoff: Instant): Expired = {
+    def expire(room: String, cutoff: Instant): ExpiredPart = {
       val (old, kept) = stored(room).partition { case (_, s) => s.message.createdAt.isBefore(cutoff) }
       val gone = state.participants.values.filter(p => p.room == room && p.leftAt.exists(_.isBefore(cutoff))).map(_.id).toSet
       state = state.copy(messages = state.messages.updated(room, kept), participants = state.participants.filterNot { case (id, _) => gone(id) },
         index = state.index -- old.keys.map(SearchSource.id(room, _)))
-      Expired(old.size, gone.size, 0)
+      ExpiredPart(old.size, gone.size, more = false)
     }
   }
 }

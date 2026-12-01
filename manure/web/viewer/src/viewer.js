@@ -1,4 +1,5 @@
 import { renderMarkdown } from './markdown.js';
+import { makeMarkdownPdf, markdownPdfFilename, PdfExportError, VIEWER_UI_ATTRIBUTE } from './markdown-pdf.js';
 import DOMPurify from 'dompurify';
 import mermaid from 'mermaid';
 import * as pdfjs from 'pdfjs-dist/build/pdf.mjs';
@@ -25,6 +26,7 @@ const ZOOM_MAX = 8;
 const PERCENT = 100;
 const CSS_PX_PER_PDF_POINT = 96 / 72;
 const PDF_ZOOMS = [['width', 'Fit width'], ['page', 'Fit page'], ['1', '100 %'], ['1.5', '150 %']];
+const DOWNLOAD_URL_LIFETIME_MS = 30000;
 addEventListener('pagehide', () => { for (const url of urls) URL.revokeObjectURL(url); });
 // Page chrome (icons for span[data-icon], toasts, theme menu, local times) belongs to the content shell's
 // chrome.js; the viewer only emits placeholders and toast requests, and keeps working without it.
@@ -169,6 +171,7 @@ function inlineDiagram(src, alt, target) {
   const img = new Image(); img.alt = alt; img.src = src;
   img.addEventListener('error', () => fail(new Error('The diagram could not be decoded.'), target));
   const controls = element('div', null, 'diagram-tools');
+  controls.setAttribute(VIEWER_UI_ATTRIBUTE, '');
   controls.setAttribute('role', 'toolbar'); controls.setAttribute('aria-label', 'Diagram zoom');
   controls.append(...zoomControls(img, () => {}));
   target.replaceChildren(controls, img);
@@ -216,8 +219,8 @@ function sanitizedMarkdown(html) {
     }
     if (node.tagName === 'A') node.setAttribute('rel','noopener noreferrer');
   });
-  // data-icon is reserved for the page chrome's own icon placeholders.
-  return purifier.sanitize(html, {USE_PROFILES:{html:true}, FORBID_TAGS:['style','iframe','object','embed','form','input','video','audio','source'], FORBID_ATTR:['style','srcset','background','data-icon']});
+  // These attributes are reserved for the viewer's own chrome, not uploaded content.
+  return purifier.sanitize(html, {USE_PROFILES:{html:true}, FORBID_TAGS:['style','iframe','object','embed','form','input','video','audio','source'], FORBID_ATTR:['style','srcset','background','data-icon',VIEWER_UI_ATTRIBUTE]});
 }
 function markdownLinks(article) {
   const headings = [...article.querySelectorAll('h1,h2,h3,h4,h5,h6')];
@@ -261,7 +264,7 @@ function markdownLinks(article) {
       heading.append(label);
       heading.setAttribute('aria-labelledby', references.length ? references.map(reference => reference === id ? labelId : reference).join(' ') : labelId);
     }
-    const tools = element('span', null, 'heading-tools');
+    const tools = element('span', null, 'heading-tools'); tools.setAttribute(VIEWER_UI_ATTRIBUTE, '');
     const link = element('a', null, 'btn btn-sm btn-ghost btn-icon heading-anchor');
     link.href = `#${encodeURIComponent(id)}`;
     link.setAttribute('aria-label', `Link to section: ${title || 'Untitled section'}`);
@@ -344,6 +347,26 @@ function markdownControls(text) {
   rawCopy(text, 'Raw Markdown copied.', SELECT_RAW);
   return preview;
 }
+function enableMarkdownPdf(article) {
+  const exportPdf = document.querySelector('#download-pdf');
+  const filename = markdownPdfFilename(meta.path);
+  exportPdf.addEventListener('click', async () => {
+    exportPdf.disabled = true;
+    status.textContent = 'Preparing PDF…';
+    try {
+      const pdf = await makeMarkdownPdf(article, filename);
+      const url = URL.createObjectURL(pdf); urls.add(url);
+      setTimeout(() => { urls.delete(url); URL.revokeObjectURL(url); }, DOWNLOAD_URL_LIFETIME_MS);
+      const link = element('a'); link.href = url; link.download = filename; link.hidden = true;
+      document.body.append(link); link.click(); link.remove();
+      status.textContent = '';
+    } catch (error) {
+      const reason = error instanceof PdfExportError ? ` ${error.message}` : '';
+      status.textContent = `Could not create the PDF.${reason} You can still download the original.`;
+    } finally { exportPdf.disabled = false; }
+  });
+  exportPdf.hidden = false;
+}
 function copySourceButton(text, label, cls, success, failure) {
   const copy = element('button', null, `btn btn-sm btn-ghost ${cls}`); copy.type = 'button';
   copy.append(iconSlot('copy', 'icon-sm'), document.createTextNode('Copy'));
@@ -361,7 +384,7 @@ function markdownCopyControls(article, sources, text) {
     const copy = copySourceButton(text.slice(source.start, source.end), `Copy ${table ? 'table' : 'section'} Markdown`, table ? 'copy-table' : 'copy-section', 'Raw Markdown copied.', SELECT_RAW);
     if (!table) { node.querySelector(':scope > .heading-tools').append(copy); continue; }
     const wrapper = element('div', null, 'markdown-table');
-    const controls = element('div', null, 'table-controls');
+    const controls = element('div', null, 'table-controls'); controls.setAttribute(VIEWER_UI_ATTRIBUTE, '');
     const link = element('a', null, 'btn btn-sm btn-ghost btn-icon table-anchor');
     link.href = `#${encodeURIComponent(node.id)}`;
     link.setAttribute('aria-label', `Link to table: ${node.caption ? node.caption.textContent.trim() : node.id}`);
@@ -395,7 +418,7 @@ function markdownCode(article, diagrams) {
     } else if (language !== null) plain++;
     const block = code.parentElement;
     const wrapper = element('div', null, 'markdown-code');
-    const controls = element('div', null, 'code-controls');
+    const controls = element('div', null, 'code-controls'); controls.setAttribute(VIEWER_UI_ATTRIBUTE, '');
     controls.append(copySourceButton(text, 'Copy code', 'copy-code', 'Code copied.', SELECT_TEXT));
     block.replaceWith(wrapper);
     wrapper.append(controls, block);
@@ -427,6 +450,7 @@ async function markdown(text, target) {
     } catch (error) { fail(error,target); }
   }
   scrollToFragment();
+  return article;
 }
 const SIZE_STEP = 1024;
 const SIZE_UNITS = ['KiB', 'MiB', 'GiB', 'TiB'];
@@ -803,7 +827,10 @@ async function main() {
     const text = new TextDecoder('utf-8', {fatal:true}).decode(await fetchBytes(TEXT_LIMIT));
     if (meta.kind === 'markdown') {
       const preview = markdownControls(text);
-      try { await markdown(text, preview); } catch (error) { fail(error, preview); }
+      try {
+        const article = await markdown(text, preview);
+        if (!embedded) enableMarkdownPdf(article);
+      } catch (error) { fail(error, preview); }
     }
     else if (['mermaid','graphviz'].includes(meta.kind)) {
       try { await diagram(text,meta.kind,content); } catch (error) { rawCopy(text, 'Raw source copied.', SELECT_TEXT); fail(error, content, text); }

@@ -19,8 +19,11 @@ import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** What the routes, the item service behind them and the account service do when the store itself fails: stated once
   * through the production routes over a storage that fails where a case says ([[FailingStorage]]), and run on the
-  * in-memory storage and on PostgreSQL. Every class of the stores' common vocabulary is answered as a failure of the
-  * store is answered today, and each case says so by failing the same operation with today's failures too. */
+  * in-memory storage, on PostgreSQL and on ClickHouse. A failure is answered by its class alone: a unit beyond the
+  * store's size bound (`unit-too-large`) as a request beyond a bound, `too-large`, which a client does not send
+  * again; every other class, `unit-too-long` among them, and today's failures of the JDBC runtime, which carry none,
+  * as `unavailable`: what PostgreSQL's own time bounds are answered as (`PostgresTimeBoundsHttpTest`). Each case fails
+  * the same operation with all of them. */
 abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends ContractSuite {
   import AuthFixtures.*
   private val Host = "Host" -> "ts.test:8445"
@@ -77,18 +80,23 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
     (answer._1.status.code, (failure.code, failure.message, failure.currentRevision), answer._1.headers.get(CIString("Retry-After")).map(_.head.value))
   }
   private val Unavailable = (503, ("unavailable", "unavailable", Option.empty[Int]), Option.empty[String])
+  private val TooLarge = (413, ("too-large", "too large", Option.empty[Int]), Option.empty[String])
+  /** A unit beyond the store's size bound: sent again as it is, it fails again. */
+  private def beyondBounds(failure: Throwable): Boolean = StorageFailure.classOf(failure).contains(StorageFailureClass.UnitTooLarge)
+  /** What the item routes answer to a failure of the store. */
+  private def answer(failure: Throwable): (Int, (String, String, Option[Int]), Option[String]) = if (beyondBounds(failure)) TooLarge else Unavailable
   /** The revision and the replay flag of a write that was answered. */
   private def written(answer: (Response[IO], String)): (Int, Option[(Int, Boolean)]) =
     (answer._1.status.code, Option.when(answer._1.status.code == 200)(Wire.decode(api.PutResult.codecJson, parsed(answer._2))).map(result => result.revision -> result.replayed))
 
-  check("a commit the store fails before it takes effect is answered as unavailable, whatever the failure: nothing is written and nobody is told, and the same request sent again commits once") { s =>
+  check("a commit the store fails before it takes effect is answered by the failure's class, too-large for a unit beyond the store's size bound and unavailable for every other failure: nothing is written and nobody is told, and the same request sent again commits once") { s =>
     (today ++ classified).zipWithIndex.traverse_ { case ((label, failure), i) =>
       val key = s"p:refused$i"; val body = putBody(key, 0, TestSupport.requestId())
       for {
         before <- s.store.recordedWrites
         _ <- s.storage.failures.failNext(StorageOperation.ItemCommit, failure, FailurePoint.Refused)
         refused <- s.put(body)
-        _ = assertEquals(refusal(refused), Unavailable, label)
+        _ = assertEquals(refusal(refused), answer(failure), label)
         held <- s.storage.items.current(QualifiedId.decodeKey(key))
         after <- s.store.recordedWrites
         told <- s.toldOf(key)
@@ -123,7 +131,7 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
     }
   }
 
-  check("the MCP put tool answers a failure of the store as a tool error unavailable, whatever the failure; the same call again commits, or is the recorded outcome of a commit that had taken effect") { s =>
+  check("the MCP put tool answers a failure of the store as a tool error, too-large for a unit beyond the store's size bound and unavailable for every other failure; the same call again commits, or is the recorded outcome of a commit that had taken effect") { s =>
     def call(key: String, id: String): IO[(Int, Json)] = s.send(Method.POST, "/mcp", Some(Json.obj("jsonrpc" -> Json.fromString("2.0"), "id" -> Json.fromInt(1),
       "method" -> Json.fromString("tools/call"), "params" -> Json.obj("name" -> Json.fromString("put"), "arguments" -> Json.obj("key" -> Json.fromString(key),
         "document_json" -> Json.fromString(TestSupport.doc("store failure")), "expected_revision" -> Json.fromInt(0), "request_id" -> Json.fromString(id)))).noSpaces),
@@ -139,14 +147,14 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
       for {
         _ <- s.storage.failures.failNext(StorageOperation.ItemCommit, failure, point)
         (status, failed) <- call(key, id)
-        _ = assertEquals((status, toolError(failed)), (200, (Some(true), Some("unavailable"), Some("unavailable"))), label)
+        _ = assertEquals((status, toolError(failed)), (200, (Some(true), Some(answer(failure)._2._1), Some(answer(failure)._2._2))), label)
         (again, result) <- call(key, id)
         _ = assertEquals((again, receipt(result)), (200, (Some(1L), Some(replayed))), label)
       } yield ()
     }
   }
 
-  check("a read the store fails is answered as unavailable, whatever the failure, and answers when it is made again: an item, a query of the index, the caller's own credential") { s =>
+  check("a read the store fails is answered by the failure's class, too-large for a unit beyond the store's size bound and unavailable for every other failure, and answers when it is made again: an item, a query of the index, the caller's own credential") { s =>
     val retrieve = Some(Wire.encode(api.RetrieveRequest.codecJson, api.RetrieveRequest("store", api.RetrievalMode.Lexical, Some("p"), false, 0, 10)).noSpaces)
     val reads = Vector[(StorageOperation, String, Option[String], Seq[(String, String)])](
       (StorageOperation.ItemRead, "/api/v1/get", getBody("p:read"), Seq(Host, JsonBody, Bearer)),
@@ -157,7 +165,7 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
         case (operation, path, body, headers, label, failure) => for {
           _ <- s.storage.failures.failNext(operation, failure, FailurePoint.Refused)
           failed <- s.send(Method.POST, path, body, headers*)
-          _ = assertEquals(refusal(failed), Unavailable, s"$path $label")
+          _ = assertEquals(refusal(failed), answer(failure), s"$path $label")
           again <- s.send(Method.POST, path, body, headers*)
           _ = assertEquals((again._1.status.code, again._2.contains("p:read")), (200, true), s"$path $label")
         } yield ()
@@ -168,14 +176,14 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
       _ <- (today ++ classified).traverse_ { (label, failure) => for {
         _ <- s.storage.failures.failNext(StorageOperation.AccountRead, failure, FailurePoint.Refused)
         failed <- s.send(Method.POST, "/api/v1/get", getBody("p:read"), Host, Origin, JsonBody, cookie)
-        _ = assertEquals(refusal(failed), Unavailable, label)
+        _ = assertEquals(refusal(failed), answer(failure), label)
         again <- s.send(Method.POST, "/api/v1/get", getBody("p:read"), Host, Origin, JsonBody, cookie)
         _ = assertEquals(again._1.status.code, 200, label)
       } yield () }
     } yield ()
   }
 
-  check("a sign-in the store fails is answered as unavailable with Retry-After and sets no session, whatever the failure and whether or not it took effect; the next sign-in succeeds") { s =>
+  check("a sign-in the store fails sets no session, whether or not it took effect, and is answered by the failure's class: too-large without Retry-After for a unit beyond the store's size bound, unavailable with Retry-After for every other failure; the next sign-in succeeds") { s =>
     val failures = (today ++ classified).map((label, failure) => (label, failure, FailurePoint.Refused)) ++
       Vector((today.head._1 + " after the commit", today.head._2, FailurePoint.AfterCommit), ("outcome-unknown after the commit", unknown, FailurePoint.AfterCommit))
     failures.zipWithIndex.traverse_ { case ((label, failure, point), i) => for {
@@ -183,10 +191,35 @@ abstract class StoreFailureHttpContract(adapter: StorageAdapter) extends Contrac
       failed <- s.signIn(s"198.51.100.${10 + i}")
       code = parsed(failed._2).hcursor.downField("error").get[String]("code").toOption
       _ = assertEquals((failed._1.status.code, code, failed._1.headers.get(CIString("Retry-After")).map(_.head.value), failed._1.headers.get(CIString("Set-Cookie")).isEmpty),
-        (503, Some("unavailable"), Some("5"), true), label)
+        if (beyondBounds(failure)) (413, Some("too-large"), None, true) else (503, Some("unavailable"), Some("5"), true), label)
       again <- s.signIn(s"198.51.100.${10 + i}")
       _ = assertEquals((again._1.status.code, again._1.headers.get(CIString("Set-Cookie")).nonEmpty), (200, true), label)
     } yield () }
+  }
+
+  check("a /mcp request whose credential lookup the store fails is answered a JSON-RPC error by the failure's class, too-large for a unit beyond the store's size bound and unavailable for every other failure, at each of its lookups: the credential, the check after the body, the check before delivery; the same request again is answered") { s =>
+    /** The tools' list under the bearer `secret`: the status, and the code and the message of a JSON-RPC error. */
+    def listed(secret: String): IO[(Int, Option[(Int, String)])] = s.send(Method.POST, "/mcp", Some("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}"""),
+      Host, JsonBody, "Authorization" -> ("Bearer " + secret), "Accept" -> "application/json, text/event-stream").map { answer =>
+        val error = parsed(answer._2).hcursor.downField("error")
+        answer._1.status.code -> (error.get[Int]("code").toOption, error.get[String]("message").toOption).tupled
+      }
+    for {
+      // An issued token is looked up in the account storage at each check; a configured one is decided without it.
+      signed <- s.signIn("198.51.100.2")
+      cookie = "Cookie" -> signed._1.headers.get(CIString("Set-Cookie")).map(_.head.value).getOrElse(fail("session cookie expected")).takeWhile(_ != ';')
+      issued <- s.send(Method.POST, "/api/account/v1/tokens", Some("""{"name":"mcp","scopes":["api"]}"""), Host, Origin, JsonBody, cookie, "X-Account-Actor" -> ponygirls.auth.AccountJson.actor("alice"))
+      secret = parsed(issued._2).hcursor.get[String]("secret").toOption.getOrElse(fail("an issued token expected, got " + issued._1.status.code))
+      healthy <- listed(secret)
+      _ = assertEquals(healthy, (200, None))
+      _ <- (for { passed <- Vector(0, 1, 2); (label, failure) <- today ++ classified } yield (passed, label, failure)).traverse_ { case (passed, label, failure) => for {
+        _ <- s.storage.failures.failAfter(StorageOperation.AccountRead, passed, failure, FailurePoint.Refused)
+        failed <- listed(secret)
+        _ = assertEquals(failed, (answer(failure)._1, Some((-32000, answer(failure)._2._1))), s"lookup ${passed + 1}, $label")
+        again <- listed(secret)
+        _ = assertEquals(again, (200, None), s"lookup ${passed + 1}, $label")
+      } yield () }
+    } yield ()
   }
 }
 class MemoryStoreFailureHttpTest extends StoreFailureHttpContract(MemoryStorageAdapter)

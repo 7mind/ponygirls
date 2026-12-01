@@ -9,7 +9,9 @@ import ponygirls.runtime.{DatabaseWait,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,unstage}
 import scala.concurrent.duration.*
 
-final class RuntimeServices(val database: Database,val http: Http,val worker: Worker,val archive: PostgresArchive,val logger: logstage.IzLogger)
+/** What the graph hands `Main`. `lifecycle` and `declaration`: the start and its diagnostics, through the port.
+  * `database`: the process's pool, which the graph owns and closes; `Main` itself runs nothing on it. */
+final class RuntimeServices(val database: Database,val http: Http,val worker: Worker,val archive: PostgresArchive,val logger: logstage.IzLogger,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration)
 object Main extends IOApp {
   def run(args: List[String]): IO[ExitCode] = unobserved.around(args match {
     case List("password-hash") => stage("password-hash",IO.blocking {
@@ -20,13 +22,11 @@ object Main extends IOApp {
     }).as(ExitCode.Success)
     case List("migrate",path) =>
       stage("config",IO.blocking(Config.load(path))).flatMap { config =>
-        awaitDatabase(config) *> cats.effect.Resource.make(stage("database",IO.blocking(Database.command(config,IndexProfileCatalog.current(config)))))(db => IO.blocking(db.close()))
-          .use(db => initialize(db,line => System.err.println("chronicle " + line)))
+        awaitDatabase(config) *> command(config).use(archive => start(archive.lifecycle,archive.declaration,line => System.err.println("chronicle " + line)))
       }.as(ExitCode.Success)
     case List("reseed-claim-order",path) =>
       stage("config",IO.blocking(Config.load(path))).flatMap { config =>
-        awaitDatabase(config) *> cats.effect.Resource.make(stage("database",IO.blocking(Database.command(config,IndexProfileCatalog.current(config)))))(db => IO.blocking(db.close()))
-          .use(db => stage("reseed-claim-order",IO.blocking(db.transaction(ClaimOrderSeed.reseed)).flatMap(seeded => IO.println(seeded.line))))
+        awaitDatabase(config) *> command(config).use(archive => stage("reseed-claim-order",IO.blocking(archive.lifecycle.reseedClaimOrder()).flatMap(seeded => IO.println(seeded.line))))
       }.as(ExitCode.Success)
     case List(mode,path) if mode=="serve" || mode=="serve-standby" =>
       stage("config",IO.blocking { val config=Config.load(path); listener(config); config }).flatMap { config =>
@@ -40,7 +40,7 @@ object Main extends IOApp {
           lifecycle.use { services =>
             // The start's progress lines go to the service log once it listens: a start that fails prints only its failure.
             val started=new java.util.concurrent.ConcurrentLinkedQueue[String]()
-            initialize(services.database,line => { started.add(line); () }) *> IO.defer(serve(config,services,mode=="serve",started.toArray(Array.empty[String]).toList))
+            start(services.lifecycle,services.declaration,line => { started.add(line); () }) *> IO.defer(serve(config,services,mode=="serve",started.toArray(Array.empty[String]).toList))
           }
         })
       }.as(ExitCode.Success)
@@ -60,7 +60,11 @@ object Main extends IOApp {
   /** IOApp's default prints the stack trace of a failure no fiber observed; one sanitized `background` line instead. */
   private val unobserved = new StartFailure.Unobserved(error => System.err.println(StartFailure.line("chronicle","background",StartFailure.classify(error,known),None)))
   override protected def reportFailure(error: Throwable): IO[Unit] = IO.blocking(unobserved.report(error))
-  private def initialize(database: Database,report: String => Unit): IO[Unit] = stage("migrate",IO.blocking(database.initialize(report=report)))
+  private def start(lifecycle: ArchiveLifecycle,declaration: ArchiveDeclaration,report: String => Unit): IO[Unit] = stage("migrate",IO.blocking(lifecycle.start(declaration,report)))
+  /** A one-shot command's archive (`migrate`, `reseed-claim-order`), opened in the stage `database` and closed with the
+    * command: the wiring of a process without the graph. */
+  private def command(config: Config): cats.effect.Resource[IO,PostgresLifecycle.Command] =
+    cats.effect.Resource.make(stage("database",IO.blocking(PostgresLifecycle.command(config))))(archive => IO.blocking(archive.close()))
   /** Before the database runtime and the graph's background work exist. */
   private def awaitDatabase(config: Config): IO[Unit] =
     stage("database-wait",IO.interruptibleMany(DatabaseWait.await(config.jdbcConfig,config.databaseStartWait,line => System.err.println("chronicle " + line))))
@@ -70,10 +74,10 @@ object Main extends IOApp {
   private[chronicle] def background(workersEnabled: Boolean,worker: => IO[Unit]): IO[Unit] =
     if(workersEnabled) worker else IO.never[Unit]
   private def reportAccounts(s: RuntimeServices,accounts: AccountPlane): IO[Unit] = accounts.access match {
-    case None => IO.blocking(s.database.transaction(Database.activeImperativeAccounts)).flatMap { suspended =>
+    case None => IO.blocking(s.lifecycle.activeImperativeAccounts()).flatMap { suspended =>
       IO(if(suspended>0) s.logger.warn(s"accounts.enabled is off: imperative accounts are suspended, their rows and tokens are kept; $suspended"))
     }
-    case Some(access) => IO.blocking(s.database.transaction(Database.imperativeAccountsSealedByAnotherKey(_,access.settings.vault.keyId))).flatMap { sealedByAnotherKey =>
+    case Some(access) => IO.blocking(s.lifecycle.imperativeAccountsSealedByAnotherKey(access.settings.vault.keyId)).flatMap { sealedByAnotherKey =>
       IO(if(sealedByAnotherKey>0) s.logger.warn(s"imperative accounts whose TOTP secret another key sealed need an administrator reset; $sealedByAnotherKey"))
     }
   }

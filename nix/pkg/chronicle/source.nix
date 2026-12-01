@@ -93,6 +93,10 @@ in {
   haystackClickhouseJvmTests = backendSource "haystack-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [
     "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
     "haystack/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
+  # The provisioned lane: the same test sources, its runner, the fixture and the provider's script that the fixture runs.
+  haystackClickhouseProvisionedJvmTests = backendSource "haystack-clickhouse-provisioned-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [
+    "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
+    "haystack/scripts/test-clickhouse-provisioned.sh" "nix/tests/with-provisioned-clickhouse.py" "nix/clickhouse/provider.py" "scripts/junit-gate.py" ]);
   haystackBrowserTests = backendSource "haystack-browser-tests-source" (common ++ shared ++ [ "haystack" "shared/account-web" "shared/ui-web" ]);
   manureTargetTests = backendSource "manure-target-tests-source" (common ++ shared ++ [
     "manure/tests" "manure/manure" "manure/web" "manure/models" "manure/generated/typescript"

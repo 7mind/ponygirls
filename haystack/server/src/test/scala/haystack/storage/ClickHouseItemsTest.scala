@@ -111,11 +111,16 @@ final class ClickHouseItemsTest extends ContractSuite {
   test("start-up and a read of all items ask the server for bounded ranges of keys only: no statement names a table of all items, so none makes the server read what follows the rows it returns") {
     one { (store, wire) =>
       val count = ClickHouseItemRepository.ProjectionItems + 8
-      /** How the statements sent by `work` read the items: their rows and whatever lists them. */
-      def reading[A](work: IO[A]): IO[Vector[Observed.Read]] = {
-        def sent = Vector(HaystackKinds.Item, HaystackKinds.Weight).flatMap(wire.reads)
-        IO(sent.size).flatMap(before => work *> IO(sent.drop(before)))
-      }
+      val listed = Set(HaystackKinds.Item, HaystackKinds.Weight)
+      /** How the statements sent by `work` read the items' rows and their weights: each read with its kind, in the
+        * order in which the statements were sent. */
+      def reading[A](work: IO[A]): IO[Vector[(String, Observed.Read)]] =
+        IO(wire.readsOf(listed).size).flatMap(before => work *> IO(wire.readsOf(listed).drop(before)))
+      /** A page: the weights of the next items, then exactly the items that fit, each a range of keys with a limit. */
+      def page(weights: Long, items: Long): Vector[(String, Observed.Read)] =
+        Vector(HaystackKinds.Weight -> Observed.Read.Range(weights), HaystackKinds.Item -> Observed.Read.Range(items))
+      // A statement of a read of all items asks for 8 192 weights and one more (`WeightRow.PerRead`).
+      val weightsOfAll = 8193L
       for {
         (items, _) <- store.unbound(None)
         _ <- (1 to count).toVector.traverse_(i => items.commit(op(f"p:item$i%03d", 0, doc(title = s"word$i")), Alice, Now))
@@ -124,9 +129,13 @@ final class ClickHouseItemsTest extends ContractSuite {
         startup <- reading(storage.initializeProjection)
         whole <- reading(storage.items.allCurrent())
         searched <- reading(storage.items.search(SearchInput("type:fact")))
-        _ = assert(startup.nonEmpty && whole.nonEmpty && searched.nonEmpty)
-        _ = assertEquals(startup.filterNot { case Observed.Read.Range(limit) => limit <= ClickHouseItemRepository.ProjectionItems + 1; case _ => false }, Vector.empty, "start-up")
-        _ = assertEquals((whole ++ searched).filterNot(_.isInstanceOf[Observed.Read.Range]), Vector.empty, "a read of all items")
+        // Two units of start-up: the weights of 32 items and one more, the 32 items; then the weights after them,
+        // of which 8 are left, and those 8 items with one more asked for, since no weight says that none follows.
+        _ = assertEquals(startup, page(ClickHouseItemRepository.ProjectionItems + 1, ClickHouseItemRepository.ProjectionItems) ++
+          page(ClickHouseItemRepository.ProjectionItems + 1, count - ClickHouseItemRepository.ProjectionItems + 1), "start-up")
+        // One page holds these items: their weights, then the items and one more.
+        _ = assertEquals(whole, page(weightsOfAll, count + 1), "a read of all items")
+        _ = assertEquals(searched, page(weightsOfAll, count + 1), "a search")
       } yield ()
     }
   }
@@ -149,6 +158,27 @@ final class ClickHouseItemsTest extends ContractSuite {
     one { (store, wire) =>
       for {
         _ <- store.engine.write(_.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, (HaystackKinds.LayoutVersion + 1).toString, Columns.empty)))
+        before <- IO(wire.counts(2))
+        _ <- expectFault(store.open(Policy, None, IndexingPolicy.defaults).migrate(Activity), "config")
+        bound <- store.engine.read(_.get(HaystackKinds.Store, HaystackKinds.ActivityKey))
+        after <- IO(wire.counts(2))
+        _ = assertEquals((bound, after - before), (None, 0))
+      } yield ()
+    }
+  }
+
+  test("a store of layout 1, whose items have no weight rows, is refused at migrate as a configuration fault, and nothing is written to it: its reads of many items would each answer unavailable") {
+    one { (store, wire) =>
+      val repository = new ClickHouseItemRepository(store.engine, None, None, ClickHouseItemRepository.PageBytes)
+      for {
+        // As the storage wrote a store before an item's row had its weight beside it: the layout's number 1, and an
+        // item's row alone.
+        _ <- repository.commit(op("p:early", 0, doc()), Alice, Now)
+        _ <- store.engine.write { view =>
+          view.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, "1", Columns.empty))
+          view.delete(HaystackKinds.Weight, "p:early")
+        }
+        _ <- expectFault(repository.allCurrent(), "unavailable")
         before <- IO(wire.counts(2))
         _ <- expectFault(store.open(Policy, None, IndexingPolicy.defaults).migrate(Activity), "config")
         bound <- store.engine.read(_.get(HaystackKinds.Store, HaystackKinds.ActivityKey))

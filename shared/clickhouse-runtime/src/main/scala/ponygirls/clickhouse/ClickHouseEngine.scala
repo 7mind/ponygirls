@@ -58,7 +58,20 @@ object EngineConfig {
   * not learn the outcome from this call.
   */
 final class ClickHouseEngine private (client: ClickHouseClient, config: EngineConfig, queue: WriteQueue, writer: Writer, reader: Reader,
-  stager: Staging, readers: Admission) {
+  stager: Staging, readers: Admission, fault: FaultLatch) {
+
+  /** Ends once the engine has raised its fault, and not before. The fault has two causes:
+    *  - the log contradicts an invariant of the design (a broken chain of headers, a head that moved backwards, two
+    *    headers in a slot). A state of the store: an engine opened anew over it fails the same way, until the store
+    *    is repaired;
+    *  - something was thrown inside the engine after a unit's block was sent, so that this engine cannot say what
+    *    became of the unit: its caller is told `outcome-unknown`, and no unit may follow one that is not resolved
+    *    (design 5.2). A state of this engine and not of the store: the unit is whole in the log or absent, as after
+    *    a crash of the process (5.3), and an engine opened anew reads the head, checks the chain and serves.
+    * From then on every unit of this engine fails `store-fault` ([[ClickHouseFailure.Kind.Fault]]) and nothing is to
+    * be continued from it: the service stops (design 5.2 step 1). The engine ends nothing itself; a service races
+    * this with its serving and ends with the failure, whichever unit met the fault, a request's or its own. */
+  def faulted: IO[Unit] = IO.fromCompletableFuture(IO(fault.whenRaised.thenApply[Unit](_ => ())))
 
   /** A unit of work that may write. `work` runs once, on a thread of the engine, after every writing unit that arrived
     * before it is resolved; it must not block on anything but this view and must end.
@@ -138,7 +151,7 @@ object ClickHouseEngine {
     val fault = new FaultLatch
     val staging = new Staging(client, ids)
     val writer = new Writer(client, config.statements, config.units, pace, ids, staging, fault, () => queue.closing)
-    new ClickHouseEngine(client, config, queue, writer, new Reader(client, config.units, pace, staging, fault), staging, readers)
+    new ClickHouseEngine(client, config, queue, writer, new Reader(client, config.units, pace, staging, fault), staging, readers, fault)
   }
 }
 
