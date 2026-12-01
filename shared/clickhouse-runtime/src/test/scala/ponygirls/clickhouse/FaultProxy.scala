@@ -17,9 +17,16 @@ enum Fault {
   case Hold(held: Held)
   /** The request waits in the proxy until the gate opens, then travels as usual. */
   case Pause(parked: CountDownLatch, gate: CountDownLatch)
-  /** The request reaches the server and runs to its end there; the client gets a 200 with `body` in place of the
-    * server's answer: what a broken or foreign intermediary would send. */
+  /** The request reaches the server and runs to its end there; the client gets the server's answer, its status line
+    * and its headers as they came, with `body` in place of its own: what a server answers whose profile changes the
+    * statement's result, or an intermediary that cuts a body short. */
   case Garble(body: String)
+  /** The request reaches the server and runs to its end there; the client gets a 200 with `body` and none of the
+    * server's headers in place of the server's answer: what a broken or foreign intermediary would send. */
+  case Replace(body: String)
+  /** The request does not reach the server; the client gets a 200 with `body` and none of the server's headers: an
+    * intermediary that answers a statement by itself. */
+  case Invent(body: String)
 }
 
 /** A request held back inside the server. */
@@ -92,15 +99,14 @@ final class FaultProxy(upstream: URI) extends AutoCloseable {
           } finally socket.close()
           andThen()
         case Some(Fault.Garble(body)) =>
-          val socket = server()
-          try {
-            socket.getOutputStream.write(closing(call.head) ++ call.body)
-            socket.getOutputStream.flush()
-            socket.getInputStream.readAllBytes()
-          } finally socket.close()
-          val bytes = body.getBytes(StandardCharsets.UTF_8)
-          client.getOutputStream.write(s"HTTP/1.1 200 OK\r\nContent-Length: ${bytes.length}\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1) ++ bytes)
-          client.getOutputStream.flush()
+          val answer = new String(passed(call), StandardCharsets.ISO_8859_1)
+          // The server's head without what frames its own body.
+          val head = answer.take(answer.indexOf("\r\n\r\n")).split("\r\n").toList.filterNot(line => FaultProxy.Framing.exists(name => line.toLowerCase.startsWith(name)))
+          own(client, head, body)
+        case Some(Fault.Replace(body)) =>
+          passed(call)
+          own(client, List(FaultProxy.Ok), body)
+        case Some(Fault.Invent(body)) => own(client, List(FaultProxy.Ok), body)
         case other =>
           other.foreach { case Fault.Pause(parked, gate) => parked.countDown(); Engines.await(gate); case _ => () }
           val socket = server()
@@ -113,6 +119,23 @@ final class FaultProxy(upstream: URI) extends AutoCloseable {
       }
   }
 
+  /** Sends the request to the server and returns its whole answer. */
+  private def passed(call: WireCall): Array[Byte] = {
+    val socket = server()
+    try {
+      socket.getOutputStream.write(closing(call.head) ++ call.body)
+      socket.getOutputStream.flush()
+      socket.getInputStream.readAllBytes()
+    } finally socket.close()
+  }
+  /** An answer of the proxy's making: the lines of a head, then `body` as the whole body. */
+  private def own(client: Socket, head: List[String], body: String): Unit = {
+    val bytes = body.getBytes(StandardCharsets.UTF_8)
+    val lines = head ++ List(s"Content-Length: ${bytes.length}", "Connection: close")
+    client.getOutputStream.write((lines.mkString("\r\n") + "\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1) ++ bytes)
+    client.getOutputStream.flush()
+  }
+
   def close(): Unit = {
     listener.close()
     sockets.forEach(_.close())
@@ -121,8 +144,13 @@ final class FaultProxy(upstream: URI) extends AutoCloseable {
 object FaultProxy {
   /** Bytes of a request's body that a hold keeps back: the end of its last row. */
   private val HeldBytes = 20
+  private val Ok = "HTTP/1.1 200 OK"
+  /** The header lines that say how an answer's body is framed: an answer with another body gets its own. */
+  private val Framing = List("content-length:", "transfer-encoding:", "connection:")
   /** A block sent into `control`: a commit attempt or a void header. */
   def commit(call: WireCall): Boolean = call.parameter("query").contains("INSERT INTO control FORMAT JSONEachRow")
+  /** The deduplication token a block travels under. */
+  def token(call: WireCall): Option[String] = call.parameter("insert_deduplication_token")
   /** The read of a slot: the read-back, and the slot reads of the close and of the restart exit. */
   def slotRead(call: WireCall): Boolean = call.text.startsWith("SELECT groupArray(commit_id) AS holders FROM control")
   /** The fresh stamp of the close. */
