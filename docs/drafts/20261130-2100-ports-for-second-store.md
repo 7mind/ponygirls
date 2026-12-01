@@ -462,7 +462,8 @@ The slice was approved at `14bc2527` with four advisories. What each changed, on
   one `UPDATE` that reads the head by a sub-select or a common table expression. Under READ COMMITTED an `UPDATE` that
   meets a row which another transaction holds, or has changed since the statement started, waits and then applies
   itself to the row's newest version, and re-evaluates its condition and its assignments on it; everything else it
-  reads stays of the statement's start. So the participant can be newer than the head. The sentences now say what both
+  reads stays of the statement's start. So the participant is written in a later state than the one whose head is
+  used, whether the other transaction changed the row or only held it. The sentences now say what both
   stores keep: an acknowledgement writes its participant as it is when it is written, against a head the room had no
   later than that, so that no acknowledged sequence exceeds the head of its room; the two are one state where the
   unit named the participant before the call (`lockParticipants`); `seen` adds that the participant's acknowledged
@@ -496,8 +497,9 @@ The slice was approved at `14bc2527` with four advisories. What each changed, on
   case uses it. Both cases fail under the mutation that failed the case before (`expire` keeps the index's rows), and
   under two more (`expire` always answers `more`; `expire` leaves the participants that left), on both stores.
 
-The statement trace was taken once more on the follow-up's last change of a source file (`e0752e1b`; `trace/after3`,
-`trace/comparison-followup.txt`): every suite has the same shapes as both runs of the base. The five suites whose
+The statement trace was taken once more on the tree of `e0752e1b` (`trace/after3`, `trace/comparison-followup.txt`;
+the one later commit that touches a source file changes Scaladoc lines of `ChatStore.scala` and
+`PostgresChatStore.scala` only): every suite has the same shapes as both runs of the base. The five suites whose
 counts were the same in all runs have them again; `PostgresAccountsSuite` and `PostgresLiveSuite` differ from a run of
 the base by one `SET application_name` (a connection opened) at most; `PostgresSemanticsSuite` differs in its racing
 cases, as the base's two runs do from each other.

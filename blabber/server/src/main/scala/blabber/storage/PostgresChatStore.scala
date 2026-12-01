@@ -57,13 +57,13 @@ trait ConnectionStanding {
   * (every call of [[ChatReads]] but `standing` is one) reads the state at its own start, so a later statement of a
   * unit can see what ended after an earlier one. A statement that writes a row which another unit holds, or has
   * changed since that start, waits for that unit and applies itself to the row's newest version, while whatever else
-  * it reads stays of its start: `seen`, `markRead`, `touch` and `withdraw` then write a participant that is newer
-  * than the head of the room they use, unless the unit locked the participant before (`lockParticipants`), which
-  * makes the two one state. It excludes by row
-  * locks, which the later unit waits for: it never fails a unit `conflict-with-writer`. It bounds neither what a unit
-  * changes nor, by itself, how long a unit lasts (the role's statement and lock timeouts fail a unit with the JDBC
-  * runtime's failure, which carries no class), so `unit-too-long` and `unit-too-large` never occur, and it classifies
-  * none of its failures: each is the JDBC runtime's and is to be taken as an unknown outcome. */
+  * it reads stays of its start: `seen`, `markRead`, `touch` and `withdraw` then write their participant in a later
+  * state than the one whose head of the room they use, unless the unit locked the participant before
+  * (`lockParticipants`), which makes the two one state. It excludes by row locks, which the later unit waits for: it
+  * never fails a unit `conflict-with-writer`. It bounds neither what a unit changes nor, by itself, how long a unit
+  * lasts (the role's statement and lock timeouts fail a unit with the JDBC runtime's failure, which carries no
+  * class), so `unit-too-long` and `unit-too-large` never occur, and it classifies none of its failures: each is the
+  * JDBC runtime's and is to be taken as an unknown outcome. */
 final class PostgresChatStore(database: JdbcDatabase, index: PostgresRetrieval, accounts: ConnectionStanding) extends ChatStore {
   def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction(connection => work(PostgresChatStore.on(connection, index, accounts)))
   /** A transaction as `transaction`'s, over a view that has no statement that writes or locks: each call is one

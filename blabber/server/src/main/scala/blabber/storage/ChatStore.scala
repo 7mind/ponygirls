@@ -224,14 +224,14 @@ trait ChatReads {
   * participant is when it is written, and uses a head of the participant's room: one the room had no later than
   * that, so that no acknowledged sequence exceeds the head of its room. The participant and the head are of one
   * state where the unit named the participant before the call ([[lockParticipants]]); without that a store may take
-  * the head from an earlier state than the participant, when another unit changed the participant meanwhile. None
-  * takes part in the exclusion of the room: holding the room orders a unit neither before nor after an
-  * acknowledgement; naming the participant does. An acknowledged sequence only grows, whatever the order in which
-  * acknowledgements take effect; a sight and an activity are those of the acknowledgement that took effect last. An
-  * acknowledgement is a write of its unit of work as any other, and no store records it later than its unit ends:
-  * every later unit of work reads it. The roster and the cursor of a returning session show it, the room list counts
-  * by it, and the outlooks of a post, the room list's counts of participants online and the absence sweep are decided
-  * from it inside their units of work. */
+  * the head from an earlier state than the one in which it writes the participant, when another unit held or
+  * changed the participant meanwhile. None takes part in the exclusion of the room: holding the room orders a unit
+  * neither before nor after an acknowledgement; naming the participant does. An acknowledged sequence only grows,
+  * whatever the order in which acknowledgements take effect; a sight and an activity are those of the acknowledgement
+  * that took effect last. An acknowledgement is a write of its unit of work as any other, and no store records it
+  * later than its unit ends: every later unit of work reads it. The roster and the cursor of a returning session show
+  * it, the room list counts by it, and the outlooks of a post, the room list's counts of participants online and the
+  * absence sweep are decided from it inside their units of work. */
 trait ChatTransaction extends ChatReads {
   /** The room, for exclusion: of two units of work that call `lockRoom` or [[lockOrCreateRoom]] for the same room, one
     * takes effect after the other and reads, from its call on, what the earlier one left, or one fails with the
