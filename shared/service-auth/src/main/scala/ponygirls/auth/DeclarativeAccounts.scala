@@ -163,11 +163,12 @@ trait AccountReads {
   * They name the material themselves, from the rows as the unit reads them, and use a yes or no only for exactly that
   * material; an operation that lacks the derivation it needs raises [[DerivationRequired]], which the caller must let
   * end the unit, so that nothing of it is written ([[PasswordDerivations]] makes the derivation with no unit open and
-  * runs the operation in a new unit). A sign-in costs one derivation, whatever lock starts or ends and whichever
-  * account comes or goes between its two units; a second one is made only when the hash it is judged against was
-  * replaced ([[Derived]] states the rules). Every decision other than the derivation's yes or no is taken inside the
-  * unit that completes, under its exclusion: the standing of the user, the lock schedules and their counters, the
-  * second factor's step, the sessions. */
+  * runs the operation in a new unit). A sign-in costs one derivation, whatever lock starts or ends, whichever account
+  * comes or goes and whether or not its password ceases or comes to be one the service refuses between its two units;
+  * each of the two calls asks for a second one only when the hash it is judged against was replaced ([[Derived]]
+  * states the rules). Every decision other than the derivation's yes or no is taken inside the unit that completes,
+  * under its exclusion: the standing of the user, the lock schedules and their counters, the second factor's step, the
+  * sessions. */
 trait AccountStore extends AccountReads {
   /** Refuses a declared id or login of an existing imperative account, then reconciles `users`. It excludes every
     * other installation and every operation of the imperative core that takes the directory's exclusion
@@ -179,8 +180,9 @@ trait AccountStore extends AccountReads {
     * The material is the hash of the selected user in `users`, and only a result made against exactly it signs in. A
     * login that selects none is `unauthorized` whatever the password: the check this sign-in already made stands for
     * it, and a sign-in that made none needs one against the dummy hash. A sign-in that was verified against the dummy
-    * hash and whose login now selects a user is `unauthorized` without a second derivation; one verified against a
-    * hash that was replaced since needs the derivation against the new one ([[Derived.signInDiscarded]],
+    * hash and whose login now selects a user, and one whose password ceased or came to be one the service refuses
+    * since it was verified against that user's hash, is `unauthorized` without a second derivation; one verified
+    * against a hash that was replaced since needs the derivation against the new one ([[Derived.signInDiscarded]],
     * [[Derived.signInAttempted]]). A login that selects none, a wrong password and a missing derivation are decided
     * before any lock and any write, the first two as `unauthorized`, the last as [[DerivationRequired]]. The user's
     * standing is judged afterwards, under the owner's exclusion, against the fingerprint row. */
@@ -450,7 +452,8 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
     * the password is refused as a bearer secret, and ends without a lock or a write; the second finds the result made
     * for exactly that and decides. A refused password is checked as a fresh random secret in its place
     * (`Derivation.SignIn`), so that it fails on the path and with the failure of a wrong password, before any session
-    * work. */
+    * work. A sign-in whose password ceased or came to be a bearer secret between the two (a token revoked, a reload)
+    * is `unauthorized` in the second, without a second derivation (`Derived`, rule 2). */
   private def signIn(login: String, password: String, previous: Option[String]): IO[SignedIn] = runtime.derivations.deriving { derived =>
     committed { (store, record) =>
       val s = current()
