@@ -38,7 +38,7 @@ final class Database private (config: Config,val profiles: IndexProfileCatalog,r
   def transactionWithin[A](deadline: Deadline)(f: Connection => A): A = PostgresFailures.boundary(admitted(deadline.timeLeft.min(publicationTimeout))(transactions.transactionWithin(deadline)(f)))
   /** The background admission's shared permits. */
   lazy val background: Database = new Database(config,profiles,runtime,Database.Lane.Background,gate)
-  /** Long background work (EpochMaintenance, retirements, abandoned generations): each transaction takes a publication gate
+  /** Long background work (PostgresMaintenance, retirements, abandoned generations): each transaction takes a publication gate
     * permit before the background admission. */
   lazy val maintenance: Database = new Database(config,profiles,runtime,Database.Lane.Gated,gate)
   /** A publication's staging transaction: a publication gate permit (waiting at most the publication timeout), then the
@@ -100,7 +100,7 @@ object Database {
     * staging transaction and every transaction of long background work, so queued long work holds no admission slot and
     * the background admission keeps a permit for short work; a waiter waits at most its bound (`admission-timeout`, a
     * transient job failure). A holder never takes a second gate or background permit: its callback uses only its own
-    * connection (`staging`, EpochMaintenance's and PassageStorage's steps). */
+    * connection (`staging`, PostgresMaintenance's and PassageStorage's steps). */
   private[chronicle] final class PublicationGate(val permits: Int) {
     private val semaphore=new java.util.concurrent.Semaphore(permits,true)
     def run[A](wait: FiniteDuration)(work: => A): A = {

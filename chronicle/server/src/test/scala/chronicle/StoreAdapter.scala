@@ -98,7 +98,7 @@ trait ContractStore extends QueueHooks with ActivityHooks {
   /** What `declared` declares to a start of this store (ArchiveDeclaration.of, with the catalog of `declared`). A user
     * it declares beyond the store's own configuration is forgotten when the case ends, with what it owns. */
   def declaration(declared: Config): ArchiveDeclaration
-  /** The epochs of stored content that the store still keeps of a purged source (0: nothing of it is left). */
+  /** Of a purged source: the epochs of stored content that the store still keeps of it (0: nothing of it is left). */
   def leftBehind(source: UUID): Int
   /** What the switches left for retirement and nothing has removed yet, in entries of the store's own (0: nothing). */
   def retirements: Int

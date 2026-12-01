@@ -14,7 +14,9 @@ import java.util.concurrent.{Callable,ExecutionException,Executors,TimeUnit}
 import scala.concurrent.duration.*
 import scala.util.Using
 
-/** The epoch writer of `/api/ingest` on PostgreSQL (append-only ingest spec §3), asserted on its tables. */
+/** The epoch writer of `/api/ingest` on PostgreSQL (append-only ingest spec §3), asserted on its tables: PostgreSQL only
+  * for that. Its maintenance case reads the candidate flags and the epochs' rows; what a port can tell of a pass (a
+  * purged source's content removed, no reader's answer changed, the loop's interval) is StorageMaintenanceContract's. */
 final class EpochIngestTest extends munit.FunSuite {
   private def database(f: (Config,Database,PostgresArchive) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }

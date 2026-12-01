@@ -16,7 +16,10 @@ import org.typelevel.ci.CIString
 import scala.concurrent.duration.*
 
 /** Part uploads at their boundaries: the HTTP routes with their body bounds and the large-part permit, the staging owner
-  * against the sweep, purge racing writers, and the lease. */
+  * against the sweep, purge racing writers, and the lease. PostgreSQL only: its cases read the upload tables, hold
+  * transactions on row and advisory locks, count rows per statement and read the index's pending list, and the
+  * in-memory archive has no uploads yet. What a port can tell of a maintenance pass is StorageMaintenanceContract's, on
+  * both stores; its upload cases join it with the uploads' port. */
 final class UploadBoundaryTest extends munit.FunSuite {
   import UploadFixtures.*
   private val mebibyte=1024*1024
