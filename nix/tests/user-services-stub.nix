@@ -34,6 +34,10 @@ in
       type = types.listOf types.attrs;
       default = [ ];
     };
+    warnings = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+    };
     lib = attrs { };
     home = {
       username = mkOption {
