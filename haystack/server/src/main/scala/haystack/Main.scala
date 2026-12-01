@@ -58,7 +58,8 @@ object Main extends IOApp {
     stores.use { (from,to,stop)=>
       val stopped=new java.util.concurrent.atomic.AtomicBoolean(false)
       val migration=new StoreMigration(from,to,config.auth.activityProjectId,PieceBounds.production,line=>IO(System.err.println("haystack migrate-store "+line)),_=>IO.unit,IO(stopped.get))
-      (stop *> IO(stopped.set(true))).background.surround(migration.run).void
+      // A signal is told at once, and takes effect before the run's next unit.
+      (stop *> IO { stopped.set(true); System.err.println("haystack migrate-store stopping after the unit in progress") }).background.surround(migration.run).void
     }
   }
 

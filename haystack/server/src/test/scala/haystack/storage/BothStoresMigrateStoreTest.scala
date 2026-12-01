@@ -12,7 +12,7 @@ import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.file.{Files, Path}
 import java.time.Duration as JavaDuration
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, OwnedServer, TestDatabase, UnitLimits}
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, OwnedServer, TestDatabase, UnitLimits}
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase}
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -70,10 +70,10 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
   /** The lines of a run that copied everything after the piece `resumed` (0: a run from the beginning): the counts by
     * kind, a line for each piece (one of revisions, one of recorded writes, one for each kind of account rows) and for
     * each step of the verification. */
-  private def lines(revisions: Int, writes: Int, items: Int, accounts: Vector[Int], resumed: Int = 0): List[String] = {
+  private def lines(revisions: Int, writes: Int, items: Int, accounts: Vector[Int], resumed: Option[Int] = None): List[String] = {
     val counts = s"revisions=$revisions writes=$writes " + ponygirls.auth.AccountRecord.Kinds.zip(accounts).map((kind, count) => s"$kind=$count").mkString(" ")
-    val pieces = (Vector(s"kind=revisions piece=1 records=$revisions", s"kind=writes piece=2 records=$writes") ++ accounts.zipWithIndex.map((count, index) => s"kind=accounts piece=${index + 3} records=$count")).drop(resumed)
-    (Vector("source " + counts, if (resumed == 0) "target begun" else s"target resumed after piece=$resumed") ++ pieces.map("copy " + _) ++
+    val pieces = (Vector(s"kind=revisions piece=1 records=$revisions", s"kind=writes piece=2 records=$writes") ++ accounts.zipWithIndex.map((count, index) => s"kind=accounts piece=${index + 3} records=$count")).drop(resumed.getOrElse(0))
+    (Vector("source " + counts, resumed.fold("target begun")(piece => s"target resumed after piece=$piece")) ++ pieces.map("copy " + _) ++
       Vector("verify content " + counts, s"verify answers items=$items revisions=$revisions", "verify source unchanged", s"complete pieces=${accounts.size + 2}")).map("haystack migrate-store " + _).toList
   }
   /** One request of the account plane from a browser at the server's own origin: the status, the body and the cookie
@@ -260,7 +260,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(command(at, "serve", onClickHouse), (1, List(Unfinished), ""))
     val revisions = written.count(_.answer.isRight)
     val none = Vector(0, 0, 0, 0, 0, 0)
-    assertEquals(command(at, "migrate-store", onPostgres), (0, lines(revisions, written.size, written.filter(_.answer.isRight).map(_.operation.key).distinct.size, none, resumed = 1), ""))
+    assertEquals(command(at, "migrate-store", onPostgres), (0, lines(revisions, written.size, written.filter(_.answer.isRight).map(_.operation.key).distinct.size, none, resumed = Some(1)), ""))
     assertEquals(command(at, "migrate", onClickHouse), (0, Nil, ""))
     // A database of its own with a migration of something else in progress.
     val elsewhere = new TestDatabase(OwnedServer.required)
@@ -273,5 +273,63 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
       assertEquals(command(at, "migrate-store", foreign), (1, List(lines(revisions, written.size, 0, none).head, failure("target", "target-other-source", "StoreMigrationRefused",
         "the target holds an unfinished migration of another source, or the source changed since it began: empty the target store and run again")), ""))
     } finally elsewhere.close()
+  }
+
+  stores.test("through Main, a run that is disturbed ends with its line and exit 1 and completes nothing: a signal, after which the next run goes on from the target; a target that does not hold what was copied; a source that is written while the target takes a unit") { at =>
+    val port = freePort()
+    assertEquals(command(at, "migrate", configuration(at, "postgresql", None, port)), (0, Nil, ""))
+    val source = PostgresStorage(at.database, TransferSupport.policy, None, TransferSupport.indexing)
+    val written = (source.initializeProjection *> TransferSupport.corpus(source.items)).unsafeRunSync()
+    val (revisions, items, none) = (written.count(_.answer.isRight), written.filter(_.answer.isRight).map(_.operation.key).distinct.size, Vector(0, 0, 0, 0, 0, 0))
+    val whole = lines(revisions, written.size, items, none)
+    /** A run of the command whose ClickHouse is reached through a proxy that makes the request `paused` matches wait:
+      * `meanwhile` runs while it waits, with the child, and then the request travels. The child's exit code and lines. */
+    def disturbed(database: TestDatabase, name: String, paused: ponygirls.clickhouse.WireCall => Boolean)(meanwhile: Child => Unit): (Option[Int], List[String]) =
+      Using.resource(new FaultProxy(database.server.uri)) { proxy =>
+        val (parked, gate) = (new java.util.concurrent.CountDownLatch(1), new java.util.concurrent.CountDownLatch(1))
+        proxy.arm(paused, Fault.Pause(parked, gate))
+        val path = configuration(at, name, None, port, json => set(set(json, "clickhouse/url", Json.fromString(proxy.uri.toString)), "clickhouse/database", Json.fromString(database.name)))
+        val child = start(at.dir, Vector.empty, "migrate-store", path)
+        try {
+          Engines.await(parked)
+          meanwhile(child)
+          gate.countDown()
+          child.exited(ExitBound) -> child.errors
+        } finally { gate.countDown(); child.close() }
+      }
+    val targets = Vector.fill(3)(new TestDatabase(OwnedServer.required))
+    try {
+      // A signal while the target takes the import's first unit: told at once, and the run ends before its next unit.
+      val stopping = "haystack migrate-store stopping after the unit in progress"
+      val interrupted = disturbed(targets(0), "interrupted", FaultProxy.commit) { child =>
+        child.terminate()
+        eventually("the line of the signal")(Option.when(child.errors.contains(stopping))(()))
+      }
+      assertEquals(interrupted, (Some(1), List(whole.head, stopping, whole(1), failure("copy", "interrupted", "StoreMigrationRefused", "interrupted: run the command again to go on"))))
+      // The next run goes on from the target the interrupted one left, which holds no piece yet.
+      val onward = configuration(at, "onward", None, port, set(_, "clickhouse/database", Json.fromString(targets(0).name)))
+      assertEquals(command(at, "migrate-store", onward), (0, lines(revisions, written.size, items, none, resumed = Some(0)), ""))
+
+      // A target that is changed when everything is copied, before the run reads it back: the first read of a unit
+      // after the last piece's block waits while another writer puts another text under an earlier revision.
+      val blocks = new java.util.concurrent.atomic.AtomicInteger
+      val afterTheCopy = (call: ponygirls.clickhouse.WireCall) => { if (FaultProxy.commit(call)) blocks.incrementAndGet(); blocks.get == 2 + none.size + 1 && call.text.startsWith("SELECT ifNull((SELECT seq FROM control") }
+      val unequal = disturbed(targets(1), "unequal", afterTheCopy) { _ =>
+        ClickHouseEngine.resource(Engines.config(targets(1), UnitLimits.production)).use(_.write(_.put(
+          ponygirls.clickhouse.Row(HaystackKinds.Document, "p:b/0000000001", TestSupport.op(document = TestSupport.doc("another text")).documentCanonical, ponygirls.clickhouse.Columns.empty)))).unsafeRunSync()
+      }
+      assertEquals(unequal, (Some(1), whole.take(2 + 2 + none.size) ++ List("haystack migrate-store verify content differs in revisions",
+        failure("verify", "verification-failed", "StoreMigrationRefused", "the target does not hold what the source holds: the migration is not completed; empty the target store and run again"))))
+      val left = configuration(at, "left", Some("clickhouse"), port, set(_, "clickhouse/database", Json.fromString(targets(1).name)))
+      assertEquals(command(at, "migrate", left), (1, List(Unfinished), ""))
+
+      // A server that was not stopped: a commit on PostgreSQL while the target takes the import's first unit. The
+      // run copies its snapshot, finds the target equal to it, and ends on the source it reads again.
+      val changed = disturbed(targets(2), "changed", FaultProxy.commit)(_ => source.items.commit(TestSupport.op("p:written-meanwhile"), TestSupport.Bot, TestSupport.Later).void.unsafeRunSync())
+      assertEquals(changed, (Some(1), whole.take(2 + 2 + none.size + 1) ++ List(failure("verify", "source-changed", "StoreMigrationRefused",
+        "the source was written during the run: the migration is not completed; stop every server of the source, empty the target store and run again"))))
+      val stale = configuration(at, "stale", None, port, set(_, "clickhouse/database", Json.fromString(targets(2).name)))
+      assertEquals(command(at, "migrate-store", stale)._1, 1)
+    } finally targets.foreach(_.close())
   }
 }
