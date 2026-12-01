@@ -164,6 +164,16 @@ abstract class StorageContract(adapter: StorageAdapter) extends ContractSuite {
     _ = assertEquals(hits, List(List("p:a" -> s"1/${policy.id}"), List("p:a" -> s"1/${policy.id}"), List("p:a" -> s"1/${policy.id}"), Nil))
   } yield () }
 
+  check("what a query answers of an item does not depend on the order its request sent the fields in: of two items with the same approved fields, one sent in the order of their keys and one not, a query that several chunks of each match equally is answered with the same chunk of both") { (_, storage, retrieval) => for {
+    _ <- storage.items.commit(op(key = "p:in-order", document = doc("first", """{"public":{"a":"tied words","b":"tied words","c":"tied words"}}""")), Alice, Now)
+    _ <- storage.items.commit(op(key = "p:otherwise", document = doc("second", """{"public":{"c":"tied words","b":"tied words","a":"tied words"}}""")), Alice, Now)
+    page <- retrieval.search("tied", RetrievalMode.Lexical, Some("p"), false, 0, 20)
+    // Which of equal chunks a store answers with is the store's choice (the first by chunk id, or the first in the
+    // projection's order); it is the same choice for both items.
+    answered = page.hits.map(hit => hit.id -> (hit.chunk.provenance.pointer, hit.chunk.text)).toMap
+    _ = assertEquals((answered.keySet, answered.get("p:otherwise")), (Set("p:in-order", "p:otherwise"), answered.get("p:in-order")))
+  } yield () }
+
   check("a store that an earlier server left with an item's chunks in the order of its request is refused at start-up under that policy, as a conflict of the index, and nothing changes; a storage under a policy of another name starts on it and projects every item afresh, each found by words at once and by vector once it is embedded again; after that the first name starts too") { (store, storage, _) =>
     val space = profile.map(_.space).getOrElse(fail("the suite's profile"))
     /** Answers every text with one vector and keeps the texts of each call, in their order. */
