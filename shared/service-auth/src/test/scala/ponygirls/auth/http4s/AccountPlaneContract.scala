@@ -144,6 +144,9 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     val pause = new AtomicReference[IO[Unit]](IO.unit)
     /** Runs once, before the transaction of this number (counted from 1) starts. */
     val pauses = new java.util.concurrent.ConcurrentHashMap[Int, IO[Unit]]
+    /** Runs once, to its end, when the next transaction begins and before its work: a step in units of work of its own.
+      * A unit of work that only reads passes it by. */
+    val beforeTransaction = new AtomicReference[IO[Unit]](IO.unit)
     /** The number of a transaction that fails before it starts; 0 for none. */
     val failing = new AtomicInteger
     /** `loginReplacing` is the only store operation that verifies a password. */
@@ -156,7 +159,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
         else unit
       }
     }
-    def transaction[A](work: AccountStore => A): IO[A] = numbered(underlying.transaction { store =>
+    def transaction[A](work: AccountStore => A): IO[A] = numbered(IO.defer(beforeTransaction.getAndSet(IO.unit)) *> underlying.transaction { store =>
       val recording = new Recording(store)
       val result = work(recording)
       if (failBeforeCommit.get && recording.indexed) throw new IllegalStateException("synthetic failure before commit")
@@ -626,12 +629,13 @@ abstract class AccountPlaneContract extends munit.FunSuite {
 
   // ---- standing that ends when a unit of work begins ----
 
-  /** `request` with `change` made when its `unit`-th unit of work begins (counted from 1, those that only read too),
-    * before that unit's work: in units of work of its own, which have ended when the unit goes on (a step of the
-    * observed store). The reply, and whether the change was made inside the request. */
-  private def judgedInside(w: World, unit: Int, change: IO[Unit])(request: => (Response[IO], Json)): (Response[IO], Json, Boolean) = {
+  /** `request` with `change` made when its first transaction begins, before that transaction's work and after what the
+    * request did until then (the route's checks, its lookups in units of work that only read): in units of work of its
+    * own, which have ended when the transaction goes on (a step of the observed store). The reply, and whether the
+    * change was made inside the request. */
+  private def judgedInside(w: World, change: IO[Unit])(request: => (Response[IO], Json)): (Response[IO], Json, Boolean) = {
     val made = new AtomicBoolean(false)
-    w.store.pauses.put(w.store.transactions.get + unit, change *> IO(made.set(true)))
+    w.store.beforeTransaction.set(change *> IO(made.set(true)))
     val (response, body) = request
     (response, body, made.get)
   }
@@ -657,7 +661,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       val outcomes = endings.map { (ending, users) =>
         // The control: while Bob stands, the sign-in is served.
         val earlier = w.login("bob")
-        val (refused, body, inside) = judgedInside(w, 1, reconciling(w, snapshot(), users))(attempt(w, "192.0.2.1", BobLogin))
+        val (refused, body, inside) = judgedInside(w, reconciling(w, snapshot(), users))(attempt(w, "192.0.2.1", BobLogin))
         // His entry is reconciled as it was: the session he held ended with his standing and stays ended.
         reconciling(w, snapshot(), declared.users).unsafeRunSync()
         (ending, refused.status, code(body), setCookie(refused).isEmpty, inside, presenting(w, earlier))
@@ -679,7 +683,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       }
     // The control: while Carol stands, the sign-in is served.
     val earlier = cookieOf(attempt(w, "192.0.2.1", CarolLogin)._1).getOrElse(fail("session cookie expected"))
-    val (refused, body, inside) = judgedInside(w, 1, enabling(false))(attempt(w, "192.0.2.1", CarolLogin))
+    val (refused, body, inside) = judgedInside(w, enabling(false))(attempt(w, "192.0.2.1", CarolLogin))
     // Enabled again: the sessions she held ended with her standing and stay ended.
     enabling(true).unsafeRunSync()
     assertEquals((refused.status, code(body), setCookie(refused).isEmpty, inside, Vector(signedUp, earlier).map(presenting(w, _))),
@@ -695,8 +699,8 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       // The control: while Bob stands, the request is served.
       assertEquals(w.run(Method.POST, "/api/account/v1/tokens", issue, owner*)._1.status, Status.Ok, ending)
       val before = issued
-      // The request's units of work: the route's lookup of the session, which stands, then the transaction that issues.
-      val (refused, body, inside) = judgedInside(w, 2, reconciling(w, switchedOff, users))(w.run(Method.POST, "/api/account/v1/tokens", issue, owner*))
+      // The route's lookup of the session, which stands, is a unit of work that only reads; the transaction is the issue's.
+      val (refused, body, inside) = judgedInside(w, reconciling(w, switchedOff, users))(w.run(Method.POST, "/api/account/v1/tokens", issue, owner*))
       val added = issued.diff(before)
       reconciling(w, switchedOff, declared.users).unsafeRunSync()
       (ending, refused.status, code(body), inside, added)

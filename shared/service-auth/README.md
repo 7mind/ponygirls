@@ -607,8 +607,8 @@ The same contracts run a third time on an owned ClickHouse server, in the suites
 A sign-in and the issue of a token are judged inside their unit of work by what the store holds then, whatever was
 decided before the unit began. `AccountPlaneContract` states it on all three stores without a second thread: a step of
 its observed store ends the user's standing (a reconciliation that this process has not published, an administrator's
-disabling) when the request's unit begins and before its work, and the request gets no session and no token. What a
-unit decides after it waited for another one stays with the suites named next.
+disabling) when the request's transaction begins and before its work, and the request gets no session and no token.
+What a unit decides after it waited for another one stays with the suites named next.
 
 PostgreSQL only, each for the reason its source states: `AccountRaceSuite` (one connection waits for a lock another
 holds; what the waiter then decides; no deadlock), `PostgresDeclaredRefusalSuite` (no write to the session table and no
