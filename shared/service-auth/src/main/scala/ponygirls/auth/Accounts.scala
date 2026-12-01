@@ -119,20 +119,25 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock) 
     val (declarative, imperative) = users.partition(_.origin == AccountOrigin.Declarative)
     lockOwners(declarative.map(_.id), imperative.map(_.id))
   }
-  private def verifiedLogin(users: Vector[AccountUser], login: String, password: String): AccountUser = {
+  /** The declared user `login` selects, when `derived` holds that `password` is the password of that user's hash. The
+    * material is named here, from `users` as the unit of work has them: the hash of the selected user, or the dummy
+    * hash when the login selects nobody. A derivation made against anything else is not found, and the unit ends
+    * `DerivationRequired`, before any lock and any write. Nothing is derived here. */
+  private def verifiedLogin(users: Vector[AccountUser], login: String, password: String, derived: Derived): AccountUser = {
     check(login.nonEmpty && login.length <= 128 && password.nonEmpty && password.length <= 1024, "invalid")
     val all = directory(users)
     val selected = all.values.find(user => user.origin == AccountOrigin.Declarative && eligible(user) && user.login.contains(login))
-    val chars = password.toCharArray
-    val verified = try Password.verify(chars, selected.flatMap(_.passwordHash).getOrElse(Password.dummyHash))
-      finally java.util.Arrays.fill(chars, '\u0000')
+    val verified = derived.signIn(password, selected.flatMap(_.passwordHash).getOrElse(Password.dummyHash))
     check(selected.nonEmpty && verified, "unauthorized")
     selected.get
   }
-  def login(users: Vector[AccountUser], login: String, password: String): AccountSession =
-    establish(users, verifiedLogin(users, login, password).id, None).session
-  def loginReplacing(users: Vector[AccountUser], loginName: String, password: String, previous: Option[String]): AccountLogin =
-    establish(users, verifiedLogin(users, loginName, password).id, previous)
+  def login(users: Vector[AccountUser], login: String, password: String, derived: Derived): AccountSession =
+    establish(users, verifiedLogin(users, login, password, derived).id, None).session
+  /** The declared sign-in. `derived` holds the derivations made before the caller's unit of work began (`Derived`):
+    * the password is not verified here. The standing of the user, the previous session and the new one are decided
+    * by `establish`, on the rows as they are in the unit. */
+  def loginReplacing(users: Vector[AccountUser], loginName: String, password: String, derived: Derived, previous: Option[String]): AccountLogin =
+    establish(users, verifiedLogin(users, loginName, password, derived).id, previous)
   /** Creates a browser session for a user whose credentials the caller has already verified and,
     * atomically, revokes the presented previous session when it is valid.
     */

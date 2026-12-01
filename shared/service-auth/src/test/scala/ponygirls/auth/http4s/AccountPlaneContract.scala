@@ -134,9 +134,11 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     Response[IO](status).withEntity(value.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"), "application/json"))
 
   /** The store the service uses, observed: its units of work (those that only read are counted and numbered with the
-    * transactions), password verifications, an outage, and a failure before the commit of a transaction that used the
+    * transactions; a sign-in enters two, the one that ends for want of its password's verification and the one that
+    * decides), the password verifications of declared sign-ins (`verifications`, counted where the runtime makes
+    * them), the units open at this moment, an outage, and a failure before the commit of a transaction that used the
     * indexing preferences. */
-  private final class Observed(underlying: AccountStorage) extends AccountStorage {
+  private final class Observed(underlying: AccountStorage, val verifications: AtomicInteger) extends AccountStorage {
     val broken = new AtomicBoolean(false)
     val failBeforeCommit = new AtomicBoolean(false)
     val transactions = new AtomicInteger
@@ -149,8 +151,12 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     val beforeTransaction = new AtomicReference[IO[Unit]](IO.unit)
     /** The number of a transaction that fails before it starts; 0 for none. */
     val failing = new AtomicInteger
-    /** `loginReplacing` is the only store operation that verifies a password. */
-    val verifications = new AtomicInteger
+    /** The units of work whose work is running: a unit is open from the first call of its work to its return or throw. */
+    val open = new AtomicInteger
+    private def counted[V, A](work: V => A): V => A = view => {
+      open.incrementAndGet()
+      try work(view) finally { open.decrementAndGet(); () }
+    }
     def afterCommit(failure: Throwable): Boolean = underlying.afterCommit(failure)
     private def numbered[A](unit: IO[A]): IO[A] = IO.defer(pause.getAndSet(IO.unit)) *> IO.defer {
       val number = transactions.incrementAndGet()
@@ -159,13 +165,13 @@ abstract class AccountPlaneContract extends munit.FunSuite {
         else unit
       }
     }
-    def transaction[A](work: AccountStore => A): IO[A] = numbered(IO.defer(beforeTransaction.getAndSet(IO.unit)) *> underlying.transaction { store =>
+    def transaction[A](work: AccountStore => A): IO[A] = numbered(IO.defer(beforeTransaction.getAndSet(IO.unit)) *> underlying.transaction(counted { store =>
       val recording = new Recording(store)
       val result = work(recording)
       if (failBeforeCommit.get && recording.indexed) throw new IllegalStateException("synthetic failure before commit")
       result
-    })
-    def read[A](work: AccountReads => A): IO[A] = numbered(underlying.read(work))
+    }))
+    def read[A](work: AccountReads => A): IO[A] = numbered(underlying.read(counted(work)))
     private final class Recording(store: AccountStore) extends AccountStore {
       var indexed = false
       def directory(settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser] = store.directory(settings, declared)
@@ -173,17 +179,15 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       def activeImperativeUsers(): Int = store.activeImperativeUsers()
       def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential] = store.browser(users, secret)
       def bearer(users: Vector[AccountUser], secret: String): Option[AccountCredential] = store.bearer(users, secret)
-      def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin = {
-        verifications.incrementAndGet()
-        store.loginReplacing(users, login, password, previous)
-      }
+      def loginReplacing(users: Vector[AccountUser], login: String, password: String, derived: Derived, previous: Option[String]): AccountLogin =
+        store.loginReplacing(users, login, password, derived, previous)
       def logout(users: Vector[AccountUser], secret: String): Unit = store.logout(users, secret)
       def tokens(owner: String): Vector[AccountToken] = store.tokens(owner)
       def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean = store.administrator(settings, declared, userId)
       def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = store.issue(users, session, name)
       def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = store.revoke(users, session, id)
       def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
-          hasher: PasswordHasher, clock: Clock, record: LifecycleRecord): ImperativeAccounts = store.imperative(settings, declared, directory, hasher, clock, record)
+          derived: Derived, clock: Clock, record: LifecycleRecord): ImperativeAccounts = store.imperative(settings, declared, directory, derived, clock, record)
       def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = {
         indexed = true
         store.indexing(service, policy)
@@ -196,9 +200,9 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   private val Defaults = Choices(retryAfterOn503 = true, SecureAttribute.Last, plainJson, failureCode, BearerSecretPasswords.Accepted)
 
   /** One service and plane over a store, with a fresh credential runtime (limiter windows, gate) on the fixed clock. */
-  private final class World(storage: AccountStorage, runtime: ImperativeRuntime, choices: Choices) {
+  private final class World(storage: AccountStorage, runtime: ImperativeRuntime, choices: Choices, verifications: AtomicInteger) {
     val snapshot = new AtomicReference[PlaneSnapshot](switchedOff)
-    val store = new Observed(storage)
+    val store = new Observed(storage, verifications)
     val events = new ConcurrentLinkedQueue[AccountEvent]
     val ended = new ConcurrentLinkedQueue[String]
     /** The next `endSession` fails. */
@@ -237,10 +241,20 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   private def setCookie(response: Response[IO]): Option[String] = response.headers.get(CIString("Set-Cookie")).map(_.head.value)
   private def cookieOf(response: Response[IO]): Option[String] = setCookie(response).map(_.takeWhile(_ != ';').dropWhile(_ != '=').drop(1)).filter(_.nonEmpty)
   private def code(body: Json): Option[String] = body.hcursor.downField("error").get[String]("code").toOption
+  /** PBKDF2, counting the checks it makes. */
+  private def counting(checks: AtomicInteger): PasswordHasher = new PasswordHasher {
+    def hash(chars: Array[Char]): String = PasswordHasher.Pbkdf2.hash(chars)
+    def verify(chars: Array[Char], encoded: String): Boolean = {
+      checks.incrementAndGet()
+      PasswordHasher.Pbkdf2.verify(chars, encoded)
+    }
+  }
   private def world(choices: Choices = Defaults, gate: Resource[IO, CredentialGate] = CredentialGate.resource)(body: World => Unit): Unit = withStorage { storage =>
-    val (runtime, release) = ImperativeRuntime.resource(FrozenTime.clock, PasswordHasher.Pbkdf2, gate).allocated.unsafeRunSync()
+    // A declared sign-in's password is verified by the runtime, outside the store: counted there.
+    val verifications = new AtomicInteger
+    val (runtime, release) = ImperativeRuntime.resource(FrozenTime.clock, new PasswordDerivations(PasswordHasher.Pbkdf2, counting(verifications)), gate).allocated.unsafeRunSync()
     try {
-      val w = new World(storage, runtime, choices)
+      val w = new World(storage, runtime, choices, verifications)
       w.service.install(w.snapshot.get).unsafeRunSync()
       body(w)
     } finally release.unsafeRunSync()
@@ -575,7 +589,8 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     world(refusingBearers) { w =>
       w.snapshot.set(switchedOn)
       val previous = w.login("alice")
-      w.store.failing.set(w.store.transactions.get + 2)
+      // The sign-in's two units of work (the one that asks for the verification, the one that commits), then the replacement's.
+      w.store.failing.set(w.store.transactions.get + 3)
       val (failed, body) = w.send(replacing("192.0.2.1", previous)).unsafeRunSync()
       assertEquals((failed.status, code(body), setCookie(failed).isEmpty), (Status.ServiceUnavailable, Some("unavailable"), true))
       ninthWrongThenRefused(w, "192.0.2.1")
@@ -595,7 +610,8 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       w.snapshot.set(switchedOn)
       val previous = w.login("alice")
       val replacement = Deferred.unsafe[IO, Unit]
-      w.store.pauses.put(w.store.transactions.get + 2, replacement.complete(()) *> IO.never)
+      // The sign-in's two units of work, then the replacement's.
+      w.store.pauses.put(w.store.transactions.get + 3, replacement.complete(()) *> IO.never)
       (for {
         waiting <- w.send(replacing("192.0.2.1", previous)).start
         _ <- replacement.get

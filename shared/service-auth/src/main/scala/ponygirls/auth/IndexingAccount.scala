@@ -17,10 +17,11 @@ object IndexingAccountEndpoint {
 
 /** Same unit of work for the live account authority and the indexing preferences. It commits every returned
   * outcome, including wrong-password rejections that count toward lockout. As with `ImperativeTransactions`, no call is
-  * known to only read before it runs (each of the four excludes the other units of its owner first), and a failure of
-  * the store itself is as the store's port states it. */
+  * known to only read before it runs (each of the four excludes the other units of its owner first), a failure of
+  * the store itself is as the store's port states it, and the core is built with `derived` and derives nothing in the
+  * unit: a unit whose work raised `DerivationRequired` is rolled back. */
 trait IndexingAccountTransactions {
-  def run[A](work: (ImperativeAccounts, IndexingPreferences) => A): IO[A]
+  def run[A](derived: Derived)(work: (ImperativeAccounts, IndexingPreferences) => A): IO[A]
 }
 
 private[auth] final case class IndexingAccountProfile(userId: String, admin: Boolean, preference: IndexingPreference)

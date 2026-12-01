@@ -34,9 +34,10 @@ final class MemoryImperativeUsers extends ImperativeUserRepository {
     try work catch { case failure: Throwable => userRows = users; enrollmentRows = enrollments; throw failure }
   }
   /** The imperative core over this store, for code outside this package: what `ImperativeAccountSql.accounts` is on a
-    * connection. `sessions` and `history` are the service's ports in the same transaction. */
+    * connection. `sessions` and `history` are the service's ports in the same transaction; `derived` holds the password
+    * derivations made before it began (`Derived`). */
   def accounts(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory,
-    hasher: PasswordHasher, clock: Clock): ImperativeAccounts = new ImperativeAccounts(this, settings, declared, sessions, history, hasher, clock)
+    derived: Derived, clock: Clock): ImperativeAccounts = new ImperativeAccounts(this, settings, declared, sessions, history, derived, clock)
 
   def lockDirectory(): Unit = ()
   def users: Vector[StoredImperativeUser] = userRows.values.toVector.sortBy(_.id)

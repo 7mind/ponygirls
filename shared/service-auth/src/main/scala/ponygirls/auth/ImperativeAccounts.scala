@@ -15,9 +15,17 @@ import java.util.UUID
   * With the master switch off (`settings` empty) the imperative accounts are suspended, never revoked:
   * `directory` omits them, `login` declines, and imperative-account operations answer `not-found`. The
   * independent indexing endpoints still serve declarative actors and can manage suspended indexing owners.
+  *
+  * No password is verified or hashed here (owner decision Q266): the core runs inside its caller's unit of work and has
+  * no hasher. `derived` holds the derivations made before that unit began. Where the rules need one, they name the
+  * material on the rows as the unit reads them (a row's hash, the dummy hash, a new password) and ask `derived`; a
+  * derivation that was not made against exactly that ends the operation `DerivationRequired`, which the caller lets
+  * end its unit of work (`PasswordDerivations` makes the derivation and runs the operation in a new unit). Every other
+  * decision is taken here, on the rows of the unit that is not ended so: the lock schedules and their counters, the
+  * status, the code and its step, the sessions.
   */
 final class ImperativeAccounts private[auth] (repository: ImperativeUserRepository, settings: Option[ImperativeSettings],
-  declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, hasher: PasswordHasher, clock: Clock) {
+  declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock) {
   import AccountOutcome.{Completed, Rejected}
   import AccountRejection.*
   import ImperativePolicy.*
@@ -67,14 +75,11 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     val user = accountUser(row)
     SignedIn(user, sessions.establish(user, previous))
   }
-  private def verifyPassword(password: String, encoded: String): Boolean = {
-    val chars = password.toCharArray
-    try hasher.verify(chars, encoded) finally java.util.Arrays.fill(chars, '\u0000')
-  }
-  private def hashPassword(password: String): String = {
-    val chars = password.toCharArray
-    try hasher.hash(chars) finally java.util.Arrays.fill(chars, '\u0000')
-  }
+  /** Whether the derivation made before this unit of work found `password` to be the password of `encoded`; without
+    * such a derivation the operation ends `DerivationRequired`. */
+  private def verifyPassword(password: String, encoded: String): Boolean = derived.verified(password, encoded)
+  /** The hash of `password` made before this unit of work; without it the operation ends `DerivationRequired`. */
+  private def hashPassword(password: String): String = derived.hashed(password)
   private def verifyCode(secret: Array[Byte], code: String, at: Instant, lastStep: Long): Option[Long] =
     try Totp.verify(secret, code, at, lastStep) match {
       case Totp.Verdict.Accepted(step) => Some(step)
@@ -208,7 +213,8 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   /** A sign-in with a code while the row's password lock holds: exactly one derivation and exactly one write of the
     * row, whatever the factors, the code counter or the vault, so that neither shows in the attempt's cost. Neither
     * factor is judged while the code counter is locked or the secret cannot be opened (the dummy hash, the row written
-    * unchanged). Every refusal is `Unauthorized`, the unknown account's answer too.
+    * unchanged). Every refusal is `Unauthorized`, the unknown account's answer too. The derivation is asked for before
+    * anything is written, so the unit that ends for want of it writes nothing, whatever the factors.
     */
   private def lockedLogin(active: ImperativeSettings, row: StoredImperativeUser, password: String, code: String,
     previous: Option[String], at: Instant): AccountOutcome[SignedIn] =
@@ -218,7 +224,11 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
         store(row, at)
         refuse(Unauthorized)
       case Some(secret) =>
-        val rightPassword = verifyPassword(password, row.passwordHash)
+        val rightPassword = try verifyPassword(password, row.passwordHash) catch {
+          case required: DerivationRequired =>
+            java.util.Arrays.fill(secret, 0.toByte)
+            throw required
+        }
         // Exactly one right factor counts once on the code counter (5 failures, then 15 minutes doubling): neither the
         // authenticator nor the password alone buys uncounted guesses at the other. Both wrong count nothing, so a
         // stranger cannot lock the code counter and with it this way in.
@@ -303,7 +313,8 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
       case Some(row) => newCredentials(credentials, row.username, email, at) match {
         case Left(rejected) => rejected
         case Right((secret, step)) =>
-          // The password is hashed under the directory lock: only the holder of a live code gets here.
+          // The hash is asked for under the directory's exclusion, once a live code was found: only the holder of a live
+          // code causes the derivation.
           val hash = hashPassword(credentials.password)
           acquireOwners(None, previous, Vector(row.username))
           email match {
