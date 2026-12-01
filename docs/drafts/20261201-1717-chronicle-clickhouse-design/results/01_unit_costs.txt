@@ -1,0 +1,73 @@
+server 26.10.4.207 database ponygirls_cd_e59a1a7eecfa4715 load ['57.58', '53.52', '47.10']
+filled: 341006 rows of control in 6 blocks; users 200, sources 20000, open jobs 2000, checkpoints 200000
+control after OPTIMIZE FINAL: 1 part(s), 8.8 MiB on disk
+plan of the one scan (a renewal's six rows and one range):
+Output: kind, key, argMax(tuple(body, s1, n1, deleted), seq).1, argMax(tuple(body, s1, n1, deleted), seq).2, argMax(tuple(body, s1, n1, deleted), seq).3
+
+Sorting (Sorting for ORDER BY)
+│  Sort description: kind ASC, key ASC
+└──Filter ((WHERE + (Change column names to column identifiers + (Project names + Projection))))
+   │  Filter column: argMax(tuple(body, s1, n1, deleted), seq).4 = 0
+   └──Aggregating
+      │  Keys: kind, key
+      │  Aggregates: argMax(tuple(body, s1, n1, deleted), seq)
+      │  Skip merging: 0
+      └──Filter ((WHERE + Change column names to column identifiers))
+         │  Filter column: or(and(equals(kind, \'job\'_String), equals(key, \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80\'_String)), and(equals(kind, \'src\'_String), equals(key, \'cd613e30-d8f1-6adf-91b7-584a2265b1f5\'_String)), and(equals(kind, \'rev\'_String), equals(key, \'cd613e30-d8f1-6adf-91b7-584a2265b1f5/0000000002\'_String)), and(equals(kind, \'user\'_String), equals(key, \'user-0000\'_String)), and(equals(kind, \'target\'_String), equals(key, \'user-0000\'_String)), and(equals(kind, \'pref\'_String), equals(key, \'user-0000\'_String)), and(equals(kind, \'att\'_String), startsWith(key, \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80/00007/\'_String))) AND lessOrEquals(seq, _CAST(6_UInt64, \'UInt64\'_String)) AND 1
+         └──ReadFromMergeTree (ponygirls_cd_e59a1a7eecfa4715.control)
+               Read type: Default
+               Parts: 1 | Granules: 4
+               Output: kind, key, seq, or(and(equals(kind, \'job\'_String), equals(key, \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80\'_String)), and(equals(kind, \'src\'_String), equals(key, \'cd613e30-d8f1-6adf-91b7-584a2265b1f5\'_String)), and(equals(kind, \'rev\'_String), equals(key, \'cd613e30-d8f1-6adf-91b7-584a2265b1f5/0000000002\'_String)), and(equals(kind, \'user\'_String), equals(key, \'user-0000\'_String)), and(equals(kind, \'target\'_String), equals(key, \'user-0000\'_String)), and(equals(kind, \'pref\'_String), equals(key, \'user-0000\'_String)), and(equals(kind, \'att\'_String), startsWith(key, \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80/00007/\'_String))), lessOrEquals(seq, _CAST(6_UInt64, \'UInt64\'_String)), argMax(tuple(body, s1, n1, deleted), seq).1, argMax(tuple(body, s1, n1, deleted), seq).2, argMax(tuple(body, s1, n1, deleted), seq).3, deleted
+               Prewhere filter
+               Prewhere filter column:  seq <= 6 AND (kind = \'job\' AND key = \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80\' OR kind = \'src\' AND key = \'cd613e30-d8f1-6adf-91b7-584a2265b1f5\' OR kind = \'rev\' AND key = \'cd613e30-d8f1-6adf-91b7-584a2265b1f5/0000000002\' OR kind = \'user\' AND key = \'user-0000\' OR kind = \'target\' AND key = \'user-0000\' OR kind = \'pref\' AND key = \'user-0000\' OR kind = \'att\' AND startsWith(key, \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80/00007/\'))
+               Indexes:
+                 PrimaryKey
+                   Keys:
+                     kind
+                     key
+                     seq
+                   Condition: and((seq in (-Inf, 6]), or(and((key in [\'a8dcfa1d-eddd-1634-cf85-e5acf827cf80/00007/\', \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80/000070\')), (kind in [\'att\', \'att\'])), or(and((key in [\'user-0000\', \'user-0000\']), (kind in [\'pref\', \'pref\'])), or(and((key in [\'user-0000\', \'user-0000\']), (kind in [\'target\', \'target\'])), or(and((key in [\'user-0000\', \'user-0000\']), (kind in [\'user\', \'user\'])), or(and((key in [\'cd613e30-d8f1-6adf-91b7-584a2265b1f5/0000000002\', \'cd613e30-d8f1-6adf-91b7-584a2265b1f5/0000000002\']), (kind in [\'rev\', \'rev\'])), or(and((key in [\'cd613e30-d8f1-6adf-91b7-584a2265b1f5\', \'cd613e30-d8f1-6adf-91b7-584a2265b1f5\']), (kind in [\'src\', \'src\'])), and((key in [\'a8dcfa1d-eddd-1634-cf85-e5acf827cf80\', \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80\']), (kind in [\'job\', \'job\'])))))))))
+                   Parts: 1/1
+                   Granules: 4/43
+                   Search Algorithm: generic exclusion search
+                 Ranges: 4
+
+
+units: 100 of each shape, one after another, one kept connection; load before ['56.57', '53.38', '47.09']
+| unit | reads | mean ms per unit | units per second | p50 | p99 |
+|---|---|---|---|---|---|
+| collector progress report (1 row) | naive | 47.9 | 20.9 | 46.1 | 76.9 |
+| collector progress report (1 row) | tables | 42.8 | 23.3 | 41.8 | 63.4 |
+| collector progress report (1 row) | one scan | 36.2 | 27.6 | 34.9 | 59.0 |
+| lease renewal (1 row) | naive | 82.9 | 12.1 | 81.5 | 110.0 |
+| lease renewal (1 row) | tables | 87.2 | 11.5 | 86.4 | 126.4 |
+| lease renewal (1 row) | one scan | 48.6 | 20.6 | 47.5 | 77.8 |
+| accepted annotation (1 value staged, 4 rows) | naive | 121.9 | 8.2 | 119.5 | 166.0 |
+| accepted annotation (1 value staged, 4 rows) | tables | 170.2 | 5.9 | 160.1 | 336.1 |
+| accepted annotation (1 value staged, 4 rows) | one scan | 107.5 | 9.3 | 104.1 | 257.2 |
+| claim, waiting order (2 rows) | naive | 160.6 | 6.2 | 148.5 | 254.6 |
+| claim, waiting order (2 rows) | tables | 128.9 | 7.8 | 126.7 | 166.4 |
+| claim, waiting order (2 rows) | one scan | 93.4 | 10.7 | 92.4 | 118.8 |
+| upload part (2 staged INSERTs, 3 rows) | naive | 88.3 | 11.3 | 85.0 | 163.4 |
+| upload part (2 staged INSERTs, 3 rows) | tables | 88.9 | 11.2 | 86.6 | 150.5 |
+| upload part (2 staged INSERTs, 3 rows) | one scan | 80.0 | 12.5 | 77.4 | 138.1 |
+| upload commit: the head switch (11 rows) | naive | 126.7 | 7.9 | 121.9 | 217.2 |
+| upload commit: the head switch (11 rows) | tables | 114.7 | 8.7 | 112.0 | 176.0 |
+| upload commit: the head switch (11 rows) | one scan | 46.4 | 21.6 | 46.0 | 63.5 |
+
+statements (ms), over all units; load after ['35.35', '48.40', '46.47']
+  authority read (6 rows, one statement): n=400 p50=50.1 ms p90=73.6 p99=143.1 mean=55.0
+  claim: candidates (the queue index of 20 000 keys, 2 000 live, and the users): n=300 p50=47.8 ms p90=56.8 p99=68.1 mean=49.0
+  collector read (2 rows, one statement of 2 tables): n=100 p50=16.5 ms p90=18.5 p99=29.5 mean=16.9
+  commit INSERT: n=1800 p50=16.6 ms p90=32.7 p99=63.0 mean=20.2
+  commit read (upload, parts, receipt, jobs of the source; one statement of 4 tables): n=100 p50=30.8 ms p90=34.9 p99=43.7 mean=31.2
+  one scan of control (all reads of the unit): n=600 p50=17.1 ms p90=22.5 p99=32.0 mean=16.9
+  opening read: n=1800 p50=6.3 ms p90=8.9 p99=15.4 mean=6.8
+  point read: n=3100 p50=8.4 ms p90=11.7 p99=16.1 mean=9.0
+  range read: n=700 p50=9.2 ms p90=14.5 p99=28.3 mean=10.2
+  read-back: n=1800 p50=5.6 ms p90=7.9 p99=11.8 mean=6.0
+  staged INSERT (50 messages, 150 KiB): n=300 p50=13.5 ms p90=20.1 p99=36.2 mean=14.8
+  staged INSERT (one value, 8 KiB): n=300 p50=24.4 ms p90=43.0 p99=62.6 mean=26.2
+  staged INSERT (raw, 4 segments of 256 KiB): n=300 p50=17.2 ms p90=26.0 p99=34.8 mean=18.6
+  upload read (3 rows and the live attempts, one statement of 4 tables): n=100 p50=27.7 ms p90=33.1 p99=51.6 mean=28.8
+control at the end: 349406 rows, 7 active parts
