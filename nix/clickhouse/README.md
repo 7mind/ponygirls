@@ -251,6 +251,9 @@ configuration names no place for one (`backups.allowed_path`, `backups.allowed_d
   remove it, then `systemctl reset-failed ponygirls-clickhouse.service` (a start before that, or before the minute
   has passed, is refused again) and start what was running: a consumer or a key's unit, which starts the server by its
   `Requires` (the server started alone brings no key back).
+  The keys' units have no start limit of their own (`StartLimitIntervalSec=0`): they are restarted with every round,
+  and systemd's default for them (5 starts in 10 s) ended the key's unit first, at the sixth round of a loop of
+  rounds under 2 s, with the server left running (seen in the check before the setting was made).
   Why these numbers: the retry of a start attempt that fails makes one request in 5 s, at most 13 in a minute, and
   must never be ended, since its cause may pass ("What waits meanwhile"); 20 leaves room beside it for a death that
   came first and for an operator's own restarts. systemd's default, 5 requests in 10 s, is by the same count a server
