@@ -17,7 +17,8 @@ import scala.util.Using
 
 /** BA/BG + owned filesystem: characterize the actual configuration/startup
   * rejection path. Subprocess/SIGTERM is transport-owned.
-  * PostgreSQL only where a case starts a server: `Main` wires the PostgreSQL storage.
+  * The configuration's rules need no store, for either store. Where a case starts a server that binds, the store is
+  * PostgreSQL: this suite runs without a ClickHouse server, and `ClickHouseMainTest` starts `Main` on one.
   */
 class StartupConfigTest extends munit.FunSuite {
   override val munitTimeout = 30.seconds
