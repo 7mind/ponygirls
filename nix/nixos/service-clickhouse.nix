@@ -31,6 +31,8 @@ in {
             ExecStart = policy.start;
             Restart = "on-failure";
             RestartSec = 5;
+            # What the provider's script refuses (a state root that is not its own) is not tried again: it exits 1.
+            RestartPreventExitStatus = 1;
             UMask = "0077";
             # A store of any size loads before it listens: the server says when, not a bound chosen here.
             TimeoutStartSec = "infinity";
