@@ -21,14 +21,16 @@ until step 3.
   recovery). It holds step 1 for the shared libraries, Haystack, Manure and Blabber (slices A, B, D, E, E2, G1),
   for Chronicle the slices C, F0, F1, F3a and F3b, the corrections H1 and H2, and the ClickHouse design.
 - The integration branch `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`) is ahead of
-  `main` by S2-P, F11, F2, S2-E with S2-E2, F9, F7, S2-A with its follow-up, and S2-R, each reviewed and merged.
-  `scripts/verify all` passed on `ae3734a3` without landing (Log, 2026-12-01 06:25 UTC).
+  `main` by S2-P, F11, F2, S2-E with S2-E2, F9, F7, S2-A with its follow-up, S2-R and S2-H1, each reviewed and
+  merged.
+  `scripts/verify all` passed on `ae3734a3` without landing (Log, 2026-12-01 06:25 UTC), which is before S2-H1.
 - None of that is landed. A landing also needs the restart acceptance, whose last run (on `5e90aa4d`) ended with
   case 6 INVALID for a reason outside the tree (a foreign listener on the IPv6 loopback). The owner has been
   asked how to proceed (Q264); no landing run is started before the answer.
-- Running when this was written: S2-H1 (`agent/haystack-clickhouse`, worktree
-  `.worktrees/wt-ponygirls-haystack-clickhouse`), with a review gate. Its evidence goes to
-  `.local/storage-ports/evidence/haystack-clickhouse/`; it was asked to add its own row and Log line here.
+- S2-H1 is merged (Log, 07:35 UTC). Running when this was written: its follow-up for the review's four
+  advisories, on the same branch and worktree (`agent/haystack-clickhouse`,
+  `.worktrees/wt-ponygirls-haystack-clickhouse`), with a review gate; evidence in
+  `.local/storage-ports/evidence/haystack-clickhouse/`.
 - To integrate a finished slice: read its report and its review (if the session that started it is gone: its
   branch, its README, its row and Log line here), apply or schedule every advisory, `git merge --no-ff`, add a
   Log line. If the slice merged the integration branch in, its review and its gate checks compare against the
@@ -50,7 +52,7 @@ until step 3.
 - Evidence that slices kept outside git: `.local/storage-ports/evidence/` (untracked), one directory per slice.
 - Next in step 1 (Chronicle): F4, then F5, F6, F8, F10 (inventory 6.5, as amended by what the slices reported:
   the Log and "Open points"); G2 and G3 for the account library and Manure.
-- Next in step 2 to 4 (decision Q261: Haystack first): S2-H1 is running; then S2-H2 (the configuration that
+- Next in step 2 to 4 (decision Q261: Haystack first): S2-H1 is merged; then S2-H2 (the configuration that
   selects the store, `Main`, the native image, the Nix module options) and S2-M (the migration tool from
   PostgreSQL). Blabber, Manure and Chronicle follow; their ports still need the design's changes (its section 6,
   the rows S2-P left open).
@@ -118,7 +120,7 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | S2-E2 | Step 2: the engine's answers closed before any adapter is built on it (the third review's findings). An answer is the server's only if it names the statement's query id; the next slot after a used-up token is taken at the pace of a repeat and not by a closing engine; every setting by which a profile or a session of the server changed an acknowledged answer or an acknowledged block travels with the statement (the design's experiments 20 and 21, section 11 f); the four classes of S2-P's vocabulary are `ponygirls.storage.StorageFailure`s, and the module's README says what an adapter maps | `agent/clickhouse-runtime-answers` | on `agent/storage-ports` (merged at `29366ce9`), not on `main` |
 | S2-R | Step 2: the retrieval index on the engine. `shared/retrieval-clickhouse`: `ClickHouseRetrieval` is `RetrievalUnit` over a `WriteView` and `RetrievalReads` over a `ReadView` (`on`, `reads`), and a `RetrievalStore` over an engine (`units`); rows of `control` under the kinds `retrieval.*` (source, job, one row for each `accept`, publication), chunks and vectors staged and read only through the stages those rows name; words by the rule `words-v1`, the semantic leg an exact scan, account control through `PreferenceRows` (the account adapter's preference rows, read in the index's statements). The contract suites of the index moved to the test sources of `shared/model-http` (`ponygirls.retrieval.contract`) and run on three stores: 67 cases on each before the slice, 69 after it (two for the worker's pacing); 14 more cases on ClickHouse alone, one of them over the account adapter's own preference rows and its published layout. The shared worker paces and bounds its repeats of a refused unit (`IndexingWorker.Repeats`, 50 ms and 20). Check `retrieval-clickhouse-jvm`, a member of `verify-all` only; part `retrieval-clickhouse` of the shared runner. Open: Q265 (two ClickHouse legs, each with a case of hundreds of units, declare a bound of 5 minutes for a case in place of munit's 30 s) | `agent/retrieval-clickhouse` | on `agent/storage-ports` (merged at `2f1e86d0`), not on `main` |
 | S2-A | Step 2: the account storage on the engine. `shared/service-auth-clickhouse` (`ponygirls.auth.clickhouse`): `AccountRepository`, `ImperativeUserRepository` and `IndexingPreferences` over the rows of one unit of the engine, beneath the module's own logic, so that the account rules exist once for three stores; what a store of rows shares is in `shared/service-auth` and used by the in-memory storage too (`RepositoryAccountStore`: the composition above the rows; `RowChecks`: what the tables refuse of a value; `IndexingPreference.changed`: the epoch's rule), no PostgreSQL building block touched (the statement trace of four account contract suites on PostgreSQL identical before and after: 13,364 statements); `ClickHouseAccountStorage` (`AccountStorage`) and, over a view of the engine the caller supplies, `ClickHouseAccounts`; the name space `account.*` (`AccountKinds`); `IndexingPreferenceLayout`, the preference rows for an index of the retrieval adapter. The six account contracts on three stores (114 cases on ClickHouse, none changed) and 40 ClickHouse-only cases for what the store does in place of PostgreSQL's lock waits (two engines over one database, faults by the engine's proxy, the server killed); check `service-auth-clickhouse-jvm`, a member of `verify-all` only | `agent/accounts-clickhouse` | on `agent/storage-ports` (merged at `cd287695`), not on `main` |
-| S2-H1 | Step 2: Haystack's storage on the engine. `haystack.storage.clickhouse` (a package of the server, where `Main` chooses a backend): `ClickHouseStorage` is `HaystackStorage` over one engine, and composes the items (`ClickHouseItemRepository`: rows of the kinds `haystack.*`), the account adapter (with the identities the items name) and the retrieval adapter (bound to the account adapter's preference rows). An item commit, its recorded write, its projection and the preference reads it depends on are one unit of the engine; `search`, `complete` and `observedValues` evaluate in the process over the items read at one snapshot (measured: 49 ms at 1 000 items, 0.56 to 0.88 s at 20 000; one statement of the server 17 and 66 ms, not built). The sixteen contract suites over `StorageAdapter` and `RepositoryAdapter` on three stores, 211 cases on each, none changed, split or given a bound of its own; 10 ClickHouse-only cases (two engines on one database, an unknown outcome, the server killed between an item's staging and its block, reads and start-up of several statements). The suites of the storage are a configuration of the server's build (`ClickHouseSuites`), the part `clickhouse` of Haystack's runner and the check `haystack-clickhouse-jvm`, a member of `verify-haystack` and `verify-all` with the three checks of the engine and the adapters. `Main`, the configuration, the native image and the Nix modules are unchanged (S2-H2) | `agent/haystack-clickhouse` | delivered, not merged |
+| S2-H1 | Step 2: Haystack's storage on the engine. `haystack.storage.clickhouse` (a package of the server, where `Main` chooses a backend): `ClickHouseStorage` is `HaystackStorage` over one engine, and composes the items (`ClickHouseItemRepository`: rows of the kinds `haystack.*`), the account adapter (with the identities the items name) and the retrieval adapter (bound to the account adapter's preference rows). An item commit, its recorded write, its projection and the preference reads it depends on are one unit of the engine; `search`, `complete` and `observedValues` evaluate in the process over the items read at one snapshot (measured: 49 ms at 1 000 items, 0.56 to 0.88 s at 20 000; one statement of the server 17 and 66 ms, not built). The sixteen contract suites over `StorageAdapter` and `RepositoryAdapter` on three stores, 211 cases on each, none changed, split or given a bound of its own; 10 ClickHouse-only cases (two engines on one database, an unknown outcome, the server killed between an item's staging and its block, reads and start-up of several statements). The suites of the storage are a configuration of the server's build (`ClickHouseSuites`), the part `clickhouse` of Haystack's runner and the check `haystack-clickhouse-jvm`, a member of `verify-haystack` and `verify-all` with the three checks of the engine and the adapters. `Main`, the configuration, the native image and the Nix modules are unchanged (S2-H2) | `agent/haystack-clickhouse` | merged into `agent/storage-ports` at `254c7752` (reviewed: approved with four advisories, Log 2026-12-01 07:35 UTC); not on `main` |
 | S2-H2, S2-M | Step 3 and 4 for Haystack: the configuration that selects the store, `Main`, the native image, the Nix module options; then the migration tool from PostgreSQL | | not started |
 
 Integration branch: `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`). Slice branches start
@@ -491,6 +493,20 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   sign-in on PostgreSQL is identical before and after (318 statements). Three mutations of the item repository
   (the decision without the revision's comparison, the recorded write not read, the projection in a unit after the
   commit's) fail 8, 29 and 4 cases. Not run: `scripts/verify`, any other check.
+- 2026-12-01 07:35 UTC: S2-H1 merged at `254c7752` (review: approved, one round). `HaystackStorage` exists on
+  ClickHouse and Haystack's sixteen contract suites run on three stores (211 cases each, none changed), with 10
+  ClickHouse-only cases; three mutations (the revision compare-and-set, the ledger read, the projection in its
+  own unit) each fail cases. Measured through the routes at 1,000 items, PostgreSQL against ClickHouse, median
+  ms: put with projection 6.6 / 88; get 1.5 / 13.7; exact search 2.3 / 60; lexical retrieve of 10 hits 11.3 /
+  336 (a preference statement per hit: to be asked once per unit); start-up 3.5 / 23.7 per unchanged item.
+  The review's advisories, **scheduled as a follow-up of the same slice** (`agent/haystack-clickhouse`): A1 the
+  start-up page statement carries the remaining corpus through a window, so start-up is quadratic in the number
+  of items and can fail on a large store; A3 `observedValues` reads all items before it refuses an unknown
+  field; A2 state the heap that `search`, `complete` and `observedValues` need (every current item decoded, up
+  to eight reading units at once); A4 the outcome-unknown case runs its whole start-up under a 2 s unit bound.
+  New observable behaviour on this store, for S2-H2: the first writing unit of a process after a ClickHouse
+  server restart fails `store-unavailable` (one 503); `unit-too-long` and `unit-too-large` are still answered
+  with a retryable 503.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
