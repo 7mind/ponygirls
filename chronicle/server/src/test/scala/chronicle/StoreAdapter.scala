@@ -91,6 +91,17 @@ trait ContractStore extends QueueHooks with ActivityHooks {
   def opened(): SessionArchive
   def reindex: OwnerReindex
   def collectors: CollectorProgressStore
+  /** The store's epochs, maintenance and lifecycle (slice F4): each of the store the archive is on. */
+  def epochs: AccessEpochs
+  def maintenance: StorageMaintenance
+  def lifecycle: ArchiveLifecycle
+  /** What `declared` declares to a start of this store (ArchiveDeclaration.of, with the catalog of `declared`). A user
+    * it declares beyond the store's own configuration is forgotten when the case ends, with what it owns. */
+  def declaration(declared: Config): ArchiveDeclaration
+  /** Of a purged source: the epochs of stored content that the store still keeps of it (0: nothing of it is left). */
+  def leftBehind(source: UUID): Int
+  /** What the switches left for retirement and nothing has removed yet, in entries of the store's own (0: nothing). */
+  def retirements: Int
   /** An owner rebuild: its plan, confirmed. */
   def rebuild(owner: String): OwnerReindexOutcome = { val plan=reindex.preview(owner); reindex(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true) }
 
@@ -191,6 +202,12 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def opened(): SessionArchive = value
   def reindex: OwnerReindex = value
   val collectors: CollectorProgressStore = new DummyCollectorProgressStore
+  def epochs: AccessEpochs = value
+  def maintenance: StorageMaintenance = value
+  def lifecycle: ArchiveLifecycle = value
+  def declaration(declared: Config): ArchiveDeclaration = ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared))
+  def leftBehind(source: UUID): Int = value.leftBehind(source)
+  def retirements: Int = value.pendingRetirements
   def activity(view: ActivityClaimOrderView,observed: Clock): ActivityIndex = new MemoryActivity(value,collectors,catalog,view,observed)
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => new MemoryActivity(value,collectors,executed,view,observed))
   def share(owner: String,reader: String): Unit = value.share(owner,reader)

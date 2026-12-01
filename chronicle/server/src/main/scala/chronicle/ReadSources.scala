@@ -19,7 +19,7 @@ private[chronicle] object IndexedRead {
     result
   }
   def verify(db: Database,observed: Long): Unit =
-    Check(db.transaction(epoch)==observed,"unavailable","indexing policy changed during read; retry the request")
+    Check(db.transaction(epoch)==observed,"unavailable",AccessEpochs.indexingChanged)
 }
 
 /** The effective read-side state of a job. A crashed worker need not return its invalidated lease before we show it

@@ -408,6 +408,35 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
       assertEquals(store.raw("a",first.sessionId,pin.revision).revision,pin.revision)
     }
   }}
+  // From OwnerIndexingJobsTest (a publication between batches cannot restage or switch after off-on), through the ports.
+  test("a claim that its owner's indexing no longer admits publishes nothing more: off and on again between two parts, the publication writes no further part and switches nothing; the next claim of the job's run continues what it staged") { adapter.store(Fixtures.config()) { store =>
+    val archive=store.archive
+    val receipt=archive.ingest("a",Fixtures.snapshot())
+    val old=archive.claim(Set(store.config.profile),ClaimScope.Owner("a"),300).get
+    val rows=ProblemsPublication.rows(ProblemPublicationFixtures.oneProblem(old))
+    var staged=Option.empty[UUID]
+    val switching=new ProblemRows {
+      def parent: Option[PublicationParent] = rows.parent
+      def passages(from: Int)(write: (Int,ProblemRows.Passages) => Unit): ProblemRows.Replayed = {
+        staged=store.staged(old.jobId)
+        val result=rows.passages(from)(write)
+        // The rows are handed over and their part is not written yet.
+        store.chooseIndexing("a",false); store.chooseIndexing("a",true)
+        result
+      }
+      def pieces(from: Int,stored: ProblemRows.Stored)(write: (Int,Vector[ProblemRows.Piece]) => Unit): Unit = fail("a publication that the indexing no longer admits went on to its pieces")
+    }
+    assert(!archive.publishProblems(old,switching))
+    assert(staged.nonEmpty,"the publication had staged its generation before the choice changed")
+    assertEquals(store.staged(old.jobId),staged)
+    assertEquals(archive.session("a",receipt.sessionId).view,ContentView(1,None))
+    assertEquals(store.job(receipt.jobId).state,JobState.Running,"the publication leaves the job as it is")
+    assert(!archive.publishProblems(old,rows),"nor does the claim publish afterwards")
+    val resumed=archive.claim(Set(store.config.profile),ClaimScope.Owner("a"),300).get
+    assertEquals((resumed.jobId,resumed.runId),(old.jobId,old.runId))
+    assert(archive.publishProblems(resumed,rows))
+    assertEquals(archive.session("a",receipt.sessionId).view,ContentView(1,staged))
+  }}
 }
 final class PublicationDummyTest extends PublicationContract(MemoryAdapter)
 final class PublicationPostgresTest extends PublicationContract(PostgresAdapter)

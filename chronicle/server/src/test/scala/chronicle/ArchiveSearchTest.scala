@@ -277,7 +277,7 @@ class ArchiveSearchTest extends munit.FunSuite {
       def documents(owner: String,texts: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("no source embedding"))
     }
     val auth=new Auth(f.db,f.config)
-    val app=new Application(f.archive,f.archive,new PostgresSearch(f.db,f.archive,f.config),embedder,auth,f.db,new CollectorProgress(new PostgresCollectorProgressStore(f.db),Clock.systemUTC()),f.index,new PostgresActivity(f.db,Clock.systemUTC()),new PostgresExpressionHintIndex(f.db,f.archive,Clock.systemUTC()),ModelFixtures.usage(f.config))
+    val app=new Application(f.archive,f.archive,new PostgresSearch(f.db,f.archive,f.config),embedder,auth,f.db,new PostgresEpochs(f.db),new CollectorProgress(new PostgresCollectorProgressStore(f.db),Clock.systemUTC()),f.index,new PostgresActivity(f.db,Clock.systemUTC()),new PostgresExpressionHintIndex(f.db,f.archive,Clock.systemUTC()),ModelFixtures.usage(f.config))
     publish(f,"a",snapshot(List("needle")))
     val identity=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     def call(q: ArchiveQuery): Result = app.operation(identity,ClientEnvelope(UUID.randomUUID(),Operation.ArchiveSearch(q))).unsafeRunSync()
