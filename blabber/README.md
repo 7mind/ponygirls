@@ -629,6 +629,28 @@ replica), like the pull signals.
   head without locking the room; that row lock fences a concurrent attach and makes a concurrent archive wait for it.
   It then reads, in one statement, the messages up to that head that its row accepts, their recipients and the count. History, roster and the room list are each one statement that also decides
   membership. What commits meanwhile is either all in a read or not.
+- **The store behind a port.** The service, the routes and the live hub know the chat store as `ChatStore` only
+  (`server/src/main/scala/blabber/storage/ChatStore.scala`), whose sentences name guarantees and no mechanism: a unit of
+  work that may write (`transaction`), one that only reads (`read`, over a view without a write: history, the roster,
+  the room list, the live hints' reads, a search page and the reads of a retention pass and of the projection at start
+  run in it); exclusion as its effect (of two units that take one room, or name one participant, one takes effect
+  after the other); acknowledgements (a pull's, a read mark, a person's report), each a write of its own unit that
+  every later unit reads; `expire`, which a store may answer in parts. PostgreSQL keeps each sentence by the
+  transactions, row locks and statements of "Order" above, unchanged. A store's own failures have four classes
+  (`ponygirls.storage.StorageFailureClass`), none of which PostgreSQL raises:
+
+  | Class | What is left of the unit | A route | Retention | A person's report, the live hints' reads |
+  |---|---|---|---|---|
+  | `conflict-with-writer` | nothing | `503 unavailable`, `Retry-After: 1`, "the store was written by another process first; retry"; no failure line; a refused post is not counted by the limiter | the unit is made again at once, at most 3 times; then the room is left to the next pass (`sweep left rooms=N code=…`) | made again at once, at most 3 times; a report still refused is dropped and the socket stays open (the next ping reports again); a read still refused closes the socket with 1013 |
+  | `unit-too-long`, `unit-too-large` | nothing | an outage's `503` (`Retry-After: 5`) and `blabber failure route=… error=<code>`; a refused post is not counted | the room is left to the next pass, the others are swept | the socket closes with 1013, `blabber live failure step=… error=<code>` |
+  | `outcome-unknown`, and every failure without a class | the whole unit or nothing | an outage's `503` and the failure line; a post stays counted once, and the same request id sent again is stored or replayed | the pass ends (`sweep failed error=…`); the next pass goes on | as above |
+
+  No request changes more than its own bounds (an archive ends at most `participantsPerRoom` participants, a post
+  writes one message and its recipients), so only retention can exceed a store's bound on a unit, and `expire` then
+  proceeds in parts. At start the projection makes a unit again that the store refused for another writer, at most 3
+  times; a store that goes on refusing, and any other failure of the store, ends the process with one line naming the
+  stage and the code. An acknowledgement that the unit makes without naming its participant first (the end of a
+  person's report) can use a head of the room that is older than the participant it writes, never a higher one.
 - **Signals and the commit listener.** After a commit that stored a message or ended a participant the room's waiting
   pulls are woken (process-local, one replica). After every commit that changed a room (a message, the roster, a
   presence report, the topic, an archive) the service tells its `CommitListener` the room and its head, through which
