@@ -294,7 +294,7 @@ trait ChatTransaction extends ChatReads {
   /** Deletes the room's messages created before `cutoff`, with every row the search index holds for them, and its
     * participants that left before `cutoff`. A remaining message keeps the owner, handle and agent of a sender or
     * recipient that is deleted. What it deletes grows with the room: a store may delete a part of it in one call, so
-    * that no unit of work exceeds the store's bounds, and then answers `more`; the call made again in a later unit of
-    * work goes on, and with `more` false nothing of it is left. */
+    * that no unit of work exceeds the store's bounds, and then answers `more`, having deleted something of it; the call
+    * made again in a later unit of work goes on, and with `more` false nothing of it is left. */
   def expire(room: String, cutoff: Instant): ExpiredPart
 }
