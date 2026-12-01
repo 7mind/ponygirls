@@ -503,3 +503,198 @@ the one later commit that touches a source file changes Scaladoc lines of `ChatS
 counts were the same in all runs have them again; `PostgresAccountsSuite` and `PostgresLiveSuite` differ from a run of
 the base by one `SET application_name` (a connection opened) at most; `PostgresSemanticsSuite` differs in its racing
 cases, as the base's two runs do from each other.
+
+### 9.8 The pull as an operation of the port (slice S2-PB2, 2026-12-01, owner decision Q271)
+
+Branch `agent/blabber-coarse-pull`, from `6d9adb66`. Section 9.3 left P11 to the owner; Q271 chose the coarse pull:
+the pull is one operation of the port, so that a store knows what it is, may read its answer at a snapshot and may
+write the acknowledgements of the pulls that wait in one block, each pull answering when its block is committed.
+Nothing a client observes changes, durability is as it was, and PostgreSQL runs the statements it ran. No ClickHouse
+code. Only `blabber/` and two documents changed.
+
+**The operation.** `ChatStore.pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]]`, where
+`SessionPull(room, owner, sessionKey, after, limit, at, activity)` is one read of a pull as the service asks for it.
+Before the slice `ChatService.pull` made a unit of work of five primitives (`participantBySession`,
+`lockParticipants`, `standing`, `seen`, `pending`) that no store could tell from any other unit. Its sentences, each
+read against both stores and against a store that writes later:
+
+| Sentence of `ChatStore.pull` | PostgreSQL | In memory | A store that writes later (`BatchingPullStore`; the ClickHouse adapter) |
+|---|---|---|---|
+| The participant is the one of the room, owner and session key; `judge` is called once in every call the store does not fail before, with the account system of the unit, before anything is decided and whatever the pull finds; where a store waits for the participant, after that wait; what it throws fails the pull and nothing of it exists | `SELECT … WHERE room_id=? AND owner=? AND session_key=?`, `SELECT id … FOR NO KEY UPDATE`, then the standing on the transaction's connection; a throw rolls back | one unit under the store's lock | the participant and the standing read in the snapshot; nothing is written before the judgement |
+| The participant and the head of its room are of one state, the answer's, which is the judgement's or a later one | the statement of `seen` (the row is locked, so its version is that statement's) | the unit's one state | the snapshot |
+| The answer: that head, and the newest `limit` of the messages above `after` and not above it that are deliverable to the participant as that state has it, with the count of those left out, read in one state, the answer's or a later one; what `expire` deleted between the two is not returned | the statement of `pending`, later than `seen`'s and bounded by its head (the case "a read is one state of the database …" of `PostgresSemanticsSuite` shows a pull whose messages retention deleted between the two: `next` 2, no message) | the same state | the snapshot |
+| The acknowledgement is decided in the answer's state: the larger of what the participant has when it is written and the smaller of `after` and the answer's head; the sight `at`; the activity where one is given | `GREATEST(p.acked_seq,LEAST(?,room.last_seq))`, `last_seen_at=?`, `COALESCE(?,p.activity)`, rendered from the rule | the rule evaluated | decided in the snapshot (`min(after, head)` kept), written by `seen` in a later unit, where the larger is taken against the participant as it is then |
+| A store may write it in the answer's state or in a later one, with the acknowledgements of other pulls; another unit can then take effect in between: what it left of the participant stays but for the acknowledgement's three values, and the answer is the one read before it. A pull is not one step among the units that write its participant | writes in the answer's state; the row lock makes the pull one step among those units, which the port no longer promises | one step | the case of this column |
+| Empty when the room has no active participant of that owner and session key, when the pull reads it or when the acknowledgement is decided or written; nothing of an empty pull exists | no row, or `p.state='active'` fails; the transaction is rolled back | the unit's state is dropped | none in the snapshot, or `seen` answers empty in the step: nothing is written for it |
+| When the call returns an answer, the acknowledgement is recorded as durably as a unit that ended: every unit of work that begins afterwards reads it; the call may wait for other pulls' acknowledgements | the commit | the unit's end | the pull returns when its step has ended |
+| Pulls of one participant at the same time all take effect, in the store's order: the acknowledged sequence is at least what each decided, the sight is that of the one written last, the activity the one given last; or one fails `conflict-with-writer` | the row lock orders them | one at a time | the order in which the steps take them |
+| Failures are those of a unit of work: after the three classes nothing of the pull exists, any other failure leaves the whole acknowledgement or nothing, and a pull may be made again | the transaction; the JDBC runtime's failures carry no class | none by itself | a step that fails fails every pull it took |
+
+**Written once.** `blabber.storage.PullRule.pull(steps, pull)` is the rule: the participant, the naming of it, the
+judgement, the acknowledgement, the delivery. A store supplies the steps and decides none of it. `PullRule.asUnit`
+runs it over the primitives of one unit of work (PostgreSQL, the in-memory store, the test stores that are a unit of
+work); a pull that answers empty ends that unit as a `work` that threw, so PostgreSQL rolls back as it did when the
+service threw its refusal there. `PullRule.atSnapshot` runs it over a unit that only reads and returns the answer
+with the acknowledgement as decided (`Decided`), which the store writes later by `Decided.written`; this is the rule
+for the ClickHouse adapter, used today by the test sources' `BatchingPullStore`. What an acknowledgement leaves of a
+participant is `Acknowledgement.left` (and `sequence`, which `markRead` shares), written over the values as a store
+has them: the in-memory store and a snapshot evaluate it, PostgreSQL renders it into the assignments of `seen` and
+`markRead`, whose text is as it was (the trace below). The one part of the rule that a store still evaluates in its
+own query is the selection of `pending` (deliverability by `Message.deliverableTo`, the newest `limit`, the count),
+a read primitive the port already had, with the exception it already made for the two visibility predicates; the rule
+decides what `pending` is asked.
+
+**The other acknowledgements: left as units of work.** The pull is the dominant load: every session long-polls, and
+every commit of a room wakes every waiting pull of that room, each wake a read that acknowledges. The others come at
+a person's pace and are not the same mechanism:
+
+- *The read mark* has the pull's write (the monotone clamp: it now shares `Acknowledgement.sequence`) and not its
+  shape: its answer is the mark afterwards, which is of the state it is written in, so nothing of it is read at a
+  snapshot and answered from there. As a port operation it would be "write and answer what was written", a unit of
+  work in all but name. It could share the acknowledgements' block later (the rule and the test store are there); the
+  gain is a person's rate, one mark for a batch of displayed messages.
+- *A person's report and its end* are conditional writes (a report unless a recent one stands, at most once per third
+  of the presence window; an end if a report stands) whose outcome, written or not, decides whether a commit of the
+  room is announced. The condition is decided where it is written, and the sight is not monotone. Not this mechanism.
+
+**What every caller relies on, and whether the sentence covers it.**
+
+| Who | What it relies on | Covered by |
+|---|---|---|
+| The session's client (`PullResult`) | messages above `after` deliverable to it, the newest `limit`, `omitted`, `next` the head; nothing that committed later is returned or passed | the answer; the head bounds the messages |
+| The roster and a returning session's `cursor`, read by another request right after a pull (the contract suite's cases in `cursors.ts`) | the acknowledgement, the sight and the activity are there when the pull has answered | "when the call returns" |
+| The room list's agents online; the outlooks stored with a post; the absence sweep | the sight and the activity of a pull that answered are read by every later unit | the same; a sweep that marks the participant between a pull's answer and its step makes that pull empty, as a sweep ordered before the pull does on PostgreSQL |
+| A waiting pull (`ChatService.pull`: arm the signal, read, wait, read again) | a read that begins after a commit was announced sees that commit; every read records its sight, only the first its activity (R34) | the answer's state is no earlier than the call; an activity that only one pull gives stands |
+| Attach of the same session, detach, leave, archive | an acknowledgement recorded before their unit is read by it; once the participant is ended no acknowledgement is written to it, and the next pull is refused | "Acknowledgements" of `ChatTransaction`; "Empty" |
+| The caller's standing (`unauthorized` before anything else; nothing written for a caller that no longer stands) | the judgement before anything is decided, whatever the pull finds | `judge` |
+| The routes and the live hub on a failing store | a failed pull is raised as the store gave it, nothing is announced | "Failures" |
+
+Nothing relied on a pull being one step among the units that write its participant. What PostgreSQL's row lock gives
+beyond the port (an archive waits for a pull that has recorded itself) stays in `PostgresSemanticsSuite`, as
+PostgreSQL's. One thing a store that writes later can show and PostgreSQL cannot, to a client that has two requests
+of one session in flight at once: the pull's answer of the state before an attach of that session (what it accepted
+then) together with the pull's sight written after the attach's. Each of the two alone is what PostgreSQL gives in
+one of its two orders; no client knows the order of two requests it has not seen answered.
+
+**PostgreSQL: the statement trace.** The method is S2-PB's (section 9.5): the fixture's cluster logs every
+statement of the test role, never a parameter; each suite runs in an sbt run of its own; a unit is a transaction of one
+session or a statement outside one. Two runs of the tree of `6d9adb66` and two of the slice at `818e1abf` (the commits
+after it change test sources and documents), over the eleven PostgreSQL suites that existed before the slice (258
+cases, to which the slice added none; about 168,000 statements and 43,000 units a run; `trace/` in the evidence).
+
+- *The pull path, statement by statement.* A unit of a pull is a transaction whose first statement reads a
+  participant by room, owner and session key. Seven shapes occur, the same seven in all four runs
+  (`trace/pull-path.txt` has each with its statements in order): the pull that answers (the table's first row: 497
+  to 527 times a run); the same with the three statements of the caller's standing (once); a pull without a
+  participant (`BEGIN`, the participant, `ROLLBACK`: 12); with a participant that left (and the lock: 7); refused by
+  the judgement (and two statements of the standing: 4); one whose participant was ended between its lock and its
+  acknowledgement (the `UPDATE` that finds no row, `ROLLBACK`: once); and one the failing store refused after its
+  work (the four statements, `ROLLBACK`: 7). The text of the acknowledgement's `UPDATE`, now rendered from the rule,
+  is the text it had. Every count is the same in the four runs but that of the answering pull in
+  `PostgresSemanticsSuite`, whose racing and polling cases make 388 to 418 of them in a run of either tree.
+- *All units.* In every pairing of the four runs every suite has the same shapes (658 in all, `trace/comparison.txt`),
+  with one exception that is no statement of the slice: the second run of the slice has in `PostgresLiveSuite` one
+  unit that reads the members of two rooms where every other run has two units that read one room each (88 such
+  statements in all four runs). It is the live hub's dispatcher, which reads in one unit the members of every room
+  announced since it last looked (`LiveHub.dispatch`: `members(batch.keySet)`). Twelve more runs of that suite alone,
+  six of each tree (`trace/live-runs.txt`), show the dispatcher's batches vary on both trees: 88 units in nine of
+  them, 87 in one of the base and in two of the slice (two commits of one room in one batch, the difference S2-PB's
+  record found); the batch of two rooms did not occur again on either tree.
+- *Counts.* Seven suites have the same count of every shape in all four runs (`PostgresChatSuite`,
+  `PostgresSearchSuite`, `PostgresIndexingPreferenceSuite`, `PostgresAccountRacesSuite`, `PostgresDeclaredIdsSuite`,
+  `PostgresStoreFailureSuite`, `PostgresStoreFailureHttpSuite`). `PostgresAccountsSuite`, `PostgresChatStoreSuite`
+  and `PostgresLiveSuite` differ by one or two `SET application_name` (a connection opened), the last also by the
+  dispatcher's batch above and the one connection reset that goes with a unit less. `PostgresSemanticsSuite` differs
+  in five to nine shapes between any two runs, those of one tree included (eight between the two runs of the base).
+
+| Operation on PostgreSQL | Before (`6d9adb66`) | After | What a ClickHouse adapter runs for N such pulls at once |
+|---|---|---|---|
+| A pull that answers, of a caller the configuration declares (the standing reads no row) | one transaction, four statements between `BEGIN` and `COMMIT`: the participant by room, owner and session key; `SELECT id FROM participants WHERE id=$1 FOR NO KEY UPDATE`; `WITH room AS (…) UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST($2,room.last_seq)),last_seen_at=$3,activity=COALESCE($4,p.activity) FROM room WHERE p.id=$5 AND p.state='active' RETURNING …`; `SELECT $1 AS head, v.* FROM rooms room LEFT JOIN LATERAL (…)` | the same transaction, the same four statements in the same order | N units that only read, beside each other and outside the queue (in each: the participant, the standing, the room, the messages); then one writing unit for all N: the opening read, the N participants, one block of N rows, the read-back. Each pull answers when the block is committed |
+| The same of a caller the account tables hold | seven statements: three of the standing after the lock | the same | as above; the standing is read in the pull's snapshot |
+| A pull without a participant of that session | `BEGIN`, the participant, `ROLLBACK` | the same | one unit that only reads; nothing is queued |
+| A pull whose participant has left | `BEGIN`, the participant, the lock, `ROLLBACK` | the same | one unit that only reads; nothing is queued |
+| A pull whose caller the judgement refuses | `BEGIN`, the participant, the lock, the standing's statements, `ROLLBACK` | the same | one unit that only reads; nothing is queued |
+| A pull whose participant another unit ends before the acknowledgement | `BEGIN`, the participant, the lock, the `UPDATE` (no row), `ROLLBACK` | the same | its read; its row of the block is not written (`seen` answers empty there), and the pull answers empty |
+
+**The store that writes later.** `blabber.support.BatchingPullStore` (test sources) wraps the in-memory store: a pull
+reads its answer in a unit that only reads (`PullRule.atSnapshot`: one state), queues the decided acknowledgement,
+and a step writes every acknowledgement that waits in one unit of work, by `seen`; steps run one at a time; a pull
+returns when the step that took its acknowledgement has ended, empty when `seen` found its participant ended, with
+the store's failure when the step's unit failed. A case can hold the steps back. As a third leg (`Batching…`) it
+runs, unchanged: the service's behavioural contract (`BatchingChatSuite`, 124 cases), the store's contract (10), the
+store-failure contracts of the service (10) and of the routes (4), the live hub's contract (30), the account
+contract over the routes (16) and the route suite (19; `HttpSuite` takes its store as a parameter for that, its
+cases as they were). **Every one of these cases passed on it at the first run**: no caller relied on more than the
+port says, and no case needed a change to pass there. That this is no accident of a store that does not really
+delay is shown by a mutation below (the store answers before its step: seven of the new cases fail) and by
+`BatchingPullSuite`.
+
+**New cases** (three new suites; no existing suite got a case, and no existing case was changed, split or skipped):
+
+- `ChatPullContract`, through the port alone, 7 cases on each of the three stores (`MemoryChatPullSuite`,
+  `PostgresChatPullSuite`, `BatchingChatPullSuite`): the answer (head, deliverable, newest `limit`, `omitted`, what
+  the participant accepts); the acknowledgement and that the roster, the room list, the absence sweep and a returning
+  session read it once the pull has answered; the judgement (once, whatever the pull finds, a throw fails the pull
+  and nothing is recorded; empty and nothing recorded without an active participant); twelve pulls of one participant
+  at once; a pull followed by its head beside forty posts; a pull the store refused in each of the three classes; a
+  pull whose outcome the store could not tell.
+- `BatchingPullSuite`, 6 cases with the steps held back: three pulls that wait are written in one step and none
+  answers before it (through the service); a message stored between the answer and the step is neither returned nor
+  passed nor acknowledged; a participant ended in between is acknowledged nothing and its pull is empty; what a
+  returning session changed in between stays but for the three values, and the answer is the one read before; four
+  pulls of one participant in one step are written in their order; a step that the store fails fails each of its
+  pulls, refused or unknown.
+
+**Cases that pinned a pull as a `transaction` call.** None needed a new assertion. The test stores got the port's
+new entry, and each keeps its meaning: `ObservedStore` counts a pull as one unit of work and runs the step after it
+(the cases of `PullContract` that count reads are as they were); `FailingChatStore` arms and counts a pull with the
+units that may write (`StoreEntry.Transaction`), so the case "an attach, a join, a pull, … that the store refused
+leave nothing" fails the pull as before; `HookedStore` and `PostgresSemanticsSuite`'s `InterleavedStore` run the
+rule in their own unit of work (`PullRule.asUnit`), behind the same barriers and on the watched connection, so the
+PostgreSQL-only cases that count a pull's four statements and interleave after each still do; the stores of
+`LimitsContract`, `SearchContract`, `PostgresSearchSuite` and `HttpSuite` forward the pull or run it as their unit,
+one line each.
+
+**Mutations** (`mutations/summary.txt` in the evidence, with each diff): 20 changes of behaviour, each
+applied alone and reverted. 14 are of product code: the rule judging only once the pull has a participant, never
+judging, ignoring the cursor, ignoring the limit; an acknowledgement beyond the head, backwards, overwriting the
+activity where none is given, without its sight; `PullRule.asUnit` answering empty for every failed unit; the rule for
+a store that writes later writing the cursor as asked and not as decided, answering although the participant had
+ended; a participant that is not active acknowledged all the same; the in-memory store's units not exclusive;
+PostgreSQL's messages not bounded by the answer's head. 6 are of the test stores: the store that writes later
+answering before its step, writing only the first of what waits, calling a failed step written, reading the answer
+again after its step; the failing store committing a pull it refuses, not running a pull it fails after its commit.
+On the in-memory leg (the new suites on the in-memory store and on the store that writes later) the 19 that apply
+each failed at least one new case. On PostgreSQL 13 apply and were run against `PostgresChatPullSuite`: 12 failed
+at least one of its cases; the thirteenth (a participant that is not active acknowledged) is met there only by an
+interleaving, which the existing case "an archive that commits after a pull found its participant …" of
+`PostgresSemanticsSuite` forces, and that case fails under it. Every one of the 27 new cases failed under at least
+one mutation on the store it runs on (the matrix at the end of `mutations/summary.txt`). The store that answers
+before its step fails seven of the new cases: the legs on that store do meet a store that delays. The case of a
+pull beside posts was first written as a free race and was not failed, on the in-memory store, by the rule ignoring
+the cursor (forty posts could end before the follower's first pull); it now posts a message once the follower has
+answered the one before, and fails under that mutation on every store.
+
+**For the ClickHouse adapter (S2-B).** `pull` is `PullRule.atSnapshot` in a unit that only reads (the engine's
+`read`: one snapshot, outside the queue), then a queue of `Decided`, then one writing unit that calls
+`Decided.written` for each (its `seen` evaluates `Acknowledgement.recorded` on the participant read at the unit's
+head) and commits one block; each pull returns when its block is committed. A block refused for another writer may be
+made again by the adapter itself, the participants read again (acknowledgements commute with every unit that does
+not end their participant; the pulls need not fail), or its pulls fail `conflict-with-writer`, which the routes
+answer with `Retry-After: 1`; a step is bounded by the block's bounds (one row a pull). The read unit must answer
+every call from one state, which the port does not require of `read` in general. `BatchingPullStore` is not
+cancelable from its read to its step's end, as PostgreSQL's transaction is not once admitted: what a pull decided
+is written although its client went away. The suites named `Batching…` are the ones to run on the adapter;
+`BatchingPullSuite` needs a way to hold the adapter's steps, or stays on the test store. The read mark and a
+person's report stay writing units of the queue.
+
+**Found, and not changed.**
+
+- The port says nothing of cancellation. A pull whose client goes away is recorded on PostgreSQL (the JDBC runtime
+  defers cancellation to the end of the transaction) and on the test store; the wire contract does not speak of it.
+- The wire contract's "One state of the store gives the room head, the acknowledgement and the messages" is more
+  than PostgreSQL gives when retention deletes between a pull's two statements (the head is then of an earlier state
+  than the messages; a case of `PostgresSemanticsSuite` pins it). The port's sentence is the weaker one; the contract
+  text is its owner's.
+- `Pending` said "All of it is one state of the store": true of the messages and the count, the head being the one
+  the read was given. Its Scaladoc now says so.
