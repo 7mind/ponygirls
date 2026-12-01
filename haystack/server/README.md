@@ -328,12 +328,13 @@ of a ClickHouse unit were counted on the engine's wire.
   confirm: the chunks' `INSERT` and the block, both synced, and the block's read-back.
 - A query of the index pays for its hits one by one: `HaystackRetrieval.search` asks the index whether each hit may be
   delivered (`visible`), and the ClickHouse index answers each from a point read and a statement over the owners'
-  preferences, about 27 ms a hit. With the preferences of a set of owners asked once in a unit that only reads, a
-  page of 10 hits would cost about 100 ms less; with one statement for the hits of a page, less again. Not built: it
-  is the index adapter's.
+  preferences, about 27 ms a hit: 21 of the 23 statements of a page of 10 hits. Asking the preferences of a set of
+  owners once in a unit that only reads would leave 12; one statement for the hits of a page, fewer. Not built: it is
+  the index adapter's.
 - Start-up reads the index three times for each item whose projection is unchanged (the source twice, the publication
-  once) and projects 32 items in a unit: 24 ms an item, so a store of 20 000 items starts in about 8 minutes where
-  PostgreSQL takes 70 s. An item whose projection changed costs a staged `INSERT` more, about 17 ms.
+  once) and projects 32 items in a unit: 24 ms an item. At that rate a store of 20 000 items starts in about 8
+  minutes, where PostgreSQL's 3.5 ms make 70 s (not run at that size). An item whose projection changed costs a
+  staged `INSERT` more (17 ms in the engine's own measurement).
 
 Raw output and the probe (not part of the suites): `.local/storage-ports/evidence/haystack-clickhouse/` of the main
 checkout (`measure-native-1000-20000.txt`, `measure-probe.scala.txt`, `measure-runner.sh.txt`), outside git.
