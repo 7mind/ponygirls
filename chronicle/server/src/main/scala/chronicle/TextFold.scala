@@ -92,6 +92,45 @@ object TextFold {
     if(at<0) 0 else folded.codePointCount(0,at)+1
   }
 
+  /** Whether two texts are the same under the fold: their folds are equal, code point by code point. The rule of a
+    * field of an archive or Activity expression whose value is a text (a tag, a project, a branch, a producer, a model,
+    * a format, a failure's reason): PostgreSQL's `lower(a COLLATE pg_unicode_fast)=lower(b COLLATE pg_unicode_fast)`. */
+  def same(left: String,right: String): Boolean = fold(left)==fold(right)
+
+  /** A run of whole code points of a text, in UTF-8 bytes of that text: from `start` up to `end`, not including it. */
+  final case class Occurrence(start: Int,end: Int)
+
+  /** Where the first occurrence of `query` under the fold ([[position]]) stands in `text` itself: the smallest run of
+    * whole code points of the text whose folds hold the occurrence, as a span of the text's UTF-8 bytes. None when the
+    * query does not occur, and for a query without a code point, which occurs everywhere and holds nothing.
+    *
+    * The fold of a text is the folds of its code points in order, one code point each, and two for U+0130. So the
+    * occurrence, which begins `position`-1 code points into the fold and is as long as the fold of the query, begins
+    * inside the fold of exactly one code point of the text and ends inside or at the end of one: the span runs from
+    * the first byte of the former to the last byte of the latter. An occurrence that begins or ends between the two
+    * code points of the fold of a U+0130 takes that letter whole (`i` occurs in `İ` as the whole `İ`, and so does
+    * U+0307). A capital sigma folds to one code point whatever stands beside it, so it moves no span.
+    *
+    * This is the span of an archive search's literal evidence (ArchiveIndex.sourceSearch). PostgreSQL computes it in
+    * SQL from `strpos` and the lengths of folded prefixes (ArchiveSearchWitnesses.literalSelection); SearchRulesPostgresTest
+    * holds the two equal. */
+  def occurrence(text: String,query: String): Option[Occurrence] = {
+    val at=position(text,query)-1
+    val sought=fold(query); val width=sought.codePointCount(0,sought.length)
+    if(at<0 || width==0) None else {
+      var index=0; var folded=0; var bytes=0; var start= -1; var end= -1
+      while(index<text.length && end<0) {
+        val point=text.codePointAt(index)
+        val length=if(point==capitalIWithDotAbove) 2 else 1
+        if(start<0 && folded+length>at) start=bytes
+        folded+=length; bytes+=utf8Bytes(point); index+=Character.charCount(point)
+        if(folded>=at+width) end=bytes
+      }
+      Some(Occurrence(start,end))
+    }
+  }
+  private def utf8Bytes(point: Int): Int = if(point<=0x7f) 1 else if(point<=0x7ff) 2 else if(point<=0xffff) 3 else 4
+
   /** Final_Sigma for the capital sigma of `text` at the units from `start` to `end`. */
   private def finalSigma(text: String,start: Int,end: Int): Boolean = {
     var before=start
