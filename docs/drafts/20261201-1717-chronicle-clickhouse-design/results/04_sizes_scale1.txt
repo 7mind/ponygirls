@@ -1,0 +1,69 @@
+server 26.10.4.207 database ponygirls_cd_s_3db7b25d88344414 scale 1.0 load ['26.59', '25.89', '32.60']
+fill:
+  filled messages in 9 s
+  filled one session of 10 000 messages in 0 s
+  filled pieces in 3 s
+  filled vectors in 5 s
+  filled raw: one file of 64 MiB in segments of 1 MiB in 0 s
+  messages: 410000 rows, 1 parts, 323 MiB on disk, 676 MiB uncompressed
+  pieces: 200000 rows, 1 parts, 100 MiB on disk, 182 MiB uncompressed
+  vectors_1024: 200000 rows, 1 parts, 550 MiB on disk, 793 MiB uncompressed
+  raw: 64 rows, 1 parts, 0 MiB on disk, 64 MiB uncompressed
+  control: 248206 rows, 1 parts, 7 MiB on disk, 78 MiB uncompressed; head 6
+
+1. the claim's candidates statement and the page of statuses; load ['28.12', '26.72', '32.62']
+  candidates over the queue index, 50000 keys of which 2000 live (tombstones not collected): 115 ms
+  statuses for a reader who may read 5 of 100 owners, jobs keyed by id (50000 keys read): 90 ms, total 2500
+  the same over an index kind keyed by owner (5 prefixes, 2500 keys read): 35 ms
+  collection at the head (experiment 03's rule): 325 ms; control: 152206 rows, 1 parts, 5 MiB on disk, 56 MiB uncompressed
+  candidates after collection (2000 keys): 19 ms
+
+2. a session read; load ['28.12', '26.72', '32.62']
+  the charge of a page of 100 messages (sum of the stored costs): 4.7 ms, {'bytes': 84593, 'n': 100}
+  the page itself, 100 messages, 81 KiB: 6.4 ms
+  where a message stands (by its id, within the session): 3.3 ms, [{'position': 77}]
+
+3. Find and the archive's literal search (a substring of the fold); load ['28.12', '26.72', '32.62']
+  Find in one session of 200 messages, scan: 14 ms, {'n': 1, 'first': 120}
+  Find in one session of 10 000 messages, scan: 3 ms, {'n': 0, 'first': 0}
+  literal in the 20 sessions of one owner, position, skip indexes off: 3 ms, {'n': 0, 'sessions': 0}; plan ['Parts: 1 | Granules: 21', 'Granules: 21/67']
+  literal in the 20 sessions of one owner, position, skip indexes on: 3 ms, {'n': 0, 'sessions': 0}; plan ['Parts: 1 | Granules: 21', 'Granules: 21/67']
+  literal in the 20 sessions of one owner, LIKE, skip indexes off: 3 ms, {'n': 0, 'sessions': 0}; plan ['Parts: 1 | Granules: 21', 'Granules: 21/67']
+  literal in the 20 sessions of one owner, LIKE, skip indexes on: 126 ms, {'n': 0, 'sessions': 0}; plan ['Name: fold_grams', 'Granules: 21/21']
+  literal in 200 sessions of 10 owners, position, skip indexes off: 4 ms, {'n': 0, 'sessions': 0}; plan ['Parts: 1 | Granules: 26', 'Granules: 26/67']
+  literal in 200 sessions of 10 owners, position, skip indexes on: 4 ms, {'n': 0, 'sessions': 0}; plan ['Parts: 1 | Granules: 26', 'Granules: 26/67']
+  literal in 200 sessions of 10 owners, LIKE, skip indexes off: 5 ms, {'n': 0, 'sessions': 0}; plan ['Parts: 1 | Granules: 26', 'Granules: 26/67']
+  literal in 200 sessions of 10 owners, LIKE, skip indexes on: 91 ms, {'n': 0, 'sessions': 0}; plan ['Name: fold_grams', 'Granules: 26/26']
+  literal in all sessions, position, skip indexes off: 14 ms, {'n': 1, 'sessions': 1}; plan ['Parts: 1 | Granules: 67', 'Granules: 67/67']
+  literal in all sessions, position, skip indexes on: 13 ms, {'n': 1, 'sessions': 1}; plan ['Parts: 1 | Granules: 67', 'Granules: 67/67']
+  literal in all sessions, LIKE, skip indexes off: 13 ms, {'n': 1, 'sessions': 1}; plan ['Parts: 1 | Granules: 67', 'Granules: 67/67']
+  literal in all sessions, LIKE, skip indexes on: 279 ms, {'n': 1, 'sessions': 1}; plan ['Name: fold_grams', 'Granules: 67/67']
+
+4. lexical search of the pieces (text index over the words); load ['28.51', '26.82', '32.62']
+  two words, one owner (1 % of the pieces), text index on: 12 ms; pieces that hold both 4, sources returned 4
+  two words, one owner (1 % of the pieces), text index off: 17 ms; pieces that hold both 4, sources returned 4
+  two words, 10 owners, text index on: 42 ms; pieces that hold both 36, sources returned 20
+  two words, 10 owners, text index off: 42 ms; pieces that hold both 36, sources returned 20
+  two words, all owners, text index on: 76 ms; pieces that hold both 314, sources returned 20
+  two words, all owners, text index off: 109 ms; pieces that hold both 314, sources returned 20
+
+5. semantic search: an exact scan of the vectors in scope (200000 vectors of 1024 dimensions, 781 MiB as numbers); load ['28.51', '26.82', '32.62']
+  nearest 20 sessions, one owner (1 % of the vectors), 4 threads: 38 ms (the nearest: s000007, 0.0000)
+  nearest 20 sessions, one owner (1 % of the vectors), 16 threads: 37 ms (the nearest: s000007, 0.0000)
+  nearest 20 sessions, one owner (1 % of the vectors), 16 threads, concurrent-read thresholds at 1: 37 ms (the nearest: s000007, 0.0000)
+  nearest 20 sessions, 10 owners (10 %), 4 threads: 183 ms (the nearest: s000007, 0.0000)
+  nearest 20 sessions, 10 owners (10 %), 16 threads: 181 ms (the nearest: s000007, 0.0000)
+  nearest 20 sessions, 10 owners (10 %), 16 threads, concurrent-read thresholds at 1: 173 ms (the nearest: s000007, 0.0000)
+  nearest 20 sessions, 10 owners spread over the order, 4 threads: 324 ms (the nearest: s000660, 0.8685)
+  nearest 20 sessions, 10 owners spread over the order, 16 threads: 318 ms (the nearest: s000660, 0.8685)
+  nearest 20 sessions, 10 owners spread over the order, 16 threads, concurrent-read thresholds at 1: 170 ms (the nearest: s000660, 0.8685)
+  nearest 20 sessions, all owners, 4 threads: 699 ms (the nearest: s000007, 0.0000)
+  nearest 20 sessions, all owners, 16 threads: 259 ms (the nearest: s000007, 0.0000)
+  nearest 20 sessions, all owners, 16 threads, concurrent-read thresholds at 1: 255 ms (the nearest: s000007, 0.0000)
+
+6. a window of a raw file; load ['27.12', '26.57', '32.44']
+  a window of 1 MiB at offset 20971520: 11 ms, 1 segments, 1048576 bytes fetched to cut 1048576 from
+  a window of 4 MiB at offset 20976520: 36 ms, 5 segments, 5242880 bytes fetched to cut 4194304 from
+  the size of the file from its segments: 5 ms, {'segments': 64, 'bytes': 67108864}
+
+load at the end ['27.12', '26.57', '32.44']
