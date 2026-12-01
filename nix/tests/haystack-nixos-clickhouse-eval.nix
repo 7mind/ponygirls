@@ -64,7 +64,9 @@ let
   section = config: config.smind.services.haystack.clickhouse;
   # The server's rule for the URL (haystack.Config with Endpoint.validate); haystack-module-config gives the same
   # table to the native check-config.
-  urls = import ./haystack-clickhouse-urls.nix;
+  values = import ./haystack-clickhouse-values.nix;
+  urls = values.url;
+  memberRefused = member: value: typeRefused (section (selecting { ${member} = value; }));
   cases = {
     # The units wait for the key's readiness unit and for nothing of PostgreSQL; set-up and serve load the same credentials.
     readiness = (units onClickhouse).haystack-setup.after == [ keyUnit ] && (units onClickhouse).haystack-setup.requires == [ keyUnit ]
@@ -123,18 +125,14 @@ let
       == [ "smind.services.haystack: clickhouse.passwordFile must be an absolute runtime path outside the Nix store, never a password." ]) [ "relative/password" "/nix/store/0000-password" "/nix/store" "synthetic-password" ];
     # What the option types refuse: a database the server cannot name in a statement, a user that cannot be a header's
     # value, a start wait outside the server's range, a member the server's section does not have, an unknown store.
-    refuses-types = lib.all (change: typeRefused (section (selecting change))) [
-      { database = "hay-stack"; } { database = "1haystack"; } { database = ""; } { database = lib.concatStrings (lib.genList (_: "a") 65); }
-      { user = ""; } { user = "line\nbreak"; } { user = lib.concatStrings (lib.genList (_: "u") 129); }
-      { startWaitMs = 999; } { startWaitMs = 3600001; } { startWaitMs = "30000"; }
-      { jdbcUrl = "jdbc:postgresql://127.0.0.1/haystack"; } { password = "synthetic-secret"; }
-    ] && typeRefused (stubbed { storage = "sqlite"; }).smind.services.haystack.storage
+    refuses-types = lib.all (member: lib.all (memberRefused member) values.${member}.refused) [ "database" "user" "startWaitMs" ]
+      # Stricter than the server: a user with a character of U+00A0 to U+00FF.
+      && lib.all (memberRefused "user") values.user.serverOnly
+      && lib.all (change: typeRefused (section (selecting change))) [ { startWaitMs = "30000"; } { jdbcUrl = "jdbc:postgresql://127.0.0.1/haystack"; } { password = "synthetic-secret"; } ]
+      && typeRefused (stubbed { storage = "sqlite"; }).smind.services.haystack.storage
       && typeRefused (section (stubbed { clickhouse = { url = "http://127.0.0.1:18123"; database = "haystack"; }; }));
-    accepts-types = lib.all (change: !(typeRefused (section (selecting change))) && failures (selecting change) == [ ]) [
-      { database = "Haystack_1"; } { database = "_"; } { database = lib.concatStrings (lib.genList (_: "a") 64); }
-      { user = "haystack reader"; } { user = lib.concatStrings (lib.genList (_: "u") 128); }
-      { startWaitMs = 1000; } { startWaitMs = 3600000; } { passwordFile = null; } { readinessUnit = null; }
-    ];
+    accepts-types = lib.all (member: lib.all (value: !(memberRefused member value) && failures (selecting { ${member} = value; }) == [ ]) values.${member}.admitted) [ "database" "user" "startWaitMs" ]
+      && lib.all (change: !(typeRefused (section (selecting change))) && failures (selecting change) == [ ]) [ { passwordFile = null; } { readinessUnit = null; } ];
   };
 in
 {
