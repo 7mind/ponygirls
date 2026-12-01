@@ -11,7 +11,7 @@ import org.http4s.client.Client
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import chronicle.api.LoginRequest
-import ponygirls.auth.{CredentialGate,GateOccupancy,Totp}
+import ponygirls.auth.{CredentialGate,GateOccupancy,ImperativeAccountApi,Password,PasswordDerivations,Totp}
 import java.lang.reflect.{InvocationHandler,InvocationTargetException,Method as JavaMethod,Proxy}
 import java.nio.charset.StandardCharsets
 import java.sql.{Connection,Driver,DriverManager,DriverPropertyInfo,SQLException}
@@ -43,13 +43,15 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
   }
   /** A JDBC driver in front of PostgreSQL's for the account database of `Auth`: it records each transaction's start and
     * each statement prepared; while `fault` is armed, preparing a statement that starts with its text fails with its
-    * SQLSTATE before anything reaches the database; while `failAfterSessionCommit` is set, the commit of a transaction that
-    * inserted a session fails after PostgreSQL committed it. */
+    * SQLSTATE before anything reaches the database; while `before` is armed, its step runs before a statement that starts
+    * with its text is prepared, on the thread that prepares it; while `failAfterSessionCommit` is set, the commit of a
+    * transaction that inserted a session fails after PostgreSQL committed it. */
   private final class Recorder extends Driver {
     private val prefix="jdbc:chronicle-login-attempts:"
     private val connections=new AtomicInteger()
     val events=new ConcurrentLinkedQueue[Recorded]()
     @volatile var fault: Option[(String,String)]=None
+    @volatile var before: Option[(String,() => Unit)]=None
     @volatile var failAfterSessionCommit: Boolean=false
     def url(original: String): String=prefix+original
     def recorded: Vector[Recorded]=events.asScala.toVector
@@ -67,6 +69,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
               val sql=arguments(0).asInstanceOf[String]
               events.add(Recorded.Prepared(sql))
               fault.filter((start,_) => sql.startsWith(start)).foreach((_,state) => throw new SQLException("synthetic fault",state))
+              before.filter((start,_) => sql.startsWith(start)).foreach((_,step) => step())
               if(sql.startsWith("INSERT INTO ch_sessions")) session=true
             }
             val result=try method.invoke(delegate,arguments*) catch { case e: InvocationTargetException => throw e.getCause }
@@ -138,6 +141,9 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     /** `io` while preparing a statement that starts with `sql` fails with SQLSTATE `state`. */
     def faulted[A](sql: String,state: String)(io: IO[A]): IO[A] =
       Resource.make(IO { recorder.fault=Some(sql -> state) })(_ => IO { recorder.fault=None }).use(_ => io)
+    /** `io` while `step` runs before each statement that starts with `sql` is prepared. */
+    def preparing[A](sql: String)(step: () => Unit)(io: IO[A]): IO[A] =
+      Resource.make(IO { recorder.before=Some(sql -> step) })(_ => IO { recorder.before=None }).use(_ => io)
     /** What the recorder saw while `io` ran. */
     def observed[A](io: IO[A]): IO[(A,Vector[Recorded])] = for {
       before <- IO(recorder.recorded.size)
@@ -426,6 +432,50 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
             assertEquals(after,before+1,"the failed sign-in's session was committed")
           }
           _ <- kept(f,route,"192.0.2.122","a sign-in whose transaction failed after its session was committed")
+        } yield ()
+      }.unsafeRunSync()
+    }
+  }
+
+  // An in-service account's password is verified between two transactions, against the hash the first one read; a hash
+  // that was replaced meanwhile is verified again, at most `PasswordDerivations.Maximum` times. Here the hash is replaced
+  // before every read of the account's row, by another connection, so each transaction of the sign-in finds a hash that
+  // was not verified yet.
+  List(Route.Account,Route.Legacy).foreach { route =>
+    val path=SignInPath(route,accounts=true)
+    test(s"$path: an in-service account's sign-in whose hash is replaced before each of its transactions is given the bound's verifications and then " +
+      "answered as the route answers a full gate, 503 with Retry-After; it establishes nothing and keeps its slot, and the next sign-in is served") {
+      fixture(Settings(accounts=true,approval=false),now()).use { f =>
+        val name=username()
+        def hash(): String = f.database.transaction(c => Sql.one(c,"SELECT password_hash FROM ponygirls_imperative_users WHERE id=?",name)(_.getString(1)).get)
+        def replace(hash: String): Unit = { f.database.transaction(c => Sql.exec(c,"UPDATE ponygirls_imperative_users SET password_hash=? WHERE id=?",hash,name)); () }
+        // Made before the attempt: more hashes of other passwords than the attempt has transactions.
+        val others=Vector.tabulate(PasswordDerivations.Maximum+2)(n => Password.hash(s"synthetic replaced password $n".toCharArray))
+        val replaced=new AtomicInteger()
+        for {
+          _ <- f.signup("192.0.2.140",name,requireTotp=false).map(reply => assertEquals(reply.status,200,"the sign-up"))
+          stored <- IO.blocking(hash())
+          sessionsBefore <- IO.blocking(sessions(f,name))
+          (refused,seen) <- f.observed(f.preparing("SELECT * FROM ponygirls_imperative_users WHERE id=?")(() => replace(others(replaced.getAndIncrement())))(
+            f.signIn(route,"192.0.2.141",name,imperativePassword)))
+          sessionsAfter <- IO.blocking(sessions(f,name))
+          _ <- IO {
+            assertEquals(refused.status,503,"the sign-in that used up its verifications: the status")
+            assert(refused.body==unavailableBody(route),"the sign-in that used up its verifications: the body differs from a full gate's")
+            assertEquals(refused.retryAfter,Some(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString),"the sign-in that used up its verifications: Retry-After")
+            assert(!refused.cookie,"the sign-in that used up its verifications set a cookie")
+            assertEquals(sessionsAfter,sessionsBefore,"the sign-in that used up its verifications established a session")
+            // One transaction for each verification it was given, each ended without a write, and the one that asked for one more.
+            assertEquals((seen.count(_==Recorded.Began),replaced.get),(PasswordDerivations.Maximum+1,PasswordDerivations.Maximum+1),
+              "the transactions of the sign-in, and the hashes it found replaced")
+            assertEquals(seen.count { case Recorded.Prepared(sql) => sql.startsWith("UPDATE") || sql.startsWith("INSERT") || sql.startsWith("DELETE"); case _ => false },0,
+              "the sign-in that used up its verifications wrote")
+          }
+          _ <- kept(f,route,"192.0.2.141","a sign-in that used up its verifications")
+          // The control: with the hash the sign-up stored, the same sign-in is served.
+          _ <- IO.blocking(replace(stored))
+          served <- f.signIn(route,"192.0.2.142",name,imperativePassword)
+          _ <- IO(signedIn(served,"the next sign-in"))
         } yield ()
       }.unsafeRunSync()
     }
