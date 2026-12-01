@@ -15,7 +15,7 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-01 21:45 UTC)
+## State and how to resume (2026-12-01 21:50 UTC)
 
 - **Two histories exist; read this first.** On 2026-12-01 the owner asked for the local `main` to be rebased onto
   `origin/main` (`02d206d7`, six commits of another author in two pi-extension directories, which no local commit
@@ -29,18 +29,19 @@ until step 3.
   **Every commit id written in this document before 21:30 UTC on 2026-12-01 names the old history**; the statements
   about verification there are about the old trees, which differ from their images in those two directories only.
   The old commits stay reachable in this clone under `refs/backup/pre-rebase-20261201/` and the frozen branch.
-- **`main` has not moved yet**: it is at `4e4c4527` (old history). Its image is `refs/rebase-20261201/main` =
-  `5437f56a`; `scripts/verify all` and the seven checks that take the extension directories are running on it
-  (`.local/storage-ports/verify-rebased-main-5437f56a-1/`). The move waits for the owner's answer to **Q276**: another
-  session works in `.worktrees/wt-ponygirls-flake-upgrade-changes-only` on a branch based on the old `main`, and a
-  merge of that branch into a replaced `main` would pull the old history in beside the new one. To move it (main
-  checkout clean, `main` still at `4e4c4527`): `git read-tree -u -m 4e4c4527 5437f56a && git update-ref -m "replant
-  onto origin/main" refs/heads/main 5437f56a 4e4c4527`. If `main` moved meanwhile, run the tool again with `main`
-  among its heads first. **Nothing can land before `main` has moved.**
+- **`main` is on the new history since 21:38 UTC**: `5437f56a` (was `4e4c4527`), moved by `git reset --keep` in the
+  clean main checkout after `scripts/verify all` (58 checks) and the seven checks that take the extension
+  directories had passed on that tree (owner's answer to Q276: "move asap, the other session will figure out").
+  It is 266 ahead of and 0 behind `origin/main`; nothing is pushed. The old head is
+  `refs/backup/pre-rebase-20261201/main`. Another session's branch `task/flake-upgrade-changes-only` still sits on
+  the old `main`; before it is merged it must be rebased
+  (`git rebase --autostash --onto main 4e4c4527 task/flake-upgrade-changes-only`), or the old history returns
+  beside the new one. Landings work as before: `land-storage-ports-2.sh` on a clean detached worktree of
+  `agent/storage-ports-2`'s head, which descends from `main`.
 - **The integration branch is `agent/storage-ports-2`** (worktree `.worktrees/wt-ponygirls-storage-ports-2`), on the
   new history: the image of the old `agent/storage-ports` at `ae2c98df`, plus what was merged since. The old
-  `agent/storage-ports` is **frozen at `ae2c98df`** and must not move: four slices still run on the old history
-  (F8, U0, S2-M, S2-H4) and their review gates measure against that name. When one of them delivers:
+  `agent/storage-ports` is **frozen at `ae2c98df`** and must not move: three slices still run on the old history
+  (F8, S2-M, S2-H4) and their review gates measure against that name. When one of them delivers:
   `python3 .local/storage-ports/rebase-20261201/transplant.py 8319b0a4bff2c14078366c2e0a169c554cfd1773
   02d206d71c7c7fe9f0e953873b1d5a6dfccc1082 .local/storage-ports/rebase-20261201/map.tsv <its branch>` prints its
   head's image; keep it with `git update-ref refs/rebase-20261201/<slug> <image>` and merge that into
@@ -60,18 +61,22 @@ until step 3.
   Chronicle's `Auth`, Blabber) still uses the old signatures. A fresh slice, S2-AP2, merges it into the
   integration branch, repairs and applies its review's advisories. The landing waits for it (the owner wants
   Haystack on ClickHouse built on the corrected port).
-- **Running**: on the old history F8 (repairing after review round 1), U0 (review round 2), S2-M (building),
-  S2-H4 (building); on the new history S2-AP2. Agent and task-run ids are in the Log entry of 21:45 UTC.
-- **Owner decisions pending**: Q276 (when `main` moves). To bring next: the questions of S2-CD (its section 8:
-  the write load at 100 users and group commit, more than one writing process, the collector's privilege, what is
-  collected later, the semantic leg, a source's owner, the trigram index), of U0 (its section 10) when it is
-  approved, and from S2-AP's review whether the derivations of signed-in users (password change, TOTP change)
-  get a bound of their own.
-- **Next, in order of what unblocks them:** after S2-AP2: verify, move `main` (Q276), land; then S2-PM (Manure's
-  ports), B2 (Blabber's three PostgreSQL pieces outside `ChatStore`), G2, U0's first slices (L1, C1); after S2-M:
-  S2-M2 (the migration as a unit of the modules, with a VM check of the cut-over); after S2-CD: the engine
-  extensions X4, X2, then X1 (collection) and X3 (group commit) once the owner has answered its questions, and
-  S2-PC1; after F8: F6; after S2-PB2 and B2: S2-B; F10 last.
+- **Running**: on the old history F8 (review round 2), S2-M (building; accounts on the present port), S2-H4
+  (building); on the new history S2-AP2 (the account port's merge and four advisories) and X2+X4 (the engine:
+  several reads in one statement, a scope inside a unit). Ids are in the Log entries of 21:35 and 21:45 UTC.
+- **Owner decisions pending**: Q281 (the nine choices of U0's design, and the read-only production query of its
+  section 4.6). Answered today and to be built: Q277 (group commit, X3), Q278 (collection with two grants and a
+  daily pass, X1), Q279 (one writing process), Q280 (two corrections of the account library, G4). Not yet asked,
+  recorded in S2-CD's section 8 for when their slices are cut: Q-C6 (the semantic leg at Chronicle's size: an
+  exact scan ordered by owner, consistent with Q261), Q-C7 (whether a source can change its owner), Q-C8 (a
+  trigram index for the literal search).
+- **Next, in order of what unblocks them:** after S2-AP2: a full verification and a landing; then G4 (Q280), L1
+  and C1 of U0 (L1 needs S2-AP2; C1 extends Chronicle's account characterisation, which S2-AP changed), S2-PM
+  (Manure's ports), B2 (Blabber's three PostgreSQL pieces outside `ChatStore`), G2. After X2+X4: X1 (collection,
+  Q278; the provider's grants and its sandbox check with it), then X3 (group commit, Q277), one after another
+  because they change the same core, the later one merging the integration branch in before it delivers; then
+  S2-PC1. After S2-M: S2-M2 (the migration as a unit of the modules, a heap bound option, a VM check of the
+  cut-over). After F8: F6. After S2-PB2's follow-up and B2: S2-B. F10 last.
 - **Session mechanics learned the hard way:** the session's agent capacity (8 runnable, 12 resident) counts
   nested agents that slices start, so briefs say "do the work yourself" and new slices queue; `list_agents`
   answers with tens of thousands of characters, so agents are followed with `wait_agent`, a cursor and explicit
@@ -849,6 +854,47 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   `63503fed-8da7-466b-b17c-41918aa3f290` / `828f032e-7fda-47c7-9bf3-209f6b0ced4c`; S2-M
   `9d62bc09-49f1-4036-bcbe-82a0ba9ef1b4` / `0dd231ec-816d-47da-9b5e-3aa7394d1723`; S2-H4
   `54d5ab76-b201-4006-a1ff-edf481ddad98` / `b7082f0e-1cab-4436-9f63-d8d36f81c115`; S2-AP2: see the next entry.
+- 2026-12-01 21:35 UTC (host clock; the "21:45" in the state header written before is 15 minutes ahead): owner
+  decisions answered: **Q276** "move asap, the other session will figure out" (move `main` to the new history as
+  soon as its verification has passed); **Q277** option 1 (build group commit in the engine, X3, before Chronicle
+  selects ClickHouse, as its own slice with fault tests and review); **Q278** option 1 (the service's own
+  ClickHouse user gets `ALTER DELETE` on its database and `SELECT ON system.mutations`; purged bytes leave with a
+  daily pass; an operator command runs a pass at once): X1; **Q279** option 1 (one writing process: on ClickHouse
+  a stand-by does not write, it serves reads or forwards; `migrate` and `reseed-claim-order` may run beside
+  `serve`); **Q280** option 1 (correct both findings of the account library: the token issue judges the master
+  switch inside its unit; the derivations of signed-in users get a small gate of their own): slice G4, after
+  S2-AP2.
+- Started: S2-AP2 (agent `c391f8f6-07ca-4182-86be-c80bdd9adad0`, task run `fddc2f7b-c5c0-454f-8418-563795772973`,
+  branch `agent/account-derivations-merge`, worktree `.worktrees/wt-ponygirls-account-derivations-merge`, base
+  `a0823f7b`, new history; a trial merge had one textual conflict, `FailingStorage.scala`); X2+X4 (agent
+  `91cf040d-5887-4ec8-8173-998b1d752972`, task run `76bc50c5-5752-43e7-8b66-6426c5fdd271`, branch
+  `agent/engine-reads-and-scopes`, worktree `.worktrees/wt-ponygirls-engine-reads-and-scopes`, base `a0823f7b`).
+  Engine slices in order, one after another because they change the same core: X2+X4, then X1 (collection), then
+  X3 (group commit), the later one merging the integration branch in before it delivers.
+- S2-AP's probe of the stray token row (evidence `account-derivations/issue-probe-*.txt`): reproduced on memory,
+  PostgreSQL and ClickHouse alike: reply 401 without a secret, a token row of the suspended account committed;
+  the secret is refused as a credential while the switch is off. S2-AP's measurement on ClickHouse: an unrelated
+  unit waited 102, 267 and 269 ms at the median before its work began with 1, 5 and 20 wrong sign-ins in flight
+  before the change, and 6, 11 and 9 ms after it; a right declared sign-in 197 ms before.
+- `scripts/verify all` on the rebased `main` `5437f56a` (clean detached worktree): exit 0 at 21:32 UTC, 58 member
+  checks (3 built, 55 reused); the checks `ponygirls-codegraph` and `ponygirls-subagents` exit 0.
+- 2026-12-01 21:38 UTC: **`main` moved to the new history**: `4e4c4527` -> `5437f56a` (`git reset --keep` in the
+  clean main checkout, after `scripts/verify all` and the seven extension checks had passed on that tree and the
+  remote's `main` was read again as `02d206d7`). `main` is 266 ahead of and 0 behind `origin/main`. Not pushed. The
+  old head stays under `refs/backup/pre-rebase-20261201/main`. The other session's branch
+  `task/flake-upgrade-changes-only` is still on the old `main` (the owner: "the other session will figure out").
+  Landings are possible again: the next one tests `agent/storage-ports-2`, which descends from `main`.
+- 2026-12-01 21:45 UTC: U0 approved after three rounds (old `b276dbef`, image `8dd59bb0`) and merged into
+  `agent/storage-ports-2`; its last review's seven advisories are appended to the document as section 11, binding
+  amendments (the body is not edited for them). The design: sessions, tokens and fingerprints in the shared tables
+  inside Chronicle's database; `ch_users` stays as a projection; the library gains scopes (opaque), a session's
+  end, managed tokens as rows, a token-id rule, tokens gated by the owner's enabled state, `AccountEffects` (a
+  hook inside the unit) and `pin`, `lockOwners`, `endSession`, a sweeping installation; the other three services
+  get three additive columns; 31 differences: 18 built around, 8 accepted, 4 proposed (P6a to d). Slices: L1
+  (library rows and rules; needs S2-AP), L2 (operations and hook), C1 (characterisation, empty shared tables, the
+  check script; needs nothing), C2a (sessions move, migration 034), C2b (tokens move, 035), C3 (the rest of F5).
+  Its nine questions are with the owner as **Q281** (pending), with a request to run the read-only production
+  query of its section 4.6.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
@@ -915,8 +961,16 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 - Q273 (option 2, against the recommendation): "The whole credential store on the shared library, accepting the
   schema change in the other three services and either building around or accepting the behaviour differences
   listed." Slice U0 designs it; each accepted difference goes back to the owner with its cost.
-- Pending: Q276 (when `main` moves to the new history: as soon as its verification passes, with the other
-  session's branch rebased by its owner; or after that session has landed; or the owner moves it).
+- Q276: "move asap, the other session will figure out".
+- Q277 (option 1): build group commit in the engine before Chronicle selects ClickHouse, as its own slice with
+  fault tests and review.
+- Q278 (option 1): the service's own ClickHouse user gets `ALTER DELETE` on its database and
+  `SELECT ON system.mutations`; purged bytes leave with a daily pass; an operator command runs a pass at once.
+- Q279 (option 1): one writing process: on ClickHouse a stand-by does not write; `migrate` and
+  `reseed-claim-order` may run beside `serve`.
+- Q280 (option 1): correct both findings of the account library: the token issue judges the master switch inside
+  its unit; the derivations of signed-in users get a small gate of their own.
+- Pending: Q281 (U0's nine choices; the read-only production query).
 - The owner's instruction of 2026-12-01 21:05 UTC, in chat: "perhaps, somewhere in between you should rebase
   current main on top of origin/main". Done as a replanting that keeps merges; nothing is pushed.
 - Q274 (option 1): Haystack's restart defect is corrected now as its own small reviewed slice on both stores
