@@ -79,7 +79,8 @@ private final class MovedClock extends Clock {
 
 /** BA and Communication: the account service and the account plane, specified once over the shared types and run
   * against the in-memory store and the shared PostgreSQL tables (dual tests). Synthetic `.test` names, synthetic
-  * credentials in temporary files, a fixed clock and timers that never fire. */
+  * credentials in temporary files, a fixed clock (in a case where a lock has to end, one the case moves) and timers
+  * that never fire. */
 abstract class AccountPlaneContract extends munit.FunSuite {
   private given IORuntime = FrozenTime.runtime
   /** Starts from empty stores. `body` is given the store and a count that its leg keeps of it: the writes of imperative
