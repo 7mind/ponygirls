@@ -20,7 +20,8 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
   *    was replaced or is still staged. The corpus of a reader that is not an enabled user is empty.
   *  - '''Filters.''' A [[chronicle.api.SearchFilter]] narrows the corpus before ranking, counting and limits, as
   *    authorization does: `project` and `gitBranch` are the metadata's values, exactly; `after` and `before` bound its
-  *    `startedAt` as instants, both inclusively, and a session without one passes neither; each of `tags` is one of the
+  *    `startedAt` as instants to the microsecond ([[SearchPolicy.microsecond]]: each side is taken to its nearest
+  *    microsecond first), both inclusively, and a session without one passes neither; each of `tags` is one of the
   *    session's tags, exactly, and all of them must be. [[SearchPolicy.validate]] refuses a malformed filter as `invalid`
   *    before the store is asked.
   *  - '''What a backend defines''' (owner decision Q254): which pieces a non-empty text matches (the lexical query
@@ -103,6 +104,13 @@ object SearchPolicy {
   val hitOrder: Ordering[SearchHit] = Ordering.by((hit: SearchHit) => (-hit.score,hit.session.id.toString))
   /** The order of a field's facet values: by count descending, values of equal count by code point. */
   val facetOrder: Ordering[Facet] = Ordering.by((facet: Facet) => (-facet.count.toLong,facet.value))(using Ordering.Tuple2(using Ordering.Long,TextOrder.codePoints))
+  /** An instant as a filter's time bounds compare it: its microseconds since the epoch, the nanoseconds beyond them
+    * taken to the nearest microsecond (half a microsecond to the even one). None for a text that is no ISO-8601
+    * instant. PostgreSQL compares `timestamptz` values, which hold microseconds. */
+  def microsecond(text: String): Option[Long] = scala.util.Try(java.time.Instant.parse(text)).toOption.map { instant =>
+    val rounded=java.math.BigDecimal.valueOf(instant.getNano.toLong).divide(java.math.BigDecimal.valueOf(1000L),0,java.math.RoundingMode.HALF_EVEN).longValueExact
+    Math.addExact(Math.multiplyExact(instant.getEpochSecond,1000000L),rounded)
+  }
   /** Refuses a malformed filter (`invalid`): a project or a branch that is empty or longer than 256 characters, a time
     * that is no ISO-8601 instant, more than 32 tags, a tag that is empty or longer than 128 characters. */
   def validate(f: SearchFilter): Unit = {
