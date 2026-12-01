@@ -38,8 +38,15 @@ POINT = [('max_threads', '1')]
 FOREVER = 9999999999999
 
 
+# Settings a script adds to every statement it sends, beyond the engine's. The server's query condition cache
+# (`use_query_condition_cache`, on by default in 26.10.4.207) remembers, for a part and a condition, the granules that
+# hold no matching row; a script that repeats one statement to take a median measures that cache from its second run on,
+# so such a script appends ('use_query_condition_cache', '0') here. The engine does not send the setting.
+EXTRA = []
+
+
 def common(database, seconds=20):
-    return [('database', database), ('wait_end_of_query', '1'), ('max_execution_time', str(seconds)), ('async_insert', '0')] + [(name, 'throw') for name in OVERFLOW] + AS_WRITTEN
+    return [('database', database), ('wait_end_of_query', '1'), ('max_execution_time', str(seconds)), ('async_insert', '0')] + [(name, 'throw') for name in OVERFLOW] + AS_WRITTEN + EXTRA
 
 
 class Answer:

@@ -2,9 +2,16 @@
 """Experiment 02: several queued units in one block (group commit), with real blocks of the engine's protocol.
 
 A committer (one thread, one kept connection, one registered session id) takes the units that wait, up to a bound,
-opens once (head and clock), runs each member's work in arrival order over the state at the head and the writes of the
-members before it, and sends ONE block for the slot after the head: one header and one version per key. The read-back
-decides for all members. Section 3.5 of the design states the protocol; this script measures it and forces its faults.
+opens once (head and clock), runs each member's work once, in arrival order, over the state at the head and the puts of
+the members before it, and sends ONE block for the slot after the head: one header and one version per key. The
+read-back decides for all members. Section 4.5 of the design states the protocol; this script measures it and forces
+its faults.
+
+Who is answered when (4.5, corrected after review): a member that read a put of an earlier member is answered only
+when the group is resolved, also when its work threw: its own failure if the block committed, the group's failure if
+it did not. A member whose work threw and that read no such put is answered at once. After a refusal by `lease` of the
+only attempt the members whose lease ended leave, every member that read a put of a leaving member fails
+conflict-with-writer, and the rest are sent again as they are: no work runs twice.
 
 Parts:
   A  throughput and latency, closed loop of K submitters, for bounds 1 (the engine as it is) and 64:
@@ -12,9 +19,11 @@ Parts:
        `member reads`  a member reads six rows in one statement of its own (a renewal's authority), writes one row;
        `declared`      the members' six rows each are read by ONE statement for the whole group, before the works run;
      and `pipelined`: the read-back of a block is also the opening read of the next (one statement).
+  D  a short unit beside a busy queue.
   B  what one block holds: serial semantics (a counter each member increments), one version per key, one block per slot.
-  C  faults: a second writer takes the slot; a member's lease ends before the block is evaluated; a member's work
-     throws; the server is killed (SIGKILL) while groups commit, several times.
+  C  faults: a second writer takes the slot (C1); a member's lease ends before the block is evaluated (C2); members
+     whose work throws, with and without a read of an earlier member's put (C3); the server killed before the part is
+     added, with such a member in the group (C5); the server killed (SIGKILL) while groups commit, several times (C4).
 
 Usage: 02_group_commit.py [seconds per throughput cell, default 6] [kills, default 6]
 """
@@ -49,20 +58,24 @@ class Member:
     def __init__(self, work, reads=(), lease=lab.FOREVER):
         self.work, self.reads, self.lease = work, list(reads), lease
         self.done, self.outcome, self.result, self.submitted = threading.Event(), None, None, time.perf_counter()
+        self.runs, self.failure, self.view = 0, None, None
 
 
 class View:
-    """What a member's work sees: the state at the group's head, the writes of the members before it, its own."""
+    """What a member's work sees: its own puts, the puts of the members before it, the state at the group's head.
+    `deps`: the earlier members whose puts (or deletes) it read."""
     def __init__(self, committer, head, stamp, overlay, prefetched):
         self.committer, self.head, self.stamp, self.overlay, self.prefetched, self.own = committer, head, stamp, overlay, prefetched, {}
-        self.read_keys = set()
+        self.deps = set()
 
     def get(self, kind, key):
-        self.read_keys.add((kind, key))
-        for layer in (self.own, self.overlay):
-            if (kind, key) in layer:
-                change = layer[(kind, key)]
-                return None if change.get('deleted') else change
+        if (kind, key) in self.own:
+            change = self.own[(kind, key)]
+            return None if change.get('deleted') else change
+        if (kind, key) in self.overlay:
+            change, putter = self.overlay[(kind, key)]
+            self.deps.add(putter)
+            return None if change.get('deleted') else change
         if (kind, key) in self.prefetched: return self.prefetched[(kind, key)]
         return self.committer.read([(kind, key)], self.head, self.stamp).get((kind, key))
 
@@ -82,7 +95,7 @@ class Committer(threading.Thread):
         self.bound, self.pipelined, self.declared = bound, pipelined, declared
         self.conn, self.queue, self.stop = lab.Conn(), queue.Queue(), False
         self.writer = lab.register(self.conn, db)
-        self.groups, self.sizes, self.statements, self.next_open, self.used_up, self.lost_readbacks = 0, [], 0, None, 0, 0
+        self.groups, self.sizes, self.statements, self.next_open, self.used_up, self.lost_readbacks, self.resent = 0, [], 0, None, 0, 0, 0
         self.before_commit = None        # a hook of the fault cases: called with (head) after the works ran
         self.committed_slots = []        # (slot, commit_id, members) of the groups it reported committed
         self.absent = []                 # commit ids of the groups it reported as not committed
@@ -145,26 +158,33 @@ class Committer(threading.Thread):
         for member in members: member.outcome = outcome; member.done.set()
 
     def group(self, members):
-        while members:
-            try: head, stamp = self.opening()
+        try: head, stamp = self.opening()
+        except lab.Lost: return self.unavailable(members)
+        overlay, live, waiting, prefetched = {}, [], [], {}
+        if self.declared:
+            keys = sorted({key for member in members for key in member.reads})
+            try: prefetched = {key: None for key in keys} | self.read(keys, head, stamp)
             except lab.Lost: return self.unavailable(members)
-            overlay, live, prefetched = {}, [], {}
-            if self.declared:
-                keys = sorted({key for member in members for key in member.reads})
-                try: prefetched = {key: None for key in keys} | self.read(keys, head, stamp)
-                except lab.Lost: return self.unavailable(members)
-            for member in members:
-                view = View(self, head, stamp, overlay, prefetched)
-                try: member.result = member.work(view)
-                except lab.Lost: return self.unavailable(members)
-                except Exception as error:   # noqa: BLE001 - the member's own failure: nothing of it enters the block
-                    member.outcome = f'work failed: {error}'; member.done.set(); continue
-                if member.lease < stamp: member.outcome = 'lease-ended'; member.done.set(); continue
-                member.view = view; overlay.update(view.own); live.append(member)
-            if not live: return
-            if not overlay: return self.answer(live, 'committed (no write)')
-            if self.before_commit: self.before_commit(head)
-            members = self.commit(head, stamp, overlay, live)   # the members to run again in a later group, if any
+        for member in members:
+            view = View(self, head, stamp, overlay, prefetched)
+            member.runs += 1; member.view = view
+            try: member.result = member.work(view)
+            except lab.Lost: return self.unavailable(members)
+            except Exception as error:   # noqa: BLE001 - the member's own failure: nothing of it enters the block
+                member.failure = f'work failed: {error}'
+                if view.deps: waiting.append(member)          # it read puts that are not committed: answered with the group
+                else: self.answer([member], member.failure)   # its refusal is of the state at the head
+                continue
+            if member.lease < stamp: self.answer([member], 'lease-ended'); continue
+            for key, change in view.own.items(): overlay[key] = (change, member)
+            live.append(member)
+        if not live: return
+        if not overlay:
+            self.answer(live, 'committed (no write)')
+            for member in waiting: self.answer([member], member.failure)
+            return
+        if self.before_commit: self.before_commit(head)
+        self.commit(head, stamp, live, waiting)
 
     def unavailable(self, members):
         self.conn.close(); self.next_open = None; self.reregister()
@@ -178,14 +198,14 @@ class Committer(threading.Thread):
             except (lab.Lost, AssertionError): time.sleep(0.2)
         raise RuntimeError('the server did not come back')
 
-    def commit(self, head, stamp, overlay, live):
-        slot, commit_id = head + 1, uuid.uuid4().hex
-        valid_until = min(member.lease for member in live)
-        changes = [dict(change) for change in overlay.values()]
-        in_doubt = False
+    def commit(self, head, stamp, live, waiting):
+        slot, commit_id, in_doubt = head + 1, uuid.uuid4().hex, False
         while True:
-            body = lab.block(slot, head, commit_id, self.writer, stamp, valid_until, changes)
-            # the header's body: how many members the block holds (an aid of the audit, 3.5)
+            changes = {}
+            for member in live: changes.update(member.view.own)     # one version for each key: the last put
+            valid_until = min(member.lease for member in live)
+            body = lab.block(slot, head, commit_id, self.writer, stamp, valid_until, [dict(change) for change in changes.values()])
+            # the header's body: how many members the block holds (an aid of the audit, 4.5)
             first, rest = body.split(b'\n', 1); header = json.loads(first); header['body'] = str(len(live)); body = lab.lines([header]) + rest
             try:
                 answer = self.statement(lab.COMMIT, lab.commit_settings(slot), rows=body)
@@ -193,8 +213,8 @@ class Committer(threading.Thread):
                 in_doubt = True; self.conn.close(); time.sleep(0.2); continue
             if answer.acknowledged():
                 holders = self.slot(slot)
-                if holders == [commit_id]: return self.resolved(slot, commit_id, live, True, None)
-                if holders: self.next_open = None; return self.resolved(slot, commit_id, live, False, 'conflict-with-writer')
+                if holders == [commit_id]: return self.resolved(slot, commit_id, live, waiting, True, None)
+                if holders: self.next_open = None; return self.resolved(slot, commit_id, live, waiting, False, 'conflict-with-writer')
                 self.used_up += 1; slot += 1; self.next_open = None; continue    # the token is used up: the next slot, the same prev (5.2 step 4)
             constraint = next((name for name in ('registered', 'not_stale', 'lease') if f'Constraint `{name}`' in answer.text()), None)
             if answer.exception() == '469' and constraint == 'registered':
@@ -202,27 +222,35 @@ class Committer(threading.Thread):
                 self.reregister()
                 holders = self.statement(lab.SLOT, settings=lab.POINT, parameters=[('key', lab.slot_key(slot))]).one()['holders']
                 self.next_open = None
-                return self.resolved(slot, commit_id, live, holders == [commit_id], 'store-unavailable')
+                return self.resolved(slot, commit_id, live, waiting, holders == [commit_id], 'store-unavailable')
             if answer.exception() == '469' and constraint == 'lease' and not in_doubt:
-                # the only attempt was refused: nothing of the block exists. The members whose lease ended are told so;
-                # the others run again in the next group (nothing of this one exists, and each work is run against the
-                # state it then finds)
+                # The only attempt was refused: nothing of the block exists. The members whose lease ended leave; so does,
+                # with conflict-with-writer, every member that read a put of a member that leaves (a staying one and one
+                # whose work threw alike). The rest is sent again under the same token: no work runs again.
                 now = lab.now(self.conn, db); self.statements += 1; self.next_open = None
                 ended = [m for m in live if m.lease < now]
+                gone, grew = set(ended), True
+                while grew:
+                    grew = False
+                    for member in live + waiting:
+                        if member not in gone and member.view.deps & gone: gone.add(member); grew = True
                 self.answer(ended, 'lease-ended')
-                self.absent.append(commit_id)
-                return [m for m in live if m.lease >= now]
+                self.answer([m for m in live + waiting if m in gone and m not in ended], 'conflict-with-writer')
+                live = [m for m in live if m not in gone]; waiting = [m for m in waiting if m not in gone]
+                self.absent.append(commit_id); commit_id = uuid.uuid4().hex; self.resent += 1
+                if not live: return
+                continue
             if not in_doubt and answer.exception() == '469':
-                self.absent.append(commit_id); self.answer(live, f'refused: {constraint}'); return []
+                self.absent.append(commit_id); self.answer(live + waiting, f'refused: {constraint}'); return
             in_doubt = True; time.sleep(0.2)       # any other answer leaves the attempt in doubt: the same block again
 
-    def resolved(self, slot, commit_id, live, committed, otherwise):
+    def resolved(self, slot, commit_id, live, waiting, committed, otherwise):
         if committed:
             self.groups += 1; self.sizes.append(len(live)); self.committed_slots.append((slot, commit_id, len(live)))
             self.answer(live, 'committed')
+            for member in waiting: self.answer([member], member.failure)    # refused against a state that now exists
         else:
-            self.absent.append(commit_id); self.answer(live, otherwise)
-        return []
+            self.absent.append(commit_id); self.answer(live + waiting, otherwise)
 
 
 # -- fill: users, targets, preferences, sources, revisions, jobs and ballast --------------------------------------------
@@ -315,9 +343,10 @@ for unit, reads, make, declared in CELLS:
 audit('after A', all_committers)
 
 # -- D: what a short unit waits for beside a busy queue ----------------------------------------------------------------
-print(f'\nD. a renewal every 100 ms beside 16 submitters of units that read (a renewal\'s shape, member reads); {SECONDS:.0f} s a row; load {lab.load()}')
-print('| bound | reads of the others | renewal latency p50 / p90 / p99 ms | renewals | others per second |')
-print('|---|---|---|---|---|')
+DSECONDS = max(SECONDS, 20.0)   # a row of D is at least 20 s, so that the renewals of its first row are some tens
+print(f'\nD. a renewal every 100 ms beside 16 submitters of units that read (a renewal\'s shape); {DSECONDS:.0f} s a row; load {lab.load()}')
+print('| bound | reads of the others | renewals | their latency: median / largest ms | all of them, sorted, ms | others per second |')
+print('|---|---|---|---|---|---|')
 for bound, declared in ((1, False), (64, False), (64, True)):
     committer = Committer(bound, False, declared); committer.start(); all_committers.append(committer)
     probe, stop_probe = [], [False]
@@ -330,10 +359,10 @@ for bound, declared in ((1, False), (64, False), (64, True)):
             assert member.outcome == 'committed', member.outcome
             probe.append((time.perf_counter() - start) * 1000); time.sleep(0.1)
     thread = threading.Thread(target=prober); thread.start()
-    latencies, elapsed = closed_loop(committer, lambda i: renewal(i % (JOBS - 100), declared), 16, SECONDS)
+    latencies, elapsed = closed_loop(committer, lambda i: renewal(i % (JOBS - 100), declared), 16, DSECONDS)
     stop_probe[0] = True; thread.join(); committer.stop = True; committer.join()
-    p50, p90, p99, mean = lab.quantiles(probe)
-    print(f'| {bound} | {"declared" if declared else "member reads"} | {p50:.0f} / {p90:.0f} / {p99:.0f} | {len(probe)} | {len(latencies) / elapsed:.0f} |', flush=True)
+    ordered = sorted(probe)
+    print(f'| {bound} | {"declared" if declared else "member reads"} | {len(probe)} | {ordered[len(ordered) // 2]:.0f} / {ordered[-1]:.0f} | {" ".join(f"{value:.0f}" for value in ordered)} | {len(latencies) / elapsed:.0f} |', flush=True)
 audit('after D', all_committers)
 
 # -- B: what one block holds -------------------------------------------------------------------------------------------
@@ -353,42 +382,78 @@ audit('after B', all_committers)
 
 # -- C: faults ---------------------------------------------------------------------------------------------------------
 print(f'\nC. faults; load {lab.load()}')
-# C1: another writer takes the slot between the group's opening read and its block
+def counter():
+    return int(admin.ok(db, "SELECT argMax(n1, seq) AS n FROM control WHERE kind = 'counter' AND key = 'c' FORMAT JSONEachRow").one()['n'])
+def own_key(name):
+    def work(view): view.put(kind='own', key=name, body='', n1=1); return name
+    return work
+def refuse_after_reading_counter(view):
+    current = view.get('counter', 'c')
+    raise ValueError(f'refused by its port at counter {current["n1"] if current else 0}')
+def refuse_after_reading_nothing_of_others(view):
+    view.get('own', 'no such key'); view.put(kind='counter', key='c', body='', n1=-1)
+    raise ValueError('refused by its port, of the state at the head')
+def present(name): return int(admin.ok(db, f"SELECT count() AS n FROM control WHERE kind = 'own' AND key = '{name}' FORMAT JSONEachRow").one()['n'])
+
+# C1: another writer takes the slot between the group's opening read and its block; one member's work threw after
+# reading the counter that an earlier member had put
 rival = Committer(1, name='rival'); rival.start(); all_committers.append(rival)
 def take_slot(head):
     committer.before_commit = None
     assert rival.call(lambda view: view.put(kind='counter', key='rival', body='', n1=head)).outcome == 'committed'
+base = counter()
 committer.before_commit = take_slot
-members = [committer.submit(increment) for _ in range(20)]
+members = [committer.submit(increment) for _ in range(10)] + [committer.submit(refuse_after_reading_counter)] + [committer.submit(increment) for _ in range(9)]
 for member in members: member.done.wait()
-outcomes = sorted({member.outcome for member in members})
-state = admin.ok(db, "SELECT argMax(n1, seq) AS n FROM control WHERE kind = 'counter' AND key = 'c' FORMAT JSONEachRow").one()
-print(f'  C1 a second writer took the slot: outcomes of the 20 members {outcomes}; the counter is {state["n"]}, as many as were answered committed: '
-      f'{500 + sum(1 for m in members if m.outcome == "committed")}')
-assert int(state['n']) == 500 + sum(1 for m in members if m.outcome == 'committed') and 'conflict-with-writer' in outcomes
-# C2: a member's lease ends between the opening read and the evaluation of the block
-base = int(state['n'])
+print(f'  C1 a second writer took the slot: outcomes of the 19 members that put {sorted({m.outcome for n, m in enumerate(members) if n != 10})}; of the member whose work threw after '
+      f'reading an earlier member\'s put: {members[10].outcome!r} (its work\'s own words would have been "refused by its port at counter {base + 10}"); the counter is {counter()} (was {base})')
+assert {m.outcome for m in members} == {'conflict-with-writer'} and counter() == base
+
+# C2: the lease of one member ends between the opening read and the evaluation of the block
+base = counter()
 def slow(head): committer.before_commit = None; time.sleep(0.4)
 committer.before_commit = slow
 soon = lab.now(admin, db) + 250
-members = [committer.submit(increment, lease=(soon if n == 2 else lab.FOREVER)) for n in range(6)]
+plan = [('increments the counter', increment, lab.FOREVER), ('increments the counter, its lease ends', increment, soon), ('increments the counter', increment, lab.FOREVER),
+        ('puts a key of its own', own_key('c2-own'), lab.FOREVER), ('reads the counter and throws', refuse_after_reading_counter, lab.FOREVER),
+        ('reads nothing of the others and throws', refuse_after_reading_nothing_of_others, lab.FOREVER)]
+members = [committer.submit(work, lease=lease) for _, work, lease in plan]
 for member in members: member.done.wait()
-state = admin.ok(db, "SELECT argMax(n1, seq) AS n FROM control WHERE kind = 'counter' AND key = 'c' FORMAT JSONEachRow").one()
-print(f'  C2 the lease of member 3 of 6 ended before the block was evaluated: outcomes {[m.outcome for m in members]}, answers {[m.result for m in members]}; the counter is {state["n"]} (was {base})')
-assert [m.outcome for m in members] == ['committed', 'committed', 'lease-ended', 'committed', 'committed', 'committed'] and int(state['n']) == base + 5
-# C3: a member's work throws
-base = int(state['n'])
-def broken(view): view.put(kind='counter', key='c', body='', n1=-1); raise ValueError('refused by its port')
-members = [committer.submit(broken if n == 1 else increment) for n in range(4)]
+print(f'  C2 a lease ended before the block was evaluated (the block refused, code 469 `lease`; sent again {committer.resent} time): the counter is {counter()} (was {base}); the own key is there: {present("c2-own") == 1}')
+for (label, _, _), member in zip(plan, members): print(f'       a member that {label}: {member.outcome!r}, its work ran {member.runs} time')
+assert [m.outcome for m in members[:4]] == ['committed', 'lease-ended', 'conflict-with-writer', 'committed'] and members[4].outcome == 'conflict-with-writer' and members[5].outcome.startswith('work failed')
+assert counter() == base + 1 and present('c2-own') == 1 and all(m.runs == 1 for m in members)
+
+# C3: members whose work throws, in a group that commits
+base = counter()
+seen = {}
+def watch(head):
+    committer.before_commit = None
+    seen['independent'], seen['dependent'] = members[1].done.is_set(), members[2].done.is_set()
+committer.before_commit = watch
+members = [committer.submit(increment), committer.submit(refuse_after_reading_nothing_of_others), committer.submit(refuse_after_reading_counter), committer.submit(increment)]
 for member in members: member.done.wait()
-state = admin.ok(db, "SELECT argMax(n1, seq) AS n FROM control WHERE kind = 'counter' AND key = 'c' FORMAT JSONEachRow").one()
-print(f'  C3 the work of member 2 of 4 threw after a write: outcomes {[m.outcome for m in members]}; the counter is {state["n"]} (was {base})')
-assert int(state['n']) == base + 3
+print(f'  C3 two members threw in a group that committed: outcomes {[m.outcome for m in members]}; answered before the block was sent: the one that read nothing of the others {seen["independent"]}, '
+      f'the one that read an earlier member\'s put {seen["dependent"]}; the counter is {counter()} (was {base})')
+assert counter() == base + 2 and seen == {'independent': True, 'dependent': False} and members[2].outcome == f'work failed: refused by its port at counter {base + 1}'
 audit('after C1 to C3', all_committers)
 rival.stop = True; rival.join()
 
+# C5: the server killed before the part is added, with a member that threw after reading an earlier member's put
+if lab.CONTROL:
+    base = counter()
+    def kill_first(head): committer.before_commit = None; lab.restart()
+    committer.before_commit = kill_first
+    members = [committer.submit(increment), committer.submit(refuse_after_reading_counter), committer.submit(increment)]
+    for member in members: member.done.wait()
+    admin.close()
+    print(f'  C5 the server killed and started again before the block was sent (the block refused `registered`, the slot read empty): outcomes {[m.outcome for m in members]}; the counter is {counter()} (was {base})')
+    assert {m.outcome for m in members} == {'store-unavailable'} and counter() == base
+    audit('after C5', all_committers)
+
 # C4: SIGKILL of the server while groups commit
 if KILLS and lab.CONTROL:
+    base = counter()
     answered = {'committed': 0, 'store-unavailable': 0}
     lock, stop_flag = threading.Lock(), [False]
     def submitter(number):
@@ -405,7 +470,7 @@ if KILLS and lab.CONTROL:
     for t in threads: t.join()
     admin.close()
     state = admin.ok(db, "SELECT argMax(n1, seq) AS n FROM control WHERE kind = 'counter' AND key = 'c' FORMAT JSONEachRow").one()
-    expected = base + 3 + answered['committed']
+    expected = base + answered['committed']
     print(f'  C4 {KILLS} kills under 16 submitters: answers {answered}; the counter is {state["n"]}, the count of the members answered committed gives {expected}; '
           f'slots found used up {committer.used_up}; read-backs that the kill cut and that were asked again {committer.lost_readbacks}')
     assert int(state['n']) == expected, 'a member answered otherwise than its block'

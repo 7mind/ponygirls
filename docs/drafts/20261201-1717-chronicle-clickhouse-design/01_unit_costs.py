@@ -10,17 +10,21 @@ each row of the unit's authority, which is what the engine offers today; `one sc
 and range of the unit in one pass over `control` (keys and prefixes as one disjunction on the primary key): what an
 engine operation "several reads in one statement" (the design's 5.9) would send. It is not built.
 
-Usage: 01_unit_costs.py [units per shape, default 200]
+Usage: 01_unit_costs.py [units per shape, default 200] [condition-cache-off]
 """
 import json, random, sys, time, uuid
 import lab
 
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 200
+# `condition-cache-off` as the second argument: every statement with use_query_condition_cache = 0, to see whether the
+# server's query condition cache (on by default; the engine does not send the setting) is in the figures
+CACHE_OFF = len(sys.argv) > 2 and sys.argv[2] == 'condition-cache-off'
+if CACHE_OFF: lab.EXTRA.append(('use_query_condition_cache', '0'))
 USERS, SOURCES_PER_USER, OPEN_JOBS, CHECKPOINTS, COLLECTORS = 200, 100, 2000, 200000, 400
 random.seed(1)
 conn = lab.Conn()
 db = lab.fresh_database(conn)
-print(f'server {conn.ok("default", "SELECT version()").text().strip()} database {db} load {lab.load()}')
+print(f'server {conn.ok("default", "SELECT version()").text().strip()} database {db} load {lab.load()}; use_query_condition_cache {"0, sent with every statement" if CACHE_OFF else "as the server has it (1): the engine does not send it"}')
 lab.create_engine_tables(conn, db)
 for name, columns, order in (
         ('messages', 'position UInt32, message_id String, value String, fold String', 'position'),

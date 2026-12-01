@@ -1,0 +1,53 @@
+warning: Git tree '/home/pavel/work/flakes/ponygirls/.worktrees/wt-ponygirls-chronicle-clickhouse-design' is dirty
+server 26.10.4.207 database ponygirls_cd_54a8daab7bdc4d45 load ['439.70', '165.07', '78.93']; use_query_condition_cache 0, sent with every statement
+filled: 341006 rows of control in 6 blocks; users 200, sources 20000, open jobs 2000, checkpoints 200000
+control after OPTIMIZE FINAL: 1 part(s), 8.8 MiB on disk
+plan of the one scan (a renewal's six rows and one range):
+Output: kind, key, argMax(tuple(body, s1, n1, deleted), seq).1, argMax(tuple(body, s1, n1, deleted), seq).2, argMax(tuple(body, s1, n1, deleted), seq).3
+
+Sorting (Sorting for ORDER BY)
+│  Sort description: kind ASC, key ASC
+└──Filter ((WHERE + (Change column names to column identifiers + (Project names + Projection))))
+   │  Filter column: argMax(tuple(body, s1, n1, deleted), seq).4 = 0
+   └──Aggregating
+      │  Keys: kind, key
+      │  Aggregates: argMax(tuple(body, s1, n1, deleted), seq)
+      │  Skip merging: 0
+      └──Filter ((WHERE + Change column names to column identifiers))
+         │  Filter column: or(and(equals(kind, \'job\'_String), equals(key, \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80\'_String)), and(equals(kind, \'src\'_String), equals(key, \'cd613e30-d8f1-6adf-91b7-584a2265b1f5\'_String)), and(equals(kind, \'rev\'_String), equals(key, \'cd613e30-d8f1-6adf-91b7-584a2265b1f5/0000000002\'_String)), and(equals(kind, \'user\'_String), equals(key, \'user-0000\'_String)), and(equals(kind, \'target\'_String), equals(key, \'user-0000\'_String)), and(equals(kind, \'pref\'_String), equals(key, \'user-0000\'_String)), and(equals(kind, \'att\'_String), startsWith(key, \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80/00007/\'_String))) AND lessOrEquals(seq, _CAST(6_UInt64, \'UInt64\'_String)) AND 1
+         └──ReadFromMergeTree (ponygirls_cd_54a8daab7bdc4d45.control)
+               Read type: Default
+               Parts: 1 | Granules: 4
+               Output: kind, key, seq, or(and(equals(kind, \'job\'_String), equals(key, \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80\'_String)), and(equals(kind, \'src\'_String), equals(key, \'cd613e30-d8f1-6adf-91b7-584a2265b1f5\'_String)), and(equals(kind, \'rev\'_String), equals(key, \'cd613e30-d8f1-6adf-91b7-584a2265b1f5/0000000002\'_String)), and(equals(kind, \'user\'_String), equals(key, \'user-0000\'_String)), and(equals(kind, \'target\'_String), equals(key, \'user-0000\'_String)), and(equals(kind, \'pref\'_String), equals(key, \'user-0000\'_String)), and(equals(kind, \'att\'_String), startsWith(key, \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80/00007/\'_String))), lessOrEquals(seq, _CAST(6_UInt64, \'UInt64\'_String)), argMax(tuple(body, s1, n1, deleted), seq).1, argMax(tuple(body, s1, n1, deleted), seq).2, argMax(tuple(body, s1, n1, deleted), seq).3, deleted
+               Prewhere filter
+               Prewhere filter column:  seq <= 6 AND (kind = \'job\' AND key = \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80\' OR kind = \'src\' AND key = \'cd613e30-d8f1-6adf-91b7-584a2265b1f5\' OR kind = \'rev\' AND key = \'cd613e30-d8f1-6adf-91b7-584a2265b1f5/0000000002\' OR kind = \'user\' AND key = \'user-0000\' OR kind = \'target\' AND key = \'user-0000\' OR kind = \'pref\' AND key = \'user-0000\' OR kind = \'att\' AND startsWith(key, \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80/00007/\'))
+               Indexes:
+                 PrimaryKey
+                   Keys:
+                     kind
+                     key
+                     seq
+                   Condition: and((seq in (-Inf, 6]), or(and((key in [\'a8dcfa1d-eddd-1634-cf85-e5acf827cf80/00007/\', \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80/000070\')), (kind in [\'att\', \'att\'])), or(and((key in [\'user-0000\', \'user-0000\']), (kind in [\'pref\', \'pref\'])), or(and((key in [\'user-0000\', \'user-0000\']), (kind in [\'target\', \'target\'])), or(and((key in [\'user-0000\', \'user-0000\']), (kind in [\'user\', \'user\'])), or(and((key in [\'cd613e30-d8f1-6adf-91b7-584a2265b1f5/0000000002\', \'cd613e30-d8f1-6adf-91b7-584a2265b1f5/0000000002\']), (kind in [\'rev\', \'rev\'])), or(and((key in [\'cd613e30-d8f1-6adf-91b7-584a2265b1f5\', \'cd613e30-d8f1-6adf-91b7-584a2265b1f5\']), (kind in [\'src\', \'src\'])), and((key in [\'a8dcfa1d-eddd-1634-cf85-e5acf827cf80\', \'a8dcfa1d-eddd-1634-cf85-e5acf827cf80\']), (kind in [\'job\', \'job\'])))))))))
+                   Parts: 1/1
+                   Granules: 4/43
+                   Search Algorithm: generic exclusion search
+                 Ranges: 4
+
+
+units: 100 of each shape, one after another, one kept connection; load before ['418.90', '165.32', '79.47']
+| unit | reads | mean ms per unit | units per second | p50 | p99 |
+|---|---|---|---|---|---|
+| collector progress report (1 row) | naive | 64.7 | 15.4 | 63.7 | 112.6 |
+| collector progress report (1 row) | tables | 57.1 | 17.5 | 56.0 | 87.8 |
+| collector progress report (1 row) | one scan | 56.6 | 17.7 | 54.8 | 101.3 |
+| lease renewal (1 row) | naive | 95.3 | 10.5 | 94.9 | 157.0 |
+| lease renewal (1 row) | tables | 106.8 | 9.4 | 85.0 | 200.6 |
+| lease renewal (1 row) | one scan | 89.8 | 11.1 | 84.3 | 171.2 |
+| accepted annotation (1 value staged, 4 rows) | naive | 130.4 | 7.7 | 129.2 | 242.9 |
+| accepted annotation (1 value staged, 4 rows) | tables | 105.8 | 9.5 | 102.0 | 162.2 |
+| accepted annotation (1 value staged, 4 rows) | one scan | 70.2 | 14.2 | 71.5 | 97.2 |
+| claim, waiting order (2 rows) | naive | 164.4 | 6.1 | 159.8 | 207.6 |
+| claim, waiting order (2 rows) | tables | 138.2 | 7.2 | 136.1 | 176.8 |
+| claim, waiting order (2 rows) | one scan | 113.5 | 8.8 | 114.9 | 180.7 |
+| upload part (2 staged INSERTs, 3 rows) | naive | 95.0 | 10.5 | 91.5 | 149.0 |
+| upload part (2 staged INSERTs, 3 rows) | tables | 92.6 | 10.8 | 88.1 | 159.7 |

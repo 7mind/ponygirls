@@ -1,0 +1,26 @@
+warning: Git tree '/home/pavel/work/flakes/ponygirls/.worktrees/wt-ponygirls-chronicle-clickhouse-design' is dirty
+server 26.10.4.207 load ['526.18', '166.42', '77.94']
+
+1. the user's delete that cannot be finished
+  waited for (mutations_sync = 2): 500/341: Code: 341. DB::Exception: Exception happened during execution of mutation 'mutation_11.txt' with part 'all_1_6_1' reason: 'Code: 395. DB::Exception: this delete cannot be finished: while executing 'FUNCTION throwIf(equals(__table1.key, 'k3-0'_String) :: 4, 'th
+  the server's list (read by the administrator): [{'mutation_id': 'mutation_11.txt', 'is_done': 0, 'is_killed': 0, 'reason': "Code: 395. DB::Exception: this delete cannot be finished: while executing 'FUNCTION throwI"}]; rows of slot 3: 6
+
+2. a later delete of the user, of another slot
+  waited for, 20 s at the most: 500/341: Code: 341. DB::Exception: Exception happened during execution of mutations 'mutation_11.txt, mutation_12.txt' with part 'all_1_6_1' reason: 'Code: 395. DB::Exception: this delete cannot be finished: while executing 'FUNCTION or(and(equals(__table1.seq, 3_UInt8
+  rows of slot 5: 6 (6 before); the server's list: [{'mutation_id': 'mutation_11.txt', 'is_done': 0, 'is_killed': 0, 'reason': "Code: 395. DB::Exception: this delete cannot be finished: while executing 'FUNCTION or(and"}, {'mutation_id': 'mutation_12.txt', 'is_done': 0, 'is_killed': 0, 'reason': "Code: 395. DB::Exception: this delete cannot be finished: while executing 'FUNCTION or(and"}]
+
+3. what the user can see and do with ALTER DELETE alone
+  SELECT from system.mutations: 403/497: Code: 497. DB::Exception: cd_8e276b1935: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.mutations. (ACCESS_DENIED) (version 26.10.4.207)
+  KILL MUTATION of its table: 403/497: Code: 497. DB::Exception: cd_8e276b1935: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.mutations. (ACCESS_DENIED) (version 26.10.4.207)
+  afterwards: the server's list [{'mutation_id': 'mutation_11.txt', 'is_done': 0, 'is_killed': 0, 'reason': "Code: 395. DB::Exception: this delete cannot be finished: while executing 'FUNCTION or(and"}, {'mutation_id': 'mutation_12.txt', 'is_done': 0, 'is_killed': 0, 'reason': "Code: 395. DB::Exception: this delete cannot be finished: while executing 'FUNCTION or(and"}]; rows of slot 3: 6, of slot 5: 6
+
+4. with SELECT ON system.mutations granted as well
+  the user reads system.mutations: 200 {"own":1,"mutations":3,"unfinished":3}
+  (the administrator sees, of the other database: [{'mutation_id': 'mutation_11.txt', 'is_done': 0, 'is_killed': 0, 'reason': "Code: 395. DB::Exception: another service, another delete: while executing 'FUNCTION throw"}])
+  KILL MUTATION of its table: 200 waiting	ponygirls_cd_m_afb1ca7f7f72436d	control	mutation_11.txt	(DELETE WHERE (seq = 3) AND (throwIf(key = \'k3-0\', \'this delete cannot be finished\') = 0))
+waiting	ponygirls_cd_m_afb1ca7f7f72436d	c
+  KILL MUTATION of the other database's table: 200
+  afterwards: its own list []; the other database's [{'mutation_id': 'mutation_11.txt', 'is_done': 0, 'is_killed': 0, 'reason': "Code: 395. DB::Exception: another service, another delete: while executing 'FUNCTION throw"}]
+  a delete of the user after that, waited for: 200; rows of slot 6: 0
+load at the end ['474.32', '167.15', '79.13']
+exit 0
