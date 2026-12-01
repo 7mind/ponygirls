@@ -68,8 +68,15 @@ object ClickHouseWait {
   def await(endpoint: Endpoint, bound: FiniteDuration, report: String => Unit): Unit = {
     val production = EngineConfig.production(endpoint)
     val wire = HttpWire(endpoint, production.connectTimeout, AnswerBytes)
-    try await(wire, endpoint.database, production.statements, bound, report, Pace.system, () => java.util.UUID.randomUUID().toString)
+    try await(wire, endpoint.database, production.statements, bound, report, sleeping, () => java.util.UUID.randomUUID().toString)
     finally wire.close()
+  }
+
+  /** The wait's own time: a pause sleeps the nanoseconds it is asked for, as `DatabaseWait`'s does. The engine's pace
+    * cuts a pause to whole milliseconds, which would end a wait up to a millisecond before its bound. */
+  private val sleeping: Pace = new Pace {
+    def nanos(): Long = System.nanoTime()
+    def pause(duration: FiniteDuration): Unit = java.util.concurrent.TimeUnit.NANOSECONDS.sleep(duration.toNanos)
   }
 
   private enum Met {
@@ -100,7 +107,9 @@ object ClickHouseWait {
     @annotation.tailrec def loop(last: Option[String]): Unit = {
       val left = remaining
       if (left < minimumAttempt) {
-        if (left > Duration.Zero) pace.pause(left)
+        // A timed-out wait never ends before its bound: what a pause left of it is slept again.
+        var rest = left
+        while (rest > Duration.Zero) { pace.pause(rest); rest = remaining }
         throw ClickHouseWaitFailure(last.getOrElse(Unreachable), timedOut = true)
       }
       val answer = client.rows(Probe, left.min(attempt))(_.whole("ready"))
