@@ -265,7 +265,7 @@ standard ones, their behaviour does not change, and their tables gain three colu
 
 ### 2.8 A hook inside the unit of work (D)
 
-Two things together are the hook.
+Three things together are the hook.
 
 **(a) The unit is the service's.** The library's operations run in a unit of work the service opens, beside the
 service's own writes: on PostgreSQL on the service's connection (R the building blocks take the caller's
