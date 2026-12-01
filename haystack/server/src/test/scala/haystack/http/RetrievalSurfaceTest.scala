@@ -6,7 +6,7 @@ import haystack.api
 import haystack.application.ItemService
 import haystack.auth.{AccountService,Auth}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,ItemRepository,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
+import haystack.storage.{ContractSuite,ItemRepository,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
 import io.circe.Json
 import java.nio.file.{Files,Path}
 import org.http4s.{Header,Method,Request,Status,Uri}
@@ -238,3 +238,4 @@ abstract class RetrievalSurfaceContract(adapter:StorageAdapter) extends Contract
 }
 class MemoryRetrievalSurfaceTest extends RetrievalSurfaceContract(MemoryStorageAdapter)
 class PostgresRetrievalSurfaceTest extends RetrievalSurfaceContract(PostgresStorageAdapter)
+class ClickHouseRetrievalSurfaceTest extends RetrievalSurfaceContract(ClickHouseStorageAdapter)

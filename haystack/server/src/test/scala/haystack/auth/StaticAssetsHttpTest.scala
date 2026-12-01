@@ -2,7 +2,7 @@ package haystack.auth
 
 import cats.effect.IO
 import haystack.http.ServerUnderTest
-import haystack.storage.{ContractSuite,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter}
+import haystack.storage.{ContractSuite,ClickHouseStorageAdapter,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter}
 import java.nio.file.{Files,Path}
 import java.nio.file.attribute.FileTime
 import java.time.Instant
@@ -64,3 +64,4 @@ abstract class StaticAssetsHttpContract(adapter:StorageAdapter) extends Contract
 }
 class MemoryStaticAssetsHttpTest extends StaticAssetsHttpContract(MemoryStorageAdapter)
 class PostgresStaticAssetsHttpTest extends StaticAssetsHttpContract(PostgresStorageAdapter)
+class ClickHouseStaticAssetsHttpTest extends StaticAssetsHttpContract(ClickHouseStorageAdapter)

@@ -4,13 +4,17 @@ import cats.effect.{IO, Outcome, Resource}
 import cats.effect.unsafe.implicits.global
 import haystack.domain.*
 import haystack.retrieval.ProjectionPolicy
+import haystack.storage.clickhouse.{ClickHouseItemRepository, ClickHouseStorage, HaystackKinds}
 import haystack.storage.postgres.{Migrations, PostgresItemRepository, PostgresStorage, Sql}
 import java.lang.reflect.{InvocationTargetException, Method, Proxy}
 import java.nio.file.Path
 import java.time.Instant
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import ponygirls.auth.{AccountCredential, AccountIssued, AccountLogin, AccountReads, AccountStorage, AccountStore, AccountUser, IndexingPolicy}
+import ponygirls.auth.clickhouse.AccountKinds
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, OwnedServer, SnapshotQuery, SnapshotTable, TestDatabase, Wire, WireAnswer, WireLost, WireRequest}
 import ponygirls.retrieval.{CandidatePolicy, MemoryRetrieval, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit}
+import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions}
 import ponygirls.runtime.{CredentialFile, JdbcConfig, JdbcDatabase, JdbcLimits}
 import java.sql.{Connection, Driver, DriverManager}
@@ -86,6 +90,13 @@ object MemoryAdapter extends RepositoryAdapter {
 object PostgresAdapter extends RepositoryAdapter {
   val label = "postgres"
   def resource: Resource[IO, ItemRepository] = TestSupport.initializedDatabase.map(new PostgresItemRepository(_))
+}
+
+/** The items alone on ClickHouse: an engine over a database of its own on the server the runner owns (see
+  * [[ClickHouseStorageAdapter]]), without a projection and without accounts. */
+object ClickHouseAdapter extends RepositoryAdapter {
+  val label = "clickhouse"
+  def resource: Resource[IO, ItemRepository] = ClickHouseStorageAdapter.engine.map((engine, _) => new ClickHouseItemRepository(engine, None, None, ClickHouseItemRepository.PageBytes))
 }
 
 /** One empty store of a backend for one case: what one database is to the PostgreSQL storage. It gives what the suites
@@ -248,6 +259,63 @@ object PostgresStorageAdapter extends StorageAdapter {
     registered.foreach(DriverManager.registerDriver)
     counter
   })(counter => IO(DriverManager.deregisterDriver(counter))).flatMap(counter => store.map(_ -> IO(counter.snapshot)))
+}
+
+/** The ClickHouse storage (`haystack.storage.clickhouse`) over a database of its own for each store, on the ClickHouse
+  * server the runner owns (the engine's fixture: `nix/tests/with-owned-clickhouse.py`, `OwnedServer`, `TestDatabase`;
+  * `haystack/scripts/test-clickhouse.sh` starts it). A store has one engine, as a server process has one for its
+  * database: every storage opened over the store shares it. Without the fixture's environment a case fails; nothing
+  * here starts a server. */
+object ClickHouseStorageAdapter extends StorageAdapter {
+  val label = "clickhouse"
+  /** The wire of a store's engine: it counts what the engine sends to the server and, once the sessions are lost,
+    * fails every statement that reads one. */
+  private[storage] final class Observed(inner: Wire) extends Wire {
+    private val statements = new AtomicInteger; private val opened = new AtomicInteger; private val committed = new AtomicInteger
+    private val sessionsLost = new AtomicBoolean(false)
+    def loseSessions(): Unit = sessionsLost.set(true)
+    /** The statements sent, the units of work opened (each opens with one read of the head), the blocks the server
+      * acknowledged (a unit commits by one), and the units that ended without one: nothing of those exists. Read
+      * while no unit is in progress. */
+    def counts: Vector[Int] = Vector(statements.get, opened.get, committed.get, opened.get - committed.get)
+    def send(request: WireRequest): WireAnswer = {
+      // The three kinds a session's rows are of are what the sessions table is to PostgreSQL.
+      val kinds = request.query.collect { case (name, kind) if name == "param_kind" || name.startsWith("param_snapshot_kind_") => kind }
+      if (sessionsLost.get && kinds.exists(Observed.Sessions)) throw WireLost(WireLost.Reason.Connection)
+      val text = request.query.collectFirst { case ("query", text) => text }.getOrElse(new String(request.body, java.nio.charset.StandardCharsets.UTF_8))
+      statements.incrementAndGet()
+      if (text.startsWith(Observed.OpeningRead)) opened.incrementAndGet()
+      val answer = inner.send(request)
+      if (text == Observed.Commit && answer.status == 200) committed.incrementAndGet()
+      answer
+    }
+  }
+  private[storage] object Observed {
+    private val Sessions = Set(AccountKinds.Session, AccountKinds.SessionId, AccountKinds.SessionOwner)
+    /** The engine's opening read of a unit and its commit, as it sends them (`ponygirls.clickhouse.Statements`). */
+    private val OpeningRead = "SELECT ifNull((SELECT seq FROM control WHERE kind = 'commit'"
+    private val Commit = "INSERT INTO control FORMAT JSONEachRow"
+  }
+  private final class Store(engine: ClickHouseEngine, wire: Observed) extends StoreUnderTest {
+    def open(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): HaystackStorage = ClickHouseStorage(engine, policy, profile, indexing)
+    def unbound(profile: Option[RetrievalProfile]): IO[(ItemRepository, RetrievalStore)] = {
+      val index = new ClickHouseRetrieval(HaystackStorage.IndexNamespace, profile, ClickHouseRetrieval.CandidatesPerLeg, None)
+      engine.createTables(index.tables).as(new ClickHouseItemRepository(engine, None, None, ClickHouseItemRepository.PageBytes) -> index.units(engine))
+    }
+    def recordedWrites: IO[Long] = engine.read(_.select(SnapshotQuery("SELECT count() AS recorded FROM writes", List(SnapshotTable("writes", HaystackKinds.Write, "")), Nil))(_.whole("recorded")).head)
+    /** Below the ports, as PostgreSQL loses its table: the statement that reads a session fails on its way to the
+      * server, and the engine fails the unit `store-unavailable`. */
+    def loseSessions: IO[Unit] = IO(wire.loseSessions())
+  }
+  /** An engine with production's bounds over an empty database of its own, and its wire. */
+  private[storage] def engine: Resource[IO, (ClickHouseEngine, Observed)] = for {
+    db <- Resource.make(IO.blocking(new TestDatabase(OwnedServer.required)))(db => IO.blocking(db.close()))
+    wire = new Observed(db.wire())
+    engine <- Engines.over(db, Engines.Units, wire)
+  } yield (engine, wire)
+  def store: Resource[IO, StoreUnderTest] = engine.map(new Store(_, _))
+  /** Counted below the ports, on the wire: see [[Observed.counts]]. */
+  def counted: Resource[IO, (StoreUnderTest, IO[Vector[Int]])] = engine.map((engine, wire) => new Store(engine, wire) -> IO(wire.counts))
 }
 
 abstract class ContractSuite extends munit.FunSuite {
