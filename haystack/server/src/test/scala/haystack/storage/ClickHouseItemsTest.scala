@@ -404,9 +404,10 @@ final class ClickHouseItemsTest extends ContractSuite {
         // The first start: for each of its two units the sources' rows, twice (what is left to do, and the projections'
         // own reads), and the jobs a lexical index supersedes. Nothing has a publication to ask for.
         _ = assertEquals(first.map(_._1).distinct.toSet, Set(SourceRows, JobRows))
-        // The second start, two pages (32 items, 8 items): the page of 32 is three runs in the index's order.
-        _ = assertEquals(again.map(_._1).toSet, Set(SourceRows, PublicationRows))
-        _ = assert(again.size <= 2 * (2 + 3), again.toString)
+        // The second start, a page of 32 items and one of 8. In the index the first page's sources are 29 that lie
+        // together and, after six of the other page, three more; the second page's are six, and after two of the first
+        // page two more. Each page costs one range more than a page that lies together.
+        _ = assertEquals(again, Vector(SourceRows -> 32L, SourceRows -> 3L, PublicationRows -> 32L, SourceRows -> 8L, SourceRows -> 2L, PublicationRows -> 8L).map((kind, limit) => kind -> Observed.Read.Range(limit)))
       } yield ()
     }
   }
@@ -469,11 +470,11 @@ final class ClickHouseItemsTest extends ContractSuite {
         after <- heads(db)
         // 32 items held; the 64 that follow read, of which the unit projects the first 32 it has to (50 to 81); then the
         // 15 that are left. Where the weights say that none follows, one item more is asked for.
+        _ = assertEquals(after.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(1)).toMap)
+        _ = assertEquals(rows, lost.map(i => SourceRows -> sourceKey(ordered(i))).sorted)
+        _ = assertEquals(after -- lost.map(ordered), held)
         _ = assertEquals(pages, Vector(33L, 32L, 65L, 65L, 33L, 16L).map(Observed.Read.Range(_)))
         _ = assertEquals((counts(1), counts(2), staged), (3, 2, lost.size))
-        _ = assertEquals(rows, lost.map(i => SourceRows -> sourceKey(ordered(i))).sorted)
-        _ = assertEquals(after.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(1)).toMap)
-        _ = assertEquals(after -- lost.map(ordered), held)
       } yield ()
     })
   }
@@ -586,9 +587,9 @@ final class ClickHouseItemsTest extends ContractSuite {
         pages <- IO(wire.readsOf(Set(HaystackKinds.Item, HaystackKinds.Weight)).drop(before._2).map(_._2))
         after <- (heads(db), slot(db), written(db, at)).tupled
         // The refused unit of 32; the page again with 16, of which one is held; then 24 in a page of 32.
+        _ = assertEquals(after._1.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(if (i == 5) 2 else 1)).toMap)
         _ = assertEquals(pages, Vector(33L, 32L, 17L, 16L, 33L, 25L).map(Observed.Read.Range(_)))
         _ = assertEquals((counts(1), after._2 - at), (3, 3L), "three units of the start, of which two committed beside the other process's one")
-        _ = assertEquals(after._1.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(if (i == 5) 2 else 1)).toMap)
         // Each source has one row of the start or of the other process's commit: the refused unit left none.
         _ = assertEquals(after._3.filter(_._1 == SourceRows), (1 to count).toVector.map(i => SourceRows -> sourceKey(ordered(i))).sorted)
         hits <- Vector("rewritten", "word5", "word4", "word16", "word17", s"word$count").traverse(found(theirs, _))
@@ -653,10 +654,10 @@ final class ClickHouseItemsTest extends ContractSuite {
         counts <- IO(wire.counts.zip(before).map(_ - _))
         after <- (heads(db), slot(db)).tupled
         // Two units of the start, the pages of 32 and of 8 items, and the other process's commit between them.
-        _ = assertEquals((counts(1), after._2 - at), (2, 3L))
         _ = assertEquals(after._1.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(if (i == 5) 2 else 1)).toMap)
         hits <- Vector("rewritten", "word5").traverse(found(theirs, _))
         _ = assertEquals(hits, Vector(List(ordered(5)), List(ordered(5))))
+        _ = assertEquals((counts(1), after._2 - at), (2, 3L))
       } yield ()
     })
   }
