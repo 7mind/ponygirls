@@ -8,6 +8,13 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Literal, NotRequired, Protocol, TypedDict, cast
 
+# A guard, not a subject of this check: how long the owned VM's user manager and its Home Manager activation may take
+# to come up before the matrix starts. Measured on a host without KVM (the VM is emulated), 2026-12-01, in a passing
+# run: user@1000.service after 68 s, then home-manager-alice.service after 86 s, each under a bound of 120 s; the
+# NixOS twin of this check (service-unit-graph-vm.py) lost that bound in a run beside other builds (host load 99)
+# before any case was executed. The waits after a switch inside the cases keep their own bound.
+BOOTSTRAP_TIMEOUT = 600
+
 class UnitSnapshot(TypedDict):
     ActiveState: str
     MainPID: int
@@ -168,8 +175,8 @@ class HmLifecycle:
     def bootstrap(self) -> None:
         print('HM_UNIT_GRAPH_BOOTSTRAP launch-owned-user-manager-VM', flush=True)
         self.start_all()
-        self.home.wait_for_unit('user@1000.service', timeout=120)
-        self.home.wait_for_unit('home-manager-alice.service', timeout=120)
+        self.home.wait_for_unit('user@1000.service', timeout=BOOTSTRAP_TIMEOUT)
+        self.home.wait_for_unit('home-manager-alice.service', timeout=BOOTSTRAP_TIMEOUT)
         self.base = self.home.succeed('readlink -f /run/current-system').strip()
         self.home.succeed('! systemctl is-active --quiet postgresql.service')
         print('HM_UNIT_GRAPH_BOOTSTRAP_STATE ' + json.dumps(self.snapshot(), sort_keys=True), flush=True)
