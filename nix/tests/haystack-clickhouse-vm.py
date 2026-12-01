@@ -31,6 +31,9 @@ def until(predicate, description, seconds=300, state=None):
         time.sleep(1)
     raise AssertionError(description + ': ' + json.dumps((state or snapshot)(), sort_keys=True))
 
+def credentials(unit, machine=None):
+    return sorted(line.split('=', 1)[1] for line in (machine or server).succeed('systemctl cat ' + unit).splitlines() if line.startswith('LoadCredential='))
+
 def settled():
     """Every unit of the chain is active, no job is queued or running, and the health route answers."""
     def now():
@@ -119,8 +122,6 @@ milestone('boot-units-in-order-and-health-answers')
 
 # What runs: Haystack's own dynamic user with the store's password as a loaded credential; nothing of PostgreSQL.
 assert server.succeed('systemctl show -P User ' + HAYSTACK).strip() == 'haystack'
-def credentials(unit, machine=None):
-    return sorted(line.split('=', 1)[1] for line in (machine or server).succeed('systemctl cat ' + unit).splitlines() if line.startswith('LoadCredential='))
 loaded = credentials(HAYSTACK)
 assert loaded == sorted(['clickhouse-password:' + PASSWORD, 'haystack-hash-e2e-vm:' + TOKEN + '.sha256']) and loaded == credentials(SETUP), loaded
 # In the running unit's credential directory: the names, never the contents.
