@@ -5,14 +5,23 @@ import java.sql.{Connection, DriverManager}
 import ponygirls.auth.{AccountSql, AccountStorage, ConnectionTransactions, ImperativeAccountSql, IndexingPreferenceSql, MemoryAccountStorage, SharedAccountStorage}
 import scala.util.Using
 
+/** The writes of imperative user rows are the calls of the in-memory rows that changed one, counted by the rows
+  * themselves (`MemoryImperativeUsers.userWrites`). */
 final class MemoryAccountPlaneSuite extends AccountPlaneContract {
-  protected def withStorage(body: AccountStorage => Unit): Unit = body(new MemoryAccountStorage(FrozenTime.clock))
+  protected def withStorage(body: (AccountStorage, () => Long) => Unit): Unit = {
+    val storage = new MemoryAccountStorage(FrozenTime.clock)
+    body(storage, () => storage.imperativeUserWrites)
+  }
 }
 
 /** The shared PostgreSQL tables through `SharedAccountStorage`: one connection for the suite, every transaction committed,
-  * the tables emptied before and after each case. */
+  * the tables emptied before and after each case. The writes of imperative user rows are counted by the database: a
+  * trigger on `ponygirls_imperative_users` moves a sequence for each row inserted, updated or deleted, which a rollback
+  * does not undo; the count is read from the sequence without moving it. */
 final class PostgresAccountPlaneSuite extends AccountPlaneContract {
+  private val Probe = "imperative_user_writes_probe"
   private var opened = Option.empty[Connection]
+  private def execute(c: Connection, sql: String): Unit = Using.resource(c.createStatement())(_.execute(sql))
   private def connection(): Connection = opened.getOrElse {
     val jdbc = sys.env.getOrElse("ACCOUNT_TEST_JDBC",
       fail("PostgreSQL required: run shared/service-auth/scripts/test-postgres.sh or nix/tests/shared-jvm.sh, which own the database and set ACCOUNT_TEST_JDBC"))
@@ -22,11 +31,30 @@ final class PostgresAccountPlaneSuite extends AccountPlaneContract {
     AccountSql.initialize(created)
     ImperativeAccountSql.initialize(created)
     IndexingPreferenceSql.initialize(created)
+    execute(created, s"CREATE SEQUENCE IF NOT EXISTS $Probe")
+    execute(created, s"CREATE OR REPLACE FUNCTION $Probe() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN PERFORM nextval('$Probe'); RETURN NULL; END $$$$")
+    execute(created, s"DROP TRIGGER IF EXISTS $Probe ON ponygirls_imperative_users")
+    execute(created, s"CREATE TRIGGER $Probe AFTER INSERT OR UPDATE OR DELETE ON ponygirls_imperative_users FOR EACH ROW EXECUTE FUNCTION $Probe()")
     created.commit()
     created
   }
+  /** The probe's count: the sequence's last value once it was moved, read from the sequence itself. */
+  private def rowWrites(c: Connection): Long = c.synchronized {
+    try Using.resource(c.createStatement())(s => Using.resource(s.executeQuery(s"SELECT last_value, is_called FROM $Probe")) { r =>
+      r.next()
+      if (r.getBoolean(2)) r.getLong(1) else 0L
+    }) finally c.commit()
+  }
   override def afterAll(): Unit = {
-    opened.foreach(_.close())
+    opened.foreach { c =>
+      try {
+        c.rollback()
+        execute(c, s"DROP TRIGGER IF EXISTS $Probe ON ponygirls_imperative_users")
+        execute(c, s"DROP FUNCTION IF EXISTS $Probe()")
+        execute(c, s"DROP SEQUENCE IF EXISTS $Probe")
+        c.commit()
+      } finally c.close()
+    }
     super.afterAll()
   }
   private def empty(c: Connection): Unit = {
@@ -34,7 +62,7 @@ final class PostgresAccountPlaneSuite extends AccountPlaneContract {
       ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens,ponygirls_indexing_preferences"""))
     c.commit()
   }
-  protected def withStorage(body: AccountStorage => Unit): Unit = {
+  protected def withStorage(body: (AccountStorage, () => Long) => Unit): Unit = {
     val c = connection()
     empty(c)
     val transactions = new ConnectionTransactions {
@@ -47,6 +75,6 @@ final class PostgresAccountPlaneSuite extends AccountPlaneContract {
         } catch { case failure: Throwable => c.rollback(); throw failure }
       })
     }
-    try body(new SharedAccountStorage(transactions, (_, fingerprints) => fingerprints)) finally empty(c)
+    try body(new SharedAccountStorage(transactions, (_, fingerprints) => fingerprints), () => rowWrites(c)) finally empty(c)
   }
 }

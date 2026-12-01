@@ -45,6 +45,9 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
   /** The account's indexing preference as the last transaction that ended left it, for an in-memory index of the
     * service: it waits for a transaction that is running and is not called inside one. */
   def preference(service: IndexingService, owner: String): IndexingPreference = synchronized(preferences.preference(service, owner))
+  /** The writes of imperative user rows so far, those of a transaction that threw included
+    * ([[MemoryImperativeUsers.userWrites]]): it waits for a unit of work that is running and is not called inside one. */
+  private[auth] def imperativeUserWrites: Long = synchronized(imperativeUsers.userWrites)
   def transaction[A](work: AccountStore => A): IO[A] = IO.blocking(synchronized {
     if (open) throw new IllegalStateException("nested transaction")
     open = true

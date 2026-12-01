@@ -27,6 +27,10 @@ final class MemoryImperativeUsers extends ImperativeUserRepository {
   import RowChecks.{checked, refuse, text, texts}
   private var userRows = Map.empty[String, StoredImperativeUser]
   private var enrollmentRows = Map.empty[String, StoredEnrollment]
+  private var written = 0L
+  /** The inserts, updates and deletes of user rows made so far. A transaction that is undone leaves its writes counted:
+    * what was written is counted, not what was kept. For the module's suites, which compare the writes of two attempts. */
+  private[auth] def userWrites: Long = written
 
   /** Runs `work` as one transaction: its writes to this store are undone when it throws. */
   def transaction[A](work: => A): A = {
@@ -48,17 +52,20 @@ final class MemoryImperativeUsers extends ImperativeUserRepository {
     checked(row)
     if (userRows.contains(row.id)) throw AccountFailure("username-unavailable")
     userRows += row.id -> row
+    written += 1
   }
   def updateUser(row: StoredImperativeUser): Unit = {
     texts(row)
     if (!userRows.contains(row.id)) throw AccountFailure("unavailable")
     checked(row)
     userRows += row.id -> row
+    written += 1
   }
   def deleteUser(id: String): Unit = {
     text(id)
     if (!userRows.get(id).exists(_.status == AccountStatus.Pending)) throw AccountFailure("unavailable")
     userRows -= id
+    written += 1
   }
   def enrollments: Vector[StoredEnrollment] = enrollmentRows.values.toVector.sortBy(row => (row.createdAt, row.id))
   def enrollmentByDigest(digest: String): Option[StoredEnrollment] = { text(digest); enrollmentRows.values.find(_.digest == digest) }
