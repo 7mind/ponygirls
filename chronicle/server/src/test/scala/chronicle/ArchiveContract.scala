@@ -580,6 +580,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     publications.retire(origins,kept,queued,published.get(session).flatMap(_._1.generationId))
   }
   def retire(c: Claim): Unit = synchronized(retireSource(c.sessionId))
+  def searchRows: SearchRows = synchronized(publications.searchRows)
   def publicationParent(c: Claim): Option[PublicationParent] = synchronized(publications.parent(c))
   /** What the publications read and change of this archive (MemoryPublications.Archive). */
   private val publications=new MemoryPublications(config,new MemoryPublications.Archive {
