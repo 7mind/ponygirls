@@ -296,7 +296,8 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
 
   /** Every public entry to a password verification for a caller without a session, with the outcome of a first use: the
     * functions that use their admission first, and in imperative mode the dispatcher's sign-in, whose configured fallback
-    * only it hands out. Each runs its verification inside a transaction of `Auth`'s database. */
+    * only it hands out. Each verifies inside a transaction of `Auth`'s database (a configured account) or after one that
+    * asked for the verification (an in-service account, owner decision Q266): a use that begins none verifies nothing. */
   private def entries(f: Fixture): List[(String,ponygirls.auth.LoginAttempt => Int)] = {
     val legacy="the legacy sign-in" -> ((attempt: ponygirls.auth.LoginAttempt) => { f.auth.legacyLogin(attempt,LoginRequest("a","synthetic"),None); 200 })
     val account="the account sign-in" -> ((attempt: ponygirls.auth.LoginAttempt) => { f.auth.accountLogin(attempt,"a","synthetic"); 200 })
