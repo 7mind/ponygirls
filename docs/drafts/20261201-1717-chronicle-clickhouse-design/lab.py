@@ -233,6 +233,23 @@ def control_command(verb):
     assert done.returncode == 0, (verb, done.stdout, done.stderr)
 
 
+def restart():
+    """SIGKILL and a start on the same data. A start that fails is reported with the server's own error lines and tried
+    once more."""
+    import glob, re
+    control_command('kill')
+    try:
+        control_command('start')
+    except AssertionError:
+        root = os.environ['PONYGIRLS_OWNED_CLICKHOUSE_ROOT']
+        print('  THE START FAILED. The last error lines of the server:')
+        for path in glob.glob(os.path.join(root, '**', 'server*.log'), recursive=True):
+            with open(path, errors='replace') as log: text = log.read()[-400000:]
+            for line in [line[:600] for line in text.splitlines() if re.search(r'<(Error|Fatal|Critical)>', line)][-8:]: print('    ' + line)
+        control_command('start')
+        print('  a second start succeeded')
+
+
 class Timer:
     def __init__(self): self.samples = {}
     def add(self, name, seconds): self.samples.setdefault(name, []).append(seconds * 1000)

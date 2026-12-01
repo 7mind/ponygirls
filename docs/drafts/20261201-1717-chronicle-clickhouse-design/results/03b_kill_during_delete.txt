@@ -1,0 +1,8 @@
+server 26.10.4.207 load ['35.86', '43.14', '41.16']
+round 1: kill 158 ms after the statement; after the restart 1000040 of 1000040 rows visible (garbage 655039), states from the floor on as before: True; the delete ended by itself; at the end 345001 rows, states as before: True
+round 2: kill 106 ms after the statement; after the restart 1000040 of 1000040 rows visible (garbage 655039), states from the floor on as before: True; the delete ended by itself; at the end 345001 rows, states as before: True
+round 3: kill 372 ms after the statement; after the restart 345061 of 1000040 rows visible (garbage 654979), states from the floor on as before: True; the delete ended by itself; at the end 345061 rows, states as before: True
+round 4: kill 446 ms after the statement; after the restart 345020 of 1000040 rows visible (garbage 655020), states from the floor on as before: True; the delete ended by itself; at the end 345020 rows, states as before: True
+round 5: kill 132 ms after the statement; after the restart 1000040 of 1000040 rows visible (garbage 655032), states from the floor on as before: True; the delete ended by itself; at the end 345008 rows, states as before: True
+round 6: kill 532 ms after the statement; after the restart 344944 of 1000040 rows visible (garbage 655096), states from the floor on as before: True; the delete ended by itself; at the end 344944 rows, states as before: True
+load at the end ['36.25', '42.09', '41.07']
