@@ -363,6 +363,34 @@ final class UnitMachineSuite extends munit.FunSuite {
     ended(b)
   }
 
+  test("a store that acknowledges every block and shows every slot empty: each next slot is taken after a pause, the caller is told outcome-unknown at the unit's deadline, and a closing engine ends the unit") {
+    val b = bench()
+    begin(b, 0)
+    val answer = new java.util.concurrent.CompletableFuture[String]
+    var taken = Vector.empty[(Long, Long)]
+    var unpaced: Option[Long] = None
+    var answeredAt: Option[Long] = None
+    // The store answers so until the engine closes, a second after the unit's deadline.
+    val closingAt = (Limits.duration + 1.second).toNanos
+    lazy val attempt: PartialFunction[Sent, Reply] = { case Sent.Commit(slot, _, _) =>
+      if (taken.lastOption.exists(_._2 == b.pace.nanos())) { unpaced = Some(slot); throw new AssertionError(s"slot $slot was taken without a pause") }
+      taken :+= (slot, b.pace.nanos())
+      if (answer.isDone && answeredAt.isEmpty) answeredAt = Some(b.pace.nanos())
+      if (b.pace.nanos() >= closingAt) b.stopping = true
+      b.script.step { case Sent.Slot(_, _) => if (!b.stopping) b.script.step(attempt); vacant }
+      done
+    }
+    b.script.step(attempt)
+    b.writer.run(write, answer)
+    assertEquals(unpaced, None, "a next slot was taken without a pause")
+    ended(b)
+    assertEquals(outcome(answer), Left("outcome-unknown"))
+    assertEquals(answeredAt, Some(Limits.duration.toNanos), "told at the first block after the deadline, not earlier")
+    val slots = ((Limits.duration + 1.second) / Limits.repeatPause).toInt + 1
+    assertEquals(taken, (0 until slots).map(index => (index + 1L, (Limits.repeatPause * index.toLong).toNanos)).toVector, "one slot after another, one pause between two")
+    assertEquals(b.script.commits.map(commit => (field(commit, "prev"), field(commit, "commit_id"))).distinct, List((Json.fromInt(0), Json.fromString("id-2"))), "the same unit from the same head in every slot")
+  }
+
   test("a unit above its rows or its bytes, or beyond its duration, is refused before any block is sent") {
     val rows = new Bench(Limits.copy(rows = 3))
     begin(rows, 0)

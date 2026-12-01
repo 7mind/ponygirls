@@ -571,7 +571,12 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
             holder() match {
               case Some(id) if id == commitId => committed(); resolved = true
               case Some(_) => absent(ClickHouseFailure.Kind.ConflictWithWriter); resolved = true
-              case None => slot += 1 // the token is used up without a block: the next slot, the same prev
+              case None =>
+                // The token is used up without a block: the next slot, the same prev. Taken as a repeat is sent: after
+                // a pause, with the caller told at the unit's deadline, and not at all by a closing engine. A store
+                // that shows every slot empty is thereby met as one that loses every answer.
+                slot += 1
+                again()
             }
           case Answer.Refused(ControlTable.Registered) if !doubt =>
             // Step 5. The server restarted since the writer registered: the next unit registers a fresh id.
