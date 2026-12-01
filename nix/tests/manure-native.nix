@@ -6,7 +6,7 @@ let
   sdk = pkgs.callPackage ../pkg/manure/test-dependencies.nix { };
   postgres = pkgs.postgresql_18.withPackages (p: [ p.pgvector ]);
 in pkgs.runCommand "manure-native-full-target" ({
-  nativeBuildInputs = [ pkgs.python3 pkgs.nodejs pkgs.chromium pkgs.playwright-driver pkgs.openssl pkgs.coreutils pkgs.binutils postgres ];
+  nativeBuildInputs = [ pkgs.python3 pkgs.nodejs pkgs.chromium pkgs.playwright-driver pkgs.openssl pkgs.coreutils pkgs.binutils pkgs.poppler-utils postgres ];
   MANURE_TEST_SERVER_COMMAND_JSON = builtins.toJSON [ "${native}/libexec/manure-server" ];
   MANURE_TEST_PROVISION_COMMAND = pkgs.writeShellScript "provision-owned-manure-database" ''exec ${pkgs.python3}/bin/python3 ${./provision-owned-database.py} "$@"'';
   PONYGIRLS_TEST_PROVISION_SERVICE = "manure";

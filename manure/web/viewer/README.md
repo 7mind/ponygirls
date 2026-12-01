@@ -141,6 +141,27 @@ access requires a secure browser context and permission. Download original remai
 available for byte-exact downloads, including files outside the text preview limit.
 Source/copy controls remain usable if Markdown rendering fails after loading.
 
+## Markdown PDF download
+
+**Download PDF** exports the formatted document from either **Rendered** or **Raw**
+without switching tabs or opening a print dialog. **Download original** still returns
+byte-exact Markdown. For an embedded directory README, follow its section link to
+open the full viewer and export there.
+
+The browser generates an A4 document with selectable text, headings, lists, tables,
+monospace code, links, and available artifact images and rendered diagrams. The PDF
+uses its own light, paginated layout; viewer controls are omitted, and diagrams and
+images are rasterized and fitted to the page. Unavailable, blocked, or oversized images
+are marked with their alt text. Section links to included headings stay within the PDF; other
+fragment links point back to the viewer. The export never follows document links,
+fetches resources outside the artifact, or sends the document to a rendering service.
+The worker and its fonts load from the viewer's origin only when requested.
+
+Export reports a failure rather than silently dropping characters not supported by its
+bundled DejaVu fonts (for example CJK text), misordering right-to-left text, or truncating
+a document that exceeds its bounds. The preview and original download remain available
+after an export failure.
+
 ## Markdown section links
 
 Every Markdown heading (levels 1–6) has a keyboard-accessible `#` permalink; the
@@ -226,6 +247,7 @@ Allowlist exactly these outputs (no directory listing or arbitrary path serving)
 | `index.html` | `text/html; charset=utf-8` (template only) |
 | `viewer.js` | `text/javascript; charset=utf-8` |
 | `graphviz-worker.js` | `text/javascript; charset=utf-8` |
+| `markdown-pdf-worker.js` | `text/javascript; charset=utf-8` |
 | `pdf.worker.min.mjs` | `text/javascript; charset=utf-8` |
 | `pdf.renderer.min.mjs` | `text/javascript; charset=utf-8` |
 | `styles.css` | `text/css; charset=utf-8` |
@@ -234,7 +256,8 @@ Allowlist exactly these outputs (no directory listing or arbitrary path serving)
 
 `viewer.js` is approximately 6.1 MB; allow at least 8 MiB per bundled asset.
 Graphviz and asciinema embed their WASM in the bundled JavaScript; neither
-needs a `.wasm` route.
+needs a `.wasm` route. The Markdown PDF worker embeds its fonts and does not need
+additional asset routes or changes to the CSP.
 Suggested CSP: `default-src 'none'; script-src 'self' 'wasm-unsafe-eval';
 style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self';
 connect-src 'self' blob:; worker-src 'self'; object-src 'none'; frame-src 'none';
@@ -267,7 +290,14 @@ output or an uploaded file, so uploaded site favicons and raw bytes are unchange
   at 8 MiB. No new diagram rendering starts after the document's 30 s rendering
   budget (one in-flight render may finish beyond that). Mermaid rendering
   executes on the main thread (bounded input/edges, no hard interrupt).
-- PDF: 32 MiB buffered with the same fetch deadline; at most 1,000 pages,
+- Markdown export: 262,144 UTF-16 code units, 20,000 content nodes (including
+  empty list items and table cells), 48 levels of nesting, 12 table columns
+  and 64 images. Images over 12 million source pixels get a placeholder;
+  each embedded image is scaled to at most 1,600 pixels on the longer edge and
+  the combined encoded image data is limited to 16 MiB. Image loading and decoding
+  have a 10 s budget; the disposable PDF worker has a 30 s deadline
+  and a 32 MiB output limit.
+- PDF preview: 32 MiB buffered with the same fetch deadline; at most 1,000 pages,
   one canvas at a time, at most 12 million pixels, 15 s parse/render deadlines.
   PDF WASM/JIT and document font injection are disabled; no external font/CMap
   asset URLs are configured. Some unusual fonts/images may not preview faithfully.
