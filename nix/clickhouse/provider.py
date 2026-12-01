@@ -325,8 +325,8 @@ def conforms(name, user):
    AND empty(host_names_regexp) AND empty(host_names_like)) = 1
  AND (SELECT count() FROM system.role_grants WHERE user_name = '{user}') = 0
  AND (SELECT count() FROM system.settings_profile_elements WHERE user_name = '{user}' OR profile_name = 'default') = 0
- AND (SELECT count() FROM system.settings_profiles WHERE apply_to_all OR has(apply_to_list, '{user}')) = 0
- AND (SELECT count() FROM system.quotas WHERE apply_to_all OR has(apply_to_list, '{user}')) = 0
+ AND (SELECT count() FROM system.settings_profiles WHERE (apply_to_all AND NOT has(apply_to_except, '{user}')) OR has(apply_to_list, '{user}')) = 0
+ AND (SELECT count() FROM system.quotas WHERE (apply_to_all AND NOT has(apply_to_except, '{user}')) OR has(apply_to_list, '{user}')) = 0
  AND (SELECT count() FROM system.row_policies WHERE database = '{name}') = 0'''
 
 

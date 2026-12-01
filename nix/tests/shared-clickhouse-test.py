@@ -451,6 +451,16 @@ def main():
             lane.as_admin(undo)
             check(f'provisioning-refuses-{name}', status == 1 and 'provisioned database or user is not as this provider leaves them' in output, output)
         check('the-user-itself-sees-every-setting-and-constraint-that-reached-it', seen == {name: not reaches for name, _, _, reaches in nonconforming}, seen)
+        # Bound to all but the key's user, or to the administrator alone, nothing is bound to the key: it conforms.
+        for name, change, undo in [
+                ('a-settings-profile-for-all-but-the-user', f'CREATE SETTINGS PROFILE probe SETTINGS max_threads = 1 TO ALL EXCEPT {user}', 'DROP SETTINGS PROFILE probe'),
+                ('a-quota-for-all-but-the-user', f'CREATE QUOTA probe FOR INTERVAL 1 hour MAX queries = 1000000 TO ALL EXCEPT {user}', 'DROP QUOTA probe'),
+                ('a-settings-profile-of-the-administrator', f'CREATE SETTINGS PROFILE probe SETTINGS max_threads = 1 TO {admin_user}', 'DROP SETTINGS PROFILE probe')]:
+            lane.as_admin(change)
+            status, output = run('provision', subject)
+            other = lane.provider('provision', keys[1])[0]
+            lane.as_admin(undo)
+            check(f'provisioning-passes-with-{name}', status == 0 and other == (0 if name.endswith('administrator') else 1), (status, other, output))
         check('provisioning-passes-once-they-are-gone', run('provision', subject)[0] == 0 and provider.plain_settings(provider.Server(lane.config), user, lane.password(subject)))
 
         # A password that does not match is a failure, never a rotation.
