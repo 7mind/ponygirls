@@ -604,12 +604,6 @@ The same contracts run a third time on an owned ClickHouse server, in the suites
 | `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` | `ClickHouseAccountStorage` |
 | `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage` | `SharedAccountStorage`, a connection for each unit of work | `ClickHouseAccountStorage`, units side by side |
 
-A sign-in and the issue of a token are judged inside their unit of work by what the store holds then, whatever was
-decided before the unit began. `AccountPlaneContract` states it on all three stores without a second thread: a step of
-its observed store ends the user's standing (a reconciliation that this process has not published, an administrator's
-disabling) when the request's transaction begins and before its work, and the request gets no session and no token.
-What a unit decides after it waited for another one stays with the suites named next.
-
 PostgreSQL only, each for the reason its source states: `AccountRaceSuite` (one connection waits for a lock another
 holds; what the waiter then decides; no deadlock), `PostgresDeclaredRefusalSuite` (no write to the session table and no
 owner lock for a refused sign-in, observed by a trigger and a second connection) and two cases of
