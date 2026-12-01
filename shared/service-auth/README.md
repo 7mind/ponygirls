@@ -767,13 +767,50 @@ The writes are counted by each leg: by the in-memory rows themselves, by a trigg
 PostgreSQL, by the row versions of `control` on ClickHouse; where a lock has to end, the runtime's clock is one the
 case moves; the imperative accounts of these cases are hashed by the test hasher, since their subject is the number
 of derivations. `PasswordDerivationsSuite` holds the loop by itself, and the three rules of a sign-in's questions on
-`Derived`: among them rule 2 for a refusal that changed either way, of which the cases on the stores make only the one
-(a password ceases to be refused; one that comes to be refused between the units is held there alone).
+`Derived`: among them rule 2 for a refusal that changed either way. On the stores a fourth case holds the other
+direction: the derivation of a declared user's own password, which is right, is held back while a reload publishes a
+configuration in which that password is the secret of a configured token; the attempt is `401 unauthorized` without a
+cookie at one derivation and two units of work, as the same sign-in verified and decided under the refusal, where a
+check used although the password is now refused would sign in.
 The suites that call the logic inside a unit they hold open
 (`AccountContract`, `AccountRaceSuite`, the ClickHouse suites) derive before it (`DerivedBefore`).
 
+What a service adds to the contract's legs. The contract's assertion of an operation that runs alone (so many
+derivations, each with no unit of work open) and a guard for every case of a suite are test sources of this module for
+the suites of a service (`UnitsOpen`, `DerivationsOutsideUnits`): a fixture counts the units of work of the account
+storage its service uses, whatever store and wrappers lie beneath, and a case in which a password is derived on a
+thread that is running the work of a unit fails. Haystack's and Blabber's suites run every case under it, and
+Haystack runs this contract on the account storage of each of its stores as a server opens it
+(`haystack.auth.AccountPlaneLegContract`: in memory, PostgreSQL through the server's pool, ClickHouse in the server's
+layout).
+
+Existing cases whose assertion or arrangement changed with Q266 (the diff of the change against its base, every test
+source of it; every other existing case was adapted in its calls only, by passing the derivations made before its
+unit). None loosens what a reply, a cookie or a stored row is asserted to be: each new value is the old one with the
+unit of work, or the statements of the unit, that ends for want of a derivation.
+
+| Suite and case | Before | Now | Why |
+|---|---|---|---|
+| `AccountPlaneContract`, "a sign-in that committed its session and whose replacement of the previous session then fails keeps its slot (imperative accounts on)" | the store fails the second transaction from the request on | the third | arrangement only: the sign-in is two units before the replacement's; the reply (`503 unavailable`, no cookie) and the kept slot are asserted as before |
+| `AccountPlaneContract`, "a sign-in cancelled after its session was committed, while it replaces the previous one, keeps its slot" | the request is held before its second transaction | its third | the same |
+| `AccountPlaneContract`, the four cases that read the count of verifications ("a refused attempt reads no body, verifies no password …" in both modes, "… the eleventh wrong password is refused, not the sixth", "with the credential gate full …", "an admission is used once …") | counted in the observed store, at each call of `loginReplacing`, which verified | counted at the runtime's hasher for declared sign-ins, which verifies | the store verifies nothing any more; the values asserted are the same (10; unchanged; 0). A call of `loginReplacing` that derives nothing no longer moves the count: the first of the four also asserts that the refused attempt entered no unit of work, the other three assert the derivations alone |
+| `ImperativeAccountApiSuite`, "declarative admin proofs: attempts beyond the window are refused before any verification, also concurrently …" | the units of work the admitted proofs entered: `limit` | `2 * limit` | each admitted proof enters two units, the one that asks for its derivation and the one that decides; the reply beyond the window (`429`, `Retry-After`) is asserted as before |
+| `ImperativeAccountApiSuite`, "a saturated credential gate answers 503 with Retry-After; a signup cancelled while queued returns both signup slots" | the units of work entered: 1 | 2 | the admitted sign-in's two units; the attempt the gate turned away still enters none, and the replies (`503`, `401`) are asserted as before |
+| `AccountStorageContract`, "the view of a unit of work that only reads has none of the calls that write …" | `AccountReads.loginReplacing` refused by the compiler, written with four arguments | with five | the call's arity; the refusal asserted is the same |
+| Haystack `LoginAttemptsHttpContract` (three stores), "… a client's ten wrong passwords in a minute each run …" | "one sign-in transaction that rolls back": begun, committed, rolled back `(1, 0, 1)` | "two sign-in transactions that roll back": `(2, 0, 2)` | the transaction that ends for want of the verification; `401` each, and the eleventh's `429` without a call of the store, as before |
+| Haystack `HttpAuthenticationCountContract` (three stores), the account decisions of each request | account login: 2 readings of the configuration | 3 | each unit of work reads the configuration: the sign-in's two units, then the log's own lookup; status, route and logged caller are asserted as before |
+| Haystack `StoreFailureHttpContract` (three stores), "a sign-in the store fails sets no session …" | the store fails the next account transaction | the one after it | the failure is armed for the unit that decides (and, after its commit, for the one that committed); the replies by failure class, no cookie, and the next sign-in are asserted as before |
+| Chronicle `AccountHttpCharacterisationTest`, transactions and statements of each operation | sign-up `(1, 11)`, in-service sign-in `(1, 3)`, wrong password `(1, 3)` | `(2, 11)`, `(2, 5)`, `(2, 5)` | the sign-up's first transaction sends no statement (it asks for the hash first), the sign-in's sends two (the owner's lock, the row); the configured sign-in stays `(1, 3)` |
+| Manure `AccountHttpContract`, transactions of each request (both stores) | declared sign-in `(200, 1)`, with imperative accounts on `(200, 1)` | `(200, 2)`, `(200, 2)` | the transaction that ends for want of the verification |
+| Manure `AccountHttpContract`, statements of each request (PostgreSQL) | declared sign-in `(200, 7)`, with imperative accounts on `(200, 7)` | `(200, 11)`, `(200, 11)` | the four statements of the transaction that is rolled back (the reset of its connection, the metadata lock, the reads of the fingerprints and of the imperative users) |
+
 PostgreSQL only, each for the reason its source states: `AccountRaceSuite` (one connection waits for a lock another
-holds; what the waiter then decides; no deadlock), `PostgresDeclaredRefusalSuite` (no write to the session table and no
+holds; what the waiter then decides; no deadlock), `PostgresSignInExclusionSuite` (what the owner's lock gives a
+sign-in whose password was derived between two units: each unit on a connection of its own, one deciding unit held
+open with the lock and the other seen to wait for it; two wrong passwords around the tenth failure are both counted and
+the second starts the lock; a sign-in racing a password change is verified again against the new hash and refused;
+both fail when the row is read before the lock is taken, where the contract's forced-order cases, which run their
+PostgreSQL units on one connection, do not), `PostgresDeclaredRefusalSuite` (no write to the session table and no
 owner lock for a refused sign-in, observed by a trigger and a second connection) and two cases of
 `PostgresIndexingPreferencesSuite` (the SQL forms of eligibility and epoch; a change waiting for a reader's lock). What
 ClickHouse does in their place, where nothing waits, is in suites of its own module (`ClickHouseAccountRaceSuite`,
