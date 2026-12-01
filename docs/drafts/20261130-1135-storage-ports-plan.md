@@ -17,6 +17,16 @@ until step 3.
 
 ## State and how to resume (2026-12-01 06:30 UTC)
 
+- **LANDED 2026-12-01 10:50 UTC: `main` is at `e144f15e`** (was `8c4b711b`), by `land-storage-ports-2.sh` on a
+  clean detached worktree: `scripts/verify all` exit 0 (58 member checks), restart acceptance POOL 8 of 8 PASS
+  (case 6 included, 459 s), native indexing-recovery acceptance exit 0. `main` now holds everything named below
+  as "on the integration branch": the port changes for a second store, the ClickHouse engine, the account and
+  the retrieval adapter, Haystack's storage on ClickHouse with its follow-up, the Q263 change and the harness
+  correction of Q264. The bullets below describe the state before this landing and are kept as history; what
+  is still to do from them: **(1)** Q266, the account-port slice (verify outside the unit, compare-and-set
+  inside, three stores, a PostgreSQL statement trace), before S2-H2; **(2)** the fsync measurement of Q265;
+  **(3)** S2-H2, starting with the layout number and the weak case of `ClickHouseItemsTest` (Log, 09:35 UTC);
+  **(4)** S2-M; **(5)** Chronicle's F4, F5, F6, F8, F10 and G2, G3. No decision is open and nothing is running.
 - **Update 2026-12-01 10:00 UTC (read this first).** Q263 is answered (option 1): its prepared branch
   `agent/chronicle-claim-order-memory-q263` is merged at `ce9325ec` (two files: `normalized` in
   `AnnotationContinuationTest` leaves out the number after `waitingSeconds=`, and the suite joined
@@ -570,6 +580,9 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   of a trio can get the same one, about 3 in 14,116); the header of `scripts/restart-acceptance.sh` still calls
   exit 1 "a case FAILed" and does not name the new self-check rows. Each of these ends a run loudly; if a
   landing run meets one, it is diagnosed, not repeated blindly.
+- 2026-12-01 10:50 UTC: **landed**: `main` `8c4b711b` -> `e144f15e`. Verify all exit 0 (58 checks, 2 built, 56
+  reused); restart acceptance POOL: cases 1, 2, 2b, 3a, 3b, 4, 5 and 6 PASS; indexing recovery exit 0. Logs:
+  `.local/storage-ports/landing-e144f15e-1/` (untracked).
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
