@@ -187,7 +187,8 @@ object MemoryChatStore {
       existingRoom(participant.room).lastSeq
     }
     def leave(id: Long, at: Instant): Unit = update(existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at)))
-    def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] = state.participants.get(id).filter(_.active).flatMap { participant =>
+    def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] = state.participants.get(id).flatMap { participant =>
+      // The rule answers nothing for a participant that is not active.
       val seen = Acknowledgement(id, after, at, activity).recorded(participant, existingRoom(participant.room).lastSeq)
       seen.foreach(recorded => update(recorded.participant))
       seen

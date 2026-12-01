@@ -1390,6 +1390,13 @@
             fixtureTools = self.packages.${system}.service-test-fixture-tools;
           };
           haystack-native = import ./nix/tests/haystack-native.nix { inherit pkgs; haystackPackage = self.packages.${system}.haystack; };
+          # The same transport suites against the same executable, its configuration selecting ClickHouse, on a ClickHouse
+          # server the check owns.
+          haystack-clickhouse-native = import ./nix/tests/haystack-native.nix {
+            inherit pkgs;
+            haystackPackage = self.packages.${system}.haystack;
+            storage = "clickhouse";
+          };
           # What both module families render for PostgreSQL and for ClickHouse, given to the native check-config.
           haystack-module-config = import ./nix/tests/haystack-module-config.nix {
             inherit pkgs nixpkgs;
@@ -1537,7 +1544,9 @@
                 # (shared/clickhouse-runtime, shared/service-auth-clickhouse, shared/retrieval-clickhouse).
                 haystack-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm
                 # The same storage as the restricted user of a database the managed ClickHouse provider made (nix/clickhouse).
-                haystack-clickhouse-provisioned-jvm;
+                haystack-clickhouse-provisioned-jvm
+                # The native executable serving its HTTP API on ClickHouse: haystack-native's suites on that store.
+                haystack-clickhouse-native;
               inherit (packages) haystack-cli;
             };
             manure = {
