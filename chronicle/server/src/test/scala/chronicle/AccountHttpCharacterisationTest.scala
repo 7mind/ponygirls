@@ -548,8 +548,12 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
         all.foreach((reply,_) => assertEquals(reply.status,200))
         assertEquals(wrong._1.status,401)
         // declared sign-in, sign-up, imperative sign-in, policy without and with a session, profile, e-mail change, user list,
-        // indexing read and choice, a wrong password
-        assertEquals((all:+wrong).map((_,seen) => work(seen)),List((1,3),(1,11),(1,3),(0,0),(1,1),(2,4),(2,5),(2,7),(2,7),(2,11),(1,3)))
+        // indexing read and choice, a wrong password. The imperative core derives nothing from a password inside a transaction
+        // (owner decision Q266): the transaction that lacks a derivation is rolled back, and the one that follows the derivation
+        // decides. So the sign-up takes a transaction without a statement before its eleven statements (it asks for the hash
+        // first), and the imperative sign-in, right or wrong, one with two statements (its owner's lock, its row) before its
+        // three. The declared sign-in is Chronicle's own: one transaction, its verification inside.
+        assertEquals((all:+wrong).map((_,seen) => work(seen)),List((1,3),(2,11),(2,5),(0,0),(1,1),(2,4),(2,5),(2,7),(2,7),(2,11),(2,5)))
       }
     } yield () }.unsafeRunSync()
   }

@@ -5,7 +5,7 @@ import java.time.Instant
 import java.sql.{Connection,SQLException}
 import java.nio.file.Path
 import cats.effect.{IO,Resource}
-import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountSession,AccountSessions,AccountFailure,AccountOutcome,AccountRejection,AccountReply,AccountRequest,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,FailurePath,IdentityHistory,IndexingAccountTransactions,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,LoginDecision,PasswordHasher,SignedIn,TotpVault}
+import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountSession,AccountSessions,AccountFailure,AccountOutcome,AccountRejection,AccountReply,AccountRequest,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,FailurePath,IdentityHistory,IndexingAccountTransactions,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,LoginDecision,PasswordDerivations,PasswordHasher,SignedIn,TotpVault}
 
 /** Outcome of a password login. A rejection of an imperative account is a value: the transaction that counted
   * the failed attempt commits before the caller answers or raises it. */
@@ -29,9 +29,10 @@ object ImperativeAccess {
     config.accounts.filter(_.enabled).map(accounts => new ImperativeAccess(settings(config,accounts),DeclaredUsers.directory(DeclaredUsers.load(config))))
 }
 /** Imperative accounts (when enabled) and indexing administration share the credential admission; every password sign-in,
-  * in both modes and on both routes, takes a slot of `limiter`'s per-client window and verifies in `gate` (fix 1). */
+  * in both modes and on both routes, takes a slot of `limiter`'s per-client window and verifies in `gate` (fix 1). The
+  * dispatcher makes the password derivations of its operations between their transactions (`Auth.derivations`). */
 final class AccountPlane private (val access: Option[ImperativeAccess],val declared: DeclaredDirectory,val limiter: AttemptLimiter,val gate: CredentialGate) {
-  val api = new ImperativeAccountApi(limiter,gate)
+  val api = new ImperativeAccountApi(limiter,gate,Auth.derivations)
 }
 object AccountPlane {
   /** `clock`: the clock of Chronicle's wiring, which the window reads. */
@@ -124,9 +125,12 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
   /** Present exactly while the master switch is on. */
   val accounts: Option[ImperativeAccess] = ImperativeAccess.load(config)
   /** A configured login takes the unchanged statement; while imperative accounts are on, any other login is
-    * decided by the imperative core, without a TOTP code. */
-  private def decide[A](c: Connection,loginName: String,password: String,previous: Option[String])(configured: => A)(imperativeUser: SignedIn => A): LoginOutcome[A] =
-    accounts.fold(LoginDecision.NotImperative)(access => imperative(c,access).login(loginName,password,None,previous)) match {
+    * decided by the imperative core, without a TOTP code. The core verifies no password in the transaction (owner
+    * decision Q266): `derived` holds the derivations made before it began, and a login that needs another raises
+    * `DerivationRequired` before the core writes and before `configured` runs. The caller lets that end the transaction,
+    * inside `Auth.derivations.blocking`, which makes the derivation with no transaction open and runs a new one. */
+  private def decide[A](c: Connection,derived: Derived,loginName: String,password: String,previous: Option[String])(configured: => A)(imperativeUser: SignedIn => A): LoginOutcome[A] =
+    accounts.fold(LoginDecision.NotImperative)(access => imperative(c,access,derived).login(loginName,password,None,previous)) match {
       case LoginDecision.NotImperative => LoginOutcome.Established(configured)
       case LoginDecision.Imperative(AccountOutcome.Completed(signedIn)) => LoginOutcome.Established(imperativeUser(signedIn))
       case LoginDecision.Imperative(AccountOutcome.Rejected(reason,locked)) => LoginOutcome.Rejected(reason,locked)
@@ -135,9 +139,11 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
     * presented session, which an imperative login replaces. `attempt` is used first. */
   def legacyLogin(attempt: LoginAttempt,r: LoginRequest,previous: Option[String]): LoginOutcome[(LoginResponse,String)] = {
     attempt.use()
-    db.transaction { c =>
-      decide(c,r.login,r.password,previous)(login(c,r)) { signedIn =>
-        (LoginResponse(UserInfo(signedIn.user.id,signedIn.user.login.getOrElse(signedIn.user.id),allScopes),Wire.versions),signedIn.session.secret)
+    Auth.derivations.blocking { derived =>
+      db.transaction { c =>
+        decide(c,derived,r.login,r.password,previous)(login(c,r)) { signedIn =>
+          (LoginResponse(UserInfo(signedIn.user.id,signedIn.user.login.getOrElse(signedIn.user.id),allScopes),Wire.versions),signedIn.session.secret)
+        }
       }
     } match {
       case LoginOutcome.Rejected(AccountRejection.TotpRequired,_) => LoginOutcome.Rejected(AccountRejection.Unauthorized,None)
@@ -175,23 +181,29 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
   /** `attempt` is used first. */
   def accountLogin(attempt: LoginAttempt,loginName: String,password: String): (AccountUser,String) = {
     attempt.use()
-    Auth.established(db.transaction { c =>
-      decide(c,loginName,password,None)(configuredAccountLogin(c,loginName,password))(signedIn => (signedIn.user,signedIn.session.secret))
+    Auth.established(Auth.derivations.blocking { derived =>
+      db.transaction { c =>
+        decide(c,derived,loginName,password,None)(configuredAccountLogin(c,loginName,password))(signedIn => (signedIn.user,signedIn.session.secret))
+      }
     })
   }
-  private def accountCore(c: Connection,settings: Option[ImperativeSettings],declared: DeclaredDirectory,pinBrowserSession: Boolean): ImperativeAccounts = {
+  /** The imperative core on the caller's transaction. It derives nothing there: `derived` holds the password derivations
+    * made before the transaction began, and an operation that needs another raises `DerivationRequired`. */
+  private def accountCore(c: Connection,settings: Option[ImperativeSettings],declared: DeclaredDirectory,derived: Derived,pinBrowserSession: Boolean): ImperativeAccounts = {
     val store=new AccountStore(c,db.profiles.preferred.profile,pinBrowserSession)
-    ImperativeAccountSql.accounts(c,settings,declared,store,store,PasswordHasher.Pbkdf2,clock)
+    ImperativeAccountSql.accounts(c,settings,declared,store,store,derived,clock)
   }
-  private def imperative(c: Connection,access: ImperativeAccess): ImperativeAccounts =
-    accountCore(c,Some(access.settings),access.declared,pinBrowserSession=false)
-  /** One transaction per call, committed whatever `work` returns: a rejection may carry a failure counter. */
+  private def imperative(c: Connection,access: ImperativeAccess,derived: Derived): ImperativeAccounts =
+    accountCore(c,Some(access.settings),access.declared,derived,pinBrowserSession=false)
+  /** One transaction per call, committed whatever `work` returns: a rejection may carry a failure counter. A `work` that
+    * raises is rolled back and its failure passes unchanged, `DerivationRequired` too: the dispatcher then makes the
+    * derivation with no transaction open and calls `run` again. */
   def imperative(access: ImperativeAccess): ImperativeTransactions = new ImperativeTransactions {
-    def run[A](work: ImperativeAccounts => A): IO[A] = IO.blocking(db.transaction(c => work(imperative(c,access))))
+    def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] = IO.blocking(db.transaction(c => work(imperative(c,access,derived))))
   }
   def indexing(plane: AccountPlane): IndexingAccountTransactions = new IndexingAccountTransactions {
-    def run[A](work: (ImperativeAccounts,IndexingPreferences) => A): IO[A] = IO.blocking(db.transaction { c =>
-      val core=accountCore(c,plane.access.map(_.settings),plane.declared,pinBrowserSession=true)
+    def run[A](derived: Derived)(work: (ImperativeAccounts,IndexingPreferences) => A): IO[A] = IO.blocking(db.transaction { c =>
+      val core=accountCore(c,plane.access.map(_.settings),plane.declared,derived,pinBrowserSession=true)
       work(core,IndexingPreferenceSql.store(c,IndexingService.Chronicle,config.indexingPolicy))
     })
   }
@@ -438,6 +450,11 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
   }
 }
 object Auth {
+  /** The password derivations the shared account core asks for, by PBKDF2 (owner decision Q266): each is made with no
+    * transaction open, by the shared dispatcher between the transactions of its operations and by `legacyLogin` and
+    * `accountLogin` between theirs. The sign-in of a configured user is not among them: `login` verifies its password
+    * itself, inside its transaction. */
+  private[chronicle] val derivations: PasswordDerivations = new PasswordDerivations(PasswordHasher.Pbkdf2)
   /** The failure a rejected login is reported as. Unknown, disabled and wrong-password logins read exactly
     * like a configured login with a wrong password. */
   def rejection(reason: AccountRejection): DomainError = reason match {
