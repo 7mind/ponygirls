@@ -81,8 +81,12 @@ private[clickhouse] object ClickHouseBackend {
 /** The cases of a contract suite on ClickHouse: one database of the owned server and one engine for the suite, a
   * namespace of its own for each fixture. Without the owned server's environment every case fails. */
 private[clickhouse] trait OnClickHouse extends BackendSuite {
-  // A case is bounded by what the store's units cost, not by munit's default of 30 s: a unit that writes is one synced
-  // block (10 to 25 a second by the design, Q261), and the case of the page limits alone makes 805 of them.
+  // The bound of a case on this store, in place of munit's default of 30 s (decision Q265). It is a guard against a
+  // hang, not a budget. The arithmetic: a unit that writes is one synced block, 10 to 25 of them a second by the design
+  // (Q261). "caller-owned page limits above 100" makes 805 units that write (201 projections, and for each a claim, an
+  // acceptance and a publication, each a unit as a worker's are): 32 to 80 s before any load of the host. "ACL and typed
+  // filters precede each candidate-window leg" makes 6 units, of which one projects 240 sources (240 synced staged
+  // INSERTs) and one claims, accepts and publishes them (240 more, and about 1 700 statements).
   override val munitTimeout: Duration = OnClickHouse.CaseBound
   private var opened = Option.empty[(ClickHouseBackend, IO[Unit])]
   /** The suite's backend, opened by its first case. */
