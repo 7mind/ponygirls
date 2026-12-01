@@ -33,7 +33,8 @@ Business logic (application services, HTTP layers, workers) names the ports of t
 carry (`AccountUser`, `AccountCredential`, `AccountSession`, `AccountLogin`, `AccountToken`, `AccountIssued`,
 `IndexingPreference`, `LifecycleRecord`, `ImperativeAccounts` and its outcomes), nothing of the third. No port has a
 `java.sql` type, SQL text or a PostgreSQL name in its signature. Every port has a PostgreSQL side, a hand-written
-in-memory implementation in the main sources and a contract suite that runs on both ("Verification").
+in-memory implementation in the main sources, a ClickHouse implementation in `shared/service-auth-clickhouse` and a
+contract suite that runs on all three ("Verification").
 
 | Port | What it guarantees |
 |---|---|
@@ -44,7 +45,7 @@ in-memory implementation in the main sources and a contract suite that runs on b
 | `IdentityHistory` | Whether the service still holds an identity under a name, read in the caller's transaction |
 | `IndexingPreferences` | One preference per service and exact account id. After `lock(owner)` no change that another unit of work makes to that preference takes effect before this unit ends: of two units that lock one owner, one takes effect after the other, or one fails with the store's `conflict-with-writer`. `epoch` never falls and advances exactly when a change turns effective indexing on or off. An id that UTF-8 cannot encode is `invalid` |
 | `ImperativeTransactions`, `IndexingAccountTransactions` | One unit of work per call, committed whatever `work` returns (a rejection is a value and may carry a failure counter), rolled back when it throws; the second gives the account core and the indexing preferences the same unit. No call is known to only read before it runs: an operation that answers a read may still exclude the other units of its owner or of the directory and delete expired enrollments, and one that is refused early does neither. A failure of the store itself is as `AccountStorage` states |
-| `AccountRepository`, `ImperativeUserRepository` (`private[auth]`) | The rows beneath the module's own logic (`Accounts`, `ImperativeAccounts`), in the caller's transaction, with the keys that are unique and the refusals that are faults; `lockDirectory` and `lockOwner` exclude as `lockOwners` does, by their effect; a second backend implements them inside the module |
+| `AccountRepository`, `ImperativeUserRepository` (`private[auth]`) | The rows beneath the module's own logic (`Accounts`, `ImperativeAccounts`), in the caller's transaction, with the keys that are unique and the refusals that are faults; `lockDirectory` and `lockOwner` exclude as `lockOwners` does, by their effect; a backend implements them inside the package (`ponygirls.auth.clickhouse` does, in a module of its own) |
 
 `PasswordHasher` and `DeclarativeLogin` are ports too, of a derivation's cost and of the service's declared login, not of
 storage. The windows and the gate (`AttemptLimiter`, `CredentialGate`) live in the process on every backend.
@@ -60,6 +61,26 @@ instants kept as given; password-hash cost unchanged, since verification is the 
 | `MemoryImperativeUsers` | `ImperativeUserRepository` | `accounts(...)` is the imperative core over it with the service's own `AccountSessions` and `IdentityHistory`, what `ImperativeAccountSql.accounts` is on a connection; `transaction` undoes a unit that throws. Users today: Manure's in-memory accounts |
 | `MemoryIndexingPreferences` | `IndexingPreferences` (`store(service, policy)`) | For a service whose in-memory store has a unit of work of its own; `transaction` undoes a unit that throws |
 | `MemoryAccounts` (`private[auth]`) | `AccountRepository` | The rows under `MemoryAccountStorage` and under the module's suites |
+
+What a store of rows shares, whatever keeps the rows (`private[auth]`): the in-memory implementations above and the
+ClickHouse ones below are these over their own rows, so that the module's logic and its composition exist once.
+
+| Type | What it is |
+|---|---|
+| `RepositoryAccountStore`, `RepositoryAccountReads` | `AccountStore` and `AccountReads` of one unit of work over `AccountRepository`, `ImperativeUserRepository` and a store's `IndexingPreferences`: `Accounts`, the imperative core, the sessions and the identity history over the rows, the installation of the declared directory (`installChecked` with a service's own rule between the shared check and the reconciliation). Owner keys are the user ids. The PostgreSQL side says the same over a connection (`SharedAccountStorage`, `SharedAccountSessions`) |
+| `RowChecks` | What the tables refuse of a value or of a row (a digest that is not 64 lower-case hexadecimal digits, U+0000 in a text, the checks of the imperative users' table), for a store without a schema of its own to refuse it. What is unique stays the store's to keep |
+| `IndexingPreference.changed` | The epoch's rule for a store that keeps a preference as a row of its own |
+
+ClickHouse implementations, module `shared/service-auth-clickhouse`, package `ponygirls.auth.clickhouse` (its README
+states how each guarantee holds on the engine of `shared/clickhouse-runtime`, the kinds it owns and where it differs
+from PostgreSQL). No service is wired to it yet.
+
+| Type | Implements | What it is |
+|---|---|---|
+| `ClickHouseAccountStorage(engine, clock, history)` | `AccountStorage` | A transaction is one unit of the engine that may write, a read one at a snapshot; `checked` runs a service's own installation rule through the installing unit's view; `initialize` records the layout of the account kinds |
+| `ClickHouseAccounts` | `AccountStore`, `AccountReads` over a view of the engine that the caller supplies | For a service that commits its own rows and the accounts' in one unit: what "on a connection" is on PostgreSQL. `preference` reads one account's indexing preference in such a unit |
+| `AccountRows`, `ImperativeRows`, `PreferenceRows` (`private[clickhouse]`) | `AccountRepository`, `ImperativeUserRepository`, `IndexingPreferences` | The rows of one unit of work under `RepositoryAccountStore` |
+| `AccountKinds`, `IndexingPreferenceLayout` | | The name space of the rows in a service's `control` table; where the preference rows are and how a statement of another adapter reads them (the counterpart of `IndexingPreferenceSql.ownerKey`, `allowsAllSql`, `epochSql`) |
 
 PostgreSQL building blocks. Only a service's PostgreSQL adapter and its wiring (`Main`, a migration, a plugin) name them;
 each takes a `java.sql.Connection` or builds SQL text.
@@ -571,19 +592,24 @@ The same behavioral account contracts run against the in-memory implementations 
 main sources and real owned PostgreSQL; the script fails on any failure, error or skip
 and on an empty run (`scripts/junit-gate.py`). Service-specific transport, scopes,
 live-delivery and content-grant checks remain in their respective full suites.
+The same contracts run a third time on an owned ClickHouse server, in the suites of
+`shared/service-auth-clickhouse`, which take them from this module's test sources (sbt
+`test->test`): `shared/service-auth-clickhouse/scripts/test-clickhouse.sh`.
 
-| Contract | Port | In memory | On PostgreSQL |
-|---|---|---|---|
-| `AccountContract` | `AccountRepository` under `Accounts` | `MemoryAccounts` | `PostgresAccounts` |
-| `ImperativeAccountContract` | `ImperativeUserRepository` under the imperative core | `MemoryImperativeUsers`, `MemoryAccounts` | `PostgresImperativeUsers`, `PostgresAccounts` |
-| `IndexingPreferencesContract` | `IndexingPreferences` | `MemoryIndexingPreferences` | `IndexingPreferenceSql.store` |
-| `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` |
-| `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage` | `SharedAccountStorage`, a connection for each unit of work |
+| Contract | Port | In memory | On PostgreSQL | On ClickHouse |
+|---|---|---|---|---|
+| `AccountContract` | `AccountRepository` under `Accounts` | `MemoryAccounts` | `PostgresAccounts` | `AccountRows` |
+| `ImperativeAccountContract` | `ImperativeUserRepository` under the imperative core | `MemoryImperativeUsers`, `MemoryAccounts` | `PostgresImperativeUsers`, `PostgresAccounts` | `ImperativeRows`, `AccountRows` |
+| `IndexingPreferencesContract` | `IndexingPreferences` | `MemoryIndexingPreferences` | `IndexingPreferenceSql.store` | `PreferenceRows` |
+| `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` | `ClickHouseAccountStorage` |
+| `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage` | `SharedAccountStorage`, a connection for each unit of work | `ClickHouseAccountStorage`, units side by side |
 
 PostgreSQL only, each for the reason its source states: `AccountRaceSuite` (one connection waits for a lock another
 holds; what the waiter then decides; no deadlock), `PostgresDeclaredRefusalSuite` (no write to the session table and no
 owner lock for a refused sign-in, observed by a trigger and a second connection) and two cases of
-`PostgresIndexingPreferencesSuite` (the SQL forms of eligibility and epoch; a change waiting for a reader's lock). Without
+`PostgresIndexingPreferencesSuite` (the SQL forms of eligibility and epoch; a change waiting for a reader's lock). What
+ClickHouse does in their place, where nothing waits, is in suites of its own module (`ClickHouseAccountRaceSuite`,
+`ClickHouseDeclaredRefusalSuite`, `ClickHouseAccountRowsSuite`, `ClickHouseAccountFaultSuite`). Without
 `ACCOUNT_TEST_JDBC` the PostgreSQL legs of the first three contracts and `AccountRaceSuite` skip, and fail under
 `ACCOUNT_REQUIRE_POSTGRES` (the runners set it); the other PostgreSQL suites fail outright.
 

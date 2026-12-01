@@ -3,17 +3,19 @@
 # parts share one build and run in sequence). Run inside `nix develop .#chronicle` after `npm ci` in chronicle/web (the
 # account-web browser test loads its Playwright). It is for iteration, not evidence: full verification is
 # `scripts/verify all` (the shared-jvm and account-web-browser checks are members of every service's verify target, the
-# clickhouse-runtime-jvm check of `all`). Without arguments every part runs.
+# clickhouse-runtime-jvm and service-auth-clickhouse-jvm checks of `all`). Without arguments every part runs.
 set -euo pipefail
-usage='Usage: shared/scripts/test.sh [jvm|clickhouse|account-web]...'
-all_parts=(jvm clickhouse account-web)
-sbt_parts=(jvm clickhouse)
+usage='Usage: shared/scripts/test.sh [jvm|clickhouse|accounts-clickhouse|account-web]...'
+all_parts=(jvm clickhouse accounts-clickhouse account-web)
+sbt_parts=(jvm clickhouse accounts-clickhouse)
 cd "$(dirname "$0")/../.."
 
 # The six shared sbt modules against one owned PostgreSQL cluster (the runner of the shared-jvm check).
 part_jvm() { bash nix/tests/shared-jvm.sh; }
 # shared/clickhouse-runtime against an owned ClickHouse server (the runner of the clickhouse-runtime-jvm check).
 part_clickhouse() { bash shared/clickhouse-runtime/scripts/test-clickhouse.sh; }
+# shared/service-auth-clickhouse against an owned ClickHouse server (the runner of the service-auth-clickhouse-jvm check).
+part_accounts-clickhouse() { bash shared/service-auth-clickhouse/scripts/test-clickhouse.sh; }
 part_account-web() {
   node --test shared/account-web/tests/account-client.test.mjs && node shared/account-web/tests/browser.mjs
 }
