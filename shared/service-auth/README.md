@@ -99,6 +99,46 @@ The building blocks share package `ponygirls.auth`, and three files, with the po
 (`DeclarativeAccounts.scala`, `IndexingPreferences.scala`, `SharedAccountSessions.scala`): this table and their
 signatures are what tells them apart.
 
+## Export and import of the rows (a store's migration)
+
+For a tool that carries a service's store from one backend to another, the library gives its rows and takes them,
+whatever keeps them. Haystack's `migrate-store` is the first user (`haystack/server/README.md`); Manure, Blabber and
+Chronicle build theirs on the same three pieces.
+
+| Type | What it is |
+|---|---|
+| `AccountRecord` | One stored row, opaque outside the library: a fingerprint of the declared directory (a tombstone among them), a browser session, an issued token (a revoked one among them), an imperative user with its password hash, sealed TOTP secret, last step and failure counters, a pending enrollment, or an indexing preference of one service's account under its stored key. A caller sees its `kind` (`AccountRecord.Kinds`) and its `fingerprint`, the SHA-256 of an unambiguous encoding of the row's values, by which two stores are counted and compared; neither belongs in a log |
+| `AccountExport` | `records(after, limit)`: the rows in the caller's unit of work, kind after kind, in pieces. On PostgreSQL `AccountExportSql.on(connection, service)` (a building block: one statement for a piece, a range of the kind's primary key with a limit; `current(connection)` tells whether the three schemas are at this code's versions, and changes nothing); in memory `MemoryAccountStorage.exported(service)` (all rows as the last transaction left them, read at once); on ClickHouse `ClickHouseAccounts.exported(view, service)` (one range of keys for a piece) |
+| The import | `MemoryAccountStorage.imported(records)` and `ClickHouseAccounts.imported(view, records)` (`shared/service-auth-clickhouse`), both `RepositoryAccountImport` over the row stores: every row through the call the store has for a new row, so what the rows keep unique stays unique (a session by digest and by id, a token by id and by digest) and what the tables check is checked; where a store's call would replace a row (a fingerprint, an enrollment of the same name, a preference) the row is looked up first. A row is stored as given: a revoked token revoked, a counter with its failures and their time. A refusal is `AccountImportRefused` (`Duplicate`, `Invalid`), and the caller's unit of work then keeps nothing of the piece |
+
+What it does not do: decide whether the target is empty, order the pieces or record progress (the service's storage
+does, in the unit that takes a piece); export at one state on PostgreSQL (the caller's transaction decides: a
+migration reads at one snapshot); check on ClickHouse that the rows beside a session or a token (by id, under the
+owner) agree with it (an import writes them from the row; an export reads the row). The shared tables take no import.
+
+**The snapshot is exactly today's rows.** `AccountRecord` carries what `StoredUser`, `StoredSession`, `StoredToken`,
+`StoredImperativeUser`, `StoredEnrollment` and a preference row hold now. A change of the stored rows (a design in
+review adds scopes, a managed flag and a session's end to them) must extend `AccountRecord`, its encoding, the
+corpus (`AccountTransferSupport`) and the contract (`AccountTransferContract`) in the same slice: a column that is
+stored and not carried is lost by a migration, and no case fails for it by itself.
+
+The contract, `AccountTransferContract` (3 cases on each pair of stores): a corpus written through `AccountStorage`
+(declared users of whom one is removed again, sessions of which one is signed out, an issued and a revoked token,
+imperative accounts active with a required second factor and failures on its counters up to the password lock,
+disabled and pending, a pending invitation, preferences changed more than once) is exported in pieces of three and
+imported into a store that holds nothing; then every answer of the port is the same on both: the directory, the
+administrators, each session and token as a credential, the tokens listed, the accounts as an administrator lists
+them while the counter locks one and a minute later, the invitation, a profile, a sign-in while the lock lasts, a
+sign-in with the second factor (the sealed secret opens with the same key) and the same code again, the
+preferences with their epochs, the directory installed again and a declared sign-in. An import refuses a second row
+under a stored key of every kind and a row the tables refuse, and a refused piece leaves no row. The pairs: memory
+to memory and PostgreSQL to memory here (`MemoryToMemoryAccountTransferSuite`,
+`PostgresToMemoryAccountTransferSuite`, the second with the layout check); memory to ClickHouse, ClickHouse to
+memory and ClickHouse to ClickHouse in `shared/service-auth-clickhouse`; PostgreSQL to ClickHouse needs both servers
+in one run and is held by Haystack's suites of both stores, with the same corpus and answers. Every call of the
+sign-in path that the corpus and the answers make is in `AccountTransferSupport.Ports`, the one place to change
+when those signatures change.
+
 ## Session and token guarantees
 
 - Browser sessions have independent random secrets and **no server-side expiry**.
