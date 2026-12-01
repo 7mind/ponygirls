@@ -11,6 +11,7 @@ let
   cfg = config.smind.hm.services.agentic;
   accounts = import ../lib/service-account-options.nix { inherit lib; };
   indexingPolicy = import ../lib/service-indexing-options.nix { inherit lib; };
+  store = import ../lib/service-clickhouse-options.nix { inherit lib; };
   str =
     default: description:
     mkOption {
@@ -207,11 +208,12 @@ in
       enable = mkOption {
         type = types.bool;
         default = true;
-        description = "Run native Haystack, backups and its proxy listener; PostgreSQL is an independent provider. Disabling leaves all persistent files untouched.";
+        description = "Run native Haystack, backups and its proxy listener; PostgreSQL is an independent provider. Disabling leaves all persistent files untouched. With storage \"clickhouse\" (an independent provider too) no backup is made: the backup unit, its timer and its directory exist only while storage is \"postgresql\".";
       };
       package = nativePackage "haystack";
       agentTokenFile = runtimePath "Absolute runtime 43-character agent token file. Existing token mismatches fail closed without rotation.";
-      database = import ../lib/service-database-options.nix { inherit lib; name = "haystack"; };
+      database = import ../lib/service-database-options.nix { inherit lib; name = "haystack"; optional = true; };
+      inherit (store.options) storage clickhouse;
       indexing = indexingPolicy.options;
       retrieval = {
         policy = str "operator-approved-metadata-v1" "Explicit metadata projection policy identity.";

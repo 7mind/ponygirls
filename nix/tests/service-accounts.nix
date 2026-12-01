@@ -11,6 +11,7 @@ let
   stubs = { lib, ... }: {
     options = {
       assertions = lib.mkOption { type = lib.types.listOf lib.types.attrs; default = [ ]; };
+      warnings = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
       services.postgresql = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
       services.nginx = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
       networking.firewall.allowedTCPPorts = lib.mkOption { type = lib.types.listOf lib.types.port; default = [ ]; };
