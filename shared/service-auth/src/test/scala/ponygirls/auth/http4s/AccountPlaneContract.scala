@@ -1040,19 +1040,20 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       assertEquals((signingIn(w, "192.0.2.1", "bob", Password)._1.status, signingIn(w, "192.0.2.2", "carol", ImperativePassword)._1.status), (Status.Ok, Status.Ok))
     }
   }
-  modes.foreach { (mode, snapshot) =>
+  // A name nobody has: the declared sign-in with imperative accounts off, the imperative core with them on; a declared
+  // login with them on is the dispatcher's fallback to the declared sign-in.
+  (modes.map((mode, snapshot) => (mode, snapshot, "nobody")) :+ ("imperative accounts on, a declared login", () => switchedOn, "bob")).foreach { (mode, snapshot, name) =>
     test("the credential gate brackets a sign-in's derivation: while one is held back between its two units of work the gate's one place stays " +
         s"taken, and a second sign-in is answered 503 with Retry-After and verifies nothing ($mode)") {
       val paced = new Paced
       world(gate = CredentialGate.resource(1, 0), paced = Some(paced)) { w =>
         w.snapshot.set(snapshot())
-        // A name nobody has: the declared sign-in with imperative accounts off, the imperative core with them on.
         val hold = paced.hold("synthetic-wrong-password", 1)
         val (turnedAway, checks, held) = (for {
-          signing <- sending(w, "203.0.113.1", "nobody", "synthetic-wrong-password").start
+          signing <- sending(w, "203.0.113.1", name, "synthetic-wrong-password").start
           _ <- IO.blocking(hold.derived.await())
           before <- IO(paced.checked.size)
-          turnedAway <- sending(w, "203.0.113.2", "nobody", Password)
+          turnedAway <- sending(w, "203.0.113.2", name, Password)
           after <- IO(paced.checked.size)
           _ <- IO(hold.release.countDown())
           held <- signing.joinWithNever
