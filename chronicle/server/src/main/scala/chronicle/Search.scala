@@ -4,15 +4,83 @@ import java.util.UUID
 import java.sql.Connection
 import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
 
+/** Search over what is published: ranked hits, facet counts and the tag catalog. Every read guarantees, whatever its
+  * backend:
+  *
+  *  - '''One state.''' The reader's corpus and every value returned come from one state of the store: no publication, no
+  *    change of sharing and no purge is half in an answer. As for the session reads ([[SessionReads]]), a read fails
+  *    `unavailable`, "indexing policy changed during read; retry the request", when an owner's indexing was switched off
+  *    or on between the state it read and its return.
+  *  - '''The corpus: authorization before ranking, counting and limits.''' A session is in a reader's corpus while the
+  *    reader may read it ([[SessionReads]]: visibility), its owner's indexing is on, and it has a published generation.
+  *    What is searched of it is that generation alone: its pieces (the chunks of `pageChunks`), the metadata of the
+  *    generation's revision, and the session's tags, which are that metadata's tags and the tags of the generation's
+  *    pieces. Nothing else contributes a hit, a count, a facet value, a tag, or a place in a candidate window or under a
+  *    limit: not another reader's session, not a head newer than the publication or its metadata, not a generation that
+  *    was replaced or is still staged. The corpus of a reader that is not an enabled user is empty.
+  *  - '''Filters.''' A [[chronicle.api.SearchFilter]] narrows the corpus before ranking, counting and limits, as
+  *    authorization does: `project` and `gitBranch` are the metadata's values, exactly; `after` and `before` bound its
+  *    `startedAt` as instants, both inclusively, and a session without one passes neither; each of `tags` is one of the
+  *    session's tags, exactly, and all of them must be. [[SearchPolicy.validate]] refuses a malformed filter as `invalid`
+  *    before the store is asked.
+  *  - '''What a backend defines''' (owner decision Q254): which pieces a non-empty text matches (the lexical query
+  *    language) and every score. So two backends may answer one text with different sessions in a different order.
+  *    What follows holds for each of them.
+  *  - '''Budget.''' [[ReadBudget]]'s guarantees; each read states its charges in their order.
+  *
+  * A failure of the store itself is a [[StorageFailure]]; an inconsistency of what it holds is `projection`. */
 trait SearchIndex {
-  def search(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult
+  /** The sessions of the reader's corpus that `q` finds, one hit a session.
+    *
+    *  - '''Lexical''' (`vector` unused): the sessions with a piece that matches `q.query` in the backend's language; the
+    *    empty text matches every piece, so it lists the whole filtered corpus. `total` is the exact count of those
+    *    sessions (`ExactMatches`, no `rankingLimit`).
+    *  - '''Semantic''' and '''Hybrid''' need `vector`, the query's embedding in the configured space (`unavailable`
+    *    without one, `invalid` for one of another dimension, not finite or all zero). The ''candidate window'' is at most
+    *    [[SearchPolicy.candidatesPerLeg]] pieces of the corpus nearest to the vector; Hybrid with a non-empty text adds at
+    *    most as many pieces that match the text best. `total` is the count of distinct sessions in the window, not of
+    *    the corpus (`CandidateWindow`, `rankingLimit` the window's bound in pieces, [[SearchPolicy.rankingLimit]]); an
+    *    `offset` at or above that bound is `invalid`. A semantic leg is complete or the read fails: when the corpus
+    *    holds no more pieces than the leg's bound, every one of them is in the window, so every session of the corpus
+    *    with a piece in the configured space is found and counted; a backend that cannot give a leg its nearest pieces
+    *    fails `unavailable` and returns no partial window. These modes also fail `unauthorized` for a reader that is not
+    *    an enabled user and `unavailable` while a session of the corpus is published under, or its owner targets, a
+    *    profile of another or an unknown embedding space.
+    *  - '''A hit''' is the session as its published view shows it (`session.view` is that view: pass it to the session
+    *    reads) with the one piece that represents it, the best scored of its pieces in the window, and that score.
+    *  - '''Order.''' Hits are ordered by score descending, hits of equal score by session id ascending (as unsigned
+    *    bytes, the order of the ids' texts): [[SearchPolicy.hitOrder]]. Among pieces of one session with the best score
+    *    the one of the lowest ordinal represents it. The page is the `limit` hits from the `offset`-th of that order
+    *    ([[SearchPolicy.validateQuery]]: `offset` 0 to 100000, `limit` 1 to 100, a text of at most 2048 characters).
+    *    Pages are read one state each: between two reads the corpus may change.
+    *
+    * Charges: in one charge, for each hit of the page the derived value `{"total","id","generation","session_id",
+    * "revision","score"}` (the count, the piece's id, the view's generation, the session, the view's revision, the
+    * score), for a page without a hit the one value with the count and every other member `null`; then for each hit, in
+    * the page's order, the session's view ([[SessionReads]]); then, in one charge, for each hit the row `{"owner",
+    * "revision","indexed","metadata","source","completion","redacted"}` of its description and, when the page has a
+    * hit, the rows `{"id","value"}` of the pieces, each the stored chunk. */
   def search(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult
-  def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult
-  def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult
-  def facets(reader: String,f: SearchFilter): FacetsResult
+  final def search(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult = search(reader,q,vector,ReadBudget.unrestricted)
+  /** The values of the corpus `f` leaves, in three fields: the projects and the branches of the sessions' metadata (a
+    * session without one counts nowhere) and the sessions' tags. A value's count is the number of distinct sessions
+    * that have it, however many of a session's pieces carry a tag. Each field lists its [[SearchPolicy.facetValuesPerField]]
+    * values of the highest counts, ordered by count descending and, of equal count, by value by code point
+    * ([[SearchPolicy.facetOrder]]). Fails `unavailable` while a publication of the reader's corpus is not in the current
+    * passage format. Charges, in one charge: the rows `{"kind","ordinal","value","n"}` of the values returned (`kind` 0
+    * for a project, 1 for a branch, 2 for a tag; `ordinal` the value's place in its field from 1; `n` the count). */
   def facets(reader: String,f: SearchFilter,readBudget: ReadBudget): FacetsResult
-  def tags(reader: String,q: TagSearchQuery): List[Facet]
+  final def facets(reader: String,f: SearchFilter): FacetsResult = facets(reader,f,ReadBudget.unrestricted)
+  /** A page of the tag catalog: the tags of the corpus `q.filter` leaves that match `q.query`
+    * ([[TagSearchPolicy.matches]]: the fold of the query occurs in the fold of the tag; the empty query matches every
+    * tag), each as it is stored (tags that differ only in case are two entries) with the count of distinct sessions
+    * that have it. Tags are ordered by code point ([[TagSearchPolicy.order]]); the page is the first `q.limit` of them
+    * after `q.afterTag`, exclusively (none: from the first). The cursor of a page is its last tag: it need not be a tag
+    * of the corpus any more, and the empty tag is a position like any other. [[TagSearchPolicy.validate]] refuses a
+    * malformed query as `invalid` before the store is asked. Fails `unavailable` as [[facets]] does. Charges, in one
+    * charge: the rows `{"value","n"}` of the page. */
   def tags(reader: String,q: TagSearchQuery,readBudget: ReadBudget): List[Facet]
+  final def tags(reader: String,q: TagSearchQuery): List[Facet] = tags(reader,q,ReadBudget.unrestricted)
 }
 object SearchPolicy {
   val maxDimensions = Vectors.maxDimensions
@@ -29,6 +97,19 @@ object SearchPolicy {
   val tieBreak: List[String] = List("session_id","ordinal","id")
   def tieBreakSql(prefix: String): String = tieBreak.map(prefix+_).mkString(",")
   def rankingLimit(mode: SearchMode): Int = if(mode==SearchMode.Hybrid) candidatesPerLeg*2 else candidatesPerLeg
+  /** The order of a page's hits: by score descending, hits of equal score by session id ascending (the order of the
+    * ids' texts, which is the order of their bytes). */
+  val hitOrder: Ordering[SearchHit] = Ordering.by((hit: SearchHit) => (-hit.score,hit.session.id.toString))
+  /** The order of a field's facet values: by count descending, values of equal count by code point. */
+  val facetOrder: Ordering[Facet] = Ordering.by((facet: Facet) => (-facet.count.toLong,facet.value))(using Ordering.Tuple2(using Ordering.Long,TextOrder.codePoints))
+  /** Refuses a malformed filter (`invalid`): a project or a branch that is empty or longer than 256 characters, a time
+    * that is no ISO-8601 instant, more than 32 tags, a tag that is empty or longer than 128 characters. */
+  def validate(f: SearchFilter): Unit = {
+    List(f.project,f.gitBranch).foreach(_.foreach(Check.text(_,256)))
+    List(f.after,f.before).foreach(_.foreach(s => Check(scala.util.Try(java.time.Instant.parse(s)).isSuccess,"invalid","invalid time filter")))
+    Check(f.tags.size<=32,"invalid","tag filter limit")
+    f.tags.foreach(Check.text(_,128))
+  }
   def validateQuery(q: SearchQuery,legacy: Boolean): Unit = {
     Check.page(q.offset,q.limit); Check(q.query.length<=2048,"invalid","query too long")
     Check(legacy || q.mode==SearchMode.Lexical || q.offset<rankingLimit(q.mode),"invalid","offset exceeds candidate ranking window")
@@ -53,13 +134,13 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   /** The filters of a relation with ch_sources `s`, the published revision's metadata `r.metadata` and the published
     * ch_generations row `published` (none: the tag filter reads the generation of `s.published`). */
   private def filter(f: SearchFilter,published: Option[String]): (String,List[Sql.Param]) = {
+    SearchPolicy.validate(f)
     val b = List.newBuilder[String]; val p = List.newBuilder[Sql.Param]
-    List(("project",f.project),("gitBranch",f.gitBranch)).foreach { case (key,v) => v.foreach { s => Check.text(s,256); b += s"r.metadata->>'$key'=?"; p += s } }
-    f.after.foreach { s => Check(scala.util.Try(java.time.Instant.parse(s)).isSuccess,"invalid","invalid time filter"); b += "(r.metadata->>'startedAt')::timestamptz>=?::timestamptz"; p += s }
-    f.before.foreach { s => Check(scala.util.Try(java.time.Instant.parse(s)).isSuccess,"invalid","invalid time filter"); b += "(r.metadata->>'startedAt')::timestamptz<=?::timestamptz"; p += s }
-    Check(f.tags.size<=32,"invalid","tag filter limit")
+    List(("project",f.project),("gitBranch",f.gitBranch)).foreach { case (key,v) => v.foreach { s => b += s"r.metadata->>'$key'=?"; p += s } }
+    f.after.foreach { s => b += "(r.metadata->>'startedAt')::timestamptz>=?::timestamptz"; p += s }
+    f.before.foreach { s => b += "(r.metadata->>'startedAt')::timestamptz<=?::timestamptz"; p += s }
     val generated=published.fold(s"ch_generations tagged_g CROSS JOIN LATERAL ${GenerationRows.tags("tagged_g.id","tagged_g.lineage","tagged_g.lineage_version")} tagged WHERE tagged_g.id=s.published AND")(g => s"${GenerationRows.tags(s"$g.id",s"$g.lineage",s"$g.lineage_version")} tagged WHERE")
-    f.tags.foreach { s => Check.text(s,128); b += s"((r.metadata->'tags') @> ?::jsonb OR EXISTS(SELECT 1 FROM $generated tagged.tag=?))"; val tag=io.circe.Json.arr(io.circe.Json.fromString(s)).noSpaces; p += tag; p += s }
+    f.tags.foreach { s => b += s"((r.metadata->'tags') @> ?::jsonb OR EXISTS(SELECT 1 FROM $generated tagged.tag=?))"; val tag=io.circe.Json.arr(io.circe.Json.fromString(s)).noSpaces; p += tag; p += s }
     (b.result().map(" AND "+_).mkString,p.result())
   }
   private def facetCorpus(reader: String,f: SearchFilter): SearchStatement = {
@@ -127,8 +208,9 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     // page's hits read it, not every ranked session.
     SearchStatement(plan.sql+s",result_sessions AS MATERIALIZED(SELECT id,session_id,score FROM sessions) SELECT counted.total,${annRows}page.id,page.generation,page.session_id,page.revision,page.score FROM (SELECT count(*) AS total FROM result_sessions) counted LEFT JOIN LATERAL(SELECT hit.id,hs.published AS generation,hit.session_id,hp.revision,hit.score FROM (SELECT * FROM result_sessions ORDER BY score DESC,session_id LIMIT ? OFFSET ?) hit JOIN ch_sources hs ON hs.id=hit.session_id JOIN ch_generations hp ON hp.id=hs.published) page ON true ORDER BY page.score DESC,page.session_id",plan.args++List(q.limit,q.offset),plan.ann)
   }
-  def search(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult = search(reader,q,vector,ReadBudget.unrestricted)
   def search(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = run(reader,q,vector,false,ReadMaterialization(readBudget))
+  /** The exact search of this adapter, kept for its own suites as the oracle of the candidate window: every piece of the
+    * corpus ranked, no window. No port and no caller in the server has it. */
   def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult = searchLegacy(reader,q,vector,ReadBudget.unrestricted)
   def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = run(reader,q,vector,true,ReadMaterialization(readBudget))
   private final case class Reference(id: UUID,sessionId: UUID,view: ContentView,score: Double)
@@ -173,7 +255,6 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     val exact=legacy || q.mode==SearchMode.Lexical
     SearchResult(hits,rows.head._1,if(exact) SearchCountScope.ExactMatches else SearchCountScope.CandidateWindow,if(exact) None else Some(SearchPolicy.rankingLimit(q.mode)))
   }
-  def facets(reader: String,f: SearchFilter): FacetsResult = facets(reader,f,ReadBudget.unrestricted)
   def facets(reader: String,f: SearchFilter,readBudget: ReadBudget): FacetsResult = IndexedRead.transaction(db) { c =>
     val materialization=ReadMaterialization(readBudget)
     materialization.begin(c)
@@ -197,7 +278,6 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     def values(kind: Int): List[Facet] = rows.collect { case (`kind`,facet) => facet }
     FacetsResult(values(0),values(1),values(2))
   }
-  def tags(reader: String,q: TagSearchQuery): List[Facet] = tags(reader,q,ReadBudget.unrestricted)
   def tags(reader: String,q: TagSearchQuery,readBudget: ReadBudget): List[Facet] = {
     TagSearchPolicy.validate(q)
     val corpus=facetCorpus(reader,q.filter)
