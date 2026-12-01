@@ -802,7 +802,7 @@ the storage keeps the sentence as it stands; none had to be weakened further:
 | P12 | `HaystackStorage.initializeProjection`: in units of a bounded number of items | 32 items in a unit (and at most 8 MiB of them). Measured at 1 000 items: 24 ms an item whose projection is unchanged (three point reads of the index for each), against 3.5 ms on PostgreSQL in the same run |
 | P18 | `HaystackStorage.migrate`: of concurrent calls one takes effect; another fails `conflict-with-writer` and, made again, finds the work done | As written (a case with two engines) |
 | P19 | A unit lasts at most the store's bound: `unit-too-long` | 60 s from the opening read. An item commit is 10 statements and 88 ms at the median; a unit of start-up is the longest, 32 items |
-| P20 | A unit changes at most the store's bound: `unit-too-large` | One block. A commit writes at most five row versions of Haystack's and two of the index, a document of at most 1 MiB twice among them; chunks are staged and do not count |
+| P20 | A unit changes at most the store's bound: `unit-too-large` | One block. A commit writes at most six row versions of Haystack's (the sixth is the item's weight row, since the follow-up of S2-H1) and two of the index, a document of at most 1 MiB twice among them; chunks are staged and do not count |
 
 Not sentences, and new with the storage: Haystack's exact search (`search`, `complete`, `observedValues`) is
 evaluated in the process over every current item read at the unit's snapshot, since the query language compares

@@ -27,10 +27,9 @@ until step 3.
 - None of that is landed. A landing also needs the restart acceptance, whose last run (on `5e90aa4d`) ended with
   case 6 INVALID for a reason outside the tree (a foreign listener on the IPv6 loopback). The owner has been
   asked how to proceed (Q264); no landing run is started before the answer.
-- S2-H1 is merged (Log, 07:35 UTC). Running when this was written: its follow-up for the review's four
-  advisories, on the same branch and worktree (`agent/haystack-clickhouse`,
-  `.worktrees/wt-ponygirls-haystack-clickhouse`), with a review gate; evidence in
-  `.local/storage-ports/evidence/haystack-clickhouse/`.
+- S2-H1 and its follow-up are merged (Log, 07:35 and 09:35 UTC); evidence in
+  `.local/storage-ports/evidence/haystack-clickhouse/`. **Nothing is running.** S2-H2 starts with the two items
+  the follow-up's review left (Log, 09:35 UTC).
 - To integrate a finished slice: read its report and its review (if the session that started it is gone: its
   branch, its README, its row and Log line here), apply or schedule every advisory, `git merge --no-ff`, add a
   Log line. If the slice merged the integration branch in, its review and its gate checks compare against the
@@ -514,6 +513,26 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   `clickhouse-runtime-jvm` 12 / 160; `service-auth-clickhouse-jvm` 10 / 159; `retrieval-clickhouse-jvm` 11 / 83.
   Log: `.local/storage-ports/verify-f4208ae8-1/` (untracked). For a landing, the restart acceptance (Q264) and
   the native indexing-recovery acceptance are still missing.
+- 2026-12-01 09:35 UTC: the follow-up of S2-H1 merged at `b1a649bc` (review: approved, one round). A1: a commit
+  writes a small `haystack.weight` row beside the item's, and a page of items is two bounded ranges of keys
+  (weights, then exactly the items that fit) instead of a statement over every remaining item; search paging,
+  which was quadratic too, uses the same page. One batch of 32 at the start of the store, the server's numbers,
+  before and after: 400,000 items 775 ms and 1,053 MB of server memory, now 32 ms and 72 MB; 2,000 items 19 ms,
+  now 31 ms. A3: an unknown value set is refused before a unit opens (13 statements before, none now). A2: the
+  README states the heap (about three times the bytes of the items' rows per call: 59 MB live at 20,000 items;
+  eight readers at once about 0.6 GB there). A4: the outcome-unknown case starts its storage under production's
+  bounds. Suites: `haystack-clickhouse-jvm` 18 suites, 224 cases; `haystack-jvm` 60 / 851; the PostgreSQL
+  statement trace is byte-identical.
+  **First items of S2-H2, from this review:** (1) the layout number is still 1 although every read of many items
+  now needs the weight rows: raise it to 2, or state that layout 1 includes them, before anything selects this
+  storage (a store written by `f4208ae8` would pass `migrate` and then fail its reads with `unavailable`);
+  (2) the helper `reading` of the case "start-up and a read of all items ask the server for bounded ranges of
+  keys only" (`ClickHouseItemsTest`) drops the item read of `allCurrent()` and `search`, so that half of the
+  case cannot fail for the item statement: take the reads of both kinds in the order sent and assert the exact
+  shapes. **Found, not changed:** below about 100,000 items a page reads no fewer bytes than before, because
+  the engine's tables use 8,192-row granules (a probe table with `index_granularity = 256` read 13 MB per batch
+  instead of 53): an engine setting to decide with the other costs; lexical retrieve asks a preference statement
+  per hit (336 ms for 10 hits).
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
