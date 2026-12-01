@@ -38,7 +38,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
   }
 
   test("the sweep of an aborted attempt leaves the staging of the attempt that took its tail over: abort A, open B, stage B, sweep A, commit B") { database { (config,db,archive) =>
-    val uploads=new Uploads(db,config,UploadPolicy.production)
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
     val identity=source()
     val head=header(3)++pi("u1","s","user","question",1)
     val id=archive.ingest("a",request(identity,0,head)).sessionId
@@ -56,7 +56,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
   }}
 
   test("a purge racing a part and a commit in flight waits for each in the writers' lock order, nothing deadlocks, and the source is gone") { database { (config,db,archive) =>
-    val uploads=new Uploads(db,config,UploadPolicy.production)
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
     val auth=new Auth(db,config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val pool=Executors.newFixedThreadPool(2)
     def purge(id: UUID) = pool.submit(new Callable[Result] { def call(): Result = auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(id))) })
@@ -99,7 +99,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
 
   test("an attempt expires after its injected lease and not before; the sweep, after its injected interval, ends it and deletes its staging, then the attempt after the retention; production defaults") { database { (config,db,archive) =>
     val lease=10.minutes
-    val uploads=new Uploads(db,config,UploadPolicy(lease,2))
+    val uploads=new PostgresUploads(db,config,UploadPolicy(lease,2))
     val head=header(3)++pi("u1","s","user","question",1)
     val delta=pi("a1","u1","assistant","answer",2)
     // A replacement of a new source stages in an epoch of its own; an append stages in the head's epoch.
@@ -137,7 +137,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
   }}
 
   test("concurrent opens of one owner's sources at the last free slot: one takes it, the other is upload-busy") { database { (config,db,archive) =>
-    val uploads=new Uploads(db,config,UploadPolicy(UploadPolicy.production.ttl,2))
+    val uploads=new PostgresUploads(db,config,UploadPolicy(UploadPolicy.production.ttl,2))
     val head=header(3)++pi("u1","s","user","question",1)
     uploads.open("a",declaration(source(),0,head,None))
     val pool=Executors.newFixedThreadPool(2)
@@ -160,8 +160,8 @@ final class UploadBoundaryTest extends munit.FunSuite {
   test("a part in flight when its lease passes cannot renew it once an open may have taken the attempt's slot: the part is upload-expired") { database { (config,db,archive) =>
     // The bound is 2 throughout; one attempt keeps its slot for an hour, A's lease is 2 s (injected) and passes while its
     // part is held after the lease check, at its fragment insert.
-    val lasting=new Uploads(db,config,UploadPolicy(UploadPolicy.production.ttl,2))
-    val brief=new Uploads(db,config,UploadPolicy(2.seconds,2))
+    val lasting=new PostgresUploads(db,config,UploadPolicy(UploadPolicy.production.ttl,2))
+    val brief=new PostgresUploads(db,config,UploadPolicy(2.seconds,2))
     val head=header(3)++pi("u1","s","user","question",1)
     lasting.open("a",declaration(source(),0,head,None))
     val a=brief.open("a",declaration(source(),0,head,None)).uploadId
@@ -232,7 +232,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
   }}
 
   test("retention drains part receipts and pending parents in statements of at most rowsPerStatement rows before it deletes the attempt; committed attempts keep theirs") { database { (config,db,archive) =>
-    val uploads=new Uploads(db,config,UploadPolicy.production)
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
     val head=header(3)++pi("u1","s","user","question",1)
     val committed=uploads.open("a",declaration(source(),0,head,None)).uploadId
     send(uploads,"a",committed,part(0,head)); uploads.commit("a",committed)
@@ -260,7 +260,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
   }}
 
   test("a request waiting for its source's lock while retention deletes its attempt is answered not-found") { database { (config,db,archive) =>
-    val uploads=new Uploads(db,config,UploadPolicy.production)
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
     val identity=source()
     val id=uploads.open("a",declaration(identity,0,header(3),None)).uploadId
     uploads.abort("a",id)
@@ -281,7 +281,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
   }}
 
   test("the down-script refuses without its confirmation and changes nothing; applied, it deletes all staging and the upload tables and keeps the revisions uploads committed") { database { (config,db,archive) =>
-    val uploads=new Uploads(db,config,UploadPolicy.production)
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
     val identity=source()
     val head=header(3)++pi("u1","s","user","question",1); val delta=pi("a1","u1","assistant","answer",2); val next=pi("u2","a1","user","next",3)
     val id=archive.ingest("a",request(identity,0,head)).sessionId

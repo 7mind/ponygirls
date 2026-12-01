@@ -219,7 +219,7 @@ class ClaimOrderColumnsTest extends ClaimOrderColumnsContract(PostgresAdapter) {
   override protected def store(f: ContractStore => Unit): Unit = database((s,_,_) => f(s))
   private def now(c: Connection): Instant = Sql.one(c,"SELECT now()")(_.getObject(1,classOf[OffsetDateTime]).toInstant).get
   /** A committed upload of `owner`'s source: an append on `base` (its parts are the delta), or a full replacement. */
-  private def upload(uploads: Uploads,owner: String,identity: SourceIdentity,expected: Int,content: Content,base: Option[Content]): IngestReceipt = {
+  private def upload(uploads: UploadStore,owner: String,identity: SourceIdentity,expected: Int,content: Content,base: Option[Content]): IngestReceipt = {
     val opened=uploads.open(owner,declaration(identity,expected,content,base))
     send(uploads,owner,opened.uploadId,part(0,base.fold(content)(b => Content(content.lines.drop(b.lines.size),content.messages.drop(b.messages.size)))))
     uploads.commit(owner,opened.uploadId)
@@ -228,7 +228,7 @@ class ClaimOrderColumnsTest extends ClaimOrderColumnsContract(PostgresAdapter) {
 
   // PostgreSQL-only: an upload (Uploads has no in-memory side), and Jobs.switched in a transaction of the case's own, whose now() the case reads.
   test("T3 r1 on PostgreSQL: a source's first job by upload waits from its transaction's now() as fresh work; the switch itself queues its job at exactly its transaction's now()") { database { (s,db,archive) =>
-    val uploads=new Uploads(db,s.config,UploadPolicy.production)
+    val uploads=new PostgresUploads(db,s.config,UploadPolicy.production)
     val before=s.now
     val uploaded=upload(uploads,"a",UploadFixtures.source(),0,header(3)++pi("u1","s","user","synthetic upload",1),None)
     val after=s.now
@@ -246,7 +246,7 @@ class ClaimOrderColumnsTest extends ClaimOrderColumnsContract(PostgresAdapter) {
 
   // PostgreSQL-only: uploads (Uploads has no in-memory side), and the epochs of the revisions (`ch_revisions.epoch`), which tell an append from a replacement.
   test("T3 r2/QA-i on PostgreSQL: an upload's append and full replacement over a Queued, held, deferred or lease-ended Running predecessor inherit its waiting_since and bulk; an append keeps the epoch and a replacement starts one, by upload and by direct ingest") { database { (s,db,archive) =>
-    val uploads=new Uploads(db,s.config,UploadPolicy.production)
+    val uploads=new PostgresUploads(db,s.config,UploadPolicy.production)
     for((name,predecessor) <- supersedable(s); append <- List(true,false)) {
       val identity=UploadFixtures.source()
       val first=header(3)++pi("u1","s","user",s"synthetic $name $append",1)

@@ -15,7 +15,7 @@ import ponygirls.auth.http4s.AccountReplies
 import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
 
-final class Http(config: Config,auth: Auth,app: Application,archive: SessionArchive,mcp: Mcp,logger: logstage.IzLogger,webRoot: Http.WebRoot,protocol: VersionedWire,rpc: BrowserRpc,controls: BrowserControlAdmission,liveness: Http.SocketLiveness,snapshots: SnapshotAdmission,uploads: Uploads,raw: RawStream) {
+final class Http(config: Config,auth: Auth,app: Application,archive: SessionArchive,mcp: Mcp,logger: logstage.IzLogger,webRoot: Http.WebRoot,protocol: VersionedWire,rpc: BrowserRpc,controls: BrowserControlAdmission,liveness: Http.SocketLiveness,snapshots: SnapshotAdmission,uploads: UploadStore,raw: RawStream) {
   private val socketQueueCapacity = 32
   private val retryableCloseCode = 1013
   private val normalCloseCode = 1000
@@ -245,7 +245,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     case r @ POST -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) / "parts" => handle {
       ingestBearer(r).flatMap { i =>
         def accept(maximum: Int): IO[UploadState] = boundedBytes(r,maximum).flatMap { bytes =>
-          IO.blocking(uploads.part(i.user.id,id,Wire.decode(UploadPart.codecJson,Wire.parse(new String(bytes,java.nio.charset.StandardCharsets.UTF_8))),bytes.length.toLong))
+          IO.blocking(uploads.appendPart(i.user.id,id,Wire.decode(UploadPart.codecJson,Wire.parse(new String(bytes,java.nio.charset.StandardCharsets.UTF_8))),bytes.length.toLong))
         }
         r.contentLength.filter(_>UploadPolicy.maxPartBytes) match {
           // A large part (one record) announces its length and is admitted like a large ingest before its body is read.

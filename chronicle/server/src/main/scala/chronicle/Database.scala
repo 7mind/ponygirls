@@ -276,7 +276,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       } match {
         case Some(receipt) => receipt
         case None =>
-          Uploads.admitIngest(c,owner,key)
+          PostgresUploads.admitIngest(c,owner,key)
           val target=db.ingestTarget(c,owner)
           Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key) VALUES(?,?,?) ON CONFLICT(owner,source_key) DO NOTHING",UUID.randomUUID(),owner,key)
           def source(lock: String): (UUID,Int) = Sql.one(c,s"SELECT id,revision,tombstone FROM ch_sources WHERE owner=? AND source_key=?$lock",owner,key) { x =>
