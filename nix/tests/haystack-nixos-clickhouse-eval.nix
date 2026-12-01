@@ -96,7 +96,9 @@ let
     # No backup of a ClickHouse store: neither the unit nor its timer, and a warning that says what a cold copy needs.
     no-backup = !(units onClickhouse ? haystack-backup) && !(onClickhouse.systemd.timers ? haystack-backup) && onClickhouse.smind.services.haystack.backup.enable;
     backup-warning = lib.any (warning: lib.hasPrefix "smind.services.haystack: storage = \"clickhouse\"" warning && lib.hasInfix "cold copy" warning
-      && lib.hasInfix "ponygirls-clickhouse.service" warning && lib.hasInfix "state root" warning) onClickhouse.warnings;
+      && lib.hasInfix "ponygirls-clickhouse.service" warning && lib.hasInfix "state root" warning
+      # What to start after the copy: the service's unit, since the server's alone brings it not back.
+      && lib.hasInfix "then start haystack.service, which starts the key's unit and the server through Requires" warning) onClickhouse.warnings;
     # A whole system carries assertions of its own that a host without a boot loader fails: the module's and the
     # provider's are the ones read here.
     valid = lib.all (config: lib.filter (message: lib.hasPrefix "smind.services.haystack" message || lib.hasInfix "ClickHouse" message) (failures config) == [ ])

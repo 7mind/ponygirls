@@ -255,7 +255,7 @@ in
           message = "smind.services.haystack: proxy.openFirewall without proxy.enable opens ports for no virtual host.";
         }
       ] ++ store.assertions "smind.services.haystack" cfg;
-      warnings = lib.optional onClickhouse (store.backupWarning "smind.services.haystack");
+      warnings = lib.optional onClickhouse (store.backupWarning { context = "smind.services.haystack"; unit = "haystack.service"; });
 
       # check-config, then migrate, after the selected store's readiness unit (PostgreSQL's database unit, or the
       # ClickHouse key's).
