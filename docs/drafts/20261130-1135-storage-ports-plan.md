@@ -455,6 +455,14 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   times for each item (at the measured rate, 8 minutes for 20 000 items). No port sentence had to be weakened. One addition outside
   Haystack: `Engines.over(db, units, wire)` in the engine's test support. Record: `haystack/server/README.md`,
   "Storage on ClickHouse"; the design's 6.4. Evidence: `.local/storage-ports/evidence/haystack-clickhouse/`.
+  Its author's runs on the clean tree `6cb3d3ac`, one after another: `haystack/scripts/test.sh jvm clickhouse` 60
+  suites and 851 cases, then 18 suites and 221 cases; `shared/scripts/test.sh jvm clickhouse accounts-clickhouse
+  retrieval-clickhouse` 68 and 662, 12 and 160, 10 and 154, 11 and 83; `Test/compile` of the whole build and
+  `haystackServer/assembly`; the checks `haystack-clickhouse-jvm` (18 suites, 221 cases) and `haystack-jvm` (60, 851)
+  built in the sandbox; no failure. The statement trace of a start, two item commits, the reads, a query and a
+  sign-in on PostgreSQL is identical before and after (318 statements). Three mutations of the item repository
+  (the decision without the revision's comparison, the recorded write not read, the projection in a unit after the
+  commit's) fail 8, 29 and 4 cases. Not run: `scripts/verify`, any other check.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
