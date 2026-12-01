@@ -212,7 +212,7 @@ a transaction, two advisory locks and its constraints.
 | An account transaction reads the identities the items name | A row for each identity, written by the first commit that names it, under the name with ASCII letters in lower case; the account storage reads it through its unit's view (`HaystackIdentityHistory`) |
 | A committed preference decides every later query, claim and free-text atom | The index reads the preference rows in its statements, the item search in its unit, each at its snapshot |
 | `migrate`: the layout and the activity project, or both verified; a refused call changes nothing for a reader; of concurrent calls one takes effect | The tables are made by repeatable statements and stay; the layout of Haystack's kinds, the layout of the account kinds and the binding are one unit, which a refusal leaves unwritten. A second process fails `conflict-with-writer` and, called again, finds the work done |
-| `initializeProjection`: every current item, in units of a bounded number of items | The staged tables of this storage's index, then 32 items in a unit (at most 8 MiB of them), in key order. A unit that changes nothing takes no slot |
+| `initializeProjection`: every current item, in units of a bounded number of items | The staged tables of this storage's index, then 32 items in a unit (at most 8 MiB of them), in key order, each unit reading its items by two ranges of keys with a limit. A unit that changes nothing takes no slot |
 | `background`: with one capacity, requests wait behind no more of the worker than its units in progress | One queue of units that write: `background` is `index`. Each poll of the worker for a job is a unit in that queue, also one that finds none |
 | Durable when the effect ends | The engine's statement: the block was acknowledged and read back and the table syncs every part; a crash of the server process leaves a unit whole or absent. Power loss was not tested |
 | Failures of the store | The engine's, passed on as they are: the four classes as `StorageFailure`; `store-unavailable` and `store-fault` (`ClickHouseFailure`) and the queue's and the admission's (`RuntimeFailure`) without a class. The routes answer each `503 unavailable`; `index.failureCode` names all of them |
@@ -225,13 +225,14 @@ only between those that name one item or identity.
 
 In the database's `control` table, every kind that starts with `haystack.`, and no other (`HaystackKinds`); the account
 adapter owns `account.` and the retrieval adapter `retrieval.` and the staged tables `retrieval_*`. Haystack's own rows
-need no staged table and no typed column.
+need no staged table, and of the typed columns only `n1` of the weight rows.
 
 | Kind | Key | Body | PostgreSQL |
 |---|---|---|---|
 | `haystack.store` | `layout` | the layout's number, `1` | `schema_migrations` |
 | `haystack.store` | `activity-project` | the activity project | `store_metadata` |
 | `haystack.item` | the qualified id | a line of JSON (revision, created and modified at and by), a line feed, the document's canonical text | `items` |
+| `haystack.weight` | the qualified id | empty; in `n1` what the item's row weighs in an answer: its key, its body and the rest of its line, in bytes | none: the pages of a read of many items go by it |
 | `haystack.revision` | `<qualified id>/<revision in ten digits>` | JSON: created and modified at and by, the token | `item_revisions` without the text |
 | `haystack.document` | as its revision's | the canonical text, byte for byte | `item_revisions.document_text` |
 | `haystack.write` | SHA-256 of the JSON array of user, token and request id | JSON: the three, the digest's format and value, the outcome, the instant | `write_requests` |
@@ -239,8 +240,10 @@ need no staged table and no typed column.
 
 A qualified id (`QualifiedId.encodeKey`) holds no `/`, so `<qualified id>/` is the prefix of one item's revisions
 only, and keys order by their bytes. A stored row that cannot be read (a body without its fields, a text outside the
-write envelope) is `unavailable`, never a default. PostgreSQL's derived rows (`item_links`, `item_search`,
-`item_tag_values`) have no counterpart: the search reads the documents.
+write envelope) is `unavailable`, never a default. One commit writes an item's row and its weight: a read of many
+items that finds an item without its weight, or a weight without its item, answers `unavailable` too, and passes over
+no item. PostgreSQL's derived rows (`item_links`, `item_search`, `item_tag_values`) have no counterpart: the search
+reads the documents.
 
 ### Where it differs from PostgreSQL
 
@@ -272,8 +275,12 @@ write envelope) is `unavailable`, never a default. PostgreSQL's derived rows (`i
 
 `search`, `complete` and `observedValues` are evaluated in the process, by `haystack.query.Search` (the definition the
 in-memory repository answers by, and the oracle of the contract cases), over every current item read in the unit:
-`ItemRow.all`, one statement for each 8 MiB of keys and bodies, cut by weight because a document can be 1 MiB and an
-answer is bounded. The preferences that bind a free-text atom are read in the same unit, once for each account.
+`ItemRow.all`, page by page. A page is two bounded reads, each a range of keys with a limit, so that the server reads
+on from a key and stops, whatever follows: the weights of the next items (at most 8 193 small rows), then exactly the
+items that weigh 8 MiB together at the most. A page is cut by weight because a document can be 1 MiB and an answer
+is bounded; start-up reads its batches of 32 items the same way, and no statement of the storage names a table of
+all items. The preferences that bind a free-text atom are read in the same unit, once for each account. An invalid
+query, sort, limit or cursor and an unknown value set are refused before the unit opens.
 
 Translating the query language to statements of the server was measured for one query and not built. What stands
 against a whole translation: a field comparison is exact for numbers of up to 131 072 digits (PostgreSQL's `numeric`,
@@ -282,28 +289,40 @@ a document's `fields`; a phrase is a run of words inside one segment; `linked-fr
 free-text atom follows two accounts' preferences. A statement could answer the queries without those, and narrow the
 others before the process evaluates them.
 
-Measured on this host (128 cores, a 1-minute load average of 23 to 35) on 2026-12-01, the nixpkgs server 26.10.4.207
+Measured on this host (128 cores, a 1-minute load average of 10 to 18) on 2026-12-01, the nixpkgs server 26.10.4.207
 with production's bounds and `fsync` of every part, PostgreSQL 18 of the pinned build on the same host, items of about
 940 bytes (a title, a description of 60 words, three fields of which one is a number, three tags), one version of each
 item. At the port, median of 20 in milliseconds:
 
 | Current items | Operation | PostgreSQL | ClickHouse, in the process (built) | ClickHouse, one statement (not built) |
 |---|---|---|---|---|
-| 1 000 (0.9 MB) | `tag:t7 AND status:actual` by `modified-at` | 1.1 | 49 | 17 |
-| | `word123 AND field["/estimate"] >= 40` by `title` | 40 | 55 | |
-| | `complete("tag:t")` | 1.3 | 39 | |
-| | `observedValues("tags")` | 1.8 | 39 | |
-| 20 000 (18.8 MB) | `tag:t7 AND status:actual` by `modified-at` | 7.1 | 565 | 66 |
-| | `word123 AND field["/estimate"] >= 40` by `title` | 192 | 879 | |
-| | `complete("tag:t")` | 11 | 561 | |
-| | `observedValues("tags")` | 21 | 563 | |
+| 1 000 (0.9 MB) | `tag:t7 AND status:actual` by `modified-at` | 1.1 | 44 | 17 |
+| | `word123 AND field["/estimate"] >= 40` by `title` | 36 | 57 | |
+| | `complete("tag:t")` | 1.4 | 41 | |
+| | `observedValues("tags")` | 1.7 | 41 | |
+| 20 000 (18.8 MB) | `tag:t7 AND status:actual` by `modified-at` | 5.8 | 494 | 65 |
+| | `word123 AND field["/estimate"] >= 40` by `title` | 180 | 817 | |
+| | `complete("tag:t")` | 8.9 | 496 | |
+| | `observedValues("tags")` | 15 | 493 | |
 
-So the search is linear in the corpus: about 20 ms and 27 ms more for each 1 000 items of this size, of which the
-server's part is the smaller (the one statement over the same rows took 66 ms at 20 000 items, with the documents'
+So the search is linear in the corpus: about 20 ms and 24 ms more for each 1 000 items of this size, of which the
+server's part is the smaller (the one statement over the same rows took 65 ms at 20 000 items, with the documents'
 JSON read where it is asked; typed columns would make it less). The rest is the process's: 19 MB of rows received and
 each document parsed for each search. Not built, either of which would bring a search near the statement's cost: the
 translation above for the queries it can answer, and decoded items kept between searches under their key and revision
 (an item's revision never changes, so a search would fetch keys and revisions and the documents it does not hold).
+
+**Heap.** A `search`, `complete`, `observedValues` or `allCurrent` call holds every current item, decoded, until it
+has answered. Measured as live heap (what the JVM has in use after a forced collection): the decoded items of one
+call are 2.7 MB at 1 000 items and 59 MB at 20 000, about three times the bytes of the items' rows (2 700 to 2 950
+bytes for an item of 940); while a search ran at 20 000 items, the most seen was 66 to 72 MB above the idle
+process, sampled between forced collections. On top is the page being decoded, which a sample can miss: an answer of
+at most 18 MiB as bytes, as text and as parsed lines. These calls are units that only read, and an engine with
+production's bounds runs eight of them at once and lets 64 more wait (`EngineConfig.production`, `readers`). So
+together they can hold eight times that: about 0.6 GB at 20 000 items of this size and 3 GB at 100 000, beside what
+the server needs otherwise. S2-H2 sizes the heap for the store it expects (eight calls, each four times the bytes of
+the current items), or gives the engine fewer readers at once: searches then wait for each other, 30 s at the most
+before one fails `admission-timeout`. Start-up holds a batch of 32 items and a commit one item.
 
 ### Measured through the routes
 
@@ -313,15 +332,15 @@ of a ClickHouse unit were counted on the engine's wire.
 
 | Request | PostgreSQL | ClickHouse | Statements on ClickHouse |
 |---|---|---|---|
-| `put`: an item commit with its projection (1 000 of them) | 6.6 (9.2) | 88 (101) | 10: the opening read, the recorded write, the item, the index's source, the owners' preferences, the chunks' `INSERT`, the index's job, the identity, the block, its read-back |
-| `get`: the current revision of an item | 1.5 (1.9) | 13.7 (14.5) | 2: the opening read, the item |
-| `history` of an item of one revision | 1.3 (1.4) | 15.8 (21.5) | 2: the opening read, the revisions |
-| `search`: `tag:t7 AND status:actual` by `modified-at` | 2.3 (2.8) | 60 (68) | 2: the opening read, one page of all items |
-| `search`: `word123 AND field["/estimate"] >= 40` by `title` | 15.0 (15.6) | 65 (70) | 3: and the preference of the one account the items name |
-| `complete`: `tag:t` | 2.3 (2.8) | 45 (51) | as the first search |
-| `values`: `tags` | 2.6 (3.0) | 44 (50) | as the first search |
-| `retrieve`: a lexical query of the index, 10 hits | 11.3 (13.8) | 336 (367) | 23 in two units: the query, and for each hit the source and the owners' preferences |
-| start-up: `initializeProjection` again, nothing changed, for each item | 3.5 | 23.7 | 3 for each item, and 2 for each unit of 32 |
+| `put`: an item commit with its projection (1 000 of them) | 6.6 (9.1) | 84 (97) | 10: the opening read, the recorded write, the item, the index's source, the owners' preferences, the chunks' `INSERT`, the index's job, the identity, the block, its read-back |
+| `get`: the current revision of an item | 1.5 (1.7) | 13.8 (15.1) | 2: the opening read, the item |
+| `history` of an item of one revision | 1.5 (1.7) | 15.1 (20.4) | 2: the opening read, the revisions |
+| `search`: `tag:t7 AND status:actual` by `modified-at` | 2.3 (2.9) | 64 (69) | 3: the opening read, and for the one page the weights and the items |
+| `search`: `word123 AND field["/estimate"] >= 40` by `title` | 14.6 (15.1) | 73 (76) | 4: and the preference of the one account the items name |
+| `complete`: `tag:t` | 2.2 (2.6) | 52 (57) | as the first search |
+| `values`: `tags` | 2.6 (2.8) | 48 (51) | as the first search |
+| `retrieve`: a lexical query of the index, 10 hits | 11.7 (14.1) | 333 (373) | 23 in two units: the query, and for each hit the source and the owners' preferences |
+| start-up: `initializeProjection` again, nothing changed, for each item | 3.3 | 22.9 | 3 for each item, and 3 for each unit of 32 |
 
 - A statement costs 5 to 7 ms here whatever it returns (the engine's and the adapters' READMEs measured the same), so
   a unit that only reads costs its statements. An item commit is seven reads and three statements that write or
@@ -331,13 +350,24 @@ of a ClickHouse unit were counted on the engine's wire.
   preferences, about 27 ms a hit: 21 of the 23 statements of a page of 10 hits. Asking the preferences of a set of
   owners once in a unit that only reads would leave 12; one statement for the hits of a page, fewer. Not built: it is
   the index adapter's.
+- A page of items asks the server for two ranges of keys, and the server reads on from the key in each part of the
+  table and stops when it has the rows, but in whole granules of 8 192 rows, bodies included (the table is the
+  engine's, and every read of it goes so: a point read too). Measured for a batch of 32 at the start of the store,
+  both statements together: 8.5 MB read at 2 000 items, 21 MB at 8 000, 53 MB at 32 000, 79 MB at 100 000 and 69 MB
+  at 400 000, with 72 MB of the server's memory at the most and 30 to 43 ms of its time. So a page is bounded from
+  about 100 000 items on, and below that reads what the store holds. (The one statement over a table of all items
+  that this storage first had read 124 MB at 100 000 items and 426 MB at 400 000, and took 286 MB and 1 053 MB of
+  memory there.) A point read of one item reads 8 MB at 100 000 items; in a table made for a probe with granules of
+  256 rows it read 0.1 MB at 32 000 items, and the batch 13 MB in place of 53 MB. Not changed here: the granule is
+  the engine's table setting.
 - Start-up reads the index three times for each item whose projection is unchanged (the source twice, the publication
-  once) and projects 32 items in a unit: 24 ms an item. At that rate a store of 20 000 items starts in about 8
-  minutes, where PostgreSQL's 3.5 ms make 70 s (not run at that size). An item whose projection changed costs a
-  staged `INSERT` more (17 ms in the engine's own measurement).
+  once) and projects 32 items in a unit: 23 ms an item here, and 20 to 23 ms at 2 000 and 8 000 items. At that rate
+  a store of 20 000 items starts in about 8 minutes, where PostgreSQL's 3.3 ms make 65 s (not run at that size). The
+  first start-up of a store, which projects every item, took 49 to 52 ms an item (a staged `INSERT` for each).
 
-Raw output and the probe (not part of the suites): `.local/storage-ports/evidence/haystack-clickhouse/` of the main
-checkout (`measure-native-1000-20000.txt`, `measure-probe.scala.txt`, `measure-runner.sh.txt`), outside git.
+Raw output and the probes (not part of the suites): `.local/storage-ports/evidence/haystack-clickhouse/` of the main
+checkout (`followup-measure-1000-20000.txt` and the other `followup-*` files for the numbers above; the files without
+that prefix are of the first measurement, before a page was two ranges), outside git.
 
 ### Tests
 
@@ -367,14 +397,18 @@ contract suite gets its three classes side by side.
   units opened, the blocks acknowledged: `counted`) and, once the sessions are lost, fails the statements that read a
   session's rows on their way to the server (`loseSessions`), so the routes meet the engine's own
   `store-unavailable`.
-- **`ClickHouseItemsTest`** (8 cases), what only this store has: a read of all items cut into statements by weight,
-  with an item heavier than a statement; start-up in units of 32 items; a store of an unknown layout refused; two
-  processes that migrate at once, and two that commit to one item from the same state (one takes effect, the other
-  fails `conflict-with-writer` and nothing of it exists, neither a revision, a recorded write nor a projection); an
-  item commit whose outcome is unknown (the engine's `FaultProxy`: told `outcome-unknown`, and the same request sent
-  again answers the recorded outcome); the server killed after an item's chunks were staged and before its block
-  (nothing exists, though the chunks are in their table) and after the block landed (the commit is answered as done
-  once the server is back, and all of it exists).
+- **`ClickHouseItemsTest`** (11 cases), what only this store has: a read of all items cut into pages by weight,
+  with an item heavier than a page, and its statements counted; start-up and a read of all items sending bounded
+  ranges of keys only, no statement over a table of all items; an item without its weight or a weight without its
+  item answered `unavailable`, in the middle and after the last weight; an unknown value set refused with no
+  statement sent; start-up in units of 32 items; a store of an unknown layout refused; two processes that migrate at
+  once, and two that commit to one item from the same state (one takes effect, the other fails
+  `conflict-with-writer` and nothing of it exists, neither a revision, a recorded write nor a projection); an item
+  commit whose outcome is unknown (the engine's `FaultProxy`, before a second engine whose units alone last two
+  seconds, the storage started under production's bounds: told `outcome-unknown`, and the same request sent again
+  answers the recorded outcome); the server killed after an item's chunks were staged and before its block (nothing
+  exists, though the chunks are in their table) and after the block landed (the commit is answered as done once the
+  server is back, and all of it exists).
 - **`ClickHouseWritersHttpTest`** (2 cases): the routes answer the commit a second server process refused, a server
   that is away and the first write after its restart `503 unavailable`, and the same request sent again is decided
   anew.
@@ -397,12 +431,13 @@ For slice S2-H2, which wires the storage into a server:
   native image was built or run with them (Manure and Rites ship that client in theirs).
 - **The Nix modules**: the options of the endpoint and its credential, and a ClickHouse server for the service (one
   self-hosted node, Q261) with the settings the engine's README lists.
-- **The costs above, to be accepted or removed**: the search that reads the corpus, the delivery check of a query's
-  hits, start-up's reads for each item, and (from the account adapter) a sign-in that holds the queue of the units
-  that write for one password derivation (Q266).
+- **The costs above, to be accepted or removed**: the search that reads the corpus and the heap it holds, the
+  delivery check of a query's hits, start-up's reads for each item, the granules every read of the table takes, and
+  (from the account adapter) a sign-in that holds the queue of the units that write for one password derivation
+  (Q266).
 
-Later, and not Haystack's alone: the migration of existing PostgreSQL data (S2-M: these seven kinds, the account
-adapter's rows, and the index by `initializeProjection`); collection of old versions (design 5.8), without which the
+Later, and not Haystack's alone: the migration of existing PostgreSQL data (S2-M: the rows of these kinds, an item's
+weight beside its row among them, the account adapter's rows, and the index by `initializeProjection`); collection of old versions (design 5.8), without which the
 log and the cost of every read of all items grow with each commit; a non-retryable answer for `unit-too-long` and
 `unit-too-large`; power loss.
 

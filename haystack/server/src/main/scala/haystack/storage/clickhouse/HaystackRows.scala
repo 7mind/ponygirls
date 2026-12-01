@@ -96,10 +96,12 @@ private[clickhouse] object ItemRow {
   final case class Page(items: Vector[StoredItem], more: Boolean)
   /** The current items after the key `after` (`""`: from the first) in key order: at most `rows` of them, and as many
     * as weigh `bytes` at the most (always one). Two bounded reads of the unit's state, each a range of keys with a
-    * limit, so that the server reads on from `after` and stops, whatever follows: the items' weights
-    * ([[WeightRow]], `rows + 1` small rows), and then exactly the items that fit. A document is up to 1 MiB, so a page
-    * is cut by what it weighs and not by a number of rows: an answer stays below the engine's bound whatever the
-    * items hold, and a store of small items is read in few statements. */
+    * limit: the items' weights ([[WeightRow]], `rows + 1` small rows), and then exactly the items that fit. For such
+    * a read the server reads on from `after` in each part of the table and stops when it has the rows, whatever
+    * follows (in whole granules: how much that is, the engine's table decides); no statement here names a table of
+    * all items, which the server would read to its end. A document is up to 1 MiB, so a page is cut by what it
+    * weighs and not by a number of rows: an answer stays below the engine's bound whatever the items hold, and a
+    * store of small items is read in few statements. */
   def page(view: ReadView, after: String, rows: Int, bytes: Long): Page = {
     val beyond = Option.when(after.nonEmpty)(after)
     val listed = view.range(KeyRange(HaystackKinds.Weight, "", beyond, rows + 1, reverse = false))
