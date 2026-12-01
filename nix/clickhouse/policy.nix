@@ -68,6 +68,8 @@ let
   '';
 in {
   inherit settings configuration manifest serverManifest keyManifest adminUser silentLoggers;
+  # The server unit's start limit in both adapters: the 21st start request within 60 s is refused (README, "Lifecycle").
+  startLimit = { startLimitIntervalSec = 60; startLimitBurst = 20; };
   provision = key: script "ponygirls-clickhouse-database-${key}" "${run "provision" (keyManifest key)} ${lib.escapeShellArg key}";
   provisionSystemd = key: script "ponygirls-clickhouse-database-${key}-loaded-credential"
     "${run "provision" (keyManifest key)} ${lib.escapeShellArg key} --loaded-systemd-credential";
