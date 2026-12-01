@@ -11,7 +11,15 @@ import ProblemPassages.{Decision,Part,Point}
 
 /** Staged generations (ingest-limits spec §5.2.4, §5.2.5, migration 026): no reader reaches one before its switch, its
   * job's run resumes it, the maintenance pass deletes one no run continues, and the switch's replaced search rows are
-  * retired; the down-script of 026. */
+  * retired; the down-script of 026.
+  *
+  * PostgreSQL only. What a reader sees of a staged generation and of its switch is PublicationContract's, on both stores
+  * (a stopped publication is no view and its job's next attempt switches to it; a claim that is no longer current
+  * publishes nothing; a rebuild's publication retires the earlier views). The cases here are kept whole for what they
+  * arrange or read beside that: the staged row's phase and counts, the search rows and their retirement rows, what search
+  * finds of a staged generation (the search slice's), an earlier release's rows made by SQL, the maintenance pass, a lease
+  * ended by a trigger inside the switch's transaction, a batch that waits for a row lock, stored vectors, and the
+  * down-script through psql. */
 final class StagedGenerationTest extends munit.FunSuite {
   override val munitTimeout=2.minutes
   private def database(f: (Config,Database,PostgresArchive) => Unit): Unit = {
