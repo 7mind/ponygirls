@@ -261,6 +261,13 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   54 suites, 592 cases; complete Chronicle runner 187 suites, 1,815 cases, 0 failed. Not evidence of record: the
   integrator committed a change of this document in the same worktree while the run was going (start `4966fb71`,
   end `329f67dc`; the two differ in this document only). Inner loops run on a detached worktree from now on.
+- 2026-12-01 00:05 UTC: F9 merged at `eaabe5d2` (reviewed, approved; its four advisories applied: a part is
+  *begun* only under a current claim and may complete in flight; the start and the switch need a claim the
+  owner's indexing admits; dual cases for the reuse order and for a resumption after discarded embeddings; the
+  in-memory archive records a content hash only for a first checkpoint). Its author merged the integration branch
+  (`329f67dc`) into its own and ran on that result: complete Chronicle runner 190 suites, 1,864 cases, 0 failed;
+  fast 56 suites, 616 cases. For F7's merge, from its author: `MemoryAttempt` takes the job's hint, so claims must
+  pass `j.range`; `StoreOperation` has parameterised cases, so matches on it need the three new ones.
 
 ## Owner decisions
 
