@@ -108,7 +108,7 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | S2-E | Step 2: `shared/clickhouse-runtime`, the ClickHouse storage engine of the design's section 5 (the commit protocol of 5.2, snapshot reads, a unit's own writes, staged tables, an adapter's own `SELECT` at a snapshot), no adapter and no port; an owned test server (`nix/tests/with-owned-clickhouse.py`: the nixpkgs binary, or Docker for development); check `clickhouse-runtime-jvm`, a member of `verify-all` only | `agent/clickhouse-runtime` | on `agent/storage-ports` (merged at `9829b1f7`), not on `main` |
 | G3 | Manure: its hand-written in-memory accounts replaced by the library's logic over in-memory rows (needs a public facade in the library; G1's report lists the steps) | | not started |
 | S2-P | Step 2 (Q261): the port changes of the ClickHouse design for the shared retrieval port, the shared account port and Haystack. A failure vocabulary for stores (`ponygirls.storage.StorageFailure`: `outcome-unknown`, `conflict-with-writer`, `unit-too-long`, `unit-too-large`) and what Haystack's callers and the shared worker do for each class; units of work that only read (`RetrievalStore.read` over `RetrievalReads`, `AccountStorage.read` over `AccountReads`) and their callers; the sentences of the design's section 6 restated (its 6.2 says row by row what was adopted, what differently and what is open); `EpochSeconds` bounded to 38 digits on each side of the decimal point. PostgreSQL's statements and transactions are as before (a statement trace of Haystack is identical). Record: `docs/drafts/20261130-2100-ports-for-second-store.md`. Open: Blabber's and Manure's ports, Chronicle | `agent/ports-for-second-store` | on `agent/storage-ports` (merged at `42a2c78b`), not on `main` |
-| S2-E2 | Step 2: the engine's answers (a 200 counts as the server's only with ClickHouse's own headers; the next-slot loop bounded; profile-independent framing; the four shared failure classes raised as `ponygirls.storage.StorageFailure`) | `agent/clickhouse-runtime-answers` | started 2026-11-30 23:55 UTC |
+| S2-E2 | Step 2: the engine's answers closed before any adapter is built on it (the third review's findings). An answer is the server's only if it names the statement's query id; the next slot after a used-up token is taken at the pace of a repeat and not by a closing engine; every setting by which a profile or a session of the server changed an acknowledged answer or an acknowledged block travels with the statement (the design's experiments 20 and 21, section 11 f); the four classes of S2-P's vocabulary are `ponygirls.storage.StorageFailure`s, and the module's README says what an adapter maps | `agent/clickhouse-runtime-answers` | done on its branch, 2026-12-01; not merged, no verification of record |
 | S2-R | Step 2: the retrieval index on the engine (`shared/retrieval-clickhouse`: `RetrievalUnit`, `RetrievalReads`, `RetrievalStore`; the contract suites on three stores; the worker's pacing) | `agent/retrieval-clickhouse` | started 2026-12-01 01:45 UTC |
 | S2-A | Step 2: the account storage on the engine (`shared/service-auth-clickhouse`: the ports of `shared/service-auth`; the contract suites on three stores) | `agent/accounts-clickhouse` | started 2026-12-01 01:45 UTC |
 | S2-H, S2-M | Step 2 to 4 for Haystack: its items on the engine with both adapters in one unit, the configuration that selects the store, its contract suites on ClickHouse, the native image; then the migration tool from PostgreSQL | | not started |
@@ -342,6 +342,22 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   the index projection and the account reads into one unit), and writes its failure mapping against the shared
   vocabulary; both merge `agent/storage-ports` in once S2-E2 has landed there. Both edit `build.sbt`, `flake.nix`,
   the Nix source lists and `shared/scripts/test.sh`: the second to be merged merges the integration branch first.
+- 2026-12-01: S2-E2 done on `agent/clickhouse-runtime-answers` (from `9829b1f7`): the two findings of the engine's
+  third review closed, each from a failing case (a proxy's own 200 to a commit: two headers with one `prev`; a store
+  that shows every slot empty: 194 354 blocks in 2 s and an engine that did not close; an empty slot under
+  `empty_result_for_aggregation_by_empty_set`: the read asked 85 times in 2 s). A scan of every server setting found
+  more of the second finding's kind, among them three that broke the commit itself on 26.10.4.207 (the query cache,
+  `deduplicate_insert`, block formation): the engine sends them. `filter` in a profile cannot be replaced by a request
+  and remains. Runner: 12 suites, 158 cases. Not run: `scripts/verify`, any check but the module's own.
+- 2026-12-01 02:25 UTC: S2-E2 merged (reviewed, approved). The engine now sends each statement under a fresh
+  query id and counts an answer as the server's only if `X-ClickHouse-Query-Id` names it; the next-slot loop is
+  paced and bounded; 20 settings travel with every statement so that no server profile decides an answer's shape
+  (a scan of 1,712 settings found four that broke the commit itself, among them `deduplicate_insert = 'disable'`,
+  which supersedes `insert_deduplicate` on 26.10); the four shared failure classes are `StorageFailure`. Check in
+  the sandbox: 12 suites, 158 cases. Two advisories are being applied on the same branch before the next
+  verification: the id's echo under `send_progress_in_http_headers = 1` shown by a case, and one case's
+  wall-clock comparison made exact. Still believed: an intermediary that copies the request's query id; a
+  profile's `filter`, which a request cannot replace.
 
 ## Owner decisions
 

@@ -58,9 +58,9 @@ final class TestDatabase(val server: OwnedServer) extends AutoCloseable {
     wire
   }
   def wire(): HttpWire = wire(server.uri)
-  private val system = new ClickHouseClient(wire(), "default", ServerSuite.Statements)
+  private val system = new ClickHouseClient(wire(), "default", ServerSuite.Statements, ServerSuite.queryIds)
   /** One statement in the test's database, straight to the server. */
-  val direct: ClickHouseClient = new ClickHouseClient(wire(), name, ServerSuite.Statements)
+  val direct: ClickHouseClient = new ClickHouseClient(wire(), name, ServerSuite.Statements, ServerSuite.queryIds)
 
   ServerSuite.done(system.execute(Statement(s"CREATE DATABASE $name", Nil, Nil, Payload.Alone)))
 
@@ -84,6 +84,8 @@ object ServerSuite {
   val TestBound: FiniteDuration = 25.seconds
   val AnswerBytes: Long = 64L * 1024 * 1024
   val Statements: StatementLimits = StatementLimits(20, 25.seconds)
+  /** A query id of its own for every statement of a suite's client, as the engine's client has. */
+  val queryIds: () => String = () => UUID.randomUUID().toString
   def done(answer: Answer[Record]): Vector[Record] = answer match {
     case Answer.Done(rows) => rows
     case other => throw new AssertionError(s"the statement did not run: $other")

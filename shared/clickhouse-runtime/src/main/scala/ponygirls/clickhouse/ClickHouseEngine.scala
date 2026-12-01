@@ -54,8 +54,8 @@ object EngineConfig {
   *    bound, or after a lease the unit relied on ended (I7).
   *
   * What it does not: nothing waits between processes; a unit can fail although its `work` succeeded
-  * ([[ClickHouseFailure.Kind]] says what holds after each failure); after `outcome-unknown` the caller does not learn
-  * the outcome from this call.
+  * ([[ClickHouseFailure]] says with what, and what holds after each failure); after `outcome-unknown` the caller does
+  * not learn the outcome from this call.
   */
 final class ClickHouseEngine private (client: ClickHouseClient, config: EngineConfig, queue: WriteQueue, writer: Writer, reader: Reader,
   stager: Staging, readers: Admission) {
@@ -64,10 +64,13 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * before it is resolved; it must not block on anything but this view and must end.
     *
     * Succeeds with the result of `work` once the unit's block is committed and read back, or at once when `work` wrote
-    * nothing (no slot is taken). Fails with what `work` threw (nothing is committed), with a [[ClickHouseFailure]], or
-    * with the queue's `RuntimeFailure` (`admission-full`, `admission-timeout`, `runtime-closed`: the unit did not
-    * start). Once the unit's block was sent, the only failures are those of [[ClickHouseFailure.Kind]] that say what
-    * became of it, `outcome-unknown` among them: nothing else that goes wrong then reaches the caller as anything else.
+    * nothing (no slot is taken). Fails with what `work` threw (nothing is committed); with a failure of the store, which
+    * is a `ponygirls.storage.StorageFailure` of one of the four classes every storage port names (`outcome-unknown`,
+    * `conflict-with-writer`, `unit-too-long`, `unit-too-large`) or the engine's own [[ClickHouseFailure]]
+    * (`lease-ended`, `store-unavailable`, `store-fault`); or with the queue's `RuntimeFailure` (`admission-full`,
+    * `admission-timeout`, `runtime-closed`: the unit did not start). Once the unit's block was sent, the only failures
+    * are those that say what became of it: the storage failures, `outcome-unknown` among them, `lease-ended` and
+    * `store-unavailable`. Nothing else that goes wrong then reaches the caller as anything else.
     * A caller that is cancelled while its unit waits withdraws it, and so does one cancelled while the unit arrived: a
     * withdrawn unit leaves the queue and never runs. Once the unit runs, it runs to its end.
     */
@@ -93,8 +96,9 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
   private[clickhouse] def waiting: Int = queue.waiting
 
   /** A unit of work that only reads: it does not wait for writing units and holds none back. `work` sees one state
-    * (see [[ReadView]]). Fails with what `work` threw, with a [[ClickHouseFailure]], or with the readers' admission
-    * failure. */
+    * (see [[ReadView]]). Fails with what `work` threw, with the storage failure `unit-too-long` (a read after the
+    * snapshot's deadline), with a [[ClickHouseFailure]] (`store-unavailable`, `store-fault`), or with the readers'
+    * admission failure. */
   def read[A](work: ReadView => A): IO[A] = readers.run(IO.blocking(reader.run(work)))
 
   /** Staging outside a unit of work and outside the writers' queue (design 5.7). */
@@ -129,8 +133,8 @@ object ClickHouseEngine {
     readers <- Admission.resource(config.readers)
     queue <- Resource.make(IO(new WriteQueue(config.writers.maxQueued)))(queue => IO.blocking(queue.close()))
   } yield {
-    val client = new ClickHouseClient(wire, config.endpoint.database, config.statements)
     val ids = () => java.util.UUID.randomUUID().toString
+    val client = new ClickHouseClient(wire, config.endpoint.database, config.statements, ids)
     val fault = new FaultLatch
     val staging = new Staging(client, ids)
     val writer = new Writer(client, config.statements, config.units, pace, ids, staging, fault, () => queue.closing)
