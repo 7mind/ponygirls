@@ -17,6 +17,17 @@ until step 3.
 
 ## State and how to resume (2026-12-01 06:30 UTC)
 
+- **Update 2026-12-01 10:00 UTC (read this first).** Q263 is answered (option 1): its prepared branch
+  `agent/chronicle-claim-order-memory-q263` is merged at `ce9325ec` (two files: `normalized` in
+  `AnnotationContinuationTest` leaves out the number after `waitingSeconds=`, and the suite joined
+  `chronicle/scripts/fast-suites.txt`); **not yet verified on the merged tree**, the landing run's
+  `scripts/verify all` covers it. Q264 is answered (option 1): first correct the harness so that it hands a
+  service only a port on which no process listens on any address (the scan its interlock already uses), with a
+  self-check case for a foreign `[::1]` listener, reviewed as its own small change; then **one complete landing
+  run** (verify all, POOL, indexing recovery) on the integration tree. The correction was started as a gated
+  slice on branch `agent/restart-acceptance-ports` (a harness-managed worktree); when it is approved: merge it
+  `--no-ff`, add a Log line, then land with `land-storage-ports-2.sh` on a clean detached worktree of the head.
+  Still open: Q265 and Q266. The session that wrote this ran out of context here.
 - `main` is at `8c4b711b`: fully verified (`scripts/verify all`, restart acceptance POOL, native indexing
   recovery). It holds step 1 for the shared libraries, Haystack, Manure and Blabber (slices A, B, D, E, E2, G1),
   for Chronicle the slices C, F0, F1, F3a and F3b, the corrections H1 and H2, and the ClickHouse design.
