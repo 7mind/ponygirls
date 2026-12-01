@@ -20,7 +20,7 @@ final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
   * database. `clock` is the store's clock: leases and holds are judged by it alone, as PostgreSQL judges them by the
   * database's. It stands as the first start of `config` with `catalog` left it: the users `config` declares, each with
   * the catalog's preferred profile as its target, and the catalog's profiles registered. */
-final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java.time.Clock) extends SessionArchive with OwnerReindex with MemorySessionReads with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
+final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java.time.Clock) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
   def retireGeneration(id: UUID): Unit = synchronized { retired+=id; () }
   // The epochs (AccessEpochs): advanced by hand at every write that PostgreSQL's triggers advance them at (migrations
   // 009, 014, 020, 032), by one for each row those count.
@@ -40,8 +40,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     DummyMessageContext.read(id,selected,revisions((id,selected.revision)).messages,anchor,beforeBytes,afterBytes,bounded)
   }
   /** What a read of a session's content charges first: the session's current view, a derived value (JsonUtf8Size). */
-  private def viewBytes(reader: String,id: UUID): Long = {
-    val current=head(reader,id)
+  private def viewBytes(reader: String,id: UUID): Long = viewBytes(head(reader,id))
+  private def viewBytes(current: Head): Long = {
     val generation=indexedView(current).flatMap(_._1.generationId)
     JsonUtf8Size(io.circe.Json.obj("revision"->io.circe.Json.fromInt(current.revision),"published"->generation.map(id => io.circe.Json.fromString(id.toString)).getOrElse(io.circe.Json.Null),"indexed"->indexedRevision(current).map(io.circe.Json.fromInt).getOrElse(io.circe.Json.Null)))
   }
@@ -406,7 +406,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     val staged=publications.purged(id,gone)
     purgedContent(id)=purgedContent.getOrElse(id,0)+staged.epochs
     val stored=generations.filter(_._2.sessionId==id).keys.toList
-    stored.foreach { generation => generations.remove(generation); retired-=generation; retirementQueue-=generation }
+    stored.foreach { generation => generations.remove(generation); retired-=generation; retirementQueue-=generation; publications.dropped(generation) }
     secured(stored.size+staged.generations)
     jobs--=gone; waiting--=gone; annotationEpochs--=gone; failedStages--=gone
     acceptedWork.filterInPlace((slot,_) => !gone(slot._1)); annotationAttempts.filterInPlace((slot,_) => !gone(slot._1))
@@ -414,6 +414,37 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     val deleted=revisions.keys.filter(_._1==id).toList
     deleted.foreach { key => revisions.remove(key); revisionIdentities.remove(key) }
     secured(deleted.size)
+  }
+  // What the indexes (MemorySearch) take of this archive's state: each head as the session reads answer of it (the
+  // owner's indexing choice, the published view and what a read through it is refused, the session's view as a read
+  // charges it, a job as a status read shows it), read once for one read of an index.
+  protected def searchConfig: Config = config
+  protected def searchCatalog: IndexProfileCatalog = catalog
+  protected def reading(reader: String): MemoryReading = {
+    val heads=sources.values.filter(readable(_,reader)).toList.map { h =>
+      val selected=target(h.owner)
+      val stored=revisions.iterator.collect { case ((session,revision),request) if session==h.id => revision -> request }.toMap
+      val publication=for { (view,_,profile) <- indexedView(h); generation <- view.generationId; kept <- generations.get(generation); request <- stored.get(view.revision) }
+        yield MemoryPublished(view,profile,retired(generation),kept.format.contains(PassageFormat.ContextAwareProblems),refusal(selectView(reader,h.id,Some(view))),request,
+          kept.chunks.filter(indexed => publications.searchable(indexed.chunk.id)).toVector,publications.generatedTags(generation))
+      val job=jobs.values.find(j => j.claim.sessionId==h.id && j.claim.revision==h.revision && j.claim.profile==selected.profile).map(shown)
+      MemoryHead(h.id,h.owner,h.revision,h.request,stored,eligibility(h.owner)._1,selected.profile,publication,job,viewBytes(h))
+    }
+    val known=enabled(reader)
+    MemoryReading(known,if(known) target(reader).profile else "",known && eligibility(reader)._1,heads)
+  }
+  /** What `read` is refused, if it is. */
+  private def refusal(read: => Any): Option[DomainError] = try { read; None } catch { case refused: DomainError => Some(refused) }
+  /** TestPublications.stored in memory (ContractStore.storePublication): `chunks` as the claim's current-format
+    * publication, without the publication's validation and without a lineage, the claim's job Complete. */
+  def storePublication(c: Claim,chunks: List[IndexedChunk]): Unit = synchronized {
+    Check(jobs.get(c.jobId).exists(j => j.state==JobState.Running && j.claim.runId==c.runId),"test","stored publication fixture job missing")
+    val h=sources.values.find(_.id==c.sessionId).getOrElse(throw DomainError("test","stored publication fixture source missing"))
+    val generation=UUID.randomUUID(); val view=ContentView(c.revision,Some(generation))
+    publications.planted(generation,generations.collect { case (id,value) if value.sessionId==c.sessionId => id }.toSet,chunks)
+    h.indexed=Some(c.revision); published(h.id)=(view,c.snapshot,c.profile)
+    generations(generation)=Publication(c.sessionId,view,Some(PassageFormat.ContextAwareProblems),chunks,None)
+    val j=jobs(c.jobId); j.state=JobState.Complete; j.error=None; j.until=None; failedStages.remove(c.jobId); ()
   }
   val knownProfiles: Set[String] = catalog.knownProfiles
   private def target(owner: String): OwnerTarget = targets.getOrElseUpdate(owner,OwnerTarget(catalog.preferred.profile,0))
@@ -526,14 +557,30 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   /** Staged in memory part by part and switched (MemoryPublications.publish): resumable by the job's run, a root or
     * the next version of the parent's lineage. */
   def publishProblems(c: Claim,rows: ProblemRows): Boolean = synchronized(valid(c) && publications.publish(c,rows,attemptOf(c)))
-  /** What the switches left for retirement (`ch_generation_retirements`): the generation a root's switch replaced and
-    * the generations an explicit rebuild's publication retired. The in-memory archive keeps no search entries, and
-    * drops the rows of a retired generation at its switch, so a retirement removes its queue entry and nothing else;
-    * an incremental version's superseded pieces are not queued (they had only search entries to lose). */
+  /** What the switches left for retirement. Queued (`ch_generation_retirements`): the generation a root's switch
+    * replaced, and the generations an explicit rebuild's publication retired (their rows, search entries and own tags
+    * went at that switch). Not queued: the search entries that a switch left without a published generation to hold
+    * them (the replaced generation's and its lineage's after a root's switch, the parent's superseded pieces after an
+    * incremental version's); a source's retirement finds them by what its published generation holds. */
   private val retirementQueue=mutable.LinkedHashSet.empty[UUID]
-  def pendingRetirements: Int = synchronized(retirementQueue.size)
-  /** The retirements of the claim's source, completed (PostgresArchive.retire). */
-  def retire(c: Claim): Unit = synchronized { retirementQueue.filterInPlace(generation => !generations.get(generation).exists(_.sessionId==c.sessionId)); () }
+  /** The source's generations, and the pieces its published generation holds: what its retirement reads. */
+  private def held(session: UUID): (Set[UUID],Set[UUID]) =
+    (generations.collect { case (id,value) if value.sessionId==session => id }.toSet,
+      published.get(session).flatMap(_._1.generationId).flatMap(generations.get).fold(Set.empty[UUID])(_.chunks.map(_.chunk.id).toSet))
+  /** What is left for retirement (ContractStore.retirements): the queued generations and the search entries a
+    * retirement would remove. */
+  def pendingRetirements: Int = synchronized(retirementQueue.size+sources.values.iterator.map { h => val (origins,kept)=held(h.id); publications.retiring(origins,kept) }.sum)
+  /** A source's retirements, completed (PostgresArchive.retire): its generations leave the queue, the search entries of
+    * its generations that its published generation does not hold are removed, and the tag counts of the lineages that
+    * the queued generations were versions of and the published one is not. */
+  private def retireSource(session: UUID): Unit = {
+    val (origins,kept)=held(session)
+    val queued=retirementQueue.filter(origins).toSet
+    retirementQueue--=queued
+    publications.retire(origins,kept,queued,published.get(session).flatMap(_._1.generationId))
+  }
+  def retire(c: Claim): Unit = synchronized(retireSource(c.sessionId))
+  def searchRows: SearchRows = synchronized(publications.searchRows)
   def publicationParent(c: Claim): Option[PublicationParent] = synchronized(publications.parent(c))
   /** What the publications read and change of this archive (MemoryPublications.Archive). */
   private val publications=new MemoryPublications(config,new MemoryPublications.Archive {
@@ -575,7 +622,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         if(retirements.nonEmpty) {
           retirements.foreach(_.retirement+=c.sessionId)
           generations.iterator.filter { (id,value) => value.sessionId==c.sessionId && id!=generation && !retired(id) }.toList.foreach { (id,value) =>
-            retired+=id; generations(id)=value.copy(chunks=Nil,problems=None); retirementQueue+=id
+            retired+=id; generations(id)=value.copy(chunks=Nil,problems=None); publications.dropped(id); retirementQueue+=id
           }
         }
         val j=jobs(c.jobId); j.state=JobState.Complete; j.error=None; j.until=None; failedStages.remove(c.jobId); true
@@ -603,9 +650,11 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   protected def selectedView(reader: String,id: UUID,selector: Option[ContentView]): ContentView = selectView(reader,id,selector)
   protected def revisionOf(id: UUID,revision: Int): IngestRequest = revisions((id,revision))
   protected def chunksOf(generation: UUID): List[Chunk] = generations(generation).chunks.map(_.chunk)
-  protected def visibleJobs(reader: String): List[JobInfo] = jobs.values.filter(j => sources.values.exists(h => h.id==j.claim.sessionId && readable(h,reader))).toList.map { j =>
+  protected def visibleJobs(reader: String): List[JobInfo] = jobs.values.filter(j => sources.values.exists(h => h.id==j.claim.sessionId && readable(h,reader))).toList.map(shown)
+  /** A job as a read shows it: as it is kept, but a Running attempt that its owner's indexing no longer admits as its
+    * parking would leave it (IndexedJobRead.effective). */
+  private def shown(j: Job): JobInfo = {
     val stage=failedStages.get(j.claim.jobId).flatMap(stage => IndexingFailureStage.parse(stage.toString))
-    // A Running attempt that its owner's indexing no longer admits is shown as its parking would leave it (IndexedJobRead.effective).
     if(j.state==JobState.Running && !admitted(j.claim)) JobInfo(j.claim.jobId,j.claim.sessionId,j.claim.revision,JobState.Queued,math.max(j.attempts-1,0),j.error,0,None,stage)
     else JobInfo(j.claim.jobId,j.claim.sessionId,j.claim.revision,j.state,j.attempts,j.error,j.completed,j.total,stage)
   }
@@ -709,7 +758,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   def tune: cats.effect.IO[Unit] = step(())
   def sweepStaged: cats.effect.IO[Unit] = step(publications.sweep())
   /** Every source's retirements, completed (StorageMaintenance.retire). */
-  def retire: cats.effect.IO[Unit] = step(retirementQueue.clear())
+  def retire: cats.effect.IO[Unit] = step(sources.values.foreach(h => retireSource(h.id)))
 
   // ArchiveLifecycle. The first phase of PostgresLifecycle.start, statement for statement where a port can tell; the
   // later phases are PostgreSQL's own. Not kept here until the accounts are (slice F5): credentials' sessions, tokens,

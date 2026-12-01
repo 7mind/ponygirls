@@ -46,6 +46,16 @@ object ArchiveProjection {
     }
   }
   private def utf8Bytes(point: Int): Int = if(point <= 0x7f) 1 else if(point <= 0x7ff) 2 else if(point <= 0xffff) 3 else 4
+  /** Whether a projected field holds the text operand of an archive expression: the fold of the operand occurs, code
+    * point by code point, in one stored fragment of the field. So every occurrence of at most `overlapScalars` code
+    * points is found, and a longer one where one fragment holds it whole (a fragment has at most `fragmentBytes` bytes).
+    * Nothing in the operand is a wildcard. The port's rule of the archive's lexical membership (ArchiveIndex), which
+    * PostgreSQL computes as `fragment LIKE lower(pattern COLLATE pg_unicode_fast)` over the stored fragments. */
+  def holds(field: String,operand: String): Boolean = { val sought=TextFold.fold(operand); fragments(TextFold.fold(field)).exists(_.contains(sought)) }
+  /** Whether a head holds the operand: one of its projected fields does, a metadata value (`metadataValues`) or a
+    * message's text. */
+  def holds(metadata: Metadata,source: SourceIdentity,messages: Iterator[Message],operand: String): Boolean =
+    metadataValues(metadata,source).exists(holds(_,operand)) || messages.exists(message => holds(message.text,operand))
   def parsedTime(value: Option[String]): Option[Instant] = value.flatMap(s => Try(Instant.parse(s)).toOption)
   def latest(metadata: Metadata,messages: Iterator[Message]): Option[Instant] = {
     val times = messages.flatMap(m => parsedTime(m.timestamp))

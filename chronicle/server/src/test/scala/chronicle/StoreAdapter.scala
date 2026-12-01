@@ -20,6 +20,15 @@ final case class PartialRecord(window: Int,covered: Int,continuations: Int,stops
   * on the store's clock the end of its lease while it is Running and of its hold while it is Queued (None: neither). */
 final case class JobRecord(state: JobState,attempts: Int,error: Option[String],stage: Option[IndexingStage],consecutive: Int,until: Option[Instant])
 
+/** What a store keeps to answer searches from, counted in rows of its own: `entries`, the search entries of pieces, one
+  * for each piece that the last phase of a publication (or ContractStore.storePublication) made searchable and that no
+  * retirement, sweep or purge has removed since, whatever generation wrote it (a published one, a replaced one until
+  * its retirement, a staged one); `tags`, the generated tags it reads for a published generation, one for each distinct
+  * tag of a lineage and of a generation without a lineage. PostgreSQL also counts in `tags` the tags of a root that is
+  * still staged, and keeps both of a generation that an explicit rebuild's publication retired until its retirement
+  * has run: a case compares the counts when nothing is staged and no retirement is left. */
+final case class SearchRows(entries: Int,tags: Int)
+
 /** An operation of the archive's ports that a case can make its store fail. */
 enum StoreOperation {
   /** `claim` and `claimInLane`. */
@@ -91,6 +100,14 @@ trait ContractStore extends QueueHooks with ActivityHooks {
   def opened(): SessionArchive
   def reindex: OwnerReindex
   def collectors: CollectorProgressStore
+  /** Search over what the store has published, and the archive of its heads: PostgreSQL's adapters on the store's
+    * database; in memory the archive itself, which answers every port from one state. */
+  def search: SearchIndex
+  def archiveIndex: ArchiveIndex
+  /** Stores `chunks` as the claim's current-format publication and completes its job, without the publication's
+    * validation (no passages, spans or context; a generation without a lineage): the payloads a read boundary must
+    * bear and no publication writes, an empty or an oversized tag among them. */
+  def storePublication(claim: Claim,chunks: List[IndexedChunk]): Unit
   /** The store's epochs, maintenance and lifecycle (slice F4): each of the store the archive is on. */
   def epochs: AccessEpochs
   def maintenance: StorageMaintenance
@@ -102,6 +119,8 @@ trait ContractStore extends QueueHooks with ActivityHooks {
   def leftBehind(source: UUID): Int
   /** What the switches left for retirement and nothing has removed yet, in entries of the store's own (0: nothing). */
   def retirements: Int
+  /** What the store keeps to answer searches from, of every source and generation. */
+  def searchRows: SearchRows
   /** An owner rebuild: its plan, confirmed. */
   def rebuild(owner: String): OwnerReindexOutcome = { val plan=reindex.preview(owner); reindex(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true) }
 
@@ -202,12 +221,16 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def opened(): SessionArchive = value
   def reindex: OwnerReindex = value
   val collectors: CollectorProgressStore = new DummyCollectorProgressStore
+  def search: SearchIndex = value
+  def archiveIndex: ArchiveIndex = value
+  def storePublication(claim: Claim,chunks: List[IndexedChunk]): Unit = value.storePublication(claim,chunks)
   def epochs: AccessEpochs = value
   def maintenance: StorageMaintenance = value
   def lifecycle: ArchiveLifecycle = value
   def declaration(declared: Config): ArchiveDeclaration = ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared))
   def leftBehind(source: UUID): Int = value.leftBehind(source)
   def retirements: Int = value.pendingRetirements
+  def searchRows: SearchRows = value.searchRows
   def activity(view: ActivityClaimOrderView,observed: Clock): ActivityIndex = new MemoryActivity(value,collectors,catalog,view,observed)
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => new MemoryActivity(value,collectors,executed,view,observed))
   def share(owner: String,reader: String): Unit = value.share(owner,reader)

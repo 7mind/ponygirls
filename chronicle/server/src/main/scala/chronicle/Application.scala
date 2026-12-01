@@ -93,7 +93,7 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
   }
   private def archivePlan(reader: String,q: ArchiveQuery): IO[(ParsedArchiveExpression,List[ArchiveVector])] = IO.defer {
     val parsed=ArchiveExpression.parse(q.expression)
-    ArchivePaging.page(q.limit); ArchivePaging.decode(q,reader,ArchiveExpression.relevanceOrdered(q,parsed))
+    ArchivePaging.page(q.limit); ArchivePaging.decode(q,reader,ArchiveExpression.relevanceOrdered(q,parsed),archiveIndex.ranking)
     val vectors=if(parsed.mode==SearchMode.Lexical || parsed.textOperands.isEmpty) IO.pure(List.empty[ArchiveVector])
       else parsed.textOperands.traverse(text => embedder.query(reader,text).map(values => ArchiveVector(text,values))).handleErrorWith(_ => IO.raiseError(DomainError("unavailable","query embedding unavailable")))
     vectors.map(values => (parsed,values))

@@ -1,0 +1,575 @@
+package chronicle
+
+import chronicle.api.*
+import io.circe.Json
+import java.nio.charset.StandardCharsets.UTF_8
+import java.time.{Clock,ZoneOffset}
+import java.util.{Base64,UUID}
+import scala.collection.mutable.ListBuffer
+
+/** What the [[ArchiveIndex]] port fixes, on both stores (slice F8 of the storage ports): the universe and its
+  * authorization, the fields and text operands of an expression, the count and its scope, the column orders and their
+  * cursors, the evidence of a source search and its budget, one state, and the owners' indexing choices.
+  *
+  * No case asserts what a backend defines (owner decision Q254): the order of two rows of a relevance-ordered page that a
+  * text operand selected, or a score. Of such a page a case asserts what holds under any ranking: its rows, its count and
+  * its evidence are the column-ordered page's, its pages repeat and skip nothing, and its cursor names the rule and is
+  * refused by any other. PostgreSQL's ranking is held by ArchiveRelevanceTest, the in-memory one by MemorySearchRulesTest.
+  *
+  * Whole from the PostgreSQL-only suites, their SQL arrangement replaced by the store's hooks: from ArchiveIndexTest the
+  * cases named "BG GoodCommunication ..."; from ArchiveSearchTest the seven after them (the last, of the Historian
+  * capsules, reads the store's Activity index beside the archive: ContractStore.activity); from
+  * ArchivePublishedFormatTest the two named "Blackbox GoodCommunication ...". Each of those suites says of the cases
+  * it keeps why PostgreSQL alone has them. The last cases state the port's guarantees. */
+abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuite {
+  private def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
+  private val east=List(1.0,0.0,0.0)
+  private def snapshot(texts: List[String]): IngestRequest = {
+    val original=Fixtures.snapshot()
+    val messages=texts.zipWithIndex.map { case (text,index) => Message(s"m$index",None,"user",text,None,index) }
+    val raw=messages.map(message => Json.obj("id"->Json.fromString(message.id),"text"->Json.fromString(message.text)).noSpaces).mkString("","\n","\n")
+    original.copy(metadata=original.metadata.copy(title="archive row",tags=Nil),messages=messages,files=List(RawFile("source.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
+  }
+  private def query(expression: String,sort: ArchiveSort,direction: SortDirection,cursor: Option[String],limit: Int): ArchiveQuery = ArchiveQuery(expression,sort,direction,cursor,limit,false)
+  private def vectors(parsed: ParsedArchiveExpression): List[ArchiveVector] = if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(text => ArchiveVector(text,if(text=="west") List(0.0,1.0,0.0) else east))
+  private def browse(s: ContractStore,reader: String,q: ArchiveQuery): ArchiveResult = { val parsed=ArchiveExpression.parse(q.expression); s.archiveIndex.browse(reader,q,parsed,vectors(parsed)) }
+  private def cards(s: ContractStore,reader: String,q: ArchiveQuery,budget: ReadBudget=ReadBudget.unrestricted): ArchiveSearchResult = { val parsed=ArchiveExpression.parse(q.expression); s.archiveIndex.sourceSearch(reader,q,parsed,vectors(parsed),budget) }
+  /** Every page of a query from its first, for reader a. */
+  private def paged(s: ContractStore,q: ArchiveQuery): List[ArchiveRow] = {
+    var cursor=Option.empty[String]; val values=List.newBuilder[ArchiveRow]; var more=true
+    while(more) { val page=browse(s,"a",q.copy(cursor=cursor)); values++=page.rows; cursor=page.nextCursor; more=cursor.nonEmpty }
+    values.result()
+  }
+  private def all(s: ContractStore,expression: String,sort: ArchiveSort,direction: SortDirection,limit: Int): List[ArchiveRow] = paged(s,query(expression,sort,direction,None,limit))
+  private def claim(s: ContractStore,owner: String): Claim = s.archive.claim(Set(s.config.profile),ClaimScope.Owner(owner),300).get
+  /** ArchiveSearchTest's source and publication: one piece a fragment, every vector east unless given. */
+  private def source(texts: List[String]): IngestRequest = {
+    val base=Fixtures.snapshot()
+    base.copy(messages=texts.zipWithIndex.map { (text,index) => Message(s"m$index",None,"user",text,Some("2026-01-01T00:00:00Z"),index) },metadata=base.metadata.copy(title="metadata-only-token",model=Some("model")))
+  }
+  private def card(expression: String): ArchiveQuery = ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true)
+  private def publish(s: ContractStore,owner: String,request: IngestRequest,vector: Int => List[Double]=_ => east,generated: List[String]=Nil): UUID = {
+    val out=s.archive.ingest(owner,request); val taken=claim(s,owner)
+    assertEquals(taken.sessionId,out.sessionId)
+    assert(s.archive.publish(taken,Fragments.split(request.messages).zipWithIndex.map((chunk,index) => IndexedChunk(chunk.copy(sessionId=out.sessionId,tags=generated),vector(index)))))
+    out.sessionId
+  }
+  private def cursorJson(value: String): Json = Wire.parse(new String(Base64.getUrlDecoder.decode(value),UTF_8))
+  private def encoded(json: Json): String = Base64.getUrlEncoder.withoutPadding.encodeToString(json.noSpaces.getBytes(UTF_8))
+  private def changeCursor(cursor: String)(f: Json => Json): String = encoded(f(cursorJson(cursor)))
+
+  test("BG GoodCommunication specified: all raw HEAD rows browse by actual message time without publication/profile availability") { withStore { s =>
+    val first=snapshot(List("older conversation")); val older=first.copy(messages=first.messages.map(_.copy(timestamp=Some("2026-01-01T00:00:00Z"))),metadata=first.metadata.copy(endedAt=Some("2026-10-26T00:00:00Z")))
+    val newer=snapshot(List("newer conversation")).copy(messages=List(Message("m0",None,"user","newer conversation",Some("2026-02-01T00:00:00Z"),0)))
+    val newest=s.archive.ingest("a",newer); val oldest=s.archive.ingest("a",older)
+    val page=browse(s,"a",query("",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100))
+    assertEquals(page.total,2L); assertEquals(page.rows.map(_.head.id),List(newest.sessionId,oldest.sessionId))
+    assertEquals(page.rows.map(_.publishedView),List(None,None)); assert(page.rows.forall(_.head.view.generationId.isEmpty))
+    assertEquals(page.textScope,ArchiveTextScope.ExactLexical); assertEquals(page.annChunkLimitPerOperand,None)
+    assertEquals(page.rows.last.lastTimestamp,Some("2026-01-01T00:00:00Z"))
+  }}
+  test("BG GoodCommunication specified: exact literals preserve phrase/message boundaries, long words, wildcard characters and Unicode overlap") { withStore { s =>
+    val request=snapshot(List("alpha","beta","x"*4090+"Needle Boundary"+"z"*5000,"j"*20000+"longwordneedle"+"j"*1000,"literal %_\\.*","x"*3500+"K"*512+"z"*4000))
+    val out=s.archive.ingest("a",request)
+    def matches(expression: String): Long = browse(s,"a",query("mode:lexical "+expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,100)).total
+    assertEquals(matches("alpha AND beta"),1L)
+    assertEquals(matches("\"alpha beta\""),0L)
+    assertEquals(matches("\"needle boundary\""),1L)
+    assertEquals(matches("longwordneedle"),1L)
+    assertEquals(matches(Json.fromString("%_\\.*").noSpaces),1L)
+    assertEquals(matches(Json.fromString("k"*512).noSpaces),1L)
+    val literal=matches("%_")
+    assertEquals(literal,1L)
+    assertEquals(browse(s,"b",query("mode:lexical (alpha OR NOT alpha)",ArchiveSort.Title,SortDirection.Asc,None,100)).total,0L)
+    assertEquals(s.archive.locateMessage("a",out.sessionId,ContentView(1,None),"m5").position,5)
+  }}
+  test("BG GoodCommunication specified: full Boolean metadata predicates and user filters never broaden live ACL") { withStore { s =>
+    val first=snapshot(List("needlealpha")).copy(metadata=snapshot(List("unused")).metadata.copy(project=Some("ProjectA"),gitBranch=Some("Main"),model=Some("ModelA"),tags=List("work")))
+    val visible=s.archive.ingest("a",first)
+    s.archive.ingest("b",snapshot(List("needlebeta")))
+    def count(expression: String): Long = browse(s,"a",query(expression,ArchiveSort.Title,SortDirection.Asc,None,100)).total
+    assertEquals(count("mode:lexical (user:b OR user:a) project:projecta branch:main model:modela tag:WORK"),1L)
+    assertEquals(count("mode:lexical (user:b OR needlebeta)"),0L)
+    assertEquals(count("mode:lexical NOT (project:other AND needlealpha)"),1L)
+    assertEquals(count("mode:lexical NOT project:ProjectA"),0L)
+    assertEquals(count("mode:lexical (needlealpha OR NOT needlealpha)"),1L)
+    assertEquals(count("mode:lexical needlealpha AND NOT needlealpha"),0L)
+    s.share("b","a")
+    assertEquals(count("mode:lexical (user:b OR needlealpha)"),2L)
+    s.disable("b")
+    assertEquals(count("mode:lexical (user:b OR needlealpha)"),1L)
+    assertEquals(browse(s,"a",query("user:a",ArchiveSort.Title,SortDirection.Asc,None,100)).rows.head.head.id,visible.sessionId)
+  }}
+  test("BG GoodCommunication specified: agent predicates partition visible HEADs by identity, including absent subagent IDs") { withStore { s =>
+    def ingest(owner: String,subagent: Option[String],title: String,format: SourceFormat) = {
+      val base=snapshot(List("agent needle"))
+      val raw=Json.obj("parentSession"->Json.fromString("parent"),"title"->Json.fromString(title)).noSpaces+"\n"
+      s.archive.ingest(owner,base.copy(source=base.source.copy(format=format,subagentId=subagent),metadata=base.metadata.copy(title=title),files=List(RawFile("source.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw)))
+    }
+    val missing=ingest("a",None,"subagent worker",SourceFormat.Claude)
+    val main=ingest("a",None,"subagent helper",SourceFormat.Pi)
+    val child=ingest("a",Some("child"),"main session",SourceFormat.Codex)
+    ingest("b",Some("private-child"),"main private",SourceFormat.Pi)
+    def ids(expression: String): Set[UUID] = all(s,expression,ArchiveSort.Title,SortDirection.Asc,1).map(_.head.id).toSet
+    assertEquals(ids("agent:MAIN"),Set(missing.sessionId,main.sessionId))
+    assertEquals(ids("agent:subagent"),Set(child.sessionId))
+    assertEquals(ids("NOT agent:main"),ids("agent:subagent"))
+    assertEquals(ids("NOT agent:subagent"),ids("agent:main"))
+    assertEquals(ids("agent:main AND agent:subagent"),Set.empty[UUID])
+    assertEquals(ids("agent:main OR agent:subagent"),Set(missing.sessionId,main.sessionId,child.sessionId))
+    assertEquals(ids("mode:lexical agent:subagent needle"),Set(child.sessionId))
+    assertEquals(ids("agent:main format:claude"),Set(missing.sessionId))
+  }}
+  test("BG GoodCommunication specified: recorded yolo profiles match exact authorized root claims without relabeling archives") { withStore { s =>
+    def ingest(owner: String,root: String) = {
+      val base=snapshot(List("profile needle"))
+      s.archive.ingest(owner,base.copy(source=base.source.copy(discoveryRootId=root),metadata=base.metadata.copy(title="yolo:Foo",tags=List("yolo-profile:Foo"))))
+    }
+    val upper=ingest("a","yolo:Foo"); val lower=ingest("a","yolo:foo"); val native=ingest("a","native")
+    ingest("b","yolo:Foo")
+    def ids(expression: String): Set[UUID] = all(s,expression,ArchiveSort.Title,SortDirection.Asc,1).map(_.head.id).toSet
+    assertEquals(ids("yolo-profile:Foo"),Set(upper.sessionId))
+    assertEquals(ids("yolo-profile:foo"),Set(lower.sessionId))
+    assertEquals(ids("yolo-profile:FOO"),Set.empty[UUID])
+    assertEquals(ids("NOT (yolo-profile:Foo OR yolo-profile:foo)"),Set(native.sessionId))
+    assertEquals(ids("mode:lexical yolo-profile:Foo needle"),Set(upper.sessionId))
+    assertEquals(ids("user:b yolo-profile:Foo"),Set.empty[UUID])
+  }}
+  test("BG GoodCommunication specified: every global header sort pages with stable UUID ties and nulls last") { withStore { s =>
+    (0 until 7).foreach { number =>
+      val base=snapshot(List.fill(number+1)("message"))
+      s.archive.ingest("a",base.copy(metadata=base.metadata.copy(title=if(number<3) "tie" else s"title-$number",project=if(number%2==0) Some(s"project-$number") else None,gitBranch=Some(s"branch-${7-number}"),model=if(number%3==0) None else Some(s"model-$number"),tags=if(number%3==0) Nil else List(s"tag-$number"))))
+    }
+    ArchiveSort.all.foreach { sort => List(SortDirection.Asc,SortDirection.Desc).foreach { direction =>
+      val complete=browse(s,"a",query("",sort,direction,None,100)).rows
+      val pages=all(s,"",sort,direction,2)
+      assertEquals(pages.map(_.head.id),complete.map(_.head.id),s"sort=$sort direction=$direction")
+      assertEquals(pages.map(_.head.id).distinct.size,7)
+    }}
+    val first=browse(s,"a",query("",ArchiveSort.Title,SortDirection.Asc,None,2))
+    assertEquals(intercept[DomainError](browse(s,"a",query("project:p",ArchiveSort.Title,SortDirection.Asc,first.nextCursor,2))).code,"invalid")
+  }}
+  List(ArchiveSort.Title,ArchiveSort.Project,ArchiveSort.Branch,ArchiveSort.Producer,ArchiveSort.Model).foreach { sort =>
+    test(s"BG GoodCommunication regression: admitted unbounded $sort keys page in transport-sized envelopes in both directions") { withStore { s =>
+      val longKey="X"*50000
+      def metadata(base: Metadata,value: String): Metadata = sort match {
+        case ArchiveSort.Title => base.copy(title=value)
+        case ArchiveSort.Project => base.copy(project=Some(value))
+        case ArchiveSort.Branch => base.copy(gitBranch=Some(value))
+        case ArchiveSort.Producer => base.copy(producer=value)
+        case ArchiveSort.Model => base.copy(model=Some(value))
+        case _ => throw new AssertionError("unbounded metadata sort required")
+      }
+      (0 until 2).foreach { _ =>
+        val request=snapshot(List("small message"))
+        s.archive.ingest("a",request.copy(metadata=metadata(request.metadata,longKey)))
+      }
+      List(SortDirection.Asc,SortDirection.Desc).foreach { direction =>
+        val first=query("",sort,direction,None,1)
+        val page=browse(s,"a",first)
+        assert(page.nextCursor.nonEmpty)
+        val next=first.copy(cursor=page.nextCursor)
+        val envelope=Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),Operation.Archive(next))).noSpaces.getBytes(UTF_8)
+        assert(envelope.length<=Http.socketFrameBytes,s"sort=$sort direction=$direction envelope=${envelope.length} frame=${Http.socketFrameBytes}")
+        assertEquals(all(s,"",sort,direction,1).map(_.head.id),browse(s,"a",first.copy(limit=100)).rows.map(_.head.id))
+      }
+    }}
+  }
+  test("BG GoodCommunication specified: referenced archive keys retain their original revision and reject drift, missing anchors and foreign rows") { withStore { s =>
+    val original=snapshot(List("first")).copy(metadata=Fixtures.snapshot().metadata.copy(title="a"))
+    val first=s.archive.ingest("a",original)
+    val secondRequest=snapshot(List("second")); val second=s.archive.ingest("a",secondRequest.copy(metadata=secondRequest.metadata.copy(title="b")))
+    val q=query("",ArchiveSort.Title,SortDirection.Asc,None,1)
+    val cursor=browse(s,"a",q).nextCursor.get
+    s.archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=original.metadata.copy(title="z")))
+    assertEquals(browse(s,"a",q.copy(cursor=Some(cursor))).rows.head.head.id,second.sessionId)
+    def altered(revision: Int,hash: String): String = changeCursor(cursor)(_.mapObject(_.add("last",Json.arr(Json.fromInt(revision),Json.fromString(hash)))))
+    val hash=cursorJson(cursor).hcursor.downField("last").as[List[Json]].toOption.get(1).asString.get
+    assertEquals(intercept[DomainError](browse(s,"a",q.copy(cursor=Some(altered(2,hash))))).code,"conflict")
+    assertEquals(intercept[DomainError](browse(s,"a",q.copy(cursor=Some(altered(99,hash))))).code,"conflict")
+    assertEquals(intercept[DomainError](browse(s,"a",q.copy(cursor=Some(altered(1,"0"*64))))).code,"conflict")
+    val foreign=s.archive.ingest("b",original.copy(requestId=UUID.randomUUID()))
+    val forged=changeCursor(cursor)(_.mapObject(_.add("id",Json.fromString(foreign.sessionId.toString))))
+    assertEquals(intercept[DomainError](browse(s,"a",q.copy(cursor=Some(forged)))).code,"conflict")
+    s.purge(first.sessionId)
+    assertEquals(intercept[DomainError](browse(s,"a",q.copy(cursor=Some(cursor)))).code,"conflict")
+  }}
+  test("BG GoodCommunication specified: referenced cursor resolution rechecks live group visibility") { withStore { s =>
+    val request=snapshot(List("shared"))
+    s.archive.ingest("b",request.copy(metadata=request.metadata.copy(title="a")))
+    s.archive.ingest("a",snapshot(List("owned")).copy(metadata=request.metadata.copy(title="b")))
+    s.share("b","a")
+    val q=query("",ArchiveSort.Title,SortDirection.Asc,None,1)
+    val cursor=browse(s,"a",q).nextCursor.get
+    s.revokeSharing("b","a")
+    assertEquals(intercept[DomainError](browse(s,"a",q.copy(cursor=Some(cursor)))).code,"conflict")
+  }}
+  test("BG GoodCommunication regression: oversized numeric cursor positions are rejected") { withStore { s =>
+    (1 to 2).foreach { _ =>
+      val request=snapshot(List("timestamp"))
+      s.archive.ingest("a",request.copy(metadata=request.metadata.copy(startedAt=Some("2026-01-01T00:00:00Z"))))
+    }
+    val q=query("",ArchiveSort.LastTimestamp,SortDirection.Asc,None,1)
+    val cursor=browse(s,"a",q).nextCursor.get
+    val oversized=changeCursor(cursor)(_.mapObject(_.add("last",Json.fromString("1e1000000"))))
+    assertEquals(intercept[DomainError](browse(s,"a",q.copy(cursor=Some(oversized)))).code,"invalid")
+  }}
+  test("BG GoodCommunication specified: stale published ANN and current literal provenance stay separate and immutable") { withStore { s =>
+    val original=snapshot(List("antecedent")); val out=s.archive.ingest("a",original)
+    val taken=claim(s,"a")
+    val chunk=Fragments.split(original.messages).head.copy(sessionId=out.sessionId,tags=List("annotation-work"))
+    assert(s.archive.publish(taken,List(IndexedChunk(chunk,List(1.0,0.0,0.0)))))
+    val published=s.archive.session("a",out.sessionId).view
+    val next=snapshot(List("successor")).copy(source=original.source,expectedRevision=1)
+    s.archive.ingest("a",next)
+    val semantic=browse(s,"a",query("mode:semantic unrelated",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100)).rows.head
+    assertEquals(semantic.head.revision,2); assertEquals(semantic.head.metadata,next.metadata)
+    assertEquals(semantic.head.view,ContentView(2,None)); assertEquals(semantic.publishedView,Some(published)); assertEquals(semantic.matchedView,Some(published))
+    assertEquals(Wire.encode(ArchiveRow.codecJson,semantic).hcursor.get[Option[String]]("publishedFormat"),Right(Some("ContextAwareProblems")))
+    assert(semantic.tags.contains("annotation-work"))
+    val hybrid=browse(s,"a",query("successor",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100)).rows.head
+    assertEquals(hybrid.matchedView,Some(ContentView(2,None)))
+    assertEquals(s.archive.messages("a",out.sessionId,0,100,semantic.matchedView).messages.head.text,"antecedent")
+    assertEquals(s.archive.messages("a",out.sessionId,0,100,hybrid.matchedView).messages.head.text,"successor")
+  }}
+
+  test("same Archive kernel preserves every field, Boolean mode, order, exact cursor and all-HEAD count scope") { withStore { s =>
+    publish(s,"a",source(List("needle amber")))
+    s.archive.ingest("a",source(List("amber unindexed")))
+    publish(s,"b",source(List("needle private")))
+    val bodies=List("","needle","needle AND amber","needle OR amber","NOT needle","NOT NOT needle","NOT (needle OR absent)","needle OR NOT absent","(needle AND project:project) OR amber","user:a tag:synthetic project:project branch:main producer:pi model:model format:pi agent:main status:Complete after:2025-01-01T00:00:00Z before:2027-01-01T00:00:00Z","yolo-profile:missing OR status:Queued","metadata-only-token")
+    for(mode <- List("lexical","semantic","hybrid"); body <- bodies; relevance <- List(false,true)) {
+      val q=card(s"mode:$mode ($body)".replace("()", "")).copy(limit=1,preferRelevance=relevance)
+      var cursor=Option.empty[String]; var more=true; var seen=List.empty[UUID]
+      while(more) {
+        val current=q.copy(cursor=cursor)
+        val actual=cards(s,"a",current)
+        assertEquals(actual.page,browse(s,"a",current),s"$mode $body relevance=$relevance")
+        assertEquals(actual.evidence.map(_.sessionId),actual.page.rows.map(_.head.id))
+        assert(actual.evidence.forall(_.matches.size<=ArchiveSearchPolicy.maximumMatches))
+        seen++=actual.page.rows.map(_.head.id); cursor=actual.page.nextCursor; more=cursor.nonEmpty
+      }
+      assertEquals(seen.distinct,seen)
+    }
+    for(sort <- ArchiveSort.all; direction <- List(SortDirection.Asc,SortDirection.Desc)) {
+      val q=card("mode:lexical (needle OR amber)").copy(sort=sort,direction=direction,preferRelevance=false,limit=1)
+      val first=cards(s,"a",q); assertEquals(first.page,browse(s,"a",q))
+      assertEquals(cards(s,"a",q.copy(cursor=first.page.nextCursor)).page,browse(s,"a",q.copy(cursor=first.page.nextCursor)))
+    }
+  }}
+  test("positive literal evidence is query-local exact original UTF8, including expansion, contextual sigma and huge late matches") { withStore { s =>
+    val text="x"*(2*ArchiveProjection.fragmentBytes)+"🙂İΣΑ ΟΣ K e\u0301 late-needle %_\\ end"
+    val out=s.archive.ingest("a",source(List(text)))
+    val suffix=text.indexOf("🙂")
+    val cases=List("i"->"İ","\u0307"->"İ","i\u0307"->"İ","σ"->"Σ","ος"->"ΟΣ","ς"->"Σ","k"->"K","🙂"->"🙂","e\u0301"->"e\u0301","late-needle"->"late-needle","%_\\"->"%_\\")
+    cases.foreach { (literal,expected) =>
+      val result=cards(s,"a",card("mode:lexical "+Json.fromString(literal).noSpaces))
+      assertEquals(result.page.total,1L,literal)
+      val evidence=result.evidence.head.matches.head
+      assertEquals(evidence.kind,ArchiveMatchKind.Literal); assertEquals(evidence.view,ContentView(1,None))
+      assert(evidence.span.start>=text.take(suffix).getBytes(UTF_8).length)
+      val bytes=text.getBytes(UTF_8)
+      assertEquals(new String(bytes.slice(evidence.span.start,evidence.span.end),UTF_8),expected,literal)
+      val context=s.archive.readMessageContext("a",out.sessionId,evidence.view,evidence.span,4,4)
+      assertEquals(context.anchor.start,evidence.span.start)
+    }
+  }}
+  test("metadata-only, metadata-text-only and negative-only branches never fabricate first-chunk evidence") { withStore { s =>
+    publish(s,"a",source(List("unrelated source")))
+    List("project:project","mode:lexical metadata-only-token","mode:lexical NOT absent","mode:semantic (project:project OR NOT absent)").foreach { expression =>
+      val result=cards(s,"a",card(expression))
+      assertEquals(result.page.total,1L); assertEquals(result.evidence.head.matches,Nil)
+    }
+    val double=cards(s,"a",card("mode:lexical NOT NOT unrelated"))
+    assertEquals(double.evidence.head.matches.head.operand,"unrelated")
+  }}
+  test("semantic witnesses come from exact retained candidates, not first chunks, and coexist with a newer HEAD pin") { withStore { s =>
+    val original=source(List("first irrelevant chunk","selected semantic chunk"))
+    // The first piece far from every query vector, the second at it.
+    val id=publish(s,"a",original,index => if(index==0) List(-1.0,0.0,0.0) else east)
+    val published=s.archive.session("a",id).view
+    s.archive.ingest("a",source(List("new HEAD needle")).copy(source=original.source,expectedRevision=1))
+    val result=cards(s,"a",card("needle"))
+    assertEquals(result.page.rows.head.matchedView,Some(ContentView(2,None)))
+    val matches=result.evidence.head.matches
+    assertEquals(matches.map(_.kind),List(ArchiveMatchKind.Literal,ArchiveMatchKind.Semantic))
+    assertEquals(matches.map(_.view),List(ContentView(2,None),published))
+    assertEquals(matches.last.span.messageId,"m1")
+    assertEquals(s.archive.messages("a",id,0,10,Some(matches.last.view)).messages(1).text,"selected semantic chunk")
+    s.retire(published.generationId.get)
+    assertEquals(intercept[DomainError](cards(s,"a",card("mode:semantic needle"))).code,"indexed-view-retired")
+  }}
+  test("same-session candidate ACL is applied before LIMIT, and source delivery rechecks live sharing and enabled owners") { withStore { s =>
+    publish(s,"b",source(List("private vector")))
+    assertEquals(cards(s,"a",card("mode:semantic needle")).page.total,0L)
+    s.share("b","a")
+    assertEquals(cards(s,"a",card("mode:semantic needle")).page.total,1L)
+    s.revokeSharing("b","a")
+    assertEquals(cards(s,"a",card("mode:semantic needle")).page.total,0L)
+    s.disable("b")
+    assertEquals(intercept[DomainError](cards(s,"b",card("mode:semantic needle"))).code,"unauthorized")
+  }}
+  test("page and semantic witness remain in one state across a publication made while the read is charged") { withStore { s =>
+    val original=source(List("old immutable evidence"))
+    val id=publish(s,"a",original)
+    val pinned=s.archive.session("a",id).view
+    var switched=false
+    val caller=ReadBudget.admitted(new ReadAdmission {
+      def consume(bytes: Long): Unit = {
+        assert(bytes>=0)
+        if(!switched) {
+          switched=true
+          val updated=source(List("new publication")).copy(source=original.source,expectedRevision=1)
+          publish(s,"a",updated)
+        }
+      }
+    })
+    val result=cards(s,"a",card("mode:semantic needle"),caller)
+    assert(switched)
+    assertEquals(result.page.rows.head.head.view,ContentView(1,None))
+    assertEquals(result.evidence.head.matches.head.view,pinned)
+    assertEquals(s.archive.session("a",id).view.revision,2)
+    assertEquals(s.archive.messages("a",id,0,10,Some(pinned)).messages.head.text,"old immutable evidence")
+  }}
+  test("Historian capsules use generic HEAD search, current publication, activity metadata and live ACL filtering") { withStore { s =>
+    val original=HistorianFixtures.snapshot(); val out=s.archive.ingest("a",original)
+    val privateSource=s.archive.ingest("b",original.copy(requestId=UUID.randomUUID()))
+    val expression="mode:lexical format:HiStOrIaN producer:Historian capsule"
+    val initial=cards(s,"a",card(expression))
+    assertEquals(initial.page.rows.map(_.head.id),List(out.sessionId)); assertEquals(initial.page.total,1L)
+    assertEquals(initial.page.rows.head.head.source,original.source)
+    assertEquals(initial.evidence.head.matches.head.span.messageId,"episode")
+    assertEquals(s.archive.messages("a",out.sessionId,0,100,Some(ContentView(1,None))).messages,original.messages)
+    val taken=claim(s,"a")
+    assert(s.archive.publishProblems(taken,ProblemPublicationFixtures.oneProblem(taken)))
+    val published=cards(s,"a",card("mode:semantic format:historian capsule"))
+    assertEquals(published.page.rows.map(_.head.id),List(out.sessionId))
+    assertEquals(published.evidence.head.matches.head.kind,ArchiveMatchKind.Semantic)
+    val revised=HistorianFixtures.next(original); val updated=s.archive.ingest("a",revised)
+    assertEquals(updated.sessionId,out.sessionId)
+    val head=cards(s,"a",card(expression+" succeeded"))
+    assertEquals(head.page.rows.map(_.head.id),List(out.sessionId)); assertEquals(head.page.rows.head.head.revision,2)
+    // The store's Activity index, its reads judged at the store's present.
+    val activity=s.activity(ActivityClaimOrderView.default,Clock.fixed(s.now,ZoneOffset.UTC))
+    val jobs=ActivityJobsQuery(None,ActivityJobScope.Current,"format:historian",ActivityJobSort.JobId,SortDirection.Asc,None,100)
+    assertEquals(activity.jobs("a",jobs).jobs.map(_.job.id),List(updated.jobId))
+    assertEquals(activity.jobs("b",jobs).jobs.map(_.job.id),List(privateSource.jobId))
+    s.share("b","a")
+    assertEquals(cards(s,"a",card(expression)).page.total,2L)
+    assertEquals(activity.jobs("a",jobs).jobs.map(_.job.id),List(updated.jobId))
+    s.revokeSharing("b","a")
+    assertEquals(cards(s,"a",card(expression)).page.total,1L)
+  }}
+
+  private def format(s: ContractStore,reader: String): ArchiveResult = s.archiveIndex.browse(reader,ArchiveQuery("",ArchiveSort.Title,SortDirection.Asc,None,10,false),ArchiveExpression.parse(""),Nil)
+  test("Blackbox GoodCommunication: published format survives queued running and failed same-revision replacement independently of job state") { withStore { s =>
+    val archive=s.archive; val catalog=s.catalog
+    val original=Fixtures.snapshot(); val receipt=archive.ingest("a",original)
+    val initial=archive.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get
+    assert(archive.publish(initial,Nil))
+    def row: ArchiveRow = format(s,"a").rows.head
+    val published=row.publishedView.get
+    assertEquals(published.revision,row.head.revision)
+    assertEquals(row.publishedFormat,Some(PassageFormat.ContextAwareProblems)); assertEquals(row.headJob.map(_.state),Some(JobState.Complete))
+    s.rebuild("a")
+    assertEquals(row.publishedView,Some(published)); assertEquals(row.publishedFormat,Some(PassageFormat.ContextAwareProblems))
+    assertEquals(row.headJob.map(_.state),Some(JobState.Queued))
+    (1 to 5).foreach { _ =>
+      val taken=archive.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get
+      assertEquals(taken.profile,catalog.preferred.profile)
+      assertEquals(row.headJob.map(_.state),Some(JobState.Running)); assertEquals(row.publishedFormat,Some(PassageFormat.ContextAwareProblems))
+      archive.fail(taken,"synthetic-model-failure")
+    }
+    assertEquals(row.headJob.map(_.state),Some(JobState.Failed)); assertEquals(row.publishedView,Some(published))
+    assertEquals(row.publishedFormat,Some(PassageFormat.ContextAwareProblems))
+    s.rebuild("a")
+    val replacement=archive.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get
+    assert(archive.publishProblems(replacement,ProblemPublicationFixtures.oneProblem(replacement)))
+    assertEquals(row.headJob.map(_.state),Some(JobState.Complete)); assertEquals(row.publishedFormat,Some(PassageFormat.ContextAwareProblems))
+    assertNotEquals(row.publishedView,Some(published))
+    assertEquals(intercept[DomainError](archive.passages("a",receipt.sessionId,0,100,Some(published))).code,"indexed-view-retired")
+    assertEquals(s.headSnapshot("a",receipt.sessionId),original)
+  }}
+  test("Blackbox GoodCommunication: the published format is read from the stored generation, a leftover old-format label fails the projection, and live ACL controls its visibility") { withStore { s =>
+    val archive=s.archive
+    val request=Fixtures.snapshot(); val receipt=archive.ingest("a",request)
+    val unindexed=format(s,"a").rows.head
+    assertEquals(unindexed.publishedView,None); assertEquals(unindexed.publishedFormat,None)
+    assert(archive.publish(claim(s,"a"),Nil))
+    val published=format(s,"a").rows.head.publishedView.get
+    s.share("a","b")
+    assertEquals(format(s,"b").rows.head.publishedFormat,Some(PassageFormat.ContextAwareProblems))
+    s.leftover(published.generationId.get)(assertEquals(intercept[DomainError](format(s,"a")).code,"projection"))
+    archive.ingest("a",request.copy(requestId=UUID.randomUUID(),expectedRevision=1))
+    val pending=format(s,"a").rows.head
+    assertEquals(pending.publishedView,Some(published)); assertEquals(pending.publishedFormat,Some(PassageFormat.ContextAwareProblems))
+    s.revokeSharing("a","b")
+    assertEquals(format(s,"b").total,0L)
+    s.share("a","b"); s.disable("b")
+    assertEquals(format(s,"b").total,0L)
+    assertEquals(archive.messages("a",receipt.sessionId,0,100,Some(published)).view,published)
+  }}
+
+  // The port's guarantees.
+  test("every column orders a page as the port says, a row's tags are in the port's order, and a field means what the port says of the row") { withStore { s =>
+    val titles=List("Zeta","alpha","Alpha","\ufffd high","\ud800\udc00 beyond","ΟΔΟΣ","οδος","éclair","e\u0301clair")
+    titles.zipWithIndex.foreach { (title,index) =>
+      val base=snapshot(List.fill(index%3+1)("message"))
+      val metadata=base.metadata.copy(title=title,project=Option.when(index%2==0)(s"Pro${title.take(2)}"),gitBranch=Option.when(index%3!=0)(new java.lang.StringBuilder(title).reverse.toString),model=Option.when(index%4!=1)(s"M$index"),
+        producer=if(index%2==0) "Pi" else "pi",tags=if(index%3==0) Nil else List("Tag","tag","TAG","\ud800\udc00","\ufffd",s"t$index"))
+      s.archive.ingest("a",base.copy(metadata=metadata,messages=base.messages.map(_.copy(timestamp=Option.when(index%4!=0)(f"2026-01-0${index+1}T00:00:00Z")))))
+    }
+    val everything=browse(s,"a",query("",ArchiveSort.Title,SortDirection.Asc,None,100)).rows
+    assertEquals(everything.size,titles.size)
+    everything.foreach(row => assertEquals(row.tags,ArchiveRows.tags(row.tags),row.head.metadata.title))
+    assertEquals(everything.find(_.head.metadata.title=="alpha").get.tags,List("t1","TAG","Tag","tag","\ufffd","\ud800\udc00"),"by fold, then by tag, both by code point")
+    for(sort <- ArchiveSort.all; direction <- List(SortDirection.Asc,SortDirection.Desc)) {
+      val page=browse(s,"a",query("",sort,direction,None,100)).rows
+      assertEquals(page.map(_.head.id),everything.sorted(using ArchiveRows.ordering(sort,direction)).map(_.head.id),s"$sort $direction")
+      assertEquals(all(s,"",sort,direction,2).map(_.head.id),page.map(_.head.id),s"$sort $direction paged")
+    }
+    assertEquals(everything.map(row => TextFold.fold(row.head.metadata.title)),List("alpha","alpha","e\u0301clair","zeta","éclair","οδος","οδος","\ufffd high","\ud800\udc00 beyond"),"titles by the code points of their folds")
+    List("tag:TAG","tag:t4","project:proze","project:PROΟΔ","branch:ΣΟΔΟ","producer:PI","model:m3","format:PI","agent:main","status:queued","status:unscheduled","after:2026-01-03T00:00:00Z","before:2026-01-03T00:00:00Z",
+      "NOT tag:tag","tag:tag AND NOT project:proal","user:a OR user:b","producer:pi AND (model:m0 OR NOT after:2026-01-05T00:00:00Z)").foreach { expression =>
+      val parsed=ArchiveExpression.parse(expression).expression
+      val result=browse(s,"a",query(expression,ArchiveSort.Title,SortDirection.Asc,None,100))
+      val expected=everything.filter(row => parsed.evaluate(_ => false,ArchiveRows.holds(_,row)))
+      assertEquals(result.rows.map(_.head.id),expected.map(_.head.id),expression); assertEquals(result.total,expected.size.toLong,expression)
+    }
+    assertEquals(browse(s,"a",query("tag:TAG",ArchiveSort.Title,SortDirection.Asc,None,100)).total,6L)
+    def total(expression: String): Long = browse(s,"a",query(expression,ArchiveSort.Title,SortDirection.Asc,None,100)).total
+    // In the cases' own values: a row without a key is last in both directions, and rows of one key are in the order of their ids in both.
+    for(direction <- List(SortDirection.Asc,SortDirection.Desc)) {
+      val byProject=browse(s,"a",query("",ArchiveSort.Project,direction,None,100)).rows
+      assertEquals(byProject.map(_.head.metadata.project.nonEmpty),List.fill(5)(true)++List.fill(4)(false),direction.toString)
+      assertEquals(byProject.drop(5).map(_.head.id.toString),byProject.drop(5).map(_.head.id.toString).sorted,direction.toString)
+      val alphas=browse(s,"a",query("",ArchiveSort.Title,direction,None,100)).rows.filter(row => TextFold.fold(row.head.metadata.title)=="alpha").map(_.head.id.toString)
+      assertEquals(alphas,alphas.sorted,direction.toString); assertEquals(alphas.size,2)
+    }
+    // An operand is folded as the stored text is, nothing in it is a wildcard, and the owner is compared exactly.
+    assertEquals(total("mode:lexical MESSAGE"),9L); assertEquals(total("mode:lexical ΟΔΟΣ"),2L)
+    assertEquals(total("mode:lexical \"m_ssage\""),0L); assertEquals(total("mode:lexical \"mes%\""),0L)
+    assertEquals(total("user:a"),9L); assertEquals(total("user:A"),0L)
+    // A purged session leaves the archive.
+    s.purge(everything.head.head.id)
+    assertEquals(browse(s,"a",query("",ArchiveSort.Title,SortDirection.Asc,None,100)).rows.map(_.head.id),everything.drop(1).map(_.head.id))
+  }}
+  test("a relevance-ordered page has the rows, the count and the provenance of the column-ordered one in every mode, pages without repeating or skipping, and names its ranking in a cursor no other order or rule accepts") { withStore { s =>
+    val first=publish(s,"a",source(List("needle first")).copy(metadata=Fixtures.snapshot().metadata.copy(title="first")))
+    publish(s,"a",source(List("amber second")),_ => List(0.0,1.0,0.0))
+    publish(s,"b",source(List("needle amber private")))
+    (0 until 5).foreach(index => s.archive.ingest("a",source(List(if(index%2==0) "needle unindexed" else "opaque")).copy(messages=List(Message("m0",None,"user",if(index%2==0) "needle unindexed" else "opaque",Option.when(index>1)("2026-03-01T00:00:00Z"),0)))))
+    s.archive.ingest("a",source(List("successor")).copy(source=s.headSnapshot("a",first).source,expectedRevision=1))
+    for(mode <- List("lexical","semantic","hybrid"); body <- List("needle OR amber","needle AND NOT amber","NOT (needle OR amber)","NOT NOT needle","needle OR project:project","(needle AND project:project) OR amber","successor","west OR needle")) {
+      val q=ArchiveQuery(s"mode:$mode ($body)",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100,true)
+      val ranked=browse(s,"a",q); val columns=browse(s,"a",q.copy(preferRelevance=false))
+      assertEquals(ranked.relevanceOrdered,ArchiveExpression.positiveTextOperands(ArchiveExpression.parse(q.expression)).nonEmpty,s"$mode $body"); assert(!columns.relevanceOrdered)
+      assertEquals(ranked.total,columns.total,s"$mode $body"); assertEquals(ranked.textScope,columns.textScope)
+      assertEquals(ranked.rows.map(row => row.head.id->row.matchedView).toMap,columns.rows.map(row => row.head.id->row.matchedView).toMap,s"$mode $body")
+      assertEquals(columns.rows,columns.rows.sorted(using ArchiveRows.ordering(q.sort,q.direction)),s"$mode $body")
+      List(1,3).foreach(limit => assertEquals(paged(s,q.copy(limit=limit)).map(_.head.id),ranked.rows.map(_.head.id),s"$mode $body limit=$limit"))
+    }
+    // Without a text operand that is not negated, the preference changes nothing.
+    List("","mode:semantic","project:project","NOT project:missing","mode:lexical NOT missing").foreach { expression =>
+      val q=ArchiveQuery(expression,ArchiveSort.Title,SortDirection.Desc,None,100,true)
+      val result=browse(s,"a",q)
+      assert(!result.relevanceOrdered,expression); assertEquals(result.rows,browse(s,"a",q.copy(preferRelevance=false)).rows,expression)
+    }
+    val q=ArchiveQuery("mode:lexical needle",ArchiveSort.LastTimestamp,SortDirection.Desc,None,1,true)
+    val cursor=browse(s,"a",q).nextCursor.get; val column=browse(s,"a",q.copy(preferRelevance=false)).nextCursor.get
+    val ranking=s.archiveIndex.ranking; val own=cursorJson(cursor)
+    assertEquals(own.hcursor.get[Int]("version"),Right(ranking.cursorVersion)); assertEquals(own.hcursor.get[Option[String]]("ranking"),Right(ranking.name),"a relevance cursor names the rule of its score")
+    assertEquals(cursorJson(column).hcursor.get[Int]("version"),Right(2)); assertEquals(cursorJson(column).hcursor.downField("ranking").focus,None)
+    val score=own.hcursor.downField("last").downN(0).as[String].toOption.get; assert(ranking.validScore(score))
+    def refused(q: ArchiveQuery,cursor: String): Unit = assertEquals(intercept[DomainError](browse(s,"a",q.copy(cursor=Some(cursor)))).code,"invalid")
+    refused(q,column); refused(q.copy(preferRelevance=false),cursor)
+    // The cursor of any other rule: the format without a name, and another name.
+    val unnamed=own.mapObject(_.remove("ranking").add("version",Json.fromInt(ArchiveRanking.unnamed.cursorVersion)))
+    val another=own.mapObject(_.add("version",Json.fromInt(ArchiveRanking.namedCursorVersion)).add("ranking",Json.fromString("another-backend/ranking/v1")))
+    List(unnamed,another).filter(_!=own).foreach(foreign => refused(q,encoded(foreign)))
+    assert(List(unnamed,another).exists(_!=own))
+    List("NaN","1e3","-0.1","x").foreach(bad => refused(q,changeCursor(cursor)(_.mapObject(_.add("last",Json.arr(Json.fromString(bad),Json.Null))))))
+    refused(q,changeCursor(cursor)(_.mapObject(_.add("last",Json.arr(Json.fromString(score),Json.fromString("1e1000000"))))))
+    refused(q,changeCursor(cursor)(_.mapObject(_.add("sort",Json.fromString("Title")))))
+    refused(q.copy(expression="mode:lexical amber"),cursor)
+    assertEquals(intercept[DomainError](browse(s,"b",q.copy(cursor=Some(cursor)))).code,"invalid","another reader's cursor")
+  }}
+  test("an owner whose indexing is off keeps its heads in the archive by their metadata; its text, its publication, its generated tags and its evidence are suppressed, and its running job reads as parked") { withStore { s =>
+    val eligible=publish(s,"a",source(List("needle eligible")).copy(metadata=Fixtures.snapshot().metadata.copy(tags=List("source-common","source-eligible"))),generated=List("generated-eligible"))
+    val other=publish(s,"b",source(List("needle other")).copy(metadata=Fixtures.snapshot().metadata.copy(tags=List("source-common","source-other"))),generated=List("generated-other"))
+    val flying=s.archive.ingest("b",source(List("needle in flight")))
+    s.share("b","a")
+    val running=claim(s,"b"); assertEquals(running.sessionId,flying.sessionId); assert(s.archive.progress(running,1,2))
+    def ids(result: ArchiveSearchResult): Set[UUID] = result.page.rows.map(_.head.id).toSet
+    def found(expression: String): ArchiveSearchResult = { val q=card(expression); val result=cards(s,"a",q); assertEquals(browse(s,"a",q),result.page); result }
+    def job(state: String): List[JobInfo] = found(s"status:$state").page.rows.flatMap(_.headJob).filter(_.sessionId==flying.sessionId)
+    assertEquals(ids(found("mode:lexical needle")),Set(eligible,other,flying.sessionId))
+    val shown=job("running").head
+    assertEquals((shown.state,shown.attempts,shown.completedWindows,shown.totalWindows),(JobState.Running,1,1,Some(2)))
+    s.chooseIndexing("b",false)
+    List("mode:lexical needle","mode:lexical le","mode:semantic needle","mode:hybrid needle").foreach(expression => assertEquals(ids(found(expression)),Set(eligible),expression))
+    val mixed=found("mode:hybrid (user:b OR needle)")
+    assertEquals(ids(mixed),Set(eligible,other,flying.sessionId))
+    for(row <- mixed.page.rows if row.head.ownerId=="b") {
+      assertEquals(row.head.indexedRevision,None)
+      assertEquals(row.publishedView,None); assertEquals(row.publishedFormat,None); assertEquals(row.matchedView,None)
+      assert(!row.tags.exists(_.startsWith("generated-")))
+      assertEquals(mixed.evidence.find(_.sessionId==row.head.id).get.matches,Nil)
+    }
+    assert(mixed.page.rows.find(_.head.id==other).get.tags.contains("source-common"))
+    val negated=found("mode:lexical project:project AND NOT needle")
+    assertEquals(ids(negated),Set(other,flying.sessionId)); assert(negated.evidence.forall(_.matches.isEmpty))
+    assertEquals(ids(found("tag:generated-other")),Set.empty[UUID]); assertEquals(ids(found("tag:source-other")),Set(other)); assertEquals(ids(found("tag:generated-eligible")),Set(eligible))
+    val pending=shown.copy(state=JobState.Queued,attempts=0,completedWindows=0,totalWindows=None)
+    assertEquals((job("queued"),job("running")),(List(pending),Nil))
+    s.chooseIndexing("b",true)
+    assertEquals((job("queued"),job("running")),(List(pending),Nil),"switching on again does not revive the attempt of the earlier epoch")
+    assertEquals(ids(found("mode:lexical needle")),Set(eligible,other,flying.sessionId))
+    assertEquals(found("mode:semantic needle").page.rows.find(_.head.id==other).flatMap(_.publishedView),Some(s.archive.session("a",other).view))
+  }}
+  test("a source search charges a budget of its own and its caller's alike: the same search of the same state the same, one byte less nothing; its page is bounded whatever the caller, and an indexing switch during it fails it") { withStore { s =>
+    publish(s,"a",source(List("needle one","second needle")),index => if(index==0) east else List(0.0,1.0,0.0))
+    s.archive.ingest("a",source(List("needle two")))
+    List("mode:lexical needle","mode:semantic needle","needle","project:project").foreach { expression =>
+      val q=card(expression); val charges=ListBuffer.empty[Long]
+      val result=cards(s,"a",q,ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { charges+=bytes; () } }))
+      assertEquals(result,cards(s,"a",q),expression); assert(result.page.rows.nonEmpty,expression)
+      assert(charges.sum>0 && charges.sum<=ArchiveSearchPolicy.maximumSourceBytes,expression)
+      def limited(bytes: Long): ReadBudget = ReadBudget.admitted(ReadAdmission.limited(bytes).unsafeRunSync()(using cats.effect.unsafe.implicits.global))
+      assertEquals(cards(s,"a",q,limited(charges.sum)),result,expression)
+      assertEquals(intercept[DomainError](cards(s,"a",q,limited(charges.sum-1))).code,"read-budget",expression)
+    }
+    assertEquals(intercept[DomainError](cards(s,"a",card("").copy(limit=11))).code,"invalid")
+    assertEquals(intercept[DomainError](browse(s,"a",card("").copy(limit=101))).code,"invalid")
+    var change=Option.empty[() => Unit]
+    val switching=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { change.foreach(_()); change=None } })
+    change=Some(() => s.chooseIndexing("c",false))
+    assertEquals(intercept[DomainError](cards(s,"a",card("mode:lexical needle"),switching)).code,"unavailable")
+    // A page whose selected rows are beyond the search's own bound is refused for an unrestricted caller too.
+    val heavy=snapshot(List("needle heavy")); s.archive.ingest("c",heavy.copy(metadata=heavy.metadata.copy(title="T"*70000)))
+    assertEquals(intercept[DomainError](cards(s,"c",card(""))).code,"read-budget")
+    assertEquals(browse(s,"c",card("")).total,1L)
+  }}
+  test("authorization precedes a text operand's candidate bound: more pieces than the bound, of an owner the reader may not read and all nearer to the operand's vector, take no place in the reader's window") { withStore { s =>
+    // The reader's one piece is far from the operand's vector (a cosine distance of 0.29); each of the other owner's is within 0.006 of it.
+    val own=publish(s,"a",source(List("own distant piece")),_ => List(1.0,1.0,0.0))
+    val foreign=s.archive.ingest("b",source(List("private pieces"))).sessionId
+    s.storePublication(claim(s,"b"),List.tabulate(SearchPolicy.candidatesPerLeg+1)(index => IndexedChunk(Chunk(UUID.randomUUID(),foreign,"synthetic piece","synthetic",Nil,Nil,0.0),List(1.0,(index+1)*0.0001,0.0))))
+    // Safe under an approximate vector index: one piece qualifies for the reader, fewer than the bound, and of such a
+    // set the port has all in the window, or the read failed. No head of the reader holds the operand literally.
+    for(mode <- List("semantic","hybrid")) {
+      val q=card(s"mode:$mode needle"); val page=browse(s,"a",q)
+      assertEquals((page.rows.map(_.head.id),page.total),(List(own),1L),mode)
+      assertEquals((page.textScope,page.annChunkLimitPerOperand),(ArchiveTextScope.BoundedCandidateSets,Some(SearchPolicy.candidatesPerLeg)),mode)
+      assertEquals(page.rows.head.matchedView,page.rows.head.publishedView,mode); assert(page.rows.head.matchedView.nonEmpty,mode)
+      val found=cards(s,"a",q)
+      assertEquals(found.page,page,mode); assertEquals(found.evidence.map(evidence => evidence.sessionId -> evidence.matches.map(_.kind)),List(own -> List(ArchiveMatchKind.Semantic)),mode)
+    }
+    // The other owner's pieces are in that owner's window, which they more than fill. Safe: whichever of them it
+    // holds, they are pieces of one session, and a window that came short would fail the read.
+    val theirs=browse(s,"b",card("mode:semantic needle"))
+    assertEquals((theirs.rows.map(_.head.id),theirs.total),(List(foreign),1L))
+  }}
+}
+final class ArchiveIndexDummyTest extends ArchiveIndexContract(MemoryAdapter)
+final class ArchiveIndexPostgresTest extends ArchiveIndexContract(PostgresAdapter)

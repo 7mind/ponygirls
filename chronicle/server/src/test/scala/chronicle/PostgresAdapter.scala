@@ -29,10 +29,14 @@ object PostgresAdapter extends StoreAdapter {
   private def empty(db: Database,config: Config): Unit = db.transaction { c =>
     PostgresFaults.drop(c)
     Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ch_sessions,ch_tokens,ch_mutations,ch_collector_progress CASCADE")
-    Sql.exec(c,"DELETE FROM ponygirls_indexing_preferences WHERE service='chronicle'")
+    unchosen(c)
     Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile); ()
   }
-  /** The database started with `config` and emptied, for one case; its pool is closed afterwards. */
+  /** Removes the owners' indexing choices: every owner's indexing is the configuration's default again. */
+  private def unchosen(c: java.sql.Connection): Unit = { Sql.exec(c,"DELETE FROM ponygirls_indexing_preferences WHERE service='chronicle'"); () }
+  /** The database started with `config` and emptied, for one case; its pool is closed afterwards. The owners' indexing
+    * choices that the case made are removed when it ends, as they are before it starts: the suite that follows in the
+    * group's database may have a fixture of its own that does not reset them, and would find an owner's indexing off. */
   def database(config: Config)(run: PostgresStore => Unit): Unit = { required(); database(config,sys.env.get(runnerDatabase))(run) }
   /** The refusal of a configuration that names another database than the runner's. */
   val foreignDatabase = s"the configuration's JDBC URL is not the one $runnerDatabase names: this fixture starts and empties only the runner's database"
@@ -45,7 +49,7 @@ object PostgresAdapter extends StoreAdapter {
     try {
       db.initialize(); empty(db,config)
       val store=new PostgresStore(config,catalog,db)
-      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond) }
+      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond); db.transaction(unchosen) }
     } finally db.close()
   }
   /** Takes back the users a case's starts declared beyond `config` (ContractStore.declaration): the store emptied again,
@@ -92,6 +96,9 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   def close(): Unit = synchronized { try db.transaction(PostgresFaults.drop) finally lossy.foreach(_._2.close()) }
   val reindex: OwnerReindex = new PostgresOwnerReindex(db)
   val collectors: CollectorProgressStore = new PostgresCollectorProgressStore(db)
+  val search: PostgresSearch = new PostgresSearch(db,postgres,config)
+  val archiveIndex: PostgresArchiveIndex = new PostgresArchiveIndex(db,postgres,config)
+  def storePublication(claim: Claim,chunks: List[IndexedChunk]): Unit = TestPublications.stored(db,claim,chunks)
   val epochs: AccessEpochs = new PostgresEpochs(db)
   /** As the server wires it: on the view of long background work. */
   val maintenance: StorageMaintenance = new PostgresMaintenance(db.maintenance)
@@ -105,6 +112,7 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   }
   def leftBehind(source: UUID): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_epochs WHERE session_id=?",source)(_.getInt(1)).get)
   def retirements: Int = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_generation_retirements)+(SELECT count(*) FROM ch_lineage_retirements)+(SELECT count(*) FROM ch_search_retirements)")(_.getInt(1)).get)
+  def searchRows: SearchRows = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_search_chunks),(SELECT count(*) FROM ch_lineage_tags)+(SELECT count(*) FROM ch_generation_tags t JOIN ch_generations g ON g.id=t.generation WHERE g.lineage IS NULL)")(r => SearchRows(r.getInt(1),r.getInt(2))).get)
   def activity(view: ActivityClaimOrderView,clock: Clock): ActivityIndex = new PostgresActivity(db,clock,view)
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit =
     scala.util.Using.resource(new Database(config,executed))(other => run((view,clock) => new PostgresActivity(other,clock,view)))

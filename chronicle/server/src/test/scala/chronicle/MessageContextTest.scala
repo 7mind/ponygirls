@@ -162,7 +162,21 @@ abstract class MessageContextContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals(f.reader.readMessageContext("a",out.sessionId,view,anchor,0,2048,shared),result)
     assertEquals(intercept[DomainError](f.reader.readMessageContext("a",out.sessionId,view,anchor,0,2048,shared)).code,"read-budget")
   }}
-  test("BG/GoodCommunication: a context read charges its view, then its locator, sizes, boundaries and excerpts as rows of the read budget's measure") { withFixture { f =>
+  test("BG/GoodCommunication: a context read charges its view first and its excerpts last, by the read budget's measure of what it returns") { withFixture { f =>
+    val out=f.archive.ingest("a",request(List("first one","\u03b1\u03b2\u03b3 needle \u03b4\u03b5\u03b6","third"))); val view=ContentView(1,None)
+    val charges=scala.collection.mutable.ListBuffer.empty[Long]
+    val budget=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { charges+=bytes; () } })
+    List((4,4),(2048,0),(0,2048),(0,0)).foreach { (before,after) =>
+      charges.clear()
+      val result=f.reader.readMessageContext("a",out.sessionId,view,Span("m1",7,13),before,after,budget)
+      assertEquals(charges.head,46L,"the session's view, a derived value")
+      assertEquals(charges.last,result.excerpts.map(excerpt => ReadBudget.bytes(Wire.encode(ContextExcerpt.codecJson,excerpt))).sum,"the excerpts it returns, as rows")
+    }
+  }}
+  /** The charges of the rows PostgreSQL's adapter selects between the view and the excerpts (the locator, the sizes,
+    * the boundaries): its own, so its leg alone registers this case (storage ports, slice F8: a contract pins a charge
+    * only for what the port returns). The in-memory double charges the same rows, which nothing requires of it. */
+  protected def adapterCharges(): Unit = test("BG/GoodCommunication: a context read charges its view, then its locator, sizes, boundaries and excerpts as rows of the read budget's measure") { withFixture { f =>
     val out=f.archive.ingest("a",request(List("first one","\u03b1\u03b2\u03b3 needle \u03b4\u03b5\u03b6","third"))); val view=ContentView(1,None)
     val charges=scala.collection.mutable.ListBuffer.empty[Long]
     val budget=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { charges+=bytes; () } })
@@ -207,4 +221,4 @@ abstract class MessageContextContract(adapter: StoreAdapter) extends munit.FunSu
   }}
 }
 final class MessageContextDummyTest extends MessageContextContract(MemoryAdapter)
-final class MessageContextPostgresTest extends MessageContextContract(PostgresAdapter)
+final class MessageContextPostgresTest extends MessageContextContract(PostgresAdapter) { adapterCharges() }

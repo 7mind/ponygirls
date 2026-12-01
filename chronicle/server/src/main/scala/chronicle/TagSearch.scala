@@ -19,6 +19,13 @@ private[chronicle] object TagSearchPolicy {
     (q.filter.project.toList++q.filter.gitBranch++q.filter.after++q.filter.before++q.filter.tags).foreach(structured)
   }
 
+  /** Whether the tag catalog lists `tag` for `query`: the fold of the query occurs in the fold of the tag
+    * ([[TextFold.position]]), so the empty query lists every tag and nothing in a query is a wildcard. The port's rule
+    * (owner decision Q254); PostgreSQL computes it as `strpos` of the two `lower(... COLLATE pg_unicode_fast)`. */
+  def matches(tag: String,query: String): Boolean = TextFold.position(tag,query)>0
+  /** The order of a tag page and of its cursor: the tags themselves, unfolded, by code point. */
+  val order: Ordering[String] = TextOrder.codePoints
+
   def count(value: Long): Int = {
     Check(value>=0 && value<=Int.MaxValue,"projection","invalid tag count")
     value.toInt

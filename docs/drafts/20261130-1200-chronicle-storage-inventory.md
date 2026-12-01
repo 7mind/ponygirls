@@ -255,10 +255,12 @@ leg and a PostgreSQL leg; its definitions run once on each. There are 14 such su
 |---|---|
 | PostgreSQL's case folding: the double lower-cases with `Locale.ROOT` | `test/ArchiveContract.scala:23`; `DummyActivity` says so itself (`test/ActivityTest.scala:529`) |
 | The byte accounting of reads is copied from PostgreSQL's `jsonb::text` by hand | `test/ArchiveContract.scala:28` |
-| The owner's indexing choice changing while a read runs: no read of the in-memory archive fails `unavailable` for an owner's indexing switched off or on while it ran, because it runs one operation at a time (F2). What a read answers of a choice that stands is in memory since F4 (the default view falls back to the head, a view with a generation is `indexed-view-disabled`, a Running attempt the choice no longer admits is shown parked) | the own case of `SessionReadsPostgresTest`; `IndexingReadPolicyTest` |
+| The owner's indexing choice changing while a session read runs: no session read of the in-memory archive fails `unavailable` for an owner's indexing switched off or on while it ran, because it runs one operation at a time (F2). The reads of its indexes do: each begins by reading the indexing epoch and requires it unchanged at its end, and a case switches a choice from the read's own budget (F8, on F4's epoch). What a read answers of a choice that stands is in memory since F4 (the default view falls back to the head, a view with a generation is `indexed-view-disabled`, a Running attempt the choice no longer admits is shown parked), and on both stores in `SessionReadsContract` and `IndexingReadPolicyContract` | the own case of `SessionReadsPostgresTest`; `MemorySearch.read`, `SearchMaintenanceContract` (the fence of the indexes) |
 | Sharing is one way in memory and a group of the two on PostgreSQL (the owner reads the reader's sessions too); a contract shares towards a reader without sources of its own (F2) | `ContractStore.share` |
 | A stored partial answer's own hashes and profile: `loadPartial` answers with the key's and the claim's (F3b) | `DummyArchive.loadPartial` |
-| Search entries of pieces and what removes them: the last phase of a publication writes nothing in memory (its parts can be refused and carry the resume hint), and a retirement removes its entry of the queue and nothing else; tag counts of a lineage (F9; for F8). Since F4 the in-memory archive queues the generation a root's switch replaced and the generations a rebuild's publication retired, and `retire` (the worker's, one source) and `StorageMaintenance.retire` (all) complete them; the superseded pieces of an incremental version are not queued (they have only search entries to lose) | `MemoryPublications.writeSearchEntries`, `DummyArchive.retire`, `retirementQueue` |
+| Retirement as PostgreSQL queues and paces it. The in-memory archive keeps the search entries of pieces (a publication's last phase writes them part by part) and a lineage's tag counts (F8), and queues the generation a root's switch replaced and the generations a rebuild's publication retired (F4). `retire` (the worker's, one source) and `StorageMaintenance.retire` (all) complete a source's retirement: its queue entries go, with the search entries of its generations that its published generation does not hold and the tag counts of the lineages it replaced; a deleted staged generation and a purge take the entries, tag counts and own tags of their generations with them. Not as on PostgreSQL: the superseded pieces of an incremental version are not queued (their entries are found by what the published generation holds, where PostgreSQL keeps `ch_search_retirements`); the rows, entries and own tags of a generation that a rebuild's publication retires go at its switch, not at its retirement; a staged root has no tag counts before its switch; a step is one unit, not a sequence of bounded statements; and an entry that no published generation holds costs a search nothing, where PostgreSQL's semantic scan spends its budget on it (F9, F4, F8) | `MemoryPublications.writeSearchEntries`, `retire`, `dropped`; `DummyArchive.retireSource`, `retirementQueue`; `SearchMaintenanceContract` holds on both stores what does agree |
+| PostgreSQL's ranking and lexical language, an approximate candidate window that can come back short (`unavailable`), statement deadlines, and the rows its adapters charge for their own selections: the in-memory indexes rank by rules of their own (owner decision Q254), give every semantic leg its exact window, and charge the page of a source search as the rows they return (F8) | `MemorySearch`; `MemorySearchRulesTest`; PostgreSQL's in `IndexedSearchTest`, `SemanticLegBudgetTest`, `ArchiveRelevanceTest`, `ArchiveSearchTest` |
+| An expression hint store over the in-memory archive. (The owner's indexing choice is in the session reads and `statuses` since F4, and the indexes read it since F8 as those reads do) | `ArchivePublishedFormatTest`, `IndexingReadPolicyTest` |
 | What a start does beside the jobs, the users, the targets and the profiles: the sessions it deletes, the configured tokens it reconciles, the imperative accounts it enables and the two diagnostics that count them (the in-memory archive keeps none of them and answers the counts with 0), until the accounts are in memory (F4; for F5). The phases after the first, the migrations and the guards that refuse a start; a second process (the phases' exclusion is PostgreSQL's start lock; the in-memory archive is one object) | `DummyArchive.start`; `PersistentBrowserSessionTest`, `StaticTokenTest`, `AccountHttpTest`, `ClaimOrderMigrationTest` |
 | What the maintenance has to do for uploads, for the literal-search aids of replaced heads and for the trigram index: the in-memory archive has none of the three, and those steps do nothing there; how a step is bounded and how it passes a writer by (F4; uploads for F6) | `DummyArchive.sweepUploads`, `pruneCandidates`, `tune`; `EpochIngestTest`, `UploadBoundaryTest`, `StagedGenerationTest` |
 | By how much a change advances an epoch: one for each row on PostgreSQL (a share is two member rows), one for each change in memory but where it counts rows too (a purge's revisions and generations, a start's users); the port promises growth, and no case compares amounts (F4) | `DummyArchive.secured`; migrations 009 and 032 |
@@ -373,6 +375,56 @@ the targets are now written when the phase can no longer be refused, so nothing 
 registered profile described otherwise is refused has no case on either store, because a profile's name is the
 hash of its description and no declaration a suite can build describes one otherwise. Waiting: the session, token and imperative-account cases of the three
 contracts (F5), the upload cases of `StorageMaintenanceContract` (F6), search in its invisibility case (F8).
+
+Slice F8 (2026-12-01) put search behind ports with an in-memory side. `SearchIndex` and `ArchiveIndex` state their
+guarantees; `MemorySearch` (mixed into `DummyArchive`) answers `search`, `facets`, `tags`, `browse` and `sourceSearch`
+over one reading of the archive, from the backend-neutral definitions of 4.12, and evaluates the archive's expression
+language over the rows (`ArchiveRows.holds`) where PostgreSQL generates SQL. `SearchIndexContract` (28 definitions) and
+`ArchiveIndexContract` (29) run on both stores: 34 cases came whole from the PostgreSQL-only suites (`TagSearchTest` 10,
+`ArchiveIndexTest` 15, `ArchiveSearchTest` 7, `ArchivePublishedFormatTest` 2), 23 state the ports' guarantees (the
+counts after the slice's first review, which moved the Historian capsules' case and added the cases of the time rule
+and of the candidate bound). Left in those suites, each case with its reason: `TagSearchTest` 5, `ArchiveIndexTest` 5,
+`ArchiveSearchTest` 7,
+`ArchivePublishedFormatTest` 1; `ArchiveRelevanceTest` (10), `ArchiveApplicationTest` (3), `CursorWebSocketTest` (3),
+`McpSearchGuidanceTest` (6) and `McpTagSearchTest` (6) stay whole on PostgreSQL: they run through `Application`, `Mcp`
+or the WebSocket (F5), or assert PostgreSQL's ranking and query language; what the ports fix of them is in the two
+contracts. Of `IndexingReadPolicyTest` (4) two cases stay, each for what it arranges and the in-memory archive does
+not model (an administrator's override, profiles written by SQL, the adapter's exact search and a second
+configuration; the legacy revision layout and a hint index over an archive), and two moved to both stores with the
+merge of F4 (the next paragraph).
+`MemorySearchRulesTest` (4, in memory only) holds the in-memory rules. The rule F1 left open is applied: a contract
+pins a charge only for what the port returns (`MessageContextContract` pins the view and the excerpts; the case of
+PostgreSQL's locator, size and boundary rows is registered by the PostgreSQL leg alone).
+
+The merge of F4 into the slice's branch (2026-12-01, the slice's first review) joined the two in the in-memory
+archive, each rule stated once. One fence: a read of the in-memory indexes begins with the archive's indexing epoch
+and ends with `AccessEpochs.requireIndexing`, where the slice had counted the choices that flipped. One retirement:
+`retire` (the worker's, one source) and `StorageMaintenance.retire` (every source) complete a source's retirement
+by one function, which takes its generations out of F4's queue and removes the search entries that its published
+generation does not hold and the tag counts of the lineages it replaced; `ContractStore.retirements` counts those
+entries with the queue. A generation that goes takes its search entries and its own tags with it (a staged one
+deleted by the sweep or by a publication's start, a purged source's, those a rebuild's publication retires), and a
+purge the tag counts of the source's lineages. And `DummyArchive.reading`, from which the indexes answer, reads a
+head by the functions the session reads use: the owner's choice (`indexedView`), what a read through the published
+view is refused (`selectView`), the view's charge, and a job as a status read shows it. PostgreSQL's statements are
+unchanged (the statement trace of the slice, run again on the integration branch without the slice and on the
+merged tree, is byte-identical). Two contracts on both stores came with it. `SearchMaintenanceContract` (5 cases)
+holds what F4's `StorageMaintenanceContract` left waiting for this slice, search in the invisibility case, and
+what else the two slices share: a maintenance pass and the worker's retirement (after a root, an incremental
+version and an explicit rebuild's publication) change no answer of search, facets, the tag catalog, the archive or
+a source search; a purge takes a source's hits, tags and archive row from every reader; afterwards the store keeps
+for search what is published and nothing else (`ContractStore.searchRows`: on PostgreSQL the rows of
+`ch_search_chunks`, of `ch_lineage_tags` and of the tags of generations without a lineage); and a read of the
+indexes fails `unavailable` exactly when the indexing epoch moved while it ran, by a switch or by an epoch written
+beside the same choice, and not for a change of the security epoch alone. `IndexingReadPolicyContract` (2 cases)
+is the two cases of `IndexingReadPolicyTest` that assert only what ports fix, moved whole with their SQL
+arrangement through the stores' hooks: a Running attempt that the owner's choice no longer admits reads as pending
+in the archive index, in Activity and in the status read alike; and no view with a generation opens while the
+choice is off, while the head, a view without a generation and the raw files read on. The semantic searches of
+`SearchMaintenanceContract` stay within what PostgreSQL ranks exactly (`SemanticLegBudget.exactScanChunks`), so
+they expect an answer on both sides of a pass (6.5, "F4 as built", point 5). Still not on both stores: a session
+read under a choice that changes while it runs (the third row of the table), and `browse` under the fence (it
+charges nothing, so no case can change a choice inside one).
 
 ### 3.3 Runner facts that bear on rule R4
 
@@ -697,7 +749,7 @@ this was changed by F11. "Covered" says whether `TextFold` already states what t
 | Archive and Activity, a field's text (tag, project, branch, producer, model, format; Activity's reason) | `lower(column)=lower(?)` | equal folds | yes |
 | Activity, a bare text of an expression (`PostgresActivity.text`) | `lower(value) LIKE lower(pattern)` over the row's values and tags | the fold of the text occurs in the fold of a value | yes; the in-memory index does so since F11 |
 | Archive and Activity, sort keys of text (title, owner, project, branch, producer, format, model, first tag; state, reason, classification, phase) | `lower(value COLLATE pg_unicode_fast)`, ordered under that collation; a cursor carries the key, or an anchor from which the key is read again | the key is the fold; the order is by code point (measured: `pg_unicode_fast` orders all scalar values by code point, as `"C"` does), which is not the order of UTF-16 units; nulls last, ties by id; a cursor's key is the fold | the key. The order and the cursor formats are F8's |
-| Archive, the order of a row's tags (the `corpus` of `PostgresArchiveIndex`) | `ORDER BY lower(tag COLLATE pg_unicode_fast),tag`: the second key under the database's default collation | an order for tags of one fold (`Tag`, `tag`): by code point | the first key; the second is the deployment's today (below) |
+| Archive, the order of a row's tags (the `corpus` of `PostgresArchiveIndex`) | `ORDER BY lower(tag COLLATE pg_unicode_fast),tag`: both keys under `pg_unicode_fast`. The tags are a `UNION` of the metadata's tags (default collation) and the generated ones, whose columns are declared `COLLATE "pg_unicode_fast"` (`ch_generation_tags.tag`, migration 006; `ch_lineage_tags.tag`, migration 028), and that collation prevails for the union's column | an order for tags of one fold (`Tag`, `tag`): by code point | the first key; the second needs none: it is by code point in every database already (below) |
 | Tag search (`PostgresSearch.tags`) | match: `strpos(lower(tag),lower(?))>0`, so the empty query matches every tag; distinct values, order and cursor under `COLLATE "C"` | match: Find's rule; values distinct as stored; ordered by code point of the tag itself; the cursor is the last tag | the match. The order needs no fold |
 | Facets (`PostgresSearch.facets`) | `GROUP BY value ORDER BY n DESC,value LIMIT 100`: the values of equal count, and which of them the limit keeps, by the database's default collation | an order for values of equal count: by code point | not a fold |
 | Hint values (`PostgresExpressionHintStore.read`) | `starts_with(lower(value),lower(?))`; `DISTINCT` and both order keys under `COLLATE "C"` | prefix under the fold; distinct as stored; ordered by fold, then by value, both by code point | yes; stated on `ExpressionHintStore.read`, and the in-test store does so since F11 |
@@ -708,9 +760,53 @@ this was changed by F11. "Covered" says whether `TextFold` already states what t
 
 The database's default collation is `C` in the test clusters (`initdb --no-locale`) and `C.UTF-8` in a cluster that the
 repository's provider creates (`nix/postgres/provider.py`). Both order single code points by code point (measured for
-`C.utf8` over all scalar values), so fixing code point order for the tags of one fold, for facet values of equal count
-and for Archive's sort by status (four ASCII names) changes neither kind. A database created with another locale
-orders them otherwise; no production database was inspected.
+`C.utf8` over all scalar values), so fixing code point order for facet values of equal count and for Archive's sort
+by status (four ASCII names) changes neither kind. A database created with another locale orders those two
+otherwise; no production database was inspected. The tags of one fold are not among them: their second key is
+under `pg_unicode_fast`, which orders by code point whatever the database (the row above).
+
+**After slice F8 (2026-12-01): the rows of the table are the port's.** Each is defined in backend-neutral code that
+the in-memory indexes apply and the contracts check on both stores; `SearchRulesPostgresTest` holds PostgreSQL's SQL
+equal to the definitions over generated inputs.
+
+| Row | Definition | Held on both stores by |
+|---|---|---|
+| Archive, lexical membership | `ArchiveProjection.holds` | `ArchiveIndexContract` "exact literals preserve ..." |
+| Archive, literal evidence: which messages; the span | `TextFold.position`; `TextFold.occurrence` (the span function, written now) | `ArchiveIndexContract` "positive literal evidence is query-local exact original UTF8 ..." |
+| Archive, a field's text | `TextFold.same`, in `ArchiveRows.holds` | `ArchiveIndexContract` "every column orders a page as the port says ... a field means what the port says of the row" |
+| Archive, sort keys of text; the order; the cursor's key | `ArchiveRows.key`, `ordering`, `after` over `TextOrder.codePoints`; `ArchivePaging` | the same case, "every global header sort pages ...", "referenced archive keys ..." |
+| Archive, the order of a row's tags | `ArchiveRows.tags` | the same case |
+| Tag search | `TagSearchPolicy.matches`, `TagSearchPolicy.order` | `SearchIndexContract` "tag catalog: ..." (10 cases) |
+| Facets | `SearchPolicy.facetOrder` | `SearchIndexContract` "facets list a field's 100 values ..." |
+| Hint values; Activity's text, fields and sort keys | stated since F11 on `ExpressionHintStore.read` and `ActivityIndex`; since the slice's first review the in-memory sides order by `TextOrder.codePoints` (the in-test hint store, `ActivityEvaluation`), where PostgreSQL orders in SQL | `ExpressionHintsContract`, `ActivityContract`; on PostgreSQL also `SearchRulesPostgresTest` (the hint values; Activity's collectors and a job list by a text key) |
+| Search, the times of a filter (`after`, `before` against the published revision's `startedAt`) | `SearchPolicy.microsecond`: what PostgreSQL's cast to `timestamptz` computes, which at half a microsecond is not the decimal rounding (of the 1,000,000 fractions `.dddddd5`, 11,550 are not at the even microsecond), with the cast's reading of a second 60; a bound outside its domain (the year `0000`, a year with a sign, an offset of 16 hours or more) fails the read on both stores | `SearchIndexContract` "a time filter places a start and a bound where SearchPolicy.microsecond does ..."; on PostgreSQL `SearchRulesPostgresTest` (the cast over every half and 240,000 generated texts; the filters through `PostgresSearch`) |
+| The lexical query language, ranking, relevance scores in cursors | backend-defined: `ArchiveRanking` names the rule in a relevance cursor (PostgreSQL's keeps version 3 without a name; any other rule's is version 4 with its name), and each index refuses the other's | `ArchiveIndexContract` "a relevance-ordered page ... names its ranking in a cursor no other order or rule accepts" |
+
+Two rows are fixed in the port and **not enforced in PostgreSQL's SQL**, because enforcing them would change an
+answer in a database whose default collation is not `C` or `C.UTF-8` (the owner's decision): facet values of equal
+count with the 100 the limit keeps, and Archive's sort by status. PostgreSQL orders them by the database's default
+collation, which equals the port's code point order in the test clusters and in clusters the repository's provider
+creates. To make PostgreSQL obey the port everywhere, two `ORDER BY` would take `COLLATE "C"` (`PostgresSearch.facets`,
+the status key of `PostgresArchiveIndex.sort`); in a database created with another locale that moves which facet
+values of a tied count are among the 100 and how they follow one another, and (for no locale known to order four
+capitalised ASCII words otherwise) nothing for the status. Not changed.
+
+The second key of a row's tags (`Tag` before `tag`) is not a third such row, as this section said until the slice's
+first review: PostgreSQL enforces it in every database, and no edit of `PostgresArchiveIndex.corpus` is proposed. The
+key is sorted under `pg_unicode_fast`, not under the default collation, because the generated tags' columns carry
+that collation and a non-default implicit collation prevails in the `UNION` with the metadata's tags. Measured in a
+database of the ICU locale `und`, with the two columns as the migrations declare them and `corpus`'s own expression:
+`pg_collation_for` of the sorted column is `pg_unicode_fast`, for a generation of a lineage, for one without and for
+a row without generated tags, and `TAG b B Tag tag` come out `B b TAG Tag tag`, where the default collation would
+give `b B tag Tag TAG`.
+
+One thing of the time filters the port does **not** fix, because PostgreSQL's answer depends on its plan: a *stored*
+`startedAt` that the cast refuses (an ingest admits every text `java.time.Instant.parse` accepts, so the year `0000`,
+a signed year, an offset of 16 hours or more). Measured through `PostgresSearch` on small tables: the statement that
+casts such a row fails (`StorageFailure` of class `Fault`), and only a statement with a time bound casts one.
+`search` failed for a session of the reader's corpus; `facets` and `tags` failed for a stored revision of any session,
+another owner's unreadable one included, so one such revision fails every reader's time-filtered facets and tag
+catalog. The in-memory index fails `projection` when it compares one in the reader's corpus. Not changed: for the owner.
 
 Outside the search slice the default collation also orders collector reports (`PostgresCollectorProgressStore.status`,
 with a limit of 100), a group's members (`Auth.groups`) and the owners a claim asks in turn (`claimHead` of
@@ -873,14 +969,14 @@ guarantees. R3: PostgreSQL adapter, strict in-memory implementation, one contrac
 | Trait | R1 | R2 | R3 | What has to change |
 |---|---|---|---|---|
 | `AccessEpochs` (F4) | clean | stated: only grow, advance in the unit of the change, what advances each, what advances neither | yes: `PostgresEpochs`, `DummyArchive`, `AccessEpochsContract` (8) | the session cases (F5) |
-| `StorageMaintenance` (F4) | clean; each step is an effect (`IO`), so that the loop can be cancelled between two units of a step as before | stated: invisible to the readers of the archive's content, with the one thing a pass is told by (`sweepStaged` deletes staged generations, which advances the security epoch) and what it is to a search (no hit changes; on PostgreSQL a semantic search may be refused `unavailable` until the leftovers are removed and reclaimed); never removes committed content; bounded; idempotent and resumable; safe beside writers | yes: `PostgresMaintenance`, `DummyArchive`, `StorageMaintenanceContract` (9) | the upload cases (F6); search in the invisibility case (F8) |
+| `StorageMaintenance` (F4) | clean; each step is an effect (`IO`), so that the loop can be cancelled between two units of a step as before | stated: invisible to the readers of the archive's content, with the one thing a pass is told by (`sweepStaged` deletes staged generations, which advances the security epoch) and what it is to a search (no hit changes; on PostgreSQL a semantic search may be refused `unavailable` until the leftovers are removed and reclaimed); never removes committed content; bounded; idempotent and resumable; safe beside writers | yes: `PostgresMaintenance`, `DummyArchive`, `StorageMaintenanceContract` (9) | the upload cases (F6). Search in the invisibility case is `SearchMaintenanceContract`'s since F8's branch holds F4 |
 | `ArchiveLifecycle` (F4) | clean in its own signature. `ArchiveDeclaration.profiles` is an `IndexProfileCatalog`, a type that still has `register(c: Connection)` (F10); the adapter no longer calls it (it registers `profiles.profiles` by its own statements) | stated: the first phase one atomic unit, a later phase one unit or a sequence of them (the backfill's batches); which units exclude each other across processes; every unit idempotent; the first phase step by step; the reseed | yes: `PostgresLifecycle`, `DummyArchive`, `ArchiveLifecycleContract` (9) | the session, token and account cases with the diagnostics (F5) |
 | `SessionArchive` (`Core.scala:347`) | signature clean. Leaks around it: `Application` took `PostgresArchive` (since F2 it takes `SessionReads`, and `PostgresArchive` for `GetRaw` alone); `ClaimOrder.claim` takes `PostgresArchive` and is the PostgreSQL adapter's own since F7: the worker's lanes claim through `JobClaims`, which the trait extends (the resume hint is opaque since F3b, the failure classes are the port's since F3a) | claims, failure records and holds since F3b; the claim of both orders with its rule since F7 (`JobClaims`: whom a claim asks, what it may take, what it ends on its way, what is free and what it passes, the bound, the take, the store's clock; `ClaimRule`); publications since F9 (invisible before the switch, the switch all or nothing, monotonic, resumable, a claim that is no longer current, incremental generations, retirement; `publicationParent`'s conditions; what the resume hint carries); `ingest` and the remaining write operations not yet | adapter and `DummyArchive` exist; the double lacks what 3.2 lists | `ingest`'s guarantees on the trait; what 3.2 leaves of a publication for F8 |
 | `IndexCheckpoints` | clean | documented | yes (2 contracts, 12 definitions) | none beyond the shared in-memory archive |
 | `SessionReads` (F2) | clean | stated: one state, visibility, views, indexing choices, budget, pages, and each read's charges | yes: `MemorySessionReads`, `SessionReadsContract` (32), `SessionReadsBoundaryContract` (2) | the whole-file read `raw` (F6); `Application` still takes `Auth` and `Database` (for its two credential transactions) and, for `GetRaw`, `PostgresArchive` (F5, F6) |
 | `PassageReader` | clean | the general guarantees are `SessionReads`'s (F2); none of its own | yes | Scaladoc |
 | `MessageSearchReader`, `ContextReader` | clean since F1 (they take `ReadBudget`); before: both took `ReadMaterialization`, whose methods take a `Connection` and a SQL selection | their charges (F1); the general guarantees are `SessionReads`'s (F2) | yes (26 definitions) | none |
-| `SearchIndex`, `ArchiveIndex` | **no**, same parameter | none | **no** in-memory implementation, **no** contract | 6.2 item 1; new in-memory implementations and contracts (slice F8) |
+| `SearchIndex`, `ArchiveIndex` | clean since F1 (they take `ReadBudget`); since F8 `searchLegacy`, the PostgreSQL adapter's exact oracle that no production code calls, is off the port, and `ArchiveIndex` has `ranking` (`ArchiveRanking`: the rule its relevance cursors name) | stated since F8: one state and the indexing fence, authorization before ranking, counting and limits, the count scope and the candidate window, every order and its ties, what a cursor is bound to, a semantic window complete or `unavailable`, the charges and where a backend charges selections of its own | yes since F8: `MemorySearch` in the shared in-memory archive; `SearchIndexContract` (25), `ArchiveIndexContract` (27); beside F4's ports `SearchMaintenanceContract` (5) and `IndexingReadPolicyContract` (2) | the suites through `Application`, `Mcp` and the WebSocket on both stores (F5); an expression hint store over the in-memory archive; the Historian case of `ArchiveSearchTest`; the two orders of 4.12 that PostgreSQL leaves to the default collation (owner) |
 | `ActivityIndex` | clean | partly | `DummyActivity`, over a planted seed, refuses the claim-order reads; since F7 `MemoryActivity` answers every read over the in-memory archive's state, and `ActivityClaimOrderContract` runs on the real schema; the PostgreSQL leg of `ActivityContract` still builds its own schema instead of the migrations (`test/ActivityTest.scala:440`) | the PostgreSQL leg of `ActivityContract` on the real schema; one in-memory index for both contracts |
 | `ExpressionHintStore` | clean | none | yes | Scaladoc |
 | `CollectorProgressStore` | clean | none | yes | Scaladoc (the 100-collector limit is atomic) |

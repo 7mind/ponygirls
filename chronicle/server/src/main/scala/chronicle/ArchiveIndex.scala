@@ -11,17 +11,115 @@ import java.util.{Base64,Locale,UUID}
 import scala.util.Try
 
 final case class ArchiveVector(operand: String,values: List[Double])
+/** How an archive index ranks a relevance-ordered page. The rule is the backend's (owner decision Q254), so a relevance
+  * cursor names the rule that produced the score it carries and an index refuses the cursor of any other rule
+  * ([[ArchivePaging.decode]]): a score means nothing under another rule. `score` is the form of a score's text in a
+  * cursor, a regular expression of the rule's own. */
+final class ArchiveRanking private (val cursorVersion: Int,val name: Option[String],val score: String) {
+  def validScore(text: String): Boolean = text.matches(score)
+  override def toString: String = name.fold(s"ArchiveRanking(version $cursorVersion)")(value => s"ArchiveRanking($value)")
+}
+object ArchiveRanking {
+  /** The version of a relevance cursor that names its rule in the member `ranking`. */
+  val namedCursorVersion=4
+  /** A rule that its cursors name. */
+  def named(name: String,score: String): ArchiveRanking = { Check.text(name,128); new ArchiveRanking(namedCursorVersion,Some(name),score) }
+  /** The rule of the relevance cursors of version 3, the format from before rules had names: it carries no name, and
+    * its version stands for the one rule that ever issued it (PostgresArchiveIndex.ranking), with scores as decimal
+    * fractions of at most 40 digits. */
+  val unnamed: ArchiveRanking = new ArchiveRanking(3,None,"0(\\.[0-9]{1,40})?")
+}
+/** The archive: every session a reader may read, by its head, with what is published of it ([[browse]]), and the same
+  * page with the places in the sources that made each row a result ([[sourceSearch]]). Unlike [[SearchIndex]], whose
+  * corpus is what is published, the archive lists heads whether or not anything is published of them. Whatever its
+  * backend:
+  *
+  *  - '''One state.''' The universe, the page, its count and its evidence come from one state of the store. A read fails
+  *    `unavailable`, "indexing policy changed during read; retry the request", when an owner's indexing was switched off
+  *    or on between the state it read and its return.
+  *  - '''The universe: authorization before matching, counting, ordering and limits.''' The rows are the heads of the
+  *    sessions the reader may read ([[SessionReads]]: visibility), published or not, whatever their owners' indexing.
+  *    Nothing of another session is a row, is counted, or takes a place in a candidate window. A row shows the head
+  *    revision (`head`, whose view has no generation), its last timestamp (the latest of its messages' times, else its
+  *    metadata's end, else its start) and message count, the job of the head revision under the owner's target profile
+  *    as `SessionReads.statuses` shows a job, and, only while the owner's indexing is on, what is published of the
+  *    session: the published view, its format and the published generation's tags among the row's tags
+  *    ([[ArchiveRows.tags]]). A published generation that is not in the current passage format fails the page
+  *    (`projection`).
+  *  - '''The expression''' (ArchiveExpression) is a Boolean formula over fields and text operands. A field means what
+  *    [[ArchiveRows.holds]] says of the row. A text operand selects, by the expression's mode: in `Lexical` the heads
+  *    that hold it ([[ArchiveProjection.holds]]: its fold occurs in a stored fragment of a metadata value or of a
+  *    message's text), an exact rule over every head whose owner's indexing is on; in `Semantic` the sessions with a
+  *    piece in the operand's ''candidate window'', which is at most [[SearchPolicy.candidatesPerLeg]] pieces nearest to
+  *    the operand's vector among the pieces of the published generations of the universe's sessions whose owner's
+  *    indexing is on and whose rows pass the expression's required field conjuncts
+  *    (ParsedArchiveExpression.candidateFilter); in `Hybrid` both. A window is complete or the read fails: when no more
+  *    pieces than its bound qualify, all of them are in it; a backend that cannot give an operand its nearest pieces
+  *    fails `unavailable` and returns no partial page. `NOT` excludes what an operand retrieved. An expression with a
+  *    text operand in a semantic mode needs each operand's vector (`unavailable` without one) and fails as
+  *    `SearchIndex.search` does for a reader that is no enabled user and for a profile of another embedding space.
+  *  - '''The count and its scope.''' `total` counts every row the expression selects, not the page. `textScope` says
+  *    what that is a count of: `ExactLexical` when no candidate window was consulted (the mode is `Lexical`, or there is
+  *    no text operand), `BoundedCandidateSets` with `annChunkLimitPerOperand` when one was.
+  *  - '''`matchedView`''' of a row: the head's view when a text operand that is not negated selected it literally; else
+  *    the published view when one selected it through its window; none when none did.
+  *  - '''Order.''' A page is `relevanceOrdered` exactly when the query prefers relevance and the expression has a text
+  *    operand that is not negated. Otherwise it is in the order of the query's column and direction,
+  *    [[ArchiveRows.ordering]]. A relevance-ordered page is ordered by the backend's score ([[ranking]]) descending,
+  *    rows of equal score by last timestamp descending, a row without one last, then by session id ascending.
+  *  - '''Cursors.''' `nextCursor` is present exactly when rows follow the page in its order. A cursor is bound to the
+  *    reader, the expression's text, the column, the direction and the kind of order, and a relevance cursor to the rule
+  *    that ranked its page: any other use is `invalid`, before a vector is asked for (Application). Its position is the
+  *    last row's key and session id; of a text key that has no bound (title, owner, project, branch, producer, model)
+  *    it carries an anchor instead, the row's revision and a digest of the key, which is read again when the cursor is
+  *    used: `conflict` when the session is no longer readable at that revision or its key there is another. Pages are
+  *    live, each of one state: between two reads rows may move. Over a store that does not change, pages repeat and
+  *    skip nothing. */
 trait ArchiveIndex {
+  /** The rule that ranks this index's relevance-ordered pages, as its cursors name it. */
+  def ranking: ArchiveRanking
+  /** One page of the archive: at most `query.limit` rows (1 to 100, else `invalid`) after the cursor's position.
+    * `parsed` is `query.expression` parsed; `vectors` holds the vector of each of its text operands when its mode is not
+    * `Lexical`. Charges nothing. */
   def browse(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector]): ArchiveResult
+  /** The page [[browse]] answers for the same arguments (at most [[ArchiveSearchPolicy.maximumPageSize]] rows, else
+    * `invalid`), with one entry of evidence for each of its rows, in their order: at most
+    * [[ArchiveSearchPolicy.maximumMatches]] places in the session's sources where a text operand that is not negated
+    * was found. A row of an owner whose indexing is off, and a row that no such operand selected, has none.
+    *
+    *  - ''Literal'' evidence (not in `Semantic` mode): of the head's messages that contain an operand under Find's rule
+    *    ([[TextFold.position]] of the operand in the message's text), the first by the operands' order in the
+    *    expression and then by the messages' positions; each is the head's view and the span of the operand's first
+    *    occurrence in that message, [[TextFold.occurrence]], in UTF-8 bytes of the stored text. A head that holds an
+    *    operand only in its metadata has no literal evidence.
+    *  - ''Semantic'' evidence (not in `Lexical` mode): of the session's pieces in the operands' candidate windows, the
+    *    nearest to their operand's vector first (then by the operands' order, the piece's ordinal and its id): each is
+    *    the published view, the piece's summary and its spans in their order. A piece is read through its view as the
+    *    session reads read one, so a retired or leftover generation fails the read as it fails them.
+    *  - When both kinds exist, one literal place and then the semantic ones; else up to the bound of one kind.
+    *
+    * Budget: every charge is made to a budget of the read's own of at most [[ArchiveSearchPolicy.maximumSourceBytes]],
+    * whatever the caller's, and passed on to `readBudget`; a refusal of either fails the read `read-budget` with
+    * nothing returned. Charged, each before it leaves the store: what the backend selects for the page with its
+    * lookahead and for a cursor's anchor, the view of each session evidence is read from ([[SessionReads]]) and the
+    * rows of the evidence. The measure is the port's ([[ReadBudget.bytes]], [[JsonUtf8Size]]) and so is the bound; which
+    * rows a backend selects to build a page is its own, so two backends may charge one search differently, while one
+    * store charges the same search of the same state the same. The serialized result is at most
+    * [[ArchiveSearchPolicy.maximumResultBytes]] (`read-budget`). A read the store cannot finish within
+    * [[ArchiveSearchPolicy.statementDeadlineMillis]] a statement fails `deadline`. */
   def sourceSearch(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],readBudget: ReadBudget): ArchiveSearchResult
 }
 private[chronicle] final case class ArchiveSql(text: String,args: List[Sql.Param])
 private[chronicle] final case class ArchiveCursor(query: String,sort: String,direction: String,owner: String,last: Option[String],id: UUID,anchor: Option[RevisionSortAnchor],relevanceScore: Option[String])
+/** The cursors of an archive page: formats the port fixes (owner decision Q254), opaque to a client. A cursor is the
+  * base64url text of a JSON object that binds the page's reader, expression, column and direction (digests and names)
+  * and carries the position `last` and the session id `id` of the page's last row. A column-ordered cursor is version
+  * 2 on every backend: `last` is the row's key ([[ArchiveRows.key]]), `null` for none, or an anchor (the revision and a
+  * digest of the key) for a column whose key has no bound. A relevance cursor carries `last` as `[score, timestamp]`
+  * and names the rule of its score ([[ArchiveRanking]]): version 4 with the member `ranking`, or version 3 for the one
+  * rule that has no name. */
 object ArchivePaging {
   private val cursorVersion=2
-  private val relevanceCursorVersion=3
-  private val maximumScoreScale=40
-  private def validScore(value: String): Boolean = value.matches(s"0(\\.[0-9]{1,$maximumScoreScale})?")
   private[chronicle] def referenced(sort: ArchiveSort): Boolean = sort match {
     case ArchiveSort.Title | ArchiveSort.Owner | ArchiveSort.Project | ArchiveSort.Branch | ArchiveSort.Producer | ArchiveSort.Model => true
     case _ => false
@@ -32,24 +130,28 @@ object ArchivePaging {
     val json=Json.obj("version"->Json.fromInt(cursorVersion),"query"->Json.fromString(Wire.hash(query.expression)),"owner"->Json.fromString(Wire.hash(owner)),"sort"->Json.fromString(query.sort.toString),"direction"->Json.fromString(query.direction.toString),"last"->last,"id"->Json.fromString(id.toString))
     Base64.getUrlEncoder.withoutPadding.encodeToString(json.noSpaces.getBytes(UTF_8))
   }
-  def relevanceCursor(query: ArchiveQuery,owner: String,score: String,timestamp: Option[String],id: UUID): String = {
-    Check(validScore(score),"internal","invalid ranked archive score")
+  def relevanceCursor(query: ArchiveQuery,owner: String,ranking: ArchiveRanking,score: String,timestamp: Option[String],id: UUID): String = {
+    Check(ranking.validScore(score),"internal","invalid ranked archive score")
     val last=Json.arr(Json.fromString(score),timestamp.fold(Json.Null)(Json.fromString))
-    val json=Json.obj("version"->Json.fromInt(relevanceCursorVersion),"query"->Json.fromString(Wire.hash(query.expression)),"owner"->Json.fromString(Wire.hash(owner)),"sort"->Json.fromString(query.sort.toString),"direction"->Json.fromString(query.direction.toString),"last"->last,"id"->Json.fromString(id.toString))
+    val rule=ranking.name.toList.map(name => "ranking"->Json.fromString(name))
+    val json=Json.fromFields(List("version"->Json.fromInt(ranking.cursorVersion))++rule++List("query"->Json.fromString(Wire.hash(query.expression)),"owner"->Json.fromString(Wire.hash(owner)),"sort"->Json.fromString(query.sort.toString),"direction"->Json.fromString(query.direction.toString),"last"->last,"id"->Json.fromString(id.toString)))
     Base64.getUrlEncoder.withoutPadding.encodeToString(json.noSpaces.getBytes(UTF_8))
   }
-  def decode(query: ArchiveQuery,owner: String,relevanceOrdered: Boolean): Option[ArchiveCursor] = query.cursor.map { value =>
+  /** The query's cursor, if it has one: `invalid` unless it is a cursor of this reader, expression, column, direction
+    * and kind of order and, when the page is relevance-ordered, of `ranking`. */
+  def decode(query: ArchiveQuery,owner: String,relevanceOrdered: Boolean,ranking: ArchiveRanking): Option[ArchiveCursor] = query.cursor.map { value =>
     val parsed=Try {
       val text=UTF_8.newDecoder().decode(ByteBuffer.wrap(Base64.getUrlDecoder.decode(value))).toString
       val c=Wire.parse(text).hcursor
-      val expectedVersion=if(relevanceOrdered) relevanceCursorVersion else cursorVersion
+      val expectedVersion=if(relevanceOrdered) ranking.cursorVersion else cursorVersion
       Check(c.get[Int]("version").toTry.get==expectedVersion,"invalid","invalid archive cursor version")
+      if(relevanceOrdered) ranking.name.foreach(name => Check(c.get[String]("ranking").toTry.get==name,"invalid","archive cursor of another ranking"))
       val selected=c.get[Json]("last").toTry.get
       val (score,position)=if(relevanceOrdered) {
         val parts=selected.asArray.getOrElse(throw DomainError("invalid","invalid ranked archive cursor"))
         Check(parts.size==2,"invalid","invalid ranked archive cursor")
         val score=parts.head.asString.getOrElse(throw DomainError("invalid","invalid ranked archive score"))
-        Check(validScore(score),"invalid","invalid ranked archive score")
+        Check(ranking.validScore(score),"invalid","invalid ranked archive score")
         (Some(score),parts(1))
       } else (None,selected)
       val anchor=if(!relevanceOrdered && referenced(query.sort) && !position.isNull) Some(RevisionSortAnchor.decode(position)) else None
@@ -74,9 +176,16 @@ private[chronicle] object LexicalCandidates {
     value.sliding(trigramWidth).filter(_.forall(ch => ch>='a' && ch<='z' || ch>='A' && ch<='Z' || ch>='0' && ch<='9')).map(_.toLowerCase(Locale.ROOT)).distinct.take(minimumTrigrams).size==minimumTrigrams
   def pattern(value: String): String = "%"+value.replace("\\","\\\\").replace("%","\\%").replace("_","\\_")+"%"
 }
+object PostgresArchiveIndex {
+  /** PostgreSQL's ranking of a relevance-ordered page: for each text operand that is not negated, 1/61 for a literal
+    * match and 1/(60+rank) for the session's rank by its nearest piece in the operand's window, summed as PostgreSQL
+    * `numeric`; a cursor carries the sum's text. The rule of the cursors without a name. */
+  val ranking: ArchiveRanking = ArchiveRanking.unnamed
+}
 final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: Config,budget: SemanticLegBudget) extends ArchiveIndex {
   def this(db: Database,archive: PostgresArchive,config: Config) = this(db,archive,config,SemanticLegBudget.production)
   import ArchiveExpression.*
+  val ranking: ArchiveRanking = PostgresArchiveIndex.ranking
   private val unicode = "COLLATE \"pg_unicode_fast\""
   private val columns = "c.*"
   /** `literalPositions`: by text operand index, the first matching message positions of the head's epoch, for the operands
@@ -298,7 +407,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       SemanticLeg.configure(c,budget)
     }
     val ranked=relevanceOrdered(query,parsed)
-    val position=ArchivePaging.decode(query,reader,ranked).map(resolve(c,reader,query,_,materialization))
+    val position=ArchivePaging.decode(query,reader,ranked,ranking).map(resolve(c,reader,query,_,materialization))
     val legs=if(bounded) parsed.textOperands.indices.toList else Nil
     lazy val visible=visibleCount(c,reader,parsed)
     def pageSql(passes: Map[Int,LegPass]): ArchiveSql = compile(reader,query,parsed,vectors,position,materialization.nonEmpty,passes)
@@ -339,7 +448,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     val values=page.take(query.limit)
     val next=if(page.size>query.limit) values.lastOption.map { row =>
       row.relevanceScore match {
-        case Some(score) => ArchivePaging.relevanceCursor(query,reader,score,row.key,row.value.head.id)
+        case Some(score) => ArchivePaging.relevanceCursor(query,reader,ranking,score,row.key,row.value.head.id)
         case None => ArchivePaging.cursor(query,reader,row.key,row.value.head.id,row.value.head.view.revision)
       }
     } else None

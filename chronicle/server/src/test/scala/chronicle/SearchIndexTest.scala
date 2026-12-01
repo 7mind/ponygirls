@@ -1,0 +1,550 @@
+package chronicle
+
+import cats.effect.unsafe.implicits.global
+import chronicle.api.*
+import io.circe.Json
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.UUID
+import scala.collection.mutable.ListBuffer
+
+/** What the [[SearchIndex]] port fixes, on both stores (slice F8 of the storage ports): the corpus and its authorization,
+  * the filters, the count scope and the candidate window, the order of hits and of facet values, the tag catalog with its
+  * matching rule, order and cursor, the charges, one state, and the fence of the owners' indexing choices.
+  *
+  * No case asserts what a backend defines (owner decision Q254): which pieces a non-empty text matches and how hits are
+  * scored. A non-empty text is asked only for what holds of every lexical language (its hits are hits of the empty
+  * text, counted and ordered as the port says). PostgreSQL's language and ranking are held by its own suites
+  * (McpSearchGuidanceTest, IndexedSearchTest, VersionedSearchTest, SemanticLegBudgetTest), the in-memory index's by
+  * MemorySearchRulesTest.
+  *
+  * The cases named "tag catalog" came whole from TagSearchTest, which keeps the cases of PostgreSQL's statements. */
+abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite {
+  private def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
+  private val none=SearchFilter(None,None,None,None,Nil)
+  private val east=List(1.0,0.0,0.0)
+  private def lexical(text: String,filter: SearchFilter=none,limit: Int=100,offset: Int=0): SearchQuery = SearchQuery(text,SearchMode.Lexical,filter,limit,offset)
+  private def tagQuery(text: String,after: Option[String],limit: Int): TagSearchQuery = TagSearchQuery(text,none,after,limit)
+  private def binary(values: List[String]): List[String] = values.sortWith((a,b) => java.util.Arrays.compareUnsigned(a.getBytes(UTF_8),b.getBytes(UTF_8))<0)
+  private def tagged(tags: List[String]): IngestRequest = { val original=Fixtures.snapshot(); original.copy(metadata=original.metadata.copy(tags=tags)) }
+  private def claim(s: ContractStore,owner: String): Claim = s.archive.claim(Set(s.config.profile),ClaimScope.Owner(owner),300).get
+  /** TagSearchTest's publication: one stored chunk for each list of generated tags. */
+  private def stored(s: ContractStore,owner: String,request: IngestRequest,tags: List[List[String]]): IngestReceipt = {
+    val receipt=s.archive.ingest(owner,request)
+    s.storePublication(claim(s,owner),tags.map(values => IndexedChunk(Chunk(UUID.randomUUID(),receipt.sessionId,"synthetic tag source","synthetic",values,Nil,0.0),ProblemPublicationFixtures.vector)))
+    receipt
+  }
+  /** A session of `count` stored pieces, each with the vector `vector` gives its index: more pieces than a publication
+    * of a case's own messages has, at the cost of one statement a piece. */
+  private def storedPieces(s: ContractStore,owner: String,count: Int,vector: Int => List[Double]): UUID = {
+    val receipt=s.archive.ingest(owner,Fixtures.snapshot())
+    s.storePublication(claim(s,owner),List.tabulate(count)(index => IndexedChunk(Chunk(UUID.randomUUID(),receipt.sessionId,"synthetic piece","synthetic",Nil,Nil,0.0),vector(index))))
+    receipt.sessionId
+  }
+  /** A session of one message a piece, each published with its vector; the pieces as they were published. */
+  private def published(s: ContractStore,owner: String,texts: List[String],vectors: List[List[Double]],change: Metadata => Metadata=identity,generated: List[String]=Nil): (UUID,List[Chunk]) = {
+    val base=Fixtures.snapshot()
+    val messages=texts.zipWithIndex.map((text,index) => Message(s"m$index",None,"user",text,None,index))
+    val raw=messages.map(value => Wire.encode(Message.codecJson,value).noSpaces).mkString("","\n","\n")
+    val request=base.copy(metadata=change(base.metadata),messages=messages,files=List(RawFile("source.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
+    val receipt=s.archive.ingest(owner,request); val taken=claim(s,owner)
+    assertEquals(taken.sessionId,receipt.sessionId)
+    val chunks=messages.map(message => Fragments.split(List(message)).head.copy(sessionId=receipt.sessionId,summary="synthetic summary",tags=generated))
+    assert(s.archive.publish(taken,chunks.zip(vectors).map(IndexedChunk.apply)))
+    (receipt.sessionId,chunks)
+  }
+  private def ids(result: SearchResult): List[UUID] = result.hits.map(_.session.id)
+  /** Every page of a query, in order, with the totals the pages reported. */
+  private def pages(s: ContractStore,reader: String,q: SearchQuery,vector: Option[List[Double]]): (List[SearchHit],Set[Int]) = {
+    val hits=ListBuffer.empty[SearchHit]; val totals=ListBuffer.empty[Int]; var offset=0; var more=true
+    while(more) { val page=s.search.search(reader,q.copy(offset=offset),vector); hits++=page.hits; totals+=page.total; offset+=q.limit; more=page.hits.nonEmpty }
+    (hits.toList,totals.toSet)
+  }
+  private def viewBytes(session: SessionInfo): Long = JsonUtf8Size(Json.obj("revision"->Json.fromInt(session.revision),"published"->session.view.generationId.fold(Json.Null)(id => Json.fromString(id.toString)),"indexed"->session.indexedRevision.fold(Json.Null)(Json.fromInt)))
+  private def recording(charges: ListBuffer[Long]): ReadBudget = ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { charges+=bytes; () } })
+  private def limited(bytes: Long): ReadBudget = ReadBudget.admitted(ReadAdmission.limited(bytes).unsafeRunSync())
+
+  test("the corpus is what is published of the sessions a reader may read: an unpublished head, a newer head's metadata, a replaced generation and another owner's session contribute no hit, count, facet or tag") { withStore { s =>
+    val (first,firstPieces)=published(s,"a",List("alpha one","alpha two"),List(east,east),_.copy(project=Some("kept"),tags=List("source-kept")),List("generated-kept"))
+    s.archive.ingest("a",Fixtures.snapshot().copy(metadata=Fixtures.snapshot().metadata.copy(project=Some("unpublished"),tags=List("source-unpublished"))))
+    published(s,"b",List("alpha private"),List(east),_.copy(project=Some("private"),tags=List("source-private")),List("generated-private"))
+    val all=s.search.search("a",lexical(""),None)
+    assertEquals(ids(all),List(first)); assertEquals(all.total,1); assertEquals(all.countScope,SearchCountScope.ExactMatches); assertEquals(all.rankingLimit,None)
+    val hit=all.hits.head; val view=s.archive.session("a",first).view
+    assertEquals(hit.session.view,view); assert(view.generationId.nonEmpty); assertEquals(hit.session.indexedRevision,Some(1))
+    assertEquals(hit.chunks.size,1); assertEquals(hit.chunks.head.score,hit.score)
+    assert(s.chunks("a",first,view).chunks.map(_.id).contains(hit.chunks.head.id)); assert(firstPieces.map(_.id).contains(hit.chunks.head.id))
+    assertEquals(s.search.facets("a",none),FacetsResult(List(Facet("kept",1)),List(Facet("main",1)),List(Facet("generated-kept",1),Facet("source-kept",1))))
+    assertEquals(s.search.tags("a",tagQuery("",None,100)),List(Facet("generated-kept",1),Facet("source-kept",1)))
+    // A newer head: the publication, with the metadata of its own revision, stays what is searched.
+    val source=s.headSnapshot("a",first).source
+    s.archive.ingest("a",Fixtures.snapshot().copy(source=source,expectedRevision=1,metadata=Fixtures.snapshot().metadata.copy(project=Some("pending"),tags=List("source-pending"))))
+    assertEquals(s.search.search("a",lexical("",none.copy(project=Some("kept"))),None).hits.map(_.session.view),List(view))
+    assertEquals(s.search.search("a",lexical("",none.copy(project=Some("pending"))),None).total,0)
+    assertEquals(s.search.facets("a",none).projects,List(Facet("kept",1)))
+    // The head published: its generation replaces the first one, pieces, metadata and tags.
+    val next=Iterator.continually(claim(s,"a")).find(_.sessionId==first).get; assertEquals(next.revision,2)
+    val replacement=Fragments.split(next.messages.decoded).head.copy(sessionId=first,summary="synthetic summary",tags=List("generated-next"))
+    assert(s.archive.publish(next,List(IndexedChunk(replacement,east))))
+    val republished=s.search.search("a",lexical(""),None)
+    assertEquals(republished.hits.map(_.chunks.head.id),List(replacement.id)); assertEquals(republished.total,1)
+    assertEquals(republished.hits.head.session.view,s.archive.session("a",first).view); assertNotEquals(republished.hits.head.session.view,view)
+    assertEquals(s.search.facets("a",none),FacetsResult(List(Facet("pending",1)),List(Facet("main",1)),List(Facet("generated-next",1),Facet("source-pending",1))))
+    assertEquals(s.search.tags("a",tagQuery("kept",None,100)),Nil)
+  }}
+
+  test("authorization precedes counting and every candidate limit: sharing, its end, a disabled owner and a purge decide the corpus of the next read in every mode") { withStore { s =>
+    val (own,_)=published(s,"a",List("needle own"),List(List(0.0,1.0,0.0)))
+    val (shared,_)=published(s,"b",List("needle shared"),List(east))
+    published(s,"c",List("needle private"),List(east))
+    def found(reader: String): Map[SearchMode,(Set[UUID],Int)] = SearchMode.all.map { mode =>
+      val result=s.search.search(reader,SearchQuery("",mode,none,100,0),Option.when(mode!=SearchMode.Lexical)(east))
+      mode -> (ids(result).toSet,result.total)
+    }.toMap
+    def all(expected: Set[UUID]): Map[SearchMode,(Set[UUID],Int)] = SearchMode.all.map(_ -> (expected,expected.size)).toMap
+    assertEquals(found("a"),all(Set(own)))
+    s.share("b","a"); s.share("c","b")
+    assertEquals(found("a"),all(Set(own,shared)),"sharing is direct: what c shares with b is not a's")
+    assertEquals(s.search.facets("a",none).projects,List(Facet("project",2)))
+    s.revokeSharing("b","a")
+    assertEquals(found("a"),all(Set(own)))
+    s.share("b","a"); s.disable("b")
+    assertEquals(found("a"),all(Set(own)),"a disabled owner's sessions are no one's corpus")
+    s.enable("b")
+    assertEquals(found("a"),all(Set(own,shared)))
+    s.purge(shared)
+    assertEquals(found("a"),all(Set(own)))
+    assertEquals(s.search.facets("a",none).projects,List(Facet("project",1)))
+  }}
+
+  test("authorization precedes a semantic leg's candidate bound: more pieces than the bound, of an owner the reader may not read and all nearer to the vector, take no place in the reader's window") { withStore { s =>
+    // The reader's one piece is far from the vector (a cosine distance of 0.29); each of the other owner's is within 0.006 of it.
+    val (own,_)=published(s,"a",List("needle own"),List(List(1.0,1.0,0.0)))
+    val foreign=storedPieces(s,"b",SearchPolicy.candidatesPerLeg+1,index => List(1.0,(index+1)*0.0001,0.0))
+    for(mode <- List(SearchMode.Semantic,SearchMode.Hybrid); text <- List("","needle")) {
+      // Safe under an approximate vector index: the reader's corpus is one piece, fewer than the bound, and of such a
+      // corpus the port has every session found and counted, or the read failed. A non-empty text adds a leg of pieces
+      // that match it, whatever a backend's language makes of it, and those are pieces of the same one session.
+      val result=s.search.search("a",SearchQuery(text,mode,none,100,0),Some(east))
+      assertEquals((ids(result),result.total),(List(own),1),s"$mode '$text'")
+    }
+    // The other owner's pieces are searchable and more than a window holds. Safe: whichever of them a window of the
+    // bound's size holds, they are pieces of one session, and a window that came short would fail the read.
+    val theirs=s.search.search("b",SearchQuery("",SearchMode.Semantic,none,100,0),Some(east))
+    assertEquals((ids(theirs),theirs.total,theirs.rankingLimit),(List(foreign),1,Some(SearchPolicy.candidatesPerLeg)))
+  }}
+
+  test("a lexical search has no candidate bound: two sessions, each of more matching pieces than a leg's bound, are both hits, and the count is 2") { withStore { s =>
+    // The empty text matches every piece on every backend, so each session matches with 1,001 pieces: a leg cut at
+    // 1,000 pieces, in an order that keeps a session's pieces together, holds pieces of one session only, whichever
+    // session's id is the lesser. Exact: a lexical search consults no vector index.
+    val sessions=List.fill(2)(storedPieces(s,"a",SearchPolicy.candidatesPerLeg+1,index => List(1.0,(index+1)*0.0001,0.0)))
+    val result=s.search.search("a",lexical(""),None)
+    assertEquals((ids(result).toSet,result.total,result.countScope,result.rankingLimit),(sessions.toSet,2,SearchCountScope.ExactMatches,None))
+    assertEquals(pages(s,"a",lexical("",limit=1),None),(result.hits,Set(2)))
+  }}
+
+  test("a reader that is no enabled user has an empty corpus, and no semantic leg") { withStore { s =>
+    published(s,"a",List("needle"),List(east)); s.share("a","b"); s.disable("b")
+    val empty=s.search.search("b",lexical(""),None)
+    assertEquals((empty.hits,empty.total),(Nil,0))
+    assertEquals(s.search.facets("b",none),FacetsResult(Nil,Nil,Nil)); assertEquals(s.search.tags("b",tagQuery("",None,100)),Nil)
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(intercept[DomainError](s.search.search("b",SearchQuery("",mode,none,10,0),Some(east))).code,"unauthorized"))
+  }}
+
+  test("filters narrow the corpus before counting: project and branch exactly, the start time within inclusive bounds, every tag among the metadata's or the generation's") { withStore { s =>
+    val (chosen,_)=published(s,"a",List("one"),List(east),_.copy(project=Some("Chosen"),gitBranch=Some("branch"),startedAt=Some("2026-02-03T00:00:00Z"),tags=List("shared","source")),List("shared","generated"))
+    val (other,_)=published(s,"a",List("two"),List(east),_.copy(project=Some("other"),gitBranch=Some("branch"),startedAt=Some("2026-03-01T00:00:00Z"),tags=List("shared")),List("generated"))
+    val (untimed,_)=published(s,"a",List("three"),List(east),_.copy(project=None,gitBranch=None,startedAt=None,tags=List("shared")),Nil)
+    def found(filter: SearchFilter): Set[UUID] = { val result=s.search.search("a",lexical("",filter),None); assertEquals(result.total,result.hits.size); ids(result).toSet }
+    assertEquals(found(none),Set(chosen,other,untimed))
+    assertEquals(found(none.copy(project=Some("Chosen"))),Set(chosen)); assertEquals(found(none.copy(project=Some("chosen"))),Set.empty[UUID],"a project is compared exactly")
+    assertEquals(found(none.copy(gitBranch=Some("branch"))),Set(chosen,other))
+    assertEquals(found(none.copy(after=Some("2026-02-03T00:00:00Z"))),Set(chosen,other),"the lower bound is inclusive, and a session without a start passes no bound")
+    assertEquals(found(none.copy(before=Some("2026-02-03T00:00:00Z"))),Set(chosen),"the upper bound is inclusive")
+    // Away from half a microsecond a time is at its nearest microsecond, which may be in the next second (the halves: the next case).
+    assertEquals(found(none.copy(after=Some("2026-02-03T00:00:00.000000499Z"),before=Some("2026-02-02T23:59:59.999999501Z"))),Set(chosen),"each bound at its nearest microsecond")
+    assertEquals(found(none.copy(after=Some("2026-02-03T00:00:00.000000501Z"),before=Some("2026-02-28T00:00:00Z"))),Set.empty[UUID])
+    assertEquals(found(none.copy(before=Some("2026-02-02T23:59:59.999999499Z"))),Set.empty[UUID])
+    assertEquals(found(none.copy(after=Some("2026-02-03T00:00:01Z"),before=Some("2026-02-28T00:00:00Z"))),Set.empty[UUID])
+    assertEquals(found(none.copy(tags=List("source","generated"))),Set(chosen)); assertEquals(found(none.copy(tags=List("shared","generated"))),Set(chosen,other))
+    assertEquals(found(none.copy(tags=List("Generated"))),Set.empty[UUID],"a tag is compared exactly")
+    assertEquals(found(none.copy(project=Some("Chosen"),tags=List("missing"))),Set.empty[UUID])
+    // Facets and the tag catalog count distinct sessions of the same filtered corpus, not the pieces that carry a tag.
+    assertEquals(s.search.facets("a",none).tags,List(Facet("shared",3),Facet("generated",2),Facet("source",1)))
+    assertEquals(s.search.facets("a",none.copy(tags=List("source","generated"))),FacetsResult(List(Facet("Chosen",1)),List(Facet("branch",1)),List(Facet("generated",1),Facet("shared",1),Facet("source",1))))
+    assertEquals(s.search.tags("a",TagSearchQuery("",none.copy(project=Some("other")),None,100)),List(Facet("generated",1),Facet("shared",1)))
+    val malformed=List(none.copy(project=Some("")),none.copy(project=Some("x"*257)),none.copy(gitBranch=Some("x"*257)),none.copy(after=Some("not a timestamp")),none.copy(before=Some("2026-02-03")),none.copy(tags=List.fill(33)("a")),none.copy(tags=List("")),none.copy(tags=List("x"*129)))
+    malformed.foreach { filter =>
+      assertEquals(intercept[DomainError](s.search.search("a",lexical("",filter),None)).code,"invalid",filter.toString)
+      assertEquals(intercept[DomainError](s.search.facets("a",filter)).code,"invalid",filter.toString)
+    }
+  }}
+
+  test("a time filter places a start and a bound where SearchPolicy.microsecond does: half a microsecond is not rounded as a decimal, a second 60 is the next minute's start, and a bound outside the rule's domain fails the read") { withStore { s =>
+    val labels=scala.collection.mutable.Map.empty[UUID,String]
+    def started(label: String,text: String): UUID = { val id=published(s,"a",List("timed"),List(east),_.copy(startedAt=Some(text),tags=List(label)))._1; labels(id)=label; id }
+    val exact126=started("exact126","2026-02-03T00:00:00.000126Z"); val exact127=started("exact127","2026-02-03T00:00:00.000127Z")
+    // Halves of a microsecond as PostgreSQL's cast reads them: .0001265 is 127 microseconds and .0001255 is 125, where the
+    // decimal rounding to the even one gives 126 for both.
+    val up=started("up","2026-02-03T00:00:00.0001265Z"); val down=started("down","2026-02-03T00:00:00.0001255Z")
+    val leap=started("leap","2026-02-03T23:59:60Z")
+    /** The sessions a lexical search finds under the bounds; the tag catalog and the facets list the same sessions' tags. */
+    def found(after: Option[String],before: Option[String]): Set[UUID] = {
+      val filter=none.copy(after=after,before=before)
+      val result=s.search.search("a",lexical("",filter),None); assertEquals(result.total,result.hits.size)
+      val tags=ids(result).map(labels).sorted
+      assertEquals(s.search.tags("a",TagSearchQuery("",filter,None,100)),tags.map(Facet(_,1)),filter.toString)
+      assertEquals(s.search.facets("a",filter).tags.sortBy(_.value),tags.map(Facet(_,1)),filter.toString)
+      ids(result).toSet
+    }
+    def at(text: String): Set[UUID] = found(Some(text),Some(text))
+    assertEquals(found(None,Some("2026-02-03T00:00:00.0001265Z")),Set(down,exact126,exact127,up),"a bound of .0001265 is at 127 microseconds: the start at .000127 passes it")
+    assertEquals(found(Some("2026-02-03T00:00:00.0001265Z"),None),Set(exact127,up,leap))
+    assertEquals(at("2026-02-03T00:00:00.000127Z"),Set(exact127,up),"a stored start of .0001265 is at 127 microseconds")
+    assertEquals(at("2026-02-03T00:00:00.000126Z"),Set(exact126),"neither half is at 126 microseconds")
+    assertEquals(found(None,Some("2026-02-03T00:00:00.0001255Z")),Set(down),"a bound of .0001255 is at 125 microseconds")
+    assertEquals(at("2026-02-03T00:00:00.000125Z"),Set(down))
+    assertEquals(at("2026-02-03T00:00:00.000126500Z"),Set(exact127,up),"zeros after the last digit change nothing")
+    // The second 60 is the start of the next minute, here of the next day; so is 24:00:00; an offset is taken off.
+    List("2026-02-04T00:00:00Z","2026-02-03T23:59:60Z","2026-02-03T24:00:00Z","2026-02-04T01:00:00+01:00","2026-02-03T08:00:01-15:59:59").foreach(text => assertEquals(at(text),Set(leap),text))
+    assertEquals(found(None,Some("2026-02-03T23:59:59.999999Z")),Set(down,exact126,exact127,up),"the JVM reads a second 60 as the second 59")
+    // A bound that is an instant and outside the rule's domain cannot be compared: every read fails, with the refusal
+    // `invalid` or with a storage failure, for a reader with an empty corpus too.
+    val outside=List("0000-01-01T00:00:00Z","+10000-01-01T00:00:00Z","-0001-01-01T00:00:00Z","2026-02-03T00:00:00+16:00","2026-02-03T00:00:00-18:00","2026-02-03T23:59:60.5Z","2026-02-03T23:59:60.000000501Z")
+    assertEquals(s.search.search("c",lexical(""),None).total,0)
+    for(bound <- outside; filter <- List(none.copy(after=Some(bound)),none.copy(before=Some(bound)),none.copy(project=Some("absent"),after=Some(bound))); reader <- List("a","c")) {
+      val reads: List[(String,() => Any)]=SearchMode.all.map(mode => s"search $mode" -> (() => s.search.search(reader,SearchQuery("",mode,filter,10,0),Option.when(mode!=SearchMode.Lexical)(east))))++
+        List("facets" -> (() => s.search.facets(reader,filter)),"tags" -> (() => s.search.tags(reader,TagSearchQuery("",filter,None,10))))
+      reads.foreach { (name,read) =>
+        scala.util.Try(read()) match {
+          case scala.util.Failure(DomainError("invalid",_)) | scala.util.Failure(_: StorageFailure) => ()
+          case other => fail(s"$name by $reader with $filter: $other, where the read fails `invalid` or with a storage failure")
+        }
+      }
+    }
+    // The bounds next to the domain's ends are compared.
+    assertEquals(found(Some("0001-01-01T00:00:00Z"),Some("9999-12-31T23:59:59.999999999Z")),Set(down,exact126,exact127,up,leap))
+    assertEquals(found(Some("2026-02-03T23:59:60.0000005Z"),Some("2026-02-04T15:59:59+15:59:59")),Set(leap),"a second 60 with a fraction of no microsecond, and an offset under 16 hours")
+  }}
+
+  test("a lexical search counts exactly and pages in the port's order without repeating or skipping; the hits of a text are hits of the empty text") { withStore { s =>
+    val sessions=(0 until 7).map(index => published(s,"a",List(s"copper bridge $index",s"copper tunnel $index"),List(east,east))._1).toSet
+    published(s,"b",List("copper private"),List(east))
+    val whole=s.search.search("a",lexical(""),None)
+    assertEquals(ids(whole).toSet,sessions); assertEquals(whole.total,7); assertEquals(whole.countScope,SearchCountScope.ExactMatches); assertEquals(whole.rankingLimit,None)
+    assertEquals(whole.hits,whole.hits.sorted(using SearchPolicy.hitOrder),"score descending, then session id ascending")
+    val (paged,totals)=pages(s,"a",lexical("",limit=3),None)
+    assertEquals(paged,whole.hits); assertEquals(totals,Set(7))
+    assertEquals(s.search.search("a",lexical("",offset=7),None).hits,Nil)
+    List("copper","copper bridge","bridge 3","absentword").foreach { text =>
+      val result=s.search.search("a",lexical(text),None)
+      assert(ids(result).toSet.subsetOf(sessions),text); assertEquals(result.total,result.hits.size,text); assertEquals(ids(result).distinct,ids(result),text)
+      assertEquals(result.hits,result.hits.sorted(using SearchPolicy.hitOrder),text)
+      val (again,counted)=pages(s,"a",lexical(text,limit=2),None)
+      assertEquals(again,result.hits,text); assertEquals(counted,Set(result.total),text)
+      result.hits.foreach(hit => assertEquals(hit.chunks.map(_.score),List(hit.score),text))
+    }
+    List(lexical("",limit=0),lexical("",limit=101),lexical("",offset= -1),lexical("",offset=100001),lexical("x"*2049)).foreach(q => assertEquals(intercept[DomainError](s.search.search("a",q,None)).code,"invalid",q.toString))
+  }}
+
+  test("a semantic or hybrid search finds and counts every session of a corpus that fits its window, one hit a session, and bounds the offset by the window") { withStore { s =>
+    val vectors=List(List(1.0,0.0,0.0),List(0.0,1.0,0.0),List(0.0,0.0,1.0),List(-1.0,0.0,0.0),List(1.0,1.0,0.0))
+    val sessions=vectors.zipWithIndex.map((vector,index) => published(s,"a",List(s"copper $index",s"bridge $index"),List(vector,List(0.5,0.5,0.5))))
+    published(s,"b",List("copper private"),List(east))
+    List(SearchMode.Semantic -> SearchPolicy.candidatesPerLeg,SearchMode.Hybrid -> SearchPolicy.candidatesPerLeg*2).foreach { (mode,bound) =>
+      List("","copper").foreach { text =>
+        val q=SearchQuery(text,mode,none,100,0)
+        val result=s.search.search("a",q,Some(east))
+        assertEquals(ids(result).toSet,sessions.map(_._1).toSet,s"$mode '$text'"); assertEquals(result.total,5); assertEquals(ids(result).distinct,ids(result))
+        assertEquals(result.countScope,SearchCountScope.CandidateWindow); assertEquals(result.rankingLimit,Some(bound))
+        assertEquals(result.hits,result.hits.sorted(using SearchPolicy.hitOrder),s"$mode '$text'")
+        result.hits.foreach { hit =>
+          val pieces=sessions.find(_._1==hit.session.id).get._2.map(_.id)
+          assertEquals(hit.chunks.map(_.score),List(hit.score)); assert(pieces.contains(hit.chunks.head.id)); assertEquals(hit.session.view,s.archive.session("a",hit.session.id).view)
+        }
+        val (paged,totals)=pages(s,"a",q.copy(limit=2),Some(east))
+        assertEquals(paged,result.hits); assertEquals(totals,Set(5))
+        assertEquals(intercept[DomainError](s.search.search("a",q.copy(offset=bound),Some(east))).code,"invalid")
+        assertEquals(s.search.search("a",q.copy(offset=bound-1),Some(east)).hits,Nil)
+      }
+      val q=SearchQuery("",mode,none,10,0)
+      assertEquals(intercept[DomainError](s.search.search("a",q,None)).code,"unavailable","no vector")
+      List(List(1.0,0.0),List(0.0,0.0,0.0),List(1.0,0.0,Double.NaN)).foreach(vector => assertEquals(intercept[DomainError](s.search.search("a",q,Some(vector))).code,"invalid",vector.toString))
+      assertEquals(s.search.search("a",q.copy(filter=none.copy(tags=List("absent"))),Some(east)).total,0)
+    }
+  }}
+
+  test("a semantic leg needs every profile of the reader's corpus in the configured embedding space; lexical search and the tag catalog do not") { withStore { s =>
+    val (own,_)=published(s,"a",List("needle"),List(east),_.copy(tags=List("available")))
+    s.retarget("a","unresolvable")
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(intercept[DomainError](s.search.search("a",SearchQuery("",mode,none,10,0),Some(east))).code,"unavailable"))
+    assertEquals(ids(s.search.search("a",lexical(""),None)),List(own))
+    assertEquals(s.search.tags("a",tagQuery("",None,100)),List(Facet("available",1)))
+    // Each of the two checks alone: the profile of a session's owner in another reader's corpus, and the reader's own target
+    // when nothing in its corpus has one.
+    s.share("a","b")
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(intercept[DomainError](s.search.search("b",SearchQuery("",mode,none,10,0),Some(east))).code,"unavailable","the corpus of b holds a's session"))
+    assertEquals(ids(s.search.search("b",lexical(""),None)),List(own))
+    s.retarget("c","unresolvable")
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(intercept[DomainError](s.search.search("c",SearchQuery("",mode,none,10,0),Some(east))).code,"unavailable","c's own target, its corpus empty"))
+    assertEquals(s.search.search("c",lexical(""),None).total,0)
+  }}
+
+  test("the owner's indexing choice gates the corpus for every reader, not the reader's own choice; switched on again, the same publication is found") { withStore { s =>
+    val (allowed,_)=published(s,"a",List("needle allowed"),List(east),_.copy(tags=List("source-allowed")),List("generated-allowed"))
+    val (shared,_)=published(s,"b",List("needle shared"),List(east),_.copy(tags=List("source-shared")),List("generated-shared"))
+    s.share("b","a"); s.share("a","b")
+    def hits(reader: String,expected: Set[UUID]): Unit = SearchMode.all.foreach { mode =>
+      val result=s.search.search(reader,SearchQuery("",mode,none,20,0),Option.when(mode!=SearchMode.Lexical)(east))
+      assertEquals((ids(result).toSet,result.total),(expected,expected.size),s"$reader $mode")
+    }
+    hits("a",Set(allowed,shared)); hits("b",Set(allowed,shared))
+    val view=s.archive.session("a",shared).view
+    s.chooseIndexing("b",false)
+    hits("a",Set(allowed)); hits("b",Set(allowed))
+    val expected=List(Facet("generated-allowed",1),Facet("source-allowed",1))
+    List("a","b").foreach { reader => assertEquals(s.search.facets(reader,none).tags,expected); assertEquals(s.search.tags(reader,tagQuery("",None,10)),expected) }
+    s.chooseIndexing("b",true)
+    hits("a",Set(allowed,shared))
+    assertEquals(s.search.search("a",lexical(""),None).hits.find(_.session.id==shared).map(_.session.view),Some(view),"the retained publication is found again")
+  }}
+
+  test("a read fails unavailable when an owner's indexing is switched while it runs, and answers when a choice switches nothing") { withStore { s =>
+    published(s,"a",List("needle"),List(east),_.copy(tags=List("tag")))
+    var change=Option.empty[() => Unit]
+    val budget=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { change.foreach(_()); change=None } })
+    val reads: List[(String,() => Any)]=List(
+      "search" -> (() => s.search.search("a",lexical(""),None,budget)),
+      "facets" -> (() => s.search.facets("a",none,budget)),
+      "tags" -> (() => s.search.tags("a",tagQuery("",None,10),budget)))
+    reads.foreach { (name,read) =>
+      change=Some(() => s.chooseIndexing("c",false))
+      val failure=intercept[DomainError](read()); assertEquals(failure.code,"unavailable",name); assert(failure.detail.contains("indexing policy changed"),name)
+      change=Some(() => s.chooseIndexing("c",false))
+      read()
+      s.chooseIndexing("c",true)
+    }
+  }}
+
+  test("one state: what a read's own budget changes while it is charged is not in its answer, and is in the next one") { withStore { s =>
+    val (shared,_)=published(s,"a",List("needle"),List(east),_.copy(tags=List("visible")),List("also-visible"))
+    s.share("a","b")
+    var change=Option.empty[() => Unit]
+    def budget(): ReadBudget = { change=Some(() => s.revokeSharing("a","b")); ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { change.foreach(_()); change=None } }) }
+    assertEquals(s.search.tags("b",tagQuery("",None,2),budget()),List(Facet("also-visible",1),Facet("visible",1)))
+    assertEquals(change,None); assertEquals(s.search.tags("b",tagQuery("",None,2)),Nil)
+    s.share("a","b")
+    assertEquals(ids(s.search.search("b",lexical(""),None,budget())),List(shared)); assertEquals(s.search.search("b",lexical(""),None).total,0)
+    s.share("a","b")
+    assertEquals(s.search.facets("b",none,budget()).tags,List(Facet("also-visible",1),Facet("visible",1))); assertEquals(s.search.facets("b",none).tags,Nil)
+  }}
+
+  test("a published leftover in an old format makes facets, the tag catalog and the search that returns it unavailable; a retired publication fails the search that returns it") { withStore { s =>
+    val (id,_)=published(s,"a",List("needle"),List(east),identity,List("generated"))
+    val view=s.archive.session("a",id).view
+    val reads: List[() => Any]=List(() => s.search.search("a",lexical(""),None),() => s.search.facets("a",none),() => s.search.tags("a",tagQuery("",None,100)))
+    reads.foreach(read => read())
+    s.leftover(view.generationId.get)(reads.foreach(read => assertEquals(intercept[DomainError](read()).code,"unavailable")))
+    assertEquals(ids(s.search.search("a",lexical(""),None)),List(id))
+    s.retire(view.generationId.get)
+    assertEquals(intercept[DomainError](s.search.search("a",lexical(""),None)).code,"indexed-view-retired")
+  }}
+
+  test("an admitted lexical search charges its references, then each hit's view, then the hits' rows; facets and a tag page charge their rows; one byte less returns nothing") { withStore { s =>
+    val first=published(s,"a",List("needle one"),List(east),_.copy(tags=List("t1","t2"))); val second=published(s,"a",List("needle \"two\" \\ 🙂"),List(east),_.copy(tags=List("t2")))
+    val pieces=(first._2++second._2).map(chunk => chunk.id -> chunk).toMap
+    val charges=ListBuffer.empty[Long]
+    val result=s.search.search("a",lexical(""),None,recording(charges))
+    assertEquals(result.hits.size,2)
+    def reference(hit: Option[SearchHit]): Long = JsonUtf8Size(Json.obj("total"->Json.fromInt(result.total),"id"->hit.fold(Json.Null)(value => Json.fromString(value.chunks.head.id.toString)),
+      "generation"->hit.flatMap(_.session.view.generationId).fold(Json.Null)(id => Json.fromString(id.toString)),"session_id"->hit.fold(Json.Null)(value => Json.fromString(value.session.id.toString)),
+      "revision"->hit.fold(Json.Null)(value => Json.fromInt(value.session.view.revision)),"score"->hit.fold(Json.Null)(value => Json.fromDoubleOrNull(value.score))))
+    def rows(hit: SearchHit): Long = ReadBudget.bytes(Json.obj("owner"->Json.fromString(hit.session.ownerId),"revision"->Json.fromInt(hit.session.revision),"indexed"->hit.session.indexedRevision.fold(Json.Null)(Json.fromInt),
+      "metadata"->Wire.encode(Metadata.codecJson,hit.session.metadata),"source"->Wire.encode(SourceIdentity.codecJson,hit.session.source),"completion"->Json.fromString(hit.session.completion.toString),"redacted"->Json.fromBoolean(hit.session.redacted)))+
+      ReadBudget.bytes(Json.obj("id"->Json.fromString(hit.chunks.head.id.toString),"value"->Wire.encode(Chunk.codecJson,pieces(hit.chunks.head.id))))
+    assertEquals(charges.toList,List(result.hits.map(hit => reference(Some(hit))).sum)++result.hits.map(hit => viewBytes(hit.session))++List(result.hits.map(rows).sum))
+    assertEquals(s.search.search("a",lexical(""),None,limited(charges.sum)),result)
+    assertEquals(intercept[DomainError](s.search.search("a",lexical(""),None,limited(charges.sum-1))).code,"read-budget")
+    charges.clear()
+    assertEquals(s.search.search("a",lexical("",none.copy(project=Some("absent"))),None,recording(charges)).hits,Nil)
+    assertEquals(charges.toList,List(JsonUtf8Size(Json.obj("total"->Json.fromInt(0),"id"->Json.Null,"generation"->Json.Null,"session_id"->Json.Null,"revision"->Json.Null,"score"->Json.Null)),0L))
+    charges.clear()
+    val facets=s.search.facets("a",none,recording(charges))
+    def facetRows(kind: Int,values: List[Facet]): Long = values.zipWithIndex.map((facet,index) => ReadBudget.bytes(Json.obj("kind"->Json.fromInt(kind),"ordinal"->Json.fromInt(index+1),"value"->Json.fromString(facet.value),"n"->Json.fromInt(facet.count)))).sum
+    assertEquals(charges.toList,List(facetRows(0,facets.projects)+facetRows(1,facets.branches)+facetRows(2,facets.tags)))
+    assertEquals(facets.tags,List(Facet("t2",2),Facet("t1",1)))
+    assertEquals(intercept[DomainError](s.search.facets("a",none,limited(charges.sum-1))).code,"read-budget"); assertEquals(s.search.facets("a",none,limited(charges.sum)),facets)
+    charges.clear()
+    val tags=s.search.tags("a",tagQuery("",None,100),recording(charges))
+    assertEquals(charges.toList,List(tags.map(facet => ReadBudget.bytes(Json.obj("value"->Json.fromString(facet.value),"n"->Json.fromInt(facet.count)))).sum))
+    assertEquals(intercept[DomainError](s.search.tags("a",tagQuery("",None,100),limited(charges.sum-1))).code,"read-budget"); assertEquals(s.search.tags("a",tagQuery("",None,100),limited(charges.sum)),tags)
+  }}
+
+  test("a semantic search charges the same search of the same state the same, and one byte less returns nothing") { withStore { s =>
+    published(s,"a",List("needle one","needle two"),List(east,List(0.0,1.0,0.0)))
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
+      val q=SearchQuery("needle",mode,none,10,0); val charges=ListBuffer.empty[Long]
+      val result=s.search.search("a",q,Some(east),recording(charges))
+      assert(charges.sum>0)
+      assertEquals(s.search.search("a",q,Some(east),limited(charges.sum)),result)
+      assertEquals(intercept[DomainError](s.search.search("a",q,Some(east),limited(charges.sum-1))).code,"read-budget")
+    }
+  }}
+
+  test("facets list a field's 100 values of the highest counts, by count descending and equal counts by code point") { withStore { s =>
+    val values=(0 until 128).map(index => f"tag-$index%03d").toList
+    values.grouped(32).foreach(group => stored(s,"a",tagged(group),List(Nil)))
+    assertEquals(s.search.facets("a",none).tags,values.take(100).map(Facet(_,1)))
+    assertEquals(s.search.search("a",lexical("",none.copy(tags=List(values.last))),None).total,1,"a value beyond the 100 is still a tag of its session")
+    // Equal counts in code point order, which is not the order of UTF-16 units: U+FFFD before U+10000.
+    stored(s,"b",tagged(Nil),List(List("b","B","\ufffd","\ud800\udc00","a","Z")))
+    stored(s,"b",tagged(List("popular")),List(List("popular")))
+    stored(s,"b",tagged(List("popular")),List(Nil))
+    assertEquals(s.search.facets("b",none).tags,List(Facet("popular",2),Facet("B",1),Facet("Z",1),Facet("a",1),Facet("b",1),Facet("\ufffd",1),Facet("\ud800\udc00",1)))
+    // The tag catalog of the same tags, one a page: by code point of the tag itself, not of its fold (`B` before `a`).
+    // At most one page more than the catalog has tags: a cursor that is not exclusive repeats a tag and fails the comparison instead of paging for ever.
+    val catalog=Iterator.unfold(Option.empty[String])(after => s.search.tags("b",tagQuery("",after,1)).headOption.map(facet => facet.value -> Some(facet.value))).take(8).toList
+    assertEquals(catalog,List("B","Z","a","b","popular","\ufffd","\ud800\udc00"))
+  }}
+
+  // The tag catalog: the cases of TagSearchTest that assert what the port fixes, whole.
+  test("tag catalog: more than 100 tags traverse exact binary keyset pages through the empty end page") { withStore { s =>
+    val values=(0 until 205).map(i => f"tag-$i%03d").toList++List("A","a","\ue000","🐎")
+    stored(s,"a",tagged(Nil),values.grouped(20).toList)
+    val search=s.search
+    val expected=binary(values).map(Facet(_,1))
+    val first=search.tags("a",tagQuery("",None,100))
+    val second=search.tags("a",tagQuery("",Some(first.last.value),100))
+    val third=search.tags("a",tagQuery("",Some(second.last.value),100))
+    assertEquals(first.size,100); assertEquals(second.size,100); assertEquals(third.size,9)
+    assertEquals(first++second++third,expected)
+    assertEquals(search.tags("a",tagQuery("",Some(third.last.value),100)),Nil)
+    assertEquals(search.tags("a",tagQuery("",Some("tag-050x"),3)),List("tag-051","tag-052","tag-053").map(Facet(_,1)))
+    assertEquals(search.tags("a",tagQuery("",Some("zzzz"),100)),expected.filter(facet => java.util.Arrays.compareUnsigned(facet.value.getBytes(UTF_8),"zzzz".getBytes(UTF_8))>0))
+    val exact=search.tags("a",tagQuery("tag-00",None,10))
+    assertEquals(exact,(0 until 10).map(i => Facet(f"tag-$i%03d",1)).toList)
+    assertEquals(search.tags("a",tagQuery("tag-00",Some(exact.last.value),10)),Nil)
+    assertEquals(search.tags("a",tagQuery("",None,1)),expected.take(1))
+  }}
+
+  test("tag catalog: a legal empty metadata tag traverses with an explicit empty exclusive position") { withStore { s =>
+    stored(s,"a",tagged(List("","next")),List(Nil))
+    val search=s.search
+    assertEquals(search.tags("a",tagQuery("",None,1)),List(Facet("",1)))
+    assertEquals(search.tags("a",tagQuery("",Some(""),1)),List(Facet("next",1)))
+    assertEquals(search.tags("a",tagQuery("",Some("next"),1)),Nil)
+  }}
+
+  test("tag catalog: literal Unicode-lower substrings preserve exact distinct values whitespace and punctuation") { withStore { s =>
+    val values=List("A","a","Ä","ä","Σ","σ","ς","ẞ","ß","ss","Straße","STRASSE","é","e\u0301","🐎","𐐀","𐐨","  padded  ","100%","under_score","a/b","a\\b","a\"b","a'b")
+    stored(s,"a",tagged(Nil),List(values))
+    val search=s.search
+    List("Ä"->List("Ä","ä"),"Σ"->List("Σ","σ"),"ß"->List("ẞ","ß","Straße"),"ss"->List("ss","STRASSE"),
+      "é"->List("é"),"e\u0301"->List("e\u0301"),"🐎"->List("🐎"),"𐐨"->List("𐐀","𐐨"),"  "->List("  padded  "),
+      "%"->List("100%"),"_"->List("under_score"),"/"->List("a/b"),"\\"->List("a\\b"),"\""->List("a\"b"),"'"->List("a'b")).foreach { (text,matched) =>
+      assertEquals(search.tags("a",tagQuery(text,None,100)),binary(matched).map(Facet(_,1)),text)
+    }
+    assertEquals(search.tags("a",tagQuery("",None,100)),binary(values).map(Facet(_,1)))
+    assertEquals(search.tags("a",tagQuery("",Some("Ä"),100)),binary(values).filter(value => java.util.Arrays.compareUnsigned(value.getBytes(UTF_8),"Ä".getBytes(UTF_8))>0).map(Facet(_,1)))
+  }}
+
+  test("tag catalog: full public tag positions including long normalized values are traversable without a byte cap") { withStore { s =>
+    val long="\\u0000"*128
+    val values=List(long,"😀"*128,"z"*2048,"zz")
+    stored(s,"a",tagged(Nil),List(values))
+    val search=s.search; val expected=binary(values)
+    expected.foreach(value => assertEquals(search.tags("a",tagQuery("",Some(value),100)),expected.dropWhile(_!=value).drop(1).map(Facet(_,1))))
+    assertEquals(search.tags("a",tagQuery("z"*2048,None,1)),List(Facet("z"*2048,1)))
+    assertEquals(search.tags("a",tagQuery("",Some("zz"),1)),List(Facet("z"*2048,1)))
+  }}
+
+  test("tag catalog: legacy generated tags longer than the query bound remain exact reusable public positions") { withStore { s =>
+    val firstTag="a"*2049; val secondTag="a"*4096
+    stored(s,"a",tagged(Nil),List(List(firstTag,secondTag,"z")))
+    val search=s.search
+    val first=search.tags("a",tagQuery("",None,1))
+    assertEquals(first,List(Facet(firstTag,1)))
+    val second=search.tags("a",tagQuery("",Some(first.last.value),1))
+    assertEquals(second,List(Facet(secondTag,1)))
+    val third=search.tags("a",tagQuery("",Some(second.last.value),1))
+    assertEquals(third,List(Facet("z",1)))
+    assertEquals(search.tags("a",tagQuery("",Some(third.last.value),1)),Nil)
+    assertEquals(search.tags("a",tagQuery("",Some("z"*10000),1)),Nil)
+  }}
+
+  test("tag catalog: counts deduplicate session tags across metadata generated tags and multiple chunks") { withStore { s =>
+    stored(s,"a",tagged(List("shared","metadata","shared")),List(List("shared","generated"),List("shared","generated")))
+    stored(s,"a",tagged(List("shared")),List(List("shared","generated")))
+    val search=s.search
+    assertEquals(search.tags("a",tagQuery("",None,100)),List(Facet("generated",2),Facet("metadata",1),Facet("shared",2)))
+    assertEquals(search.facets("a",none).tags,List(Facet("generated",2),Facet("shared",2),Facet("metadata",1)))
+  }}
+
+  test("tag catalog: published revision metadata and only the current generation survive pending heads and republishing") { withStore { s =>
+    val original=tagged(List("published-metadata"))
+    val receipt=stored(s,"a",original,List(List("old-generation")))
+    val pending=original.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=original.metadata.copy(tags=List("pending-head")))
+    s.archive.ingest("a",pending)
+    val search=s.search
+    assertEquals(search.tags("a",tagQuery("",None,100)),List(Facet("old-generation",1),Facet("published-metadata",1)))
+    s.storePublication(claim(s,"a"),List(IndexedChunk(Chunk(UUID.randomUUID(),receipt.sessionId,"synthetic","synthetic",List("new-generation"),Nil,0.0),ProblemPublicationFixtures.vector)))
+    assertEquals(search.tags("a",tagQuery("",None,100)),List(Facet("new-generation",1),Facet("pending-head",1)))
+    assertEquals(search.tags("a",tagQuery("old-generation",None,100)),Nil)
+    assertEquals(search.tags("a",tagQuery("published-metadata",None,100)),Nil)
+    s.archive.ingest("a",tagged(List("unpublished-only")))
+    assertEquals(search.tags("a",tagQuery("unpublished-only",None,100)),Nil)
+  }}
+
+  test("tag catalog: existing structured filters apply conjunctively to the current published metadata and generation tags") { withStore { s =>
+    val original=tagged(List("metadata"))
+    val publishedRequest=original.copy(metadata=original.metadata.copy(project=Some("chosen"),gitBranch=Some("branch"),startedAt=Some("2026-02-03T00:00:00Z")))
+    stored(s,"a",publishedRequest,List(List("generated")))
+    stored(s,"a",tagged(List("other")),List(Nil))
+    s.archive.ingest("a",publishedRequest.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=publishedRequest.metadata.copy(project=Some("pending"),tags=List("pending"))))
+    val search=s.search
+    val filter=SearchFilter(Some("chosen"),Some("branch"),Some("2026-02-01T00:00:00Z"),Some("2026-02-04T00:00:00Z"),List("metadata","generated"))
+    assertEquals(search.tags("a",TagSearchQuery("",filter,None,100)),List(Facet("generated",1),Facet("metadata",1)))
+    List(filter.copy(project=Some("pending")),filter.copy(gitBranch=Some("wrong")),filter.copy(after=Some("2026-02-04T00:00:00Z")),filter.copy(before=Some("2026-02-01T00:00:00Z")),filter.copy(tags=List("missing"))).foreach { denied =>
+      assertEquals(search.tags("a",TagSearchQuery("",denied,None,100)),Nil)
+    }
+  }}
+
+  test("tag catalog: live pages reflect direct group visibility loss tombstones and disabled owners without transitive sharing") { withStore { s =>
+    stored(s,"a",tagged(List("own")),List(List("common")))
+    val shared=stored(s,"b",tagged(List("shared")),List(List("common")))
+    stored(s,"c",tagged(List("private")),List(List("common")))
+    val search=s.search
+    assertEquals(search.tags("a",tagQuery("",None,100)),List(Facet("common",1),Facet("own",1)))
+    s.share("b","a"); s.share("c","b")
+    assertEquals(search.tags("a",tagQuery("",None,100)),List(Facet("common",2),Facet("own",1),Facet("shared",1)))
+    s.revokeSharing("b","a")
+    assertEquals(search.tags("a",tagQuery("",Some("own"),100)),Nil)
+    s.share("b","a")
+    s.disable("b")
+    assertEquals(search.tags("a",tagQuery("shared",None,100)),Nil)
+    s.enable("b")
+    s.purge(shared.sessionId)
+    assertEquals(search.tags("a",tagQuery("shared",None,100)),Nil)
+    s.disable("a")
+    assertEquals(search.tags("a",tagQuery("",None,100)),Nil)
+  }}
+
+  test("tag catalog: catalog reads do not depend on embedding profile availability") { withStore { s =>
+    stored(s,"a",tagged(List("available")),List(Nil))
+    s.retarget("a","unresolvable")
+    assertEquals(s.search.tags("a",tagQuery("",None,100)),List(Facet("available",1)))
+  }}
+
+  test("tag catalog: invalid bounds Unicode NUL and structured filters are rejected before anything is charged") { withStore { s =>
+    val search=s.search; val valid=tagQuery("",None,100)
+    val malformed=List("\u0000","\ud800","\udc00","a\ud800b")
+    val invalid=List(valid.copy(limit=0),valid.copy(limit=101),valid.copy(query="x"*2049))++
+      malformed.flatMap(value => List(valid.copy(query=value),valid.copy(afterTag=Some(value)),valid.copy(filter=none.copy(project=Some(value))),valid.copy(filter=none.copy(gitBranch=Some(value))),valid.copy(filter=none.copy(after=Some(value))),valid.copy(filter=none.copy(before=Some(value))),valid.copy(filter=none.copy(tags=List(value)))))++
+      List(valid.copy(filter=none.copy(project=Some("x"*257))),valid.copy(filter=none.copy(gitBranch=Some("x"*257))),valid.copy(filter=none.copy(tags=List("x"*129))),valid.copy(filter=none.copy(tags=List.fill(33)("a"))),valid.copy(filter=none.copy(after=Some("not a timestamp"))))
+    val charges=ListBuffer.empty[Long]
+    invalid.foreach(q => assertEquals(intercept[DomainError](search.tags("a",q,recording(charges))).code,"invalid"))
+    assertEquals(charges.toList,Nil)
+  }}
+}
+final class SearchIndexDummyTest extends SearchIndexContract(MemoryAdapter)
+final class SearchIndexPostgresTest extends SearchIndexContract(PostgresAdapter)
