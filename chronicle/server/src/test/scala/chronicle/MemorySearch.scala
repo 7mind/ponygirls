@@ -47,10 +47,13 @@ final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean
   *    How near a piece is does not order rows.
   *  - '''A semantic window is exact.''' Every qualifying piece is compared with the vector; the window is the nearest
   *    ones, pieces of equal distance by session, ordinal and id. It is never short, so no read fails for it.
-  *  - '''A stored start that the port's time rule does not place''' ([[SearchPolicy.microsecond]]: outside its domain),
-  *    which [[SearchIndex]] leaves to the backend, fails a read `projection` when a time bound is compared with it: in
-  *    a session of the reader's corpus whose project and branch pass the filter. A read without a time bound compares
-  *    none. PostgreSQL fails in those cases too, with its statement's failure, and in others of its own.
+  *  - '''A stored start that the port's time rule does not place''' ([[SearchPolicy.microsecond]]: outside its domain).
+  *    Where it is the start a session of the reader's corpus is filtered by, which [[SearchIndex]] leaves to the
+  *    backend, it fails a read `projection` when a time bound is compared with it: in a session whose project and
+  *    branch pass the filter. A read without a time bound compares none. Any other stored start (of a session outside
+  *    the reader's corpus, of a revision that is not the published one) is never read, so no read fails for it, as
+  *    the port requires. PostgreSQL fails in the first cases too, with its statement's failure, and in the others
+  *    against the port (its known deviation: [[PostgresSearch]]).
   *
   * What it charges for the page of `sourceSearch`, the rows a backend selects by its own layout, is the JSON of each
   * returned row and, for a cursor's anchor, the key read again; PostgreSQL charges the rows of its page relation. */
@@ -96,9 +99,9 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
     TimeBounds(bound(filter.after),bound(filter.before))
   }
   /** Whether a session of the corpus passes `filter`, whose time bounds are `times`. A stored start outside the domain
-    * of the port's rule, which the port leaves to the backend, fails the read `projection` when a time bound is
-    * compared with it: for a session whose project and branch pass (PostgreSQL fails then too, and in other cases of
-    * its own: [[PostgresSearch]]). */
+    * of the port's rule fails the read `projection` when a time bound is compared with it: for a session whose
+    * project and branch pass, which the port leaves to the backend (PostgreSQL fails then too, and in cases the port
+    * forbids: [[PostgresSearch]]). Only the published revision of a session of the corpus is asked. */
   private def passes(filter: SearchFilter,times: TimeBounds,published: MemoryPublished): Boolean = {
     val metadata=published.request.metadata
     def timed: Boolean = (times.after.isEmpty && times.before.isEmpty) || {
