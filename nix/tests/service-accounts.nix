@@ -11,6 +11,7 @@ let
   stubs = { lib, ... }: {
     options = {
       assertions = lib.mkOption { type = lib.types.listOf lib.types.attrs; default = [ ]; };
+      warnings = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
       services.postgresql = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
       services.nginx = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
       networking.firewall.allowedTCPPorts = lib.mkOption { type = lib.types.listOf lib.types.port; default = [ ]; };
@@ -87,6 +88,13 @@ let
   services = [ "haystack" "manure" ];
   h = system "haystack" { };
   m = system "manure" { };
+  # Haystack with ClickHouse as its store (`storage`): the same accounts, the store's password among the credentials.
+  clickhouseStore = {
+    storage = "clickhouse";
+    clickhouse = { url = "http://127.0.0.1:18123"; database = "haystack"; user = "haystack"; passwordFile = "/run/secrets/haystack-clickhouse"; readinessUnit = "clickhouse-haystack.service"; };
+    database = lib.mkForce null;
+  };
+  hc = system "haystack" { smind.services.haystack = clickhouseStore; };
   hm = extra: (lib.evalModules {
     specialArgs = { inherit pkgs; };
     modules = [
@@ -105,6 +113,7 @@ let
     });
   };
   legacyHm = hm { };
+  hmClickhouse = hm { smind.hm.services.agentic.haystack = clickhouseStore; };
   hmIndexingAdmin = hm {
     smind.hm.services.agentic = lib.genAttrs services (_: {
       operator.admin = false;
@@ -203,6 +212,18 @@ let
     haystack-migration-credentials = h.systemd.services.haystack-setup.serviceConfig.LoadCredential == h.systemd.services.haystack.serviceConfig.LoadCredential;
     haystack-check-before-migrate = lib.hasInfix "check-config" h.systemd.services.haystack-setup.serviceConfig.ExecStartPre;
     haystack-migration-readiness = h.systemd.services.haystack-setup.requires == [ "database-haystack.service" ];
+    haystack-clickhouse-valid = valid hc && valid (system "haystack" (lib.recursiveUpdate (accountsOn "haystack") { smind.services.haystack = clickhouseStore; }));
+    # Set-up and serve load the same credentials: the declared accounts' as on PostgreSQL, and the store's password.
+    haystack-clickhouse-credentials = let loaded = hc.systemd.services.haystack.serviceConfig.LoadCredential;
+      in hc.systemd.services.haystack-setup.serviceConfig.LoadCredential == loaded
+        && lib.subtractLists loaded h.systemd.services.haystack.serviceConfig.LoadCredential == [ "database-password:/run/secrets/haystack-database" ]
+        && lib.subtractLists h.systemd.services.haystack.serviceConfig.LoadCredential loaded == [ "clickhouse-password:/run/secrets/haystack-clickhouse" ];
+    haystack-clickhouse-accounts-key = let units = (system "haystack" (lib.recursiveUpdate (accountsOn "haystack") { smind.services.haystack = clickhouseStore; })).systemd.services;
+      in builtins.elem "accounts-key:${keyFile}" units.haystack.serviceConfig.LoadCredential && units.haystack-setup.serviceConfig.LoadCredential == units.haystack.serviceConfig.LoadCredential;
+    haystack-clickhouse-check-before-migrate = lib.hasInfix " check-config " hc.systemd.services.haystack-setup.serviceConfig.ExecStartPre
+      && lib.hasInfix " migrate " hc.systemd.services.haystack-setup.serviceConfig.ExecStart
+      && lastWord hc.systemd.services.haystack-setup.serviceConfig.ExecStartPre == lastWord hc.systemd.services.haystack.serviceConfig.ExecStart;
+    haystack-clickhouse-migration-readiness = hc.systemd.services.haystack-setup.requires == [ "clickhouse-haystack.service" ] && hc.systemd.services.haystack-setup.after == [ "clickhouse-haystack.service" ];
     manure-password-credential = builtins.elem "manure-password-alice:/run/secrets/alice-pbkdf2" m.systemd.services.manure.serviceConfig.LoadCredential;
     manure-token-preserved = builtins.elem "manure-hash-alice-configured:/run/secrets/alice-api-sha256" m.systemd.services.manure.serviceConfig.LoadCredential;
     manure-migration-credentials = m.systemd.services.manure-migrate.serviceConfig.LoadCredential == m.systemd.services.manure.serviceConfig.LoadCredential;
@@ -229,6 +250,15 @@ let
       in (user "alice" values).tokens == [ { id = "configured"; hashFile = "/run/secrets/alice-api-sha256"; } ]) services;
     hm-store-password = lib.all (name: !valid (hm { smind.hm.services.agentic.${name}.operator.passwordHashFile = "/nix/store/hash"; })) services;
     hm-check-before-haystack-migrate = lib.hasInfix "check-config" hmExtra.systemd.user.services.ivm-haystack-migrate.Service.ExecStartPre;
+    hm-clickhouse-accounts = valid hmClickhouse
+      && hmClickhouse.lib.ponygirls.agenticServices.haystackAuth.value == legacyHm.lib.ponygirls.agenticServices.haystackAuth.value
+      && hmClickhouse.lib.ponygirls.agenticServices.haystackConfig.value.auth == legacyHm.lib.ponygirls.agenticServices.haystackConfig.value.auth
+      # The shared setup provisions the same credentials; it only leaves out the directory of PostgreSQL's dumps.
+      && hmSetup hmClickhouse == lib.replaceStrings [ "${pkgs.coreutils}/bin/mkdir -p /home/alice/.local/state/ivm-services/{backups}\n" ] [ "" ] (hmSetup legacyHm)
+      && hmSetup hmClickhouse != hmSetup legacyHm;
+    hm-check-before-haystack-migrate-on-clickhouse = lib.hasInfix " check-config " hmClickhouse.systemd.user.services.ivm-haystack-migrate.Service.ExecStartPre
+      && lib.hasInfix " migrate " hmClickhouse.systemd.user.services.ivm-haystack-migrate.Service.ExecStart
+      && hmClickhouse.systemd.user.services.ivm-haystack-migrate.Unit.Requires == [ "clickhouse-haystack.service" ];
     hm-check-before-manure-migrate = lib.hasInfix "check-config" hmExtra.systemd.user.services.ivm-manure-migrate.Service.ExecStartPre;
     accounts-off-valid = lib.all (name: valid (serviceSystem name (accountsOff name))) accountServices;
     # Manure runs in path content mode here: signup is permitted there (owner decision Q84).
@@ -307,13 +337,14 @@ let
   checked = lib.mapAttrsToList (name: value: if value then name else throw "service account contract failed: ${name}") checks;
   lastWord = command: lib.last (lib.splitString " " command);
   haystackConfig = lastWord h.systemd.services.haystack.serviceConfig.ExecStart;
+  haystackClickhouseConfig = lastWord hc.systemd.services.haystack.serviceConfig.ExecStart;
   generatedConfig = name: config: if name == "manure" then config.systemd.services.manure.serviceConfig.ExecStart
     else lastWord config.systemd.services.${name}.serviceConfig.ExecStart;
 in
 assert builtins.deepSeq checked true;
 pkgs.runCommandLocal "service-accounts-declarations" {
   nativeBuildInputs = [ pkgs.python3 ];
-  inherit haystackConfig;
+  inherit haystackConfig haystackClickhouseConfig;
   configsOff = builtins.toJSON (lib.genAttrs accountServices (name: generatedConfig name (serviceSystem name (accountsOff name))));
   configsOn = builtins.toJSON (lib.genAttrs accountServices (name: generatedConfig name (serviceSystem name (accountsOn name))));
   masterOff = ./fixtures/service-accounts-master-off.json;
@@ -335,6 +366,11 @@ pkgs.runCommandLocal "service-accounts-declarations" {
   assert users['alice']['tokens'] == [{'id': 'configured', 'hashFile': '$CREDENTIALS_DIRECTORY/haystack-hash-alice-configured'}]
   assert users['password-only']['tokens'] == []
   assert 'passwordHashFile' not in users['agent'] and 'login' not in users['agent']
+  # With ClickHouse as the store the declared accounts are rendered as they are with PostgreSQL.
+  on_clickhouse = json.loads(pathlib.Path(os.environ['haystackClickhouseConfig']).read_text())
+  assert on_clickhouse['auth'] == config['auth']
+  assert on_clickhouse['storage'] == 'clickhouse' and 'database' not in on_clickhouse and 'storage' not in config
+  assert on_clickhouse['clickhouse']['passwordFile'] == '$CREDENTIALS_DIRECTORY/clickhouse-password'
   directory = pathlib.Path(os.environ['CREDENTIALS_DIRECTORY'])
   for name in ('manure-hash-alice-configured', 'manure-hash-retired-retained', 'manure-hash-agent-default'):
       (directory / name).write_text('0' * 64 + '\n')
