@@ -63,7 +63,8 @@ own statements. To bound the server's memory, bound its unit (`MemoryMax=` on `p
 - **A password is created once and never rotated** ("Passwords").
 - **A state root is this provider's or it is refused** ("The state root").
 - **Readiness.** `ponygirls-clickhouse-database-KEY.service` is active only after the server answered, the database
-  and the user exist as above, and a sign-in with the key's password file succeeded.
+  and the user exist as above, and a sign-in with the key's password file succeeded. It is stopped with the server:
+  by a stop or a restart of the server, and when the server's process dies ("Lifecycle").
 
 What it does not:
 
@@ -219,10 +220,26 @@ configuration names no place for one (`backups.allowed_path`, `backups.allowed_d
   an operator. (With systemd's default the first failed attempt ends those jobs with the result `dependency`, and the
   attempt that succeeds starts the server alone; a systemd older than 254 does not know the setting and behaves so.)
   What the provider's script refuses is not tried again: the unit fails and the queued jobs end with it.
+- **A server that dies** (a crash, a kill, out of memory) is started again by systemd after 5 s, and what requires it
+  is restarted with it. `RestartMode=direct` alone would not do that: it restarts the server by itself and leaves the
+  keys' units active over the outage. So when the server's process has ended, the unit's `ExecStopPost` asks for a
+  restart of every key's unit that is up or starting (`systemctl try-restart` by the units' name pattern; what requires
+  a key follows by its `Requires`). They are stopped at once: no readiness unit is active, and no consumer runs, while
+  the server is away. They start again in order once the server answers: each key is provisioned and signed in
+  anew, then what requires it starts. If the next start attempt fails as well, their start jobs wait as above. A unit
+  that was down, by hand or after a stop of the server, stays down.
+- **What waits meanwhile.** While the start attempts keep failing for a cause that does not pass (the port taken by
+  another service, a store the server cannot load), the server's start job does not end, and whatever waits for it
+  or for a job queued behind it waits too: a `systemctl start` without `--no-block`, a configuration switch that
+  started them, and at boot the target that wants them (`multi-user.target`; Home Manager: `default.target`). The way
+  out is the cause, which the unit's log names at each attempt, or `systemctl stop ponygirls-clickhouse.service`,
+  which ends the attempts and the waiting jobs. (The checks queue their starts with `--no-block`; the blocking
+  callers follow from how systemd waits for jobs and were not run.)
 - The server's unit names no database and a key's unit names that key only: adding, changing or removing a key
   changes neither the server's unit nor another key's, and no application package is an input of either.
 - A service's own migration unit is ordered after its key's readiness unit, as with PostgreSQL. A restart of the
-  server is a restart for every key; the engine registers anew with the new incarnation (its `registered` constraint).
+  server, by an operator or by systemd after a death, is a restart for every key that is up and for what requires it;
+  the engine registers anew with the new incarnation (its `registered` constraint).
 
 **NixOS: a unit of its own, not `services.clickhouse`.** NixOS's module copies the package's sample configuration
 (five listeners, the passwordless administrator `default` open to every address the server listens on, sample
