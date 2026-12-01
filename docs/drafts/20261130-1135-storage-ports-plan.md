@@ -20,11 +20,11 @@ until step 3.
 - `main` is at `8c4b711b`: fully verified (`scripts/verify all`, restart acceptance POOL, native indexing
   recovery).
 - The integration branch `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`) is ahead of
-  `main` by slices S2-P, F11, F2, S2-E and F9, each reviewed and merged; an inner loop passed on `25b1471e` (Log).
+  `main` by slices S2-P, F11, F2, S2-E, F9 and F7, each reviewed and merged; an inner loop passed on `25b1471e`
+  (before F7; Log).
   None of it is landed: the last landing run (on `5e90aa4d`) ended with case 6 of the restart acceptance INVALID
   for a reason outside the tree, and the owner has been asked how to proceed (Q264).
-- Running when this was written: F7 (`agent/chronicle-claim-order-memory`; it merges the integration branch in
-  before its last run) and S2-E2 (`agent/clickhouse-runtime-answers`). Each has a review gate. To integrate a
+- Running when this was written: S2-E2 (`agent/clickhouse-runtime-answers`), with a review gate. F7 is merged. To integrate a
   slice: read its report and its review, apply or schedule every advisory, `git merge --no-ff`, add a Log line.
 - Open decisions: Q263 (may one case's log comparison leave out `waitingSeconds`), Q264 (the INVALID case 6).
 - To land: `.local/storage-ports/land-storage-ports-2.sh WORKTREE SHORT_HEAD NEW_OUTDIR` on a clean detached
@@ -96,7 +96,7 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | F3b | Chronicle: holds and store time in the in-memory archive (a clock given at construction, `ContractStore.advance`), one shared decision for failure outcomes (`FailureRecord`), the hold's guarantees on `SessionArchive`, an opaque `ClaimAttempt`; the worker's failure cases on both stores (the in-memory legs ran 142 cases before the slice and run 261 after the merge, one of them F1's) | `agent/chronicle-holds-store-time` | on `main` (`8c4b711b`), 2026-11-30 |
 | F1 | Chronicle: the read budget's byte measure defined by the port (Q254), `ReadMaterialization` out of the port signatures | `agent/chronicle-read-budget` | on `main` (`ff5e5fac`), 2026-11-30 |
 | F11 | Chronicle: the case fold of stored fragments and Find's matching rule defined by the port (Q254): `TextFold.fold`, `TextFold.position` and `SessionMessageSearchPolicy.matches`, held equal to PostgreSQL's `lower(… COLLATE pg_unicode_fast)` and `strpos` by a differential suite; the in-memory Find, hint store and Activity index fold by the definition; the list for F8 is in the inventory, section 4.12 | `agent/chronicle-text-fold` | on `agent/storage-ports` (merged at `615dd8cb`), not on `main` |
-| F7 | Chronicle: the claim in both orders behind the port (`JobClaims`, a port beside `SessionArchive`, with the guarantees of both orders; `claimInLane` without its default); eligibility and order as one pure rule (`ClaimRule`: a plan per claim; `ClaimOrder` renders its steps from it; the statement trace of claims in both orders identical before and after); the in-memory archive claims by it in both orders (lanes, since when a job waits and its class, the owners' indexing choices, parking); Activity's claim-order reads in memory (`MemoryActivity`); the claim-order suites and the rows F3b left PostgreSQL-only on both stores (the fast suites: 56 suites and 616 cases on the integration branch, 67 and 717 with the slice). Not converted: `AnnotationContinuationContract` under the waiting order in memory (Q263) | `agent/chronicle-claim-order-memory` | candidate 2026-12-01; `agent/storage-ports` (`25b1471e`) merged into the branch, not yet merged into `agent/storage-ports` |
+| F7 | Chronicle: the claim in both orders behind the port (`JobClaims`, a port beside `SessionArchive`, with the guarantees of both orders; `claimInLane` without its default); eligibility and order as one pure rule (`ClaimRule`: a plan per claim; `ClaimOrder` renders its steps from it; the statement trace of claims in both orders identical before and after); the in-memory archive claims by it in both orders (lanes, since when a job waits and its class, the owners' indexing choices, parking); Activity's claim-order reads in memory (`MemoryActivity`); the claim-order suites and the rows F3b left PostgreSQL-only on both stores (the fast suites: 56 suites and 616 cases on the integration branch, 67 and 717 with the slice). Not converted: `AnnotationContinuationContract` under the waiting order in memory (Q263) | `agent/chronicle-claim-order-memory` | on `agent/storage-ports` (merged at `6a18f576`), not on `main` |
 | F9 | Chronicle: the publication's guarantees on `SessionArchive`; its decisions between statements shared by both stores (`PublicationRules`; the statement trace of ten publications identical before and after); the in-memory archive stages, resumes and switches (`MemoryPublications`: incremental parent, lineage membership, reuse across runs, the resume hint); `PublicationContract` (15 cases), `WindowReuseContract` (6) and three more cases of `AnnotationContinuationContract` on both stores; `agent/storage-ports` (`329f67dc`: S2-P, F11, F2) merged into the branch | `agent/chronicle-publication-memory` | on `agent/storage-ports` (merged at `eaabe5d2`), not on `main` |
 | F2 | Chronicle: the session reads behind `SessionReads` (`session`, `readSession`, `messages`, `pageChunks`, `locateMessage`, `statuses`, with `PassageReader`, `MessageSearchReader` and `ContextReader` gathered under it); `Application` takes it, and keeps `PostgresArchive` for `GetRaw` alone, `Database` and `Auth`; the reads in the in-memory archive (`MemorySessionReads`); `SessionReadsContract` and `SessionReadsBoundaryContract` on both stores (34 cases a store: 14 whole from the PostgreSQL-only suites, the reads of 8 more beside their originals, 12 for the port's guarantees; one more on PostgreSQL alone, for a read across a switch of an owner's indexing) | `agent/chronicle-session-reads` | on `agent/storage-ports` (merged at `4966fb71`), not on `main` |
 | F4, F5, F6, F8, F10 | Chronicle: epochs, maintenance and lifecycle (after F2); accounts and owner mutations (after F2, F4); uploads and raw (after F2, F5); search in memory (after F2, F11); the boundary enforced by the build (last). From F9 for F4: the sweep of staged generations no run continues, a purge that removes a source's jobs, checkpoints, references and staged generations, the retirement queues, the owner's indexing choice in a publication; for F8: search entries per piece and tag counts in memory | | not started |
@@ -312,6 +312,18 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 - 2026-12-01 00:07 UTC: inner loop on a detached worktree at `25b1471e` (S2-P + F11 + F2 + S2-E + F9), clean at
   start and end: `Test/compile` exit 0; shared `jvm` and `clickhouse` suites pass; Chronicle fast 56 suites, 616
   cases, 0 failed. Not a verification of record: the landing run waits for Q264.
+- 2026-12-01 01:20 UTC: F7 merged at `6a18f576`. Its first review ended "blocked" by the integrator's error:
+  a gate check compared the head with the slice's first base although the slice had been asked to merge the
+  integration branch in; repeated against the merged base `8a3175c4` with F7's own diff as a patch, the review
+  approved. `JobClaims` holds the claim in both orders; `ClaimRule` (pure) is rendered into the waiting order's SQL
+  and applied by the in-memory archive (`MemoryClaims`); `claimHead` and every statement are untouched (4,516
+  log lines of 16 scenarios identical before and after). Its author's runs on `8179ce1c`: complete Chronicle runner
+  203 suites, 1,989 cases, 0 failed; fast 67 suites, 717 cases; restart acceptance POOL 8 of 8. Not converted:
+  the continuation contract under the waiting order in memory (Q263; option 1 is ready as
+  `agent/chronicle-claim-order-memory-q263`, one commit, unmerged). For later slices: a rebuild's new-job branch
+  has no in-memory case until a fixture with two executable profiles exists (F4, F5); owner order is the JVM's
+  string order in memory and the database's collation on PostgreSQL; an in-memory operation judges lease and hold
+  ends 1 ns after its clock's reading.
 
 ## Owner decisions
 
