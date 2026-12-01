@@ -1357,6 +1357,9 @@
             haystackModule=self.nixosModules.haystack;
             manureModule=self.nixosModules.manure;
           };
+          # The managed ClickHouse provider's own units under real systemd: the NixOS module's, and Home Manager's user units.
+          clickhouse-unit-graph-vm = import ./nix/tests/clickhouse-unit-graph-vm.nix { inherit pkgs; clickhouseModule = self.nixosModules.service-clickhouse; };
+          hm-clickhouse-unit-graph-vm = import ./nix/tests/hm-clickhouse-unit-graph-vm.nix { inherit pkgs; clickhouseHmModule = self.homeManagerModules.service-clickhouse; };
           haystack-browser = import ./nix/tests/haystack-browser.nix {
             inherit pkgs;
             haystackPackage = self.packages.${system}.haystack;
@@ -1517,7 +1520,9 @@
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules
                 provider-credential-transports agentic-services-credentials agentic-services-hm-eval runtime-token oci-images
-                service-unit-graph-vm hm-service-unit-graph-vm;
+                service-unit-graph-vm hm-service-unit-graph-vm
+                # The managed ClickHouse provider (nix/clickhouse), check for check beside the PostgreSQL provider's.
+                shared-clickhouse shared-clickhouse-modules clickhouse-unit-graph-vm hm-clickhouse-unit-graph-vm;
             };
           in {
             verify-chronicle = pkgs.linkFarm "verify-chronicle" chronicle;

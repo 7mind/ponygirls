@@ -134,7 +134,9 @@ Password files follow `nix/postgres`: a managed symlink (agenix) is followed and
 group or others, a FIFO, a directory or a device is refused, each without blocking. On NixOS a key without
 `createPassword` gets its file through `LoadCredential`, read by the same strict reader as the PostgreSQL provider's
 (the unit's credential directory, root-owned ancestors, exactly systemd's access list for the provider's own user),
-bound to `/run/credentials/ponygirls-clickhouse-database-KEY.service/database-password`.
+bound to `/run/credentials/ponygirls-clickhouse-database-KEY.service/database-password`. A key with `createPassword`
+has its file created by that unit, as the user `ponygirls-clickhouse`: the directory must be that user's to write, and
+a service of another user reads the file through its own `LoadCredential`.
 
 ## The restricted user
 
@@ -179,7 +181,8 @@ with its own statements.
 nothing: a root with `data/` and no marker (`refusing adoption of an unmarked state root`: a server's directory this
 provider did not start, or a lost marker); a marker with another text (`unknown state root ownership marker`: the
 PostgreSQL provider's root, or another version line's); a root that is a symlink or open to group or others. No server
-starts on a refused root.
+starts on a refused root, and its unit fails for good: what the provider's script refuses is not tried again
+(`RestartPreventExitStatus=1`), while a server that died is started again after 5 s.
 
 **The version rule.** The server is of the 26.10 line (`26.10.x`): the line on which the engine's settings were examined
 one by one (the design's experiment 21). The options assert it, the provider's script refuses another line, and
@@ -239,4 +242,11 @@ The provider's script prints one line on failure, a fixed reason without a value
   storage as a key's user, on a server the provider's script started and provisioned.
 - `shared-clickhouse-modules`: both adapters as they evaluate, alone and beside the services' modules and the
   PostgreSQL provider; imported and not enabled they render what was rendered without them.
-- `clickhouse-unit-graph-vm`, `hm-clickhouse-unit-graph-vm`: the units under real systemd, system and user.
+- `clickhouse-unit-graph-vm`, `hm-clickhouse-unit-graph-vm`: the exported modules' units under real systemd in an owned
+  VM, system and user, with explicitly synthetic consumers (no service is wired to the provider yet): boot, the
+  loaded credential read in its actual unit (NixOS), a consumer's restart, the server's restart, its kill and automatic
+  restart, manual stop and start, a replaced password (NixOS), a key added and taken out by a configuration switch
+  without a restart of anything else, a state root without its marker.
+
+All are members of `verify-all`, beside the PostgreSQL provider's; the provisioned lane is also a member of
+`verify-haystack`.
