@@ -7,6 +7,7 @@ import haystack.query.SearchInput
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingService}
 import ponygirls.retrieval.*
+import scala.jdk.CollectionConverters.*
 import TestSupport.*
 
 /** The contract of [[HaystackStorage]]: what the storage of a server guarantees whatever keeps it, stated once and run
@@ -136,6 +137,132 @@ abstract class StorageContract(adapter: StorageAdapter) extends ContractSuite {
     same <- other.search("beta", RetrievalMode.Lexical, Some("p"), false, 0, 20); _ = assertEquals(same, rebuilt)
     after <- authoritative(restarted.items); _ = assertEquals(after, before)
   } yield () }
+
+  /** A lease that outlasts any case: no case here is about a lease that ends. */
+  private val Lease = 3600
+
+  check("an item whose approved fields were not sent in the order of their keys is projected by its commit as every start-up projects it: start-up, of this storage and of another over the store, succeeds and leaves the commit's head, whose chunks are in the order of the stored text") { (store, storage, retrieval) => for {
+    // Approved string leaves of an object, of an object in it and of an object in an array, none sent in the order of its
+    // keys. The stored text has the members of every object in that order.
+    operation <- IO(op(document = doc("unsorted fields", """{"public":{"zulu":"zulu words","mike":[{"b":"array second","a":"array first"}],"alpha":{"y":"nested second","x":"nested first"}},"internal":"unapproved"}""")))
+    _ <- storage.items.commit(operation, Alice, Now)
+    // The commit's head as the index holds it: the chunks its job is to embed, in their order.
+    claimed <- storage.background.unit(_.claim(Lease, Later)).map(_.getOrElse(fail("the commit queued no job")))
+    _ <- storage.initializeProjection
+    restarted = store.open(policy, profile, IndexingPolicy.defaults)
+    _ <- restarted.migrate(Activity) *> restarted.initializeProjection
+    // No start-up replaced the head: the claim of the commit's job is still current, and no other job was queued.
+    _ <- restarted.background.read(_.requireCurrent(claimed))
+    queued <- restarted.background.unit(_.claim(Lease, Later)); _ = assertEquals(queued, None)
+    held <- restarted.items.current(key).map(_.getOrElse(fail("the store lost the item")))
+    _ = assertEquals((held.revision, held.documentCanonical), (1L, operation.documentCanonical))
+    _ = assertEquals((claimed.sourceId, claimed.version, claimed.chunks), ("p:a", s"1/${policy.id}", policy.project(held).chunks))
+    _ = assertEquals(claimed.chunks.map(chunk => (chunk.provenance.field, chunk.provenance.pointer, chunk.text)), List(("title", Some("/title"), "unsorted fields"), ("description", Some("/description"), "d"),
+      ("fields", Some("/public/alpha/x"), "nested first"), ("fields", Some("/public/alpha/y"), "nested second"), ("fields", Some("/public/mike/0/a"), "array first"),
+      ("fields", Some("/public/mike/0/b"), "array second"), ("fields", Some("/public/zulu"), "zulu words")))
+    hits <- List("zulu", "nested", "array", "unapproved").traverse(found(retrieval, _))
+    _ = assertEquals(hits, List(List("p:a" -> s"1/${policy.id}"), List("p:a" -> s"1/${policy.id}"), List("p:a" -> s"1/${policy.id}"), Nil))
+  } yield () }
+
+  check("a store that an earlier server left with an item's chunks in the order of its request is refused at start-up under that policy, as a conflict of the index, and nothing changes; a storage under a policy of another name starts on it and projects every item afresh, each found by words at once and by vector once it is embedded again; after that the first name starts too") { (store, storage, _) =>
+    val space = profile.map(_.space).getOrElse(fail("the suite's profile"))
+    /** Answers every text with one vector and keeps the texts of each call, in their order. */
+    val batches = new java.util.concurrent.ConcurrentLinkedQueue[List[String]]()
+    val embedding = new EmbeddingClient {
+      def documents(text: List[String]): IO[List[List[Double]]] = IO { batches.add(text); text.map(_ => List(1.0, 0.0, 0.0)) }
+      def query(text: String): IO[List[Double]] = IO.pure(List(1.0, 0.0, 0.0))
+    }
+    def embedded: Vector[List[String]] = batches.asScala.toVector
+    def served(storage: HaystackStorage, policy: ProjectionPolicy): HaystackRetrieval =
+      new HaystackRetrieval(policy, Some(RetrievalProfile(space, policy.id)), storage.index, storage.background, Some(embedding), 16)
+    /** The worker, until no job is due. */
+    def embed(retrieval: HaystackRetrieval): IO[Unit] = retrieval.worker(event => IO.raiseError(new AssertionError(event.line))).get.once.iterateWhile(identity).void
+    /** The sources found by words, each with the version of its hit; those found by vector; and how many are still to be embedded. */
+    def state(retrieval: HaystackRetrieval): IO[(List[(String, String)], List[String], Long)] = for {
+      lexical <- retrieval.search("words", RetrievalMode.Lexical, Some("p"), false, 0, 20)
+      semantic <- retrieval.search("words", RetrievalMode.Semantic, Some("p"), false, 0, 20)
+    } yield (lexical.hits.map(hit => hit.id -> hit.version).sorted, semantic.hits.map(_.id).sorted, semantic.pending)
+    /** Every current item as it was acknowledged. */
+    def current(items: ItemRepository): IO[Set[(ItemKey, Long, String, ItemMetadata)]] = items.allCurrent().map(_.map(held => (held.key, held.revision, held.documentCanonical, held.metadata)).toSet)
+    /** A storage of the store as a server with this policy and its embedding profile opens it, started. */
+    def started(policy: ProjectionPolicy): IO[HaystackStorage] = IO(store.open(policy, Some(RetrievalProfile(space, policy.id)), IndexingPolicy.defaults)).flatTap(opened => opened.migrate(Activity) *> opened.initializeProjection)
+    // The same approvals under another name: another identity of the policy, so another version of every head.
+    val renamed = ProjectionPolicy(policy.name + "-renamed", policy.includeMetadata, policy.approvedFieldPrefixes, policy.maxChunkBytes)
+    val first = served(storage, policy)
+    for {
+      unsorted <- IO(op(key = "p:unsorted", document = doc("unsorted", """{"public":{"b":"beta words","a":"alpha words"}}""")))
+      _ <- storage.items.commit(unsorted, Alice, Now)
+      _ <- storage.items.commit(op(key = "p:sorted", document = doc("sorted", """{"public":{"a":"gamma words","b":"delta words"}}""")), Alice, Now)
+      item <- storage.items.current(unsorted.key).map(_.getOrElse(fail("the store lost the item")))
+      // What a server before the correction left of the first item: its head under the same version, with the chunks of
+      // its fields in the order of the request, b before a.
+      head = policy.project(item)
+      left = head.copy(chunks = head.chunks.take(2) ++ head.chunks.drop(2).reverse)
+      _ = assertEquals(left.chunks.flatMap(_.provenance.pointer), List("/title", "/description", "/public/b", "/public/a"))
+      _ <- storage.index.unit { view => view.purge("p:unsorted"); view.put(left) }
+      _ <- embed(first)
+      _ = assertEquals(embedded.toSet, Set(List("unsorted", "d", "beta words", "alpha words"), List("sorted", "d", "gamma words", "delta words")))
+      before <- state(first)
+      _ = assertEquals(before, (List("p:sorted" -> s"1/${policy.id}", "p:unsorted" -> s"1/${policy.id}"), List("p:sorted", "p:unsorted"), 0L))
+      items <- current(storage.items)
+      // Start-up under the policy that projected the item: of this storage, and of another over the store.
+      again <- storage.initializeProjection.attempt
+      restart <- started(policy).attempt
+      _ = assertEquals(List(again, restart).map(_.left.toOption.collect { case error: RetrievalError => error.code }), List(Some("conflict"), Some("conflict")))
+      unchanged <- (state(first), current(storage.items)).tupled; _ = assertEquals(unchanged, (before, items))
+      recovered <- started(renamed)
+      second = served(recovered, renamed)
+      afresh <- state(second)
+      _ = assertEquals(afresh, (List("p:sorted" -> s"1/${renamed.id}", "p:unsorted" -> s"1/${renamed.id}"), Nil, 2L))
+      _ <- embed(second)
+      // Every item was embedded again, the affected one with its chunks in the order of the stored text.
+      _ = assertEquals((embedded.size, embedded.drop(2).toSet), (4, Set(List("unsorted", "d", "alpha words", "beta words"), List("sorted", "d", "gamma words", "delta words"))))
+      published <- state(second); _ = assertEquals(published, (afresh._1, List("p:sorted", "p:unsorted"), 0L))
+      // The next start-up under the new name finds every head as it left it: nothing is to be embedded.
+      later <- started(renamed)
+      _ <- embed(served(later, renamed))
+      settled <- state(second); _ = assertEquals((settled, embedded.size), (published, 4))
+      // The first name again is once more another version of every head: start-up replaces each and refuses none.
+      back <- started(policy)
+      _ <- back.initializeProjection
+      returned <- state(served(back, policy)); _ = assertEquals(returned, (before._1, Nil, 2L))
+      kept <- current(back.items); _ = assertEquals(kept, items)
+    } yield ()
+  }
+
+  test("generated documents, each written in another order and spelling than its stored text has, are projected by their commits as start-up projects them: start-up, of this storage and of another over the store, leaves every head, and the leaves of each are in the order of the stored text [" + adapter.label + "]") {
+    import GeneratedDocuments.{Policy as every, document, leavesOf}
+    val embedded = Some(RetrievalProfile(EmbeddingSpace("synthetic-fixture", "v1", 3, true, "", "", "cosine"), every.id))
+    val documents = (1L to 16L).toVector.map(seed => s"p:generated$seed" -> document(seed))
+    run(adapter.store.use { store =>
+      val storage = store.open(every, embedded, IndexingPolicy.defaults)
+      /** Every job that is due, each claimed once: the heads as the index holds them. */
+      def claims(found: Vector[WorkClaim]): IO[Vector[WorkClaim]] = storage.background.unit(_.claim(Lease, Later)).flatMap(_.fold(IO.pure(found))(claim => claims(found :+ claim)))
+      for {
+        _ <- storage.migrate(Activity) *> storage.initializeProjection
+        operations <- documents.traverse((id, generated) => IO(op(key = id, document = generated.json)))
+        _ <- operations.traverse_(storage.items.commit(_, Alice, Now))
+        claimed <- claims(Vector.empty)
+        _ = assertEquals(claimed.map(_.sourceId).sorted, documents.map(_._1).sorted)
+        _ <- storage.initializeProjection
+        restarted = store.open(every, embedded, IndexingPolicy.defaults)
+        _ <- restarted.migrate(Activity) *> restarted.initializeProjection
+        // No start-up replaced a head: every claim is still current, and no other job was queued.
+        _ <- claimed.traverse_(claim => restarted.background.read(_.requireCurrent(claim)))
+        queued <- restarted.background.unit(_.claim(Lease, Later)); _ = assertEquals(queued, None)
+        held <- restarted.items.allCurrent()
+        _ = documents.zip(operations).foreach { case ((id, generated), operation) =>
+          val head = claimed.find(_.sourceId == id).getOrElse(fail(s"no head of $id"))
+          val item = held.find(_.key == operation.key).getOrElse(fail(s"the store lost $id"))
+          assertEquals(item.documentCanonical, operation.documentCanonical, id)
+          assertEquals((head.version, head.chunks), (s"1/${every.id}", every.project(item).chunks), id)
+          assertEquals(leavesOf(head.chunks), generated.stored, id)
+        }
+        // The sample holds what the case is about: documents whose leaves are written in another order than their stored text has.
+        _ = assert(documents.count((_, generated) => generated.written != generated.stored) > documents.size / 3)
+      } yield ()
+    })
+  }
 }
 class MemoryStorageContractTest extends StorageContract(MemoryStorageAdapter)
 class PostgresStorageContractTest extends StorageContract(PostgresStorageAdapter)
