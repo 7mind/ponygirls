@@ -445,6 +445,19 @@ final class EngineSuite extends ServerSuite {
     })
   }
 
+  store.test("an engine that met its fault tells who waits for it, and tells nothing while its log is whole") { db =>
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        _ <- engine.write(_.put(row("item", "a", "1")))
+        whole <- IO.race(engine.faulted, engine.read(_.get("item", "a").map(_.body)))
+        _ <- IO.blocking(Engines.breakChain(db))
+        met <- Engines.code(engine.write(_.put(row("item", "a", "2"))))
+        _ <- engine.faulted
+        again <- engine.faulted
+      } yield assertEquals((whole, met, again), (Right(Some("1")), Left("store-fault"), ()))
+    })
+  }
+
   store.test("a header that names another prev is the engine's fault: every unit fails store-fault from then on") { db =>
     run(Engines.engine(db, Engines.Units).use { engine =>
       for {

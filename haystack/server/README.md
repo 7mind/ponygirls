@@ -19,7 +19,9 @@ error=MigrationRefused message="migration 0007-node-replay-retired: … count N 
 ("unknown database migration").
 
 [Complete required config](../docs/scala-config.example.json). All displayed keys
-are required; `webRoot`, `auth.rateLimit`, `retrieval.embedding` may be null.
+are required; `webRoot`, `auth.rateLimit`, `retrieval.embedding` may be null. The optional key `storage` selects the
+store, `"postgresql"` (the default: a file without the key means what it meant) or `"clickhouse"`; `database` is
+required for PostgreSQL only, and "Storage on ClickHouse" below has the section `clickhouse`.
 Per-user `login`/`passwordHashFile` are an optional human-only pair; optional
 `enabled` defaults true. Password-only humans may use an empty `tokens` list.
 Passwords use runtime PBKDF2 hash files, never literal configuration secrets.
@@ -122,10 +124,18 @@ What the ports say of a store that is not PostgreSQL, which PostgreSQL keeps as 
   first; the unit may be run again) say that nothing of the unit exists; any other failure leaves the outcome unknown,
   the whole unit or nothing (`outcome-unknown` where the store knows it could not tell). PostgreSQL raises none of the
   four: its failures stay the JDBC runtime's, with their codes.
-- **What the callers do.** The routes answer every failure of the store `503 unavailable` (the account plane with
-  `Retry-After`), whatever its class, and never say whether a write took effect; `ItemService.put` raises it and
-  notifies nobody. A client that wrote sends the same request again under the same request id: it gets the recorded
-  outcome if the write took effect, a fresh decision if it did not. The indexing worker makes a unit of a claimed job
+- **What the callers do.** The routes answer a failure of the store by its class alone. `unit-too-large` is
+  `413 too-large`, the reply the API has for a request beyond a size bound of the service: nothing of the unit
+  exists, the same request sent again is as large, and the clients take a 4xx for final (the CLI and the dashboard
+  drop the write they kept for a replay). Every other failure of the store, with or without a class, is
+  `503 unavailable` (the account plane with `Retry-After`), which never says whether a write took effect.
+  `unit-too-long` is among them: it is answered as PostgreSQL's own time bounds are (a statement ended at
+  `statementTimeoutMs`, a wait for a connection beyond `queueTimeoutMs`: `PostgresTimeBoundsHttpTest`), and the
+  request may succeed when it is sent again;
+  `ItemService.put` raises it and notifies nobody. A client that wrote sends the same request again under the same
+  request id: it gets the recorded outcome if the write took effect, a fresh decision if it did not. "Storage on
+  ClickHouse" says which of the two bounds a request can reach. The `/mcp` route answers the same codes as JSON-RPC
+  errors where its own credential checks meet the store, and its tools as tool errors. The indexing worker makes a unit of a claimed job
   that was refused for another writer (`conflict-with-writer`) again at once, within the attempt, at no cost to the
   job, and says so in its log (`retrieval indexing unit repeated`); for every other failure it ends the attempt, names
   the store's code in its event and returns the job with its back-off. A failed claim is made again after the poll
@@ -150,9 +160,9 @@ What the ports say of a store that is not PostgreSQL, which PostgreSQL keeps as 
 
 - **ClickHouse**, package `haystack.storage.clickhouse` (main sources): `ClickHouseStorage(engine, policy, profile,
   indexingPolicy)` builds `ClickHouseItemRepository`, the account storage (`ClickHouseAccountStorage` with the
-  identities the items name) and `ClickHouseRetrieval` over one engine of `shared/clickhouse-runtime`. No server is
-  wired to it: `Main` opens PostgreSQL only. "Storage on ClickHouse" below says what it guarantees, what it costs
-  and what is left to do.
+  identities the items name) and `ClickHouseRetrieval` over one engine of `shared/clickhouse-runtime`. `Main` opens
+  it when the configuration says `"storage": "clickhouse"`. "Storage on ClickHouse" below says how it is selected,
+  what it guarantees, what it costs and what is left to do.
 
 Suites that state behaviour of the service are written once, as an abstract class over a `StorageAdapter`
 (`src/test/scala/haystack/storage/TestSupport.scala`), and run by a `Memory...`, a `Postgres...` and a `ClickHouse...`
@@ -176,7 +186,8 @@ Scaladoc: migrations and legacy data (`MigrationsTest`, `LegacyFreeCheckTest`, `
 `HistoricalStoredReadTest`, `PostgresIncompleteHistoryTest`), locks and races (`PostgresSemanticsTest`,
 `AccountLockOrderTest`), the rows of its tables and its query plans (`ProjectionTransactionTest`,
 `TagCompletionProjectionTest`, `PostgresQueryResourceTest`), statements and pool (`HttpAccountReadsTest`,
-`PoolWiringTest`); `StartupConfigTest` starts `Main`, which wires PostgreSQL.
+`PoolWiringTest`), and what the routes answer at PostgreSQL's time bounds (`PostgresTimeBoundsHttpTest`). `StartupConfigTest` starts `Main` from configurations of both stores, with PostgreSQL where a case
+needs a store; `ClickHouseMainTest` starts it on ClickHouse.
 
 ## Storage on ClickHouse
 
@@ -184,8 +195,8 @@ Scaladoc: migrations and legacy data (`MigrationsTest`, `LegacyFreeCheckTest`, `
 are to run on ClickHouse behind the same ports, Haystack first). It is a package of the server and not a module of its
 own, because `Main` is where a backend is chosen and it lives here: a module that held the storage would have to depend
 on the server for the ports, the domain and `Mutation.decide`, and `Main` could then not name it. Its code names no
-PostgreSQL class, `java.sql` type or SQL of PostgreSQL, and uses no reflection. Nothing selects it yet: `Main`, the
-configuration, the native image and the Nix modules are as they were (slice S2-H2).
+PostgreSQL class, `java.sql` type or SQL of PostgreSQL, and uses no reflection. The server's configuration selects it
+("Selecting it"); the native image and the Nix modules do not know it yet ("What is not built").
 
 ```scala
 ClickHouseEngine.resource(EngineConfig.production(Endpoint(uri, database, user, passwordFile)))   // one for a process and a database
@@ -195,6 +206,82 @@ ClickHouseStorage(engine, policy, profile, indexingPolicy): HaystackStorage     
 It composes three parts over that one engine (`shared/clickhouse-runtime`), each of which opens no unit of work inside
 another's: the items (`ClickHouseItemRepository`), the accounts (`shared/service-auth-clickhouse`) and the index
 (`shared/retrieval-clickhouse`, bound to the accounts' preference rows by `IndexingPreferenceLayout`).
+
+### Selecting it
+
+```json
+"storage": "clickhouse",
+"clickhouse": {"url": "http://127.0.0.1:8123", "database": "haystack", "user": "haystack",
+               "passwordFile": "$CREDENTIALS_DIRECTORY/clickhouse-password", "startWaitMs": 120000}
+```
+
+beside the other keys of the configuration, where a PostgreSQL deployment has `"database": {…}` and no `storage`
+(or `"storage": "postgresql"`).
+
+- `url`: the HTTP interface of the server, `http` or `https`, a host and optionally a port, nothing else.
+  `database`: a name of letters, digits and `_`. `user`: no control character and nothing beyond U+00FF, since it
+  travels as an HTTP header. `passwordFile`: optional (a user without a password), an absolute path,
+  `$CREDENTIALS_DIRECTORY/` expanded as for the other files, read for every statement; a password that cannot be
+  the value of an HTTP header (a control character other than tab, a character beyond U+00FF) is refused when it is
+  read, as an unreadable file is, and no line or failure holds it. `startWaitMs`:
+  optional, 1 000 to 3 600 000, 120 000 without the key, as `database.limits.startWaitMs`. Nothing else: the engine's
+  bounds are its production values (`EngineConfig.production`), and a member the section does not have is refused,
+  so that a misspelt `passwordFile` is not a server asked without its password.
+- A section that is present is validated whichever store is selected, so one file can hold both (the migration tool
+  will read both). `serve` and `migrate` use the selected one only. An unknown `storage`, `"clickhouse"` without its
+  section, PostgreSQL without `database` and a section with a member missing or malformed are configuration faults
+  (`stage=config code=config`), at `check-config` too, which reaches no store.
+
+**What a deployment provides.** One self-hosted, non-replicated ClickHouse server (Q261; the suites run 26.10.4.207)
+reachable at its HTTP interface, a user that may create tables and read and write in the database, and **the
+database itself**: the engine makes tables, never a database, and a start against a server without it ends at once
+(`code=clickhouse-81`). One server process for a database: a second one is safe and costs refused writes ("Where it
+differs"). The server's settings the engine relies on are sent with every statement or written into its tables
+(`shared/clickhouse-runtime/README.md`); what a deployment must not do is in that README too (a row policy or a
+profile `filter` on the engine's tables).
+
+**A start** has the stages it has on PostgreSQL, each with the same meaning, and prints the same lines (restart
+robustness spec §3 and R-c); the codes are this store's.
+
+| Stage | On ClickHouse | Ends a start with |
+|---|---|---|
+| `config` | as for PostgreSQL | `code=config` |
+| `database-wait` | `ClickHouseWait` (`shared/clickhouse-runtime`): `SELECT 1` in the database, as the user, until the server answers or `startWaitMs` has passed, an attempt each second. Reports `haystack database-wait code=<code>` once and `haystack database-wait ready seconds=<n>` after a wait | at the bound `code=<what the last attempt met> … message="database-wait-timeout"`: `clickhouse-unreachable` (no answer), `clickhouse-unreadable` (an answer that is not the server's), `clickhouse-http-502`…`504`. At once, `message="database-unavailable"`, for what waiting does not change: `clickhouse-<exception code>` (516 a user the server does not know, 194 a wrong password, 81 no such database), `clickhouse-http-<status>`, `credential-file` (the password file cannot be read, or its password cannot be an HTTP header value) |
+| `database` | the process's one engine is made (`ClickHouseEngine.resource(EngineConfig.production(endpoint))`); it sends nothing before its first statement, where PostgreSQL's pool opens its connections here | |
+| `migrate` | the engine's tables and the staged tables of the index, then one unit: the layout, the activity project, the account layout | `code=config` for a store of another layout or project; `store-unavailable`, `conflict-with-writer` (another process migrated at the same moment: start again) |
+| `accounts`, `projection`, `wiring`, `bind` | as for PostgreSQL, through the ports | the engine's codes (`store-unavailable`, `store-fault`), the four classes, the queue's (`admission-timeout`) |
+| `serve` | as for PostgreSQL, and the process ends by itself when the engine meets its fault (`ClickHouseEngine.faulted`: a log that contradicts itself, after which every unit fails and nothing is to be continued from): whichever unit met it, a request's or the reload's | `haystack failure stage=serve code=store-fault error=ClickHouseFailure message="store-fault"`, exit 1. The supervisor starts it again, and that start fails the same way until the store is repaired |
+
+So `haystack failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure
+message="database-wait-timeout"` is this store's `… code=jdbc-08001 error=JdbcFailure message="database-wait-timeout"`.
+No line carries the URL, a name, a password or a text of the server. `Main`'s `StartFailure.Known` takes the engine's
+names from `ClickHouseStart.known`.
+
+Two start failures are `code=internal` on both stores, as they were before a store could be selected, and are the
+owner's to decide (naming them changes PostgreSQL's lines): an invalid `retrieval.embedding` ends a start
+`haystack failure stage=config code=internal error=RetrievalError message="unexpected failure"`, because
+`StartFailure.Known` does not name `RetrievalError`; and a `database` section that breaks `JdbcConfig.validate` (a URL
+with credentials, a limit out of range) ends `check-config` and a start
+`… stage=config code=internal error=IllegalArgumentException message="unexpected failure"`, where the same fault of
+the `clickhouse` section is `code=config`.
+
+**In operation, against PostgreSQL** (the measurements are below):
+
+- Every request costs more: an item commit 84 ms against 6.6, a read 14 against 1.5, an exact search 64 against 2.3 at
+  1 000 items and linear in the corpus, a lexical query of 10 hits 333 against 12, start-up 23 ms for each
+  unchanged item against 3.3. Units that write run one at a time in a process, 10 to 25 a second.
+- The heap follows the corpus: a search holds every current item decoded, eight of them at once at the most
+  ("Heap" below). Size `-Xmx` for the store, not for PostgreSQL's footprint.
+- While the ClickHouse server is away every request is answered `503 unavailable`, and a reload of the accounts
+  that met it away is published as failed, so requests stay `503` until the next reload (`authReloadMs`) succeeds.
+  The process needs no restart. After a restart of the ClickHouse server its first write is answered `503` once
+  more and writes nothing (the engine registers its writer again); the same request sent again commits.
+- Each reload of the accounts is a unit in the queue of the units that write, every `authReloadMs`; unchanged, it
+  writes nothing and takes no slot.
+- Reads grow with history: nothing is collected yet, so every read of many items, the engine's start-up check of
+  its log and every credential check cost as much as was ever written, not as what is current.
+- A unit has a duration bound, answered `503 unavailable` as PostgreSQL's statement timeout is, and a size bound
+  that no request reaches ("Where it differs").
 
 ### What it guarantees, and how each holds
 
@@ -215,7 +302,7 @@ a transaction, two advisory locks and its constraints.
 | `initializeProjection`: every current item, in units of a bounded number of items | The staged tables of this storage's index, then 32 items in a unit (at most 8 MiB of them), in key order, each unit reading its items by two ranges of keys with a limit. A unit that changes nothing takes no slot |
 | `background`: with one capacity, requests wait behind no more of the worker than its units in progress | One queue of units that write: `background` is `index`. Each poll of the worker for a job is a unit in that queue, also one that finds none |
 | Durable when the effect ends | The engine's statement: the block was acknowledged and read back and the table syncs every part; a crash of the server process leaves a unit whole or absent. Power loss was not tested |
-| Failures of the store | The engine's, passed on as they are: the four classes as `StorageFailure`; `store-unavailable` and `store-fault` (`ClickHouseFailure`) and the queue's and the admission's (`RuntimeFailure`) without a class. The routes answer each `503 unavailable`; `index.failureCode` names all of them |
+| Failures of the store | The engine's, passed on as they are: the four classes as `StorageFailure`; `store-unavailable` and `store-fault` (`ClickHouseFailure`) and the queue's and the admission's (`RuntimeFailure`) without a class. The routes answer `unit-too-large` `413 too-large` and each of the others `503 unavailable`; a serving process ends on `store-fault`; `index.failureCode` names all of them |
 
 No sentence of `HaystackStorage` or `ItemRepository` is left unkept (the design's section 6.4 goes through the rows
 slice S2-P had restated). What is coarser than the port asks: exclusion holds between any two units that write, not
@@ -229,7 +316,7 @@ need no staged table, and of the typed columns only `n1` of the weight rows.
 
 | Kind | Key | Body | PostgreSQL |
 |---|---|---|---|
-| `haystack.store` | `layout` | the layout's number, `1` | `schema_migrations` |
+| `haystack.store` | `layout` | the layout's number, `2` | `schema_migrations` |
 | `haystack.store` | `activity-project` | the activity project | `store_metadata` |
 | `haystack.item` | the qualified id | a line of JSON (revision, created and modified at and by), a line feed, the document's canonical text | `items` |
 | `haystack.weight` | the qualified id | empty; in `n1` what the item's row weighs in an answer: its key, its body and the rest of its line, in bytes | none: the pages of a read of many items go by it |
@@ -245,6 +332,14 @@ items that finds an item without its weight, or a weight without its item, answe
 no item. PostgreSQL's derived rows (`item_links`, `item_search`, `item_tag_values`) have no counterpart: the search
 reads the documents.
 
+**The layout's number is 2.** Layout 1 was these kinds without the weight rows. The storage wrote it before a page
+became two ranges of keys, when no server could select the storage (`Main` constructed PostgreSQL only), so the
+only stores of it are those of test and measurement runs. Raising the number was chosen over declaring that layout 1 includes the weights: with the number
+kept, a store of the earlier code passes `migrate` and then answers every read of many items `unavailable`; with
+it raised, `migrate` refuses such a store as it refuses any layout this binary does not know (`code=config`,
+`unknown database migration`), before anything is served, and nothing has to be carried on to pay for that. There
+is no step from layout 1 to 2: such a store is made anew.
+
 ### Where it differs from PostgreSQL
 
 - **Nothing waits between processes.** A second server process on the database, or `migrate` beside `serve`, is
@@ -259,9 +354,21 @@ reads the documents.
   are not affected. While the server is away every request is answered `503`.
 - **`outcome-unknown` is an ordinary answer** of a commit that was in doubt at its unit's deadline: the client sends
   the same request again and gets the recorded outcome if it took effect, as the port says of every failure.
-- **A unit is bounded**: 60 s from its opening read (`unit-too-long`) and one block (`unit-too-large`). No operation
-  of Haystack comes near either; the routes answer both `503 unavailable`, which invites a retry that fails again
-  (a non-retryable answer is not decided).
+- **A unit is bounded**: 60 s from its opening read (`unit-too-long`) and one block of 1 048 448 row versions and
+  256 MiB (`unit-too-large`). The routes, the account plane and `/mcp` answer each by what it is (`Http.storeFailure`).
+  - `unit-too-large` is final, `413 too-large`: the same request sent again is as large. No request reaches it. The
+    largest unit a request makes is an item commit: six row versions of Haystack's and two of the index, a document
+    of at most 1 MiB twice among them, about 2.1 MiB by the engine's measure; chunks are staged and do not count.
+    Start-up does not reach it either: a unit reads at most 32 items of 8 MiB together and writes the index's rows
+    for them.
+  - `unit-too-long` may succeed later, `503 unavailable`: it is answered as a statement that PostgreSQL ends at
+    `statementTimeoutMs` is (`PostgresTimeBoundsHttpTest`). Nothing of the unit exists, and a client that wrote
+    sends the same request again. Any request reaches the bound while the server answers so slowly that the
+    statements of its unit take 60 s together (a statement may take 20 s on the server; an item commit is ten). A
+    read that is too slow by what it reads is answered `unavailable` each time, as a statement that always times
+    out is on PostgreSQL: `search`, `complete` and `values`, in the routes and the MCP tool, on a store whose current
+    items, with their history until old versions are collected, take 60 s to read. Every page is read in the one
+    unit, at 24 ms for 1 000 items of 940 bytes here, so about 2.5 million such items; the heap is short long before.
 - **`complete` and `observedValues` are computed from all current items**, as the in-memory repository computes them:
   PostgreSQL takes the first 100 values and the first 20 ids in SQL before it filters.
 - **Refused in addition**: a principal whose user id or token id UTF-8 cannot encode (the engine keeps text as
@@ -413,11 +520,12 @@ contract suite gets its three classes side by side.
   units opened, the blocks acknowledged: `counted`) and, once the sessions are lost, fails the statements that read a
   session's rows on their way to the server (`loseSessions`), so the routes meet the engine's own
   `store-unavailable`.
-- **`ClickHouseItemsTest`** (11 cases), what only this store has: a read of all items cut into pages by weight,
-  with an item heavier than a page, and its statements counted; start-up and a read of all items sending bounded
-  ranges of keys only, no statement over a table of all items; an item without its weight or a weight without its
+- **`ClickHouseItemsTest`** (12 cases), what only this store has: a read of all items cut into pages by weight,
+  with an item heavier than a page, and its statements counted; start-up, a read of all items and a search sending
+  bounded ranges of keys only, the statements of both kinds compared in the order they were sent, so that a
+  statement over a table of all items fails the case; an item without its weight or a weight without its
   item answered `unavailable`, in the middle and after the last weight; an unknown value set refused with no
-  statement sent; start-up in units of 32 items; a store of an unknown layout refused; two processes that migrate at
+  statement sent; start-up in units of 32 items; a store of a later layout and one of layout 1 refused; two processes that migrate at
   once, and two that commit to one item from the same state (one takes effect, the other fails
   `conflict-with-writer` and nothing of it exists, neither a revision, a recorded write nor a projection); an item
   commit whose outcome is unknown (the engine's `FaultProxy`, before a second engine whose units alone last two
@@ -428,6 +536,21 @@ contract suite gets its three classes side by side.
 - **`ClickHouseWritersHttpTest`** (2 cases): the routes answer the commit a second server process refused, a server
   that is away and the first write after its restart `503 unavailable`, and the same request sent again is decided
   anew.
+- **`ClickHouseMainTest`** (5 cases): `haystack.Main` in a child JVM, as deployed, from a configuration file that
+  selects ClickHouse and has no `database` section. `migrate` lays out the named database and a second one writes
+  nothing; `serve` answers a write, a read and a search through HTTP; with the ClickHouse server killed requests are
+  answered `503`, and once it is started again the same process serves, its first write after one more `503`;
+  SIGTERM ends it with exit 0 and an empty stderr. A serving process whose engine meets its fault (a header that
+  breaks the chain, written below it) ends by itself with the `serve` stage's line and exit 1. A start while the server is away waits `startWaitMs` and ends
+  with the wait's line, one failure line and exit 1, and a start under the production bound finds the server
+  during its wait and goes on. A database the server does not have ends a start at once; a store of layout 1 ends
+  `migrate` and `serve` as a configuration fault.
+
+The configuration's rules need no store and are cases of `StartupConfigTest` (the `Test` configuration): the
+selection, both sections beside each other, every fault of `storage` and of the section, `$CREDENTIALS_DIRECTORY/`,
+the 120 s default, and a start against an endpoint nothing listens at. The wait's own rule, which answers are waited
+out and which end it, is `ClickHouseWaitSuite` of `shared/clickhouse-runtime`, against scripted answers and a clock
+the wait moves, and against the owned server.
 
 PostgreSQL-only suites stay as they are: they test PostgreSQL's locks, statements, schema migrations and legacy data.
 Three mutations of `ClickHouseItemRepository` each failed cases of these suites: the decision made without comparing
@@ -435,28 +558,28 @@ the revision, the recorded write not read, the projection put in a unit after th
 
 ### What is not built
 
-For slice S2-H2, which wires the storage into a server:
+Next, for Haystack (slice S2-H2b):
 
-- **Configuration and `Main`.** A key that selects the store, and for ClickHouse the endpoint (URI, database, user,
-  password file). One `ClickHouseEngine.resource(EngineConfig.production(endpoint))` for the process, then
-  `ClickHouseStorage(engine, policy, profile, indexingPolicy)` where `PostgresStorage(...)` is today; the stages of
-  `Main` (`migrate`, the accounts, `projection`) are the port's and stay. The database must exist: the engine makes
-  tables, not databases. `Main`'s `StartFailure.Known` must name `ClickHouseFailure.code` and `RuntimeFailure.code`,
-  or a ClickHouse server that is away at start-up is reported as `internal`.
-- **The native image.** The package and the two adapters use the JDK's HTTP client and circe and no reflection; no
-  native image was built or run with them (Manure and Rites ship that client in theirs).
-- **The Nix modules**: the options of the endpoint and its credential, and a ClickHouse server for the service (one
-  self-hosted node, Q261) with the settings the engine's README lists.
+- **The native image.** The server's native binary is built from the same `Main`, so it will hold this path once
+  it is rebuilt, but no native image was built or run with it: the package and the two adapters use the JDK's HTTP
+  client and circe and no reflection (Manure and Rites ship that client in theirs), and the check `haystack-native`
+  runs on PostgreSQL only.
+- **The Nix modules**: no option of the NixOS or Home Manager module writes `storage` or `clickhouse`, or passes
+  the password as a credential; a configuration that selects ClickHouse is written by hand today. A managed
+  single-node ClickHouse for the modules is slice S2-H3.
+
+Then:
+
+- **The migration of existing PostgreSQL data** (S2-M: the rows of these kinds, an item's weight beside its row
+  among them, the account adapter's rows, and the index by `initializeProjection`). The two sections in one file
+  are for it.
+- **Before production use of ClickHouse** (the plan's list, `docs/drafts/20261130-1135-storage-ports-plan.md`):
+  collection of old versions (design 5.8), without which the log and every read of many items, the start-up check
+  of the log and every credential check grow with each commit; a power-loss test and an independent review of the
+  commit protocol; one engine for a process and a database enforced beyond `Main` naming it once; a password
+  derivation outside the queue of the units that write (Q266, slice S2-AP).
 - **The costs above, to be accepted or removed**: the search that reads the corpus and the heap it holds, the
-  delivery check of a query's hits, start-up's reads for each item, the granules every read of the table takes, and
-  (from the account adapter) a sign-in that holds the queue of the units that write for one password derivation
-  (Q266).
-
-Later, and not Haystack's alone: the migration of existing PostgreSQL data (S2-M: the rows of these kinds, an item's
-weight beside its row among them, the account adapter's rows, and the index by `initializeProjection`); collection of old versions (design 5.8), without which the
-log and the cost of every read of all items grow with each commit; a non-retryable answer for `unit-too-long` and
-`unit-too-large`; power loss.
-
+  delivery check of a query's hits, start-up's reads for each item, the granules every read of the table takes.
 ## Executable acceptance runner
 
 From repository root in the pinned Chronicle shell, run:

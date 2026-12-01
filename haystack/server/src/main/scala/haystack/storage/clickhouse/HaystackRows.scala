@@ -42,8 +42,12 @@ object HaystackKinds {
 
   val LayoutKey = "layout"
   val ActivityKey = "activity-project"
-  /** The layout of these kinds that this code reads and writes. */
-  val LayoutVersion = 1
+  /** The layout of these kinds that this code reads and writes. In layout 2 every item's row has its weight row
+    * beside it ([[Weight]]), and every read of many items goes by the weights. Layout 1 was these kinds without the
+    * weight rows: the storage wrote it before any server could select it, so no store of it has to be carried on, and
+    * this code refuses one as it refuses any layout it does not know (`migrate`), instead of failing each of its
+    * reads afterwards. */
+  val LayoutVersion = 2
 }
 
 private[clickhouse] object Keys {
