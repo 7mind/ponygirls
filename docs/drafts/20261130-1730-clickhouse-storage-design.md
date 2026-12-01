@@ -972,3 +972,27 @@ the repeat lands, or is refused: by `not_stale` once the bound has passed since 
 close, or by `registered` after a restart. An error that does not end (the table was dropped) keeps the writer stopped
 until an operator acts. This is the intended behaviour: after an attempt of unknown outcome nothing but the server's
 answer to the block can say whether that attempt landed, and a writer that went on would break the order of 5.4.
+
+**(f) An answer is the server's only if it names the statement's query id, and no profile decides a statement (2.1,
+2.2, 5.2; added 2026-12-01, slice S2-E2).** Experiments 20 and 21 ran on the nixpkgs server 26.10.4.207 only. Step 4
+of 5.2 reads "nothing in the slot" after an acknowledged `INSERT`
+as a used-up token. That holds of the server's own acknowledgement and of nothing else `[O impl]`. A proxy that
+answered one commit `INSERT` with an empty 200, without passing it on, made the writer commit in the next slot while
+the slot's token was still free: a second writer at the same head committed there, and two headers named one `prev`
+(I6). The client now sends every statement under a query id of its own and takes an answer for the server's only if
+it names that id: ClickHouse 26.10.4.207 names the client's id in `X-ClickHouse-Query-Id` on every 200 and on every
+refusal by a constraint, for every statement kind of the engine `[O E20]`. An answer without it leaves the attempt's
+outcome unknown (step 6). The next slot after a used-up token is taken as a repeat is sent, after a pause and not by
+a closing engine: the implementation had no pause there, and a store that showed every slot empty kept the writer from
+ever closing. The same outcome as the proxy's, and others, came from the server itself under settings of a profile or
+a session `[O E21]`: with `use_query_cache` a slot was read as it had been read before its block landed; with
+`run_query_in_background` an `INSERT` was acknowledged before it was written; with
+`empty_result_for_aggregation_by_empty_set` an empty slot answered no row; with `deduplicate_insert = 'disable'`, which
+on this version decides before `insert_deduplicate` is asked, two blocks landed under one token (I2); with smaller
+block-formation thresholds a unit of 40 row versions came in 40 blocks (I1, against 2.1's "one block below 1 048 449
+rows and 256 MiB", which is true of the defaults). Experiment 21 tried every setting of `system.settings` against the
+engine's statements; the engine sends each one by which an acknowledged answer came out otherwise (20 with every
+statement, `deduplicate_insert` with a commit and a staged `INSERT`, five thresholds with a commit), and a user whose
+profile holds them at other values is then answered as a user without one. What it cannot send is `filter`: a
+request's is joined to the profile's, never put in its place. The settings are this version's; the experiment is to
+be run again when the server's version changes (the module's README has the list and what was not examined).

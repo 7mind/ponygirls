@@ -1,0 +1,165 @@
+ClickHouse 26.10.4.207, phase reads
+1960 settings in system.settings: 154 obsolete, 14 sent by the engine with every statement at 9829b1f7, 79 of free text without a chosen value; 1712 settings at 3254 (setting, value) pairs
+not scanned (free text): ai_function_embedding_default_credentials, ai_function_text_default_credentials, cluster_for_parallel_replicas, column_names_for_schema_inference, distributed_cache_client_id, distributed_cache_file_cache_name, distributed_plan_force_exchange_kind, errors_output_format, exclude_materialize_skip_indexes_on_insert, filesystem_cache_name, force_data_skipping_indices, force_optimize_projection_name, format_avro_schema_registry_url, format_csv_null_representation, format_custom_field_delimiter, format_custom_result_after_delimiter, format_custom_result_before_delimiter, format_custom_row_after_delimiter, format_custom_row_before_delimiter, format_custom_row_between_delimiter, format_hive_text_rows_delimiter, format_json_object_each_row_column_for_object_name, format_regexp, format_schema, format_schema_message_name, format_schema_source, format_template_resultset, format_template_resultset_format, format_template_row, format_template_row_format, format_template_rows_between_delimiter, format_tsv_null_representation, iceberg_metadata_compression_method, ignore_data_skipping_indices, input_format_hive_text_collection_items_delimiter, input_format_hive_text_fields_delimiter, input_format_hive_text_map_keys_delimiter, input_format_mysql_dump_table_name, input_format_orc_reader_time_zone_name, input_format_record_errors_file_path, input_format_sqlite_table_name, insert_deduplication_token, local_filesystem_read_method, logsql_database, logsql_message_column, logsql_table, logsql_time_column, metrics_perf_events_list, network_compression_method, obfuscate_seed, output_format_avro_codec, output_format_avro_confluent_subject, output_format_avro_string_column_pattern, output_format_image_terminal_mode, output_format_orc_writer_time_zone_name, output_format_pretty_grid_charset, output_format_schema, output_format_sql_insert_table_name, output_format_sqlite_table_name, parallel_replicas_custom_key, polyglot_dialect, preferred_optimize_projection_name, promql_database, promql_table, query_cache_on_disk_cache_name, query_cache_on_disk_codec, query_cache_tag, query_plan_read_in_order_through_join, remote_filesystem_read_method, rename_files_after_processing, s3_base, s3_upload_checksum_algorithm, s3queue_default_zookeeper_path, schema_inference_hints, send_logs_source_regexp, stream_like_engine_insert_queue, temporary_files_codec, trace_profile_events_list, url_base
+19 reads; of 3254 pairs 2881 change no answer
+
+## a 200 that the engine reads as other values: 11 settings
+- additional_result_filter = 0: 7 unreadable, 9 other values; point read, found: ''
+- additional_table_filters = {'control':'0'}: 11 other values; opening read: head and stamp: '{"head":0,"stamp":0}\n'
+- empty_result_for_aggregation_by_empty_set = 1: 2 unreadable, 1 other values; adapter's statement: aggregates over no row: ''
+- filter = 0: 7 unreadable, 9 other values; point read, found: ''
+- format = Null (and 1 other values): 7 unreadable, 9 other values; point read, found: ''
+- limit = 1 (and 2 other values): 4 other values; range read: '{"key":"a","body":"a2","s1":"","s2":"","n1":0,"n2":0,"t1":0,"a1":[],"a2":[]}\n'
+- offset = 1 (and 2 other values): 7 unreadable, 9 other values; point read, found: ''
+- order = 1 DESC: 4 other values; range read: '{"key":"b","body":"b1","s1":"","s2":"","n1":0,"n2":0,"t1":0,"a1":[],"a2":[]}\n{"key":"a","body":"a2",'
+- output_format = Null (and 1 other values): 7 unreadable, 9 other values; point read, found: ''
+- run_query_in_background = 1: 7 unreadable, 9 other values; point read, found: ''
+- sort = -1: 4 other values; range read: '{"key":"b","body":"b1","s1":"","s2":"","n1":0,"n2":0,"t1":0,"a1":[],"a2":[]}\n{"key":"a","body":"a2",'
+
+## a 200 that the engine cannot read (a pair is counted once, by its gravest answer): 8 settings
+- aggregate_functions_null_for_empty = 1: 1 unreadable; adapter's statement: aggregates over no row: 'not whole: {"items":0,"total":null,"last":null,"keys":[]}\n'
+- compression = gz (and 1 other values): 16 unreadable; opening read: head and stamp: 'not JSON: \x1f\ufffd\x08\x00\x00\x00\x00\x00\x00\ufffd\x00!\x00\ufffd\ufffd{"head":3,"stamp":0}\n\x03\x00\x1e\ufffd\ufffd.!\x00\x00\x00'
+- format = Arrow (and 87 other values): 19 unreadable; opening read: head and stamp: 'not JSON: ARROW1\x00\x00\ufffd\ufffd\ufffd\ufffd\ufffd\x00\x00\x00\x10\x00\x00\x00\x00\x00\n\x00\x0c\x00\x06\x00\x05\x00\x08\x00\n\x00\x00\x00\x00\x01\x04\x00\x10\x00\x00\x00\x0c\x00\x0c\x00\x00\x00\x04\x00\x00\x00\x08\x00\x0c\x00\x00\x00\x14\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00'
+- framing_output_format = EventStream (and 2 other values): 19 unreadable; opening read: head and stamp: 'not JSON: event: data\ndata: eyJoZWFkIjozLCJzdGFtcCI6MTc5NjA4OTQ2NTkwMn0K\n\nevent: profile_e'
+- implicit_table_at_top_level = control: 2 unreadable; opening read: head and stamp: '9 rows where one row is the answer: {"head":3,"stamp":0}\n{"head":3,"stamp":0}\n{"head":3,"stamp":0}\n{"head":3,"stamp"'
+- output_format = Arrow (and 87 other values): 19 unreadable; opening read: head and stamp: 'not JSON: ARROW1\x00\x00\ufffd\ufffd\ufffd\ufffd\ufffd\x00\x00\x00\x10\x00\x00\x00\x00\x00\n\x00\x0c\x00\x06\x00\x05\x00\x08\x00\n\x00\x00\x00\x00\x01\x04\x00\x10\x00\x00\x00\x0c\x00\x0c\x00\x00\x00\x04\x00\x00\x00\x08\x00\x0c\x00\x00\x00\x14\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00'
+- output_format_json_array_of_rows = 1: 19 unreadable; opening read: head and stamp: 'not JSON: [\n{"head":3,"stamp":0}\n]\n'
+- select = 1 AS x: 16 unreadable; opening read: head and stamp: 'column absent: {"x":1}\n'
+
+## a 200 spelled otherwise that the engine reads as the same values: 2 settings
+- compatibility = 25.1 (and 8 other values): 11 spelling; opening read: head and stamp: '{"head":"3","stamp":0}\n'
+- output_format_json_quote_64bit_integers = 1: 11 spelling; opening read: head and stamp: '{"head":"3","stamp":0}\n'
+
+## only the server's error (no 200 changed): 82 settings; lost answers: []
+
+RESULT (reads, 52 s): as expected
+
+ClickHouse 26.10.4.207, phase writes
+1960 settings in system.settings: 154 obsolete, 14 sent by the engine with every statement at 9829b1f7, 79 of free text without a chosen value; 1712 settings at 3254 (setting, value) pairs
+not scanned (free text): ai_function_embedding_default_credentials, ai_function_text_default_credentials, cluster_for_parallel_replicas, column_names_for_schema_inference, distributed_cache_client_id, distributed_cache_file_cache_name, distributed_plan_force_exchange_kind, errors_output_format, exclude_materialize_skip_indexes_on_insert, filesystem_cache_name, force_data_skipping_indices, force_optimize_projection_name, format_avro_schema_registry_url, format_csv_null_representation, format_custom_field_delimiter, format_custom_result_after_delimiter, format_custom_result_before_delimiter, format_custom_row_after_delimiter, format_custom_row_before_delimiter, format_custom_row_between_delimiter, format_hive_text_rows_delimiter, format_json_object_each_row_column_for_object_name, format_regexp, format_schema, format_schema_message_name, format_schema_source, format_template_resultset, format_template_resultset_format, format_template_row, format_template_row_format, format_template_rows_between_delimiter, format_tsv_null_representation, iceberg_metadata_compression_method, ignore_data_skipping_indices, input_format_hive_text_collection_items_delimiter, input_format_hive_text_fields_delimiter, input_format_hive_text_map_keys_delimiter, input_format_mysql_dump_table_name, input_format_orc_reader_time_zone_name, input_format_record_errors_file_path, input_format_sqlite_table_name, insert_deduplication_token, local_filesystem_read_method, logsql_database, logsql_message_column, logsql_table, logsql_time_column, metrics_perf_events_list, network_compression_method, obfuscate_seed, output_format_avro_codec, output_format_avro_confluent_subject, output_format_avro_string_column_pattern, output_format_image_terminal_mode, output_format_orc_writer_time_zone_name, output_format_pretty_grid_charset, output_format_schema, output_format_sql_insert_table_name, output_format_sqlite_table_name, parallel_replicas_custom_key, polyglot_dialect, preferred_optimize_projection_name, promql_database, promql_table, query_cache_on_disk_cache_name, query_cache_on_disk_codec, query_cache_tag, query_plan_read_in_order_through_join, remote_filesystem_read_method, rename_files_after_processing, s3_base, s3_upload_checksum_algorithm, s3queue_default_zookeeper_path, schema_inference_hints, send_logs_source_regexp, stream_like_engine_insert_queue, temporary_files_codec, trace_profile_events_list, url_base
+without a setting: {"commit": [["200", "200"], {"rows": 40, "blocks": 1, "commits": ["first"], "digest": "1656116504982415975", "late": false}], "staged": [["200", "200"], {"rows": 5, "digest": "15116677514989983114"}], "registration": [["200"], {"ok": 1}]}
+of 3254 pairs 2977 leave the three tables as without the setting
+
+## acknowledged (200) with another state of the table or with a body, or failed with something written: 5 settings
+- deduplicate_insert = disable: the commit: acknowledged, and the table holds otherwise: answers ['200', '200'], the table holds {"rows": 80, "blocks": 2, "commits": ["first", "second"], "digest": "3312233009964831950", "late": false}
+- format = CustomSeparatedIgnoreSpacesWithNames (and 14 other values): the staged: acknowledged, and the table holds otherwise: answers ['200', '200'], the table holds {"rows": 0, "digest": "0"}
+- framing_output_format = EventStream (and 2 other values): the commit: acknowledged with a body: answers ['200 with a body', '200 with a body'], the table holds {"rows": 40, "blocks": 1, "commits": ["first"], "digest": "1656116504982415975", "late": false}
+- input_format = CustomSeparatedIgnoreSpacesWithNames (and 15 other values): the staged: acknowledged, and the table holds otherwise: answers ['200', '200'], the table holds {"rows": 0, "digest": "0"}
+- run_query_in_background = 1: the commit: acknowledged before it was written: answers ['200', '200'], the table holds {"rows": 40, "blocks": 1, "commits": ["first"], "digest": "1656116504982415975", "late": true}
+
+## only the server's error, and nothing of the failed statement written: 56 settings
+
+RESULT (writes, 293 s): as expected
+
+ClickHouse 26.10.4.207, phase ddl
+1960 settings in system.settings: 154 obsolete, 14 sent by the engine with every statement at 9829b1f7, 79 of free text without a chosen value; 1712 settings at 3254 (setting, value) pairs
+not scanned (free text): ai_function_embedding_default_credentials, ai_function_text_default_credentials, cluster_for_parallel_replicas, column_names_for_schema_inference, distributed_cache_client_id, distributed_cache_file_cache_name, distributed_plan_force_exchange_kind, errors_output_format, exclude_materialize_skip_indexes_on_insert, filesystem_cache_name, force_data_skipping_indices, force_optimize_projection_name, format_avro_schema_registry_url, format_csv_null_representation, format_custom_field_delimiter, format_custom_result_after_delimiter, format_custom_result_before_delimiter, format_custom_row_after_delimiter, format_custom_row_before_delimiter, format_custom_row_between_delimiter, format_hive_text_rows_delimiter, format_json_object_each_row_column_for_object_name, format_regexp, format_schema, format_schema_message_name, format_schema_source, format_template_resultset, format_template_resultset_format, format_template_row, format_template_row_format, format_template_rows_between_delimiter, format_tsv_null_representation, iceberg_metadata_compression_method, ignore_data_skipping_indices, input_format_hive_text_collection_items_delimiter, input_format_hive_text_fields_delimiter, input_format_hive_text_map_keys_delimiter, input_format_mysql_dump_table_name, input_format_orc_reader_time_zone_name, input_format_record_errors_file_path, input_format_sqlite_table_name, insert_deduplication_token, local_filesystem_read_method, logsql_database, logsql_message_column, logsql_table, logsql_time_column, metrics_perf_events_list, network_compression_method, obfuscate_seed, output_format_avro_codec, output_format_avro_confluent_subject, output_format_avro_string_column_pattern, output_format_image_terminal_mode, output_format_orc_writer_time_zone_name, output_format_pretty_grid_charset, output_format_schema, output_format_sql_insert_table_name, output_format_sqlite_table_name, parallel_replicas_custom_key, polyglot_dialect, preferred_optimize_projection_name, promql_database, promql_table, query_cache_on_disk_cache_name, query_cache_on_disk_codec, query_cache_tag, query_plan_read_in_order_through_join, remote_filesystem_read_method, rename_files_after_processing, s3_base, s3_upload_checksum_algorithm, s3queue_default_zookeeper_path, schema_inference_hints, send_logs_source_regexp, stream_like_engine_insert_queue, temporary_files_codec, trace_profile_events_list, url_base
+of 3254 pairs 3171 create the three tables as without the setting
+
+## acknowledged (200) and the table is another, or the answer has a body: 3 settings
+- data_type_default_nullable = 1: incarnation: …'6f08d.incarnation ( `session` Nullable(String), `ok` Nullable(UInt8) ) ENGINE = Join(ANY, LEFT, session) SETTINGS persis'
+- framing_output_format = EventStream: control: …'with a body: CREATE TABLE ponygirls_exp_09f7b9a5e33f4a699083fe646676f08d.control ( `seq` U'
+- run_query_in_background = 1: control: …"Code: 390. DB::Exception: Table `control` doesn't exist. (CANNOT_GET_CREATE_TABLE_QUERY) (v"
+
+## only the server's error or no answer: 52 settings
+
+RESULT (ddl, 255 s): as expected
+
+ClickHouse 26.10.4.207, phase sent
+19 reads; "the same": the answer of a server without the profile, naming the query id the client sent
+without a profile, with the settings: the same on 19 of 19; answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has use_query_cache = 1, query_cache_nondeterministic_function_handling = 'ignore'
+   as sent at 9829b1f7: the same on 19 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":[]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has run_query_in_background = 1
+   as sent at 9829b1f7: the same on 3 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '' and after it ''; the slot at once 0 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has http_response_headers = '{\'X-ClickHouse-Query-Id\':\'of-a-profile\'}'
+   as sent at 9829b1f7: the same on 0 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has format = 'TSV'
+   as sent at 9829b1f7: the same on 3 of 19 reads; writes OTHERWISE: answers 400/27 400/27 400/27 400/27 400/27 200; the slot read before the block '[]' and after it '[]'; the slot at once 0 rows, later 0 rows in 0 blocks of []; staged rows 0; registered 0; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has input_format = 'TSVWithNames'
+   as sent at 9829b1f7: the same on 19 of 19 reads; writes OTHERWISE: answers 500/469 500/469 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":[]}'; the slot at once 0 rows, later 0 rows in 0 blocks of []; staged rows 0; registered 0; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has output_format = 'Null'
+   as sent at 9829b1f7: the same on 3 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '' and after it ''; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has output_format_json_array_of_rows = 1
+   as sent at 9829b1f7: the same on 0 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '[\n{"holders":[]}\n]' and after it '[\n{"holders":["first"]}\n]'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has framing_output_format = 'JSONEachPacketString'
+   as sent at 9829b1f7: the same on 0 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '{"packet":"data","data":"{\\"holders\\":[]' and after it '{"packet":"data","data":"{\\"holders\\":[\\'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has compression = 'gz'
+   as sent at 9829b1f7: the same on 3 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '\ufffd\x08\x00\x00\x00\x00\x00\x00\ufffd\x00\x0f\x00\ufffd\ufffd{"holders":[]}\n\x03\x000\ufffd])\x0f\x00\x00\x00' and after it '\ufffd\x08\x00\x00\x00\x00\x00\x00\ufffd\x00\x16\x00\ufffd\ufffd{"holders":["first"]}\n\x03\x00\u03459'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has empty_result_for_aggregation_by_empty_set = 1
+   as sent at 9829b1f7: the same on 16 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has aggregate_functions_null_for_empty = 1
+   as sent at 9829b1f7: the same on 18 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has limit = 1
+   as sent at 9829b1f7: the same on 15 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has offset = 1
+   as sent at 9829b1f7: the same on 3 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '' and after it ''; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has order = '1 DESC'
+   as sent at 9829b1f7: the same on 15 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has sort = '-1'
+   as sent at 9829b1f7: the same on 15 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has select = '1 AS x'
+   as sent at 9829b1f7: the same on 3 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '{"x":1}' and after it '{"x":1}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has additional_result_filter = '0'
+   as sent at 9829b1f7: the same on 3 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '' and after it ''; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has additional_table_filters = '{\'control\':\'0\'}'
+   as sent at 9829b1f7: the same on 8 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":[]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has implicit_table_at_top_level = 'control'
+   as sent at 9829b1f7: the same on 17 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has data_type_default_nullable = 1
+   as sent at 9829b1f7: the same on 19 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session Nullable(String)', 'ok Nullable(UInt8)']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has deduplicate_insert = 'disable'
+   as sent at 9829b1f7: the same on 19 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 80 rows in 2 blocks of ['first', 'second']; staged rows 10; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has min_insert_block_size_rows = 1, min_insert_block_size_bytes = 1, max_insert_block_size = 7, max_insert_block_size_bytes = 500, use_strict_insert_block_limits = 1
+   as sent at 9829b1f7: the same on 19 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 40 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 19 of 19 reads; writes as without the profile: answers 200 200 200 200 200 200; the slot read before the block '{"holders":[]}' and after it '{"holders":["first"]}'; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+
+## a user whose profile has filter = '0'
+   as sent at 9829b1f7: the same on 3 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '' and after it ''; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings:   the same on 3 of 19 reads; writes OTHERWISE: answers 200 200 200 200 200 200; the slot read before the block '' and after it ''; the slot at once 40 rows, later 40 rows in 1 blocks of ['first']; staged rows 5; registered 1; table made with ['session String', 'ok UInt8']
+   with the settings and filter=1: the same on 3; with SETTINGS filter = '' in the statement: the same on 19; filter= (empty) to a server without the profile: 500/59
+
+RESULT (sent, 49 s): as expected

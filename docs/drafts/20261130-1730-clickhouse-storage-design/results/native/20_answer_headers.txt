@@ -1,0 +1,53 @@
+ClickHouse 26.10.4.207
+
+Q X-ClickHouse-Query-Id (q: not the id the client sent, in the column "with query_id"), S X-ClickHouse-Summary, D X-ClickHouse-Server-Display-Name,
+F X-ClickHouse-Format, T X-ClickHouse-Timezone; after the status, the exception code if the answer carries one.
+
+| Statement | as sent at 9829b1f7 | with query_id | progress headers off | progress headers on | wait_end_of_query = 0 | wait_end_of_query = 0, progress headers on |
+|---|---|---|---|---|---|---|
+| DDL: CREATE TABLE incarnation, absent | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT |
+| DDL: CREATE TABLE incarnation, present | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT |
+| DDL: CREATE TABLE control, absent | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT |
+| DDL: CREATE TABLE control, present | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT |
+| DDL: CREATE TABLE of a staged table | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT |
+| INSERT: registration | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT |
+| SELECT: head and stamp, empty log | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| INSERT: commit, lands | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT |
+| SELECT: slot, held | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| INSERT: commit, token used (dropped) | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT |
+| SELECT: slot, empty | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| SELECT: chain page, one header | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| SELECT: chain page, no header | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| SELECT: stamp | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| SELECT: point read, found | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| SELECT: point read, no row | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| SELECT: range read | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| SELECT: range read with own rows (external data) | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| SELECT: range read, no row | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| INSERT: staged | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT |
+| SELECT: staged read | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| SELECT: staged read, no row | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| SELECT: adapter's statement, readonly = 2 | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| SELECT: adapter's statement with own rows, readonly = 2 | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| SELECT: adapter's statement, readonly = 2, no row | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT | 200 QSDFT |
+| INSERT: void header | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT | 200 QSDT |
+| refused `registered` | 500/469 QSDT | 500/469 QSDT | 500/469 QSDT | 200/469 QSDT | 500/469 QSDT | 200/469 QSDT |
+| refused `not_stale` | 500/469 QSDT | 500/469 QSDT | 500/469 QSDT | 200/469 QSDT | 500/469 QSDT | 200/469 QSDT |
+| refused `lease` | 500/469 QSDT | 500/469 QSDT | 500/469 QSDT | 200/469 QSDT | 500/469 QSDT | 200/469 QSDT |
+| error: snapshot deadline passed | 500/395 QSDFT | 500/395 QSDFT | 500/395 QSDFT | 200/395 QSDFT | 500/395 QSDFT | 200/395 QSDFT |
+| error: syntax | 400/62 QSDT | 400/62 QSDT | 400/62 QSDT | 400/62 QSDT | 400/62 QSDT | 400/62 QSDT |
+| error: unknown table | 404/60 QSDFT | 404/60 QSDFT | 404/60 QSDFT | 404/60 QSDFT | 404/60 QSDFT | 404/60 QSDFT |
+| error: unknown setting | 404/115 SD | 404/115 SD | 404/115 SD | 404/115 SD | 404/115 SD | 404/115 SD |
+| error: late in a SELECT | 500/395 QSDFT | 500/395 QSDFT | 500/395 QSDFT | 200/395 QSDFT | 200 QSDFT (body cut) | 200 QSDFT (body cut) |
+| error: server execution bound | 408/159 QSDFT | 408/159 QSDFT | 408/159 QSDFT | 408/159 QSDFT | 408/159 QSDFT | 200/159 QSDFT |
+
+X-ClickHouse-Query-Id: on 158 of 158 answers with status 200 and no exception code
+X-ClickHouse-Summary: on 158 of 158 answers with status 200 and no exception code
+X-ClickHouse-Server-Display-Name: on 158 of 158 answers with status 200 and no exception code
+X-ClickHouse-Format: on 98 of 158 answers with status 200 and no exception code; not on 10 statement kinds (every INSERT and DDL)
+X-ClickHouse-Timezone: on 158 of 158 answers with status 200 and no exception code
+the query id the client sent is named in the answer to 34 of 35 statement kinds; not for: ['error: unknown setting']
+on one kept connection: ['200', '200', '200', '200'], each naming its own id: True
+refusals with progress headers on arrive under status: refused `registered` 200/469, refused `not_stale` 200/469, refused `lease` 200/469
+
+RESULT: as expected: every acknowledgement and every refusal names the query id, and it is the id the client sent

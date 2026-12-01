@@ -57,19 +57,41 @@ Closing the engine rejects new units, answers the units that still wait `runtime
 the unit that runs end; a commit still in doubt is then no longer resolved and its caller is told `outcome-unknown`.
 A unit that its caller withdrew (cancelled, or after the queue's timeout) leaves the queue at once and never runs.
 
-| Failure (`ClickHouseFailure.code`) | When | What the caller may assume |
-|---|---|---|
-| `conflict-with-writer` | another commit holds the slot [5.2 step 4] | nothing of the unit exists; run it again |
-| `outcome-unknown` | the commit was sent and the unit's deadline passed before it was resolved [5.2 step 6] | the unit is whole or absent; the engine goes on resolving it and starts no other writing unit meanwhile |
-| `unit-too-long` | the unit outlived its duration: refused before its block was sent, by `not_stale`, or by a snapshot read's deadline | nothing of the unit exists |
-| `unit-too-large` | the block would exceed its rows or bytes; refused before it was sent | nothing of the unit exists; large data belongs in a staged table |
-| `lease-ended` | the server's `lease` constraint refused the block (the retrieval adapter's `stale-claim`) | nothing of the unit exists |
-| `store-unavailable` | the server or the network failed while no commit was in doubt, or the server restarted and the unit had not landed | nothing of the unit exists and none of its attempts can land; retryable |
-| `store-fault` | the log contradicts an invariant (a broken chain, a head that moved back, two headers in a slot) | every later unit of the engine fails the same way; the service must stop |
+A unit fails with what its `work` threw (it is passed on; such a unit commits nothing), or with a failure of one of
+three types. The four classes every storage port names are `ponygirls.storage.StorageFailure`s, with the guarantee of
+their class (`StorageFailureClass`); the engine's own failures are `ClickHouseFailure`s; the writers' queue and the
+readers' admission fail with the runtime's `RuntimeFailure`.
 
-The writers' queue and the readers' admission fail with the runtime's `RuntimeFailure`: `admission-full`,
-`admission-timeout`, `runtime-closed` (the unit did not start). What `work` threw is passed on; such a unit commits
-nothing.
+| Failure | Type | When | What the caller may assume |
+|---|---|---|---|
+| `outcome-unknown` | `StorageFailure` | the commit was sent and the unit's deadline passed before it was resolved [5.2 step 6]; the engine closed while a commit was in doubt | the unit is whole or absent; while it lives the engine goes on resolving it and starts no other writing unit meanwhile |
+| `conflict-with-writer` | `StorageFailure` | another commit holds the slot [5.2 step 4] | nothing of the unit exists; run it again |
+| `unit-too-long` | `StorageFailure` | the unit outlived its duration: refused before its block was sent, by `not_stale`, or by a snapshot read's deadline | nothing of the unit exists |
+| `unit-too-large` | `StorageFailure` | the block would exceed its rows or bytes; refused before it was sent | nothing of the unit exists; large data belongs in a staged table |
+| `lease-ended` | `ClickHouseFailure` | the server's `lease` constraint refused the block | nothing of the unit exists |
+| `store-unavailable` | `ClickHouseFailure` | the server or the network failed while no commit was in doubt, or the server restarted and the unit had not landed | nothing of the unit exists and none of its attempts can land; it may be made again later |
+| `store-fault` | `ClickHouseFailure` | the log contradicts an invariant (a broken chain, a head that moved back, two headers in a slot) | nothing of the unit exists; every later unit of the engine fails the same way; the service must stop |
+| `admission-full`, `admission-timeout`, `runtime-closed` | `RuntimeFailure` | the writers' queue or the readers' admission did not take the unit | the unit did not start |
+
+### What an adapter does with them
+
+The callers of the storage ports decide on a failure's class (`StorageFailure.classOf`) and name it in a log by the
+code its store gives (`RetrievalStore.failureCode`, `StartFailure`); they never read what a backend reported. So:
+
+- The four `StorageFailure`s pass through an adapter as they are. The shared indexing worker makes a unit again at once,
+  within the attempt, after `conflict-with-writer` and after nothing else; Haystack answers every failure of the store
+  `503 unavailable`, whatever its class.
+- `lease-ended` is no failure of the store: the adapter raises its port's refusal for it (the retrieval port's
+  `stale-claim`).
+- `store-unavailable` becomes the port's class for a store that may take the unit later, where the port has one
+  (Chronicle's `Unavailable`: the attempt is not charged, the request is answered with `Retry-After`). A port without
+  such a class leaves it as it is: its callers take a failure without a class for an unknown outcome, which is less
+  than the engine knows and safe. It never becomes `conflict-with-writer`: the worker would make the unit again at
+  once, against a server that is not there.
+- `store-fault` is passed on and the service stops; nothing makes the unit again.
+- A port's `failureCode`, and a service's `StartFailure.Known`, name `ClickHouseFailure.code` and `RuntimeFailure.code`
+  beside the classes' codes, as `PostgresRetrieval.units` names its own kinds. Without that the engine's own failures
+  are logged as `internal`.
 
 ## An adapter's own statement
 
@@ -90,6 +112,10 @@ parameters (`snapshot_…`) beside the adapter's.
   filters; the statement carries its own `LIMIT`; a `Record` is read inside `decode`.
 - Fails `unit-too-long` after the deadline and `store-unavailable` otherwise, with the server's exception code when the
   server refused the text (62 for a syntax error). Either ends the unit: it will not commit.
+- Is answered as it is written, as the engine's own statements are ("Settings it relies on"): no profile and no session
+  leaves out, reorders or reshapes its rows, or answers an aggregate over nothing without its row or with a `NULL`. A
+  statement that depends on another setting of SQL's meaning (`join_use_nulls`, `union_default_mode`) names it in a
+  `SETTINGS` clause of its own.
 
 ## The commit protocol
 
@@ -107,11 +133,17 @@ Readings of the text where it leaves a choice, each the more cautious one:
 
 - A unit that was in doubt stays so when it moves to the next slot after a used-up token; a refusal there runs the
   close rather than ending the unit at once.
-- "Any other error" [step 6] is taken literally: an answer that is neither 200 nor one of the three refusals, also a
-  200 that cannot be read (cut short, without its column, an intermediary's page), leaves the attempt's outcome
-  unknown. A server that keeps answering a commit so keeps the unit in doubt and the writer stopped until the error
-  ends or the bound refuses the repeat (the design's section 11, e). Whatever goes wrong after the block was sent, the
-  caller is told `outcome-unknown` or the resolved outcome, nothing else.
+- The next slot after a used-up token is taken as a repeat is sent: after the pause between two attempts, with the
+  caller told `outcome-unknown` once the unit's deadline has passed, and not at all by a closing engine. Against a
+  server whose answers are true the slots end at the first free token, or when `not_stale` refuses the block. A store
+  that acknowledges every block and shows every slot empty keeps the writer taking slots at that pace until the engine
+  is closed, as a store that loses every answer keeps it repeating (the design's section 11, e).
+- "Any other error" [step 6] is taken literally: an answer that is neither 200 nor one of the three refusals, also a 200
+  that cannot be read (cut short, without its column, an intermediary's page) and an answer that does not name the
+  statement's query id, leaves the attempt's outcome unknown. A server that keeps answering a commit so keeps the unit
+  in doubt and the writer stopped until the error ends or the bound refuses the repeat (the design's section 11, e).
+  Whatever goes wrong after the block was sent, the caller is told `outcome-unknown` or the resolved outcome, nothing
+  else.
 - "The unit's deadline" is the engine's reading of time before the opening statement was sent plus the unit's
   duration. The server's bound counts from its stamp, slightly later, so a repeat sent just after the caller was told
   `outcome-unknown` can still land.
@@ -141,10 +173,56 @@ Readings of the text where it leaves a choice, each the more cautious one:
 | `async_insert = 0` | every statement | the default is 1 in this version [2.1] |
 | `wait_end_of_query = 1` | every statement | the status then tells of an error late in a statement [2.8]; observed here: 500 with the exception code, and without it 200 with a broken body |
 | `max_execution_time` (20 s) | every statement | a statement the client gave up is not stopped by that [2.8] |
+| `query_id`, a fresh one | every statement | an answer counts as the server's only if it names the statement's query id in `X-ClickHouse-Query-Id`. ClickHouse names the id the client sent on every 200 and on every refusal by a constraint: every statement kind the engine sends, with `send_progress_in_http_headers` off and on, under `readonly = 2`, on a kept connection [E20]. A proxy's own 200, and the answer to another statement, do not |
 | `timeout_overflow_mode`, `read_overflow_mode`, `result_overflow_mode`, `group_by_overflow_mode`, `sort_overflow_mode`, `set_overflow_mode`, `join_overflow_mode`, `transfer_overflow_mode`, `distinct_overflow_mode`, and the two `…_leaf` modes, all `throw` | every statement | with `break` (or `any`) a statement that reaches a limit answers 200 with a part of its result, or none, which would read as a smaller state; sent explicitly so that no profile of the server decides it |
-| `insert_deduplication_token = slot-<k>`, `insert_deduplicate = 1` | the commit | one block per slot [2.2, 5.2 step 3] |
+| `use_query_cache = 0`, `run_query_in_background = 0` | every statement | an answer is made for this statement, after it ran: with the first a slot was read as it had been read before a block landed in it; with the second an `INSERT` was answered 200 before it was written, and a refused one 200 as well [E21] |
+| `format`, `input_format`, `output_format`, `compression` (all empty), `output_format_json_array_of_rows = 0`, `framing_output_format = None`, `http_response_headers = {}` | every statement | the statement's own `FORMAT` clause holds, for its rows and its answer, and the answer's body and headers are the server's plain ones. Otherwise: answers the engine cannot read, or reads as "no row" (`output_format = Null`); an `INSERT` acknowledged that stored nothing (`input_format = TSVWithNames` and 15 more); a constant where the query id belongs [E21] |
+| `empty_result_for_aggregation_by_empty_set = 0`, `aggregate_functions_null_for_empty = 0` | every statement | an aggregate over nothing answers its row, without a `NULL`: the read of an empty slot and an empty page of the chain are a row. With the first set, an empty slot answered no row and the read was asked again without end; `groupArray` is `[]` either way, the second changes an adapter's `sum` and `max` to `null` [E21] |
+| `limit = 0`, `offset = 0`, `order`, `sort`, `select`, `additional_result_filter` (all empty), `additional_table_filters = {}`, `implicit_table_at_top_level` (empty) | every statement | the rows of an answer are those the statement selects, in its order: with them set, a range read answered one row of two, or in the reverse order, a point read no row, the opening read head 0 over a log of three slots [E21] |
+| `data_type_default_nullable = 0` | every statement | the tables `createTables` makes have the columns it names: with it set, `incarnation` was made with `Nullable` columns [E21] |
+| `insert_deduplication_token = slot-<k>`, `insert_deduplicate = 1`, `deduplicate_insert = enable` | the commit | one block per slot [2.2, 5.2 step 3]. On 26.10 `deduplicate_insert` decides before `insert_deduplicate` is asked: with `disable` in a session, two units' blocks landed under one slot's token [E21] |
+| `max_insert_block_size = 1048449`, `max_insert_block_size_bytes = 0`, `min_insert_block_size_rows = 1048449`, `min_insert_block_size_bytes = 268402944`, `use_strict_insert_block_limits = 0` | the commit | one body is one block (I1) [2.1]: the thresholds a unit's bounds are taken from. With smaller ones in a session a unit of 40 row versions came in 40 blocks [E21] |
 | `max_threads = 1`, `max_insert_threads = 1` | the commit, a staged `INSERT`, point reads | thread counts derived from the cores cost milliseconds per small statement [2.7]; 8 to 14 ms per staged `INSERT` on 128 cores [E19] |
-| `insert_deduplication_token = <stage>/<n>` | a staged `INSERT` | a token of its own [5.2 step 2, 5.7] |
+| `insert_deduplication_token = <stage>/<n>`, `insert_deduplicate = 1`, `deduplicate_insert = enable` | a staged `INSERT` | a token of its own [5.2 step 2, 5.7]; a staged `INSERT` delivered twice landed twice with `deduplicate_insert = disable` in a session [E21] |
+
+### What a profile or a session of the server can change
+
+A setting sent with a statement holds for that statement, whatever a settings profile of the user or a session says; a
+setting the statement does not send takes the profile's value. Experiment 21 of the design
+(`docs/drafts/20261130-1730-clickhouse-storage-design/21_profile_settings.py`, on 26.10.4.207) looked for every setting
+by which that changes what the engine reads or writes: each of the 1712 settings of `system.settings` that are not
+obsolete, not free text and not sent by the engine already, at 3254 other values (a Bool toggled; a number as 0, 1 and
+2; an enumeration at each of its values; chosen values of 24 further settings, free text among them; `format`,
+`input_format` and `output_format` at every format the server knows), was added to each of the engine's 19 reads, to a
+commit with another unit's block under the same token, to a staged `INSERT` sent twice, to a registration and to the
+three `CREATE TABLE` statements. The engine now sends every setting by which a statement was answered 200 and otherwise
+than without it (the rows above marked [E21]), and with them a user whose profile holds any of these settings at another
+value is answered as a user without one (the experiment's last phase; `ProfileSuite` does the same through sessions).
+
+Examined and not sent:
+
+- `output_format_json_quote_64bit_integers`, and `compatibility` at ten versions, which moves it: integers travel as
+  strings, and the engine reads both spellings. Nothing else of the reads and the writes changed under `compatibility`
+  (at `20.8` the server failed one read).
+- `output_format_json_named_tuples_as_objects`, `date_time_output_format`, `date_time_input_format`,
+  `session_timezone`, `extremes`, `join_use_nulls`, `prefer_column_name_to_alias`, `input_format_allow_errors_num`,
+  `apply_deleted_mask`: no answer and no stored row changed. Of every other scanned setting the same holds, or the
+  server failed the statement (82 settings on the reads, 56 on the writes, 52 on the `CREATE TABLE`s), which the engine
+  tells as `store-unavailable`.
+- `filter`: a wrapping `WHERE` over every `SELECT`. No parameter of a request replaces a profile's (the server joins
+  them by AND, and an empty one is refused); only a `SETTINGS` clause inside the statement does, which the engine does
+  not write into an adapter's text. See "What remains".
+- `send_progress_in_http_headers`: with it set the server sends a refusal under status 200 with the exception code in
+  its headers, which the client reads as the refusal it is [E20].
+
+Not examined: 79 free-text settings without a chosen value (the experiment lists them: schemas, delimiters and names of
+other formats and engines), every pair of settings but those named above (the scan sets one at a time; the query cache
+needs `query_cache_nondeterministic_function_handling` beside it to pass the opening read, and block formation two
+thresholds), and what no setting replaces: a row policy on the engine's tables, a constraint that pins one of these
+settings at another value (the server then refuses every statement), a quota. The settings are those of 26.10.4.207.
+A server of another version may not know one of them, and then refuses every statement (an unknown setting is
+answered 404 with code 115 [E20]), or may know further ones: the experiment is run again when the server's version
+changes. `apply_deleted_mask` will belong to the settings sent once rows are deleted (5.8): no row is, today.
 
 What the durability of staged tables costs, per staged `INSERT` at the median, one thread per statement (experiment
 19 of the design, `19_staged_fsync.py`, run on the owned server both ways while the host was under load; the same rows
@@ -178,12 +256,26 @@ Facts about ClickHouse 26.10.4.207 that the code depends on and the design does 
   acknowledged by a 200 with an empty body. Zero rows, or more than one, on a framed read is `Answer.Unreadable`: the
   statement is asked again (a slot, the stamp) or the unit fails `store-unavailable` before its block is sent (the
   opening read, the chain). Before this a 200 with `Content-Length: 0` on the read-back of a block that had landed made
-  the writer send the block again for the next slot, and two headers named one `prev`.
-- What remains: a snapshot read of data (`get`, `range`, `staged`, `select`) may have no row by right, so a 200
-  without a row from an intermediary reads there as "nothing found"; and an intermediary that answers an `INSERT` 200
-  without passing it on is believed (a registration so lost shows at the next commit, refused `registered`; a commit so
-  lost shows at the read-back, an empty slot). The server's own cause, a limit that breaks a statement off, is removed
-  by the overflow modes above. Requiring one of ClickHouse's own headers on every 200 would close the rest; not built.
+  the writer send the block again for the next slot, and two headers named one `prev`. The server's own causes of a
+  200 without its row, a limit that breaks a statement off and a profile's
+  `empty_result_for_aggregation_by_empty_set`, are removed by the settings above.
+- An answer is the server's answer to a statement only if it names the statement's query id (experiment 20 of the
+  design, `20_answer_headers.py`: of its own headers ClickHouse sends `X-ClickHouse-Query-Id`, `X-ClickHouse-Summary`,
+  `X-ClickHouse-Server-Display-Name` and `X-ClickHouse-Timezone` on every 200, `X-ClickHouse-Format` on a `SELECT`
+  only; the query id is the one the client sent, so it also ties an answer to its statement). A 200 that does not is
+  `Answer.Unreadable` whatever its body, and a refusal that does not is a failure: a commit so answered stays in doubt
+  and its block is sent again under the same token; a read so answered fails its unit, also a read of data (`get`,
+  `range`, `staged`, `select`), where a 200 without a row used to read as "nothing found". Before this a proxy that
+  answered one commit `INSERT` with an empty 200, without passing it on, made the writer take the slot for used up and
+  commit in the next one while the slot's token was still free on the server: a second writer at the same head
+  committed there, two headers named one `prev`, and every engine that checked the chain failed `store-fault`
+  (`FaultSuite`).
+- What remains believed. An intermediary that copies the request's query id into an answer of its own: it has to read
+  the request for that, which no cache, health page or misdirected answer does. A profile's `filter` that is false of
+  some rows and names no column: one that names a column fails the opening read of every unit, which has only `head`
+  and `stamp`, and one that is false of that read's row leaves it without a row (`store-unavailable` either way,
+  [E21]). And the server's own configuration beyond settings (see "What a profile or a session of the server can
+  change").
 - A unit's byte bound is the engine's own measure of its block (512 bytes per row version plus its text in UTF-8), an
   upper bound of what the server reports as written for the same block. Which measure the server applies at 256 MiB
   was not examined.
@@ -225,17 +317,22 @@ The suites never start a server. `nix/tests/with-owned-clickhouse.py COMMAND…`
   `ponygirls-ch-test-<token>`, published on `127.0.0.1` only, 6 GiB and 4 CPUs, no host mount, removed with its volume
   at the end. Only a container that carries the run's label is ever stopped or removed.
 
-Suites (munit): `WireSuite`, `ClientSuite`, `EncodingSuite`, `UnitMachineSuite`
-(the protocol's every branch against scripted answers and a clock the test moves) run without a server.
-`OwnedServerSuite`, `ClientServerSuite`, `EngineSuite`, `FaultSuite`, `StagedSuite`, `SnapshotQuerySuite` and
-`RandomisedSuite` need the owned server, in a database of their own per case, and fail without the fixture's
-environment. Before the suites the runner runs `nix/tests/with-owned-clickhouse-test.py`, the test of the fixture's
-own interlock (the native server's process group is signalled only while its leader is unreaped).
+Suites (munit): `WireSuite`, `ClientSuite`, `EncodingSuite`, `UnitMachineSuite` (the protocol's every branch against
+scripted answers and a clock the test moves) run without a server. `OwnedServerSuite`, `ClientServerSuite`,
+`EngineSuite`, `FaultSuite`, `StagedSuite`, `SnapshotQuerySuite`, `ProfileSuite` and `RandomisedSuite` need the owned
+server, in a database of their own per case, and fail without the fixture's environment. Before the suites the runner
+runs `nix/tests/with-owned-clickhouse-test.py`, the test of the fixture's own interlock (the native server's process
+group is signalled only while its leader is unreaped).
 
 `FaultSuite` forces each fault through a proxy between the engine and the server (an answer dropped after the
 statement ran, a request lost, a request held inside the server without its last bytes, a request paused until the
-test releases it, an answer replaced by a 200 that cannot be read) and through the control command. `RandomisedSuite` is experiment 11 of the design: two writers that
-share only the table, a reader, five kills; bounded by counts of committed units and of kills.
+test releases it, the server's answer with another body, an answer replaced by a 200 that is not the server's, a 200
+of the proxy's own for a statement it did not pass on) and through the control command. `ProfileSuite` sets, in a
+session of the server, each setting the engine sends with every statement to another value, and the settings of
+deduplication and of block formation, and runs the engine's units through that session: they read and write as
+without it. `run_query_in_background` is not among them (no session can set it; experiment 21 sets it in a user's
+profile). `RandomisedSuite` is experiment 11 of the design: two writers that share only the table, a reader, five
+kills; bounded by counts of committed units and of kills.
 
 The runner keeps the log of every local run, failed ones too, under `shared/clickhouse-runtime/target/validation-runs/`.
 One failed run there is of a case's first arrangement and not of the engine: `20261130T212256Z.okPHuu`, `FaultSuite`
@@ -255,8 +352,9 @@ Since `f763a051` the case makes the repeat wait in the proxy until the server is
   join over the typed columns, a lexical or semantic query over staged rows) is an adapter's own statement through
   `select`; the engine writes none of them.
 - Layout changes and their version [P5], a store epoch [P6], a replicated cluster [5.10], ClickHouse Cloud.
-- Logging and metrics. A commit in doubt, a used-up token and a void header are not reported anywhere but in the
-  answers of the units.
+- Logging and metrics. A commit in doubt, a used-up token, a void header and an answer that did not name its query id
+  are not reported anywhere but in the answers of the units; what was thrown after a block was sent is told as
+  `outcome-unknown` and kept nowhere (`StorageFailure.origin` is empty).
 
 ## Open points
 
@@ -268,6 +366,7 @@ For the adapter slices:
   one version per kind and key.
 - A lease is an instant of the server's clock in milliseconds, compared with `view.stamp` and passed to
   `relyOnLease`; `lease-ended` is the retrieval port's `stale-claim`.
+- Which failure an adapter passes on and which it turns into its port's own: "What an adapter does with them".
 - A `Stage` is recorded by one unit, whatever becomes of that unit: after a failed unit the rows are staged again under
   a new stage.
 - `OwnedServer`, `TestDatabase`, `FaultProxy` and `Script` are test sources of this module: an adapter's module needs a
