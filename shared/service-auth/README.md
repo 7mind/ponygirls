@@ -74,19 +74,22 @@ writing units run one at a time, every other write of the service, for every att
 - **A sign-in costs one derivation, whatever lock starts or ends between its two units.** The rules choose a sign-in's
   material from what its first unit finds: the account's hash, or the dummy hash where the attempt is refused whatever
   its password (a name without an account that stands; an account in its password lock, without a code, or with the
-  code counter locked or the secret unopenable). The second unit may find something else, and a derivation for each
+  code counter locked or the secret unopenable); and the password itself, or a random secret in its place where the
+  service refuses the password as a bearer secret. The second unit may find something else, and a derivation for each
   such difference would show in the attempt's cost what its reply hides: that the password was right, that the name
-  has an account. So a sign-in asks `Derived.discarded` and `Derived.attempted` (the declared one `signInDiscarded` and
-  `signInAttempted`), by three rules, the same for the service's hasher and for the declared rule:
+  has an account, that a lock holds. So a sign-in asks `Derived.discarded` and `Derived.attempted` (the declared one
+  `signInDiscarded` and `signInAttempted`), by three rules, the same for the service's hasher and for the declared rule:
   1. Where the rules discard the result, any check of this password that the operation already made stands for it,
-     whatever it was made against; only an operation that made none is asked for the dummy hash.
-  2. Where a result against the hash H decides and the operation holds none against exactly H but one against the
-     dummy hash, the attempt was verified as one to be refused and is refused: `unauthorized`, no factor judged,
-     nothing counted, no step spent, no second derivation. It writes what the locked attempt it was would have
-     written: the account's row unchanged when it carries a code, nothing when it carries none.
+     whatever it was made against and under whatever refusal; only an operation that made none is asked for the dummy
+     hash.
+  2. Where a result against the hash H decides, one made against exactly H under the refusal the unit finds answers.
+     An operation that holds none, and holds a check against the dummy hash, or against H under the other refusal (its
+     password ceased or came to be a refused bearer secret between the units), is refused as it was verified:
+     `unauthorized`, no factor judged, nothing counted, no step spent, no second derivation. It writes what an attempt
+     writes that is decided in the lock without being judged: the account's row unchanged when it carries a code,
+     nothing when it carries none.
   3. An operation that holds checks against other hashes only (the hash was replaced) is verified again, against the
-     new hash. This, and a password that became or ceased to be a refused bearer secret between the units, is what
-     still costs a sign-in a second derivation.
+     new hash. A replaced hash is the one change for which the rules give a sign-in a second derivation.
 
   The proofs of a signed-in caller (`Derived.verified`) ask no dummy and are answered for exactly their material.
 - **The loop.** `PasswordDerivations(hasher)` runs an operation: `deriving(derived => unit)` (effects) or
@@ -100,12 +103,13 @@ writing units run one at a time, every other write of the service, for every att
   record. So several wrong passwords verified at the same time are each counted or meet the lock the earlier ones
   started; a password verified before a lock started is refused in it, without a second derivation (the check it made
   stands for the one whose result the lock discards, and the attempt answers as an unknown name's); an attempt
-  verified in a lock that ended before its deciding unit is refused as it was verified, at the same cost; a sign-in
-  verified against a hash that was replaced meanwhile (a password change, a reload) is verified again, against the new
-  one; two sign-ins with one code establish one session.
+  verified in a lock that ended before its deciding unit is refused as it was verified, at the same cost, and so is
+  one whose password was a refused bearer secret when it was verified and is none when it is decided (its token was
+  revoked in between), or the reverse; a sign-in verified against a hash that was replaced meanwhile (a password
+  change, a reload) is verified again, against the new one; two sign-ins with one code establish one session.
 - **Bound.** One operation is given at most `PasswordDerivations.Maximum` (4) derivations: two for a password change,
   one for every other operation, and one more each time the material changed under it (for a sign-in: its hash was
-  replaced, or its password became or ceased to be a refused bearer secret; no lock that starts or ends). An operation
+  replaced; no lock that starts or ends, and no change of whether its password is a refused bearer secret). An operation
   that would need a fifth fails `AccountFailure("unavailable")`: `503` with `Retry-After`, nothing written.
 - **Gate and windows.** Where the credential gate brackets an operation it brackets all of it, its units and the
   derivations between them, so it still bounds the derivations that run at once. The per-client sign-in window is
@@ -119,7 +123,7 @@ point, taken the locks they take on PostgreSQL and written nothing; "units" belo
 | declared sign-in: right password; wrong; a login that selects nobody (dummy hash); a refused bearer secret (random secret) | 1 | 1 | 2 | the session, or nothing |
 | imperative sign-in: right or wrong password; unknown or disabled name (dummy hash) | 1 | 1 | 2 | the row (counter, step) and the session; nothing for an unknown name |
 | imperative sign-in during the password lock: without a code (dummy hash); with a code, whatever the factors | 1 | 1 | 2 | nothing; the row exactly once |
-| a sign-in under which a lock started or ended, or whose account came or ceased to stand, between its derivation and its deciding unit | 1 | - | 2 | as the deciding unit finds it; an attempt that was verified as one to be refused stays refused: the row unchanged with a code, nothing without |
+| a sign-in under which a lock started or ended, whose account came or ceased to stand, or whose password ceased or came to be a refused bearer secret, between its derivation and its deciding unit | 1 | - | 2 | as the deciding unit finds it; an attempt that is refused as it was verified (rule 2) stays refused: the row unchanged with a code, nothing without |
 | a sign-in whose hash changed between its derivation and its deciding unit | 2 | - | 3 | as the deciding unit finds it |
 | sign-up; redemption; recovery with an accepted code | 1 | 1 | 2 | as before |
 | recovery with a wrong code, or for an unknown or locked account | 0 | 1 | 1 | as before |
@@ -128,17 +132,17 @@ point, taken the locks they take on PostgreSQL and written nothing; "units" belo
 | every operation that derives nothing (tokens, sessions, reads, administration without a proof) | 0 | 1 | 1 | as before |
 
 Attempts the rules make equal in cost stay equal: within each row the derivations, the units and the writes of the row
-are the same whatever the password or the factors, and a lock that starts or ends between an attempt's two units adds
-no derivation and no unit. The differences that existed remain (an unknown name writes nothing
+are the same whatever the password or the factors, and neither a lock that starts or ends between an attempt's two
+units nor a token that is revoked between them, its secret having been sent as the password, adds a derivation or a
+unit. The differences that existed remain (an unknown name writes nothing
 where a wrong password counts; an invalid user name is refused after its dummy derivation without a read).
 A password change that clears a failure counter writes that row in its second unit too, which is rolled back.
 
-Recorded, not built: besides a replaced hash, two changes between a sign-in's units still cost it a second derivation.
-A result is bound to whether the service refuses the password as a bearer secret, so with `BearerSecretPasswords.Refused`
-a holder of a live token who sends its secret as a password and revokes the token between the attempt's two units gets
-two derivations where the account is judged and one where the result is discarded (no account, a lock). And with
-imperative accounts on, a reload that makes the login a declared one, or switches imperative accounts off, before the
-second unit hands the attempt to the declared sign-in, which derives for itself. Not decided.
+Recorded, not built: besides a replaced hash, one change between a sign-in's units still costs it a second derivation.
+With imperative accounts on, a reload that makes the login a declared one, or switches imperative accounts off, before
+the second unit of an attempt that the imperative core had begun hands the attempt to the declared sign-in
+(`ImperativeAccountApi.login`), which asks by its own rule and holds none of the core's checks: it derives for
+itself. Not decided.
 
 In-memory implementations, package `ponygirls.auth`, main sources. Tests and local experiments only: nothing survives
 the process, and production wiring never names them. Each refuses what the tables refuse; its Scaladoc lists where it
@@ -615,6 +619,19 @@ fifth failure on the code counter, or around the tenth wrong password, the one
 decided second costs what the first cost whether or not its password was right,
 and an attempt across a lock's end costs what it costs inside the lock.
 
+Nor does the cost depend on whether the service still refuses the password as a
+bearer secret (`BearerSecretPasswords.Refused`). The secret of a live token,
+sent as a password, is verified as a refused one, a random secret in its place.
+When the token is revoked before the deciding unit, that unit finds a password
+that is refused no longer, and the check that was made is not one of it. Where
+the unit would judge the attempt (the code counter free and the secret open
+during the password lock; an unlocked account; a declared login that selects a
+user) the attempt is refused as it was verified, as above: no second derivation,
+no factor judged, nothing counted, no step spent, the row written unchanged if a
+code was sent. So such an attempt costs where it would be judged what it costs
+where its result is discarded: one derivation, two units of work and the same
+writes of the row.
+
 Why exactly one right factor counts: otherwise a holder of the authenticator
 alone could guess passwords during the lock at the client's window, uncounted
 (and a holder of the password guess codes); counted, neither single factor gets
@@ -662,12 +679,15 @@ and the administrator's `locked` flag are unchanged.
 Limits of the lock's answer: password correctness changes neither the number of
 derivations nor the number of writes of a locked attempt, and a lock that starts
 or ends between an attempt's two units of work changes neither its derivations
-nor its units; what remains is that an account's existence and its lock can show
-in the cost of a write when a code is sent (an unknown name writes nothing), as
-for an unlocked account, and that the reply which starts or renews the code lock
-waits for its audit record. An attempt that was verified in a lock and decided
-after the lock ended is refused although the lock has ended, the right password
-and code included; the next attempt is judged. A locked attempt that carries a
+nor its units, nor does a token that is revoked between them when its secret was
+sent as the password; what remains is that an account's existence and its lock
+can show in the cost of a write when a code is sent (an unknown name writes
+nothing), as for an unlocked account, and that the reply which starts or renews
+the code lock waits for its audit record. An attempt that was verified in a lock
+and decided after the lock ended is refused although the lock has ended, the
+right password and code included, and so is an attempt whose password ceased or
+came to be a refused bearer secret between its two units; the next attempt is
+judged. A locked attempt that carries a
 code makes the server write a row, bounded by the per-client window and the
 credential gate; before this change an attempt during a lock wrote nothing. A
 person without the authenticator waits out the lock or asks an administrator for
@@ -734,7 +754,16 @@ control (a fifth and a sixth attempt with a wrong code verified together, agains
 wrong passwords around the tenth failure, against the pair for a name nobody has; an attempt across the end of the
 password lock, and one across the end of the code counter's lock, each against the attempt decided inside the lock;
 a declared sign-in whose user a reload removed, or brought back, between its units, against a login that selects
-nobody). The writes are counted by each leg: by the in-memory rows themselves, by a trigger and a sequence on
+nobody). Three more hold it of a password that ceases to be a refused bearer secret, in a world with
+`BearerSecretPasswords.Refused`: Alice issues a token, its secret is sent as the password of a sign-in for another
+name, and she revokes the token while that sign-in's derivation is held back (as the next check, whatever it is given:
+the hasher is given a random secret in the place of a refused password). Each compares the attempt where its result
+would be judged with its control, where the result is discarded: during a password lock with a code, the code counter
+one failure short of its lock against the code counter locked; an account one failure short of its password lock
+against a name nobody has; a declared login that selects a user against one that selects nobody. Every one costs one
+derivation and two units of work, writes what its control writes and is answered `401 unauthorized`; nothing is
+counted (no lock starts) and no step is spent.
+The writes are counted by each leg: by the in-memory rows themselves, by a trigger and a sequence on
 PostgreSQL, by the row versions of `control` on ClickHouse; where a lock has to end, the runtime's clock is one the
 case moves; the imperative accounts of these cases are hashed by the test hasher, since their subject is the number
 of derivations. `PasswordDerivationsSuite` holds the loop by itself, and the three rules of a sign-in's questions on
