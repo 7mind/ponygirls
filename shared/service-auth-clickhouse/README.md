@@ -140,7 +140,9 @@ row). What a caller can observe that it cannot on PostgreSQL:
   derivation (owner decision Q266, `shared/service-auth`: "Password derivations outside units of work"): the units
   take the derivations made before them, and a sign-in is two short units with its PBKDF2 between them, where it
   held the queue of the whole service for one PBKDF2 until slice S2-AP ("Measured"). The first of the two ends
-  without writing and takes no slot of the log.
+  without writing and takes no slot of the log. A lock that starts or ends between the two adds no unit and no
+  derivation; a third unit, after a second derivation, is entered only by a sign-in whose hash was replaced in
+  between, or whose password became or ceased to be a refused bearer secret.
 - **After a restart of the server, the first unit of each process that writes fails `store-unavailable`** (the
   engine's writer is registered with the server that died); nothing of it exists, and the next one runs. Units that
   only read are not affected.
@@ -240,7 +242,7 @@ moved or copied; its in-memory and PostgreSQL legs are as they were):
 | `ImperativeAccountContract` | `ClickHouseImperativeAccountSuite` | every contract transaction one unit |
 | `IndexingPreferencesContract` | `ClickHouseIndexingPreferencesSuite` | two services in one unit |
 | `AccountStorageContract` | `ClickHouseAccountStorageSuite` | units side by side |
-| `AccountPlaneContract` | `ClickHouseAccountPlaneSuite` | an engine for each case |
+| `AccountPlaneContract` | `ClickHouseAccountPlaneSuite` | an engine for each case; the writes of imperative user rows, which the contract's cases on a sign-in's cost count, are the row versions of `account.imperative-user` in `control`, read straight from the table |
 | `ServiceCallersContract` | `ClickHouseServiceCallersSuite` | the consumer's records as rows of its own kind, changed in the installing unit |
 
 The three row-level contracts run a transaction's work on the test's thread and assert inside it; the engine runs a
