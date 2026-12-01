@@ -15,7 +15,7 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-01 21:40 UTC, host clock)
+## State and how to resume (2026-12-01 23:10 UTC, host clock)
 
 - **Two histories exist; read this first.** On 2026-12-01 the owner asked for the local `main` to be rebased onto
   `origin/main` (`02d206d7`, six commits of another author in two pi-extension directories, which no local commit
@@ -61,11 +61,23 @@ until step 3.
   Chronicle's `Auth`, Blabber) still uses the old signatures. A fresh slice, S2-AP2, merges it into the
   integration branch, repairs and applies its review's advisories. The landing waits for it (the owner wants
   Haystack on ClickHouse built on the corrected port).
-- **Running**: on the old history F8 (review round 2), S2-M (building; accounts on the present port), S2-H4
-  (building); on the new history S2-AP2 (the account port's merge and four advisories) and X2+X4 (the engine:
-  several reads in one statement, a scope inside a unit). Ids are in the Log entries of 21:20 and 21:35 UTC.
-- **Owner decisions pending**: Q281 (the nine choices of U0's design, and the read-only production query of its
-  section 4.6). Answered today and to be built: Q277 (group commit, X3), Q278 (collection with two grants and a
+- **Running** (23:10 UTC): on the old history S2-M (review round 1 asked a revision at 22:30; repairing) and S2-H4
+  (building); on the new history S2-AP2 (the account port's merge and four advisories), X2+X4 (the engine:
+  several reads in one statement, a scope inside a unit), F6a (uploads behind `UploadStore`) and F8b (the
+  follow-up of F8's review). Ids are in the Log entries of 21:20, 21:35 and 21:55 UTC. F8 is merged (`e30d2404`),
+  H6 too (`b9b8e367`, the integration head).
+- **Verification state of the integration tree.** On `e30d2404` every member of `verify-all` passed but the two
+  unit-graph VM checks (`service-unit-graph-vm`, `hm-service-unit-graph-vm`), neither of which executed a case:
+  their 120 s boot bound expired on this host, which has no KVM (Log, 22:09 and 22:30 UTC). The owner had the
+  bound raised to 600 s (Q283; H6). The two checks are being built on `b9b8e367`, one at a time, each when the
+  1-minute load is below 24 (background task of the session; output `.local/storage-ports/vm-checks-b9b8e367-1/`).
+  They also depend on deadlines inside the guest (the provider's `initdb`, 60 s), so **VM checks need a quiet
+  host**: build them first with `.local/storage-ports/build-checks.sh` on the exact tree (usage in its header),
+  then run the verification or the landing, which reuses them.
+- **Owner decisions pending**: none. Q282 is answered (option 1: correct the start-time defect now, slice F8c,
+  after F8b has delivered), Q283 too (H6). Q281 is answered (the recommended
+  set; the production counts are in the Log, 21:49 UTC: nothing blocks P6c and P6d). Answered today and to be
+  built: Q277 (group commit, X3), Q278 (collection with two grants and a
   daily pass, X1), Q279 (one writing process), Q280 (two corrections of the account library, G4). Not yet asked,
   recorded in S2-CD's section 8 for when their slices are cut: Q-C6 (the semantic leg at Chronicle's size: an
   exact scan ordered by owner, consistent with Q261), Q-C7 (whether a source can change its owner), Q-C8 (a
@@ -76,7 +88,9 @@ until step 3.
   Q278; the provider's grants and its sandbox check with it), then X3 (group commit, Q277), one after another
   because they change the same core, the later one merging the integration branch in before it delivers; then
   S2-PC1. After S2-M: S2-M2 (the migration as a unit of the modules, a heap bound option, a VM check of the
-  cut-over). After F8: F6. After S2-PB2's follow-up and B2: S2-B. F10 last.
+  cut-over). After F6a and C3: `RawStore` (F6b). After S2-PB2's follow-up and B2: S2-B. F10 last. U0's slices: L1
+  and C1 after S2-AP2 (C1 needs nothing of the library, but it extends `AccountHttpCharacterisationTest`, which
+  S2-AP changed); then L2, C2a, C2b, C3.
 - **Session mechanics learned the hard way:** the session's agent capacity (8 runnable, 12 resident) counts
   nested agents that slices start, so briefs say "do the work yourself" and new slices queue; `list_agents`
   answers with tens of thousands of characters, so agents are followed with `wait_agent`, a cursor and explicit
@@ -150,7 +164,7 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | F7 | Chronicle: the claim in both orders behind the port (`JobClaims`, a port beside `SessionArchive`, with the guarantees of both orders; `claimInLane` without its default); eligibility and order as one pure rule (`ClaimRule`: a plan per claim; `ClaimOrder` renders its steps from it; the statement trace of claims in both orders identical before and after); the in-memory archive claims by it in both orders (lanes, since when a job waits and its class, the owners' indexing choices, parking); Activity's claim-order reads in memory (`MemoryActivity`); the claim-order suites and the rows F3b left PostgreSQL-only on both stores (the fast suites: 56 suites and 616 cases on the integration branch, 67 and 717 with the slice). Not converted: `AnnotationContinuationContract` under the waiting order in memory (Q263) | `agent/chronicle-claim-order-memory` | on `agent/storage-ports` (merged at `6a18f576`), not on `main` |
 | F9 | Chronicle: the publication's guarantees on `SessionArchive`; its decisions between statements shared by both stores (`PublicationRules`; the statement trace of ten publications identical before and after); the in-memory archive stages, resumes and switches (`MemoryPublications`: incremental parent, lineage membership, reuse across runs, the resume hint); `PublicationContract` (15 cases), `WindowReuseContract` (6) and three more cases of `AnnotationContinuationContract` on both stores; `agent/storage-ports` (`329f67dc`: S2-P, F11, F2) merged into the branch | `agent/chronicle-publication-memory` | on `agent/storage-ports` (merged at `eaabe5d2`), not on `main` |
 | F2 | Chronicle: the session reads behind `SessionReads` (`session`, `readSession`, `messages`, `pageChunks`, `locateMessage`, `statuses`, with `PassageReader`, `MessageSearchReader` and `ContextReader` gathered under it); `Application` takes it, and keeps `PostgresArchive` for `GetRaw` alone, `Database` and `Auth`; the reads in the in-memory archive (`MemorySessionReads`); `SessionReadsContract` and `SessionReadsBoundaryContract` on both stores (34 cases a store: 14 whole from the PostgreSQL-only suites, the reads of 8 more beside their originals, 12 for the port's guarantees; one more on PostgreSQL alone, for a read across a switch of an owner's indexing) | `agent/chronicle-session-reads` | on `agent/storage-ports` (merged at `4966fb71`), not on `main` |
-| F4 (**merged** at `2854ade6`, `750d4e8b` and `2f088dcb`, not on `main`: `AccessEpochs`, `StorageMaintenance`, `ArchiveLifecycle` with their PostgreSQL adapters, in-memory sides and contracts of 8, 9 and 9 cases a store), F8 (running since 13:00 UTC, `agent/chronicle-search-memory`, review round 2; under Q254 a contract asserts only what the port fixes), F5 (waits for Q273 and S2-AP), F6, F10 | Chronicle: epochs, maintenance and lifecycle (after F2); accounts and owner mutations (after F2, F4); uploads and raw (after F2, F5); search in memory (after F2, F11); the boundary enforced by the build (last). From F9 for F4: the sweep of staged generations no run continues, a purge that removes a source's jobs, checkpoints, references and staged generations, the retirement queues, the owner's indexing choice in a publication; for F8: search entries per piece and tag counts in memory | | not started |
+| F4 (**merged** at `2854ade6`, `750d4e8b` and `2f088dcb`, not on `main`: `AccessEpochs`, `StorageMaintenance`, `ArchiveLifecycle` with their PostgreSQL adapters, in-memory sides and contracts of 8, 9 and 9 cases a store), F8 (**merged** at `e30d2404` on the new history, approved after two rounds: `SearchIndex` and `ArchiveIndex` with their guarantees, the search rules defined once with a differential suite against PostgreSQL, an in-memory index, contracts on both stores, search under maintenance and purge; Log 21:52 UTC), F8b (its review's follow-up, running since 21:55 UTC, `agent/chronicle-search-followup`), F6a (uploads behind `UploadStore`, running since 21:55 UTC, `agent/chronicle-uploads-port`), F6b (`RawStore`, after C3), F5 (replaced in its account part by U0's slices; `OwnerMutations`, groups and receipts are C3), F10 | Chronicle: epochs, maintenance and lifecycle (after F2); accounts and owner mutations (after F2, F4); uploads and raw (after F2, F5); search in memory (after F2, F11); the boundary enforced by the build (last). From F9 for F4: the sweep of staged generations no run continues, a purge that removes a source's jobs, checkpoints, references and staged generations, the retirement queues, the owner's indexing choice in a publication; for F8: search entries per piece and tag counts in memory | | not started |
 | H1 | Chronicle product correction (Q257, option A; Q258): `claimHead` asks for the owner's next candidate when the fenced UPDATE changes no row | `agent/claim-head-next-candidate` | on `main` (`ff5e5fac`), 2026-11-30 |
 | H2 | Blabber test correction for `EmberSuite` (Q259: setup in process, last wait `count == 0`, the fixture owns its HTTP client) | `agent/ember-suite-own-connection` | on `main` (`ff5e5fac`), 2026-11-30 |
 | G1 | `shared/service-auth`: the in-memory storage implementations in main code; Haystack and Blabber without a test-to-test dependency; ports and PostgreSQL building blocks named in its README | `agent/service-auth-memory-main` | on `main` (`ff5e5fac`), 2026-11-30 |
@@ -895,6 +909,122 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   check script; needs nothing), C2a (sessions move, migration 034), C2b (tokens move, 035), C3 (the rest of F5).
   Its nine questions are with the owner as **Q281** (pending), with a request to run the read-only production
   query of its section 4.6.
+- 2026-12-01 21:45 UTC: **Q281 answered, option 2**: the recommended set of U0's nine choices is accepted (P1 a
+  session's end kept; P2 managed tokens as rows; P3 the other services' account schema version stays 2; P4 the
+  move offline, one transaction per table, a view left under the old name, a tested down script; P5 two moves;
+  P6 the four tightenings, (c) and (d) only if production has no user that breaks them; P7 an earlier ClickHouse
+  account layout is refused and made again; P8 a configured user's sign-in keeps the presented session; P9 the
+  cost measured, no gate), and the assistant may run the read-only query of section 4.6 on Chronicle's production
+  database by the safe procedure and report the counts.
+- 2026-12-01 21:49 UTC: the counts were read on production (cluster context `tavily-lne`, namespace
+  `nexus-team-tools`, pod `core-0`, container `postgres`, database `chronicle`; 1 s; read-only session defaults,
+  pod-side timeout; restart counts 0 before and after; no process or backend left). Record and output:
+  `.local/storage-ports/evidence/chronicle-accounts-shared-design/production-counts-20261201/`. Result: 2
+  sessions, none with an end, both carriable; 5 tokens (0 issued active, 3 issued revoked, 2 configured), all
+  carriable; at most 2 revoked tokens of one owner; 2 users, both enabled, **none breaks P6c or P6d**, so all
+  four tightenings are adopted; no shared account table present. Not run: the count of configured secrets
+  outside the canonical form (it reads secret files, which the approval does not cover).
+  **Process fault, mine:** I began the session without having read the decision; I read it only afterwards. The
+  approval had been recorded at 21:44:58, before my first contact with the cluster (after 21:46:34), so nothing
+  was done without it, but I had not established that first. Rule adopted: read the authorising decision in the
+  same turn, before the first contact with a production system.
+- 2026-12-01 21:45 UTC: **Q281 answered, option 2**: the recommended set of U0's nine choices is accepted (P1 a
+  session's end kept; P2 managed tokens as rows; P3 the other services' account schema version stays 2; P4
+  offline, drop the table and leave a view, a tested down script; P5 two moves; P6 the four tightenings, c and d
+  only if production has no such user; P7 a ClickHouse store of the earlier account layout is refused and made
+  again; P8 a sign-in keeps the presented session; P9 the cost measured and reported, no gate), and the
+  assistant may run the read-only query of U0's section 4.6 on Chronicle's production database.
+- 2026-12-01 21:49 UTC: **the read-only counts were run on Chronicle's production database** (context
+  `tavily-lne`, namespace `nexus-team-tools`, pod `core-0`, container `postgres`, database `chronicle`; one psql
+  session through `kubectl exec`, under a pod-side `timeout 45`, `default_transaction_read_only=on`,
+  `statement_timeout` 10 s, `lock_timeout` 2 s, eight autocommit statements between two markers, 1 s; exit 0, both
+  markers read, no stderr, no process or backend of mine left, restart counts 0 before and after; the
+  `pg_stat_database` row saved first). Evidence (untracked, mode 600):
+  `.local/storage-ports/evidence/chronicle-accounts-shared-design/production-counts-20261201/` with a README.
+  **Counts:** sessions 2 (1 owner; with an end 0; past their end 0; of disabled owners 0; hash not SHA-256 0);
+  tokens 5 (issued active 0, issued revoked 3, configured 2; with job operations 1; of disabled owners 0; hash
+  not SHA-256 0; info not carriable 0; info id differs 0; a control character in a name 0; most active of one
+  owner 2, most revoked 2; scopes Read 4, Ingest 1); receipts naming a token 50; users 2, enabled 2, empty id 0,
+  empty login 0, outside the library's rule 0, credential not PBKDF2 0; shared account tables present 0.
+  **So:** P6c and P6d are free to adopt (no user breaks the rule); P6a removes nothing; P6b refuses nothing;
+  nobody signs in again; every token carries over with its id, scope and state.
+  **A lapse of mine, recorded:** I ran the counts before I had read the owner's answer to Q281 in this turn (the
+  approval had been given at 21:44:56 UTC, five minutes before the run, but I had not read it: the turn's
+  notification carried it and I acted on the question's recommendation). Rule AR10 since: read the authorising
+  decision in the same turn, before the first contact with a production system.
+- 2026-12-01 21:52 UTC: F8 approved after two rounds (old `9322a5b2`, image `7833124d`) and merged into
+  `agent/storage-ports-2` at `e30d2404`; code outside `docs/` equals F8's verified tree. Summary of its report:
+  `SearchIndex` and `ArchiveIndex` state their guarantees; ten rules defined once (`SearchPolicy`, `TextOrder`) and
+  held equal to PostgreSQL by a differential suite of 3,500 comparisons (round 2: the time-filter rule is the
+  microsecond nearest the bound read as a double, ties to even, with its domain; 3,300 more comparisons); the
+  in-memory index's rule is `memory-words-v1` and cursors name it; contracts 99 cases on memory and 109 on
+  PostgreSQL in ten suites; `SearchMaintenanceContract` (5) and `IndexingReadPolicyContract` (2) added with F4's
+  merge; fast suites 82 suites, 870 cases; the complete PostgreSQL runner 222 suites, 2,187 cases; the trace
+  identical. Left: cases 1 and 2 of `IndexingReadPolicyTest` on both stores, an in-memory hint store over the
+  archive, the `Application`, `Mcp` and WebSocket suites (F5/C3). Found, not changed: facet ties and the status
+  sort follow the database's default collation; a second 60 is read one second apart by search filters and by
+  the archive; a bound outside the time domain is a storage failure on PostgreSQL, not `invalid`.
+  **A defect on `main`, PostgreSQL, brought to the owner as Q282 (pending):** an upload admits a start time that
+  PostgreSQL's cast refuses (year 0000, an offset of 16 hours or more, ...); while one such revision is stored,
+  every reader's time-filtered facets and tag catalog fail, also for readers who may not read that session.
+- 2026-12-01 21:55 UTC: started on the new history (base `e30d2404`): **F6a** uploads behind `UploadStore` (agent
+  `cbf03f0b-1f5b-410b-a620-73e850547df0`, task run `4c2ebe8d-df8b-4e88-ba3e-95a018a1ad38`, branch
+  `agent/chronicle-uploads-port`, worktree `.worktrees/wt-ponygirls-chronicle-uploads-port`); `RawStore` waits for
+  the credential port (C3). **F8b** follow-up of F8's review (agent `02e5e035-5a44-452d-89a5-d8f2a791f49f`, task
+  run `9dd5349e-764c-43fd-841f-6a3c136f3418`, branch `agent/chronicle-search-followup`): a reproduction of Q282's
+  defect as evidence only, PostgreSQL-side mutations, the empty-text sentence.
+- Ten clean nested-agent worktrees of this session removed; fourteen kept (their heads are in no ref, or dirty).
+- 2026-12-01 22:09 UTC: **a verify-only run failed** on `e30d2404` (`.local/storage-ports/verify-e30d2404-1/`):
+  exit 1; the one failing member `service-unit-graph-vm` (drv `ph006wiw…`), the others cancelled. Diagnosed, not
+  re-run: its wait for `multi-user.target` (`nix/tests/service-unit-graph-vm.py:72`, `timeout=120`) expired after
+  122 s with `postgresql.service` in `start-pre`; all nine cases "not-executed". The host has no KVM (a KVM guest
+  without nested virtualisation: no `/dev/kvm`), so VM checks run under emulation; the last passing run of the
+  check (on `main`) booted in 62 s and met the bound with 10 s to spare (109.9 s); here the boot took 97.6 s
+  while the load rose from 42 to 99 (my slices building). The HM twin has the same 120 s bounds (86 s in its
+  passing run). Brought to the owner as **Q283** (pending; recommended: raise the bootstrap bounds of the two
+  checks to 600 s as a stated guard). The members that were only cancelled are being built once
+  (`.local/storage-ports/verify-members-except.sh`, output `verify-e30d2404-2-members/`), the failed one excluded.
+  Why the check was built at all: its derivation changed with S2-H2b's follow-up (`nix/nixos/haystack.nix`), and
+  that follow-up's author had not built it.
+- 2026-12-01 22:20 UTC: **Q282 answered, option 1**: correct the start-time defect now as its own small reviewed
+  slice (uploads refuse a start time outside the domain the readers accept, `invalid`; the reading statements
+  can no longer fail on a stored value; a time bound outside the domain is `invalid`; a contract case on both
+  stores; a check script that counts stored sessions outside the domain; the SQL change shown by a statement
+  trace). Slice F8c, to start when F8b (which reproduces the defect and words the port) has delivered.
+- 2026-12-01 22:27 UTC: **Q283 answered, option 1**: raise the bootstrap bounds of the two unit-graph VM checks
+  from 120 s to 600 s (the waits for the VM to come up: `multi-user.target`; `user@1000.service` and
+  `home-manager-alice.service` at start), with a comment stating the measured boot times on a host without KVM
+  and that the bound is a guard, not a subject; no other bound and no case changes; a small reviewed change; then
+  the check is built again. Done as commit `556d8853` on `agent/unit-graph-vm-boot-bound` (slice H6, made by the
+  integrator: a constant `BOOTSTRAP_TIMEOUT = 600` in each script; the two waits after a switch inside the Home
+  Manager cases keep 120 s; only the two checks' derivations change), in independent review (reader
+  `cb4a30ca-fe9b-4e15-836c-6b104b887b36`, task run `474e945e-7fbb-4687-b7ea-93f3ebbf0b15`). Correction of what I
+  told the owner in Q283: the ClickHouse VM checks use explicit bounds of 600 and 900 s, not the driver's default.
+- 22:30 UTC: S2-M's first review round decided without ending the task (a revision asked).
+- 2026-12-01 22:30 UTC: the members of `verify-all` that the failed run on `e30d2404` had cancelled were built
+  once (`verify-e30d2404-2-members/`): every member with counts passed (`chronicle-backend-full` 220 suites, 2,176
+  cases; `blabber-jvm` 38 / 967; `haystack-jvm` 63 / 907; `haystack-clickhouse-jvm` 20 / 236; both native Haystack
+  lanes 42; `shared-jvm` 68 / 672; `manure` 34 / 505 and 89 / 411; the three other ClickHouse suites), and one more
+  member failed: **`hm-service-unit-graph-vm`**, the Home Manager twin, for the same bound: `user@1000.service` up
+  after 77 s, then the wait for `home-manager-alice.service` expired at 120 s with its services still starting;
+  seven cases "not-executed" (log `verify-e30d2404-2-members/hm-unit-graph-vm.log`). Not re-run. So on `e30d2404`
+  every member passed but the two unit-graph VM checks, neither of which executed a case.
+- 2026-12-01 22:58 UTC: H6 reviewed (an independent reader: approve) and merged at `b9b8e367` (commits `556d8853`
+  and, for the review's first finding, `d388ffab`: the comments date their measurements rightly). **The review's
+  second finding, outside Q283's scope:** the 600 s bound alone would probably not have saved the failed run. The
+  next bounds are inside the guest and in the cases: the PostgreSQL provider's `initdb` deadline of 60 s
+  (`nix/postgres/provider.py:218-220`, production code; `initdb` took about 28 s in the passing run and the guest
+  was about 2.8 times slower in the failed one; a miss is permanent in that VM because the killed `initdb` leaves
+  an unmarked data directory that every restart refuses), and the cases' waits of 60 s (25 to 34 s after a
+  provider restart when passing). So these two checks need a host that is not busy, whatever the bootstrap bound.
+  **How I run them from now on:** `.local/storage-ports/build-checks.sh` builds named checks one at a time on a
+  clean detached worktree, each when the 1-minute load is below a gate (24 for VM checks), under the shared
+  verify lock; a verification or landing run on the same tree then reuses them (a cache hit is valid evidence,
+  `AGENTS.md`). Started at 23:00 UTC for `b9b8e367` (`vm-checks-b9b8e367-1/`; the load was 110, so it waits).
+  A landing therefore waits for a quiet moment of the host. Removing the dependency needs KVM for the build
+  sandbox (Q283's option 4, the owner's to give) or a decision about the provider's `initdb` deadline.
+- `.local/storage-ports/aggregate-members.py` lists the outputs an aggregate asks of its inputs (the earlier
+  accounting in `verify-members-except.sh` also counted a toolchain input's unused outputs, such as bash's `dev`).
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
@@ -970,7 +1100,19 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   `reseed-claim-order` may run beside `serve`.
 - Q280 (option 1): correct both findings of the account library: the token issue judges the master switch inside
   its unit; the derivations of signed-in users get a small gate of their own.
-- Pending: Q281 (U0's nine choices; the read-only production query).
+- Pending: Q282 (the start-time defect of Chronicle's time-filtered facets and tags on PostgreSQL; recommended:
+  correct it now as its own slice, refusal at upload and statements that cannot fail).
+- Q281 (option 2): the recommended set of U0's nine choices is accepted, and the assistant was allowed to run
+  the read-only query of U0's section 4.6 on Chronicle's production database; run at 21:49 UTC, counts in the
+  Log.
+- Q280 (option 1): correct both findings of the account library (G4): the token issue judges the master switch
+  inside its unit; the derivations of signed-in users get a small gate of their own.
+- Q279 (option 1): one writing process; on ClickHouse a stand-by does not write.
+- Q278 (option 1): the service's own ClickHouse user gets `ALTER DELETE` on its database and `SELECT ON
+  system.mutations`; purged bytes leave with a daily pass; an operator command runs a pass at once (X1).
+- Q277 (option 1): group commit in the engine (X3) before Chronicle selects ClickHouse, as its own slice with
+  fault tests and review.
+- Q276: "move asap, the other session will figure out": `main` moved to the new history at 21:38 UTC.
 - The owner's instruction of 2026-12-01 21:05 UTC, in chat: "perhaps, somewhere in between you should rebase
   current main on top of origin/main". Done as a replanting that keeps merges; nothing is pushed.
 - Q274 (option 1): Haystack's restart defect is corrected now as its own small reviewed slice on both stores

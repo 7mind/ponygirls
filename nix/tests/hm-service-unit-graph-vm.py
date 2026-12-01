@@ -8,6 +8,15 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Literal, NotRequired, Protocol, TypedDict, cast
 
+# A guard, not a subject of this check: how long the owned VM's user manager and its Home Manager activation may take
+# to come up before the matrix starts. On a host without KVM the VM is emulated. Measured there: in a passing run of
+# 2026-11-29 user@1000.service was up after 68 s and home-manager-alice.service 86 s later, each under a bound of
+# 120 s; in a run beside other builds on 2026-12-01 (host load 55 to 80) user@1000.service was up after 77 s and the
+# bound on home-manager-alice.service expired with its services still starting and no case executed. The waits after
+# a switch inside the cases and the deadlines inside the guest keep what they had, so the check still needs a host
+# that is not busy.
+BOOTSTRAP_TIMEOUT = 600
+
 class UnitSnapshot(TypedDict):
     ActiveState: str
     MainPID: int
@@ -168,8 +177,8 @@ class HmLifecycle:
     def bootstrap(self) -> None:
         print('HM_UNIT_GRAPH_BOOTSTRAP launch-owned-user-manager-VM', flush=True)
         self.start_all()
-        self.home.wait_for_unit('user@1000.service', timeout=120)
-        self.home.wait_for_unit('home-manager-alice.service', timeout=120)
+        self.home.wait_for_unit('user@1000.service', timeout=BOOTSTRAP_TIMEOUT)
+        self.home.wait_for_unit('home-manager-alice.service', timeout=BOOTSTRAP_TIMEOUT)
         self.base = self.home.succeed('readlink -f /run/current-system').strip()
         self.home.succeed('! systemctl is-active --quiet postgresql.service')
         print('HM_UNIT_GRAPH_BOOTSTRAP_STATE ' + json.dumps(self.snapshot(), sort_keys=True), flush=True)

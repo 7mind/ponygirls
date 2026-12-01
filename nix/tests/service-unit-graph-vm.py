@@ -11,6 +11,13 @@ PROVIDER='postgresql.service'
 DATABASES=['ponygirls-database-'+s+'.service' for s in ['chronicle','haystack','manure']]
 MIGRATIONS=['chronicle-migrate.service','haystack-setup.service','manure-migrate.service']
 UNITS=[PROVIDER]+DATABASES+MIGRATIONS+APPS
+# A guard, not a subject of this check: how long the owned VM may take to come up before the matrix starts. On a host
+# without KVM the VM is emulated. Measured there: in a passing run of 2026-11-30 the guest's shell answered after 62 s
+# and multi-user.target was reached 110 s into this wait; in a run beside other builds on 2026-12-01 (host load 42
+# rising to 99) the shell answered after 98 s and the bound of 120 s that stood here expired with postgresql.service
+# still starting and no case executed. The deadlines inside the guest (the provider's initdb among them) and the
+# cases' own bounds are as they were, so the check still needs a host that is not busy.
+BOOTSTRAP_TIMEOUT=600
 results=[]
 out=pathlib.Path(os.environ['out']);out.mkdir(exist_ok=True)
 shutil.copyfile(SOURCE_MANIFEST,out/'source-inputs.sha256')
@@ -68,8 +75,8 @@ def bootstrap():
     print('UNIT_GRAPH_BOOTSTRAP_PHASE launch-owned-VM',flush=True)
     start_all()
     try:
-        print('UNIT_GRAPH_BOOTSTRAP_PHASE wait-multi-user-bounded-120s',flush=True)
-        server.wait_for_unit('multi-user.target',timeout=120)
+        print('UNIT_GRAPH_BOOTSTRAP_PHASE wait-multi-user-bounded-%ds'%BOOTSTRAP_TIMEOUT,flush=True)
+        server.wait_for_unit('multi-user.target',timeout=BOOTSTRAP_TIMEOUT)
         base=server.succeed('readlink -f /run/current-system').strip()
         initial=snapshot()
         print('UNIT_GRAPH_BOOTSTRAP_STATE '+json.dumps(initial,sort_keys=True),flush=True)
