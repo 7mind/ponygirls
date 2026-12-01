@@ -22,14 +22,17 @@ def snapshot():
 def client(*arguments):
     return json.loads(server.succeed('/etc/haystack-e2e/client ' + ' '.join(shlex.quote(a) for a in arguments)))
 
-def until(predicate, description, seconds=300):
+def until(predicate, description, seconds=300, state=None):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         value = predicate()
         if value:
             return value
         time.sleep(1)
-    raise AssertionError(description + ': ' + json.dumps(snapshot(), sort_keys=True))
+    raise AssertionError(description + ': ' + json.dumps((state or snapshot)(), sort_keys=True))
+
+def credentials(unit, machine=None):
+    return sorted(line.split('=', 1)[1] for line in (machine or server).succeed('systemctl cat ' + unit).splitlines() if line.startswith('LoadCredential='))
 
 def settled():
     """Every unit of the chain is active, no job is queued or running, and the health route answers."""
@@ -75,7 +78,43 @@ def stored():
     return int(server.succeed("printf 'header = \"X-ClickHouse-Key: %s\"\\n' \"$(cat " + shlex.quote(PASSWORD) + ")\" | curl -sS -f -K - -H 'X-ClickHouse-User: haystack' "
         + "--data-binary 'SELECT count() FROM control' 'http://127.0.0.1:18123/?database=haystack'").strip())
 
-start_all()
+# A host that serves on PostgreSQL is given, in one activation, the ClickHouse provider (which creates the key's
+# password seconds later) and Haystack's `clickhouse` section, PostgreSQL staying selected. The activation restarts
+# Haystack's units, whose configuration changed: they need nothing of the store that is not selected, so the service
+# is serving afterwards without a start by hand, and reads what was written before.
+POSTGRESQL = ['postgresql.service', 'ponygirls-database-haystack.service', SETUP, HAYSTACK]
+def state_of(units):
+    return json.loads(switching.succeed('/etc/haystack-e2e/snapshot ' + ' '.join(units)))
+def api(*arguments):
+    return json.loads(switching.succeed('/etc/haystack-e2e/client ' + ' '.join(shlex.quote(a) for a in arguments)))
+def serving(units):
+    def now():
+        state = state_of(units)
+        if all(state[u]['ActiveState'] == 'active' for u in units) and switching.succeed('systemctl list-jobs --no-legend').strip() == '' and api('health') == {'ok': True, 'status': 200}:
+            return state
+    return until(now, 'the service did not come up', state=lambda: state_of(units))
+switching.start()
+switching.wait_for_unit('multi-user.target', timeout=900)
+before = serving(POSTGRESQL)
+assert api('put', TOKEN, 'e2e:on-postgresql', 'written on PostgreSQL') == {'code': None, 'replayed': False, 'revision': 1, 'status': 200}
+assert switching.execute('test -e ' + PASSWORD)[0] != 0 and switching.execute('systemctl cat ' + SERVER)[0] != 0
+switching.succeed('/run/current-system/specialisation/clickhouse-section/bin/switch-to-configuration test')
+after = serving(POSTGRESQL + [SERVER, KEY])
+observed('switch-that-adds-the-clickhouse-section', starts={u: after[u]['startCount'] - before[u]['startCount'] for u in POSTGRESQL})
+assert api('get', TOKEN, 'e2e:on-postgresql') == {'code': None, 'revision': 1, 'status': 200, 'title': 'written on PostgreSQL'}
+assert api('put', TOKEN, 'e2e:after-the-switch', 'written after the switch') == {'code': None, 'replayed': False, 'revision': 1, 'status': 200}
+# The configuration in use names both stores; its units hold PostgreSQL's password and not ClickHouse's, which the
+# key's unit has created by now.
+configuration = json.loads(switching.succeed('cat "$(systemctl cat ' + HAYSTACK + " | grep -o '/nix/store/[^ ]*-haystack-server.json' | head -1)\""))
+assert configuration['storage'] == 'postgresql' and configuration['clickhouse']['passwordFile'] == '$CREDENTIALS_DIRECTORY/clickhouse-password' and 'database' in configuration, sorted(configuration)
+for unit in (SETUP, HAYSTACK):
+    assert [entry.split(':', 1)[0] for entry in credentials(unit, switching)] == ['database-password', 'haystack-hash-e2e-vm'], (unit, credentials(unit, switching))
+assert switching.succeed('ls /run/credentials/' + HAYSTACK).split() == ['database-password', 'haystack-hash-e2e-vm']
+assert switching.execute('test -e ' + PASSWORD)[0] == 0
+switching.shutdown()
+milestone('serving-on-postgresql-survives-the-activation-that-adds-the-clickhouse-section')
+
+server.start()
 server.wait_for_unit('multi-user.target', timeout=900)
 initial = settled()
 in_order()
@@ -83,8 +122,6 @@ milestone('boot-units-in-order-and-health-answers')
 
 # What runs: Haystack's own dynamic user with the store's password as a loaded credential; nothing of PostgreSQL.
 assert server.succeed('systemctl show -P User ' + HAYSTACK).strip() == 'haystack'
-def credentials(unit):
-    return sorted(line.split('=', 1)[1] for line in server.succeed('systemctl cat ' + unit).splitlines() if line.startswith('LoadCredential='))
 loaded = credentials(HAYSTACK)
 assert loaded == sorted(['clickhouse-password:' + PASSWORD, 'haystack-hash-e2e-vm:' + TOKEN + '.sha256']) and loaded == credentials(SETUP), loaded
 # In the running unit's credential directory: the names, never the contents.
@@ -106,7 +143,9 @@ milestone('item-written-and-read-through-the-api-with-a-configured-token')
 # file: its configuration names that user and that file and no other store, and the ClickHouse server answers no
 # statement without a secret (it has no account without one), nor the key's user without its password.
 configuration = json.loads(server.succeed('cat "$(systemctl cat ' + HAYSTACK + " | grep -o '/nix/store/[^ ]*-haystack-server.json' | head -1)\""))
-assert configuration['storage'] == 'clickhouse' and 'database' not in configuration, sorted(configuration)
+# (The PostgreSQL section beside it names a database and a password file that do not exist: nothing needed them.)
+assert configuration['storage'] == 'clickhouse' and configuration['database']['passwordFile'] == '$CREDENTIALS_DIRECTORY/database-password', sorted(configuration)
+assert server.execute('test -e ' + SECRETS + '/absent-postgres-password')[0] != 0
 assert configuration['clickhouse'] == {'url': 'http://127.0.0.1:18123', 'database': 'haystack', 'user': 'haystack', 'passwordFile': '$CREDENTIALS_DIRECTORY/clickhouse-password'}, configuration['clickhouse']
 assert asked(None, False) == '401 194' and asked('default', False) == '401 194' and asked('haystack', False) == '403 516', (asked(None, False), asked('default', False), asked('haystack', False))
 assert asked('haystack', True) == '200'
