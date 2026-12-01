@@ -102,13 +102,13 @@ object PullRule {
     def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending] = unit.pending(participant, after, head, limit)
   }
   /** Ends the unit of work of a pull that answers empty as a `work` that threw: nothing of it exists, whatever the
-    * unit did before it learnt that. */
-  private object Empty extends RuntimeException("a pull without an active participant") with NoStackTrace
+    * unit did before it learnt that. One for each pull: a store may attach to it what it met while it undid the unit. */
+  private final class Empty extends RuntimeException("a pull without an active participant") with NoStackTrace
   /** A pull as one unit of work that may write, for a store whose pull is that: `transaction` is the store's entry
     * ([[ChatStore.transaction]]). The answer's state is the unit's when its acknowledgement is written, and the
     * acknowledgement is recorded when the unit ends. */
   def asUnit(transaction: (ChatTransaction => Pending) => IO[Pending])(pull: SessionPull, judgement: CallerStanding => Unit): IO[Option[Pending]] =
-    transaction(unit => PullRule.pull(within(unit, judgement), pull).getOrElse(throw Empty)).map(Option(_)).recover { case Empty => None }
+    transaction(unit => PullRule.pull(within(unit, judgement), pull).getOrElse(throw new Empty)).map(Option(_)).recover { case _: Empty => None }
 
   /** A pull decided in one state of the store and not yet recorded: its answer, and the acknowledgement as it was
     * decided there. The store writes it later, in a unit of work of its own making and with whatever else that unit
