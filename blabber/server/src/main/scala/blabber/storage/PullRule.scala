@@ -57,7 +57,11 @@ object Acknowledgement {
   * what it acknowledges and what it delivers. No store decides any of it: a store supplies the steps as it can run
   * them ([[PullRule.Steps]]) and calls [[PullRule.pull]], through [[PullRule.asUnit]] where a pull is one unit of work
   * of the store, through [[PullRule.atSnapshot]] where the store reads the answer in one state and writes the
-  * acknowledgement in a later one. */
+  * acknowledgement in a later one. One part of what a pull delivers is not here: which of the messages in its window
+  * it returns (those [[blabber.domain.Message.deliverableTo]] its participant, the newest `limit`, the number of the
+  * others) is selected by [[ChatReads.pending]], each store's own query. The rule decides what that read is asked:
+  * the participant as acknowledged, the cursor, the answer's head, the limit. The stores' selections are held
+  * together by the cases that run on all of them (the store's contract of a pull), not by a call. */
 object PullRule {
   /** What the rule asks of a store, each step as the store can run it. */
   trait Steps {
