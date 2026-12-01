@@ -112,11 +112,12 @@ assert asked(None, False) == '401 194' and asked('default', False) == '401 194' 
 assert asked('haystack', True) == '200'
 milestone('the-native-server-signs-in-as-the-restricted-user-with-its-password-file')
 
-# How systemd supervises a start: set-up is a oneshot without a start timeout; the server is a simple service, started
-# for systemd once its process exists, so nothing times out a start that takes long before it listens.
+# How systemd supervises a start: set-up is a oneshot without a start timeout; the server's unit sets no Type and has
+# no readiness protocol (systemd's default: exec here, simple on older versions), so it is started for systemd once
+# its process runs, and nothing times out a start that takes long before it listens.
 supervision = {unit: {name: server.succeed('systemctl show -P ' + name + ' ' + unit).strip() for name in ('Type', 'TimeoutStartUSec')} for unit in (SETUP, HAYSTACK)}
 observed('supervision-of-a-start', **supervision)
-assert supervision[SETUP] == {'Type': 'oneshot', 'TimeoutStartUSec': 'infinity'} and supervision[HAYSTACK]['Type'] == 'simple', supervision
+assert supervision[SETUP] == {'Type': 'oneshot', 'TimeoutStartUSec': 'infinity'} and supervision[HAYSTACK]['Type'] in ('exec', 'simple'), supervision
 
 # A ClickHouse server that does not answer for a while (its process stopped by a signal, its unit untouched): the
 # same Haystack process keeps running, answers 503 for what needs the store, and answers again once the server does.
