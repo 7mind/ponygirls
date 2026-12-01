@@ -1383,6 +1383,7 @@
           shared-postgres-modules = import ./nix/tests/shared-postgres-modules.nix { inherit pkgs nixpkgs; };
           provider-credential-transports = import ./nix/tests/provider-credential-transports.nix { inherit pkgs; };
           shared-postgres = import ./nix/tests/shared-postgres.nix { inherit pkgs; };
+          shared-clickhouse = import ./nix/tests/shared-clickhouse.nix { inherit pkgs; };
           chronicle-modules = import ./nix/tests/chronicle-modules.nix { inherit pkgs nixpkgs; chronicleModule = self.nixosModules.chronicle; };
           chronicle-hm-server = import ./nix/tests/chronicle-hm-server.nix { inherit pkgs; chronicleModule = self.homeManagerModules.chronicleServer; };
           agentic-services-hm-eval = import ./nix/tests/agentic-services-hm-eval.nix { inherit pkgs inputs; agenticServicesModule = self.homeManagerModules.agenticServicesServer; };
