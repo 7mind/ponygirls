@@ -85,11 +85,17 @@ final class WireSuite extends munit.FunSuite {
     } finally { Files.deleteIfExists(file); () }
   }
 
-  test("the status, the exception code and the body of an answer are returned; a body above the bound is not accepted") {
-    val server = new FakeServer((index, _) => if (index == 1) FakeServer.Reply.Status(500, Some("469"), "refused") else FakeServer.Reply.Status(200, None, "x" * 1025))
+  test("the status, the exception code, the query id and the body of an answer are returned; a body above the bound is not accepted") {
+    val server = new FakeServer((index, _) => index match {
+      case 1 => FakeServer.Reply.Status(500, Some("469"), Some("asked-1"), "refused")
+      case 2 => FakeServer.ok
+      case _ => FakeServer.Reply.Status(200, None, None, "x" * 1025)
+    })
     val http = wire(server)
     val answer = http.send(request(5.seconds))
-    assertEquals((answer.status, answer.exceptionCode, new String(answer.body, StandardCharsets.UTF_8)), (500, Some("469"), "refused"))
+    assertEquals((answer.status, answer.exceptionCode, answer.queryId, new String(answer.body, StandardCharsets.UTF_8)), (500, Some("469"), Some("asked-1"), "refused"))
+    val bare = http.send(request(5.seconds))
+    assertEquals((bare.status, bare.exceptionCode, bare.queryId, bare.body.length), (200, None, None, 0))
     assertEquals(lost(http.send(request(5.seconds))), Some(WireLost.Reason.Connection))
     http.close()
     server.close()

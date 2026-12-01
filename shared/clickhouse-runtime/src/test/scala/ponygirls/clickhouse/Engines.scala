@@ -4,6 +4,7 @@ import cats.effect.{IO, Resource}
 import java.util.concurrent.{CopyOnWriteArrayList, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicLong
 import ponygirls.runtime.AdmissionConfig
+import ponygirls.storage.StorageFailure
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -29,11 +30,22 @@ object Engines {
   } yield unit.joinWithNever
   /** Waits for a signal of another thread; a test that would wait longer than its own bound fails here instead. */
   def await(latch: CountDownLatch): Unit = if (!latch.await(20, TimeUnit.SECONDS)) throw new AssertionError("the other side of the test did not arrive")
+  /** The fixed code of a failure of the store as a unit of the engine fails with one: the class's of a failure of the
+    * stores' common vocabulary, the kind's of one of the engine's own; None for any other error. */
+  def storeCode(error: Throwable): Option[String] = error match {
+    case failure: StorageFailure => Some(failure.failureClass.code)
+    case failure: ClickHouseFailure => Some(failure.code)
+    case _ => None
+  }
   def code(io: IO[?]): IO[Either[String, Unit]] = io.attempt.map {
-    case Left(failure: ClickHouseFailure) => Left(failure.code)
-    case Left(other) => throw other
+    case Left(error) => Left(storeCode(error).getOrElse(throw error))
     case Right(_) => Right(())
   }
+  /** The query id a request travels under. */
+  def asked(request: WireRequest): Option[String] = request.query.collectFirst { case ("query_id", id) => id }
+  /** A 200 that names the request's query id, as the server's own: what a wire that answers by itself gives the engine
+    * where the case is not about the id. */
+  def answered(request: WireRequest, body: String): WireAnswer = WireAnswer(200, None, None, asked(request), body.getBytes(java.nio.charset.StandardCharsets.UTF_8))
 }
 
 /** The real wire, with a record of what it sent. */

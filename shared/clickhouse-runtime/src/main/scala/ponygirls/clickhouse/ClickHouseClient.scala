@@ -58,35 +58,48 @@ final case class StatementLimits(serverSeconds: Int, deadline: FiniteDuration) {
   }
 }
 
-/** What became of a statement. `A` is what its rows were read as. */
+/** What became of a statement. `A` is what its rows were read as.
+  *
+  * Only an answer that names the query id the client sent with the statement says anything of the statement
+  * ([[Done]], [[Refused]]): ClickHouse names it in `X-ClickHouse-Query-Id` on every such answer (observed on
+  * 26.10.4.207 for every statement of the engine, the design's experiment 20), and an intermediary that answers by
+  * itself, or with the answer to another statement, does not. One that copies the id into an answer of its own is
+  * believed. */
 enum Answer[+A] {
-  /** HTTP 200 and an answer that could be read: the statement ran to its end; the rows of a `SELECT`. For an `INSERT`
-    * under a deduplication token it does not say whether the block was written or dropped as a duplicate (design 2.2). */
+  /** HTTP 200 that names the statement's query id, with a body that could be read: the statement ran to its end; the
+    * rows of a `SELECT`. For an `INSERT` under a deduplication token it does not say whether the block was written or
+    * dropped as a duplicate (design 2.2). */
   case Done(rows: Vector[A])
-  /** A `CHECK` constraint refused the block (exception code 469): nothing of this statement was written. */
+  /** A `CHECK` constraint refused the block (exception code 469), in an answer that names the statement's query id:
+    * nothing of this statement was written. */
   case Refused(constraint: String) extends Answer[Nothing]
   /** The server answered another error. Whether the statement had an effect is not known from the answer. */
   case Failed(status: Int, exception: Option[Int]) extends Answer[Nothing]
   /** No complete answer: not sent, timed out, or the connection broke. Whether the statement ran is not known. */
   case Lost(reason: WireLost.Reason) extends Answer[Nothing]
-  /** HTTP 200 with a body that is not what the statement returns: cut short, without a column the statement selects,
-    * with a value of another type, with rows where none belong, or not ClickHouse's at all (an intermediary's page).
-    * Whether the statement ran is not known from it. */
+  /** HTTP 200 that is not the server's answer to this statement (it does not name the statement's query id: an
+    * intermediary's page, an empty 200 of a proxy, the answer to another statement), or whose body is not what the
+    * statement returns: cut short, without a column the statement selects, with a value of another type, with rows
+    * where none belong. Whether the statement ran is not known from it. */
   case Unreadable extends Answer[Nothing]
 }
 object Answer {
   private[clickhouse] val ViolatedConstraint = "469"
   private val Constraint = "Constraint `([^`]+)` for table".r.unanchored
 
-  /** Reads a wire answer; `rows` reads the body of a 200. A refusal is told by the exception code and the constraint's
-    * name in the text; a 200 that carries an exception code is a failure (the server reports an error after its headers
-    * that way); a 200 whose body `rows` cannot read is [[Unreadable]]. Total: it throws nothing of its own. */
-  private[clickhouse] def of[A](answer: WireAnswer)(rows: String => Vector[A]): Answer[A] = {
+  /** Reads a wire answer to the statement sent under the query id `asked`; `rows` reads the body of a 200. A refusal is
+    * told by the exception code and the constraint's name in the text; a 200 that carries an exception code is a
+    * failure (the server reports an error after its headers that way); a 200 whose body `rows` cannot read is
+    * [[Unreadable]]. An answer that does not name `asked` is not the server's answer to this statement: a 200 so is
+    * [[Unreadable]], a refusal so a failure. Total: it throws nothing of its own. */
+  private[clickhouse] def of[A](answer: WireAnswer, asked: String)(rows: String => Vector[A]): Answer[A] = {
     def text: String = new String(answer.body, StandardCharsets.UTF_8)
+    val own = answer.queryId.contains(asked)
     (answer.status, answer.exceptionCode) match {
+      case (200, None) if !own => Unreadable
       case (200, None) => try Done(rows(text)) catch { case _: UnreadableAnswer => Unreadable }
       case (_, Some(ViolatedConstraint)) => text match {
-        case Constraint(name) => Refused(name)
+        case Constraint(name) if own => Refused(name)
         case _ => Failed(answer.status, Some(ViolatedConstraint.toInt))
       }
       case (status, code) => Failed(status, code.flatMap(_.toIntOption))
@@ -151,8 +164,11 @@ object Record {
   * It is total: whatever the wire returns becomes an [[Answer]], also a 200 that cannot be read. And a statement that
   * reaches a limit fails: every overflow mode is set to `throw`, so that no profile of the server can turn a limit into
   * a 200 with a part of the result ([[ClickHouseClient.OverflowModes]]).
+  *
+  * Every statement travels under a query id of its own (`ids`: a fresh one at each call, never one of a statement that
+  * may still run), and only an answer that names it counts as the server's answer to the statement ([[Answer]]).
   */
-final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimits) {
+final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimits, ids: () => String) {
   require(database.matches(Endpoint.Identifier), "invalid database name")
   limits.validate()
   private val common = List("database" -> database, "wait_end_of_query" -> "1", "max_execution_time" -> limits.serverSeconds.toString, "async_insert" -> "0") ++
@@ -171,7 +187,8 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
   def rows[A](statement: Statement, within: FiniteDuration)(decode: Record => A): Answer[A] = send(statement, within)(Record.lines(_).map(decode))
 
   private def send[A](statement: Statement, within: FiniteDuration)(read: String => Vector[A]): Answer[A] = {
-    val query = common ++ statement.settings ++ statement.parameters.map((name, value) => ("param_" + name, Parameter.encode(value)))
+    val id = ids()
+    val query = ("query_id" -> id) :: common ++ statement.settings ++ statement.parameters.map((name, value) => ("param_" + name, Parameter.encode(value)))
     val request = statement.payload match {
       case Payload.Alone => WireRequest(query, statement.text.getBytes(StandardCharsets.UTF_8), None, within)
       case Payload.Rows(lines) => WireRequest(("query" -> statement.text) :: query, lines, None, within)
@@ -186,7 +203,7 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
         WireRequest(("query" -> statement.text) :: named ++ query, body, Some("multipart/form-data; boundary=" + ClickHouseClient.Boundary), within)
     }
     val answer = try wire.send(request) catch { case lost: WireLost => return Answer.Lost(lost.reason) }
-    Answer.of(answer)(read)
+    Answer.of(answer, id)(read)
   }
 }
 object ClickHouseClient {

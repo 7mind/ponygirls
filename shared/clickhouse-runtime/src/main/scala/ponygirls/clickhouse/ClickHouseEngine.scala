@@ -129,8 +129,8 @@ object ClickHouseEngine {
     readers <- Admission.resource(config.readers)
     queue <- Resource.make(IO(new WriteQueue(config.writers.maxQueued)))(queue => IO.blocking(queue.close()))
   } yield {
-    val client = new ClickHouseClient(wire, config.endpoint.database, config.statements)
     val ids = () => java.util.UUID.randomUUID().toString
+    val client = new ClickHouseClient(wire, config.endpoint.database, config.statements, ids)
     val fault = new FaultLatch
     val staging = new Staging(client, ids)
     val writer = new Writer(client, config.statements, config.units, pace, ids, staging, fault, () => queue.closing)

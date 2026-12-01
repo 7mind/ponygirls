@@ -37,7 +37,8 @@ final class FaultSuite extends ServerSuite {
         assertEquals((answer, proxy.unused), ("done", 0))
         assertEquals(slot(db, 2), Vector(header(2, 0), ("item", "a", "repeated", 0L), ("item", "b", "repeated", 0L)))
         val sent = proxy.calls.filter(FaultProxy.commit).takeRight(2)
-        assert(java.util.Arrays.equals(sent(0).body, sent(1).body) && sent(0).target == sent(1).target, "the repeat is the same block under the same token")
+        assert(java.util.Arrays.equals(sent(0).body, sent(1).body) && sent.map(FaultProxy.token).distinct == List(Some("slot-2")), "the repeat is the same block under the same token")
+        assertEquals(sent.map(_.parameter("query_id")).distinct.size, 2, "each attempt travels under a query id of its own")
         assertEquals(headers(db), Vector((1L, 0L, 0L), (2L, 1L, 0L)))
       }
     })
@@ -147,7 +148,7 @@ final class FaultSuite extends ServerSuite {
   store.test("a 200 that cannot be read on the read-back, cut short and not the server's: the slot is read again and the unit is committed") { db =>
     run(proxied(db, Engines.Units).use { (engine, proxy) =>
       for {
-        _ <- IO { proxy.arm(FaultProxy.slotRead, Fault.Garble("{\"commit_id\":\"")); proxy.arm(FaultProxy.slotRead, Fault.Garble(FaultProxy.Foreign)) }
+        _ <- IO { proxy.arm(FaultProxy.slotRead, Fault.Garble("{\"commit_id\":\"")); proxy.arm(FaultProxy.slotRead, Fault.Replace(FaultProxy.Foreign)) }
         answer <- engine.write { unit => unit.put(row("item", "a", "read back twice in vain")); "done" }
         next <- engine.write { unit => unit.put(row("item", "a", "next")); unit.head }
       } yield {
@@ -167,9 +168,9 @@ final class FaultSuite extends ServerSuite {
         _ <- IO {
           proxy.arm(FaultProxy.commit, Fault.DropRequest)
           proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate))
-          proxy.arm(FaultProxy.slotRead, Fault.Garble(FaultProxy.Foreign))
+          proxy.arm(FaultProxy.slotRead, Fault.Replace(FaultProxy.Foreign))
           proxy.arm(FaultProxy.stampRead, Fault.Garble("{\"stamp\":"))
-          // And each once more without any row.
+          // And each once more as the server's own answer without any row.
           proxy.arm(FaultProxy.slotRead, Fault.Garble(""))
           proxy.arm(FaultProxy.stampRead, Fault.Garble(""))
         }
@@ -189,7 +190,7 @@ final class FaultSuite extends ServerSuite {
     run(proxied(db, Engines.Units).use { (engine, proxy) =>
       for {
         _ <- engine.write(_.put(row("item", "a", "base")))
-        _ <- IO(proxy.arm(FaultProxy.pointRead, Fault.Garble(FaultProxy.Foreign)))
+        _ <- IO(proxy.arm(FaultProxy.pointRead, Fault.Replace(FaultProxy.Foreign)))
         swallowed <- Engines.code(engine.write { unit =>
           try unit.get("item", "a") catch { case scala.util.control.NonFatal(_) => None }
           unit.put(row("item", "a", "written after a failed read"))
@@ -199,8 +200,19 @@ final class FaultSuite extends ServerSuite {
     })
   }
 
-  // A 200 without a row is well-formed: what an intermediary answers with `Content-Length: 0`, or a server whose
-  // profile breaks a statement off at a limit instead of failing it.
+  store.test("a snapshot read answered 200 without a row by an intermediary that did not pass it on is not 'nothing found': the unit fails and writes nothing") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      for {
+        _ <- engine.write(_.put(row("item", "a", "base")))
+        _ <- IO(proxy.arm(FaultProxy.pointRead, Fault.Invent("")))
+        missed <- Engines.code(engine.write { unit => if (unit.get("item", "a").isEmpty) unit.put(row("item", "a", "written over a row that was not seen")) })
+        kept <- engine.read(unit => (unit.head, unit.get("item", "a").map(_.body)))
+      } yield assertEquals((missed, kept, commits(proxy), proxy.unused), (Left("store-unavailable"), (1L, Some("base")), 1, 0))
+    })
+  }
+
+  // A 200 of the server without a row is well-formed: what a server answers whose profile breaks a statement off at a
+  // limit instead of failing it.
   store.test("an empty 200 on the read-back after the block landed is no answer: the unit is committed once, in its own slot") { db =>
     run(proxied(db, Engines.Units).use { (engine, proxy) =>
       for {
@@ -230,6 +242,32 @@ final class FaultSuite extends ServerSuite {
       } yield {
         assertEquals((answer, slot(db, 1)), (Right(()), Vector(header(1, 0), ("item", "a", "landed", 0L))), "the unit is in its slot and was reported as not committed")
         assertEquals((headers(db), proxy.unused), (Vector((1L, 0L, 0L)), 0))
+      }
+    })
+  }
+
+  // What a proxy or a load balancer before the server can do: answer 200 by itself. The slot's token is then unused on
+  // the server, and a writer that took the empty slot for a used-up token would commit in the next one from the same head.
+  store.test("a commit answered 200 by an intermediary that did not pass it on is not acknowledged: the block is sent again, and of two writers at one head one commits") { db =>
+    run((proxied(db, Engines.Units), Engines.engine(db, Engines.Units)).tupled.use { case ((first, proxy), second) =>
+      val (opened, committed) = (new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        _ <- first.write(_.put(row("item", "a", "base")))
+        _ <- IO(proxy.arm(FaultProxy.commit, Fault.Invent("")))
+        // The second writer reads head 1 and commits only after the first has been answered.
+        other <- Engines.code(second.write { unit => opened.countDown(); await(committed); unit.put(row("item", "a", "of the second, read at " + unit.head)) }).start
+        _ <- IO.blocking(await(opened))
+        one <- Engines.code(first.write(_.put(row("item", "a", "of the first"))))
+        _ <- IO(committed.countDown())
+        two <- other.joinWithNever
+        landed <- IO.blocking(headers(db))
+        next <- Engines.code(first.write(_.put(row("item", "a", "next"))))
+      } yield {
+        assertEquals(landed, Vector((1L, 0L, 0L), (2L, 1L, 0L)), "two units were committed from head 1: two headers name the same prev")
+        assertEquals((one, two, next, proxy.unused), (Right(()), Left("conflict-with-writer"), Right(()), 0))
+        assertEquals(commits(proxy), 4, "the base, the block the intermediary answered, the same block again, the next unit")
+        val sent = proxy.calls.filter(FaultProxy.commit).slice(1, 3)
+        assert(java.util.Arrays.equals(sent(0).body, sent(1).body) && sent.map(FaultProxy.token).distinct == List(Some("slot-2")), "the repeat is the same block under the same token")
       }
     })
   }
