@@ -212,6 +212,13 @@ configuration names no place for one (`backups.allowed_path`, `backups.allowed_d
 - NixOS: the same two, system units under the system user `ponygirls-clickhouse`, which owns the state root.
 - The server's unit is `Type=notify`: it is active when the server listens, so a database unit (`Requires`, `After`)
   starts against a server that answers; `provision` still waits up to 60 s for it, as when it is run by hand.
+- **A start attempt of the server that fails** (its port held by another process, a server that dies while it loads)
+  is tried again after 5 s, and the unit does not pass through `failed` on the way (`RestartMode=direct`): the start
+  jobs of the keys' units and of what requires them, queued at boot, at a switch or by a start, stay queued through
+  the failed attempts and run when one succeeds. Every key's readiness unit and its consumers then come up without
+  an operator. (With systemd's default the first failed attempt ends those jobs with the result `dependency`, and the
+  attempt that succeeds starts the server alone; a systemd older than 254 does not know the setting and behaves so.)
+  What the provider's script refuses is not tried again: the unit fails and the queued jobs end with it.
 - The server's unit names no database and a key's unit names that key only: adding, changing or removing a key
   changes neither the server's unit nor another key's, and no application package is an input of either.
 - A service's own migration unit is ordered after its key's readiness unit, as with PostgreSQL. A restart of the

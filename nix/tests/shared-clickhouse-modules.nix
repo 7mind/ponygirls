@@ -96,6 +96,8 @@ assert builtins.attrNames units == [ "ponygirls-clickhouse" "ponygirls-clickhous
 assert lib.all (name: units.${name}.Unit.Requires == [ "ponygirls-clickhouse.service" ] && units.${name}.Unit.After == [ "ponygirls-clickhouse.service" ]) databaseUnits;
 assert lib.all (name: units.${name}.Service.Type == "oneshot" && units.${name}.Service.RemainAfterExit && units.${name}.Service.TimeoutStartSec == 180) databaseUnits;
 assert units.ponygirls-clickhouse.Service.Type == "notify" && units.ponygirls-clickhouse.Service.Restart == "on-failure";
+# A failed start attempt that is tried again keeps the keys' start jobs waiting; a refusal of the script ends them.
+assert units.ponygirls-clickhouse.Service.RestartMode == "direct" && units.ponygirls-clickhouse.Service.RestartPreventExitStatus == 1;
 assert units.ponygirls-clickhouse.Service.ExecStart == policy.start && units.ponygirls-clickhouse-database-haystack.Service.ExecStart == policy.provision "haystack";
 assert !(units.ponygirls-clickhouse.Unit ? PartOf);
 assert base.ponygirls.serviceClickhouse.stateDirectory == "${base.xdg.stateHome}/ponygirls-clickhouse";
@@ -157,6 +159,7 @@ assert system.users.users.ponygirls-clickhouse.isSystemUser && system.users.user
 assert builtins.elem "d /var/lib/ponygirls-clickhouse 0700 ponygirls-clickhouse ponygirls-clickhouse -" system.systemd.tmpfiles.rules;
 assert server.Type == "notify" && server.User == "ponygirls-clickhouse" && server.ProtectSystem == "strict" && server.ReadWritePaths == [ "/var/lib/ponygirls-clickhouse" ];
 assert server.NoNewPrivileges && server.ProtectHome && server.PrivateTmp && server.UMask == "0077";
+assert server.Restart == "on-failure" && server.RestartMode == "direct" && server.RestartPreventExitStatus == 1;
 assert system.systemd.services.ponygirls-clickhouse.wantedBy == [ "multi-user.target" ];
 assert system.systemd.services.ponygirls-clickhouse-database-haystack.requires == [ "ponygirls-clickhouse.service" ];
 assert system.systemd.services.ponygirls-clickhouse-database-haystack.after == [ "ponygirls-clickhouse.service" ];
