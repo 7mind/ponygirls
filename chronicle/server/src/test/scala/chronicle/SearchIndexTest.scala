@@ -280,6 +280,14 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(intercept[DomainError](s.search.search("a",SearchQuery("",mode,none,10,0),Some(east))).code,"unavailable"))
     assertEquals(ids(s.search.search("a",lexical(""),None)),List(own))
     assertEquals(s.search.tags("a",tagQuery("",None,100)),List(Facet("available",1)))
+    // Each of the two checks alone: the profile of a session's owner in another reader's corpus, and the reader's own target
+    // when nothing in its corpus has one.
+    s.share("a","b")
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(intercept[DomainError](s.search.search("b",SearchQuery("",mode,none,10,0),Some(east))).code,"unavailable","the corpus of b holds a's session"))
+    assertEquals(ids(s.search.search("b",lexical(""),None)),List(own))
+    s.retarget("c","unresolvable")
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => assertEquals(intercept[DomainError](s.search.search("c",SearchQuery("",mode,none,10,0),Some(east))).code,"unavailable","c's own target, its corpus empty"))
+    assertEquals(s.search.search("c",lexical(""),None).total,0)
   }}
 
   test("the owner's indexing choice gates the corpus for every reader, not the reader's own choice; switched on again, the same publication is found") { withStore { s =>
@@ -394,7 +402,8 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     stored(s,"b",tagged(List("popular")),List(Nil))
     assertEquals(s.search.facets("b",none).tags,List(Facet("popular",2),Facet("B",1),Facet("Z",1),Facet("a",1),Facet("b",1),Facet("\ufffd",1),Facet("\ud800\udc00",1)))
     // The tag catalog of the same tags, one a page: by code point of the tag itself, not of its fold (`B` before `a`).
-    val catalog=Iterator.unfold(Option.empty[String])(after => s.search.tags("b",tagQuery("",after,1)).headOption.map(facet => facet.value -> Some(facet.value))).toList
+    // At most one page more than the catalog has tags: a cursor that is not exclusive repeats a tag and fails the comparison instead of paging for ever.
+    val catalog=Iterator.unfold(Option.empty[String])(after => s.search.tags("b",tagQuery("",after,1)).headOption.map(facet => facet.value -> Some(facet.value))).take(8).toList
     assertEquals(catalog,List("B","Z","a","b","popular","\ufffd","\ud800\udc00"))
   }}
 
