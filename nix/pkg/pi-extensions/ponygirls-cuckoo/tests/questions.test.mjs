@@ -284,11 +284,26 @@ test('an override whose question is gone is ignored, and dropped when its layer 
   assert.deepEqual(states(f.standing.read(f.ctx)), ['limit built-in on default', 'review-loop built-in off default', `${project.id} project off session`]);
   f.standing.switch(f.ctx, 'session', 'limit', false);
   assert.deepEqual(f.session(f.ctx).read().enabled, { [project.id]: false, limit: false });
-  // An untrusted project's questions are not visible: its ids count as gone when the session layer is saved.
+});
+
+test('a session\'s switch of an untrusted project\'s question is kept and holds again when the project is trusted', t => {
+  const trusted = { value: true }; const f = stores(t, trusted, catalog);
+  const project = f.standing.add(f.ctx, 'project', 'Project question?');
+  f.standing.switch(f.ctx, 'session', project.id, false); f.standing.switch(f.ctx, 'session', 'limit', false);
+  // The question exists and cannot be read: it is not asked, and saving the session layer does not take its switch for a stale one.
   trusted.value = false;
   assert.deepEqual(states(f.standing.read(f.ctx)), ['limit built-in off session', 'review-loop built-in off default']);
   f.standing.switch(f.ctx, 'session', 'limit', null);
-  assert.deepEqual(f.session(f.ctx).read().enabled, {});
+  f.standing.add(f.ctx, 'session', 'Added while untrusted?');
+  assert.deepEqual(f.session(f.ctx).read().enabled, { [project.id]: false });
+  assert.throws(() => f.standing.switch(f.ctx, 'session', project.id, true), /No standing question that the session scope can switch/, 'what cannot be read cannot be switched');
+  trusted.value = true;
+  assert.deepEqual(states(f.standing.read(f.ctx)).slice(2, 3), [`${project.id} project off session`]);
+  assert.equal(f.standing.read(f.ctx).effective.some(item => item.id === project.id), false, 'it is still not asked');
+  // With the project readable, a switch of a question that is gone is dropped at the next save, as in every layer.
+  f.standing.remove(f.ctx, 'project', project.id);
+  f.standing.switch(f.ctx, 'session', 'limit', false);
+  assert.deepEqual(f.session(f.ctx).read().enabled, { limit: false });
 });
 
 test('one id names one question: a duplicate across layers, or an id of a built-in question, is a fault that names both places', t => {
@@ -302,9 +317,30 @@ test('one id names one question: a duplicate across layers, or an id of a built-
   f.session(f.ctx).write({ questions: [{ id: 'limit', question: 'My own limit?' }], enabled: {} });
   f.global.write({ questions: [], enabled: {} });
   assert.throws(() => f.standing.read(f.ctx), error => error.message === 'Standing question id limit is used in both the built-in questions and this session; remove it from this session');
-  // The fault stops every change until it is corrected by hand.
+  // The fault stops every change but the removal that corrects it.
   assert.throws(() => f.standing.switch(f.ctx, 'global', 'limit', false), /used in both/);
   assert.throws(() => new StandingQuestions([catalog[0], catalog[0]], f.global, path => new FileQuestionStore(path), f.session, () => 'unused'), /Duplicate/);
+});
+
+test('a duplicate id is repaired by removing the question from one of the two layers; nothing else is saved while it lasts', t => {
+  const f = stores(t, { value: true }, catalog);
+  // The usual cause: the project file is a copy of the global one, both written before the switches existed.
+  const copied = '{"version":1,"questions":[{"id":"q-copied","question":"In both files?"},{"id":"q-also","question":"This one too?"}]}\n';
+  mkdirSync(join(f.global.path, '..'), { recursive: true }); mkdirSync(join(f.projectPath, '..'), { recursive: true });
+  writeFileSync(f.global.path, copied); writeFileSync(f.projectPath, copied);
+  assert.throws(() => f.standing.read(f.ctx), /Standing question id q-copied is used in both/);
+  for (const change of [() => f.standing.add(f.ctx, 'project', 'Another?'), () => f.standing.switch(f.ctx, 'session', 'limit', false),
+    () => f.standing.apply(f.ctx, 'project', [{ kind: 'edit', id: 'q-copied', question: 'Reworded?' }]), () => f.standing.apply(f.ctx, 'session', [{ kind: 'switch', id: 'limit', enabled: false }])]) {
+    assert.throws(change, /used in both/);
+  }
+  assert.equal(readFileSync(f.projectPath, 'utf8'), copied); assert.equal(f.manager.getEntries().length, 0);
+  // A copied file repeats every id: each removal is saved, and the read after it names the duplicate that is left.
+  assert.deepEqual(f.standing.remove(f.ctx, 'project', 'q-copied'), { id: 'q-copied', question: 'In both files?', scope: 'project' });
+  assert.throws(() => f.standing.read(f.ctx), /Standing question id q-also is used in both/);
+  assert.deepEqual(f.standing.remove(f.ctx, 'project', 'q-also'), { id: 'q-also', question: 'This one too?', scope: 'project' });
+  assert.deepEqual(JSON.parse(readFileSync(f.projectPath, 'utf8')), { version: 1, questions: [] });
+  assert.equal(readFileSync(f.global.path, 'utf8'), copied);
+  assert.deepEqual(states(f.standing.read(f.ctx)).slice(2), ['q-copied global on global', 'q-also global on global']);
 });
 
 test('changes of one save are applied in order onto the layer as it is stored, in one write', t => {

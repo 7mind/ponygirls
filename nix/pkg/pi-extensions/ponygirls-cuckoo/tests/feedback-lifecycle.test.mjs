@@ -527,6 +527,18 @@ test('the same question id in both stores is reported with the id and both files
   await f.command('questions');
   assert.equal(f.notifications.at(-1)[1], 'error');
   assert.ok(f.notifications.at(-1)[0].includes(`Standing question id ${question.id} is used in both memory:questions and ${path}`), f.notifications.at(-1)[0]);
+  // The remove command repairs it; every other change is refused while it lasts.
+  for (const refused of ['questions off limit', 'project questions add Another?', `questions off ${question.id}`]) {
+    await f.command(refused);
+    assert.equal(f.notifications.at(-1)[1], 'error', refused); assert.match(f.notifications.at(-1)[0], /is used in both/, refused);
+  }
+  await f.command(`project questions remove ${question.id}`);
+  assert.deepEqual(f.notifications.at(-1), [`Cuckoo: removed project standing question ${question.id}: Shared question?`, 'info']);
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { version: 1, questions: [] });
+  f.ctx.mode = 'rpc';
+  await f.command('questions');
+  assert.equal(f.notifications.at(-1)[1], 'info');
+  assert.match(f.notifications.at(-1)[0], new RegExp(`^Cuckoo standing questions: 1 of 1 asked at every checkpoint\n  ${question.id} \\(global, on · global\\): Shared question\\?\n`));
 });
 
 // Regression (review): an edit that could not be read made the panel refuse to open and the badge drop every report.

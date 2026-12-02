@@ -205,8 +205,8 @@ are ignored and changes nothing.
   short one (`q-…`). The model echoes it, so answers do not depend on question
   order or wording.
 - A switch whose question no longer exists is ignored and is dropped when its
-  layer is next saved. That includes the session's switches of an untrusted
-  project's questions.
+  layer is next saved. While the project is untrusted, a save of the session
+  layer keeps the session's switches of questions it cannot see.
 - A malformed file or session entry, or one ID in two layers (typically after
   copying the global file into a project, or naming a question like a built-in
   one), is a visible configuration fault that names both places: badge `!`, one
