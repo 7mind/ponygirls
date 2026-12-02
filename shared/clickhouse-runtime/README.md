@@ -21,6 +21,7 @@ engine.faulted: IO[Unit]                                           // ends once 
 view.head; view.stamp                                              // the snapshot: the head and the server's clock
 view.get(kind, key): Option[Row]; view.range(KeyRange(kind, prefix, beyond, limit, reverse)): Vector[Row]
 view.getAll(keys: Seq[(kind, key)], ranges: Seq[KeyRange]): Found(rows: Vector[Option[Row]], ranges: Vector[Vector[Row]])
+AnswerTooLarge(measured, most)                                     // getAll's refusal of rows too many for one answer
 view.staged(table, namespace, source, stage, from, limit): Vector[StagedRow]
 view.select(SnapshotQuery(text, tables: List[SnapshotTable(name, kind, prefix)], parameters))(decode: Record => A): Vector[A]
 SnapshotTable.under(name, kind, prefixes); SnapshotQuery(text, tables, parameters, within = Some(5.seconds))
@@ -167,12 +168,17 @@ parameters (`snapshot_…`) beside the adapter's.
 - A table of several prefixes (`SnapshotTable.under(name, kind, prefixes)`; the Chronicle design's M9) is one table:
   the rows of the kind under any of its prefixes, a key once, read in one pass with a term on the primary key for
   each prefix, where a table for each prefix is a read each. At most 128 prefixes.
-- A time bound of its own (`SnapshotQuery(…, within = Some(bound))`, whole milliseconds, an hour at the most): the
-  statement travels with that bound as its `max_execution_time` in place of every statement's 20 s, the server ends it
-  once it ran that long, and the read then fails `unit-too-long`, which ends the unit as a read after the snapshot's
-  deadline does (observed on 26.10.4.207: HTTP 408 with code 159, after 1.00 s and 0.50 s for bounds of 1 s and
-  0.5 s). It is the server's bound: the client waits for the answer as for any statement. A statement without a
-  bound of its own that the server ends at 20 s fails `store-unavailable`, as before.
+- A time bound of its own (`SnapshotQuery(…, within = Some(bound))`, whole milliseconds): the statement travels with
+  that bound as its `max_execution_time` in place of every statement's 20 s, the server ends it once it ran that
+  long, and the read then fails `unit-too-long`, which ends the unit as a read after the snapshot's deadline does
+  (observed on 26.10.4.207: HTTP 408 with code 159, after 1.00 s and 0.50 s for bounds of 1 s and 0.5 s). It is at
+  most the engine's bound for every statement (`StatementLimits.serverSeconds`, 20 s in production): it ends a
+  statement earlier and never lets one run longer. A larger one is refused with an `IllegalArgumentException` where
+  the unit runs the statement, before anything is sent, and the unit goes on. The client waits for the answer as for
+  any statement (25 s in production, above the engine's bound and not far): a statement that the server let run
+  longer would be given up by the client first, as `store-unavailable`, and would run on at the server; so the bound
+  is also no longer than that wait, in an engine whose client waits less than its server lets a statement run. A
+  statement without a bound of its own that the server ends at 20 s fails `store-unavailable`, as before.
 - Fails `unit-too-long` after the deadline and `store-unavailable` otherwise, with the server's exception code when the
   server refused the text (62 for a syntax error). Either ends the unit: it will not commit.
 - Is answered as it is written, as the engine's own statements are ("Settings it relies on"): no profile and no session
@@ -201,14 +207,28 @@ then four statements whatever it compares: the opening read, the reads, the bloc
   one, a body cut short, a row of another statement, a key that was not asked for, one key with two values, and rows
   that do not measure what `weight` says are no answer: the read fails `store-unavailable`, and the unit with it.
   No tuple leaves the statement, so no setting of how a tuple is written shapes the answer.
-- **Bounds** (`ReadLimits`). One call asks at most 1 024 keys and 128 ranges; its statement travels in at most
+- **Bounds** (`ReadLimits`). One call asks at most 256 keys and 64 ranges; its statement travels in at most
   262 144 bytes (its text, and the kinds, keys, prefixes and bounds as the request line holds them: the server's
   default `max_query_size`, a quarter of its default bound for a request line); and the rows its statement returns
   measure at most a sixth of the engine's answer bound (`EngineConfig.maxAnswerBytes`; the measure is a block's, 512
-  bytes a row and its text in UTF-8; a sixth, because JSON may write a byte as six: 10.6 MiB in production). Beyond a
-  bound the call is refused with an `IllegalArgumentException` that names it, the first three before anything is
-  sent; the fourth is told by the answer itself, whose row then holds the weight and no rows. A refusal is no failed
-  read: the unit goes on and reads in smaller calls.
+  bytes a row and its text in UTF-8; a sixth, because JSON may write a byte as six: 10.6 MiB in production). Beyond
+  one of the first three the call is refused with an `IllegalArgumentException` that names it, before anything is
+  sent: the caller asked too much. The fourth depends on what the store holds, which a caller cannot know beforehand,
+  so its refusal has a type of its own, `AnswerTooLarge(measured, most)`: it is told by the answer itself, whose row
+  then holds the weight and no rows, and an adapter that matches the type reads the same keys and ranges by `get` and
+  `range`, or in smaller calls. (The type is an `IllegalArgumentException` too, as the refusal was before it had one:
+  match it first.) Neither refusal is a failed read: the unit goes on.
+- **Why 256 keys and 64 ranges.** A request of ClickHouse's HTTP interface has 1 000 fields at the most
+  (`http_max_fields`, at its default; observed on 26.10.4.207: a statement of 1 000 fields is answered, one of 1 001
+  is refused with HTTP 500, "Too many form fields", before any of it is read, which the engine could only tell as
+  `store-unavailable`). A call's statement travels in the 37 fields of every such statement of the engine (its
+  settings and its query id), three of the snapshot and the bound, and its parameters: one for each kind among the
+  keys, one for each key, three for each range, four when it has a bound. The largest call, every key of a kind of
+  its own and every range beyond a key, is 808 fields, which leaves room for what the engine may come to send with
+  every statement; `EngineSuite` sends that call to the owned server and holds it equal to the same reads one by one.
+  The first form of the bound, 1 024 keys and 128 ranges, had not been sent to a server; sent, it is refused (1 449
+  fields). A larger read is several calls; more in one call needs keys that travel otherwise than as a parameter
+  each. An adapter's own statement meets the same limit with its parameters and its tables' prefixes.
 - **Fails** as `get` and `range` do: `unit-too-long` after the snapshot's deadline, `store-unavailable` otherwise.
 
 What it costs against the same reads one by one, through the engine, in reading units (a temporary suite of slice
@@ -312,11 +332,29 @@ three `CREATE TABLE` statements. The engine now sends every setting by which a s
 than without it (the rows above marked [E21]), and with them a user whose profile holds any of these settings at another
 value is answered as a user without one (the experiment's last phase; `ProfileSuite` does the same through sessions).
 
+The reads the engine got since are scanned the same way, as the engine sends them now, so 25 reads in all: several
+reads in one statement by keys, by ranges and by both, and a declared table of several prefixes (its rows, aggregates
+over it, and with a unit's own rows beside it). The scan is the follow-up of slice X2
+(`.local/storage-ports/evidence/engine-reads-and-scopes/followup/21x_new_reads_scan.py` and its output, on
+26.10.4.207): the six statements are the requests the engine itself built, replayed, and each of the 1692 settings
+that they do not send themselves, at 2930 values, was added to each of them, 17 565 statements. No setting changes
+what the engine reads of them but `filter`, which was known and which no request replaces, so nothing was added to
+what the engine sends. With `filter = 0` the three statements of several reads answer no row, which is no answer
+for them (the read fails `store-unavailable`), and the table of several prefixes has no rows, as every declared
+table has none under it. Eight settings spell the answers otherwise (below).
+
 Examined and not sent:
 
 - `output_format_json_quote_64bit_integers`, and `compatibility` at ten versions, which moves it: integers travel as
   strings, and the engine reads both spellings. Nothing else of the reads and the writes changed under `compatibility`
   (at `20.8` the server failed one read).
+- `max_block_size`, `group_by_two_level_threshold`, `group_by_two_level_threshold_bytes`,
+  `force_aggregation_in_order` and `serialize_string_in_memory_with_zero_byte`: the rows of the keys of several reads
+  in one statement come back in another order. The order is no part of that answer: the engine takes the rows of the
+  keys by kind and key, and orders the rows of a range itself. `output_format_json_escape_forward_slashes`: a `/` of a
+  text travels with or without a backslash, which is one text. `ProfileSuite` reads several keys of several kinds
+  under each of the six, and under 64-bit integers in quotes, in a session: each answered that statement with
+  another body here, and the engine read the same rows.
 - `output_format_json_named_tuples_as_objects`, `date_time_output_format`, `date_time_input_format`,
   `session_timezone`, `extremes`, `join_use_nulls`, `prefer_column_name_to_alias`, `input_format_allow_errors_num`,
   `apply_deleted_mask`: no answer and no stored row changed. Of every other scanned setting the same holds, or the
@@ -405,8 +443,9 @@ Facts about ClickHouse 26.10.4.207 that the code depends on and the design does 
   the request for that, which no cache, health page or misdirected answer does. A profile's `filter` that is false of
   some rows and names no column: one that names a column fails the opening read of every unit, which has only `head`
   and `stamp`, and one that is false of that read's row leaves it without a row (`store-unavailable` either way,
-  [E21]). And the server's own configuration beyond settings (see "What a profile or a session of the server can
-  change").
+  [E21]); several reads in one statement are one row as well, and fail without it, where a key read, a range read and
+  a declared table read no rows. And the server's own configuration beyond settings (see "What a profile or a session
+  of the server can change").
 - A unit's byte bound is the engine's own measure of its block (512 bytes per row version plus its text in UTF-8), an
   upper bound of what the server reports as written for the same block. Which measure the server applies at 256 MiB
   was not examined.
@@ -477,9 +516,11 @@ commit, reads with and without rows and a refused unit under the two settings of
 leaves to the profile (progress headers, `http_wait_end_of_query`): each answer is read as the server's.
 `run_query_in_background` is not among them (no session can set it; experiment 21 sets it in a user's profile).
 `RandomisedSuite` is experiment 11 of the design: two writers that share only the table, a reader, five kills; bounded
-by counts of committed units and of kills. In one unit of three a writer first makes a transfer inside a scope that is
-dropped, and half of the transfers are made inside a scope that is kept: the audit finds no row and no delete of a
-dropped scope in the log.
+by counts of committed units and of kills. That case is the protocol's own and has nothing of the later extensions in
+it. A second kill case is the same run with them in its generator: in one unit of three a writer first makes a
+transfer inside a scope that is dropped, half of the transfers are made inside a scope that is kept, and the writers
+and the reader read their accounts by several reads in one statement beside the same reads one by one; its audit is
+the first case's and finds besides no row and no delete of a dropped scope in the log.
 
 Several reads in one statement: `UnitMachineSuite` holds the statement's text and parameters, what a unit's own writes
 change of them, every way an answer can fail to be the one row, and the bounds; `EngineSuite` holds the reads equal to
@@ -487,9 +528,9 @@ the same reads one by one, with and without a unit's own writes, the snapshot an
 with text that JSON writes six times as long; `FaultSuite` forges the answer through the proxy (an empty 200, a 200
 without the query id, a body cut short, rows of another statement); `ProfileSuite` reads so under each setting the
 engine pins and each it leaves to the profile; `RandomisedSuite` makes the reads of its writers and its reader both
-ways under the kills, and has a second case without kills: 40 units of puts and deletes over keys whose bytes, code
-units and prefixes order differently, some inside scopes kept or dropped, with random keys and ranges read both ways
-before, inside and after each unit's writes and by a reader at each head, and the log held equal to a model.
+ways in its second kill case, and has a third case without kills: 40 units of puts and deletes over keys whose bytes,
+code units and prefixes order differently, some inside scopes kept or dropped, with random keys and ranges read both
+ways before, inside and after each unit's writes and by a reader at each head, and the log held equal to a model.
 
 A scope inside a unit: `UnitMachineSuite` holds the statements of a unit with a dropped scope equal, byte for byte, to
 those of the same unit without it, and the order of a kept scope's rows; `EngineSuite` the rows the log holds

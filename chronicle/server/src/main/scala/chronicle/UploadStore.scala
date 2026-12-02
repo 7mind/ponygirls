@@ -23,9 +23,11 @@ import java.util.UUID
   *
   * '''Owners.''' Every operation is its owner's: one for an owner that is not enabled is refused `unauthorized`; an
   * attempt of another owner, one the store does not keep and one it has forgotten are the same answer, `not-found`.
-  * An `open` that starts an attempt, and a `commit`, are admitted as an `ingest` of their owner is
-  * ([[SessionArchive.ingest]]): refused `unavailable` while the owner's target profile is one that the store cannot
-  * queue a job for.
+  * An `open` that starts an attempt, and a `commit`, are admitted by their owner's target profile, as an `ingest` of
+  * the owner is ([[SessionArchive.ingest]]): the target must be a registered profile (`unavailable` otherwise), and,
+  * while the owner's indexing is on, one that this deployment executes (`unavailable` otherwise). An owner whose
+  * indexing is off is admitted under a registered target that the deployment does not execute: the revision is
+  * stored and its job queued under that retained target.
   *
   * '''One live attempt of a source, a bounded number of an owner.''' A source has at most one live attempt, and an
   * owner at most `UploadPolicy.liveAttemptsPerOwner` of them, at every moment: an `open` that would start a second
@@ -107,24 +109,30 @@ import java.util.UUID
   * stores a revision records it Expired.
   *
   * '''Purge.''' From the moment a purge of a source has taken effect, no attempt of that source is started and no
-  * part or commit of one takes effect: an `open` that would start an attempt, and a part or the commit of an attempt
-  * that is not Committed, are refused `gone`. The attempt that is Open when the purge takes effect ends in the
-  * purge's unit, Aborted with the failure Uploads.purged, and answers that state; a part or a commit of it that is in
-  * flight takes effect before the purge, or is refused. What an upload committed before the purge is purged with the
-  * source, and its attempt answers as before: its receipt to a `commit`, its Committed state to `status` and to an
-  * `open` of its intent. An attempt that an `open` started beside the purge, neither unit finding the other's work,
-  * may be left Open: its parts and its commit are refused `gone` all the same, and it ends with its lease.
+  * part or commit of one takes effect. An `open` that would start an attempt is refused `gone`. The attempt that is
+  * Open when the purge takes effect ends in the purge's unit, Aborted with the failure Uploads.purged, and answers
+  * that state; a part or a commit of it that is in flight takes effect before the purge, or is refused. What a part
+  * and a commit are refused with follows the attempt's phase first, as before the purge (''Ended attempts''): `gone`
+  * for the attempt that the purge ended, `conflict` for one that its client had aborted or whose commit had failed,
+  * `upload-expired` for an Expired one. What an upload committed before the purge is purged with the source, and its
+  * attempt answers as before: its receipt to a `commit`, its Committed state to `status` and to an `open` of its
+  * intent. An attempt that an `open` started beside the purge, neither unit finding the other's work, may be left
+  * Open (PostgreSQL, where an `open` and a purge exclude nothing of each other; a store that orders every two units
+  * has no such attempt). A part of it is refused `gone`. Its commit compares what it holds with the declaration
+  * first, as every commit does: it is refused `content-mismatch` and recorded Failed, unless the attempt holds the
+  * whole declared content, when it is refused `gone` and the attempt stays Open, to end with its lease.
   *
   * '''The epochs.''' No operation of this port advances the security or the indexing epoch ([[AccessEpochs]]): a
   * commit is new content, as an ingest is, and neither the end of an attempt nor the removal of what it received is
   * a change that the epochs count.
   *
-  * '''What is kept.''' What an ended attempt received and no revision holds is removed by the store's maintenance
-  * ([[StorageMaintenance.sweepUploads]]), or before that by a later writer of the source that needs its place (an
-  * `ingest`, a new attempt); nothing reads it meanwhile. A Committed attempt is kept, as its receipt is. An attempt
-  * that ended otherwise is forgotten, with the binding of its intent when it was the intent's last, once it is older
-  * than Uploads.retention and what it received is removed: `not-found` from then on, also for an operation that was
-  * under way when it was forgotten.
+  * '''What is kept.''' What an ended attempt received and no revision holds is removed by the store's maintenance at
+  * the latest ([[StorageMaintenance.sweepUploads]]). A store may remove it earlier (PostgreSQL does when a later
+  * writer of the source needs its place: an `ingest`, a new attempt that appends to the same head); nothing reads it
+  * meanwhile, and nothing that this port answers tells when it went. A Committed attempt is kept, as its receipt is.
+  * An attempt that ended otherwise is forgotten, with the binding of its intent when it was the intent's last, once
+  * it is older than Uploads.retention and what it received is removed: `not-found` from then on, also for an
+  * operation that was under way when it was forgotten.
   *
   * A failure of the store itself is a [[StorageFailure]]: the unit took effect whole or not at all. */
 trait UploadStore {

@@ -16,7 +16,6 @@ import scala.concurrent.duration.*
 abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite {
   import UploadFixtures.*
   import ArchiveStateFixtures.{claim,pass,reads}
-  override val munitTimeout=2.minutes
   private val mebibyte=1024*1024
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private def stored(content: Content): List[Message] = content.messages.map(m => m.copy(text=SnapshotProjection.text(m.text)))
@@ -125,7 +124,8 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     send(uploads,"a",renewed.uploadId,part(0,pi("a2","u2","assistant","late answer",4)))
     assertEquals(uploads.commit("a",renewed.uploadId).revision,2)
     assertEquals(archive.messages("a",receipt.sessionId,0,100,None).messages.map(_.id),List("u1","a1","u2","a2"))
-    // The two attempts of the intent, as the store keeps them: the second took the first one's place after the head.
+    // The two attempts of the intent, as the store keeps them once a pass has run: nothing is left of what either received.
+    pass(s)
     assertEquals(List(expiring,renewed.uploadId).map(s.uploadRecord),List(Some(UploadRecord(1,UploadPhase.Expired,true)),Some(UploadRecord(2,UploadPhase.Committed,true))))
   }}
 
@@ -354,7 +354,7 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(code(archive.ingest("a",request(identity,1,whole))),"upload-busy")
     uploads.abort("a",first)
     val second=uploads.open("a",declaration(identity,1,whole,Some(head))).uploadId
-    assertEquals(s.uploadRecord(first),Some(UploadRecord(1,UploadPhase.Aborted,true)),"the attempt that took its place removed what the aborted one received")
+    assertEquals(s.uploadRecord(first).map(_.phase),Some(UploadPhase.Aborted))
     send(uploads,"a",second,part(0,answer))
     // The lease ends: the attempt holds its source no longer, though nothing has recorded it Expired.
     s.advance(lease)
@@ -363,8 +363,7 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(code(archive.ingest("a",request(identity,2,whole))),"conflict","an ingest refused for its revision")
     assertEquals(s.uploadRecord(second).map(_.phase),Some(UploadPhase.Open),"a refused unit records nothing")
     assertEquals(archive.ingest("a",request(identity,1,whole)).revision,2)
-    assertEquals(s.uploadRecord(second),Some(UploadRecord(1,UploadPhase.Expired,true)),"the ingest that stored a revision recorded it, and removed what it had received after the head")
-    assertEquals(s.stagedMessages(second),0)
+    assertEquals(s.uploadRecord(second).map(_.phase),Some(UploadPhase.Expired),"the ingest that stored a revision recorded it")
     assertEquals(code(send(uploads,"a",second,part(1,more))),"upload-expired")
     // An open that starts an attempt records the one whose lease ended.
     val third=uploads.open("a",declaration(identity,2,whole++more,Some(whole))).uploadId
@@ -373,6 +372,10 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals((s.uploadRecord(third).map(_.phase),s.uploadRecord(fourth).map(_.phase)),(Some(UploadPhase.Expired),Some(UploadPhase.Open)))
     send(uploads,"a",fourth,part(0,more))
     assertEquals(uploads.commit("a",fourth).revision,3)
+    // What the ended attempts received is gone after a pass at the latest (a store may have removed it when the next
+    // writer came: PostgreSQL's tail takeover, which UploadBoundaryTest holds).
+    pass(s)
+    assertEquals(List(first,second,third).map(id => (s.uploadRecord(id).map(_.cleaned),s.stagedMessages(id))),List.fill(3)((Some(true),0)))
   }}
 
   test("an owner has at most the policy's number of live attempts: one more is upload-busy until one ends or its lease ends") { store { s =>
@@ -550,7 +553,7 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(archive.statuses("a",0,100).jobs.count(_.id==receipt.jobId),1)
   }}
 
-  test("an ingest beside an attempt: refused while the attempt is live; after it ended the ingest removes what the attempt received after the head; an ingest that arrives during a commit is judged against the commit's head") { store { s =>
+  test("an ingest beside an attempt: refused while the attempt is live; once it ended the ingest stores its revision where the attempt had received its part; an ingest that arrives during a commit is judged against the commit's head") { store { s =>
     val uploads=s.uploads(s.config,UploadPolicy.production); val archive=s.archive
     val (identity,receipt)=ingested(s)
     val id=receipt.sessionId
@@ -559,9 +562,7 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     val appending=request(identity,1,head++answer)
     assertEquals(code(archive.ingest("a",appending)),"upload-busy")
     uploads.abort("a",abandoned)
-    assertEquals((s.stagedMessages(abandoned),s.uploadRecord(abandoned).map(_.cleaned)),(1,Some(false)))
     assertEquals(archive.ingest("a",appending).revision,2)
-    assertEquals((s.stagedMessages(abandoned),s.uploadRecord(abandoned).map(_.cleaned)),(0,Some(true)),"removed by the ingest, before any pass")
     assertEquals((messages(s,id,2).map(_.text),raw(s,id,2)),(List("question","answer"),(head++answer).raw))
     // A commit in flight and an ingest that expects the commit's revision: it waits, and stores the next one.
     val upload=uploads.open("a",declaration(identity,2,head++answer++more,Some(head++answer))).uploadId
@@ -577,14 +578,21 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals((arrived.get._1.outcome,arrived.get._2.outcome),("conflict",4),"each ingest decided on the head the commit left")
     assertEquals((messages(s,id,3).map(_.id),messages(s,id,4).map(_.id)),(List("u1","a1","u2"),List("u1","a1","u2","a2")))
     assertEquals(archive.session("a",id).revision,4)
+    pass(s)
+    assertEquals((s.stagedMessages(abandoned),s.uploadRecord(abandoned).map(_.cleaned)),(0,Some(true)),"after a pass at the latest nothing is left of what the aborted attempt received")
   }}
 
   test("a purge of the source ends its live attempt Aborted with the failure purged: every part, the commit and an open on the source are gone from then on") { store { s =>
     val uploads=s.uploads(s.config,UploadPolicy.production); val archive=s.archive
     val (identity,receipt)=ingested(s)
+    // An attempt that its client aborted before the purge: it answers by its phase afterwards too.
+    val earlier=uploads.open("a",declaration(identity,1,head++answer,Some(head))).uploadId
+    send(uploads,"a",earlier,part(0,answer))
+    uploads.abort("a",earlier)
     val upload=uploads.open("a",declaration(identity,1,head++answer++more,Some(head))).uploadId
     send(uploads,"a",upload,part(0,answer))
     s.purge(receipt.sessionId)
+    assertEquals(List(code(send(uploads,"a",earlier,part(1,more))),code(uploads.commit("a",earlier)),uploads.status("a",earlier).failure.toString),List("conflict","conflict","None"),"an attempt that ended before the purge")
     assertEquals(s.uploadRecord(upload).map(_.phase),Some(UploadPhase.Aborted),"in the purge's own unit")
     val aborted=uploads.status("a",upload)
     assertEquals((aborted.phase,aborted.failure,aborted.receivedParts),(UploadPhase.Aborted,Some(Uploads.purged),1))
@@ -662,7 +670,12 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(uploads.commit("a",id).revision,1)
   }}
 
-  test("an open that starts an attempt and a commit are admitted as an ingest of their owner is: unavailable while the owner's target is no profile the store can index for, and the attempt stays Open") { store { s =>
+  // The target here is no registered profile, which is refused whatever the owner's indexing. The other half of the rule
+  // (a registered profile that the deployment does not execute is refused only while the owner's indexing is on; a parked
+  // owner's open and commit are admitted and its job queued under the retained target) is held on PostgreSQL alone, by
+  // OwnerIndexingJobsTest ("a parked owner archives new snapshots and uploads despite an unexecutable retained target"),
+  // until the in-memory archive can represent a registered profile that is not executed.
+  test("an open that starts an attempt and a commit are admitted as an ingest of their owner is: unavailable while the owner's target is no registered profile, and the attempt stays Open") { store { s =>
     val uploads=s.uploads(s.config,UploadPolicy.production); val archive=s.archive
     val (identity,_)=ingested(s)
     val id=uploads.open("a",declaration(identity,1,head++answer,Some(head))).uploadId

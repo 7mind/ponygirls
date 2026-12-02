@@ -487,8 +487,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         val h=sources.getOrElseUpdate((owner,k),Head(UUID.randomUUID(),owner,r,0,None))
         Check(!removed(h.id),"gone","source purged")
         Check(h.revision==r.expectedRevision,"conflict","revision mismatch")
-        // What an ended upload attempt left after the head goes before the revision is written.
-        memoryUploads.ingesting(owner,k,publications.epochOf(h.id,h.revision))
+        // An upload attempt of the source whose lease has ended is recorded Expired by the ingest that stores a revision.
+        memoryUploads.ingesting(owner,k)
         switchHead(owner,k,h,SnapshotProjection(r),r.requestId,digest)(publications.ingested(h.id,h.revision,revisions.get((h.id,h.revision-1)),h.request))
     }
   }

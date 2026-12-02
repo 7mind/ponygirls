@@ -183,6 +183,10 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
   private val common = List("database" -> database, "wait_end_of_query" -> "1", "max_execution_time" -> limits.serverSeconds.toString, "async_insert" -> "0") ++
     ClickHouseClient.OverflowModes.map(_ -> "throw") ++ ClickHouseClient.AsWritten
 
+  /** The most a statement's own bound may be: how long the server lets every statement of this client run
+    * (`max_execution_time`), and no longer than the client waits for an answer. */
+  private[clickhouse] def bound: FiniteDuration = limits.serverSeconds.seconds.min(limits.deadline)
+
   /** A statement that returns no rows (an `INSERT`, a `CREATE`): [[Answer.Done]] only for a 200 with an empty body. */
   def command(statement: Statement): Answer[Nothing] = command(statement, limits.deadline)
   /** `within` replaces the client's deadline for this statement. */
