@@ -683,7 +683,7 @@ Wall time of the contract suites on ClickHouse (the forked test JVM's own figure
 
 | Suite | Cases | Host's load 47 to 73 | Host's load 16 to 24 |
 |---|---|---|---|
-| `RetrievalContractTest` | 26 | 71.7 s | 70.2 s |
+| `RetrievalContractTest` | 29 | 71.7 s | 70.2 s |
 | of it "caller-owned page limits above 100 …": 805 units that write (201 projections; a claim, an acceptance and a publication for each; one claim that finds nothing) and 12 that read | 1 | | 46.8 s |
 | `AuthorizedCandidateTest` | 3 | 49.5 s | 50.6 s |
 | of it "ACL and typed filters precede each candidate-window leg": 6 units, about 2 200 statements, 480 of them synced staged `INSERT`s (240 sources projected in one unit, claimed, accepted and published in another) | 1 | | 29.8 s |
@@ -695,7 +695,8 @@ Wall time of the contract suites on ClickHouse (the forked test JVM's own figure
 | `ProjectedAgainTest` | 8 | | 7.1 s |
 
 The cases are counted as the suites are today; the times are of the runs named, when `RetrievalContractTest` had 22
-cases and `PurgeTest` 3. The same suites take 0.1 to 9 s on the in-memory index and 1 to 14 s on PostgreSQL (the worker's cases wait for real
+cases and `PurgeTest` 3. The three cases of the bound of a source id, added since, took 6.8 s, 4.4 s and 2.2 s in a run
+of the suite of 104.8 s (the host's load 31 to 38). The same suites take 0.1 to 9 s on the in-memory index and 1 to 14 s on PostgreSQL (the worker's cases wait for real
 leases on every store).
 
 ## What is not built
