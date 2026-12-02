@@ -447,8 +447,8 @@ and Blabber use (`ponygirls_account_users`, `ponygirls_account_sessions`, `ponyg
     as before: that release needs `tokens.not_carriable`, and its refusal of a start names this run's `mode=list`.
   - After both moves the run is refused (`refused-missing-objects`): nothing is left to count.
   - `tokens.not_carriable` is to be 0: the release that moves the tokens refuses its start while a token row cannot be
-    carried (a name, scopes, a creation time or a hash that the shared tables do not take; no row that the server wrote
-    is one). `-v mode=list` prints, beside the same counts, one line `CSC.list.token|<id>` for each such row, and
+    carried (a name, scopes, a creation time or a hash that the shared tables do not take, or the text `OperateJobs`
+    among its scopes, which only a hand-written row has; no row that the server wrote is one). `-v mode=list` prints, beside the same counts, one line `CSC.list.token|<id>` for each such row, and
     nothing else of it. The remedy is to remove the listed rows by id with the server stopped (`DELETE FROM ch_tokens
     WHERE id='<id>'`): those tokens stop working, and the receipts of job operations that name one keep its id.
   - `sessions.not_carried` counts the sessions that end with the move: those past their end and those of disabled
