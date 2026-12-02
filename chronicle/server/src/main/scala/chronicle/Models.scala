@@ -615,7 +615,10 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
           IO(alert.foreach { status =>
             val failureStage=stage.fold("none")(_.toString)
             logger.warn(s"model provider configuration alert jobId=${claim.jobId} stage=$failureStage code=$code httpStatus=$status: recorded as before, not held")
-          }) *> IO(logger.warn(s"job failed jobId=${claim.jobId} code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin reason=$reason httpStatus=$httpStatus")) *> unit(claim,"fail") {
+          }) *> IO(Worker.storageCode(error) match {
+            case None => logger.warn(s"job failed jobId=${claim.jobId} code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin reason=$reason httpStatus=$httpStatus")
+            case Some(storageCode) => logger.warn(s"job failed jobId=${claim.jobId} code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin reason=$reason httpStatus=$httpStatus storageCode=$storageCode")
+          }) *> unit(claim,"fail") {
             stage match { case Some(value) => archive.fail(claim,code,value); case None => archive.fail(claim,code) }
           }.handleErrorWith {
             case fatal: DomainError if Worker.fatal(fatal) => IO.raiseError(fatal)
@@ -636,10 +639,14 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     val sqlState=StorageFailure.state(error).getOrElse("none")
     val errorClass=StorageFailure.reported(error).getClass.getSimpleName; val failureStage=stage.fold("none")(_.toString); val code=Jobs.transientCode
     fencedRecord(claim,"holdTransient",lease,error)(deadline => archive.holdTransient(claim,stage,deadline)).flatMap {
-      case TransientOutcome.Held(consecutive,nextAttemptAt) =>
-        IO(logger.warn(s"job held jobId=${claim.jobId} code=$code sqlState=$sqlState class=$errorClass stage=$failureStage consecutive=$consecutive nextAttemptAt=$nextAttemptAt"))
-      case TransientOutcome.Exhausted(consecutive) =>
-        IO(logger.warn(s"job failed jobId=${claim.jobId} code=$code sqlState=$sqlState class=$errorClass stage=$failureStage consecutive=$consecutive nextAttemptAt=none"))
+      case TransientOutcome.Held(consecutive,nextAttemptAt) => IO(Worker.storageCode(error) match {
+        case None => logger.warn(s"job held jobId=${claim.jobId} code=$code sqlState=$sqlState class=$errorClass stage=$failureStage consecutive=$consecutive nextAttemptAt=$nextAttemptAt")
+        case Some(storageCode) => logger.warn(s"job held jobId=${claim.jobId} code=$code sqlState=$sqlState class=$errorClass stage=$failureStage consecutive=$consecutive nextAttemptAt=$nextAttemptAt storageCode=$storageCode")
+      })
+      case TransientOutcome.Exhausted(consecutive) => IO(Worker.storageCode(error) match {
+        case None => logger.warn(s"job failed jobId=${claim.jobId} code=$code sqlState=$sqlState class=$errorClass stage=$failureStage consecutive=$consecutive nextAttemptAt=none")
+        case Some(storageCode) => logger.warn(s"job failed jobId=${claim.jobId} code=$code sqlState=$sqlState class=$errorClass stage=$failureStage consecutive=$consecutive nextAttemptAt=none storageCode=$storageCode")
+      })
       case TransientOutcome.Ended =>
         IO(logger.info(s"job not held jobId=${claim.jobId} code=$code sqlState=$sqlState class=$errorClass stage=$failureStage: the claim ended"))
     }.handleErrorWith {
@@ -692,11 +699,17 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   /** The job keeps its lease: it is claimed again once the lease expires, or ends lease-exhausted. */
   private def failureNotRecorded(claim: Claim,failureCode: String,error: Throwable): IO[Unit] = {
     val code=this.failureCode(error); val exceptionClass=Worker.exceptionClass(error); val origin=failureOrigin(error); val sqlState=Worker.sqlState(error)
-    IO(logger.warn(s"job failure not recorded jobId=${claim.jobId} failureCode=$failureCode code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin"))
+    IO(Worker.storageCode(error) match {
+      case None => logger.warn(s"job failure not recorded jobId=${claim.jobId} failureCode=$failureCode code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin")
+      case Some(storageCode) => logger.warn(s"job failure not recorded jobId=${claim.jobId} failureCode=$failureCode code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin storageCode=$storageCode")
+    })
   }
   private def claimFailed(error: Throwable): IO[Worker.Iteration] = {
     val code=failureCode(error); val exceptionClass=Worker.exceptionClass(error); val origin=failureOrigin(error); val sqlState=Worker.sqlState(error)
-    IO(logger.warn(s"job claim failed code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin")).as(Worker.Iteration.ClaimFailed)
+    IO(Worker.storageCode(error) match {
+      case None => logger.warn(s"job claim failed code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin")
+      case Some(storageCode) => logger.warn(s"job claim failed code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin storageCode=$storageCode")
+    }).as(Worker.Iteration.ClaimFailed)
   }
   /** A claim, with this process's time from before it (an attempt's lease is tracked from there). A claim that the
     * store refused because another writer committed first took no job and charged none: it is made again at once, a
@@ -902,6 +915,20 @@ object Worker {
   private[chronicle] val repeatedClasses: Set[StorageFailureClass] = Set(StorageFailureClass.ConflictWithWriter)
   /** The code a repeat's line names: the class's in the stores' common vocabulary. */
   private val refusedCode: String = ponygirls.storage.StorageFailureClass.ConflictWithWriter.code
+  /** What a line of a failure (`job failed`, `job held`, `job failure not recorded`, `job claim failed`) names in a last
+    * field, `storageCode`, beside what it named before: the code of the failure's class in the stores' common
+    * vocabulary (StorageFailure.code; what a repeat's line and a start's line name `code`, a name these lines have for
+    * the job's failure). A failure has one when it is of the stores' common type, whose class no other field of the
+    * line names, and when an adapter classified it with a class that only a second store raises
+    * (StorageFailureClass.beyondPostgres); a start's line names the code of both (Main). None for every other error:
+    * one that is no storage failure, and a failure an adapter classified with any other class, which the line names
+    * by what the adapter reported and by its state. Every failure PostgreSQL raises is of that kind
+    * (PostgresFailures.failure), and its lines are logged by the statements that logged them before. */
+  private[chronicle] def storageCode(error: Throwable): Option[String] = error match {
+    case _: ponygirls.storage.StorageFailure => StorageFailure.code(error)
+    case failure: StorageFailure if StorageFailureClass.beyondPostgres(failure.failureClass) => StorageFailure.code(failure)
+    case _ => None
+  }
   private def transient(error: Throwable): Boolean = StorageFailure.classOf(error).exists(failureClass => transientClasses(failureClass) || repeatedClasses(failureClass))
   private def recordRetried(error: Throwable): Boolean = StorageFailure.classOf(error).exists(failureClass => recordRetriedClasses(failureClass) || repeatedClasses(failureClass))
 }
