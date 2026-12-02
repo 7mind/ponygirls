@@ -15,8 +15,64 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-02 11:55 UTC, host clock)
+## State and how to resume (2026-12-02 12:35 UTC, host clock)
 
+- **Update 2026-12-02 12:35 UTC (read this first; the bullets below are older).** `main` is `b9c93f0f`:
+  the fourth landing (`455be7d1`) plus commits of other sessions. **Nothing of this work has landed since
+  06:02 UTC**: the fifth attempt passed every step on `25bbf6e7` and could not fast-forward because `main`
+  had moved during its run. The integration branch `agent/storage-ports-2` (head `e5a999ef` before this
+  document's commit, `main` merged in) holds, reviewed and merged and not on `main`: C1 with C1-2, X2c, B2
+  with B2-merge, R1, A0, S2-PC1, L1 with L1-2, H7-2, and the README notice of the provider's isolation
+  defect. **The sixth landing attempt:** the VM and browser checks are being pre-built on `e5a999ef` (a
+  background task; worktree `.worktrees/wt-ponygirls-landing-e5a999ef`; output
+  `.local/storage-ports/landing-e5a999ef-1-prebuild/`; it waits for a 1-minute load below 32, which the
+  host has not had for an hour). Then: merge `main` if it moved; run
+  `.local/storage-ports/land-storage-ports-2.sh WORKTREE HEAD OUTDIR`; if it ends "NOT LANDED: main moved",
+  merge `main` and run it again at once (the Nix checks are reused where their inputs did not change).
+  **Running, with agent and task-run ids** (worktrees `.worktrees/wt-ponygirls-<slug>`, evidence
+  `.local/storage-ports/evidence/<slug>/`; last `wait_agent` cursor 65579):
+  - X1a-E-2, slug `engine-collection` (**collection and X6 brought into one tree**, with the advisories of
+    both reviews; a gate of both families): `56355dab-b873-493d-9213-1643dd7d0897` /
+    `4fd547d3-9283-4de9-8e20-55d6e724190b`;
+  - X6, `engine-protocol-hardening` (candidate `41627557`: one approval; the second family's review is
+    retried; **the author's context is spent: whatever that review asks goes to X1a-E-2's author**):
+    `4338f4fb-a892-4502-8570-9f8129a0e867` / `a80710c0-7fda-4e81-98de-164485b1185a`;
+  - X5, `engine-power-loss`: `93baa38d-4b84-4597-866d-70c3e783a34a` / `e15acee5-ede3-4c21-b09b-a5105a37f150`;
+  - S2-M2-3, `haystack-migrate-store-modules` (the checks' fixed sleeps; merged when it passes):
+    `7f3b996d-bab7-49d7-a50f-0513ce437e82` / `0fd8e40a-e96b-4123-9d11-af7718d99a90`;
+  - S2-M3, `haystack-retire-source` (Q316): `74d5f343-40aa-4e93-aa8e-ff9dc58022a8` /
+    `2aaabd8a-a588-4ddc-b55d-4366fa4e7fd5`;
+  - S2-PB3-3, `blabber-ports-second-store-3` (merged when it passes): `2a4693f4-93ef-47f2-9aec-83bfcb703106`
+    / `23602cf0-f22e-4212-921b-444935bedb03`;
+  - A1, `chronicle-clickhouse-ingest`: `b6e5f426-4519-42a8-a3a5-550bb10506c6` /
+    `a3c14742-413e-4566-a055-e8adc2f7d73f`;
+  - H8, `chronicle-a3-parallel-sample` (Q310; evidence `chronicle-activity-differential-order`):
+    `b4369893-e411-43da-a5e8-8b37990733e6` / `52e3cdbd-ee95-4276-ac32-c5ac7057eeae`;
+  - G4-2, `account-switch-and-gate` (Q299): `3ff35816-4c1e-4d44-9b64-ee564cf571d7` /
+    `b23faed8-a9ca-4cb1-bc44-210585e2ba5a`;
+  - R2, `retrieval-due-jobs` (Q295): `af6b939e-6fab-4dad-ac48-b02285c9767f` /
+    `f4fea70c-57a7-4ba1-8d27-49230bb3dbbc`;
+  - S2-ML, `manure-lease-kinds` (Q300): `e779d201-92ff-41f0-9286-dbecb8a4b557` /
+    `c600397c-d7d9-41e3-81b6-a9b01ee30b5f`;
+  - M-C1, `manure-cleaner-lookup` (Q306): `b9d3e3f1-b2ed-439d-93a5-f390234e730a` /
+    `10a5ffa5-36df-44b7-adbf-7a613dc4ddbe`.
+  **To start as agents free up** (the session runs eight at once, reviewers included; briefs kept in
+  `.local/storage-ports/briefs/`): R3 (Q307: source ids and query prefixes bounded at 8,192 bytes in
+  `RetrievalChecks`); S2-PC1-2 (cases for the worker's seven unexercised call sites; the class in its four
+  failure lines); L2 after G4-2; **X7** (Q317: the server checks the head at a commit;
+  `x7-server-checks-the-head.md`) after X1a-E-2, then **X8** (every read checks the floor; the fault on an
+  observed clock step back; `x8-reads-check-the-floor.md`), then X3 (group commit, with the bound on a
+  commit in doubt put to the owner there); P1 (Q309: a ClickHouse server for each service;
+  `p1-clickhouse-server-per-service.md`) after X1a-E-2 and S2-M2-3; A2 after A1; S2-B1 after S2-PB3-3; G3+
+  with Q304's change, then S2-PM, for Manure once the account library is free; X1b after P1; the cut-over
+  check's step for the retired source after S2-M3 and S2-M2-3. **No owner decision is pending.** Still to
+  be asked, each when its slice has the facts: the bound on a commit in doubt (with X3); whether the
+  isolation defect is reported to ClickHouse's security contact; whether Q308's collector user is meant
+  beside Q309 (the integrator follows Q309 and builds none); `unit-too-long` as 500 or 503 on Chronicle's
+  routes (with A7); the account export's catalog read (with C2a); a canonical token id at revocation (with
+  C2b); Blabber's Q-B2, Q-B6, Q-B8, Q-B9; Chronicle's Q-C6 to Q-C8. **Known until H8 is merged:** a run
+  that fails only in `ActivitySnapshotDifferentialTest` with two rows of `classes` swapped (Q310) is
+  recorded and not re-run; the sampling defect of `TransientPublicationTest` is corrected (H7, H7-2).
 - **Update 2026-12-02 11:55 UTC (read this first; the bullets below are older and their lists of running
   slices still hold except as said here).** `main` is `569f82e2` (the fourth landing plus two commits of
   another session). **The fifth landing did not land**: `main` moved during its run; its verification of
@@ -2465,6 +2521,107 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   `service-auth-clickhouse-jvm` 13 / 200; `retrieval-clickhouse-jvm` 15 / 103. Nothing was landed. **The
   sixth attempt is of the integration head with `main` (`569f82e2`) merged in**: pre-build at a load below
   32, `main` checked again immediately before the landing script.
+- 2026-12-02 12:01 UTC: **X1a-E (the engine's collection without a grant) has one approval; its gate ended with
+  the second family's reviewer stopped by its provider** ("flagged for possible cybersecurity risk"), as on X6
+  (recorded at 12:05 UTC). Tip `8474d4f7`. What it delivers: `provider.py` is the integration branch's byte for
+  byte; the README's three parts (what the server refuses when asked directly; what a key's user can make the
+  server do: by the server itself a table's `TTL … DELETE WHERE` over a table made `AS merge()` or over
+  `system.tables`, **another key comes back**; refused at CREATE: `joinGet` or a subquery over another key in
+  a TTL, defaults, projections, indexes, keys and views; with the key's own access: a view over `merge()`, a
+  constraint, a materialized view at its own insert; with the inserter's access: a materialized view,
+  constraint or default when another identity inserts); `shared-clickhouse` 149 cases with one named
+  `KNOWN-DEFECT-…`; for Q309's option 2 (`SELECT` and `INSERT` only): 88 statements, 69 refused, none
+  evaluated with other access. A pass first asks `CHECK GRANT` for what its deletes need and ends
+  `CollectionNotPermitted` with nothing written (before: the floor's unit committed, then 497). A kill while
+  `system.mutations` shows the delete unfinished is continued by the next pass; a kill and a lost statement at
+  a staged table's delete. **A collected slot's deduplication token comes free**: 35 to 40 s after a delete
+  left a part empty an ordinary block stamped now landed under that slot's token, and so did a void header
+  (whatever `old_parts_lifetime`). The review's advisories: (A1) so a committing unit is protected by its
+  token only until the emptied part is dropped and afterwards by `not_stale`, that is by the clock: with a
+  clock that steps forward past the horizon and back, a unit lands in a collected slot (two units committed
+  from one head); the README's sentence that a committing unit is safe whatever the clock does is wrong; the
+  table's stale bound must not exceed the horizon less the unit duration; (A2) the Docker lane cannot make the
+  new case's user; (A3) forms not run against the provider (a disk at another directory, remote disk kinds,
+  the content of two system tables): added to P1's brief; (A4) a horizon of exactly twice the unit duration
+  has no margin.
+- 2026-12-02 12:05 UTC: **X1a-E-2 started: one tree for collection and X6** (same agent `56355dab-…`, task run
+  `4fd547d3-9283-4de9-8e20-55d6e724190b`; context 54%). X6's author is at 87% and cannot merge; the collection
+  author merges `agent/engine-protocol-hardening` (`41627557`) and the integration branch into the collection
+  branch, decides every meeting point (the head check of `close()` against the floor; stage ids against the
+  refusal of a foreign stage; `Statements.stamp`; the failure kind; the table verification over the tables as
+  collection declares them), adds the check of the stale bound against the horizon, corrects the sentences on
+  the clock, gives the horizon a margin, reproduces and clamps X6's negative pause, corrects Chronicle's two
+  pinned lists and README counts (approved as the consequence of F4's read), and runs the lanes. **X6 is
+  therefore not merged alone**: the combined branch is merged when this task's gate passes, so that the
+  integration branch never holds X6 without Chronicle's corrected case. Its gate has per-reviewer rubrics: the
+  first family reviews everything; the second family's rubric is restricted to `shared/clickhouse-runtime/`
+  and worded as a correctness review of concurrency and data retention, to stay clear of its provider's
+  filter. If X6's retried review (task run `a80710c0-…`) asks for changes, they go to this task as a note.
+- **For the owner, with X6's options once its review is in** (one question on the protocol): the server-side
+  fence (`CHECK prev IN (SELECT max(seq) FROM control)`: admitted by the pinned server and refusing a stale
+  `prev`, by X6's experiment) would remove three exposures at once: the void header's dependence on the token
+  window (F1), a stale block after a clock step back (F2), and a block landing in a collected slot (X1a-E's
+  A1); what stays is the server's gap between a block's check and its publication. With it: a bound on a commit
+  in doubt, and what is required of the server's clock.
+- 2026-12-02 12:10 UTC: **H7-2 approved** (Q292; tip `6572f1c1`, one commit, one file, +6/−3; one round; recorded
+  at 12:14 UTC). Forced, the case alone, 20 runs each, before → after: "A3 parallel" range A 20 fail at line 81 →
+  20 pass; the 55P03 staging-lock case 20 fail → 20 pass; the third caller (a lock wait) 20 pass → 20 pass;
+  unforced the suite 20 of 20. With the condition `false` exactly the three callers fail at the helper's
+  assertion; a "no hold" mutation fails each caller's case 3 of 3. On its base (`25bbf6e7`): `test-postgres`
+  226 suites / 2,303 cases. Trial-merged at `0b421748` (`Test/compile` passed); as its reviewer asked, the
+  complete PostgreSQL runner is run once on the merge before the fast-forward (a background task; the result
+  below).
+- 2026-12-02 12:14 UTC: **Q317 asked** (pending): what to do about what X6 and collection leave open in the
+  commit protocol: (1) both checks: a constraint of the commit table that makes the server refuse a block whose
+  `prev` is no longer the head (`prev IN (SELECT max(seq) FROM control)`, admitted and enforced by the pinned
+  server in X6's experiment) and every read refusing a snapshot below the recorded floor, with the clock as a
+  stated operating rule and the engine's fault on an observed step back (recommended); (2) the writers' check
+  only; (3) neither: the token-window relation and the clock as stated assumptions. Stated in the question:
+  what the fence costs (the table's definition, a subquery per commit, the commit's resend handling changes: a
+  resend of a landed block is then refused by the check and decided by the read-back) and what nothing here
+  covers (the server's gap between a block's check and its publication; power loss). **Not asked now, by the
+  integrator's choice:** the bound T on a commit in doubt (X6's `options.md` proposes 180 s with a restart):
+  it comes with X3, which rewrites the writer's loop, together with a third way to examine there (the writer
+  goes on after its caller was answered `outcome-unknown` and treats its own unresolved block as another
+  writer's). Also from `options.md`, recorded: a `control` renamed away is made anew, empty, by `CREATE TABLE
+  IF NOT EXISTS`, and a service whose set-up unit runs `migrate` then starts on an empty store (as a dropped
+  PostgreSQL database would).
+- 2026-12-02 12:27 UTC: **Q317 answered, option 1: both checks.** The server checks the head at every commit and
+  every read checks the collection floor; the clock is a stated operating rule (slewed, never stepped) and the
+  engine raises its fault when it sees the server's clock go back; "one slice of the commit path and one of the
+  read path, after the two engine branches in review are merged; before group commit". The two slices are
+  specified and their briefs kept: **X7** (`.local/storage-ports/briefs/x7-server-checks-the-head.md`: the
+  constraint's form, cost and settings by experiment; the commit's answers re-derived, since a resend of a
+  landed block is then refused by the check and decided by the read-back; what the void header is still for;
+  the table's definition, old stores refused and made again) and **X8**
+  (`.local/storage-ports/briefs/x8-reads-check-the-floor.md`: the floor read in every read statement, with the
+  argument for staged tables; the fault on an observed step back; the operating rule's sentences). Order of the
+  engine's core from here: the combined branch of collection and X6 (X1a-E-2, running), then X7, then X8, then
+  X3 (group commit, with the bound on a commit in doubt). Both get a gate of two model families, the second
+  family's rubric restricted to the engine's directory and worded as a correctness review.
+- 2026-12-02 12:27 UTC: **H7-2 merged** (fast-forward to the trial merge `0b421748`). On that merge, on a clean
+  detached worktree (the runner waited for a load below 64): `chronicle/scripts/test-postgres.sh` exit 0 in
+  353 s, 231 suites / 2,354 cases, none failed or ignored (log in
+  `.local/storage-ports/evidence/chronicle-a3-parallel-sample/h7-2/integration-0b421748/`). **The sampling
+  defect of `TransientPublicationTest` is corrected at both places (Q287, Q292)**: a failure of that suite at
+  line 81 or 235 is no longer a known defect. Still known until H8 is merged: `ActivitySnapshotDifferentialTest`
+  with two rows of `classes` swapped (Q310).
+- 2026-12-02 12:30 UTC: `main` had moved again (to `b9c93f0f` at 12:09 UTC: eleven commits of the Cuckoo
+  extension under `nix/pkg`, by another session); merged into the integration branch at `e5a999ef` without
+  conflict. The pre-build that waited on `a8465ae7` had built nothing in 32 minutes (the load stayed above its
+  gate of 32) and was ended; **the pre-build for the sixth landing attempt runs on `e5a999ef`** (a clean
+  detached worktree `.worktrees/wt-ponygirls-landing-e5a999ef`; output
+  `.local/storage-ports/landing-e5a999ef-1-prebuild/`). It carries, beyond the fifth attempt's tree: S2-PC1, L1
+  with L1-2, H7-2. **How a landing is made while other sessions land every hour or two:** after the pre-build,
+  `main` is merged if it moved and the landing script is run; if it ends "NOT LANDED: main moved", `main` is
+  merged and the script run again at once: `scripts/verify all` then reuses every check whose inputs did not
+  change (exact-input Nix checks: a cache hit is the same evidence), so the second run is the acceptance steps
+  and a few minutes.
+- 2026-12-02 12:30 UTC: **H8 started** (Q310: `ActivitySnapshotDifferentialTest` compares the rows of a
+  statement without an outermost `ORDER BY` as a multiset and keeps the list comparison for ordered
+  statements; a forced reproduction first; one commit, one file) as a new task of H7's agent
+  `b4369893-e411-43da-a5e8-8b37990733e6`, task run `52e3cdbd-ee95-4276-ac32-c5ac7057eeae`, same worktree and
+  branch; evidence `.local/storage-ports/evidence/chronicle-activity-differential-order/`.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
@@ -2623,6 +2780,16 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
     and as its chosen option decides who holds the grant: no collector identity is built.
   - Q310 (option 1): `ActivitySnapshotDifferentialTest` compares the rows of a statement without `ORDER BY` as
     a multiset and keeps the list comparison where a statement orders; a forced reproduction first (H8).
+- **Answered 2026-12-02, 11:52 and 12:24 UTC** (each applies to its own scope only):
+  - Q316 (option 2): Haystack's migration tool retires the source after its verification by one row of
+    PostgreSQL's migration ledger, so that every build ends its start on that database at the schema stage;
+    going back is a command that removes the row (and the operator empties the target). It changes one
+    sentence of Q269: the tool then writes that one row to PostgreSQL (S2-M3).
+  - Q317 (option 1): both checks in the commit protocol: the server checks the head at every commit and every
+    read checks the collection floor; the clock is a stated operating rule (slewed, never stepped) and the
+    engine raises its fault when it sees the server's clock go back; one slice of the commit path (X7) and
+    one of the read path (X8), after the two engine branches in review are merged and before group commit.
+- Decision ids of other sessions, further: Q312 to Q315.
 - Decision ids: other sessions took Q284 to Q286, Q289 to Q291 and Q298.
 
 ## Open points
