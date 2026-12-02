@@ -68,6 +68,26 @@ This lifetime accounts for bridge-owned files only. Future metadata connections 
 background workers must participate in the root-scoped lifecycle before publication
 or recovery can safely release ownership.
 
+### The root lease and its two kinds
+
+`ConfinedDirectory.lease()` reserves the root for a service's lifetime: the directory refuses to close while a
+lease is open (`OpenRootLeases`), and `RootLease.run` validates the root (the directory is open and its configured
+path still names the inode it was opened with) before it runs its body. The lease has a kind, given when it is made
+(`lease(kind)`; `lease()` makes the exclusive one) and fixed for its life:
+
+| | `RootLeaseKind.Exclusive` | `RootLeaseKind.Shared` |
+|---|---|---|
+| `run` | holds the lease's monitor and, inside it, the directory's, across the validation and the body: one body at a time, and none beside another thread's directory operation | validates by the same check without the directory's monitor and holds the lease shared: bodies beside each other, and beside a directory operation in progress |
+| A second entry by the thread inside a body | the monitors' own re-entry | admitted, also while a `close` waits |
+| `close` | waits for the body in progress (the lease's monitor) | holds the lease alone: it returns only after every body in progress has ended. From the moment it is asked, an entry by a thread that is not inside is refused at once (`ClosedChannelException`); asked from inside a body it is refused (`IllegalStateException`) |
+| File work | serialised by the body | each directory operation is still one `synchronized` call of the directory with its own validation; the callers keep apart the bodies whose file work must not interleave |
+
+The exclusive kind is the lease as it was before it had kinds. No caller asks for the shared one yet: it is for a
+store whose unit of work makes its statements inside the body, where the exclusive kind would run one unit at a
+time. Under either kind the validation is a check at an instant: a body that is inside when the root is replaced
+is refused at its next entry and at its next directory operation, not interrupted. The Scaladoc of
+`SharedRootLease` states each invariant of the root and what keeps it, and the locks and their order.
+
 ## Identical JVM/native behavior contracts
 
 `FilesystemBehavior` is a plain Scala **test-scope** scenario registry with no MUnit
@@ -77,13 +97,22 @@ or actual static native process. The probe exits **0** only after every scenario
 passes; there is no old `REFUSED`/exit-2 gate. It exposes no server routes and uses
 synthetic temporary storage (plus read-only `/dev/null` type rejection).
 
-The 26 active, specified/regression-origin scenarios cover literal Unicode and
+The 42 active, specified/regression-origin scenarios cover literal Unicode and
 malformed-input policy, IO/EOF/ranges/size/truncate, fsync/mkdir/rename, safe existing read/write
 and readonly handles, symlink roots/ancestors/parents/leaves, root replacement,
 pinned file lifetime, no release on failed root close, raw invalid-UTF8 cleanup and
 root rejection, exact/exceeded cleanup bounds and a 1500-level tree, close idempotence, sanitized errors,
 actual FIFO/device rejection, cross-process contention and forced-death release,
-and two-direction Python-stdlib claim interoperability through inode rename.
+two-direction Python-stdlib claim interoperability through inode rename,
+and the root lease's two kinds.
+The lease scenarios run threads of their own and assert nothing by letting time pass: a thread hands over through a
+latch, and "it waits" is the thread's state, read (blocked at a monitor, or waiting without a bound). The 30 seconds a
+hand-over is waited for only end a scenario whose lease is wrong with a failure, where it would hang otherwise; the
+scenario's threads are daemons. For both kinds: the claim retained without an open file, a body's second entry, and
+one more while a `close` waits for the body. For the shared kind: a second body beside the first, a body entered and
+ended while the directory's monitor is held (what every directory operation holds), `close` after every body in
+progress, a root replaced under a body that is inside. For the exclusive kind: a second body, a body beside a held
+directory operation, and another thread's directory operation beside a body, each observed to wait.
 Special-file tests execute in killable children with 15-second deadlines; readiness
 output and process waits are bounded. These are controlled real-OS
 **Behavioral-Active × Blackbox/Effectual × Good-Communication** contracts, not fake
