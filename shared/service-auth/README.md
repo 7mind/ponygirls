@@ -249,7 +249,14 @@ first, as this code was for a day, that unit was ended with `40P01` at once). Th
 order in which the account units reach the two tables. One shape remains, run and not removed: a unit that holds the
 tokens' table and then needs the sessions' (a sign-in whose password is first looked up as a bearer's secret,
 `BearerSecretPasswords.Refused`) beside an initialiser that has altered the sessions' table and waits for the tokens':
-PostgreSQL ends one of the two after `deadlock_timeout` (1 s), the start or the request. **So: make the first start of this release with no other process of the service serving on the database (the previous release, a stand-by, a second host): beside one, a single request of that process or the start itself may fail once with a deadlock that PostgreSQL ends (`40P01`), and is made again.** On every later
+PostgreSQL ends one of the two after `deadlock_timeout` (1 s), the start or the request. **So: make the first start of this release with no other process of the service serving on the database (the previous release, a stand-by, a second host): beside one, a single request of that process or the start itself may fail once with a deadlock that PostgreSQL ends (`40P01`), and is made again.** The two `ALTER`s also wait for every session that holds one
+of the two tables in any mode, a process of the service or not: a dump (`pg_dump` holds `ACCESS SHARE`; Haystack's
+NixOS module runs one by its backup unit, enabled by default), an export of `migrate-store`, a long transaction.
+The initialising transaction carries the service's lock timeout (`lockTimeoutMs`, 5 s by default in the modules;
+`JdbcTransactionEngine.configure`), so after that long the start fails with a lock timeout (`55P03`) and has
+changed nothing; while it waits, every unit that has not yet touched the table queues behind its pending `ACCESS
+EXCLUSIVE`. Such a start is made again once the other session has ended. (A start of the releases before passed
+beside a dump: it asked `SHARE` only, which `ACCESS SHARE` admits.) On every later
 start the initialiser sends the statements of before and the catalog's read, which takes `ACCESS SHARE` on
 `pg_attribute` and its indexes and nothing on the two tables; the locks it holds at its end are those of before (`SHARE`
 on the two tables, from the index statements).
