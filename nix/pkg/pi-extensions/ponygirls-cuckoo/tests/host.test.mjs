@@ -1,20 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai';
 import { checkpoints, historyText } from '../src/report.ts';
 import { COMMENT_RESPONSE_TYPE, COMMENT_TYPE, COMMENTS_TYPE, commentRecord, savedComments, undeliveredComments } from '../src/comments.ts';
-import { FileQuestionStore } from '../src/questions.ts';
+import { BUILT_IN_QUESTIONS, FileQuestionStore } from '../src/questions.ts';
 import { INQUIRY_TYPE, STATE_TYPE, stateOnBranch } from '../src/state.ts';
 import { readMemory, textDigest } from '../src/memory-core.ts';
 import { EDIT_TYPE, currentSet } from '../src/current.ts';
 
 const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-async function configuredFixture(t, enableMemory, loadDirectory, terminal, extensionFactories = []) {
+/**
+ * `shippedQuestions` false switches the built-in question that ships switched on off again in the scratch agent directory,
+ * so that the scripted replies of a test are complete without an answer to it; true leaves the directory without a questions file.
+ */
+async function configuredFixture(t, enableMemory, loadDirectory, terminal, shippedQuestions, extensionFactories = []) {
   const dir = mkdtempSync(join(tmpdir(), 'cuckoo-host-')); const previous = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = dir;
+  if (!shippedQuestions) writeFileSync(join(dir, 'cuckoo-questions.json'), JSON.stringify({ version: 2, questions: [], enabled: { limit: false } }));
   const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const entry = process.env.PI_CUCKOO_EXTENSION === undefined ? resolve(import.meta.dirname, '../index.ts') : process.env.PI_CUCKOO_EXTENSION;
   const loader = new sdk.DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager: settings,
@@ -58,9 +63,9 @@ async function configuredFixture(t, enableMemory, loadDirectory, terminal, exten
   }
   return { dir, session, manager, contexts, replies, errors, notifications, views, onRequest: fn => { onRequest = fn; } };
 }
-function fixture(t) { return configuredFixture(t, false, false, false); }
-function memoryFixture(t) { return configuredFixture(t, true, false, false); }
-function terminalFixture(t) { return configuredFixture(t, false, false, true); }
+function fixture(t) { return configuredFixture(t, false, false, false, false); }
+function memoryFixture(t) { return configuredFixture(t, true, false, false, false); }
+function terminalFixture(t) { return configuredFixture(t, false, false, true, false); }
 const tick = () => new Promise(setImmediate);
 async function until(condition, what) {
   for (let i = 0; i < 2000; i++) { if (condition()) return; await tick(); }
@@ -89,7 +94,7 @@ const report = '{"objectives":[{"id":null,"objective":"Ship Cuckoo","progress":"
 const numberedReport = { objectives: [{ ...JSON.parse(report).objectives[0], id: 'AO1' }], rules: JSON.parse(report).rules.map((item, index) => ({ ...item, id: `AR${index + 1}` })), answers: null };
 
 test('real Pi package-directory loading does not enable audit memory implicitly', { timeout: 20000 }, async t => {
-  const f = await configuredFixture(t, false, true, false);
+  const f = await configuredFixture(t, false, true, false, false);
   assert.ok(f.session.getActiveToolNames().includes('cuckoo_recall'));
   assert.equal(f.session.getActiveToolNames().includes('cuckoo_memory'), false);
   f.replies.push({ text: 'Ordinary task finished', tokens: 20000 });
@@ -114,7 +119,7 @@ for (const [kind, value, threshold] of [['window', 15, 50000], ['tokens', 10000,
 
 test('real Pi labels the checkpoint by identity even after a custom context message', { timeout: 20000 }, async t => {
   const auxiliary = 'Synthetic project inventory';
-  const f = await configuredFixture(t, false, false, true, [pi => {
+  const f = await configuredFixture(t, false, false, true, false, [pi => {
     pi.on('before_agent_start', () => ({ message: { customType: 'codegraph-projects', content: auxiliary, display: false } }));
   }]);
   const label = '🐦 Updating cuckoo status ...';
@@ -456,9 +461,9 @@ test('real Pi standing questions are stored in a durable file, asked, validated,
   const f = await fixture(t);
   await f.session.prompt('/cuckoo questions add What did you verify since the last checkpoint?');
   const store = new FileQuestionStore(join(f.dir, 'cuckoo-questions.json'));
-  const [question] = store.read();
+  const [question] = store.read().questions;
   assert.equal(question.question, 'What did you verify since the last checkpoint?');
-  assert.deepEqual(JSON.parse(readFileSync(store.path, 'utf8')), { version: 1, questions: [question] });
+  assert.deepEqual(JSON.parse(readFileSync(store.path, 'utf8')), { version: 2, questions: [question], enabled: { limit: false } });
   f.replies.push({ text: 'Baseline', tokens: 20000 }); await f.session.prompt('Work');
   const answered = JSON.stringify({ ...JSON.parse(report), answers: [{ id: question.id, answer: 'Only the decoder tests ran.' }] });
   f.replies.push({ text: answered, tokens: 20100 });
@@ -472,7 +477,7 @@ test('real Pi standing questions are stored in a durable file, asked, validated,
   // A reloaded extension instance and a reopened session file observe the same question and answer.
   await f.session.reload();
   await f.session.prompt('/cuckoo questions');
-  assert.match(f.notifications.at(-1)[0], new RegExp(`${question.id} \\(global\\): What did you verify since the last checkpoint\\?`));
+  assert.match(f.notifications.at(-1)[0], new RegExp(`${question.id} \\(global, on · global\\): What did you verify since the last checkpoint\\?`));
   await f.session.prompt('/cuckoo status');
   assert.match(f.notifications.at(-1)[0], /Standing questions: 1 asked at every checkpoint/);
   assert.match(f.notifications.at(-1)[0], /Q1\. What did you verify since the last checkpoint\? \(global, .*\)\n   Answer: Only the decoder tests ran\./);
@@ -488,11 +493,38 @@ test('real Pi standing questions are stored in a durable file, asked, validated,
   assert.match(getCurrentSystemPrompt(f.contexts.at(-1).messages), /standing questions configured by the user/);
   // Removed questions are no longer asked: the next inquiry is the base one and its report carries no answers.
   await f.session.prompt(`/cuckoo questions remove ${question.id}`);
-  assert.deepEqual(store.read(), []);
+  assert.deepEqual(store.read().questions, []);
   f.replies.push({ text: report, tokens: 20400 });
   await f.session.prompt('/cuckoo inquire now'); await f.session.waitForIdle();
   assert.doesNotMatch(JSON.stringify(f.contexts.at(-1).messages.at(-1)), /Standing questions as JSON/);
   assert.equal(checkpoints(f.manager.getBranch())[1].version, 6); assert.equal(checkpoints(f.manager.getBranch())[1].report.answers, null);
+  assert.equal(f.replies.length, 0); assert.deepEqual(f.errors, []);
+});
+
+test('real Pi without a questions file asks the built-in question that ships switched on, and none of the three others', { timeout: 20000 }, async t => {
+  const f = await configuredFixture(t, false, false, false, true);
+  const file = join(f.dir, 'cuckoo-questions.json');
+  assert.equal(existsSync(file), false);
+  const [limit, ...others] = BUILT_IN_QUESTIONS;
+  assert.equal(limit.id, 'limit'); assert.deepEqual(others.map(item => item.id), ['human-waits', 'own-rules', 'review-loop']);
+  f.replies.push({ text: 'Baseline', tokens: 20000 }); await f.session.prompt('Work');
+  f.replies.push({ text: JSON.stringify({ ...JSON.parse(report), answers: [{ id: 'limit', answer: 'Review capacity, since Monday; options are in the issue.' }] }), tokens: 20100 });
+  await f.session.prompt('/cuckoo inquire now'); await f.session.waitForIdle();
+  const message = f.contexts.at(-1).messages.at(-1);
+  const inquiry = typeof message.content === 'string' ? message.content : message.content.map(part => part.text).join('');
+  assert.ok(inquiry.includes(`Standing questions as JSON: ${JSON.stringify([{ id: 'limit', question: limit.question }])}.`), 'exactly the one question is asked');
+  for (const other of others) assert.ok(!inquiry.includes(other.id) && !inquiry.includes(other.question), other.id);
+  const saved = checkpoints(f.manager.getBranch())[0];
+  assert.equal(saved.error, null);
+  assert.deepEqual(saved.questions, [{ id: 'limit', question: limit.question, scope: 'built-in' }]);
+  assert.deepEqual(saved.report.answers, [{ id: 'limit', question: limit.question, scope: 'built-in', answer: 'Review capacity, since Monday; options are in the issue.' }]);
+  await f.session.prompt('/cuckoo status');
+  assert.match(f.notifications.at(-1)[0], /Standing questions: 1 asked at every checkpoint/);
+  // A reply without the answer is not a valid checkpoint.
+  f.replies.push({ text: report, tokens: 20200 });
+  await f.session.prompt('/cuckoo inquire now'); await f.session.waitForIdle();
+  assert.match(checkpoints(f.manager.getBranch())[1].error, /answers/);
+  assert.equal(existsSync(file), false, 'asking never creates the file');
   assert.equal(f.replies.length, 0); assert.deepEqual(f.errors, []);
 });
 

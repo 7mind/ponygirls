@@ -17,7 +17,7 @@ import { REPORT_TYPE, cancelledCheckpoint, capturedCheckpoint, checkpointRequest
 import { EMPTY_SET, currentSet, inquiryRecord, knownIds, nextNumbers, unnumberedCompleted, type CurrentSet } from './src/current.ts';
 import { createUpdateTool } from './src/update.ts';
 import { COMMENT_RESPONSE, COMMENT_RESPONSE_TYPE, COMMENT_TYPE, commentDelivery, commentRecord, savedComments, undeliveredComments, type CommentDelivery } from './src/comments.ts';
-import { FileQuestionStore, QUESTIONS_FILE, StandingQuestions, questionsText, type AskedQuestion, type QuestionScope, type QuestionStore } from './src/questions.ts';
+import { BUILT_IN_QUESTIONS, FileQuestionStore, QUESTIONS_FILE, SessionQuestionStore, StandingQuestions, questionsText, type AskedQuestion, type BuiltInQuestion, type QuestionScope, type QuestionStore } from './src/questions.ts';
 import { RECALL_TOOL, RECALL_NOTICE, CURRENT_NOTICE, MODEL_GUIDANCE, DEFAULT_LIST_ITEMS, MAX_LIST_ITEMS, DEFAULT_READ_CHARS, MAX_READ_CHARS, MAX_RESPONSE_BYTES, recallRounds, type RecallRequest } from './src/recall.ts';
 import { INQUIRY_TYPE, RESUME, RESUME_TYPE, STATE_TYPE, closedInquiryText, inquiryDue, inquiryText, observe, stateOnBranch, type State } from './src/state.ts';
 import { CuckooView, REPORTS_SHORTCUT, type CommentHost } from './src/view.ts';
@@ -26,10 +26,11 @@ import { reportContent, terminalText, type CuckooContent } from './src/presentat
 
 const QUESTIONS_USAGE = 'Usage: /cuckoo [default|project] questions [list | add TEXT | remove ID]';
 
-export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, questions: QuestionStore, networkServices: CuckooNetworkServices,
-  display = { showJson: false }): void {
+export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, questions: QuestionStore, builtInQuestions: readonly BuiltInQuestion[],
+  networkServices: CuckooNetworkServices, display = { showJson: false }): void {
   const configuration = new CuckooPreferences(pi, preferences, path => new FilePreferenceStore(path));
-  const standing = new StandingQuestions(questions, path => new FileQuestionStore(path), () => networkServices.ids.nextId());
+  const standing = new StandingQuestions(builtInQuestions, questions, path => new FileQuestionStore(path),
+    ctx => new SessionQuestionStore(pi, ctx.sessionManager), () => networkServices.ids.nextId());
   const features = new CuckooFeatures(pi, configuration, randomUUID());
   const transferDependencies = nativeTransferDependencies();
   const transfer = new CuckooTransfer(features, transferDependencies);
@@ -207,7 +208,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
       let id = argument;
       if (id === '') {
         if (!interactive) throw new Error(QUESTIONS_USAGE);
-        const candidates = standing.read(ctx).effective.filter(item => scope === null || item.scope === scope);
+        const candidates = standing.read(ctx).visible.filter(item => item.scope !== 'built-in' && (scope === null || item.scope === scope));
         if (candidates.length === 0) { ctx.ui.notify('Cuckoo: no standing questions to remove', 'info'); return; }
         const labels = candidates.map(item => terminalText(`${item.id} (${item.scope}): ${item.question}`));
         const chosen = await ctx.ui.select('Remove Cuckoo standing question', labels);
@@ -476,5 +477,5 @@ export default function (pi: ExtensionAPI): void {
       typeof details.requestId === 'string' && details.requestId === stateOnBranch(branch)?.pending?.requestId);
   });
   const agentDir = getAgentDir();
-  registerCuckoo(pi, new FilePreferenceStore(join(agentDir, 'cuckoo.json')), new FileQuestionStore(join(agentDir, QUESTIONS_FILE)), nativeNetworkServices(agentDir), display);
+  registerCuckoo(pi, new FilePreferenceStore(join(agentDir, 'cuckoo.json')), new FileQuestionStore(join(agentDir, QUESTIONS_FILE)), BUILT_IN_QUESTIONS, nativeNetworkServices(agentDir), display);
 }
