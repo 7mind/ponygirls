@@ -95,9 +95,8 @@ stated as its effect; the root migration's client sample replaced by a guard on 
 four removals that no limit bounds in parts (`sweepGrants`, `revokeCredential`, `revokeArtifact`, `delete`); the kinds
 of the process's two exclusions, the gate and the root lease, chosen by the wiring (readers together on a store that
 reads at snapshots; the lease's kind is a slice of its own in `manure/server`, S2-ML, if Q-M3 is answered so). Manure's
-account port
-(`AuthTxn`) must be served by the account library on three stores before the storage slice: that is slice G3 of the
-plan, widened (section 9).
+account port (`AuthTxn`) must be served by the account library on three stores before the storage slice: that is slice
+G3 of the plan, widened (section 9).
 
 **Findings that are not about ClickHouse** (each read in the code; none changed):
 
@@ -180,17 +179,16 @@ root commands and "which failures are the store's own" (`JdbcFailure`) `[R plugi
   `Main` `[R Artifacts.scala:25]` `[R Main.scala:88]`. It spans operations of several transactions (the three of a
   publication, a deletion with its file cleanup). `snapshot`, `catalogue`, the account operations, a query and the
   worker do not take it `[R Artifacts.scala:75-80]`; their bodies are serialised all the same, by the next item.
-- **The root lease** is not a lease of the database. It is the process's claim on the payload root: the device and
-  inode claimed in the network namespace and a lock on the root's inode, which excludes another process of the
-  service on the same root and kernel
-  `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:29-46, 55-64]`.
+-  **The root lease** is not a lease of the database. It is the process's claim on the payload root: the device and
+  inode claimed in the network namespace and a lock on the root's inode, which excludes another process of the service
+  on the same root and kernel `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:29-46, 55-64]`.
   One lease serves the process `[R RootDirectories.scala:23-24]` `[R Main.scala:95]`.
-- **One unit body at a time, in a process: the root monitor.** `RootLease.run` is not only a validation. It runs its
+-  **One unit body at a time, in a process: the root monitor.** `RootLease.run` is not only a validation. It runs its
   body inside the lease's own monitor and, inside that, the directory's, after `checked()` (the directory is open and
   the configured path still names the claimed inode)
   `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:37-40, 99-105, 337-341]`: "All root work is
-  serialized"
-  `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:376-379]`. What runs inside it today:
+  serialized" `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:376-379]`. What runs inside it
+  today:
   - the callback of every transaction of the service's `JdbcTransactions` `[R plugins/ManurePlugin.scala:14-16]`: so
     every unit of `Metadata`, which enters it a second time (the monitor is re-entrant) `[R Metadata.scala:58-63]`;
     every unit of `SearchStore`, which is a query's two (the second names `root.run` itself `[R Search.scala:152]`),
@@ -227,23 +225,22 @@ root commands and "which failures are the store's own" (`JdbcFailure`) `[R plugi
   *What is not inside it.* `migrate` (the ledger's transaction; the lease is validated just before it
   `[R Main.scala:138]`); the units of the root commands, which validate their lease inside the unit and hold nothing
   across it `[R PostgresRootBinding.scala:37-38]` `[R RootIdentityMigration.scala:62]`; the bytes of a download, which
-  are read through the file's own monitor `[R Http.scala:499-508]` (closing the file takes the directory's monitor
-  to count the handle down, so a download's end waits for the body in progress
-  `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:228, 473-478]`); the model's
-  calls; the reading of the declared files before the account dispatcher's units `[R Auth.scala:251]`.
-- **What else orders work in a process.** Searched for after the monitor had been missed (`synchronized`, semaphores,
-  locks, executors, `evalOn`, every caller of `root.run`, in the main sources of `manure/server` and
-  `manure/backend` and in the shared modules a unit passes through; the output is kept with the evidence, section
-  13). Found, beside what this section already names: each directory operation is `synchronized` on the directory
-  and validates for itself, each file operation on its file
-  `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:204-221, 444-478]`; the credential gate admits
-  two password sign-ins at a time and sixteen waiting
+  are read through the file's own monitor `[R Http.scala:499-508]` (closing the file takes the directory's monitor to
+  count the handle down, so a download's end waits for the body in progress
+  `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:228, 473-478]`); the model's calls; the
+  reading of the declared files before the account dispatcher's units `[R Auth.scala:251]`.
+-  **What else orders work in a process.** Searched for after the monitor had been missed (`synchronized`, semaphores,
+  locks, executors, `evalOn`, every caller of `root.run`, in the main sources of `manure/server` and `manure/backend`
+  and in the shared modules a unit passes through; the output is kept with the evidence, section 13). Found, beside what
+  this section already names: each directory operation is `synchronized` on the directory and validates for itself, each
+  file operation on its file `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:204-221, 444-478]`;
+  the credential gate admits two password sign-ins at a time and sixteen waiting
   `[R shared/service-auth/src/main/scala/ponygirls/auth/AttemptLimiter.scala:140-157]` `[R Auth.scala:269-270]`; the
   attempt limiter and the routes' throttle are synchronized maps `[R Http.scala:16-26]`; requests are admitted up to
-  `max_connections`, through the end of their response `[R Main.scala:171-177]`; the model client admits
-  `maxConcurrent` calls `[R shared/model-http/src/main/scala/ponygirls/retrieval/ModelHttp.scala:125-130]`; the
-  sweeper and the worker are one fibre each `[R Main.scala:166-167, 185]`. None of these is the store's, and each
-  carries over as it is. Nothing more: no executor of one thread, no `evalOn`, no other lock or semaphore.
+  `max_connections`, through the end of their response `[R Main.scala:171-177]`; the model client admits `maxConcurrent`
+  calls `[R shared/model-http/src/main/scala/ponygirls/retrieval/ModelHttp.scala:125-130]`; the sweeper and the worker
+  are one fibre each `[R Main.scala:166-167, 185]`. None of these is the store's, and each carries over as it is.
+  Nothing more: no executor of one thread, no `evalOn`, no other lock or semaphore.
 - **Clocks.** Expiry, activity and grant lifetimes are judged by the process's `DomainClock` `[R Artifacts.scala:9-12]`.
   The database clock is used twice: the receipt's `created_at` default, which nothing reads
   `[R PostgresRootSql.scala:21, 53]`, and the leases of the shared retrieval index.
@@ -295,8 +292,7 @@ and the crash windows).
 ### 1.5 Where business logic still sees PostgreSQL (rule R1)
 
 No port trait names a `java.sql` type `[R Metadata.scala:16-49]` `[R Search.scala:29-67]`
-`[R RootBindingStore.scala:24-126]`
-`[R Auth.scala:118-136]`. What remains:
+`[R RootBindingStore.scala:24-126]` `[R Auth.scala:118-136]`. What remains:
 
 1. `Metadata.scala` and `Auth.scala` hold the ports and their PostgreSQL adapters in one file, so the files that
    define `Metadata` and `AuthTxn` import `java.sql` and `AccountSql` `[R Metadata.scala:4]` `[R Auth.scala:6, 9]`;
@@ -494,13 +490,11 @@ and answer `503` where it answers `404` today. So the gate gets two sides, `read
   trees go, or reads one from after the deletion's commit was acknowledged, where the artifact is absent.
 
 *The root lease.* On PostgreSQL the monitor costs nothing that can be seen: a body holds it for 0.4 to 0.8 ms of
-statements, and the units of `Metadata` are one at a time in the database in any case `[O 05]`. On the engine it
-would cost the read path. The engine makes a unit's opening read before `work` and a writing unit's block and
-read-back after it
-`[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/Units.scala:413-420, 443-458]`, so with `work`
+statements, and the units of `Metadata` are one at a time in the database in any case `[O 05]`. On the engine it would
+cost the read path. The engine makes a unit's opening read before `work` and a writing unit's block and read-back after
+it `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/Units.scala:413-420, 443-458]`, so with `work`
 inside `root.run` every other statement of every unit is made inside the one monitor, at 7 to 9 ms a statement. Both
-arrangements were run, with the engine's
-statements and one lock of the process in the monitor's place `[O 04]`:
+arrangements were run, with the engine's statements and one lock of the process in the monitor's place `[O 04]`:
 
 | | The monitor around `work` | The lease not held across a unit's statements |
 |---|---|---|
@@ -514,17 +508,16 @@ So the lease gets two kinds as well:
 
 - *exclusive* (PostgreSQL, memory): `run` as it is, one body at a time. PostgreSQL's wiring and the memory store
   take the lease they take today, and nothing they do changes.
-- *shared* (ClickHouse): `run` validates the root as it does today (`checked()`), then runs its body holding the
-  lease shared: any number of bodies at once, and `close` alone, after every body in progress and before none. The
-  body is outside the directory's monitor; each directory operation takes that monitor and validates for itself, as
-  each does now `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:204-221]`. The storage validates
-  once more when `work` has returned, before the block is
-  sent (N1).
+-  *shared* (ClickHouse): `run` validates the root as it does today (`checked()`), then runs its body holding the lease
+  shared: any number of bodies at once, and `close` alone, after every body in progress and before none. The body is
+  outside the directory's monitor; each directory operation takes that monitor and validates for itself, as each does
+  now `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:204-221]`. The storage validates once more
+  when `work` has returned, before the block is sent (N1).
 
 The change is one file of `manure/server`, `manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala`
-(`RootLease` and `ConfinedDirectory.lease`), in a slice of its own
-(S2-ML, section 9); `RootDirectories` makes the kind the wiring names `[R RootDirectories.scala:24]`. No caller
-changes: the storage, `Artifacts.blocking` and `Search` go on calling `root.run`.
+(`RootLease` and `ConfinedDirectory.lease`), in a slice of its own (S2-ML, section 9); `RootDirectories` makes the kind
+the wiring names `[R RootDirectories.scala:24]`. No caller changes: the storage, `Artifacts.blocking` and `Search` go on
+calling `root.run`.
 
 What the monitor is for, and what keeps each of those where the lease is shared:
 
@@ -790,35 +783,34 @@ the account adapter (`ClickHouseAccounts`) and the retrieval adapter (`ClickHous
 
 ### 3.1 Rules
 
-- **N1. A unit of work is a unit of the engine.** `transaction` and `exclusive` are `engine.write`; `read`,
-  `snapshot` and `observe` are `engine.read`. `work` runs once, on the engine's thread, inside `root.run`, as it
-  runs inside the JDBC callback today `[R shared/clickhouse-runtime/README.md:33-34]`
-  `[R plugins/ManurePlugin.scala:15]`,
-  with the lease of the *shared* kind (2.2, Q-M3): the root is validated when `work` begins and once more when it
-  has returned, before the block is sent, and no statement is made inside a monitor of the process. With the lease
-  as it is, every statement of a unit but its opening read, its block and its read-back would be (2.2 has what that
-  costs). Two things the storage adds so that the rest stays as on PostgreSQL:
-  *a unit that runs holds its caller.* A transaction of PostgreSQL cannot be cancelled once it runs
+-  **N1. A unit of work is a unit of the engine.** `transaction` and `exclusive` are `engine.write`; `read`, `snapshot`
+  and `observe` are `engine.read`. `work` runs once, on the engine's thread, inside `root.run`, as it runs inside the
+  JDBC callback today `[R shared/clickhouse-runtime/README.md:33-34]` `[R plugins/ManurePlugin.scala:15]`, with the
+  lease of the *shared* kind (2.2, Q-M3): the root is validated when `work` begins and once more when it has returned,
+  before the block is sent, and no statement is made inside a monitor of the process. With the lease as it is, every
+  statement of a unit but its opening read, its block and its read-back would be (2.2 has what that costs). Two things
+  the storage adds so that the rest stays as on PostgreSQL: *a unit that runs holds its caller.* A transaction of
+  PostgreSQL cannot be cancelled once it runs
   `[R shared/service-runtime/src/main/scala/ponygirls/runtime/JdbcDatabase.scala:17-18]`; the engine lets a cancelled
   caller go while its unit runs to its end
   `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:87-88, 94-104]`, and a
-  request is cancelled after `request_timeout_s` `[R Http.scala:923]`. Left so, the gate would be released, and a
-  file that `work` opened handed to nobody, while the unit and its file work still ran. So a unit of the storage
-  that has started holds its caller until it ended, and only a unit that still waits in the queue is withdrawn.
-  That cannot be built over `engine.write` as it is: the engine withdraws or lets go inside its own cancellation
-  and does not tell the caller which, and a call wrapped as uncancellable would hold a caller that only waits in
-  the queue for the queue's 30 s. The engine gains an entry for it, a small item (section 9). With it goes an
-  amendment of the engine's contract, which says that `work` "must not block on anything but this view"
+  request is cancelled after `request_timeout_s` `[R Http.scala:923]`. Left so, the gate would be released, and a file
+  that `work` opened handed to nobody, while the unit and its file work still ran. So a unit of the storage that has
+  started holds its caller until it ended, and only a unit that still waits in the queue is withdrawn. That cannot be
+  built over `engine.write` as it is: the engine withdraws or lets go inside its own cancellation and does not tell the
+  caller which, and a call wrapped as uncancellable would hold a caller that only waits in the queue for the queue's 30
+  s. The engine gains an entry for it, a small item (section 9). With it goes an amendment of the engine's contract,
+  which says that `work` "must not block on anything but this view"
   `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:76-77]`: Manure's units
-  write, hash and remove files inside `work`, as they do inside PostgreSQL's transaction, and the contract has to
-  admit an adapter's file work, counted in the unit's bound and holding the queue as the unit's statements do. It
-  has to admit the entry of the root lease as well. Of the shared kind that entry waits for nothing but a `close`.
-  Of the exclusive kind it would be a monitor that the `work` of every other unit holds, so the engine's sentence
-  that a unit which only reads "does not wait for writing units and holds none back"
-  `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:111]` would be true
-  of the engine and false of this service.
-  *And no work runs twice*: under group commit the storage submits every unit of `Metadata` alone, and a unit that
-  the engine gives back for a member's bounds is failed with its class, not submitted again (3.5).
+  write, hash and remove files inside `work`, as they do inside PostgreSQL's transaction, and the contract has to admit
+  an adapter's file work, counted in the unit's bound and holding the queue as the unit's statements do. It has to admit
+  the entry of the root lease as well. Of the shared kind that entry waits for nothing but a `close`. Of the exclusive
+  kind it would be a monitor that the `work` of every other unit holds, so the engine's sentence that a unit which only
+  reads "does not wait for writing units and holds none back"
+  `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:111]` would be true of the
+  engine and false of this service. *And no work runs twice*: under group commit the storage submits every unit of
+  `Metadata` alone, and a unit that the engine gives back for a member's bounds is failed with its class, not submitted
+  again (3.5).
 - **N2. Every read is of one state.** A unit that writes reads at the head it opened at and lands only in the next
   slot (I6) `[R shared/clickhouse-runtime/README.md:43-46]`: this one mechanism replaces the advisory lock, every
   `FOR UPDATE`, every unique key and every compare-and-set of section 1.
@@ -1737,14 +1729,13 @@ None was edited. Proposed:
 
 Scripts and raw output: `docs/drafts/20261202-0009-manure-clickhouse-design/` (its README says how each was run).
 Experiments 01 to 04 ran once each, on 2026-12-02, against the server `nix/tests/with-owned-clickhouse.py` owns
-(26.10.4.207, the
-flake's nixpkgs build, embedded configuration, a private directory, removed at the end), inside
-`nix develop .#chronicle`, with the statements, settings and tables of the engine as Chronicle's experiments copied
-them (`lab.py` there, reused unchanged). Experiment 05 ran once, the same day and in the same shell, against a
-PostgreSQL 18.7 that its script makes in a private directory (`initdb`, a socket in that directory, no TCP port,
-`fsync` on, ext4) and removes; `pgbench` sends the statements. The host has 128 cores and was shared: the load is in
-each output. The searches of section 1.3 (what serialises or orders work) are kept outside the repository, in the
-slice's evidence directory (`.local/storage-ports/evidence/manure-clickhouse-design/`: `01_serialisers_main.txt`,
+(26.10.4.207, the flake's nixpkgs build, embedded configuration, a private directory, removed at the end), inside
+`nix develop .#chronicle`, with the statements, settings and tables of the engine as Chronicle's experiments copied them
+(`lab.py` there, reused unchanged). Experiment 05 ran once, the same day and in the same shell, against a PostgreSQL
+18.7 that its script makes in a private directory (`initdb`, a socket in that directory, no TCP port, `fsync` on, ext4)
+and removes; `pgbench` sends the statements. The host has 128 cores and was shared: the load is in each output. The
+searches of section 1.3 (what serialises or orders work) are kept outside the repository, in the slice's evidence
+directory (`.local/storage-ports/evidence/manure-clickhouse-design/`: `01_serialisers_main.txt`,
 `02_serialisers_shared_and_tests.txt`, and an index, `verification.txt`).
 
 | # | Script | What it shows | Raw output | 1-minute load |
