@@ -35,6 +35,10 @@ private[clickhouse] final class UnitRows(reads: ReadView, writes: Option[WriteVi
   /** Raises the first failure of a row store in this unit, so that the unit does not commit. */
   def verify(): Unit = refused.foreach(failure => throw failure)
 
+  /** The engine's clock for the unit: the server's clock at the unit's opening read, in milliseconds since the epoch,
+    * the same for every call of the unit. */
+  def stamp: Long = reads.stamp
+
   private def writer: WriteView = writes.getOrElse(throw new IllegalStateException("account rows: the unit of work only reads"))
 
   /** The row of `kind` under `key`. No row has an empty key. */
