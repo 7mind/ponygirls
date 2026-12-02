@@ -314,6 +314,35 @@ abstract class BatchingPullCases(marked: Boolean) extends PullFixture {
     _ = assertEquals(after, (true, 1, Some((2, Vector.empty)), 2, 2))
   } yield () }
 
+  check("through the service, a detach of the session or the absence sweep, with the end of the pull's credential, between a pull's answer and its step: the pull is decided again after the unit that ended its participant, and its caller, judged again, is refused as unauthorized and not told that the participant has left") { store =>
+    val ended = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val caller = Bob.copy(check = (admitted, _) => if (ended.get) throw Fault.unauthorized else admitted)
+    World.create(store, limits).flatMap { world =>
+      /** A pull of Bob in `room` by the credential that ends; between its answer and its step the credential ends and
+        * `ends` takes effect: what the pull raised, and Bob's presence afterwards. */
+      def gap(room: String, ends: IO[Unit]) = for {
+        _ <- IO(ended.set(false))
+        _ <- world.attach(Alice, "pi:a1", "api", room = room)
+        _ <- world.attach(Bob, "pi:b1", "reviewer", room = room)
+        _ <- store.hold
+        pulling <- world.pull(caller, "pi:b1", after = 0, room = room).attempt.start
+        _ <- waits(store, 1)
+        _ = ended.set(true)
+        _ <- ends
+        _ <- store.release
+        outcome <- pulling.joinWithNever
+        presence <- world.participant(Root, "bob/reviewer", room).map(_.presence)
+      } yield (outcome.left.toOption.collect { case fault: Fault => fault.code }, presence)
+      for {
+        detached <- gap("r-detach", world.detachSession(Bob, "pi:b1", room = "r-detach"))
+        // A sweep at a time beyond the room's retention marks the sessions of the room as left for absence.
+        swept <- gap("r-absent", world.time.advance((RetentionDays + 1).days) *> world.service.sweep.void)
+        // A pull that only found its participant ended would be refused as forbidden, which tells of the room.
+        _ = assertEquals((detached, swept), ((Some(FaultCode.Unauthorized), Presence.Left), (Some(FaultCode.Unauthorized), Presence.Left)))
+      } yield ()
+    }
+  }
+
   check("a participant that another unit of work ends between the answer and the step is acknowledged nothing, and its pull answers nothing") { store =>
     val later = Start.plusSeconds(60)
     for {
@@ -398,6 +427,22 @@ abstract class BatchingPullCases(marked: Boolean) extends PullFixture {
       _ <- cancelling.joinWithNever
       after <- (recorded(store, bob.id), store.steps).tupled
       _ = assertEquals(after, ((1, Some(later), Activity.Busy, true), before._2 :+ 1))
+    } yield ()
+  }
+
+  byMark("the rule under a store that vouches wrongly: where a unit of work ended the participant since the answer and the store still says that only acknowledgements wrote it, nothing is written and the pull answers nothing") { store =>
+    val later = Start.plusSeconds(60)
+    for {
+      alice <- agent(store, "alice", "pi:a1", "api")
+      bob <- agent(store, "bob", "pi:b1", "reviewer")
+      _ <- post(store, alice, "one")
+      // The pull as a store reads it, and its acknowledgement written by the rule in a unit of the case's own making.
+      decided <- store.read(PullRule.atSnapshot(_, asked(bob, after = 1, at = later, activity = Some(Activity.Busy)), admitted)).map(_.getOrElse(fail("the pull answered nothing")))
+      _ <- store.transaction(_.leave(bob.id, later))
+      before <- recorded(store, bob.id)
+      outcome <- store.transaction(unit => decided.written(unit, admitted, PullRule.Since.OnlyAcknowledgements))
+      after <- recorded(store, bob.id)
+      _ = assertEquals((outcome, after), (Right(None), before))
     } yield ()
   }
 
