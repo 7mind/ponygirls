@@ -249,7 +249,9 @@ final class Accounts(metadata: Metadata,auth: Auth):
   * root-protected metadata transaction that commits whatever the operation returns (design D27). No password is
   * verified or hashed in such a transaction (owner decision Q266): the core is built with the derivations made before
   * it, and one that lacks a derivation ends `DerivationRequired` and is rolled back; the dispatcher makes the derivation
-  * by `hasher` with no transaction open and runs the operation again, in a new transaction. The service
+  * by `hasher` with no transaction open and runs the operation again, in a new transaction. `gate` is the one
+  * credential gate of the process (`Main`): sign-ins pass its bound for callers without a session, and the dispatcher
+  * makes the derivations of signed-in callers in its second bound (owner decision Q280). The service
   * boundary, cookie serialization and event logging stay in `Http`.
   */
 final class AccountPlane(metadata: Metadata,auth: Auth,accounts: Accounts,gate: CredentialGate,hasher: PasswordHasher,clock: DomainClock,loginAttempts: Int):
