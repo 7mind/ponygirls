@@ -606,4 +606,125 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
       "ch.jobkey" -> 1, "ch.jobq" -> 2), "the new job, the superseded one, and no finished job")
     assertEquals(finished.map(job => jobOf(storage, job.id)), finished)
   }}
+
+  // The unit's second decision, on one engine. An ingest reads in a first unit and stages outside any unit; in one
+  // process the engine orders the units of two ingests of a source and refuses neither. So what the first unit read
+  // decides nothing: these cases change the state between an ingest's staging and its unit, through the hook that
+  // `ClickHouseStorage.ingest` calls there, and hold what the unit then answers at its own head.
+  /** An ingest that was overtaken: what it answered, what it had staged, the state and the log as the other left them,
+    * and the statements of its unit. */
+  private final case class Overtaken(answer: Either[(String, String), IngestReceipt], staged: StagedRevision, left: (Map[(String, String), (String, Long)], Long), unit: List[String])
+  /** `owner`'s ingest of `request`, with `meanwhile` run between its staging and its unit, in the one process. */
+  private def overtaken(fixture: ClickHouseFixture, storage: ClickHouseStorage, wire: RecordingWire, owner: String, request: IngestRequest)(meanwhile: => Unit): Overtaken = {
+    var staged = Option.empty[StagedRevision]
+    var left = Option.empty[(Map[(String, String), (String, Long)], Long)]
+    var before = 0
+    val answer = try Right(storage.ingest(owner, request, request, { rows => staged = Some(rows); meanwhile; left = Some((state(fixture), slots(fixture))); before = wire.requests.size }))
+      catch { case refused: DomainError => Left(refused.code -> refused.detail) }
+    Overtaken(answer, staged.get, left.get, wire.requests.drop(before).map(ClickHouseFixture.named))
+  }
+  /** What an overtaken ingest leaves: the state and the log as the other left them, and what it staged under stages that
+    * hold its rows and that no row names. Its unit read at its own head and sent no block. */
+  private def asTheOtherLeftIt(fixture: ClickHouseFixture, lost: Overtaken, unit: List[String] = List("opening read", "several reads")): Unit = {
+    assertEquals((state(fixture), slots(fixture)), lost.left, "the state and the log are as the other left them")
+    val own = lost.staged.stages.map(_.id).toSet
+    assert(own.nonEmpty && own.subsetOf(stages(fixture)), s"the overtaken ingest staged rows under $own")
+    assertEquals(own.intersect(named(fixture)), Set.empty[String], "no row names what the overtaken ingest staged")
+    assertEquals(lost.unit, unit, "the unit read at its own head and sent no block")
+  }
+  /** How many rows of `kind` the state holds. */
+  private def rowsOf(fixture: ClickHouseFixture, kind: String): Int = state(fixture).keySet.count(_._1 == kind)
+
+  test("an ingest whose request another ingest stored between its staging and its unit, in one process, answers that ingest's receipt: the unit decides again at its own head, and the revision is there once") { ClickHouseFixture { fixture =>
+    val (storage, wire) = recorded(fixture)
+    val of = identity()
+    val id = storage.ingest("a", revision(of, 0, List("u1" -> "one"))).sessionId
+    val next = revision(of, 1, List("u1" -> "one", "a1" -> "two"))
+    var won = Option.empty[IngestReceipt]
+    val lost = overtaken(fixture, storage, wire, "a", next) { won = Some(storage.ingest("a", next)) }
+    assertEquals((won.get.sessionId, won.get.revision), (id, 2))
+    assertEquals(lost.answer, Right(won.get), "the receipt of the ingest that stored the request, not one of its own")
+    asTheOtherLeftIt(fixture, lost)
+    assertEquals((rowsOf(fixture, "ch.rev"), rowsOf(fixture, "ch.receipt"), storage.statuses("a", 0, 100).total), (2, 2, 2))
+    assertEquals(store(storage).headSnapshot("a", id), next)
+    assertEquals(storage.ingest("a", next), won.get, "and so answers every later repeat")
+  }}
+
+  test("an ingest whose source another request advanced between its staging and its unit, in one process, is a conflict that names the new head, and the head is the other request's revision") { ClickHouseFixture { fixture =>
+    val (storage, wire) = recorded(fixture)
+    val of = identity()
+    val id = storage.ingest("a", revision(of, 0, List("u1" -> "one"))).sessionId
+    val next = revision(of, 1, List("u1" -> "one", "a1" -> "two"))
+    val rival = revision(of, 1, List("u1" -> "one", "a1" -> "another answer"))
+    var won = Option.empty[IngestReceipt]
+    val lost = overtaken(fixture, storage, wire, "a", next) { won = Some(storage.ingest("a", rival)) }
+    assertEquals((won.get.sessionId, won.get.revision), (id, 2))
+    assertEquals(lost.answer, Left("conflict" -> "expected revision mismatch; current=2"))
+    asTheOtherLeftIt(fixture, lost)
+    assertEquals((rowsOf(fixture, "ch.rev"), rowsOf(fixture, "ch.receipt"), storage.statuses("a", 0, 100).total), (2, 2, 2))
+    assertEquals(store(storage).headSnapshot("a", id), rival)
+    // The same content under another request id is no repeat either: a conflict, as for any request after a head that moved.
+    val third = revision(of, 2, List("u1" -> "one", "a1" -> "another answer", "u2" -> "three"))
+    val relabelled = overtaken(fixture, storage, wire, "a", third) { storage.ingest("a", again(third, 2)); () }
+    assertEquals(relabelled.answer, Left("conflict" -> "expected revision mismatch; current=3"))
+    asTheOtherLeftIt(fixture, relabelled)
+    assertEquals(rowsOf(fixture, "ch.rev"), 3)
+  }}
+
+  test("a source's first revision by two requests, the second stored between the first's staging and its unit, in one process: the source key names one source, the other's, and the overtaken request is a conflict; the same request from both answers the one receipt") { ClickHouseFixture { fixture =>
+    val (storage, wire) = recorded(fixture)
+    val of = identity()
+    val mine = revision(of, 0, List("u1" -> "one"))
+    val rival = revision(of, 0, List("u1" -> "another first message"))
+    var won = Option.empty[IngestReceipt]
+    val lost = overtaken(fixture, storage, wire, "a", mine) { won = Some(storage.ingest("a", rival)) }
+    // The unit asked for the rows of the source it had staged under, found the key naming another, and read that one's.
+    val unit = List("opening read", "several reads", "several reads")
+    assertEquals(lost.answer, Left("conflict" -> "expected revision mismatch; current=1"))
+    asTheOtherLeftIt(fixture, lost, unit)
+    assertNotEquals(lost.staged.source, won.get.sessionId, "each staged its rows under an id of its own")
+    assertEquals((rowsOf(fixture, "ch.source"), rowsOf(fixture, "ch.src"), rowsOf(fixture, "ch.rev"), rowsOf(fixture, "ch.receipt")), (1, 1, 1, 1))
+    assertEquals(state(fixture).collect { case (("ch.source", _), (body, _)) => body }.toList, List(won.get.sessionId.toString), "the source key names the source that was stored")
+    assertEquals((source(storage, won.get.sessionId).head, store(storage).headSnapshot("a", won.get.sessionId)), (1, rival))
+    // The same request from both: the one whose unit comes second answers the first's receipt.
+    val same = revision(identity(), 0, List("u1" -> "one"))
+    var first = Option.empty[IngestReceipt]
+    val repeated = overtaken(fixture, storage, wire, "a", same) { first = Some(storage.ingest("a", same)) }
+    assertEquals(repeated.answer, Right(first.get))
+    asTheOtherLeftIt(fixture, repeated, unit)
+    assertEquals((rowsOf(fixture, "ch.source"), rowsOf(fixture, "ch.src"), rowsOf(fixture, "ch.rev"), rowsOf(fixture, "ch.receipt")), (2, 2, 2, 2))
+  }}
+
+  test("an ingest whose owner was disabled between its staging and its unit is unauthorized and puts nothing; with the owner enabled the request made again is the next revision") { ClickHouseFixture { fixture =>
+    val (storage, wire) = recorded(fixture)
+    val of = identity()
+    val id = storage.ingest("a", revision(of, 0, List("u1" -> "one"))).sessionId
+    val next = revision(of, 1, List("u1" -> "one", "a1" -> "two"))
+    val epoch = storage.security()
+    val lost = overtaken(fixture, storage, wire, "a", next) { storage.writing(Users.enable(_, "a", false)) }
+    assertEquals(lost.answer, Left("unauthorized" -> "owner disabled"))
+    asTheOtherLeftIt(fixture, lost)
+    assertEquals((source(storage, id).head, rowsOf(fixture, "ch.rev"), storage.security()), (1, 1, epoch + 1))
+    // So for a source's first revision.
+    val fresh = overtaken(fixture, storage, wire, "b", revision(identity(), 0, List("u1" -> "one"))) { storage.writing(Users.enable(_, "b", false)) }
+    assertEquals(fresh.answer, Left("unauthorized" -> "owner disabled"))
+    asTheOtherLeftIt(fixture, fresh)
+    assertEquals((rowsOf(fixture, "ch.source"), rowsOf(fixture, "ch.src")), (1, 1))
+    storage.writing(Users.enable(_, "a", true))
+    val receipt = storage.ingest("a", next)
+    assertEquals((receipt.sessionId, receipt.revision, store(storage).headSnapshot("a", id)), (id, 2, next))
+  }}
+
+  test("an ingest whose source was purged between its staging and its unit is gone and puts nothing: the source stays purged, at the head it had") { ClickHouseFixture { fixture =>
+    val (storage, wire) = recorded(fixture)
+    val of = identity()
+    val id = storage.ingest("a", revision(of, 0, List("u1" -> "one"))).sessionId
+    val next = revision(of, 1, List("u1" -> "one", "a1" -> "two"))
+    // A purged source, as the owner's purge leaves its row (slice A5).
+    val live = source(storage, id)
+    val lost = overtaken(fixture, storage, wire, "a", next) { storage.writing(_.put(SrcRow.row(live.copy(tombstone = true)))) }
+    assertEquals(lost.answer, Left("gone" -> "source purged; use a new collector namespace to restore"))
+    asTheOtherLeftIt(fixture, lost)
+    assertEquals((source(storage, id), rowsOf(fixture, "ch.rev"), rowsOf(fixture, "ch.receipt")), (live.copy(tombstone = true), 1, 1))
+  }}
 }
