@@ -36,7 +36,7 @@ scenario control-no-sync fsync=none expect=loss cuts=random:5,acked:5
 scenario control-files-only fsync=files submitters=1 expect=loss cuts=acked:10
 scenario control-directories-only fsync=directories expect=loss cuts=random:5,acked:5
 # The engine's tables as it makes them: cuts a few seconds apart, at every point.
-scenario power cuts=random:30,acked:30,insert:1-60,readback:20,staged:1-40,race:1-50,merge-control:15,merge-staged:10,merged:15,mutation:8,mutated:8,start:15
+scenario power renew=40 cuts=random:30,acked:30,insert:1-60,readback:20,staged:1-40,race:1-50,merge-control:15,merge-staged:10,merged:15,mutation:8,mutated:8,start:15
 # The same after a minute of units: every part a merge wrote in the kernel's last half minute is then on the disk without its data.
 scenario long submitters=2 cuts=long:900-900,long:900-900
 # What a merged part's durability rests on. A test arrangement: the parts a merge replaced are removed after 1 s
