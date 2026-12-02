@@ -4,7 +4,7 @@ import blabber.application.{ChatService, PostLimiter, RoomSignals, SearchService
 import blabber.auth.{AccountLayer, BlabberAuth, DeclaredIds, PublishedAuth, Standing}
 import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
-import blabber.retrieval.{EmbeddingClients, MessageIndexer, SearchIndex}
+import blabber.retrieval.{EmbeddingClients, MessageIndexer, PartBounds, SearchIndex}
 import blabber.storage.{BlabberStorage, PostgresBlabberStorage}
 import cats.effect.{ExitCode, IO, IOApp, Resource}
 import cats.syntax.all.*
@@ -95,6 +95,10 @@ object Main extends IOApp {
       }
     loop(None)
   }
+  /** The indexer of a serving process, which its chat service and its search service share: the configured
+    * projection, and for the projection at start the production bounds of one call of the index
+    * ([[PartBounds.Production]]), whatever the configuration. The only place where the server builds one. */
+  private[blabber] def messageIndexer(config: Config): MessageIndexer = new MessageIndexer(config.retrieval.policy, PartBounds.Production)
   private def serveOwned(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], storage: BlabberStorage,
     embedding: Option[EmbeddingClients], runtime: ImperativeRuntime, address: (Host, Port)): IO[Unit] =
     (RoomSignals.create, Connections.create, LiveCommits.create).flatMapN { (signals, connections, commits) =>
@@ -102,7 +106,7 @@ object Main extends IOApp {
     val notice: String => IO[Unit] = line => IO.println(s"$Service: $line")
     AccountLayer.create(storage.accounts, new DeclaredIds(notice).installation(storage.declared), published, runtime, config.indexing,
       Http.json, Http.labelled, Http.BodyReadTimeout, notice).flatMap { accounts =>
-    val indexer = new MessageIndexer(config.retrieval.policy)
+    val indexer = messageIndexer(config)
     // Requests through the storage's chat store; retention through its background one (the background admission of
     // the same pool). The live hints learn of commits through `commits`.
     val service = new ChatService(storage.chat, storage.background, signals,
