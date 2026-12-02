@@ -353,6 +353,95 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     }
   }
 
+  // The other half, which no case pinned before the credential store's move (slice C1): an in-service (imperative) account's
+  // sign-in ends the live session its request presented, its own or another account's. The shared core hands the presented
+  // secret to Chronicle's sessions as `replaced` (ImperativeAccounts.establish), and AccountStore.establish (Auth.scala) runs,
+  // after its insert, `DELETE FROM ch_sessions s USING ch_users u WHERE s.hash=? AND u.id=s.owner AND <the session is live>`,
+  // which names no owner. Both routes hand the secret over: the dispatcher's request (`sessionSecret`) and Auth.legacyLogin
+  // (`previous`). A refused sign-in ends nothing, and no session but the presented one ends.
+  test("an imperative account's sign-in with a live cookie ends that cookie's session, its own or a configured account's, on both routes; a refused sign-in ends none") {
+    fixture(Settings(accounts=true,approval=false,secure=false)).use { f =>
+      def account(name: String,password: String,cookie: String): IO[Reply] = f.post("/login",Some(cookie),None,s"""{"login":"$name","password":"$password"}""")
+      def legacy(name: String,password: String,cookie: String): IO[Reply] =
+        f.send(Method.POST,"/api/login",Wire.encode(LoginRequest.codecJson,LoginRequest(name,password)).noSpaces,f.browser(Some(cookie)))
+      def reads(cookies: Reply*): IO[List[String]] = cookies.toList.traverse(reply => f.get("",Some(reply.cookie)).map(readUser))
+      for {
+        name <- IO(username())
+        own <- f.signup(name)
+        configured <- f.login("a","synthetic")
+        // Refused: a wrong password, on each route, each presenting a live session.
+        wrongAccount <- account(name,"wrong "+imperativePassword,own.cookie)
+        wrongLegacy <- legacy(name,"wrong "+imperativePassword,configured.cookie)
+        afterRefused <- reads(own,configured)
+        // Its own session presented on the account route, then the session that set on the legacy route.
+        second <- account(name,imperativePassword,own.cookie)
+        afterSecond <- reads(own,second,configured)
+        third <- legacy(name,imperativePassword,second.cookie)
+        afterThird <- reads(second,third,configured)
+        // A configured account's session presented on the account route, and another of its sessions on the legacy route.
+        fourth <- account(name,imperativePassword,configured.cookie)
+        afterFourth <- reads(configured,fourth,third)
+        again <- f.login("a","synthetic")
+        fifth <- legacy(name,imperativePassword,again.cookie)
+        afterFifth <- reads(again,fifth,fourth,third)
+        _ <- IO {
+          assertEquals(List(wrongAccount.status,wrongLegacy.status),List(401,401))
+          assert(wrongAccount.setCookies.isEmpty && wrongLegacy.setCookies.isEmpty,"a refused sign-in set a cookie")
+          assertEquals(afterRefused,List(s"200 $name","200 a"),"the presented sessions after the refused sign-ins")
+          List(own,configured,second,third,fourth,again,fifth).foreach(reply => assert(reply.status==200 && reply.setCookies.size==1,"a sign-in that sets one cookie"))
+          assert(List(own,configured,second,third,fourth,again,fifth).map(_.secret).distinct.size==7,"each sign-in sets a session of its own")
+          assertEquals(afterSecond,List("401 -",s"200 $name","200 a"),"its own session presented on the account route: that session, the new one, another account's")
+          assertEquals(afterThird,List("401 -",s"200 $name","200 a"),"its own session presented on the legacy route: that session, the new one, another account's")
+          assertEquals(afterFourth,List("401 -",s"200 $name",s"200 $name"),"a configured account's session presented on the account route: that session, the new one, the account's earlier one")
+          assertEquals(afterFifth,List("401 -",s"200 $name",s"200 $name",s"200 $name"),"a configured account's session presented on the legacy route: that session, the new one, the account's earlier ones")
+        }
+      } yield ()
+    }.unsafeRunSync()
+  }
+
+  // Pinned before the credential store's move (slice C1): the revoke route reads its path's id as a UUID before it looks any
+  // token up (Auth.revokeAccountToken: `scala.util.Try(UUID.fromString(id)).getOrElse(throw DomainError("not-found","token not
+  // found"))`, after the session, the owner's mutex and the actor). A text that is no UUID answers as an unknown token does and
+  // names no token: the standard id of the shared account library (`issued-` and a UUID) is such a text here. What is compared
+  // is the UUID and not its text: java.util.UUID reads the hex digits in either case, so the id in upper case names the token.
+  test("a token id that is no UUID is not-found on the revoke route, as an unknown token's is: status, literal body, headers, no cookie, nothing revoked; the id in upper case names the token") {
+    fixture(Settings(accounts=false,approval=false,secure=false)).use { f =>
+      /** The status of a `whoami` over MCP with the bearer `secret`. */
+      def bearer(secret: String): IO[Int] = f.send(Method.POST,"/mcp","""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami","arguments":{}}}""",
+        List("Origin"->f.config.allowedOrigin,"Content-Type"->"application/json","Accept"->"application/json, text/event-stream","Authorization"->s"Bearer $secret")).map(_.status)
+      for {
+        a <- f.login("a","synthetic")
+        revoke=(id: String) => f.post(s"/tokens/$id/revoke",Some(a.cookie),Some("a"),"{}")
+        // Three tokens, for one whose id has a letter among its hex digits (all but three in ten million ids have one).
+        issued <- List("first","second","third").traverse(name => f.post("/tokens",Some(a.cookie),Some("a"),s"""{"name":"$name","scopes":["Read"]}"""))
+        tokens <- IO(issued.map { reply =>
+          val json=Wire.parse(reply.body).hcursor
+          (json.downField("token").get[String]("id").fold(_ => fail("the issue answered no id"),identity),json.get[String]("secret").fold(_ => fail("the issue answered no secret"),identity))
+        })
+        chosen <- IO(tokens.find((id,_) => id!=id.toUpperCase).getOrElse(fail("no issued id has a letter")))
+        id=chosen._1
+        refused <- List(
+          "a word" -> "nope",
+          "the shared library's standard id" -> s"issued-$id",
+          "the id without its hyphens" -> id.replace("-",""),
+          "the id and a digit more" -> (id+"0"),
+          "the id with a letter that is no hex digit" -> (id.init+"g"),
+          "an unknown UUID" -> UUID.randomUUID().toString
+        ).traverse((what,text) => revoke(text).map(what -> _))
+        afterRefused <- tokens.traverse((_,secret) => bearer(secret))
+        upper <- revoke(id.toUpperCase)
+        afterUpper <- tokens.traverse((_,secret) => bearer(secret))
+        _ <- IO {
+          assert(issued.forall(_.status==200) && tokens.map(_._1).distinct.size==3 && tokens.forall((id,_) => id==UUID.fromString(id).toString),"three tokens issued, their ids canonical UUIDs")
+          refused.foreach((what,reply) => exactly(reply,404,failureBody("not-found"),jsonHeaders(failureBody("not-found")),what))
+          assertEquals(afterRefused,List(200,200,200),"every token authenticates after the refused revocations")
+          exactly(upper,200,"""{"ok":true}""",jsonHeaders("""{"ok":true}""","Set-Cookie"->setCookie(a.secret,false)),"the revocation by the id in upper case")
+          assertEquals(afterUpper,tokens.map((other,_) => if(other==id) 401 else 200),"the token of that id is revoked, and no other")
+        }
+      } yield ()
+    }.unsafeRunSync()
+  }
+
   test("Retry-After on the sign-in window's 429, the dispatcher's 503 and a 503 raised outside the dispatcher, with its log line") {
     fixture(Settings(accounts=true,approval=false,secure=false)).use { f =>
       val unavailable=failureBody("unavailable")
