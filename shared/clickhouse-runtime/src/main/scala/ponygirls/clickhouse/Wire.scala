@@ -35,7 +35,16 @@ object Endpoint {
 
 /** One request of ClickHouse's HTTP interface: the query string, the body, and how long the client waits for the whole
   * answer. */
-final case class WireRequest(query: List[(String, String)], body: Array[Byte], contentType: Option[String], within: FiniteDuration)
+final case class WireRequest(query: List[(String, String)], body: Array[Byte], contentType: Option[String], within: FiniteDuration) {
+  /** The target of the request as its line holds it: `/?` and the fields of the query string, each a name and a value
+    * in their encoded form. What the server's limits on a request's line are held against ([[RequestLimits]]). */
+  private[clickhouse] def target: String = query.map((name, value) => WireRequest.encoded(name) + "=" + WireRequest.encoded(value)).mkString("/?", "&", "")
+}
+object WireRequest {
+  /** A name or a value of a field as a request's line holds it: a letter, a digit and `.`, `-`, `*`, `_` as they are,
+    * a space as `+`, every other byte of the UTF-8 form as `%XX`. */
+  private[clickhouse] def encoded(text: String): String = URLEncoder.encode(text, StandardCharsets.UTF_8)
+}
 /** The answer: the status, `X-ClickHouse-Exception-Code`, `X-ClickHouse-Summary`, `X-ClickHouse-Query-Id` and the whole
   * body. */
 final case class WireAnswer(status: Int, exceptionCode: Option[String], summary: Option[String], queryId: Option[String], body: Array[Byte])
@@ -84,8 +93,7 @@ final class HttpWire private (endpoint: Endpoint, http: HttpClient, maxAnswerByt
   /** `method` is always `POST` in the engine; the suites also send a `GET`, the request the JDK client would repeat. */
   private[clickhouse] def exchange(method: String, request: WireRequest): WireAnswer = {
     require(request.body.nonEmpty, "a request has a body")
-    val query = request.query.map((name, value) => HttpWire.encode(name) + "=" + HttpWire.encode(value)).mkString("&")
-    val builder = HttpRequest.newBuilder(URI.create(base + "/?" + query)).version(HttpClient.Version.HTTP_1_1)
+    val builder = HttpRequest.newBuilder(URI.create(base + request.target)).version(HttpClient.Version.HTTP_1_1)
       .method(method, new HttpWire.OnceBody(request.body)).header("X-ClickHouse-User", endpoint.user)
     endpoint.passwordFile.foreach { file =>
       val password = HttpWire.password(file)
@@ -127,8 +135,6 @@ object HttpWire {
       .proxy(HttpClient.Builder.NO_PROXY).connectTimeout(JavaDuration.ofNanos(connectTimeout.toNanos)).build()
     new HttpWire(endpoint, http, maxAnswerBytes)
   }
-
-  private def encode(text: String): String = URLEncoder.encode(text, StandardCharsets.UTF_8)
 
   /** Whether a character can be part of the value of an HTTP header as the JDK's client takes one: tab, and U+0020 to
     * U+00FF without U+007F. */
