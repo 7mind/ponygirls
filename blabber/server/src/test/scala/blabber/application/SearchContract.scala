@@ -1,6 +1,7 @@
 package blabber.application
 
 import blabber.domain.*
+import blabber.retrieval.MessageIndexer
 import blabber.storage.{ChatReads, ChatStore, ChatTransaction, Pending, PullRule, SessionPull}
 import blabber.support.*
 import blabber.support.Fixtures.*
@@ -240,6 +241,34 @@ trait SearchContract { self: ContractBase =>
         IndexCalls(Vector.empty, Vector.empty), IndexCalls(Vector.empty, Vector.empty)))
       found <- world.find(Alice, "harbour", limit = 1)
       _ = assertEquals(found.total, (SearchService.ProjectionBatch + beyond).toLong)
+    } yield () } })
+  }
+
+  test(s"the projection at start hands a batch whose bodies are heavier than ${MessageIndexer.PartBodyBytes} bytes to the index in parts, each within that weight or one message, one call a part in the order of the messages and all in the batch's one unit of work: no call is given the projections of the whole batch [${label}]") {
+    val roomy = limits.copy(bodyBytes = 1024 * 1024, postsPerMinute = 6000)
+    val K = 1024
+    // Eight bodies of one batch, 2.8 MiB together: a common word, then a short word of the body's own to its size.
+    val sizes = Vector(300 * K, 300 * K, 300 * K, 600 * K, 10, 10, 700 * K, 700 * K)
+    val bodies = sizes.zipWithIndex.map((size, n) => ("harbour " + (('a' + n).toChar.toString * 3 + " ") * (size / 4)).take(size))
+    run(around(new IndexCallsStore(_)).use { (store, index) => World.create(store, roomy).flatMap { world => for {
+      _ <- world.attach(Alice, "pi:a1", "api")
+      _ <- bodies.traverse_(body => world.post(Alice, "pi:a1", body))
+      before <- (world.store.used, index.units, index.handed).tupled
+      _ <- world.search.reproject
+      after <- (world.store.used, index.units, index.handed).tupled
+      sources = (seqs: Range) => seqs.toVector.map(blabber.storage.SearchSource.id(MainRoom, _))
+      // Two reads, the batch's unit and the unit that finds no more. The batch's unit calls the index four times: three
+      // bodies of 300 KiB, where the fourth would pass the bound; 600 KiB and the two small ones; then each of 700 KiB.
+      _ = assertEquals(after._1.ended - before._1.ended, 2 + 2)
+      _ = assertEquals(after._2.drop(before._2.size), Vector(IndexCalls(Vector.empty, Vector(sources(1 to 3), sources(4 to 6), sources(7 to 7), sources(8 to 8))),
+        IndexCalls(Vector.empty, Vector.empty)))
+      // What each call was given: at most the bound's bytes of bodies, where one call for the batch would have been
+      // given all eight projections and their 2.8 MiB.
+      handed = after._3.drop(before._3.size)
+      _ = assertEquals(handed, Vector((3, 900L * K), (3, 600L * K + 20), (1, 700L * K), (1, 700L * K)))
+      _ = assert(handed.forall(_._2 <= MessageIndexer.PartBodyBytes) && sizes.sum > 2 * MessageIndexer.PartBodyBytes, handed.toString)
+      found <- world.find(Alice, "harbour", limit = 1)
+      _ = assertEquals(found.total, sizes.size.toLong)
     } yield () } })
   }
 

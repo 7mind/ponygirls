@@ -398,7 +398,10 @@ trait ChatTransaction extends ChatReads {
     * sources it holds as projected already and write the others alone, reading what they need together and not
     * source by source: a caller that projects again what it holds (the projection at start) gives a unit's sources
     * in one call, so that a start costs such a store a read for each batch and not one for each retained message.
-    * Nothing for no source. */
+    * The caller bounds what one call weighs: the call is made once a batch, or once for each part of a batch whose
+    * bodies are heavier together than its bound ([[blabber.retrieval.MessageIndexer.PartBodyBytes]]), the parts in
+    * the order of the batch, so that neither the caller nor a store holds the projections of a whole batch of the
+    * largest bodies at once. Nothing for no source. */
   def indexSources(sources: Vector[SourceProjection]): Unit
   /** Removes every row the search index holds for the source; nothing for a source it does not hold. */
   def purgeSource(id: String): Unit

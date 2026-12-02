@@ -16,13 +16,19 @@ final case class IndexCalls(single: Vector[String], together: Vector[Vector[Stri
   * only. */
 final class IndexCallsStore(inner: ChatStore) extends ChatStore {
   private val noted = new AtomicReference(Vector.empty[IndexCalls])
+  private val weights = new AtomicReference(Vector.empty[(Int, Long)])
   /** The calls of each unit of work so far. */
   def units: IO[Vector[IndexCalls]] = IO(noted.get)
+  /** What each call of either primitive was given, in the order of the calls, also of a unit whose work threw: how
+    * many projections, and the UTF-8 bytes of their chunks' text (the bodies they copy). */
+  def handed: IO[Vector[(Int, Long)]] = IO(weights.get)
+  private def weighed(sources: Vector[SourceProjection]): Unit =
+    weights.updateAndGet(_ :+ (sources.size, sources.iterator.flatMap(_.chunks).map(_.text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong).sum))
   def transaction[A](work: ChatTransaction => A): IO[A] = inner.transaction { transaction =>
     var calls = IndexCalls(Vector.empty, Vector.empty)
     val result = work(new ForwardingTransaction(transaction) {
-      override def indexSource(source: SourceProjection): Unit = { calls = calls.copy(single = calls.single :+ source.id); super.indexSource(source) }
-      override def indexSources(sources: Vector[SourceProjection]): Unit = { calls = calls.copy(together = calls.together :+ sources.map(_.id)); super.indexSources(sources) }
+      override def indexSource(source: SourceProjection): Unit = { calls = calls.copy(single = calls.single :+ source.id); weighed(Vector(source)); super.indexSource(source) }
+      override def indexSources(sources: Vector[SourceProjection]): Unit = { calls = calls.copy(together = calls.together :+ sources.map(_.id)); weighed(sources); super.indexSources(sources) }
     })
     noted.updateAndGet(_ :+ calls)
     result
