@@ -8,6 +8,8 @@ import { QUESTION_TABS, type QuestionRow, type QuestionsAction, type QuestionsCo
 import type { QuestionScope } from './questions.ts';
 
 export const QUESTIONS_TITLE = 'Cuckoo standing questions';
+/** The title where the full one would not leave room for the three tabs. */
+const QUESTIONS_SHORT_TITLE = 'Cuckoo questions';
 
 function plainText(value: string): string {
   return value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
@@ -69,7 +71,7 @@ function appliedKeys(state: QuestionsState): AppliedKeys {
   const present = editable && row !== undefined && row.change !== 'removed';
   return {
     toggle: present, inherit: present && row.overridden, edit: present && row.owned,
-    remove: present && row.owned, restore: editable && row !== undefined && row.change === 'removed', add: editable,
+    remove: present && row.owned, restore: editable && row !== undefined && row.change === 'removed', add: editable && scope.room,
     save: editable && scope.changes > 0, discard: state.scopes.some(item => item.changes > 0),
   };
 }
@@ -116,9 +118,10 @@ export class QuestionsPanel extends PanelLayout {
     const tabs = { active: QUESTION_TABS.indexOf(state.scope), labels };
     // The count is shown only where the title and every tab stay whole beside it.
     const count = `${state.asked} asked at every checkpoint`;
-    const leftWidth = '── '.length + visibleWidth(QUESTIONS_TITLE) + 2 + labels.reduce((sum, label) => sum + visibleWidth(label) + 2, 0) + labels.length - 1;
-    const countFits = leftWidth + 1 <= w - '──'.length - (visibleWidth(count) + 2) - 2;
-    const title = frameTitle(theme, w, { title: QUESTIONS_TITLE, tabs, ...(countFits ? { right: theme.fg('muted', count) } : {}) }, 'none');
+    const leftWidth = (name: string): number => '── '.length + visibleWidth(name) + 2 + labels.reduce((sum, label) => sum + visibleWidth(label) + 2, 0) + labels.length - 1;
+    const fits = (name: string, right: number): boolean => leftWidth(name) + 1 <= w - '──'.length - right - 2;
+    const name = fits(QUESTIONS_TITLE, 0) ? QUESTIONS_TITLE : QUESTIONS_SHORT_TITLE;
+    const title = frameTitle(theme, w, { title: name, tabs, ...(fits(name, visibleWidth(count) + 2) ? { right: theme.fg('muted', count) } : {}) }, 'none');
 
     const localCell = (row: QuestionRow): string => row.localText + (row.staged ? STAGED_MARK : '');
     const effectiveCell = (row: QuestionRow): string => `${row.effectiveText} · ${row.origin}`;

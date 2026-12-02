@@ -70,6 +70,20 @@ test('at 72 columns the From column is dropped and named; the question, its stat
   assert.equal(p.lines(93)[0], '── Cuckoo standing questions   session*   project   global  ── 5 asked at every checkpoint ──');
 });
 
+test('from 60 columns the three tabs are in the title, with or without unsaved changes', async () => {
+  const p = pane(mockupQuestions());
+  for (const width of [60, 63, 64, 72]) assert.match(p.lines(width)[0], /^── Cuckoo (standing )?questions   session   project   global  ─+$/, String(width));
+  assert.equal(p.lines(60)[0], `── Cuckoo questions   session   project   global  ${'─'.repeat(10)}`);
+  assert.equal(p.lines(64)[0], '── Cuckoo standing questions   session   project   global  ─────');
+  await p.press(' ', TAB, ' ', TAB, ' ', TAB);
+  assert.equal(p.lines(60)[0], `── Cuckoo questions   session*   project*   global*  ${'─'.repeat(7)}`);
+  // Pointer geometry follows the title that is drawn.
+  const frame = () => renderLayoutFrame(p.panel, 60, 24, () => {}).lines.map(line => line.replace(/\x1b\[[0-9;]*m/g, '').trimEnd());
+  frame(); const title = frame()[0];
+  p.panel.handleMouse({ type: 'click', button: 'left', x: title.indexOf('global') + 1, y: 0, screenX: 0, screenY: 0, width: 60, height: 24, shift: false, alt: false, ctrl: false });
+  assert.equal(frame().some(line => line.startsWith('Saved to ~/.pi/agent/cuckoo-questions.json')), true);
+});
+
 test('what the pane says as the settings pane does, it says in the same words', async () => {
   const settings = () => {
     let layers = { global: {}, project: {}, session: {} };
@@ -222,11 +236,55 @@ test('d stages a removal that d takes back; a staged row is dimmed in place and 
   assert.deepEqual(q.writes, ['session']);
   assert.deepEqual(q.session(), { questions: [{ id: 'q-abc00000', question: SESSION_QUESTION.question }], enabled: {} });
   assert.equal(p.lines(108).filter(line => line.includes('How many of the 55')).length, 2, 'one row and its detail');
-  // A question that was never saved is dropped at once.
-  p.inputs.push('Dropped before it was saved?'); await p.press('a');
-  assert.match(p.lines(108).join('\n'), /Dropped before it was saved\?\s+session   new •/);
+});
+
+test('d on a new row marks it removed in its place and d restores it; the neighbour is never the one removed', async () => {
+  const q = mockupQuestions(); const p = pane(q);
+  // The reviewed sequence: one saved project question; a, a text, d, d, ^S.
+  p.inputs.push('Added, removed and restored?');
+  await p.press(TAB, 'a');
+  assert.match(rowOf(p.lines(108), 'Added, removed'), /^▌ \[x\] Added, removed and restored\?\s+project   new •     on · project$/);
   await p.press('d');
-  assert.doesNotMatch(p.lines(108).join('\n'), /Dropped before|unsaved/);
+  assert.deepEqual(p.lines(108).slice(-8), [
+    '  [x] Is anything of this work deployed that is not on main?              project   on         on · project',
+    '▌ [ ] Added, removed and restored?                                        project   removed •  off · project',
+    '────────────────────────────────────────────────────────────────────────────────────────────────────────────',
+    'Added, removed and restored?',
+    'q-abc00000 · project question, removed (not saved).',
+    'Saved to .pi/cuckoo-questions.json',
+    '1 unsaved change in project',
+    '↑↓ select  tab scope  d restore  a add  ^S save  esc discard and close',
+  ]);
+  await p.press('d');
+  assert.match(rowOf(p.lines(108), 'Added, removed'), /^▌ \[x\] Added, removed and restored\?\s+project   new •     on · project$/);
+  assert.match(rowOf(p.lines(108), 'Is anything'), /\[x\] Is anything of this work deployed that is not on main\?\s+project   on        on · project$/);
+  await p.press(SAVE);
+  assert.deepEqual(q.project.read().questions, [PROJECT_QUESTION, { id: 'q-abc00000', question: 'Added, removed and restored?' }]);
+  // A row that is new and removed is not written by the save, and is gone after it.
+  p.inputs.push('Never saved?');
+  await p.press('a', ' ', 'd', UP, ' ');
+  assert.equal(p.lines(108).at(-2), '2 unsaved changes in project');
+  await p.press(SAVE);
+  assert.deepEqual(q.project.read(), { questions: [PROJECT_QUESTION, { id: 'q-abc00000', question: 'Added, removed and restored?' }], enabled: { 'review-loop': true, 'q-abc00000': false } });
+  assert.doesNotMatch(p.lines(108).join('\n'), /Never saved|unsaved/);
+  // Only such a row staged: the save writes nothing.
+  const writes = q.writes.length;
+  p.inputs.push('Nor this one?'); await p.press('a', 'd', SAVE);
+  assert.equal(q.writes.length, writes); assert.doesNotMatch(p.lines(108).join('\n'), /Nor this one|unsaved/);
+});
+
+test('d on a saved row whose text was edited stages its removal, and restoring it brings the edit back', async () => {
+  const q = mockupQuestions(); const p = pane(q);
+  p.edits.push('Is anything of this work deployed that is not verified?');
+  await p.press(TAB, END, 'e', 'd');
+  assert.doesNotMatch(p.lines(108).join('\n'), /Draft unchanged/);
+  assert.match(rowOf(p.lines(108), 'Is anything'), /^▌ \[ \] Is anything of this work deployed that is not on main\?\s+project   removed •  off · project$/);
+  assert.equal(p.lines(108).at(-2), '1 unsaved change in project');
+  await p.press('d');
+  assert.match(rowOf(p.lines(108), 'Is anything'), /^▌ \[x\] Is anything of this work deployed that is not verified\?\s+project   on •      on · project$/);
+  assert.ok(p.lines(108).includes('q-19d3b5f2 · project question, edited (not saved).'));
+  await p.press('d', SAVE);
+  assert.deepEqual(q.project.read().questions, []);
 });
 
 test('^S saves the selected tab only; the drafts of the other tabs survive it, and esc discards what is left', async () => {
@@ -253,14 +311,39 @@ test('^S saves the selected tab only; the drafts of the other tabs survive it, a
   assert.match(again.lines(108)[0], /session\*/);
 });
 
-test('a layer takes at most 32 questions; the pane refuses the one too many when it is added, not at the save', async () => {
+test('a is offered only while the layer has room for one more of its 32 questions; a full layer is still refused at the save', async () => {
   const q = mockupQuestions();
-  q.global.write({ questions: Array.from({ length: MAX_QUESTIONS }, (_, index) => ({ id: `q-${index}`, question: `Question ${index}?` })), enabled: {} });
+  const full = Array.from({ length: MAX_QUESTIONS }, (_, index) => ({ id: `q-${index}`, question: `Question ${index}?` }));
+  q.global.write({ questions: full, enabled: {} });
   const p = pane(q);
-  p.inputs.push('One too many?'); await p.press(TAB, TAB, 'a');
-  assert.equal(p.lines(108).at(-2), 'Draft unchanged: At most 32 global standing questions are allowed');
-  p.inputs.push('In place of the removed one?'); await p.press(END, 'd', 'a', SAVE);
-  assert.equal(q.global.read().questions.length, MAX_QUESTIONS); assert.equal(q.global.read().questions.at(-1).question, 'In place of the removed one?');
+  await p.press(TAB, TAB);
+  assert.equal(p.lines(108).at(-1), '↑↓ select  tab scope  space toggle  esc close');
+  p.inputs.push('One too many?'); await p.press('a');
+  assert.equal(p.asked.length, 0, 'the key does nothing where its hint is not shown'); assert.doesNotMatch(p.lines(108).join('\n'), /unsaved|Draft/);
+  // A staged removal makes room, a staged addition takes it again.
+  await p.press(END, 'd');
+  assert.equal(p.lines(108).at(-1), '↑↓ select  tab scope  d restore  a add  ^S save  esc discard and close');
+  await p.press('a');
+  assert.deepEqual(p.asked, [['input', 'global']]);
+  assert.equal(p.lines(108).at(-1), '↑↓ select  tab scope  space toggle  e edit  d remove  ^S save  esc discard and close');
+  // Removing the new row makes room; restoring a removed row is not offered a second addition beside it.
+  await p.press('d');
+  assert.match(p.lines(108).at(-1), /d restore  a add  \^S save/);
+  await p.press('d', SAVE);
+  assert.equal(q.global.read().questions.length, MAX_QUESTIONS); assert.equal(q.global.read().questions.at(-1).question, 'One too many?');
+  assert.equal(p.lines(108).at(-1), '↑↓ select  tab scope  space toggle  e edit  d remove  esc close');
+  // The other tabs have room of their own.
+  await p.press(TAB);
+  assert.match(p.lines(108).at(-1), /a add/);
+  // Another session fills the layer while this pane holds an addition: the save refuses it.
+  const other = mockupQuestions();
+  other.global.write({ questions: full.slice(0, MAX_QUESTIONS - 1), enabled: {} });
+  const late = pane(other);
+  late.inputs.push('Staged while there was room?'); await late.press(TAB, TAB, 'a');
+  other.global.write({ questions: full, enabled: {} });
+  await late.press(SAVE);
+  assert.equal(late.lines(108).at(-2), 'Not saved: At most 32 global standing questions are allowed');
+  assert.equal(other.global.read().questions.at(-1).question, `Question ${MAX_QUESTIONS - 1}?`);
 });
 
 test('in an untrusted project the project tab says that project questions are ignored and offers no key that changes anything', async () => {

@@ -1,5 +1,5 @@
 import {
-  QUESTION_SCOPES, applyQuestionChanges, questionText, resolveQuestions,
+  MAX_QUESTIONS, QUESTION_SCOPES, applyQuestionChanges, questionText, resolveQuestions,
   type QuestionChange, type QuestionLayer, type QuestionLayers, type QuestionOrigin, type QuestionScope, type QuestionSnapshot, type StandingQuestion, type VisibleQuestion,
 } from './questions.ts';
 
@@ -51,6 +51,8 @@ export interface QuestionsScopeState {
   readonly scope: QuestionScope;
   readonly changes: number;
   readonly editable: boolean;
+  /** The layer, with what is staged, can take one more question. */
+  readonly room: boolean;
   /** Where the scope is saved, as shown to the user; empty for the session. */
   readonly target: string;
 }
@@ -72,7 +74,10 @@ export interface QuestionsAction {
   run(signal: AbortSignal): Promise<void>;
 }
 
-/** What one tab has staged. `switches` holds null where the layer's own switch is to be removed. */
+/**
+ * What one tab has staged. `switches` holds null where the layer's own switch is to be removed. `removed` names saved
+ * and new questions alike; what else is staged for a removed question stays, for when the row is restored.
+ */
 interface ScopeDraft {
   readonly added: readonly StandingQuestion[];
   readonly edited: ReadonlyMap<string, string>;
@@ -89,13 +94,18 @@ function errorText(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').slice(0, 2000);
 }
 
-/** The draft as the changes of one save: removals first, so that a removed question frees its place and its text. */
+/**
+ * The draft as the changes of one save: removals first, so that a removed question frees its place and its text.
+ * Nothing else is saved of a removed question, and nothing at all of one that is new and removed.
+ */
 function draftChanges(draft: ScopeDraft): readonly QuestionChange[] {
+  const kept = (id: string): boolean => !draft.removed.has(id);
+  const added = new Set(draft.added.map(item => item.id));
   return [
-    ...[...draft.removed].map((id): QuestionChange => ({ kind: 'remove', id })),
-    ...[...draft.edited].map(([id, question]): QuestionChange => ({ kind: 'edit', id, question })),
-    ...draft.added.map((item): QuestionChange => ({ kind: 'add', id: item.id, question: item.question })),
-    ...[...draft.switches].filter(([id]) => !draft.removed.has(id)).map(([id, enabled]): QuestionChange => ({ kind: 'switch', id, enabled })),
+    ...[...draft.removed].filter(id => !added.has(id)).map((id): QuestionChange => ({ kind: 'remove', id })),
+    ...[...draft.edited].filter(([id]) => kept(id)).map(([id, question]): QuestionChange => ({ kind: 'edit', id, question })),
+    ...draft.added.filter(item => kept(item.id)).map((item): QuestionChange => ({ kind: 'add', id: item.id, question: item.question })),
+    ...[...draft.switches].filter(([id]) => kept(id)).map(([id, enabled]): QuestionChange => ({ kind: 'switch', id, enabled })),
   ];
 }
 
@@ -201,7 +211,10 @@ export class QuestionsController {
       if (draft.removed.has(item.id) && this.editable(scope)) own.push(removed(item));
       else if (current !== undefined) own.push(row(current));
     }
-    for (const item of draft.added) { const current = kept.get(item.id); if (current !== undefined) own.push(row(current)); }
+    for (const item of draft.added) {
+      const current = kept.get(item.id);
+      if (draft.removed.has(item.id)) own.push(removed(item)); else if (current !== undefined) own.push(row(current));
+    }
     return [...through.filter(item => item.scope !== scope).map(row), ...own];
   }
 
@@ -210,9 +223,15 @@ export class QuestionsController {
     this.selectedIndex = Math.max(0, Math.min(rows.length - 1, this.selectedIndex));
     return {
       scope: this.selectedScope, selectedIndex: this.selectedIndex, rows,
-      scopes: QUESTION_TABS.map(scope => ({ scope, changes: changedIds(this.drafts[scope]).size, editable: this.editable(scope), target: scope === 'session' ? '' : this.host.showPath(this.snapshot.paths[scope]) })),
+      scopes: QUESTION_TABS.map(scope => ({ scope, changes: changedIds(this.drafts[scope]).size, editable: this.editable(scope), room: this.room(scope), target: scope === 'session' ? '' : this.host.showPath(this.snapshot.paths[scope]) })),
       projectTrusted: this.snapshot.projectTrusted, asked: this.snapshot.effective.length, notice: this.message,
     };
+  }
+
+  private room(scope: QuestionScope): boolean {
+    const draft = this.drafts[scope];
+    const kept = [...this.snapshot.layers[scope].questions, ...draft.added].filter(item => !draft.removed.has(item.id));
+    return kept.length < MAX_QUESTIONS;
   }
 
   private selectedRow(): QuestionRow | null {
@@ -270,16 +289,11 @@ export class QuestionsController {
     this.stageSwitch(scope, row, null);
   }
 
-  /** Stage the removal of the selected question, take a staged removal back, or drop a question that was never saved. */
+  /** Stage the removal of the selected question, saved or new, or take a staged removal back. The row keeps its place. */
   removeSelected(): void {
     const scope = this.selectedScope, row = this.selectedRow();
     if (row === null || !this.editable(scope) || !row.owned) return;
     const draft = this.drafts[scope];
-    if (row.change === 'new') {
-      const switches = new Map(draft.switches); switches.delete(row.id);
-      this.stage(scope, { ...draft, added: draft.added.filter(item => item.id !== row.id), switches });
-      return;
-    }
     const removed = new Set(draft.removed);
     if (row.change === 'removed') removed.delete(row.id); else removed.add(row.id);
     this.stage(scope, { ...draft, removed });
@@ -288,7 +302,7 @@ export class QuestionsController {
   /** Ask for the text of a new question of the selected scope and stage it, switched on. */
   beginAdd(): QuestionsAction | null {
     const scope = this.selectedScope;
-    if (!this.editable(scope)) return null;
+    if (!this.editable(scope) || !this.room(scope)) return null;
     return { kind: 'add', run: async signal => {
       const entered = await this.host.inputQuestion(scope, signal);
       if (!this.live || signal.aborted || entered === undefined || entered.trim() === '') return;
@@ -332,8 +346,10 @@ export class QuestionsController {
   save(): void {
     const scope = this.selectedScope, draft = this.drafts[scope];
     if (!this.editable(scope) || changedIds(draft).size === 0) return;
-    const selected = this.selectedRow();
-    try { this.host.apply(scope, draftChanges(draft)); }
+    const selected = this.selectedRow(), changes = draftChanges(draft);
+    // Only questions that were added and removed again: there is nothing to write.
+    if (changes.length === 0) { this.drafts[scope] = EMPTY_DRAFT; this.message = ''; return; }
+    try { this.host.apply(scope, changes); }
     catch (error) { this.message = `Not saved: ${errorText(error)}`; return; }
     this.drafts[scope] = EMPTY_DRAFT;
     this.message = '';
