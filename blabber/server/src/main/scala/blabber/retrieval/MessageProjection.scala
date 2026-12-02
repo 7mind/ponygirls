@@ -39,7 +39,7 @@ object MessageProjection {
   val SenderKindAttribute: AttributeKey = AttributeKey.parse("senderKind")
   private val BodyField = "body"
 
-  /** The shared library's bound on the chunks of one source (`PostgresRetrieval.put` refuses more). */
+  /** The shared library's bound on the chunks of one source (`RetrievalUnit.MaxSourceChunks`: an index refuses a `put` of more). */
   val MaxSourceChunks = 100000
   /** The most chunks a body of at most `bodyBytes` UTF-8 bytes can be cut into: every chunk but the last is closed only
     * when the next code point does not fit, so two consecutive chunks hold at least `maxChunkBytes + 1` bytes. */
