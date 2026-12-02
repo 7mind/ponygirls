@@ -1227,17 +1227,19 @@ exactly one renewal, so a heartbeat that had come first would fail it and not pa
 the provider hold's record both without its repeat at once and outside `fencedRecord` altogether), each applied alone
 to the slice's product and reverted. Each failed exactly the new case of its site, on the in-memory archive and on
 PostgreSQL (the lanes' claim: its one case in both forms of the failure), and no other of the contract's 33 cases;
-all compiled. Without its wrapper a site leaves the job held (`database-transient`, the attempt given back) where
-the run without a refusal completes it: after a kept answer's refused write the attempt ends with one call of the
-model made and none of its answer kept. A provider hold's record without its repeat at once is still written, after
-the failure back-off: only the missing line of the repeat shows it.
+all compiled. Without its wrapper a unit of the attempt leaves the job held (`database-transient`, the attempt given
+back) where the run without a refusal completes or defers it: after a kept answer's refused write the attempt ends
+with one call of the model made and none of its answer kept. The lanes' claim without it fails as a claim fails and
+takes no job. A provider hold's record outside `fencedRecord` is not recorded, and the job keeps its lease; without
+only its repeat at once it is still written, after the failure back-off, and the missing line of the repeat alone
+shows it.
 
 **A2. The class in the four lines.** `job failed`, `job held`, `job failure not recorded` and `job claim failed`
 named a storage failure by `exceptionClass` (or `class`) and `sqlState`: what the backend reported and the backend's
 own code. A failure of the stores' common type has neither: its line read `exceptionClass=ponygirls.storage.
 StorageFailure sqlState=unavailable` for every class, and the class of what its backend reported where it carries
-that. Each of the four lines now ends with one more field when the failure has a class that only a second store
-names:
+that. Each of the four lines now ends with one more field when the failure is a second store's (which failures:
+below):
 
     job failed jobId=… code=worker-fault exceptionClass=ponygirls.storage.StorageFailure sqlState=unavailable origin=… reason=unknown httpStatus=unavailable storageCode=unit-too-large
     job held jobId=… code=database-transient sqlState=none class=StorageFailure stage=Annotation consecutive=1 nextAttemptAt=… storageCode=unit-too-long
@@ -1290,5 +1292,5 @@ names:
   the adapter's to choose (all four passed on as the common type) or the lines' (a code for every common class that
   no PostgreSQL adapter raised, which needs a way to tell whose `DeadlineExceeded` it is).
 - **The reservation after a kept prefix** (`reserveAnnotation(…,prefix=true)`) goes through the one wrapper of the
-  two other reservations and is made, unrefused, by three of the new cases; no case refuses that one call (the
-  failing store arms the next call of an operation, which is the window's first reservation).
+  two other reservations and is made, unrefused, by the new cases that keep a prefix; no case refuses that one call
+  (the failing store arms the next call of an operation, which is the window's first reservation).
