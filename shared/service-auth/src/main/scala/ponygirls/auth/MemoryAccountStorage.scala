@@ -32,7 +32,7 @@ import java.time.Clock
   *    as given. */
 final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => IdentityHistory) extends AccountStorage {
   def this(clock: Clock) = this(clock, fingerprints => fingerprints)
-  private val rows = new MemoryAccounts
+  private val rows = new MemoryAccounts(clock)
   private val imperativeUsers = new MemoryImperativeUsers
   private val preferences = new MemoryIndexingPreferences
   private var open = false

@@ -1,8 +1,8 @@
 package ponygirls.auth.clickhouse
 
 import java.time.Clock
-import ponygirls.auth.{AccountExport, AccountFailure, AccountReads, AccountRecord, AccountStore, IdentityHistory, IndexingPreference, IndexingService, RepositoryAccountReads,
-  RepositoryAccountStore}
+import ponygirls.auth.{AccountExport, AccountFailure, AccountReads, AccountRecord, AccountStore, IdentityHistory, IndexingPreference, IndexingService,
+  RepositoryAccountReads, RepositoryAccountStore}
 import ponygirls.clickhouse.{ReadView, WriteView}
 
 /** The account storage of `shared/service-auth` inside a unit of work of the ClickHouse engine that the caller runs:
@@ -14,15 +14,20 @@ import ponygirls.clickhouse.{ReadView, WriteView}
   * the rows of the unit ([[AccountRows]], [[ImperativeRows]], [[PreferenceRows]]); the kinds they own are
   * [[AccountKinds]]. Atomicity, isolation, the order of units and durability are the engine's, of the unit as a whole.
   *
-  * '''The clock.''' Nothing here is judged by the engine's clock (`ReadView.stamp`): no account row carries a lease.
-  * Sessions and issued tokens do not expire by a time. What does depend on time (an enrollment's expiry, the locks of
-  * the failure counters, the steps of a second factor) is judged by the clock the imperative core is given with
-  * `AccountStore.imperative`, the service's own, on this store as on the others; `clock` here stamps the creation time
-  * of an issued token (`SharedAccountStorage` takes the system's).
+  * '''The clock.''' One thing here is judged by the engine's clock (`ReadView.stamp`): the end of a session that has
+  * one. Such a session is live only before its end by the stamp of the unit that judges it, the server's clock at the
+  * unit's opening read (`AccountRows.now`), as PostgreSQL judges it by the database's clock; a session without an end
+  * never asks, and no operation of the port gives a session one. No account row carries a lease, and tokens do not
+  * expire by a time. What else depends on time (an enrollment's expiry, the locks of the failure counters, the steps
+  * of a second factor) is judged by the clock the imperative core is given with `AccountStore.imperative`, the
+  * service's own, on this store as on the others; `clock` here stamps the creation time of an issued token
+  * (`SharedAccountStorage` takes the system's).
   */
 object ClickHouseAccounts {
-  /** The layout of the account kinds that this code reads and writes. */
-  val LayoutVersion = 1
+  /** The layout of the account kinds that this code reads and writes. Layout 2: the body of a session has its end, the
+    * body of a token its scopes and whether configuration manages it ([[AccountCodecs]]). A store of layout 1 is
+    * refused by `initialize`, and no upgrade exists: it is made again. */
+  val LayoutVersion = 2
   private val VersionKey = "version"
 
   /** Records the layout of the account kinds in the caller's unit, or finds it recorded: a store that holds another

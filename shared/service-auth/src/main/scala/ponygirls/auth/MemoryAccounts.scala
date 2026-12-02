@@ -1,10 +1,14 @@
 package ponygirls.auth
 
+import java.time.{Clock, Instant}
+
 /** The hand-written in-memory [[AccountRepository]]: the rows of `AccountSql`'s tables (the fingerprints of the declared
-  * directory, the browser sessions, the issued tokens), read and written as `PostgresAccounts` reads and writes them.
-  * It refuses what the tables refuse: a second session under a stored digest or id, a second token under a stored id
-  * or digest, a digest or an identity that is not 64 lower-case hexadecimal digits, and U+0000 in any text it is
-  * given. Tests and local experiments only: nothing survives the process.
+  * directory, the browser sessions, the tokens), read and written as `PostgresAccounts` reads and writes them: a row
+  * is kept with every value it is given, a session's end, a token's scopes and whether configuration manages it among
+  * them. It refuses what the tables refuse: a second session under a stored digest or id, a second token under a
+  * stored id or digest, a digest or an identity that is not 64 lower-case hexadecimal digits, and U+0000 in any text
+  * it is given. `clock` is the rows' clock, the store's time by which the end of a session is judged (`now`): the
+  * system's unless one is given. Tests and local experiments only: nothing survives the process.
   *
   * Not safe for use by two threads at once: its owner runs one transaction at a time ([[MemoryAccountStorage]] does).
   *
@@ -19,8 +23,10 @@ package ponygirls.auth
   *    PostgreSQL as `?`. An instant is kept as given; PostgreSQL keeps microseconds and rounds what is finer (the
   *    account logic truncates to microseconds before it writes). The size limits of PostgreSQL's text and the range
   *    of its timestamps are not modelled. */
-private[auth] final class MemoryAccounts extends AccountRepository {
+private[auth] final class MemoryAccounts(clock: Clock) extends AccountRepository {
+  def this() = this(Clock.systemUTC())
   import RowChecks.{refuse, text}
+  def now: Instant = clock.instant()
   private var userRows = Map.empty[String, StoredUser]
   /** By digest, the table's primary key. */
   private var sessionRows = Map.empty[String, StoredSession]
