@@ -215,6 +215,99 @@ The building blocks share package `ponygirls.auth`, and three files, with the po
 (`DeclarativeAccounts.scala`, `IndexingPreferences.scala`, `SharedAccountSessions.scala`): this table and their
 signatures are what tells them apart.
 
+## A service's token rules, and the rows they need (`AccountRules`)
+
+For a service that keeps typed scopes, tokens managed by its configuration and sessions with an end in the library
+(Chronicle will: `docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md`). The three services on the
+shared tables state no rule: the entry points they call (`AccountSql.*`, `SharedAccountStorage`, `SharedAccountSessions`
+and `MemoryAccountStorage` without rules, `ClickHouseAccountStorage` and `ClickHouseAccounts.writing`/`reading` without
+rules) mean `AccountRules.standard`, under which every operation does what it did before a rule could be stated,
+with the statements it sent before but for the two inserts below.
+
+**The rows.** A token has its `scopes` (the list it was given, in its order) and `managed` (whether configuration
+manages it, and no request issued it); a session may have an end. The values of a row are stated by whoever makes it
+and read whole by whoever reads it: no row type has a default, and a stored row without one of them is a fault.
+
+| Store | Where | An older store |
+|---|---|---|
+| PostgreSQL | `ponygirls_account_tokens.scopes text[] NOT NULL DEFAULT '{api}'`, `.managed boolean NOT NULL DEFAULT false`, `ponygirls_account_sessions.expires_at timestamptz` (nullable). `AccountSql.initialize` reads the catalog once and adds a column only where it is missing (the two `ALTER TABLE`, the first time; each holds its table exclusively until the initialising transaction ends). The reads stay `SELECT *`; the two inserts name the new columns | **The account schema's version stays 2.** An older binary starts and serves on a database a newer one initialised: its inserts name their columns, its reads take columns by name, and the rows it writes get `{api}`, false and no end by the defaults. The other way, a current binary on tables without the columns fails its reads until `initialize` has run, which every start does; `AccountExportSql.current` says no for such tables |
+| In memory | fields of the rows | none |
+| ClickHouse | fields of the bodies: `expires` (an instant or `null`) of a session, `scopes` and `managed` of a token. Account layout 2 | A store of layout 1 is refused by `initialize`, `config`, and no upgrade exists: it is made again (none holds data that matters; `shared/service-auth-clickhouse/README.md`) |
+
+**A first start of this release on a database** (one whose account tables lack the columns). `AccountSql.initialize`
+sends, after its three `CREATE TABLE IF NOT EXISTS` and one read of the catalog, `ALTER TABLE ponygirls_account_sessions
+ADD COLUMN expires_at timestamptz` and `ALTER TABLE ponygirls_account_tokens ADD COLUMN scopes ..., ADD COLUMN managed
+...`, and only then its two `CREATE INDEX IF NOT EXISTS`. Neither `ALTER` rewrites its table: measured once on the
+pinned PostgreSQL 18.7, with 1,000,000 sessions (182 MB) and 1,000,000 tokens (135 MB), the whole initialiser took 6 ms and
+both tables kept their files and sizes; rows written before read `{api}`, false and no end. Each `ALTER` holds
+`ACCESS EXCLUSIVE` on its table from that statement until the initialising transaction ends, which is the service's
+migration transaction: for that long every unit that touches the table waits. The order of the locks: `ACCESS EXCLUSIVE`
+is asked while the transaction holds nothing on the table (the index statements, each of which takes `SHARE` on its
+table and keeps it, come last), so a serving unit that has read a table and then writes it is let through and the
+`ALTER` waits for it (two cases of `PostgresAccountSuite`, the order forced by a held unit; with the index statements
+first, as this code was for a day, that unit was ended with `40P01` at once). The sessions' table is altered first, the
+order in which the account units reach the two tables. One shape remains, run and not removed: a unit that holds the
+tokens' table and then needs the sessions' (a sign-in whose password is first looked up as a bearer's secret,
+`BearerSecretPasswords.Refused`) beside an initialiser that has altered the sessions' table and waits for the tokens':
+PostgreSQL ends one of the two after `deadlock_timeout` (1 s), the start or the request. **So: make the first start of this release with no other process of the service serving on the database (the previous release, a stand-by, a second host): beside one, a single request of that process or the start itself may fail once with a deadlock that PostgreSQL ends (`40P01`), and is made again.** The two `ALTER`s also wait for every session that holds one
+of the two tables in any mode, a process of the service or not: a dump (`pg_dump` holds `ACCESS SHARE`; Haystack's
+NixOS module runs one by its backup unit, enabled by default), an export of `migrate-store`, a long transaction.
+The initialising transaction carries the service's lock timeout (`lockTimeoutMs`, 5 s by default in the modules;
+`JdbcTransactionEngine.configure`), so after that long the start fails with a lock timeout (`55P03`) and has
+changed nothing; while it waits, every unit that has not yet touched the table queues behind its pending `ACCESS
+EXCLUSIVE`. Such a start is made again once the other session has ended. (A start of the releases before passed
+beside a dump: it asked `SHARE` only, which `ACCESS SHARE` admits.) On every later
+start the initialiser sends the statements of before and the catalog's read, which takes `ACCESS SHARE` on
+`pg_attribute` and its indexes and nothing on the two tables; the locks it holds at its end are those of before (`SHARE`
+on the two tables, from the index statements).
+
+What the stores refuse of the new values is what the table refuses: U+0000 in a scope (a fault, as in any text). A
+list without a scope, an end in the past, any `managed` are rows; what a list of scopes is, is the account logic's
+rule. PostgreSQL keeps an end to the microsecond, as a creation time.
+
+**The rules**, one value given where the service builds its account storage (`AccountSql.under(rules)`,
+`new SharedAccountStorage(transactions, history, rules)`, `new SharedAccountSessions(c, ownerKey, directory, rules)`,
+`new MemoryAccountStorage(clock, history, monitor, rules)` (`MemoryMonitor.alone()` for a storage of its own lock), the ClickHouse
+storage and `writing`/`reading` with `rules`). There is
+no default: a service states every rule, or the standard value.
+
+| Rule | Standard (what the three services have) | Another value |
+|---|---|---|
+| `scopes`: which lists a service admits for a token it issues | `AccountScopes.Api` and no other list | the service's predicate. Whatever it admits, a list is one to sixteen distinct non-empty texts without control characters. The library keeps the list in its order and answers it unchanged (`issue`, `tokens`); it compares no scope and derives no right from one. A refused list is `invalid` before any lock and any write |
+| `tokenIds`: the id of an issued token | `Prefixed`: `issued-` and a random UUID | `Uuid`: a random UUID in its canonical text. The library never reads an id's form |
+| `ownerTokens`: what its owner's state means for a token | `Revoked`: an installation revokes the issued tokens of every owner of its scope that is not eligible, and so does the imperative core when an administrator disables an account; they stay revoked. A bearer authenticates only while its owner is eligible and the owner's entry is the one last installed (the fingerprint) | `Gated`: nothing revokes a token for its owner's state; a bearer is refused exactly while its owner is not eligible in the directory of the check, and authenticates again once it is; the fingerprint is not asked for a token (it still binds every session). **`Gated` does not fence a process whose declaration is older**: one that still has an owner enabled whom a later installation disabled accepts that owner's tokens. A service that chooses it must gate every check of a token, in the unit of the check, by state that the installing unit writes |
+| `bearerForm`: which presented values are looked up as a token's secret | `Canonical`: 43 characters of base64url that decode to 32 bytes, the form of the secrets the library makes | `Also(form)`: the canonical form, and besides it what the service's predicate admits. The lookup is by SHA-256 digest whatever the form, so a wider form admits nothing that has no row. The form must cover the secret of every stored managed row: it states the characters and lengths of the configured secrets and no rule the configuration applies besides when it reads one (a count of distinct characters), or a row stored under an earlier rule is never looked up |
+
+"Eligible" is the library's one predicate for an owner: enabled, and a human. No rule changes these:
+
+- **The name of an issued token** is 1 to 128 characters, none of them a control character: another name is `invalid`
+  before anything is written. It is the library's one rule of names, for every service (design, section 3 row 23).
+- **The revoked tokens kept.** Of an owner's revoked issued tokens the 100 newest stay, by creation time and then id;
+  the others are removed when one more token of the owner is revoked (design, section 3 row 22).
+
+- **A session's end.** A session is live only before its end, by the store's clock (`AccountRepository.now`:
+  `SELECT clock_timestamp()` on the unit's connection, the rows' clock in memory, the stamp of the unit on ClickHouse),
+  at every use: resolution, `live`, a sign-out, an issue, a revocation, the session a sign-in replaces, and an
+  installation that changes its scope removes it with the sessions that are not live. The clock is asked last, once,
+  for a session that has an end, and never for one that has none. No operation gives a session an end or moves one: a
+  session made by a sign-in has none, so no session of the three services has one and none of their units asks the
+  clock. The clock given to the account logic judges nothing here.
+- **A token that configuration manages** is listed as `configured` with its scopes and its creation time,
+  authenticates as an issued one does (refused while it is revoked or its owner's state refuses it), is not revoked by
+  its owner (`forbidden`; another owner's is `not-found`), by an installation or by the core, and is not removed with
+  the revoked ones. The tables of the three services hold none: their configured tokens stay digest files
+  (`ConfiguredTokens`).
+- **The limit over both kinds.** An owner holds at most 100 tokens that are not revoked, issued and managed together:
+  an issue beyond it is `invalid`.
+
+Not built here (the next slice of the design, L2): the installation's managed part, which writes, rotates and removes
+managed rows, and its sweep of sessions past their end; `AccountEffects`; `lockOwners`, `pin`, `endSession`, `live`
+and `grant` on the storage's views (`grant` is the read of a bearer with its scopes and `managed`: today the row a
+bearer is read from holds them, and `AccountCredential` carries neither); the library's sessions as a public object
+on every store; in-memory rows in a caller's unit. Until then a managed row and a session's end reach a store only by
+a migration or by the rows' own calls, which is how the contract stores them. `DeclarativeAccountService` is built on
+the standard rules: its refusal of a bearer's secret as a password looks up canonical values only.
+
 ## Export and import of the rows (a store's migration)
 
 For a tool that carries a service's store from one backend to another, the library gives its rows and takes them,
@@ -223,7 +316,7 @@ Chronicle build theirs on the same three pieces.
 
 | Type | What it is |
 |---|---|
-| `AccountRecord` | One stored row, opaque outside the library: a fingerprint of the declared directory (a tombstone among them), a browser session, an issued token (a revoked one among them), an imperative user with its password hash, sealed TOTP secret, last step and failure counters, a pending enrollment, or an indexing preference of one service's account under its stored key. A caller sees its `kind` (`AccountRecord.Kinds`) and its `fingerprint`, the SHA-256 of an unambiguous encoding of the row's values, by which two stores are counted and compared; neither belongs in a log |
+| `AccountRecord` | One stored row, opaque outside the library: a fingerprint of the declared directory (a tombstone among them), a browser session with its end, a token with its scopes and whether configuration manages it (a revoked one among them), an imperative user with its password hash, sealed TOTP secret, last step and failure counters, a pending enrollment, or an indexing preference of one service's account under its stored key. A caller sees its `kind` (`AccountRecord.Kinds`) and its `fingerprint`, the SHA-256 of an unambiguous encoding of the row's values, by which two stores are counted and compared; neither belongs in a log |
 | `AccountExport` | `records(after, limit)`: the rows in the caller's unit of work, kind after kind, in pieces. On PostgreSQL `AccountExportSql.on(connection, service)` (a building block: one statement for a piece, a range of the kind's primary key with a limit; `current(connection)` tells whether the three schemas are at this code's versions, and changes nothing); in memory `MemoryAccountStorage.exported(service)` (all rows as the last transaction left them, read at once); on ClickHouse `ClickHouseAccounts.exported(view, service)` (one range of keys for a piece) |
 | The import | `MemoryAccountStorage.imported(records)` and `ClickHouseAccounts.imported(view, records)` (`shared/service-auth-clickhouse`), both `RepositoryAccountImport` over the row stores: every row through the call the store has for a new row, so what the rows keep unique stays unique (a session by digest and by id, a token by id and by digest) and what the tables check is checked; where a store's call would replace a row (a fingerprint, an enrollment of the same name, a preference) the row is looked up first. A row is stored as given: a revoked token revoked, a counter with its failures and their time. A refusal is `AccountImportRefused` (`Duplicate`, `Invalid`), and the caller's unit of work then keeps nothing of the piece |
 
@@ -233,12 +326,24 @@ migration reads at one snapshot); check on ClickHouse that the rows beside a ses
 owner) agree with it (an import writes them from the row; an export reads the row). The shared tables take no import.
 
 **The snapshot is exactly today's rows.** `AccountRecord` carries what `StoredUser`, `StoredSession`, `StoredToken`,
-`StoredImperativeUser`, `StoredEnrollment` and a preference row hold now. A change of the stored rows (a design in
-review adds scopes, a managed flag and a session's end to them) must extend `AccountRecord`, its encoding, the
-corpus (`AccountTransferSupport`) and the contract (`AccountTransferContract`) in the same slice: a column that is
-stored and not carried is lost by a migration, and no case fails for it by itself.
+`StoredImperativeUser`, `StoredEnrollment` and a preference row hold now: a session's end, a token's scopes in
+their order and `managed` among them, in the record's encoding too, so that two rows that differ in one of them are
+two records with two fingerprints. On PostgreSQL the export reads a session and a token by the row store's own
+reader (`PostgresAccounts.session`, `.token`), and `AccountExportSql.current` is false for tables of account schema 2
+that lack one of the three columns (a database that an older binary initialised last: a current binary's start adds
+them). On ClickHouse an export and an import are of layout 2. A change of the stored rows must extend
+`AccountRecord`, its encoding, the corpus (`AccountTransferSupport`) and the contract (`AccountTransferContract`) in
+the same slice: a column that is stored and not carried is lost by a migration, and no case fails for it by itself.
+Nothing an earlier binary exported is kept anywhere: a record lives in the run that reads it. The content of a store
+that a migration records in its target (counts and digests by kind) is of the record's encoding, so a target in the
+middle of an import that an earlier binary began holds other digests for the same sessions and tokens and is
+refused as another source's; on ClickHouse its account kinds are of layout 1 and refused before that.
 
-The contract, `AccountTransferContract` (3 cases on each pair of stores): a corpus written through `AccountStorage`
+The contract, `AccountTransferContract` (4 cases on each pair of stores; the fourth: sessions with an end long past,
+far ahead and none, tokens with scopes in an order of their own, managed and not, revoked and not, stored by the
+rows' own calls since no operation of the port writes them yet, are exported in pieces of two and imported; the
+second store holds the rows given, value by value, and answers of them as the first does; a row that differs in an
+end, a scope, the order of two scopes or `managed` alone is another record): a corpus written through `AccountStorage`
 (declared users of whom one is removed again, sessions of which one is signed out, an issued and a revoked token,
 imperative accounts active with a required second factor and failures on its counters up to the password lock,
 disabled and pending, a pending invitation, preferences changed more than once) is exported in pieces of three and
@@ -262,7 +367,9 @@ memory, PostgreSQL and ClickHouse.
 
 The in-memory storage's `exported`, `holdsNothing` and `imported` are units of work under the lock of its other units,
 which is the monitor it was given (`MemoryMonitor`): `MemoryToMemoryAccountTransferSuite` holds two cases of its own
-for that, each with a unit held open by latches while the three are asked from other threads. Behind an open
+for that, each with a unit held open by latches while the three are asked from other threads, and a third of one
+thread: an import asked inside an open transaction of the storage is refused there (`nested transaction`), and no
+row of its piece is kept. Behind an open
 transaction of the storage the export and the emptiness wait and are then of the rows as it left them, and an import
 waits and is then one transaction after it (refused as a second row under the key that transaction stored); behind a
 unit of a composition's lock that is none of the storage's all three wait. A member that took the object's own
@@ -270,7 +377,10 @@ monitor would answer beside the open unit: the cases of one thread do not show i
 
 ## Session and token guarantees
 
-- Browser sessions have independent random secrets and **no server-side expiry**.
+- Browser sessions have independent random secrets and **no server-side expiry**: no
+  operation gives a session an end. A session row that carries one (written by a
+  migration or an operator, for a service that keeps such rows) is live only before
+  it, by the store's clock.
   Logout deletes the current session; copied cookies then fail. Sessions survive
   service restart, but removal/disable/password replacement invalidates them.
 - Browser-session secrets cannot be API bearer tokens and vice versa. Account
@@ -943,6 +1053,22 @@ The same contracts run a third time on an owned ClickHouse server, in the suites
 | `IndexingPreferencesContract` | `IndexingPreferences` | `MemoryIndexingPreferences` | `IndexingPreferenceSql.store` | `PreferenceRows` |
 | `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` | `ClickHouseAccountStorage` |
 | `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes, and no call of a unit takes a password hasher (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage`; and of its own: each unit is one unit of a composition's lock and lets what the work throws pass through it, `held` answers as a reading unit and refuses a caller without the lock, `checked` runs the rule once, in the lock, before the reconciliation, and a refused one leaves the directory as it was | `SharedAccountStorage`, a connection for each unit of work; and of its own: `reads(connection)` reads what its owner's transaction wrote before it commits, ends nothing, and equals a reading unit afterwards | `ClickHouseAccountStorage`, units side by side |
+
+The rows and the rules of a service's tokens are held on the three stores by `AccountRulesContract`, 10 cases that
+`AccountContract` mixes in: the rows by every read; each rule under the standard value and under another (scopes, the
+form of ids, `Gated` beside `Revoked` with the directory that differs from the installed one and the older
+declaration `Gated` does not fence, the form of a bearer's secret), and the library's own rule of the revoked tokens kept (the 100 newest, a managed one
+neither counted nor removed); a session's end by the store's clock with the account logic's clock far off in both
+directions and the clock's calls counted; a managed row; the limit over both kinds. `AccountStorageContract` holds on
+the three stores that a storage built without rules runs under the standard ones and one built under a service's
+applies them in every unit and in its `checked` installation, and that an administrator's
+disabling of an imperative account revokes its token under the standard rule and keeps and gates it under `Gated`,
+through the storage's own sessions for the core. PostgreSQL alone (`PostgresAccountSuite`): the initialiser on tables
+as an older binary made them (the two `ALTER TABLE` once, before the index statements, one catalog read, version 2,
+the older binary's inserts and reads afterwards), the first start beside a serving unit that is held between its
+read and its write (two cases), the two insert texts, the statements of a session's resolution with and without an end, and a
+`scopes` that is no list of texts as a fault of the read. In memory alone (`MemoryAccountClockSuite`): the exact end,
+with the rows' clock moved. ClickHouse's own are in its module's README.
 
 The second judgement (Q299) is held on the three stores by steps of the observed store inside the unit that issues or
 revokes: the switch is published off when the unit calls the store for its write (it has read the configuration and
