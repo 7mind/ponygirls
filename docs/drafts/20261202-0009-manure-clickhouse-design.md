@@ -306,14 +306,14 @@ removes the trees after its unit, so a reader that took its state before the del
 and answer `503` where it answers `404` today. So the gate gets two sides, `reading` and `mutating`, and its kind
 is the wiring's choice with the store (rule R6):
 
-- *single* (PostgreSQL, memory): both sides take the one permit. Exactly today's behaviour; a reader never waits at
-  the advisory lock while it holds a connection.
+- *single* (PostgreSQL, memory): both sides take the one permit. Exactly today's behaviour: a gated reader waits at
+  the gate, where it holds no connection, and not at the advisory lock.
 - *shared* (ClickHouse): readers together, a mutator alone, a waiting mutator before later readers. A reader holds
   its side from before its unit until its file is open; a deletion holds the other from before its unit until the
   trees are gone. A reader therefore reads a state from before the deletion began, and opens its file before the
   trees go, or reads one from after the deletion's commit was acknowledged, where the artifact is absent.
 
-The contract suites run the kind their store's wiring picks.
+The contract suites run the kind their store's wiring picks, and the memory legs once more with the other (2.8).
 
 ### 2.3 The sentences
 
@@ -469,7 +469,7 @@ Every kind of Manure's own begins with `manure.`; the account adapter owns `acco
 `[R shared/service-auth-clickhouse/README.md:80-92]` and the retrieval adapter `retrieval.*` under the namespace
 `manure` `[R shared/retrieval-clickhouse/README.md:47-63]`. A binary64 time is stored as the 16 hexadecimal digits of
 its bits where it is compared as text, and as the bits in a number column where it is compared as a number: for
-the non-negative times the service has, both order as the number does `[O 02 A]`. An id is 32 hexadecimal digits;
+the non-negative times the service has, both order as the number does (the text form is what `[O 02 A]` compared). An id is 32 hexadecimal digits;
 `<h(x)>` is the SHA-256 of `x` in hexadecimal, so that a key has one reading whatever a path or a user id holds.
 
 | Kind | Key | Body | Typed columns | PostgreSQL |
