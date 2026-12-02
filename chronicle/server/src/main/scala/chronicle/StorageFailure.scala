@@ -63,8 +63,9 @@ enum StorageFailureClass {
     * common `conflict-with-writer`). Nothing of the unit exists or will exist, and nothing else has to change for it
     * to succeed: the caller makes the whole unit again, from its first read, at once and a bounded number of times
     * ([[StoreUnits]]). A unit of a claimed job is made again within the attempt, which is not charged; a claim and a
-    * failure record are made again likewise; a unit of a request that writes is made again inside the request; a
-    * start is made again. A unit that the store still refuses after the repeats is handled as one that the store
+    * failure record are made again likewise; a unit of a request that writes on a port the HTTP layer holds is made
+    * again inside the request, and so is a browser's mutation (a token's is made once: its charge is taken inside
+    * it); a start is made again. A unit that the store still refuses after the repeats is handled as one that the store
     * cannot take now: the job is held with back-off and its attempt not charged, a request is answered 503 with
     * Retry-After, a failed claim is asked again after the failure back-off, a start ends the process with the
     * class's code. A step of the maintenance is not made again: its pass ends, and the next pass runs it. Only a

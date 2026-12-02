@@ -510,14 +510,16 @@ trait SessionArchive extends IndexCheckpoints with JobClaims {
   /** Renews the lease of a claim that is current: its end becomes `leaseSeconds` after the store's clock at the
     * renewal, and true is answered; false, and nothing is written, for a claim that is no longer current. A renewal by
     * an attempt that committed progress returns the job's count of consecutive failures to 0 (''Holds''). A renewal is
-    * one short unit, and a store keeps what lasts long out of its way, so that no lease is lost to the store's own
-    * work. PostgreSQL keeps capacity for renewals that no other work takes (they wait for a connection behind no
-    * publication's statements, failure records or other units), and a renewal waits there only for a unit that holds
-    * a row its claim is checked against. A store that orders its units of work lets a renewal wait for the units in
-    * front of it, each short (what lasts long, a publication's parts and a revision's content, is written outside
-    * units), and may refuse it for another process's commit ([[StorageFailureClass.ConflictWithWriter]]), after which
-    * the lease is as it was and the caller renews again. A worker renews long before the lease's end (Worker.Leases)
-    * for both. */
+    * one short unit. Where a store can, it keeps what lasts long out of a renewal's way, so that a lease is not lost
+    * to the store's own work; the port does not promise it of every store and every configuration. PostgreSQL, with
+    * a pool of more than one connection, keeps capacity for renewals that no other work takes (they wait for a
+    * connection behind no publication's statements, failure records or other units), and a renewal waits there only
+    * for a unit that holds a row its claim is checked against; with a pool of one connection it has one admission for
+    * everything, and a statement that lasts long, a publication's among them, delays renewals too. A store that
+    * orders its units of work lets a renewal wait for the units in front of it, each short (what lasts long, a
+    * publication's parts and a revision's content, is written outside units), and may refuse it for another process's
+    * commit ([[StorageFailureClass.ConflictWithWriter]]), after which the lease is as it was and the caller renews
+    * again. A worker renews long before the lease's end (Worker.Leases) for all of these. */
   def renew(claim: Claim, leaseSeconds: Int): Boolean
   /** Final authorization after model request admission. This transaction ends before dispatch. */
   def authorizeModelDispatch(claim: Claim): Unit
