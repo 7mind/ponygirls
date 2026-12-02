@@ -645,10 +645,11 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     val unplaced=(List("0000-01-01T00:00:00Z","+10000-01-01T00:00:00Z","-0001-01-01T00:00:00Z","2026-01-01T00:00:00+17:00","2026-01-01T00:00:00-16:00","2026-02-03T23:59:60.5Z","+1000000000-12-31T23:59:59.999999999Z")++
       formed.filter(text => !SearchPolicy.places(text)).take(33)).distinct
     val placedStarts=formed.filter(SearchPolicy.places).take(80).toList
+    val tagged=scala.collection.mutable.Map.empty[UUID,String]
     def stored(owner: String,started: Option[String],index: Int): (String,Option[String]) = {
       val tag=f"$owner$index%03d"; val request=snapshot(s"start-$owner-$index",plain.copy(startedAt=started,tags=List(tag)),List("timed"))
       val receipt=if(started.forall(SearchPolicy.places)) store.archive.ingest(owner,request) else store.ingestLegacy(owner,request)
-      publish(store,owner,receipt.sessionId,List(Nil))
+      publish(store,owner,receipt.sessionId,List(Nil)); tagged(receipt.sessionId)=tag
       tag -> started
     }
     val sessions=g.random.shuffle(unplaced.map(Option(_))++placedStarts.map(Option(_))++List.fill(4)(None)).zipWithIndex.map((started,index) => stored("a",started,index))
@@ -661,10 +662,11 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
       filter.after.forall(bound => at.exists(_>=placed(bound))) && filter.before.forall(bound => at.exists(_<=placed(bound)))
     } => tag }.sorted
     val differing=new Differences
-    var reads=0; var selections=0; var some=0
+    var reads=0; var selections=0; var some=0; var compared=0
     def compare(filter: SearchFilter): Unit = {
       val wanted=passing(filter)
       selections+=wanted.size; if(wanted.nonEmpty && wanted.size<placedStarts.size) some+=1
+      compared+=1
       def place(read: String)=s"after ${filter.after.getOrElse("none")}, before ${filter.before.getOrElse("none")}, $read"
       def starts(tags: Seq[String]): String = tags.take(4).map(tag => s"$tag at ${sessions.toMap.apply(tag).getOrElse("no start")}").mkString("[","; ","]")
       // Each session has a tag of its own, so the tag catalog and the facets name the sessions that pass: a page of
@@ -682,6 +684,25 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
           val tags=result.hits.flatMap(_.session.metadata.tags)
           if(result.total!=wanted.size || tags.distinct.size!=math.min(100,wanted.size) || !tags.forall(wanted.contains)) differing.add(s"${place("search")}: PostgreSQL counts ${result.total} sessions with the hits ${starts(tags)}, definition ${wanted.size}")
       }
+      // The statements of a semantic leg, under every sixth filter. Through the port: the pass through the index and
+      // the count of the leg's visible set (the corpus is smaller than a window, so every session of it is found).
+      // And the exact pass, which the port takes only for a leg that came short: its statement as the adapter writes it.
+      if(compared%6==1) {
+        val q=SearchQuery("",SearchMode.Semantic,filter,100,0)
+        reads+=1
+        Try(store.search.search("a",q,Some(ProblemPublicationFixtures.vector))) match {
+          case Failure(error) => differing.add(s"${place("semantic search")}: PostgreSQL failed with $error, definition ${wanted.size} sessions")
+          case Success(result) => if(result.total!=wanted.size || !result.hits.flatMap(_.session.metadata.tags).forall(wanted.contains)) differing.add(s"${place("semantic search")}: PostgreSQL counts ${result.total} sessions, definition ${wanted.size}")
+        }
+        reads+=1
+        val exact=store.search.pageStatement(store.search.statement("a",q,Some(ProblemPublicationFixtures.vector),LegPass.Exact),q)
+        Try(store.db.transaction(c => Sql.rows(c,exact.sql,exact.args*)(r => (r.getInt("total"),Option(r.getObject("session_id",classOf[UUID])))))) match {
+          case Failure(error) => differing.add(s"${place("the exact pass of a semantic leg")}: PostgreSQL failed with $error, definition ${wanted.size} sessions")
+          case Success(rows) =>
+            val found=rows.flatMap(_._2).map(id => tagged.getOrElse(id,"a session of another corpus"))
+            if(rows.head._1!=wanted.size || found.distinct.size!=math.min(100,wanted.size) || !found.forall(wanted.contains)) differing.add(s"${place("the exact pass of a semantic leg")}: PostgreSQL counts ${rows.head._1} sessions with ${starts(found)}, definition ${wanted.size}")
+        }
+      }
     }
     // Without a bound every session passes, the ones with such starts among them; then bounds at and between the placed starts, and the widest.
     compare(unfiltered)
@@ -697,7 +718,7 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
       s"${filters.size+1} filters in $reads reads: $selections selections, $some filters that pass some placed starts and not all"
     assertEquals(differing.result,none,measured)
     assertEquals(passing(unfiltered).size,sessions.size,measured); assertEquals(passing(filters.head).size,placedStarts.size,measured)
-    assert(unplaced.size==40 && sessions.size==124 && reads>600 && some>200,measured)
+    assert(unplaced.size==40 && sessions.size==124 && reads>800 && some>200,measured)
   }}
 
   /** A session of the archive as a case ingests it: by the layout before epochs or by epochs, and its revisions in
