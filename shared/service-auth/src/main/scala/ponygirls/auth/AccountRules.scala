@@ -37,19 +37,6 @@ enum OwnerTokens {
   case Gated
 }
 
-/** Which name an issued token may be given. Every rule admits 1 to 128 characters; a name outside it is `invalid`
-  * before anything is written. The name of a token that configuration manages is kept as its row gives it. */
-enum IssuedNames {
-  /** No control character: the standard. */
-  case NoControl
-  /** Any character but U+0000, which no store's text holds. */
-  case AnyText
-  private[auth] def admits(name: String): Boolean = name.nonEmpty && name.length <= 128 && (this match {
-    case NoControl => !name.exists(_.isControl)
-    case AnyText => name.indexOf('\u0000') < 0
-  })
-}
-
 /** Which presented values are looked up as the secret of a token at all. A lookup is by the SHA-256 digest of the
   * value whatever its form, so a wider form admits nothing that has no row: it decides only whether the store is
   * asked. A session's secret is always of the canonical form, which the library makes. */
@@ -81,23 +68,22 @@ object BearerForm {
   *    in their order and answers them unchanged; it compares no scope and derives no right from one. Whatever the rule
   *    says, a list is one to sixteen distinct non-empty texts without control characters ([[AccountScopes.wellFormed]]).
   *    A list the rule refuses is `invalid`, before any lock and any write.
-  *  - `tokenIds`, `ownerTokens`, `issuedNames`, `bearerForm`: see each.
+  *  - `tokenIds`, `ownerTokens`, `bearerForm`: see each.
   *  - `revokedKept`: of the issued tokens of an owner that are revoked, the newest so many are kept (by creation time,
   *    then id); the others are removed when a token of the owner is revoked. 100 is the standard.
   *
-  * No rule value changes these: an owner holds at most 100 tokens that are not revoked, issued and managed together
+  * No rule value changes these: the name of an issued token is 1 to 128 characters, none of them a control character
+  * (another name is `invalid` before anything is written; the name of a token that configuration manages is kept as
+  * its row gives it); an owner holds at most 100 tokens that are not revoked, issued and managed together
   * (an issue beyond it is `invalid`); a token that configuration manages is not revoked (`forbidden`) and is neither
   * revoked for its owner's state nor removed with the revoked ones; a session is live only before its end, by the
   * store's clock, and no operation gives a session an end. */
-final case class AccountRules(scopes: Vector[String] => Boolean, tokenIds: TokenIds, ownerTokens: OwnerTokens, revokedKept: Int, issuedNames: IssuedNames,
-    bearerForm: BearerForm) {
+final case class AccountRules(scopes: Vector[String] => Boolean, tokenIds: TokenIds, ownerTokens: OwnerTokens, revokedKept: Int, bearerForm: BearerForm) {
   require(revokedKept >= 0, "the number of revoked tokens kept is not negative")
 }
 object AccountRules {
   /** The rules of a service with one authority, as the library was before a service could state another: tokens carry
     * `AccountScopes.Api` and no other list, ids are `issued-<uuid>`, an owner that is not eligible has its tokens
-    * revoked, the 100 newest revoked tokens of an owner are kept, a name holds no control character, and only a
-    * canonical secret is looked up. */
-  val standard: AccountRules = AccountRules(_ == AccountScopes.Api, TokenIds.Prefixed, OwnerTokens.Revoked, Accounts.maximumRetainedRevoked, IssuedNames.NoControl,
-    BearerForm.Canonical)
+    * revoked, the 100 newest revoked tokens of an owner are kept, and only a canonical secret is looked up. */
+  val standard: AccountRules = AccountRules(_ == AccountScopes.Api, TokenIds.Prefixed, OwnerTokens.Revoked, Accounts.maximumRetainedRevoked, BearerForm.Canonical)
 }

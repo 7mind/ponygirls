@@ -29,7 +29,7 @@ abstract class AccountStorageContract extends munit.FunSuite {
   private def refused(code: String)(unit: IO[Any]): Unit = assertEquals(intercept[AccountFailure](unit.unsafeRunSync()).code, code)
   /** The rules of a service that differ from the standard ones in every value. */
   private val serviceRules = AccountRules(scopes = _.forall(Set("read", "raw")), tokenIds = TokenIds.Uuid, ownerTokens = OwnerTokens.Gated, revokedKept = 1,
-    issuedNames = IssuedNames.AnyText, bearerForm = BearerForm.Also(_.startsWith("configured.")))
+    bearerForm = BearerForm.Also(_.startsWith("configured.")))
 
   protected val SyntheticPassword = "synthetic-storage-password-not-a-secret"
   protected lazy val users = Vector(AccountUser("alice", "human", "Alice", Some("alice"), Some(Password.hash(SyntheticPassword.toCharArray)), true, AccountOrigin.Declarative))
@@ -124,15 +124,17 @@ abstract class AccountStorageContract extends munit.FunSuite {
     }
   }
 
-  test("a storage built under a service's rules applies them in every unit and in its installation: the scopes it admits in their order, its form of ids and of names, the tokens of an owner that is not eligible kept and gated, the revoked tokens it keeps") {
+  test("a storage built under a service's rules applies them in every unit and in its installation: the scopes it admits in their order, its form of ids, the tokens of an owner that is not eligible kept and gated, the revoked tokens it keeps") {
     withRules(serviceRules) { (storage, install) =>
       install(declared, users)
       def signIn(): AccountSession = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None)).unsafeRunSync().session
       val session = signIn()
-      val issued = storage.transaction(_.issue(users, session.credential, "tab\there", Vector("raw", "read"))).unsafeRunSync()
+      val issued = storage.transaction(_.issue(users, session.credential, "Scoped", Vector("raw", "read"))).unsafeRunSync()
       assertEquals(java.util.UUID.fromString(issued.token.id).toString, issued.token.id)
       assertEquals(storage.read(_.tokens("alice")).unsafeRunSync(), Vector(issued.token))
-      assertEquals((issued.token.name, issued.token.scopes, issued.token.source, issued.token.revoked), ("tab\there", Vector("raw", "read"), "issued", false))
+      assertEquals((issued.token.name, issued.token.scopes, issued.token.source, issued.token.revoked), ("Scoped", Vector("raw", "read"), "issued", false))
+      // The name of an issued token is the library's rule under every rule value: no control character.
+      refused("invalid")(storage.transaction(_.issue(users, session.credential, "tab\there", Vector("read"))))
       // The rule refuses api, which the call without a list asks for, and a scope it does not know.
       refused("invalid")(storage.transaction(_.issue(users, session.credential, "Refused")))
       refused("invalid")(storage.transaction(_.issue(users, session.credential, "Refused", Vector("read", "admin"))))
