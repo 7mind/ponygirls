@@ -6,7 +6,7 @@ import java.security.{MessageDigest, SecureRandom}
 import java.sql.Connection
 import cats.effect.IO
 import ponygirls.auth.boundary.{ConfiguredTokens,DeclaredTokenConfig,DeclaredUserConfig,DigestReader}
-import ponygirls.auth.{AccountCredential,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReply,AccountRequest,AccountSession,AccountSql,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,IdentityHistory,IndexingAccountTransactions,IndexingPolicy,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,Password,PasswordHasher,Secrets,SharedAccountSessions,SignedIn,TotpVault}
+import ponygirls.auth.{AccountCredential,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReply,AccountRequest,AccountSession,AccountSql,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,IdentityHistory,IndexingAccountTransactions,IndexingPolicy,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,Password,PasswordDerivations,PasswordHasher,Secrets,SharedAccountSessions,SignedIn,TotpVault}
 
 object SecretCodec:
   private val random = new SecureRandom()
@@ -122,11 +122,15 @@ trait AuthTxn:
   def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser]
   def installDeclared(declared: DeclaredDirectory)(reconcile: => Unit): Unit
   /** The imperative core in this transaction. Its identity history is every fingerprint row (live or tombstoned)
-    * and every artifact creator: a name that ever owned data here is never registered again.
+    * and every artifact creator: a name that ever owned data here is never registered again. `derived` holds the
+    * password derivations made before the transaction began (`Derived`): the core derives nothing in it, and an
+    * operation that needs one it was not given ends `DerivationRequired`, which must end the transaction.
     */
-  def imperative(settings: Option[ImperativeSettings],declared: DeclaredDirectory,hasher: PasswordHasher,clock: java.time.Clock): ImperativeAccounts
+  def imperative(settings: Option[ImperativeSettings],declared: DeclaredDirectory,derived: Derived,clock: java.time.Clock): ImperativeAccounts
   def indexingPreferences(policy: IndexingPolicy): IndexingPreferences
-  def loginReplacing(users: Vector[AccountUser],login: String,password: String,previous: Option[String]): AccountLogin
+  /** The declared sign-in. The password is not verified in the transaction: `derived` holds whether it is the password
+    * of the hash of the user `login` selects among `users`, or the transaction ends `DerivationRequired`. */
+  def loginReplacing(users: Vector[AccountUser],login: String,password: String,derived: Derived,previous: Option[String]): AccountLogin
   def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential]
   def bearer(users: Vector[AccountUser],secret: String): Option[AccountCredential]
   def live(users: Vector[AccountUser],user: String,token: String,digest: String): Boolean
@@ -153,15 +157,15 @@ private[manure] final class PostgresAuthTxn(c: Connection) extends AuthTxn:
   def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] =
     ImperativeAccountSql.directory(c,settings,declared)
   def installDeclared(declared: DeclaredDirectory)(reconcile: => Unit): Unit = ImperativeAccountSql.installDeclared(c,declared)(reconcile)
-  def imperative(settings: Option[ImperativeSettings],declared: DeclaredDirectory,hasher: PasswordHasher,clock: java.time.Clock): ImperativeAccounts =
+  def imperative(settings: Option[ImperativeSettings],declared: DeclaredDirectory,derived: Derived,clock: java.time.Clock): ImperativeAccounts =
     val sessions = new SharedAccountSessions(c,key,() => directory(settings,declared))
     val history = new IdentityHistory:
       def retained(username: String): Boolean = sessions.retained(username) ||
         Jdbc.rows(c,"SELECT EXISTS(SELECT 1 FROM manure.artifacts WHERE created_by_user=?)",Exact.utf8(username))(_.getBoolean(1)).head
-    ImperativeAccountSql.accounts(c,settings,declared,sessions,history,hasher,clock)
+    ImperativeAccountSql.accounts(c,settings,declared,sessions,history,derived,clock)
   def indexingPreferences(policy: IndexingPolicy): IndexingPreferences = IndexingPreferenceSql.store(c,IndexingService.Manure,policy)
-  def loginReplacing(users: Vector[AccountUser],login: String,password: String,previous: Option[String]): AccountLogin =
-    val result = AccountSql.loginReplacing(c,directory(users),login,password,previous)
+  def loginReplacing(users: Vector[AccountUser],login: String,password: String,derived: Derived,previous: Option[String]): AccountLogin =
+    val result = AccountSql.loginReplacing(c,directory(users),login,password,derived,previous)
     result.copy(session=result.session.copy(credential=exposed(users,result.session.credential)),
       replaced=result.replaced.map(exposed(users,_)))
   def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential] = AccountSql.browser(c,directory(users),secret).map(exposed(users,_))
@@ -174,8 +178,13 @@ private[manure] final class PostgresAuthTxn(c: Connection) extends AuthTxn:
 
 /** All browser/account mutations share the root-protected metadata transaction;
   * grant revocation and credential invalidation commit together.
+  *
+  * No password is verified while a metadata transaction is open (owner decision Q266): the declared sign-in runs through
+  * `derivations`, which verify between two of its transactions.
   */
 final class Accounts(metadata: Metadata,auth: Auth):
+  /** A declared sign-in is always checked by PBKDF2 (`Derivation.SignIn`), whatever hasher the imperative core has. */
+  private val derivations = new PasswordDerivations(PasswordHasher.Pbkdf2)
   def initialize(): IO[Unit] = metadata.transaction { tx => tx.accounts.initialize(); auth.install(tx.accounts) }
   def bearer(secret: String): IO[Option[Identity]] = metadata.transaction(tx => auth.bearer(tx.accounts,secret))
   def browser(secret: String): IO[Option[Identity]] = metadata.transaction(tx => auth.browser(tx.accounts,secret))
@@ -190,11 +199,17 @@ final class Accounts(metadata: Metadata,auth: Auth):
     transactions: ImperativeTransactions,request: AccountRequest): IO[AccountReply] =
     api.login(attempt,settings,declared,transactions,declarativeLogin,request)
   private val declarativeLogin: DeclarativeLogin = (login,password,previous) => signIn(login,password,previous).map((user,session) => SignedIn(user,session))
-  private def signIn(login: String,password: String,previous: Option[String]): IO[(AccountUser,AccountSession)] = metadata.transaction { tx =>
-    val users = auth.current(tx.accounts)
-    val result = tx.accounts.loginReplacing(users,login,password,previous)
-    result.replaced.foreach(prior => tx.revokeCredential(prior.userId,prior.tokenId))
-    (users.find(_.id == result.session.credential.userId).getOrElse(throw DomainError("unavailable")),result.session)
+  /** One transaction per unit of the sign-in (`PasswordDerivations.deriving`). The first names the hash to check, of the
+    * user the login selects in the directory it reads or the dummy hash, and ends `DerivationRequired`, which rolls it
+    * back; the password is then verified with no transaction open; the next one finds the result made for exactly that
+    * hash and decides, on the directory and the sessions as they are then, and it alone commits. */
+  private def signIn(login: String,password: String,previous: Option[String]): IO[(AccountUser,AccountSession)] = derivations.deriving { derived =>
+    metadata.transaction { tx =>
+      val users = auth.current(tx.accounts)
+      val result = tx.accounts.loginReplacing(users,login,password,derived,previous)
+      result.replaced.foreach(prior => tx.revokeCredential(prior.userId,prior.tokenId))
+      (users.find(_.id == result.session.credential.userId).getOrElse(throw DomainError("unavailable")),result.session)
+    }
   }
   private def session(tx: MetadataTxn,secret: String): (Vector[AccountUser],AccountCredential,AccountUser) =
     val users = auth.current(tx.accounts)
@@ -230,8 +245,11 @@ final class Accounts(metadata: Metadata,auth: Auth):
     endSession(tx,users,principal,secret)
   }
 
-/** The account endpoints added for imperative accounts (shared `ImperativeAccountApi`), each operation in one
-  * root-protected metadata transaction that commits whatever the operation returns (design D27). The service
+/** The account endpoints added for imperative accounts (shared `ImperativeAccountApi`), each unit of an operation in one
+  * root-protected metadata transaction that commits whatever the operation returns (design D27). No password is
+  * verified or hashed in such a transaction (owner decision Q266): the core is built with the derivations made before
+  * it, and one that lacks a derivation ends `DerivationRequired` and is rolled back; the dispatcher makes the derivation
+  * by `hasher` with no transaction open and runs the operation again, in a new transaction. The service
   * boundary, cookie serialization and event logging stay in `Http`.
   */
 final class AccountPlane(metadata: Metadata,auth: Auth,accounts: Accounts,gate: CredentialGate,hasher: PasswordHasher,clock: DomainClock,loginAttempts: Int):
@@ -243,16 +261,16 @@ final class AccountPlane(metadata: Metadata,auth: Auth,accounts: Accounts,gate: 
       val seconds = math.floor(now)
       java.time.Instant.ofEpochSecond(seconds.toLong,((now-seconds)*AccountPlane.NanosPerSecond).toLong)
   private val limiter = new AttemptLimiter(AttemptLimiter.Capacity,loginAttempts,instants)
-  private val api = new ImperativeAccountApi(limiter,gate)
+  private val api = new ImperativeAccountApi(limiter,gate,new PasswordDerivations(hasher))
   private def transactions(declared: DeclaredDirectory): ImperativeTransactions = new ImperativeTransactions:
-    def run[A](work: ImperativeAccounts => A): IO[A] =
-      metadata.transaction(tx => work(tx.accounts.imperative(auth.imperative,declared,hasher,instants)))
+    def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] =
+      metadata.transaction(tx => work(tx.accounts.imperative(auth.imperative,declared,derived,instants)))
   def handle(request: AccountRequest): IO[AccountReply] =
     IO.blocking(auth.declared).flatMap(declared => api.handle(auth.imperative,declared,transactions(declared),request))
   def handleIndexing(policy: IndexingPolicy,request: AccountRequest): IO[AccountReply] =
     val indexing = new IndexingAccountTransactions:
-      def run[A](work: (ImperativeAccounts,IndexingPreferences) => A): IO[A] = metadata.transaction { tx =>
-        val core = tx.accounts.imperative(auth.imperative,auth.declared,hasher,instants)
+      def run[A](derived: Derived)(work: (ImperativeAccounts,IndexingPreferences) => A): IO[A] = metadata.transaction { tx =>
+        val core = tx.accounts.imperative(auth.imperative,auth.declared,derived,instants)
         work(core,tx.accounts.indexingPreferences(policy))
       }
     IO.blocking(auth.declared).flatMap(declared => api.handleIndexing(policy,declared,indexing,request))

@@ -17,11 +17,18 @@ abstract class AccountStorageContract extends munit.FunSuite {
   private val SyntheticPassword = "synthetic-storage-password-not-a-secret"
   private lazy val users = Vector(AccountUser("alice", "human", "Alice", Some("alice"), Some(Password.hash(SyntheticPassword.toCharArray)), true, AccountOrigin.Declarative))
   private lazy val declared = DeclaredDirectory(users, Set.empty)
+  /** The check of the password, made before the unit of work that signs in. */
+  private lazy val verified: Derived = DerivedBefore.signIn(SyntheticPassword, users.flatMap(_.passwordHash)*)
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    verified
+    ()
+  }
 
   test("the view of a unit of work that only reads has none of the calls that write or exclude: the compiler refuses them") {
     val refused = List(
       compileErrors("(??? : AccountReads).installDeclared(???, ???)"),
-      compileErrors("(??? : AccountReads).loginReplacing(???, ???, ???, ???)"),
+      compileErrors("(??? : AccountReads).loginReplacing(???, ???, ???, ???, ???)"),
       compileErrors("(??? : AccountReads).logout(???, ???)"),
       compileErrors("(??? : AccountReads).issue(???, ???, ???)"),
       compileErrors("(??? : AccountReads).revoke(???, ???, ???)"),
@@ -32,11 +39,25 @@ abstract class AccountStorageContract extends munit.FunSuite {
     assertEquals(compileErrors("(??? : AccountStore).logout(???, ???); (??? : AccountStore).tokens(???); (??? : AccountReads).tokens(???)"), "")
   }
 
+  test("no call of a unit of work takes a password hasher: where the derivations made before the unit are expected the compiler refuses one, and nothing outside the module makes them") {
+    val refused = List(
+      compileErrors("(??? : AccountStore).loginReplacing(???, ???, ???, (??? : PasswordHasher), ???)"),
+      compileErrors("(??? : AccountStore).imperative(???, ???, ???, (??? : PasswordHasher), ???, ???)"),
+      compileErrors("(??? : ImperativeTransactions).run((??? : PasswordHasher))((core: ImperativeAccounts) => ())"),
+      compileErrors("(??? : IndexingAccountTransactions).run((??? : PasswordHasher))((core: ImperativeAccounts, preferences: IndexingPreferences) => ())"))
+    refused.foreach(error => assert(error.contains("Required: ponygirls.auth.Derived"), error))
+    // A password alone, as the port took it before, is refused too.
+    assert(compileErrors("(??? : AccountStore).loginReplacing(???, ???, ???, None)").nonEmpty)
+    assert(compileErrors("new Derived(Map.empty, Map.empty, _ => false, () => ())").contains("cannot be accessed"), "the results of derivations can be made up")
+    // The derivations made before a unit of work, and none, are what the calls take.
+    assertEquals(compileErrors("(??? : AccountStore).loginReplacing(???, ???, ???, Derived.none, ???); (??? : ImperativeTransactions).run(Derived.none)(_ => ())"), "")
+  }
+
   test("a unit of work that only reads sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing") {
     withStorage { storage =>
       val session = storage.transaction { store =>
         store.installDeclared(declared, users)
-        store.loginReplacing(users, "alice", SyntheticPassword, None).session
+        store.loginReplacing(users, "alice", SyntheticPassword, verified, None).session
       }.unsafeRunSync()
       assertEquals(storage.read(store => (store.browser(users, session.secret), store.bearer(users, session.secret), store.tokens("alice"),
         store.directory(None, declared).map(_.id), store.administrator(None, declared, "alice"), store.activeImperativeUsers())).unsafeRunSync(),

@@ -54,7 +54,7 @@ abstract class RetrievalSurfaceContract(adapter:StorageAdapter) extends Contract
       _<-profiled.migrate(TestSupport.Activity)
       auth=Auth.load(config(dir))
       hub<-LiveHub.create
-      accounts=new AccountService(profiled.accounts,()=>auth,imperative)
+      accounts=new AccountService(ponygirls.auth.UnitsOpen.counted(profiled.accounts),()=>auth,imperative)
       configured=new HaystackRetrieval(policy,profile,profiled.index,profiled.background,Some(embedding(IO.pure(vector))),4)
       failing=new HaystackRetrieval(policy,profile,profiled.index,profiled.background,Some(embedding(IO.raiseError(RetrievalError("model-http",ProviderCanary)))),4)
       lexical=new HaystackRetrieval(policy,None,unprofiled.index,unprofiled.background,None,4)
@@ -184,7 +184,7 @@ abstract class RetrievalSurfaceContract(adapter:StorageAdapter) extends Contract
         retrieval=new HaystackRetrieval(policy,None,storage.index,storage.background,None,4)
         repo=storage.items
         _<-storage.initializeProjection
-        accounts=new AccountService(storage.accounts,()=>auth,imperative)
+        accounts=new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts),()=>auth,imperative)
       } yield (new Http(()=>auth,new ItemService(repo,(_,_)=>IO.unit),hub,None,retrieval,accounts),repo)
       def browseKeys(http:Http,query:String):List[String]={
         val search=api.SearchRequest(query,Some("p"),10,None,api.SearchSort("key","asc"))

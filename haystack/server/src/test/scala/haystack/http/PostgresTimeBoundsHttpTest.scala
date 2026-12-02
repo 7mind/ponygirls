@@ -88,12 +88,12 @@ final class PostgresTimeBoundsHttpTest extends ContractSuite {
       storage = PostgresStorage(pool, ServerUnderTest.Policy, None, IndexingPolicy.defaults)
       routes <- Resource.eval(for {
         _ <- starting.migrate(TestSupport.Activity)
-        _ <- new AccountService(starting.accounts, () => auth, runtime, IndexingPolicy.defaults).install(auth)
+        _ <- new AccountService(ponygirls.auth.UnitsOpen.counted(starting.accounts), () => auth, runtime, IndexingPolicy.defaults).install(auth)
         _ <- starting.initializeProjection
         _ <- starting.items.commit(TestSupport.op("p:held", 0, TestSupport.doc()), TestSupport.Alice, TestSupport.Now)
         hub <- LiveHub.create
         ws <- WebSocketBuilder2[IO]
-      } yield new Served(new ServerUnderTest(storage, new AccountService(storage.accounts, () => auth, runtime, IndexingPolicy.defaults), hub, () => auth, None).http, ws, other))
+      } yield new Served(new ServerUnderTest(storage, new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts), () => auth, runtime, IndexingPolicy.defaults), hub, () => auth, None).http, ws, other))
     } yield routes
     run(fixture.use(body))
   }

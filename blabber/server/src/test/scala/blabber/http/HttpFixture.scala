@@ -14,7 +14,7 @@ import org.http4s.{Header, Headers, HttpApp, Method, Request, Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import ponygirls.auth.{AccountStorage, DeclarativeAccountService, DeclaredInstallation, ImperativeRuntime, IndexingPolicy, MemoryAccountStorage,
-  PasswordHasher}
+  PasswordHasher, UnitsOpen}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
 import scala.concurrent.duration.*
 
@@ -234,7 +234,9 @@ object Routes {
     clock = new TestClock(Fixtures.Start)
     accounts <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2).evalMap { runtime =>
       val chosen = backend(clock)
-      AccountLayer.create(chosen.storage, chosen.installation, Accounts.auth, runtime, IndexingPolicy.defaults,
+      // The units of work of the account storage are counted for the guard of the password derivations (owner decision
+      // Q266; `ChatSuite`), on whichever store the backend chose and under whichever chat store the routes get.
+      AccountLayer.create(UnitsOpen.counted(chosen.storage), chosen.installation, Accounts.auth, runtime, IndexingPolicy.defaults,
         Http.json, Http.labelled, Http.BodyReadTimeout, log)
     }
     // As `Main`: the account layer, then the chat store built from it, then the installation.
