@@ -88,11 +88,15 @@ test("live progress output: follow, scroll, resume follow, completion, close and
   assert.match(screen, /completed/);
   assert.doesNotMatch(screen, /pct \d+%\s*\n.*pct/, "carriage-return progress is collapsed");
   await press(h, ESC);
-  assert.match(h.screen(), /progress/);
+  assert.match(h.screen(), /No active background tasks/);
+  assert.doesNotMatch(h.screen(), /progress/);
+  await press(h, "f");
+  assert.match(h.screen(), /progress .*completed/);
   await press(h, "q");
   assert.equal(h.closed(), true);
   const again = await open(t, backend);
-  await press(again, ENTER);
+  assert.match(again.screen(), /No active background tasks/);
+  await press(again, "f", ENTER);
   assert.match(again.screen(), /all-done/);
 });
 
@@ -115,7 +119,7 @@ test("control-sequence fixtures cannot reach Pi's terminal", async (t) => {
   const task = await backend.spawn({ label: "evil \x1b]0;label-title\x07", command: `printf '${evil}\\n'`, cwd: "/", notify: false });
   await finished(backend, task.id);
   const h = await open(t, backend, { theme: SGR });
-  await press(h, ENTER);
+  await press(h, "f", ENTER);
   const screen = h.screen();
   assert.match(screen, /plain-tail/);
   assert.match(screen, /link/);
@@ -132,7 +136,7 @@ test("large logs are viewed through a bounded window", async (t) => {
   await finished(backend, task.id, );
   assert.ok((await backend.get(task.id)).logBytes > 2_000_000);
   const h = await open(t, backend);
-  await press(h, ENTER);
+  await press(h, "f", ENTER);
   assert.match(h.screen(), /row-200000/);
   assert.ok(h.view.loadedBytes <= VIEW_WINDOW_BYTES, `loaded ${h.view.loadedBytes}`);
   for (let i = 0; i < 60; i++) await press(h, PAGE_UP);
@@ -145,7 +149,7 @@ test("dead tasks are labeled as interrupted; missing artifacts differ from empty
   const quiet = await r.backend.spawn({ label: "silent", command: "true", cwd: "/", notify: false });
   await finished(r.backend, quiet.id);
   const h = await open(t, r.backend);
-  await press(h, ENTER);
+  await press(h, "f", ENTER);
   assert.match(h.screen(), /no output/i);
   await press(h, ESC);
   const { rmSync } = await import("node:fs");
@@ -167,6 +171,9 @@ test("dead tasks are labeled as interrupted; missing artifacts differ from empty
   const restarted = await SupervisorBackend.start({ python: PYTHON, script: SUPERVISOR_SCRIPT, shell: SHELL, sidecar: r.sidecar, sessionId: "ui-dead", handoffWaitMs: 0 });
   defer(t, () => restarted.shutdown("quit"));
   const h2 = await open(t, restarted);
+  assert.match(h2.screen(), /No active background tasks/);
+  assert.doesNotMatch(h2.screen(), /bgt-stale|dead/);
+  await press(h2, "f");
   assert.match(h2.screen(), /dead/);
   await press(h2, ENTER);
   assert.match(h2.screen(), /interrupted/i);
@@ -187,7 +194,7 @@ test("keyboard actions use the same task operations: signal, mute, terminate, cl
   const done = await finished(backend, task.id);
   assert.deepEqual(done.exit, { kind: "code", code: 5 });
   await h.view.refresh();
-  await press(h, "c");
+  await press(h, "f", "c");
   assert.equal(h.confirms.length, 1);
   assert.match(h.confirms[0]!, new RegExp(task.id));
   assert.match(h.confirms[0]!, /\d+ B/);
@@ -246,7 +253,7 @@ test("pages traverse complete wrapped records across a bounded cache in both dir
   let fetched = 0, total = 0;
   const read = backend.read.bind(backend);
   backend.read = async (id, o, n) => { assert.ok(n > 0 && n <= 32768); fetched += n; total += n; return read(id, o, n); };
-  await press(h, ENTER);
+  await press(h, "f", ENTER);
   const body = () => h.screen(width).split("\n").slice(1).filter(s => /^[-\d]/.test(s));
   const page = body().length;
   assert.ok(page > 1);

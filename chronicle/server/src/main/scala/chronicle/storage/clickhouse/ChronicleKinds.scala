@@ -81,6 +81,19 @@ object Keys {
     require(text.nonEmpty, "not a key component")
     text.result()
   }
+  /** The most characters of a text as a component ([[text]] of it) where the text is a caller's: a user's id, a login, a
+    * profile's name. The engine takes a key that travels in at most 131 072 bytes as a field of a read's request, which a
+    * key of 14 563 characters always does, whatever its characters (`shared/clickhouse-runtime/README.md`, "What one
+    * request may hold"). A component within this bound leaves 563 characters for the rest of its key: the separators,
+    * ids of 36, digests of 64 and numbers of at most 19 characters, which is more than any kind with one text component
+    * has (`ClickHouseKindsTest` holds every such kind to it). A start refuses a user or a profile beyond it
+    * (`ClickHouseStorage.firstPhase`), so no row of the store has an owner beyond it, and a port asked for a longer id
+    * answers as for an id that names nothing, before it builds a key. */
+  val MaxText = 14000
+  /** The most characters of a key that always travels within the engine's bound, whatever its characters. */
+  val AlwaysFits = 14563
+  /** Whether `value` is a text that a key of this store can hold as a component ([[MaxText]]). */
+  def fits(value: String): Boolean = value.length <= MaxText && text(value).length <= MaxText
   def number(value: Long, digits: Int): String = {
     require(digits >= 1 && digits <= 19 && value >= 0 && (digits == 19 || value < math.pow(10, digits).toLong), s"$value is not a number of $digits digits")
     String.format("%0" + digits + "d", java.lang.Long.valueOf(value))
@@ -134,14 +147,22 @@ object ChronicleKinds {
   // Sources, revisions and their content.
   val Source: Kind = kind("source", List(Text("owner"), Text("digest of the source key")), "→ src", "", "one source per owner and key", "A1")
   val Src: Kind = kind("src", List(Id("source")), "owner, key, head revision, published generation, tombstone, current epoch", "s1 owner, n1 head", "ch_sources", "A1")
+  /** As slice A1 writes it: the head's revision, its count of messages and its latest time, and in `s1` the stage of the
+    * fragments of the head's metadata values. The folded sort keys and the filter values of the archive index are A4b's
+    * to add, with the layout's number. */
   val SrcBy: Kind = kind("srcby", List(Text("owner"), Id("source")),
-    "the head's description for the archive index: folded sort keys, filter values, tags; the stage of the fragments of its metadata values", "s1, s2, a1",
-    "ch_revision_info of the head; the head's rows of ch_archive_fragments", "A1, A4b")
+    "the head's description for the archive index: its revision, messages and latest time (A4b: folded sort keys, filter values, tags)",
+    "s1 the stage of the fragments of the head's metadata values, n1 head", "ch_revision_info of the head; the head's rows of ch_archive_fragments", "A1, A4b")
   val Receipt: Kind = kind("receipt", List(Id("source"), Id("request id")), "payload digest, the receipt", "", "ch_ingest_receipts", "A1")
   val Rev: Kind = kind("rev", List(Id("source"), revision),
-    "envelope, metadata, counts, digest state, chain, binding, the epoch and how many of its segments it holds", "n1 messages", "ch_revisions, ch_revision_info", "A1")
+    "envelope, counts, raw files, digest state, chain, binding, the epoch and how many of its segments it holds",
+    "n1 messages, n2 what its description costs a read, s1 epoch, s2 how many of the epoch's segments it holds, in digits", "ch_revisions, ch_revision_info", "A1")
+  /** One step of an epoch's growth: what one ingest (later: one upload part) staged for it. The engine opens a stage for
+    * one table, so a segment names up to four stages, in `a1` at the places of [[ChronicleTables.SegmentTables]]; the
+    * empty text stands for a table the segment staged no row of. */
   val Seg: Kind = kind("seg", List(Id("source"), Id("epoch"), Number("n", 10)),
-    "one recorded stage of an epoch: first position, messages, the byte range of each raw file, records, fragments", "s1 stage",
+    "one recorded step of an epoch: first position, messages, the byte range of each raw file, records, fragments",
+    "n1 first position, n2 messages, a1 the stages of its messages, raw segments, records and fragments",
     "the rows below a revision's counts of ch_epoch_*", "A1")
 
   // Uploads.
@@ -154,12 +175,17 @@ object ChronicleKinds {
   // Jobs, checkpoints and the annotation ledger.
   val Job: Kind = kind("job", List(Id("job")),
     "source, revision, profile, state, fence, run, attempts, lease, hold, error, stage, window counts, indexing and target epoch, order values",
-    "s1 owner, s2 source, t1 end of lease or hold", "ch_jobs", "A2")
-  val JobKey: Kind = kind("jobkey", List(Id("source"), revision, Text("profile")), "→ job", "", "one job per source, revision and profile", "A2")
-  val JobQ: Kind = kind("jobq", List(Id("job")), "present while the job is Queued or Running",
-    "s1 owner, s2 profile, n1 state, sized, attempts; n2 revision; t1 due; a1 class and waiting time", "what ClaimOrder selects by", "A2")
-  val JobBy: Kind = kind("jobby", List(Text("owner"), Id("job")), "what statuses and Activity show of a job", "n1 state", "their joins", "A2")
-  val JobSrc: Kind = kind("jobsrc", List(Id("source"), Id("job")), "what statuses and Activity show of a job", "n1 state", "their joins", "A2")
+    "s1 owner, s2 source, t1 end of lease or hold", "ch_jobs", "A1, A2")
+  // An ingest queues a job and ends the unfinished ones of older revisions (slice A1), so it writes the five kinds of a
+  // job, through one place (`JobRows`): `job`, `jobby` and `jobsrc` hold one body, the job as the store keeps it. What
+  // `jobq` holds for the claim's statement is A2's to settle with that statement.
+  val JobKey: Kind = kind("jobkey", List(Id("source"), revision, Text("profile")), "→ job", "", "one job per source, revision and profile", "A1, A2")
+  val JobQ: Kind = kind("jobq", List(Id("job")), "none; present while the job is Queued or Running",
+    "s1 owner, s2 profile, n1 state; n2 revision; t1 due; a1 class and waiting time", "what ClaimOrder selects by", "A1, A2")
+  val JobBy: Kind = kind("jobby", List(Text("owner"), Id("job")), "the job, as ch.job holds it: what statuses and Activity show of it",
+    "n1 state, n2 what its row costs a status page", "their joins", "A1, A2")
+  val JobSrc: Kind = kind("jobsrc", List(Id("source"), Id("job")), "the job, as ch.job holds it: what a head switch and a purge find of a source's jobs", "n1 state",
+    "their joins", "A1, A2")
   val Ckpt: Kind = kind("ckpt", List(Id("job"), Id("run"), Text("stage"), window, Number("part", 10)), "input hash; the stage of its value", "s1 content hash",
     "ch_index_checkpoints", "A2")
   val CkHash: Kind = kind("ckhash", List(Id("source"), Text("profile"), Text("content hash"), Id("run")), "→ ckpt", "", "the reuse of a checkpoint", "A2")
@@ -211,8 +237,12 @@ object ChronicleKinds {
   /** The layout of these kinds and of [[ChronicleTables]] that this code reads and writes. A start lays an empty store
     * out in it and refuses a store of any other number (`ClickHouseStorage.start`). Until a configuration can select
     * this store (the design's slice A7) no store of an earlier number has to be carried on: a slice that changes what
-    * an existing kind or table holds raises the number, and this code then refuses what it wrote before. */
-  val LayoutVersion = 1
+    * an existing kind or table holds raises the number, and this code then refuses what it wrote before.
+    *
+    * 3: a revision's row holds its extent in typed columns (`ch.rev`: `s2`, how many of its epoch's segments it holds),
+    * which a page of a session reads in place of the row. A store of layout 2 has revisions without it: no upgrade is
+    * built, and a start refuses such a store as it refuses any other layout. */
+  val LayoutVersion = 3
 }
 
 /** Chronicle's staged tables (the design's section 2.3): bulk rows that a row of `control` names by its stage. Each has
@@ -222,20 +252,37 @@ object ChronicleKinds {
   * of ordinals that a revision or a generation holds.
   *
   * A number travels as its digits in a text column and is read through `toUInt64` in the adapter's statement: the
-  * engine's staged tables have no numeric column. No slice stages a row yet; the tables are declared here so that a
-  * start creates them and their order is settled with the kinds'. */
+  * engine's staged tables have no numeric column. The tables of a revision's content are staged by an ingest (slice
+  * A1); the others are declared here so that a start creates them and their order is settled with the kinds'.
+  *
+  * What names a table's stages is said at each table, as the column of the kind that holds the stage's id. The
+  * engine's collection (slice X1a-E) removes the rows of a stage that no row names where its table declares what
+  * names its stages (`StagedTable.named`): when that lands, each table here takes the declaration its Scaladoc states
+  * (`StageNames.a1` of `ch.seg`, `StageNames.s1` of `ch.srcby`), in this object and nowhere else. A stage's id is never
+  * kept in a body. */
 object ChronicleTables {
   import StagedColumn.{SearchableText, Text, Vector as Embedding}
-  /** A revision's messages. Ordinal: the position in the revision. `value` the stored message, `fold` the port's fold of
-    * its text, `cost` what its row charges a read (`ReadBudget.bytes`). Named by a `ch.seg` row that a `ch.rev` holds. */
-  val Messages: StagedTable = StagedTable("ch_messages", List(Text("message_id"), Text("value"), Text("fold"), Text("cost")))
-  /** The raw files' whole lines. Ordinal: the number of the segment. Named as the messages are. */
+  /** A revision's messages. Ordinal: the position in the revision. `value` the stored message, as compact JSON; `fold`
+    * the port's fold of its text; `cost` what its row `{"value"}` charges a read (`ReadBudget.bytes`), in digits; `size`
+    * the UTF-8 bytes of `value`, in digits, by which a read bounds what one statement fetches. Stages named by `a1` of
+    * `ch.seg`, of the segments that a `ch.rev` holds. */
+  val Messages: StagedTable = StagedTable("ch_messages", List(Text("message_id"), Text("value"), Text("fold"), Text("cost"), Text("size")))
+  /** The raw files' whole lines. Ordinal: the number of the row in its stage, in the order of the files and of their
+    * bytes. `file` the file's place among the revision's files and `byte_offset` where `content` begins in it, both in
+    * digits; `content` whole lines of at most `EpochWriter.segmentBytes` together, unless one line is longer (a file
+    * that does not end with a line break ends with a row that does not). Stages named by `a1` of `ch.seg`. */
   val Raw: StagedTable = StagedTable("ch_raw", List(Text("file"), Text("byte_offset"), Text("content")))
-  /** The digests of a record's keys. Ordinal: the number of the record. Named as the messages are. */
+  /** The keys of a raw record that a message's parent may name. Ordinal: the number of the record among the revision's
+    * records. `keys` the SHA-256 of each of its keys (its `id` and its `uuid`), in hexadecimal, separated by a space; a
+    * record without a key has no row. Stages named by `a1` of `ch.seg`. */
   val Records: StagedTable = StagedTable("ch_records", List(Text("keys")))
-  /** The fragments of the fold and of a revision's metadata values, which the archive's literal search reads. Ordinal:
-    * the number of the fragment. Named by a `ch.seg` row of a head, or by the head's `ch.srcby` row. */
+  /** The fragments of the fold of a message's text and of a revision's metadata values, which the archive's literal
+    * search reads (`ArchiveProjection.fragments`). Ordinal: the number of the fragment in its stage. Stages named by
+    * `a1` of `ch.seg` (the fragments of a segment's messages) and by `s1` of `ch.srcby` (those of the head's metadata
+    * values, a stage of their own for each head). */
   val Fragments: StagedTable = StagedTable("ch_fragments", List(Text("value")))
+  /** The tables a segment of an epoch stages rows of, in the order of the stages in `a1` of its `ch.seg` row. */
+  val SegmentTables: List[StagedTable] = List(Messages, Raw, Records, Fragments)
   /** The rows of a publication's passages, spans and context. Ordinal: the row's ordinal in its origin. Named by a
     * `ch.batch` row of an origin that a `ch.lseg` row valid at the generation's version holds. */
   val Passages: StagedTable = StagedTable("ch_passages", List(Text("value")))
