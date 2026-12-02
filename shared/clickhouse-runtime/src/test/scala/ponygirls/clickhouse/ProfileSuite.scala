@@ -88,6 +88,25 @@ final class ProfileSuite extends ServerSuite {
     }
   }
 
+  // What the settings scan of these reads found to change how their answer is spelled and not what it says (the scan of
+  // the design's experiment 21, run against them in the follow-up of slice X2): the order in which the rows of the keys
+  // come back, whether a slash has its backslash, whether a 64-bit number has quotes. The engine sends none of these
+  // settings: it takes the rows of the keys by kind and key, orders a range's rows itself, and reads either spelling.
+  private val SpelledKeys = (for (kind <- Vector("a", "b", "c"); place <- 1 to 4) yield kind -> s"p/$place") ++ Vector("a" -> "p/none", "none" -> "p/1")
+  private val SpelledRanges = Vector(KeyRange("a", "p/", None, 10, reverse = false), KeyRange("c", "p/", Some("p/4"), 2, reverse = true), all("none"))
+  private def spelled(kind: String, key: String): Row = Row(kind, key, s"body of $kind $key", Columns("s/", "", Long.MaxValue, Long.MinValue, 1767225600000001L, Vector("x/y"), Vector.empty))
+  private def spelt(engine: ClickHouseEngine): IO[(Found, Found)] =
+    engine.write(unit => SpelledKeys.take(12).foreach(unit.put.compose(spelled.tupled))) *>
+      engine.read(unit => unit.getAll(SpelledKeys, SpelledRanges) -> Found(SpelledKeys.map(unit.get(_, _)), SpelledRanges.map(unit.range)))
+  private val Spelt: Found = Found(SpelledKeys.take(12).map(key => Some(spelled.tupled(key))) ++ Vector(None, None),
+    Vector((1 to 4).map(place => spelled("a", s"p/$place")).toVector, Vector(spelled("c", "p/3"), spelled("c", "p/2")), Vector.empty))
+
+  ProfileSuite.Spelled.foreach { (setting, value) =>
+    store.test(s"$setting = $value in a session of the server: the answer of several reads is spelled otherwise at the most, and read as without it") { db =>
+      run(Engines.over(db, Engines.Units, session(db, setting -> value), Pace.system).use(spelt).map(seen => assertEquals(seen, (Spelt, Spelt))))
+    }
+  }
+
   // The two settings by which a profile changes how the server sends an answer, and which the engine does not send:
   // headers written while the statement runs (a refusal then arrives under status 200, with its exception code in a
   // header), and a body held back until the statement has ended. Under each the server names the statement's query id
@@ -205,6 +224,12 @@ object ProfileSuite {
     "limit" -> "1", "offset" -> "1", "order" -> "'1 DESC'", "sort" -> "'-1'", "select" -> "'1 AS x'",
     "additional_result_filter" -> "'0'", "additional_table_filters" -> "{'control':'0'}", "implicit_table_at_top_level" -> "'control'",
     "data_type_default_nullable" -> "1")
+  /** Settings that the engine leaves to the profile because they change how an answer of several reads in one
+    * statement is spelled and not what the engine reads of it: each of them answered the statement with another body
+    * on 26.10.4.207 (the rows of the keys in another order; `/` without its backslash; 64-bit numbers in quotes). */
+  val Spelled: List[(String, String)] = List("max_block_size" -> "1", "group_by_two_level_threshold" -> "1", "group_by_two_level_threshold_bytes" -> "1",
+    "force_aggregation_in_order" -> "1", "serialize_string_in_memory_with_zero_byte" -> "0", "output_format_json_escape_forward_slashes" -> "0",
+    "output_format_json_quote_64bit_integers" -> "1")
   /** Settings of how the server sends an answer, which the engine leaves to the profile: progress headers, at an
     * interval short enough for them to be sent before a statement of the suites ends; and the server's own switch for
     * what the engine asks for with every statement (`wait_end_of_query`). */
