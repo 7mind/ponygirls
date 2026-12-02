@@ -1,11 +1,9 @@
 package blabber.http
 
-import blabber.auth.{ChatIdentityHistory, DeclaredIds}
 import blabber.domain.ConfigFault
 import blabber.support.{ChatSuite, Fixtures, PostgresAdapter}
 import cats.effect.{IO, Ref, Resource}
 import java.sql.Connection
-import ponygirls.auth.{ConnectionTransactions, SharedAccountStorage}
 import ponygirls.auth.boundary.DeclaredTokenConfig
 import ponygirls.runtime.JdbcDatabase
 import scala.util.Using
@@ -16,11 +14,9 @@ final class PostgresDeclaredIdsSuite extends ChatSuite {
   private final class Installed(val routes: Routes, val database: JdbcDatabase, val notices: Ref[IO, Vector[String]])
   private def check(name: String)(body: Installed => IO[Unit]): Unit = test(name)(run((for {
     database <- PostgresAdapter.database(PostgresAdapter.config)
-    notices <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
-    storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
-    routes <- Routes.create(Fixtures.limits, accounts => PostgresAdapter.chatStore(database, accounts.sqlStanding), Fixtures.live,
-      _ => AccountBackend(storage, new DeclaredIds(line => notices.update(_ :+ line)).installation(storage)), told = true)
-  } yield new Installed(routes, database, notices)).use(body)))
+    routes <- Routes.create(Fixtures.limits, identity, Fixtures.live, Backend.postgres(database), told = true)
+    // The installation's lines go where the routes' lines go, as `Main` sends both to one place.
+  } yield new Installed(routes, database, routes.lines)).use(body)))
 
   private def recorded(database: JdbcDatabase): IO[Map[String, Boolean]] = database.transaction { c =>
     Using.resource(c.prepareStatement("SELECT id, removed_at IS NOT NULL FROM declared_ids")) { s =>

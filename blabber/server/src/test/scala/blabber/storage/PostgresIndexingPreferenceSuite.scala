@@ -31,7 +31,7 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
   override def afterEach(context: AfterEach): Unit = try temp.release() finally super.afterEach(context)
   /** A person may opt out and in again (the shared policy members `allowOptIn`, `allowOptOut`). */
   private val Policy = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
-  private val index: PostgresRetrieval = SearchIndex.create(Projection, Some(ScriptedEmbedding.space), Policy)
+  private val index: PostgresRetrieval = PostgresBlabberStorage.index(Projection, Some(ScriptedEmbedding.space), Policy)
   private val BatchSize = 4
   private val Modes = Vector(RetrievalMode.Lexical, RetrievalMode.Semantic, RetrievalMode.Hybrid)
 
@@ -44,14 +44,14 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
   }
   /** A world on a database of its own; `documents`: the client the worker sends through (the scripted one by default). */
   private def embedded[A](documents: Option[EmbeddingClients])(body: Embedded => IO[A]): IO[A] =
-    PostgresAdapter.database(PostgresAdapter.config).evalTap(SearchIndex.initialize(_, index)).use { database =>
+    PostgresAdapter.database(PostgresAdapter.config).evalTap(PostgresAdapter.registered(index)).use { database =>
       IO.realTimeInstant.map(_.truncatedTo(ChronoUnit.MILLIS)).flatMap { at =>
         val embedding = new ScriptedEmbedding
         val store = new HookedStore(new PostgresChatStore(database, index, NoAccounts))
         World.create(store, store, limits, PostLimiter.Capacity, othersDirectAllowed = true,
           SearchSetup(Some(documents.fold(embedding.client)(_.queries)), CandidatePolicy.candidatesPerLeg, Projection), at).flatMap { world =>
           val events = new ConcurrentLinkedQueue[IndexingEvent]
-          val worker = SearchIndex.worker(index, database, documents.fold(embedding.client)(_.documents), BatchSize, 120, 500.millis, world.time.now,
+          val worker = SearchIndex.worker(PostgresAdapter.units(index, database), documents.fold(embedding.client)(_.documents), BatchSize, 120, 500.millis, world.time.now,
             event => IO(events.add(event)).void)
           body(new Embedded(world, database, embedding, worker, events, store))
         }
@@ -179,7 +179,7 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
         first <- e.worker.once.start
         arrived <- transport.arrival
         _ = assert(arrived == List(ScriptedTransport.DocumentPrefix + "kestrel from carol"), "Carol's request reached the transport")
-        secondWorker = SearchIndex.worker(index, e.database, documents, BatchSize, 120, 500.millis, e.world.time.now, _ => IO.unit)
+        secondWorker = SearchIndex.worker(PostgresAdapter.units(index, e.database), documents, BatchSize, 120, 500.millis, e.world.time.now, _ => IO.unit)
         waiting <- secondWorker.once.attempt.start
         _ <- second.get
         _ <- e.choose("bob", IndexingChoice.Disable)

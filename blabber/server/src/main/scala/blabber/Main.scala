@@ -1,11 +1,11 @@
 package blabber
 
 import blabber.application.{ChatService, PostLimiter, RoomSignals, SearchService, Sweeper, TimeSource}
-import blabber.auth.{AccountLayer, BlabberAuth, ChatIdentityHistory, DeclaredIds}
+import blabber.auth.{AccountLayer, BlabberAuth, DeclaredIds, PublishedAuth, SqlStanding}
 import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
 import blabber.retrieval.{EmbeddingClients, MessageIndexer, SearchIndex}
-import blabber.storage.{Migrations, PostgresChatStore}
+import blabber.storage.PostgresBlabberStorage
 import cats.effect.{ExitCode, IO, IOApp, Resource}
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host, Port}
@@ -14,9 +14,8 @@ import fs2.io.net.Network
 import java.nio.file.Path
 import java.time.{Clock, Duration}
 import org.http4s.ember.server.EmberServerBuilder
-import ponygirls.auth.{ConnectionTransactions, ImperativeRuntime, PasswordHasher, SharedAccountStorage}
+import ponygirls.auth.{ImperativeRuntime, PasswordHasher}
 import ponygirls.retrieval.CandidatePolicy
-import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{CatsIOInjector, DatabaseWait, JdbcDatabase, JdbcPoolSizing, StartFailure}
 import scala.concurrent.duration.*
 
@@ -34,8 +33,13 @@ object Main extends IOApp {
         if (command == "check-config") IO.unit
         else stage("database-wait", IO.interruptibleMany(DatabaseWait.await(config.database, config.databaseStartWait, line => System.err.println(s"$Service $line")))) *>
           JdbcDatabase.service(config.database, poolSizing(config, address.nonEmpty)).adaptError(staged("database")).use { database =>
-            val index = SearchIndex.create(config.retrieval.policy, config.retrieval.embedding.map(_.space), config.indexing)
-            stage("migrate", Migrations.initialize(database) *> SearchIndex.initialize(database, index)) *> address.fold(IO.unit)(serve(config, Path.of(path), auth, pages, database, index, _))
+            // What every caller is judged against, from the start on: the storage's chat transactions judge under it,
+            // and the account layer publishes every reload into it.
+            val published = new PublishedAuth(auth)
+            // The shared tables are in the chat database: a chat transaction judges its caller on its own connection.
+            val storage = PostgresBlabberStorage(database, config.retrieval.policy, config.retrieval.embedding.map(_.space), config.indexing,
+              new SqlStanding(() => published.current))
+            stage("migrate", storage.migrate) *> address.fold(IO.unit)(serve(config, Path.of(path), auth, published, pages, storage, _))
           }
         }
       }.as(ExitCode.Success)
@@ -65,10 +69,10 @@ object Main extends IOApp {
   private def listener(config: Config): (Host, Port) =
     (Host.fromString(config.listenHost).getOrElse(throw ConfigFault("invalid configuration: listenHost")), Port.fromInt(config.listenPort).getOrElse(throw ConfigFault("invalid configuration: listenPort")))
 
-  private def serve(config: Config, file: Path, auth: BlabberAuth, pages: Option[WebRoot.Snapshot], database: JdbcDatabase, index: PostgresRetrieval,
+  private def serve(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], storage: PostgresBlabberStorage,
     address: (Host, Port)): IO[Unit] =
     GracefulShutdown.resource.use(stop => (embeddingClient(config), ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2)).tupled
-      .use((embedding, runtime) => serveOwned(config, file, auth, pages, database, index, embedding, runtime, address)).race(stop).void)
+      .use((embedding, runtime) => serveOwned(config, file, auth, published, pages, storage, embedding, runtime, address)).race(stop).void)
   /** The configured endpoint's clients, or none: then nothing is embedded and only lexical search is served. */
   private def embeddingClient(config: Config): Resource[IO, Option[EmbeddingClients]] = config.retrieval.embedding match {
     case None => Resource.pure(None)
@@ -90,33 +94,28 @@ object Main extends IOApp {
       }
     loop(None)
   }
-  private def serveOwned(config: Config, file: Path, auth: BlabberAuth, pages: Option[WebRoot.Snapshot], database: JdbcDatabase, index: PostgresRetrieval, embedding: Option[EmbeddingClients],
-    runtime: ImperativeRuntime, address: (Host, Port)): IO[Unit] =
+  private def serveOwned(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], storage: PostgresBlabberStorage,
+    embedding: Option[EmbeddingClients], runtime: ImperativeRuntime, address: (Host, Port)): IO[Unit] =
     (RoomSignals.create, Connections.create, LiveCommits.create).flatMapN { (signals, connections, commits) =>
     val time = TimeSource.system
     val notice: String => IO[Unit] = line => IO.println(s"$Service: $line")
-    val storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
-    AccountLayer.create(storage, new DeclaredIds(notice).installation(storage), auth, runtime, config.indexing,
+    AccountLayer.create(storage.accounts, new DeclaredIds(notice).installation(storage.accounts), published, runtime, config.indexing,
       Http.json, Http.labelled, Http.BodyReadTimeout, notice).flatMap { accounts =>
     val indexer = new MessageIndexer(config.retrieval.policy)
-    // The shared tables are in the chat database: a chat transaction judges its caller on its own connection, under the
-    // configuration the account layer publishes.
-    val requests = new PostgresChatStore(database, index, accounts.sqlStanding)
-    val background = new PostgresChatStore(database.background, index, accounts.sqlStanding)
-    // Requests through the request admission; retention through the background admission of the same pool. The live
-    // hints learn of commits through `commits`.
-    val service = new ChatService(requests, background, signals,
+    // Requests through the storage's chat store; retention through its background one (the background admission of
+    // the same pool). The live hints learn of commits through `commits`.
+    val service = new ChatService(storage.chat, storage.background, signals,
       new PostLimiter(config.limits.postsPerMinute, Duration.ofMillis(config.limits.duplicateWindow.toMillis), PostLimiter.Capacity),
       time, config.limits, config.presenceWindow, config.retention.defaultDays, config.administrators.othersDirect, commits, indexer, notice)
-    val search = new SearchService(requests, background, indexer, config.retrieval.policy, time, embedding.map(_.queries), config.administrators.othersDirect,
+    val search = new SearchService(storage.chat, storage.background, indexer, config.retrieval.policy, time, embedding.map(_.queries), config.administrators.othersDirect,
       CandidatePolicy.candidatesPerLeg)
-    // The library's worker on the background admission, beside retention, as Haystack starts it: requests never wait
-    // behind it. It sends through the documents' client, whose admission is not the queries'. Without an endpoint there
-    // is none, and nothing is embedded.
-    val worker = embedding.fold(IO.never[Unit]) { clients =>
-      SearchIndex.worker(index, database.background, clients.documents, config.retrieval.batchSize, config.retrieval.leaseSeconds,
+    // The library's worker on the storage's index (the background admission, beside retention, as Haystack starts it):
+    // requests never wait behind it. It sends through the documents' client, whose admission is not the queries'.
+    // Without an endpoint the index has no profile and there is no worker: nothing is embedded.
+    val worker = (embedding, storage.index).mapN { (clients, index) =>
+      SearchIndex.worker(index, clients.documents, config.retrieval.batchSize, config.retrieval.leaseSeconds,
         config.retrieval.pollInterval, time.now, event => notice(event.line)).run
-    }
+    }.getOrElse(IO.never[Unit])
     stage("accounts", accounts.install(auth)).flatMap { suspended =>
       IO.whenA(suspended > 0)(notice(s"accounts: $suspended imperative accounts suspended (auth.accounts.enabled is off)"))
     } *>
