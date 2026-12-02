@@ -52,7 +52,11 @@ In the design's terms; the Scaladoc of each type says the same at the place of u
 - **Ordered.** In one process, units that may write run one at a time in the order they arrived, each after the one
   before it is resolved [5.4]. Units that only read run at a snapshot and do not wait for them.
 - **Durable** against a crash of the server process once `write` succeeds: the block was acknowledged and read back, and
-  the table syncs every part. Power loss was not tested [10].
+  the table syncs every part that an `INSERT` writes. At a power loss ("Power loss", an acceptance run on demand): no
+  acknowledged unit was lost at any cut. Open there: a part written by a merge or a mutation is not synced, so after
+  a minute or two of units a start can refuse a table until an operator acts, and a merged part's rows are on the
+  disk only when the kernel has written them back; and the deduplication window loses its last records, those the
+  kernel had not written back (what fences a block across a start is `registered`) [10].
 - **Fenced by the server** (I7): a block lands only if its writer registered with the running incarnation of the server,
   its opening read is not older than the bound (60 s), and no lease it relied on has ended.
 - **Staged rows** [5.7] are visible only through a committed unit that recorded their stage; a stage is recorded by at
@@ -694,6 +698,138 @@ server the kill took longer than the engine's repeat, so the repeat reached the 
 case's next write was then the first unit after a restart the engine had not seen, which the protocol answers
 `store-unavailable` by design (5.2 step 5; `EngineSuite` pins it). No registration was unknown to its own incarnation.
 Since `f763a051` the case makes the repeat wait in the proxy until the server is dead.
+
+## Power loss
+
+```
+nix develop .#backend --command shared/clickhouse-runtime/scripts/test-power-loss.sh [EVIDENCE_DIRECTORY [SEED]]
+```
+
+On demand, not part of verify (it needs FUSE, which the Nix build sandbox does not have). `PowerLossAcceptance` (a
+program in the test sources, not a suite) commits units through two engines, as two processes: a transfer between
+accounts read as a range, rows of its own, a delete of an earlier row, rows staged under a stage it records, and a row
+that says all of that. What each submitter was told is kept in the program, outside the disk. The power goes at a
+chosen point, the server is started on what survived, the units that were in flight are resolved by the engines'
+own protocol, and the log is audited: every unit told committed is there, whole; none told not committed is there; no
+slot holds a unit in part or two headers, a unit's rows are one block; the headers are one chain from slot 1; the
+balances are the replay of the units; every stage a unit names has all its rows; a unit that was there or absent at
+one audit is so at every later one; the units acknowledged since the last audit and twenty earlier ones are read
+through a reading unit of an engine, their rows and staged rows with the texts they were written with; engines
+opened anew commit. The audit's other reads are SQL of its own on `control` and the staged table.
+
+**The mechanism** (`nix/tests/with-power-loss-clickhouse.py`, `nix/tests/power-loss/`). The server's data is on an
+ext4 file system in an image file, served by `lklfuse`: Linux 6.6's own ext4, page cache, journal and block layer
+(the Linux Kernel Library of nixpkgs) in a user process, mounted through FUSE. A cut is SIGKILL for that process and
+the server: what its kernel had not written to the image is gone, the image keeps the blocks that were written, and
+the next mount replays the journal. A switch preloaded into `lklfuse` (`blockcut.c`) counts the writes of the image
+and cuts at a chosen one, of which it can leave the first sectors. Before the server's first start the fixture shows
+on plain files what the disk loses, and refuses to go on otherwise (`mechanism.txt` of a run).
+
+| Loss | Modelled | How it was shown |
+|---|---|---|
+| file data written and not synced | yes, as ext4 loses it (delayed allocation, `data=ordered`, default mount options) | a file of 8 192 bytes without `fsync` is 0 bytes after the cut |
+| a file's size | yes | a file synced at 4 096 bytes and grown to 8 192 is 4 096 |
+| directory entries (create, rename) | yes, as ext4's journal has them: an entry survives when a later `fsync` committed the journal | a synced file renamed with no sync after it has its old name; a directory renamed and then synced itself, the last sync before the cut, has its new one; without that sync it keeps its temporary name (what `fsync_part_directory` is for) |
+| a write in flight, torn | yes, at the image: a write of the file system is cut after whole sectors of 512 bytes | 512 bytes of a rewritten block new, the rest old |
+| the order of writes across files | as ext4 orders them; not: a disk that writes its cache out of order | |
+| a disk's volatile write cache (completed writes lost until a flush) | **no**: LKL's block device has none, the file system sends no flush, and a write that completed is on the image | the switch counted 0 flushes |
+| other file systems (XFS, btrfs, ZFS), other mount options, ext4 of another kernel | no | |
+| a torn write inside a sector, corruption of what was written, a lying disk | no | |
+
+Two limits of it. The kernel's own timers run as on a machine (journal commit after 5 s, dirty data written back
+after about 30 s), so a cut finds unsynced data of the last half minute and not older. And a write torn inside a
+block of the journal can leave ext4 itself unable to mount (`JBD2: journal transaction N is corrupt`, `error loading
+journal`: a commit block whose first sectors are new over old content of the journal): 23 of 248 torn cuts of a
+plain-file workload, 4 of the 581 cuts below. The fixture then runs `e2fsck -f -y`, as on a machine that does not
+come up (`Journal transaction N was corrupt, replay was aborted`), keeps what both said (`e2fsck.<n>.log`) and goes
+on; the audits after those cuts passed. A disk with sectors of 4 096 bytes cannot tear there.
+
+**Controls.** With the server killed in place of a cut the same workload passes (40 cycles). With the tables' sync
+settings forced off by the harness (`ALTER TABLE … MODIFY SETTING`, no option of the engine) cuts lose acknowledged
+units: both off, 150 units in 10 of 10 cuts; `fsync_part_directory` off and one submitter, the unit acknowledged last
+in 10 of 10; `fsync_after_insert` off, 150 in 10 of 10. The audit has a control of its own (`audit-control`): after
+two cycles a mutation of the harness gives a row of a unit another text, a staged row likewise, and removes a row;
+the audit says each (the texts by the units read through an engine, the missing row as a unit in part).
+
+**Points of a cut**, with the tables as the engine makes them (run of 2026-12-02, 581 cuts: 356 with four submitters
+on two engines, 225 with one). One `INSERT` of a commit made 84 to 96 writes of the disk until its answer, a staged
+one 86 to 103, a start of the server 3 or 4 in half a second (the scenario `measure`): nothing of a start is on the
+disk before a sync or the journal's commit. For a cut armed at a write, the run says whether the call it was armed
+for had returned when the power went; "inside" below is that it had not.
+
+| Point | Cuts | Inside the call |
+|---|---|---|
+| a moment of the submitters' progress | 30 | |
+| right after a unit was acknowledged to its submitter | 30, and 20 with one submitter (no later sync of another unit) | |
+| writes 1 to 60 after a commit's `INSERT` was sent, a quarter torn | 60 | 60 |
+| the same with one submitter, writes 1 to 100: every write of an `INSERT`, its part's rename and directory sync included | 100 | 92 |
+| writes 1 to 40 after a staged `INSERT`; with one submitter 1 to 105 | 40; 105 | 40; 87 |
+| after the server acknowledged an `INSERT`, before the engine read the slot back | 20 | |
+| writes 1 to 50 after a commit whose first `INSERT` still runs in the server when its repeat is answered | 50 | 50 (the first `INSERT` in flight) |
+| during a merge (`OPTIMIZE … FINAL`) of `control`; of the staged table | 15; 10 | 15; 9 |
+| just after such a merge returned | 15 | |
+| during a mutation (`ALTER TABLE … DELETE`); just after it returned | 8; 8 | 8 |
+| a second cut inside the server's start: at one of its first four writes, or at a time within 450 ms | 30 | 26 (the server had not said that it was ready) |
+| a cut, five units, then SIGKILL (what a later start has of the tokens recorded since) | 10 | |
+
+Not reached: a cut during a pass of collection (not built on this base); the writes of a merge are few and unsynced,
+so a cut armed at a write inside one is a cut at whatever else syncs then.
+
+**What it found** (`.local/storage-ports/evidence/engine-power-loss/verification.txt`; 26.10.4.207).
+
+- No acknowledged unit was lost and no unit was in part at any of the 581 cuts. The server started every time.
+- **The deduplication window loses its last records at a power loss**, those the kernel had not written back, as
+  the design's 5.3 says ("tokens recorded shortly before may be lost": the log's record is written and not synced,
+  2.2). Straight after each start, a row that no unit reads was sent, by a writer registered then, under the token
+  of the slot acknowledged last before the cut and of the two below it. In the two scenarios of the engine's own
+  tables, where a cut comes a few seconds after the start before it, none of 1 623 tokens was still in the window;
+  where a cut came after a wait of 31 s (the arrangement below, its cycle 8), one of three was. The server also logs
+  `Error while loading MergeTree deduplication log … Cannot parse input` for a log that ends in zero bytes, and goes
+  on. After SIGKILL all 120 tokens were in the window, and tokens recorded after a power loss were all there after a
+  later SIGKILL (30 of 30). What keeps a block from landing twice across a start is therefore the constraint
+  `registered` alone, as the design's 5.2 says: each of the 551 blocks sent again as they were sent was refused by it
+  (code 469), before deduplication is asked. A staged `INSERT` that an intermediary delivers again after a power
+  loss could land twice; the engine sends none again.
+- A part written by a merge or a mutation is not synced: `min_rows_to_fsync_after_merge` and
+  `min_compressed_bytes_to_fsync_after_merge` are 0 on this version, and the engine's tables set neither. Its
+  directory is (`fsync_part_directory`), so after a cut it is a directory of empty files; the server logs `Part … is
+  broken and needs manual correction`, detaches it as `detached/broken-on-start_…` (nothing removes these) and loads
+  the parts it had replaced, which it keeps for `old_parts_lifetime` (480 s). **Open, 1:** after 900 units in about
+  two minutes a cut left 111 such parts in the staged table and 91 in `control` (103 and 105 in an earlier run),
+  and a table with more than `max_suspicious_broken_parts` (100) is not attached: `Suspiciously many (111 parts…)
+  broken parts`, code 231, every statement on it 722, until an operator acts. The acceptance then sets
+  `flags/force_restore_data` and starts the server again: all 903 units told committed were there and read through
+  an engine. Nothing was lost; the store was not usable until an operator acted. **Open, 2:** once the replaced parts
+  are removed, a merged part's rows are on the disk only if the kernel has written them back: with
+  `old_parts_lifetime = 1` on the test's tables (a test arrangement) and the broken parts let through, 8 of 10 cuts
+  lost acknowledged units (2 144). In production the 480 s stand against the kernel's half minute, which is a habit
+  of its settings and no promise.
+- With `min_rows_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_merge = 1` on both tables the same
+  cuts, the arrangement and a cut after 900 units included, lost nothing and no part was broken at any start. A
+  merge of the parts of 40 units took, without and with them, 58 and 70 ms, 67 and 66 ms, 53 and 72 ms on `control`
+  in three runs (medians of six) and 28 and 33, 26 and 27, 29 and 28 ms on the staged table. The change of
+  `Tables.scala` is prepared in the evidence and not applied: it is a decision about the tables, and tables that
+  exist need an `ALTER TABLE … MODIFY SETTING`. Until then the scenario `long` fails, which is finding 1 and no
+  defect of the run, and the command exits 1 and names it (`power-loss: FAILED: long`). The scenario `merged-parts-removed` is a negative control: its harness sets the two settings to
+  0 whatever the engine's tables say, so it stays one when they are corrected.
+
+**Time and host.** Two hours for the twelve scenarios on this host under load (a cycle of a cut 5 to 8 s; the two
+scenarios of the engine's own tables 38 and 30 minutes; sbt a minute for each). The command exits 1 when a scenario
+fails and names it in its last line. It does not start a scenario while the host's 1-minute load is 64 or more
+(`POWER_LOSS_MAX_LOAD`), and counts one as failed, unrun, after half an hour of that: at a load of 124 a mount of
+the disk took 151 s in place of 0.15 s and no unit was acknowledged within the test's 60 s, which is the host's
+failure and reads as the engine's. The host needs `/dev/fuse` and a
+setuid `fusermount3`; the disk is a sparse image of 16 GiB in `/dev/shm` when that exists (memory: about half a
+gigabyte of it is used), the kernel inside has 4 GiB. The file system process and the server end with the fixture
+however it ends; a fixture that is killed (SIGKILL, a shell that ends) leaves a dead mount and the image behind
+until the next run of the fixture removes them, or by hand: `fusermount3 -u /dev/shm/ponygirls-power-loss-<x>/disk`
+and `rm -r /dev/shm/ponygirls-power-loss-<x>` for each such directory whose `owner.pid` names no living process. The scenario of the engine's own tables takes a new database every
+40 cycles: each cut takes back the merges of the kernel's last half minute, so cuts a few seconds apart leave a
+table with ever more parts (a cycle took 33 s after 100 cuts in one database). Deadlines: a start of the server
+120 s (the owned fixture's; measured 0.4 to 0.7 s), an armed cut 10 s (a commit takes 30 ms), the submitters'
+progress 60 s and half a second for each unit waited for, a submitter's end 90 s (a unit in doubt is told
+`outcome-unknown` after 60 s). The definitions of the tables are synced by the harness once, before the first cut:
+what a cut does to a `CREATE TABLE` was not tested.
 
 ## What is not built
 
