@@ -233,6 +233,23 @@ abstract class StoreImportContract(adapter: StorageAdapter) extends ContractSuit
     } yield () }
   }
 
+  test("an import retains the identities its revisions name by the revisions alone: the creator of an item and the author of a revision that no recorded write names are names nobody registers under afterwards, as the principal of a recorded write is; a name nothing holds is free [" + adapter.label + "]") {
+    importing { (store, target) =>
+      // Pieces made by hand, as a store holds them whose ledger has no row of an author: an item created by one
+      // identity and revised by another, and one recorded write, of a third. Each name has capitals.
+      def by(creator: String, author: String)(record: RevisionSnapshot): RevisionSnapshot = record.copy(metadata = record.metadata.copy(createdBy = creator, modifiedBy = author))
+      for {
+        _ <- target.importRevisions(1L, Vector(by("FormerCreator", "FormerCreator")(revision("p:a", 1L, false)), by("FormerCreator", "LaterAuthor")(revision("p:a", 2L, true))), "one")
+        _ <- target.importWrites(2L, Vector(write(requestId()).copy(userId = "LedgerOnly")), "two")
+        _ <- target.completeImport(2L)
+        server = store.open(policy, profile, indexing)
+        _ <- server.migrate(Activity) *> server.initializeProjection
+        answered <- signUps(server, Vector("formercreator", "laterauthor", "ledgeronly", "freshname"))
+        _ = assertEquals(answered, Vector(Left("UsernameUnavailable"), Left("UsernameUnavailable"), Left("UsernameUnavailable"), Right("active")))
+      } yield ()
+    }
+  }
+
   test("an import begins on a store that holds nothing only: a store a server laid out, one that holds an item and one in the middle of an import take none [" + adapter.label + "]") {
     run((adapter.store, adapter.store).tupled.use { (laidOut, written) => for {
       server <- IO(laidOut.open(policy, profile, indexing))

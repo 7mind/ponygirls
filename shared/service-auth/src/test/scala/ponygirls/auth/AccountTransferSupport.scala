@@ -65,6 +65,13 @@ object AccountTransferSupport {
     TotpVault.load(file, "transfer")
   }
 
+  /** The imperative accounts as the corpus and its questions configure them. */
+  private def settings(vault: TotpVault): ImperativeSettings = ImperativeSettings("transfer", signup = true, requireApproval = false, enrollment = true, maxUsers = 10,
+    enrollmentTtl = Duration.ofDays(1), issuer = "Transfer", reservedUsernames = Set.empty, vault = vault)
+  /** What [[signUp]] asks under on a store whose account rows no corpus wrote: the corpus's configuration of the
+    * imperative accounts, no declared user, no secret, and the corpus's first instant as its end. */
+  def unwritten(vault: TotpVault): Corpus = new Corpus(Vector.empty, DeclaredDirectory(Vector.empty, Set.empty), settings(vault), Map.empty, Map.empty, "", Start)
+
   /** The corpus, through the port alone: declared users of whom one is removed again (a tombstone, and her session
     * gone), sessions of which one is signed out, issued tokens of which one is revoked, imperative accounts active
     * (with a second factor that is required, failures on its counter and a password counter beyond its lock), disabled
@@ -75,8 +82,7 @@ object AccountTransferSupport {
     val first = Vector(human("alice"), human("carol"), Agent)
     val users = Vector(human("alice"), Agent)
     val declared = DeclaredDirectory(users, Set("alice"))
-    val settings = ImperativeSettings("transfer", signup = true, requireApproval = false, enrollment = true, maxUsers = 10, enrollmentTtl = Duration.ofDays(1), issuer = "Transfer",
-      reservedUsernames = Set.empty, vault = vault)
+    val settings = AccountTransferSupport.settings(vault)
     def completed[A](outcome: AccountOutcome[A]): A = outcome match {
       case AccountOutcome.Completed(value) => value
       case AccountOutcome.Rejected(reason, _) => throw new AssertionError("the corpus was refused: " + reason)

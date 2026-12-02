@@ -122,6 +122,11 @@ object TransferSupport {
   def identityAnswers(storage: HaystackStorage, written: AccountTransferSupport.Corpus): IO[Vector[(String, Any)]] =
     IO.blocking(Vector("formerauthor", "refusedonly", "freshname").map(name => s"sign-up as $name" -> AccountTransferSupport.signUp(storage.accounts, written, name)))
 
+  /** What a sign-up answers under each of `names`, in turn, on a store whose account rows no corpus wrote: an import
+    * of pieces made by hand. */
+  def signUps(storage: HaystackStorage, names: Vector[String]): IO[Vector[Either[String, String]]] =
+    IO.blocking(names.map(name => AccountTransferSupport.signUp(storage.accounts, AccountTransferSupport.unwritten(vault), name)))
+
   /** The sources of the corpus a lexical query of the index finds on a started storage, by id. */
   def retrieved(storage: HaystackStorage, text: String): IO[Vector[String]] =
     new HaystackRetrieval(policy, profile, storage.index, storage.background, None, 16).search(text, RetrievalMode.Lexical, None, true, 0, 50).map(_.hits.map(_.id).toVector.sorted)
