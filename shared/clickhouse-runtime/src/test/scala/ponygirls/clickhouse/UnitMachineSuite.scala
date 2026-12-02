@@ -573,4 +573,306 @@ final class UnitMachineSuite extends munit.FunSuite {
     intercept[IllegalArgumentException](config.copy(units = config.units.copy(bytes = UnitLimits.MaxBytes + 1)).validate())
     intercept[IllegalArgumentException](config.copy(units = config.units.copy(duration = 1500.millis)).validate())
   }
+
+  // A scope inside a unit (WriteView.attempt), against scripted answers: what the unit sends is stated statement by
+  // statement, and compared with what the same unit sends without the scope.
+
+  private final class Refusal extends RuntimeException("refused by the operation")
+  private def sentBy(bench: Bench): List[(List[(String, String)], String)] = bench.script.requests.map(request => (request.query, new String(request.body, java.nio.charset.StandardCharsets.UTF_8)))
+  private def written(commit: Sent.Commit): Vector[(String, Int, String)] =
+    commit.rows.tail.map(line => (line.hcursor.get[String]("key").toOption.get, line.hcursor.get[Int]("deleted").toOption.get, line.hcursor.get[String]("body").toOption.get))
+
+  test("a unit with a dropped scope sends, statement by statement and byte for byte, what the same unit sends without the scope") {
+    def unit(scoped: Boolean): (Bench, Either[String, (Option[String], Option[String], Option[Row], Option[Row], Vector[String])]) = {
+      val b = bench()
+      begin(b, 0).step { case Sent.Point("item", "d") => empty }.step { case Sent.Other(_) => rows() }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+      b -> b.unit { unit =>
+        unit.relyOnLease(Stamp0 + 9000)
+        unit.put(row("item", "a", "1"))
+        unit.put(row("item", "b", "1"))
+        unit.delete("item", "c")
+        if (scoped) {
+          val thrown = intercept[Refusal](unit.attempt {
+            // Every key the unit wrote is written again, in another order, and a new one beside them.
+            unit.put(row("item", "c", "dropped"))
+            unit.delete("item", "b")
+            unit.put(row("item", "a", "dropped"))
+            unit.put(row("item", "d", "dropped"))
+            unit.relyOnLease(Stamp0 + 1000)
+            assertEquals((unit.get("item", "a").map(_.body), unit.get("item", "b"), unit.get("item", "c").map(_.body), unit.get("item", "d").map(_.body)),
+              (Some("dropped"), None, Some("dropped"), Some("dropped")), "inside the scope the unit reads the scope's writes")
+            throw new Refusal
+          })
+          assertEquals(thrown.getMessage, "refused by the operation")
+        }
+        unit.put(row("item", "e", "1"))
+        (unit.get("item", "a").map(_.body), unit.get("item", "b").map(_.body), unit.get("item", "c"), unit.get("item", "d"), unit.range(KeyRange("item", "", None, 10, reverse = false)).map(_.key))
+      }
+    }
+    val (plain, without) = unit(scoped = false)
+    val (scoped, withScope) = unit(scoped = true)
+    assertEquals(without, Right((Some("1"), Some("1"), None, None, Vector.empty)))
+    assertEquals(withScope, without)
+    List(plain, scoped).foreach(ended)
+    assertEquals(sentBy(scoped), sentBy(plain))
+    assertEquals(written(scoped.script.commits.head), Vector(("a", 0, "1"), ("b", 0, "1"), ("c", 1, ""), ("e", 0, "1")))
+    assertEquals(field(scoped.script.commits.head, "valid_until"), Json.fromString("1700000009.000"), "a lease only the dropped scope relied on is not the unit's")
+  }
+
+  test("a scope that returns is kept: its writes are the unit's, in the order of each key's last write, with the lease it relied on") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit { unit =>
+      unit.put(row("item", "a", "1"))
+      unit.put(row("item", "b", "1"))
+      val result = unit.attempt {
+        unit.put(row("item", "a", "kept"))
+        unit.delete("item", "c")
+        unit.relyOnLease(Stamp0 + 1000)
+        "of the scope"
+      }
+      unit.put(row("item", "d", "1"))
+      (result, unit.get("item", "a").map(_.body), unit.get("item", "c"))
+    }, Right(("of the scope", Some("kept"), None)))
+    ended(b)
+    assertEquals(written(b.script.commits.head), Vector(("b", 0, "1"), ("a", 0, "kept"), ("c", 1, ""), ("d", 0, "1")))
+    assertEquals(field(b.script.commits.head, "valid_until"), Json.fromString("1700000001.000"))
+  }
+
+  test("scopes nest: one dropped inside one that is kept leaves the outer writes, and one kept inside one that is dropped goes with it") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit { unit =>
+      unit.put(row("item", "a", "unit"))
+      unit.attempt {
+        unit.put(row("item", "b", "outer, kept"))
+        intercept[Refusal](unit.attempt { unit.put(row("item", "a", "inner, dropped")); unit.put(row("item", "c", "inner, dropped")); unit.delete("item", "b"); throw new Refusal })
+        assertEquals((unit.get("item", "a").map(_.body), unit.get("item", "b").map(_.body)), (Some("unit"), Some("outer, kept")))
+        unit.put(row("item", "d", "outer, kept"))
+      }
+      intercept[Refusal](unit.attempt {
+        unit.attempt { unit.put(row("item", "e", "inner, kept inside a dropped one")); unit.delete("item", "a") }
+        assertEquals((unit.get("item", "e").map(_.body), unit.get("item", "a")), (Some("inner, kept inside a dropped one"), None))
+        throw new Refusal
+      })
+      unit.get("item", "a").map(_.body)
+    }, Right(Some("unit")))
+    ended(b)
+    assertEquals(written(b.script.commits.head), Vector(("a", 0, "unit"), ("b", 0, "outer, kept"), ("d", 0, "outer, kept")))
+  }
+
+  test("a unit whose every write was in a dropped scope commits nothing and takes no slot; what the scope threw is passed on as it is") {
+    val b = bench()
+    begin(b, 0)
+    val failure = new Refusal
+    assertEquals(b.unit { unit =>
+      val thrown = intercept[Refusal](unit.attempt { unit.put(row("item", "a", "dropped")); unit.delete("item", "b"); throw failure })
+      thrown eq failure
+    }, Right(true))
+    ended(b)
+    assertEquals(b.script.commits, Nil)
+    // A scope that is left otherwise than by an exception of the operation, here by a jump out of it, did not return:
+    // it is dropped as well.
+    b.script.step { case Sent.Open => opened(0, Stamp0) }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit { unit =>
+      unit.put(row("item", "a", "of the unit"))
+      val left = scala.util.boundary[String] { unit.attempt { unit.put(row("item", "a", "dropped")); scala.util.boundary.break("jumped out") }; "returned" }
+      left -> unit.get("item", "a").map(_.body)
+    }, Right("jumped out" -> Some("of the unit")))
+    ended(b)
+    assertEquals(written(b.script.commits.head), Vector(("a", 0, "of the unit")))
+  }
+
+  test("a stage recorded inside a dropped scope is abandoned with it: it takes no rows and no unit records it again; one recorded inside a kept scope is recorded") {
+    val chunks = StagedTable("head_chunks", List(StagedColumn.Text("body")))
+    def chunk(ordinal: Int): StagedRow = StagedRow(ordinal, List(StagedValue.Text("b")))
+    val b = bench()
+    begin(b, 0).step { case Sent.Other(_) => done }.step { case Sent.Other(_) => done }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-4") }
+    var dropped = Option.empty[Stage]
+    assertEquals(b.unit { unit =>
+      val (first, second) = (unit.staging.open(chunks, "ns", "source"), unit.staging.open(chunks, "ns", "source"))
+      first.insert(List(chunk(0)))
+      second.insert(List(chunk(0)))
+      dropped = Some(first)
+      intercept[Refusal](unit.attempt { unit.put(row("head", "source", unit.record(first))); throw new Refusal })
+      intercept[IllegalArgumentException](unit.record(first))
+      intercept[IllegalArgumentException](first.insert(List(chunk(1))))
+      unit.attempt(unit.put(row("head", "source", unit.record(second))))
+      intercept[IllegalArgumentException](unit.record(second))
+      (first.rows, unit.get("head", "source").map(_.body) == Some(second.id))
+    }, Right((1L, true)))
+    ended(b)
+    assertEquals(written(b.script.commits.head).map(_._1), Vector("source"))
+    // No later unit records the abandoned stage either.
+    b.script.step { case Sent.Open => opened(1, Stamp0) }
+    assertEquals(b.unit { unit => intercept[IllegalArgumentException](unit.record(dropped.get)); unit.head }, Right(1L))
+    ended(b)
+  }
+
+  // Several reads in one statement (ReadView.getAll), against scripted answers.
+
+  /** The one row of an answer: the rows found, each a kind, a key and a body, with what they measure unless `weight` says otherwise. */
+  private def frame(found: Seq[(String, String, String)], weight: Option[Long] = None): String = {
+    def texts(values: Seq[String]): String = values.map(value => Json.fromString(value).noSpaces).mkString("[", ",", "]")
+    def each(value: String): String = found.map(_ => value).mkString("[", ",", "]")
+    val measured = found.map((kind, key, body) => Rows.measure(Change.Put(row(kind, key, body)))).sum
+    s"""{"weight":"${weight.getOrElse(measured)}","kinds":${texts(found.map(_._1))},"keys":${texts(found.map(_._2))},"bodies":${texts(found.map(_._3))},"s1s":${each("\"\"")},"s2s":${each("\"\"")},""" +
+      s""""n1s":${each("\"0\"")},"n2s":${each("0")},"t1s":${each("\"0\"")},"a1s":${each("[]")},"a2s":${each("[]")}}"""
+  }
+  private val Most = ReadLimits.of(EngineConfig.ProductionAnswerBytes).answerBytes
+  private def all(kind: String, prefix: String): KeyRange = KeyRange(kind, prefix, None, 10, reverse = false)
+
+  test("several reads are one statement: the keys as one set of tuples and each range as a term on the primary key, under the snapshot's head and deadline") {
+    val b = bench()
+    b.script.step { case Sent.Open => opened(7, Stamp0) }.step { case Sent.Other(_) => rows(frame(List(("item", "p/b", "1"), ("other", "x", "2"), ("item", "p/b", "1"), ("item", "p/a", "3")))) }
+    val read = b.reader.run(_.getAll(List("item" -> "p/b", "other" -> "x", "item" -> "none", "item" -> "p/b"),
+      List(KeyRange("item", "p/", None, 2, reverse = false), KeyRange("other", "", Some("y\t"), 5, reverse = true))))
+    ended(b)
+    assertEquals(read, Found(Vector(Some(row("item", "p/b", "1")), Some(row("other", "x", "2")), None, Some(row("item", "p/b", "1"))),
+      Vector(Vector(row("item", "p/a", "3"), row("item", "p/b", "1")), Vector(row("other", "x", "2")))))
+    val request = b.script.requests.last
+    assertEquals(new String(request.body, java.nio.charset.StandardCharsets.UTF_8),
+      "SELECT weight, arrayMap(r -> r.1, kept) AS kinds, arrayMap(r -> r.2, kept) AS keys, arrayMap(r -> r.3, kept) AS bodies, arrayMap(r -> r.4, kept) AS s1s, " +
+        "arrayMap(r -> r.5, kept) AS s2s, arrayMap(r -> r.6, kept) AS n1s, arrayMap(r -> r.7, kept) AS n2s, arrayMap(r -> r.8, kept) AS t1s, arrayMap(r -> r.9, kept) AS a1s, " +
+        "arrayMap(r -> r.10, kept) AS a2s FROM (SELECT weight, arrayFilter(r -> weight <= {most:UInt64}, found) AS kept FROM (SELECT found, " +
+        "arraySum(arrayMap(r -> 512 + length(r.1) + length(r.2) + length(r.3) + length(r.4) + length(r.5) + arraySum(arrayMap(item -> 16 + length(item), r.9)) + " +
+        "arraySum(arrayMap(item -> 16 + length(item), r.10)), found)) AS weight FROM (SELECT arrayConcat(" +
+        "groupArrayIf(row, (kind, key) IN (({k0:String}, {v0:String}), ({k1:String}, {v1:String}), ({k0:String}, {v2:String}))), " +
+        "arraySlice(arraySort(r -> r.2, groupArrayIf(row, kind = {rk0:String} AND startsWith(key, {rp0:String}))), 1, {rl0:UInt64}), " +
+        "arraySlice(arrayReverseSort(r -> r.2, groupArrayIf(row, kind = {rk1:String} AND startsWith(key, {rp1:String}) AND key < {rb1:String})), 1, {rl1:UInt64})) AS found FROM (" +
+        "SELECT kind, key, (toString(kind), key, newest.2, newest.3, newest.4, newest.5, newest.6, newest.7, newest.8, newest.9) AS row FROM (" +
+        "SELECT kind, key, argMax((deleted, body, s1, s2, n1, n2, toUnixTimestamp64Micro(t1), a1, a2), seq) AS newest FROM control WHERE (" +
+        "(kind, key) IN (({k0:String}, {v0:String}), ({k1:String}, {v1:String}), ({k0:String}, {v2:String})) OR (kind = {rk0:String} AND startsWith(key, {rp0:String})) OR " +
+        "(kind = {rk1:String} AND startsWith(key, {rp1:String}) AND key < {rb1:String})) AND seq <= {head:UInt64} AND " +
+        "(SELECT throwIf(now64(3) > fromUnixTimestamp64Milli({deadline:Int64}), 'snapshot-expired')) = 0 GROUP BY kind, key) WHERE newest.1 = 0)))) FORMAT JSONEachRow")
+    // The statement's own settings and parameters, after those of every statement: one thread, as a point read; a key asked twice travels once.
+    assertEquals(request.query.drop(5 + ClickHouseClient.OverflowModes.size + ClickHouseClient.AsWritten.size), List("max_threads" -> "1",
+      "param_k0" -> "item", "param_k1" -> "other", "param_v0" -> "p/b", "param_v1" -> "x", "param_v2" -> "none",
+      "param_rk0" -> "item", "param_rp0" -> "p/", "param_rl0" -> "2", "param_rk1" -> "other", "param_rp1" -> "", "param_rb1" -> "y\\t", "param_rl1" -> "5",
+      "param_most" -> Most.toString, "param_head" -> "7", "param_deadline" -> (Stamp0 + 60000).toString))
+    assertEquals((request.contentType, Most), (None, (64L * 1024 * 1024 - 512) / 6))
+  }
+
+  test("a unit's own writes answer its keys without a statement and are applied to its ranges: of a range the server is asked as many rows more as the unit wrote inside it") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Other(_) => rows(frame(List(("item", "p/b", "committed"), ("item", "p/c", "committed"), ("item", "p/d", "committed"), ("item", "q", "committed")))) }
+      .step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit { unit =>
+      unit.put(row("item", "p/a", "own"))
+      unit.delete("item", "p/b")
+      unit.put(row("item", "z", "own, outside the range"))
+      unit.put(row("other", "p/x", "own, of another kind"))
+      // Every key is the unit's own and no range is asked: nothing is sent.
+      val own = unit.getAll(List("item" -> "p/a", "item" -> "p/b", "other" -> "p/x"), Nil)
+      val both = unit.getAll(List("item" -> "p/a", "item" -> "q", "item" -> "p/b", "item" -> "none"), List(KeyRange("item", "p/", None, 2, reverse = false), KeyRange("item", "p/", None, 2, reverse = true)))
+      (own.rows.map(_.map(_.body)), own.ranges, both.rows.map(_.map(_.body)), both.ranges.map(_.map(found => found.key -> found.body)))
+    }, Right((Vector(Some("own"), None, Some("own, of another kind")), Vector.empty, Vector(Some("own"), Some("committed"), None, None),
+      Vector(Vector("p/a" -> "own", "p/c" -> "committed"), Vector("p/d" -> "committed", "p/c" -> "committed")))))
+    ended(b)
+    // The keys the unit wrote are not asked; each range is asked for its limit and the two writes of the unit inside it.
+    assertEquals(b.script.requests(2).query.filter((name, _) => name.startsWith("param_v") || name.startsWith("param_rl")),
+      List("param_v0" -> "q", "param_v1" -> "none", "param_rl0" -> "4", "param_rl1" -> "4"))
+  }
+
+  test("one row is the answer of several reads, whatever was found: no row, two rows, and a row that is not this statement's fail the read and the unit") {
+    val asked = List("item" -> "a", "item" -> "b")
+    val ranges = List(all("item", "p/"))
+    def read(reply: Reply, committing: Boolean = false): (Bench, Either[String, Found]) = {
+      val b = bench()
+      begin(b, 0).step { case Sent.Other(_) => reply }
+      if (committing) b.script.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+      // Whatever the work makes of a read that failed, the unit does not commit.
+      b -> b.unit { unit =>
+        val found = try unit.getAll(asked, ranges) catch { case scala.util.control.NonFatal(_) => Found(Vector(None, None), Vector(Vector.empty)) }
+        unit.put(row("item", "a", "written over a row that was not seen"))
+        found
+      }
+    }
+    val a = ("item", "a", "1")
+    val refused: List[(String, Reply)] = List(
+      "no row" -> empty,
+      "two rows" -> rows(frame(List(a)), frame(Nil)),
+      "an empty 200 that is not the server's" -> unsent,
+      "a foreign 200" -> foreign,
+      "the answer to another statement" -> misdirected(rows(frame(List(a)))),
+      "a row cut short" -> rows(frame(List(a)).dropRight(20)),
+      "a row of a point read" -> rows("""{"seq":1,"key":"a","deleted":0,"body":"1","s1":"","s2":"","n1":0,"n2":0,"t1":0,"a1":[],"a2":[]}"""),
+      "a row of a range read" -> rows("""{"key":"a","body":"1","s1":"","s2":"","n1":0,"n2":0,"t1":0,"a1":[],"a2":[]}"""),
+      "a key that was not asked for" -> rows(frame(List(a, ("item", "c", "1")))),
+      "a key of another kind" -> rows(frame(List(("other", "a", "1")))),
+      "a key before the range's prefix" -> rows(frame(List(("item", "p", "1")))),
+      "one key with two values" -> rows(frame(List(a, ("item", "a", "2")))),
+      "rows that measure otherwise" -> rows(frame(List(a), weight = Some(Rows.measure(Change.Put(row("item", "a", "1"))) + 1))),
+      "arrays of several lengths" -> rows(frame(List(a)).replace("\"keys\":[\"a\"]", "\"keys\":[\"a\",\"b\"]")),
+      "an array that is none" -> rows(frame(List(a)).replace("\"a1s\":[[]]", "\"a1s\":[\"\"]")),
+      "rows beyond the bound" -> rows(frame(List(a), weight = Some(Most + 1))),
+      "a server's failure" -> failed(500, 241))
+    refused.foreach { (what, reply) =>
+      val (b, answer) = read(reply)
+      assertEquals(answer, Left("store-unavailable"), what)
+      assertEquals((b.script.commits, b.script.finished), (Nil, true), what)
+    }
+    // After the snapshot's deadline the failure is the unit's own.
+    assertEquals(read(failed(500, Statements.Expired))._2, Left("unit-too-long"))
+    // A key that a key read and a range both found is held twice with one value: one row, and the unit commits.
+    val (twice, held) = read(rows(frame(List(("item", "p/x", "1"), a, ("item", "p/x", "1")))), committing = true)
+    assertEquals(held, Right(Found(Vector(Some(row("item", "a", "1")), None), Vector(Vector(row("item", "p/x", "1"))))))
+    assertEquals((twice.script.commits.size, twice.script.finished), (1, true))
+  }
+
+  test("what one call of several reads may ask and be answered: 1 024 keys, 128 ranges, a statement of 262 144 bytes, rows that measure a sixth of the answer bound; beyond each it is refused and the unit goes on") {
+    assertEquals(ReadLimits.of(EngineConfig.ProductionAnswerBytes), ReadLimits(1024, 128, 262144, (64L * 1024 * 1024 - 512) / 6))
+    val b = bench()
+    begin(b, 0)
+      // The three bounds of what is asked are refused before a statement is sent: the first statement is the one at the bounds.
+      .step { case Sent.Other(_) => rows(frame(Nil)) }
+      .step { case Sent.Other(_) => rows(frame(Nil)) }
+      .step { case Sent.Other(_) => rows(frame(Nil, weight = Some(Most + 1))) }
+      .step { case Sent.Other(_) => rows(frame(List(("item", "a", "1")))) }
+      .step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    val keys = (1 to 1025).map(index => "item" -> s"k$index")
+    val ranges = (1 to 129).map(index => all("item", s"p$index/"))
+    // A character of four bytes in UTF-8 travels in twelve: ten keys of 2 000 such characters are within the bound, eleven beyond it.
+    val long = (1 to 11).map(index => "item" -> ("😀" * 2000 + index))
+    assertEquals(b.unit { unit =>
+      val refusals = List(() => unit.getAll(keys, Nil), () => unit.getAll(Nil, ranges), () => unit.getAll(long, Nil)).map(call => intercept[IllegalArgumentException](call()).getMessage)
+      unit.getAll(keys.take(1024), ranges.take(128))
+      unit.getAll(long.take(10), Nil)
+      val large = intercept[IllegalArgumentException](unit.getAll(List("item" -> "a"), Nil)).getMessage
+      // The unit goes on: it reads again and commits.
+      val again = unit.getAll(List("item" -> "a"), Nil).rows.map(_.map(_.body))
+      unit.put(row("item", "b", "written after the refusals"))
+      (refusals, large, again)
+    }, Right((List("requirement failed: getAll: more than 1024 keys", "requirement failed: getAll: more than 128 ranges", "requirement failed: getAll: the statement is longer than 262144 bytes"),
+      s"getAll: the rows found measure ${Most + 1} bytes, more than $Most", Vector(Some("1")))))
+    ended(b)
+    // Malformed text and an unbounded range are refused as for a key and a range read; nothing is sent.
+    b.script.step { case Sent.Open => opened(1, Stamp0) }
+    assertEquals(b.unit { unit =>
+      List(() => unit.getAll(List("commit" -> "a"), Nil), () => unit.getAll(List("" -> "a"), Nil), () => unit.getAll(List("item" -> "\ud83d"), Nil),
+        () => unit.getAll(Nil, List(all("item", "").copy(limit = 0))), () => unit.getAll(Nil, List(all("item", "lone \udc00")))).map(call => intercept[IllegalArgumentException](call())).size
+    }, Right(5))
+    ended(b)
+  }
+
+  test("a statement's own time bound travels as its max_execution_time, once, and only its end at that bound is the unit's unit-too-long; a table of several prefixes is one term for each") {
+    val counted = SnapshotQuery("SELECT count() AS n FROM items", List(SnapshotTable.under("items", "item", List("p/", "q/")), SnapshotTable("heads", "head", "h/")), Nil)
+    def read(query: SnapshotQuery, reply: Reply): (Bench, Either[String, Vector[Long]]) = {
+      val b = bench()
+      b.script.step { case Sent.Open => opened(3, Stamp0) }.step { case Sent.Other(_) => reply }
+      b -> (try Right(b.reader.run(_.select(query.copy(text = query.text + " WHERE key NOT IN (SELECT key FROM heads)"))(_.whole("n")))) catch { case scala.util.control.NonFatal(error) => Left(Engines.storeCode(error).get) })
+    }
+    val (plain, answered) = read(counted, rows("""{"n":"2"}"""))
+    val (bounded, timedOut) = read(counted.copy(within = Some(1500.millis)), failed(408, Statements.TimedOut))
+    assertEquals((answered, timedOut), (Right(Vector(2L)), Left("unit-too-long")))
+    // Without a bound of its own the statement has the engine's, and its end there is the store's failure, as before; so is any other failure of a bounded one.
+    assertEquals((read(counted, failed(408, Statements.TimedOut))._2, read(counted.copy(within = Some(1.second)), failed(500, 241))._2), (Left("store-unavailable"), Left("store-unavailable")))
+    def settings(bench: Bench): List[(String, String)] = bench.script.requests.last.query.filter((name, _) => name == "max_execution_time" || name == "readonly" || name.startsWith("param_"))
+    assertEquals(settings(plain), List("max_execution_time" -> "20", "readonly" -> "2", "param_snapshot_kind_0" -> "item", "param_snapshot_prefix_0" -> "p/", "param_snapshot_prefix_0_1" -> "q/",
+      "param_snapshot_kind_1" -> "head", "param_snapshot_prefix_1" -> "h/", "param_snapshot_head" -> "3", "param_snapshot_deadline" -> (Stamp0 + 60000).toString))
+    assertEquals(settings(bounded).take(2), List("readonly" -> "2", "max_execution_time" -> "1.500"))
+    val text = new String(plain.script.requests.last.body, java.nio.charset.StandardCharsets.UTF_8)
+    assert(text.contains("WHERE kind = {snapshot_kind_0:String} AND (startsWith(key, {snapshot_prefix_0:String}) OR startsWith(key, {snapshot_prefix_0_1:String})) AND seq <= {snapshot_head:UInt64}"), text)
+    assert(text.contains("WHERE kind = {snapshot_kind_1:String} AND startsWith(key, {snapshot_prefix_1:String}) AND seq <= {snapshot_head:UInt64}"), text)
+  }
 }

@@ -24,6 +24,9 @@ final class RandomisedSuite extends ServerSuite {
   override val munitTimeout: Duration = 5.minutes
 
   private enum Outcome { case Committed, Absent, Unknown }
+  /** What the operation of a dropped scope throws, and the mark of the journal row such a scope wrote. */
+  private object Refused extends RuntimeException("refused by the operation", null, false, false)
+  private val Dropped = "-dropped"
 
   /** A wire that counts what the commit protocol met. */
   private final class Counting(inner: Wire) extends Wire {
@@ -49,20 +52,52 @@ final class RandomisedSuite extends ServerSuite {
     val wires = List(wire0, wire1)
 
     def balances(unit: ReadView): Map[Int, Long] = unit.range(KeyRange("acct", "", None, Accounts + 1, reverse = false)).map(found => found.key.toInt -> found.body.toLong).toMap
+    /** Several reads in one statement (ReadView.getAll) against the same reads one by one, in the unit's state, with
+      * its own rows when it wrote any: every account and one that is not there, all accounts as a range and from
+      * their end, and the last transfers of each writer. */
+    def sameReads(unit: ReadView, where: String): Unit = {
+      val keys = (0 to Accounts).map(account => "acct" -> account.toString) :+ ("xfer" -> "none")
+      val ranges = Vector(KeyRange("acct", "", None, Accounts + 1, reverse = false), KeyRange("acct", "", Some("5"), 3, reverse = true),
+        KeyRange("xfer", "w0-", None, 2, reverse = true), KeyRange("xfer", "w1-", None, 2, reverse = false))
+      assertEquals(unit.getAll(keys, ranges), Found(keys.map(unit.get(_, _)).toVector, ranges.map(unit.range)), s"$where: several reads in one statement and the same reads one by one differ at head ${unit.head}")
+    }
 
     def writer(name: String, engine: ClickHouseEngine, seed: Int): IO[Unit] = {
       val choice = new Random(seed)
+      // What the scopes of this writer's units do. Drawn apart from the units' own choices, which stay those of a run
+      // without scopes.
+      val scopes = new Random(seed + 100)
       def unit(number: Int): IO[Unit] = {
         val id = s"$name-$number"
         engine.write { view =>
           val held = balances(view)
           val List(from, to) = choice.shuffle((0 until Accounts).toList).take(2)
           val amount = choice.between(1, 51)
-          if (held(from) < amount) false
-          else {
+          // In one unit of three, a transfer that its operation refuses after it was written: a scope that is dropped
+          // (WriteView.attempt). Inside it the unit reads the scope's rows; afterwards nothing of it may be left, in
+          // the unit's reads or in the log, whatever becomes of the unit.
+          if (scopes.nextInt(3) == 0) {
+            try view.attempt {
+              view.put(row("acct", from.toString, (held(from) - amount - 1).toString))
+              view.delete("acct", to.toString)
+              view.put(row("xfer", id + Dropped, s"$from $to ${amount + 1}"))
+              val inside = balances(view)
+              assertEquals((inside.get(from), inside.get(to), inside.size), (Some(held(from) - amount - 1), None, Accounts - 1), s"unit $id read other rows than its scope's")
+              throw Refused
+            } catch { case Refused => () }
+            assertEquals(balances(view), held, s"unit $id reads another state after a dropped scope")
+          }
+          def transfer(): Unit = {
             view.put(row("acct", from.toString, (held(from) - amount).toString))
             view.put(row("acct", to.toString, (held(to) + amount).toString))
             view.put(row("xfer", id, s"$from $to $amount"))
+          }
+          if (held(from) < amount) false
+          else {
+            // Half of the transfers are made inside a scope that is kept.
+            if (scopes.nextBoolean()) view.attempt(transfer()) else transfer()
+            // One unit in four reads its accounts once more, with its own rows, both ways.
+            if (scopes.nextInt(4) == 0) sameReads(view, s"unit $id, after its writes")
             true
           }
         }.attempt.flatMap {
@@ -86,6 +121,7 @@ final class RandomisedSuite extends ServerSuite {
         // The same state again, key by key, later in the same unit.
         val again = (0 until Accounts).map(account => account -> view.get("acct", account.toString).fold(0L)(_.body.toLong)).toMap
         assertEquals(again, first, s"a reading unit saw two states at head ${view.head}")
+        sameReads(view, "a reading unit")
         first.values.sum
       }.attempt.flatMap {
         case Right(sum) => IO { totals.add(sum); () }
@@ -105,6 +141,8 @@ final class RandomisedSuite extends ServerSuite {
       val head = headers.last._1
       assertEquals(db.rows("SELECT seq FROM control GROUP BY seq HAVING uniqExact(_block_number) > 1").size, 0, s"$label: a unit's rows are in more than one block")
       val present = db.rows("SELECT key FROM control WHERE kind = 'xfer'").map(_.text("key")).toSet
+      assertEquals(present.filter(_.endsWith(Dropped)), Set.empty[String], s"$label: rows of dropped scopes are in the log")
+      assertEquals(db.rows("SELECT count() AS rows FROM control WHERE deleted = 1").map(_.whole("rows")), Vector(0L), s"$label: deletes of dropped scopes are in the log")
       assertEquals(answered.collect { case (id, Outcome.Committed) if !present(id) => id }, Nil, s"$label: units answered as committed are missing")
       assertEquals(answered.collect { case (id, Outcome.Absent) if present(id) => id }, Nil, s"$label: units answered as not committed are present")
       val held = db.rows(s"SELECT key, argMax(body, seq) AS balance FROM control WHERE kind = 'acct' AND seq <= $head GROUP BY key").map(r => r.text("key").toInt -> r.text("balance").toLong).toMap
@@ -144,6 +182,65 @@ final class RandomisedSuite extends ServerSuite {
           s"headers ${headers.whole("headers")}, void ${headers.whole("void")}, head ${headers.whole("head")}")
       }
     }.timeout(4.minutes).void)
+  }
+
+  // The generator of a log of its own for the reads: units of puts and deletes over two kinds, some inside scopes that
+  // are kept or dropped, with keys whose bytes, code units and prefixes order differently. No kill: its subject is what
+  // the reads return, at every head and inside every unit.
+  store.test("several reads in one statement equal the same reads one by one at every head of a randomised log, with a unit's own rows and across its scopes; the log is the model's") { db =>
+    val random = new Random(4)
+    val kinds = Vector("a", "b")
+    // NUL, a letter of two bytes, the last character of three bytes and one of four: U+FFFF is before U+1F600 by bytes and after it by code units.
+    val alphabet = Vector("a", "b", "/", "\u0000", "é", "\uffff", "😀")
+    def text(least: Int, most: Int): String = Vector.fill(random.between(least, most + 1))(alphabet(random.nextInt(alphabet.size))).mkString
+    def kind(): String = kinds(random.nextInt(kinds.size))
+    def range(): KeyRange = KeyRange(kind(), text(0, 2), Option.when(random.nextInt(3) == 0)(text(0, 3)), if (random.nextInt(4) == 0) 1000 else random.between(1, 5), random.nextBoolean())
+    var reads = 0
+    // What is compared is written with every character outside printable ASCII as its code: one text for one key, and a
+    // failure's report holds no character that a report cannot.
+    def shown(text: String): String = text.flatMap(char => if (char >= ' ' && char < 127 && char != '\\') char.toString else f"\\u${char.toInt}%04x")
+    def rows(found: Found): Found = Found(found.rows.map(_.map(row => row.copy(key = shown(row.key)))), found.ranges.map(_.map(row => row.copy(key = shown(row.key)))))
+    def compare(unit: ReadView, where: String): Unit = {
+      val keys = Vector.fill(random.nextInt(7))(kind() -> text(1, 3))
+      val ranges = Vector.fill(random.nextInt(5))(range())
+      reads += 1
+      assertEquals(rows(unit.getAll(keys, ranges)), rows(Found(keys.map(unit.get(_, _)), ranges.map(unit.range))),
+        s"$where, head ${unit.head}: keys ${keys.map((kind, key) => kind -> shown(key))} ranges ${ranges.map(range => range.copy(prefix = shown(range.prefix), beyond = range.beyond.map(shown)))}")
+    }
+    /** The model: the rows a unit would leave, by kind and key. */
+    var model = Map.empty[(String, String), String]
+    def state(unit: ReadView): Map[(String, String), String] =
+      kinds.flatMap(kind => unit.range(KeyRange(kind, "", None, 100000, reverse = false))).map(found => (found.kind, shown(found.key)) -> found.body).toMap
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      (1 to 40).toList.traverse_ { number =>
+        engine.write { unit =>
+          var pending = model
+          def write(): Unit = {
+            val (ofKind, key) = (kind(), text(1, 3))
+            if (random.nextInt(4) == 0) { unit.delete(ofKind, key); pending -= ((ofKind, shown(key))) }
+            else { val body = s"$number-${random.nextInt(1000)}"; unit.put(row(ofKind, key, body)); pending += (ofKind, shown(key)) -> body }
+          }
+          compare(unit, s"unit $number before its writes")
+          (1 to random.nextInt(10)).foreach { _ =>
+            random.nextInt(4) match {
+              case 0 =>
+                // A scope that is dropped: the model keeps what it held before.
+                val before = pending
+                try unit.attempt { (1 to random.between(1, 5)).foreach(_ => write()); compare(unit, s"unit $number inside a scope"); throw Refused } catch { case Refused => pending = before }
+              case 1 => unit.attempt((1 to random.between(1, 4)).foreach(_ => write()))
+              case _ => write()
+            }
+          }
+          compare(unit, s"unit $number after its writes")
+          assertEquals(state(unit), pending, s"unit $number reads other rows than it wrote")
+          model = pending
+        } *> engine.read { unit =>
+          compare(unit, s"a reading unit after unit $number")
+          assertEquals(state(unit), model, s"the log after unit $number is not the model's")
+        }
+      }
+    })
+    assert(reads >= 120 && model.nonEmpty, s"$reads comparisons over ${model.size} rows")
   }
 
   override protected def run[A](io: IO[A]): A = {
