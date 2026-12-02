@@ -248,11 +248,11 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock, 
   def tokens(owner: String): Vector[AccountToken] = repository.tokens(owner).map(listed)
   /** A token with the scopes of a service with one authority (`AccountScopes.Api`). */
   def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = issue(users, session, name, AccountScopes.Api)
-  /** A token with the list of scopes it is given, kept in its order. A name the rule of names refuses, a list that is
+  /** A token with the list of scopes it is given, kept in its order. A name that is not 1 to 128 characters without a control character, a list that is
     * not well formed and a list the service's rule refuses are `invalid` before any lock and any write. The limit
     * counts every token of the owner that is not revoked, issued or managed by configuration. */
   def issue(users: Vector[AccountUser], session: AccountCredential, name: String, scopes: Vector[String]): AccountIssued = {
-    check(rules.issuedNames.admits(name), "invalid")
+    check(name.nonEmpty && name.length <= 128 && !name.exists(_.isControl), "invalid")
     check(AccountScopes.wellFormed(scopes) && rules.scopes(scopes), "invalid")
     val user = sessionAuthority(users, session)
     check(repository.tokens(user.id).count(!_.revoked) < Accounts.maximumActiveTokens, "invalid")
