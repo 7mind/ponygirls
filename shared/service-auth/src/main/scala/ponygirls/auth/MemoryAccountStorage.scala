@@ -3,6 +3,27 @@ package ponygirls.auth
 import cats.effect.IO
 import java.time.Clock
 
+/** The lock of an in-memory composition of stores, as the composition gives it to each of them: every unit of work of
+  * every store of the composition runs inside [[unit]], one at a time. So a unit of one store reads the rows of another
+  * as the units that ended left them, and none waits for a unit of another store while it holds what that one needs. A
+  * composition that keeps rows of its own in a unit of one of its stores keeps them here, with the unit, or not at
+  * all. */
+trait MemoryMonitor {
+  /** Runs `work` as one unit of work of the composition and answers what it answers: no other unit of the composition
+    * runs meanwhile. What `work` throws is thrown, and then the composition keeps nothing of the unit. A call inside a
+    * call, on the same thread, is a part of the unit that is running. */
+  def unit[A](work: => A): A
+  /** Whether the calling thread is inside [[unit]]. */
+  def held: Boolean
+}
+object MemoryMonitor {
+  /** A lock and nothing else: for a store that is composed with no other. */
+  def alone(): MemoryMonitor = new MemoryMonitor {
+    def unit[A](work: => A): A = synchronized(work)
+    def held: Boolean = Thread.holdsLock(this)
+  }
+}
+
 /** The hand-written in-memory [[AccountStorage]]: what [[SharedAccountStorage]] is over the shared tables, with owner
   * keys equal to user ids. The account logic is the module's own (`Accounts`, the imperative core), over in-memory
   * rows ([[MemoryAccounts]], [[MemoryImperativeUsers]]) and [[MemoryIndexingPreferences]], on the given clock; the
@@ -11,7 +32,10 @@ import java.time.Clock
   * wiring never names it.
   *
   * `history` adds the service's own retained identities to the fingerprint rows, as `SharedAccountStorage`'s does; what
-  * it reads must not wait for a transaction of this storage.
+  * it reads must not wait for a transaction of this storage. `monitor`: the lock its units of work run under, its own
+  * unless a service composes it with in-memory stores of its own, which then give all of them the one lock of the
+  * composition ([[MemoryMonitor]]); a unit of another store of the composition reads the account rows through
+  * [[held]].
   *
   * Where it cannot equal PostgreSQL:
   *  - Concurrency. Transactions run one at a time, so none waits for a lock that another holds: what PostgreSQL
@@ -19,7 +43,9 @@ import java.time.Clock
   *    acquisition and the absence of deadlocks are stated on PostgreSQL only (`AccountRaceSuite`). A unit that only
   *    reads waits for the transaction that is running, and every call of it answers from one state; on PostgreSQL it
   *    waits for none and each statement reads the state at its own start. A unit of work started inside another one of
-  *    this storage is refused, where a service's database would give it a second connection.
+  *    this storage is refused, where a service's database would give it a second connection. A unit of another store
+  *    of a composition reads the account rows through [[held]], where a service's database lets it read the tables on
+  *    the connection of its own transaction (`SharedAccountStorage.reads`).
   *  - Commit. Nothing follows the commit of a transaction, so `afterCommit` is never true: the failure "committed, but
   *    the connection was not released" cannot occur. No unit fails by the store itself: none is too long or too large,
   *    none meets another writer, and no outcome is unknown. There is no schema to initialize and no schema version.
@@ -30,7 +56,8 @@ import java.time.Clock
   *    one transaction of this storage with `AccountStore.installDeclared` (`DeclaredInstallation.Own`).
   *  - Order, text and time, as the rows' own Scaladoc lists them: ids compared by code unit, strings and instants kept
   *    as given. */
-final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => IdentityHistory) extends AccountStorage {
+final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => IdentityHistory, monitor: MemoryMonitor) extends AccountStorage {
+  def this(clock: Clock, history: IdentityHistory => IdentityHistory) = this(clock, history, MemoryMonitor.alone())
   def this(clock: Clock) = this(clock, fingerprints => fingerprints)
   private val rows = new MemoryAccounts
   private val imperativeUsers = new MemoryImperativeUsers
@@ -44,21 +71,36 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
   def afterCommit(failure: Throwable): Boolean = false
   /** The account's indexing preference as the last transaction that ended left it, for an in-memory index of the
     * service: it waits for a transaction that is running and is not called inside one. */
-  def preference(service: IndexingService, owner: String): IndexingPreference = synchronized(preferences.preference(service, owner))
+  def preference(service: IndexingService, owner: String): IndexingPreference = monitor.unit(preferences.preference(service, owner))
   /** The writes of imperative user rows so far, those of a transaction that threw included
     * ([[MemoryImperativeUsers.userWrites]]): it waits for a unit of work that is running and is not called inside one. */
-  private[auth] def imperativeUserWrites: Long = synchronized(imperativeUsers.userWrites)
-  def transaction[A](work: AccountStore => A): IO[A] = IO.blocking(synchronized {
+  private[auth] def imperativeUserWrites: Long = monitor.unit(imperativeUsers.userWrites)
+  /** One unit of work of this storage, under the monitor: a unit of this storage inside one is refused. */
+  private def unit[A](work: => A): A = monitor.unit {
     if (open) throw new IllegalStateException("nested transaction")
     open = true
-    try rows.transaction(imperativeUsers.transaction(preferences.transaction(work(store))))
+    try work
     finally open = false
-  })
+  }
+  def transaction[A](work: AccountStore => A): IO[A] =
+    IO.blocking(unit(rows.transaction(imperativeUsers.transaction(preferences.transaction(work(store))))))
   /** Alone, as a transaction is: every call answers from the rows as the last transaction that ended left them. */
-  def read[A](work: AccountReads => A): IO[A] = IO.blocking(synchronized {
-    if (open) throw new IllegalStateException("nested transaction")
-    open = true
-    try work(reads)
-    finally open = false
-  })
+  def read[A](work: AccountReads => A): IO[A] = IO.blocking(unit(work(reads)))
+  /** The reads of the rows for a caller that holds the monitor: a unit of work of another store of the composition (a
+    * service's unit that judges its caller) reads the account rows through it, as the units that ended left them,
+    * without opening a unit of this storage and without waiting for one. Each call is refused for a caller that does
+    * not hold the monitor: rows read beside a unit that is running could be a part of it. */
+  val held: AccountReads = new AccountReads {
+    private def holding[A](read: => A): A = {
+      if (!monitor.held) throw new IllegalStateException("the account rows were read by a caller that does not hold the storage's monitor")
+      read
+    }
+    def directory(settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser] = holding(reads.directory(settings, declared))
+    def activeImperativeUsers(): Int = holding(reads.activeImperativeUsers())
+    def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential] = holding(reads.browser(users, secret))
+    def bearer(users: Vector[AccountUser], secret: String): Option[AccountCredential] = holding(reads.bearer(users, secret))
+    def tokens(owner: String): Vector[AccountToken] = holding(reads.tokens(owner))
+    def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
+      holding(reads.administrator(settings, declared, userId))
+  }
 }

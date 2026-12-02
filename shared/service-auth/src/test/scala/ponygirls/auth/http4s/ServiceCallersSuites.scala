@@ -4,17 +4,20 @@ import cats.effect.IO
 import cats.effect.unsafe.IORuntime
 import java.sql.{Connection, DriverManager}
 import java.util.concurrent.atomic.AtomicReference
-import ponygirls.auth.{AccountSql, AccountStorage, ConnectionTransactions, DeclaredDirectory, DeclaredInstallation, Derived, ImperativeAccountSql, ImperativeSettings,
-  IndexingPreferenceSql, LifecycleRecord, MemoryAccountStorage, SharedAccountStorage}
+import ponygirls.auth.{AccountSql, AccountStorage, ConnectionTransactions, DeclaredDirectory, DeclaredInstallation, ImperativeAccountSql, ImperativeSettings,
+  IndexingPreferenceSql, MemoryAccountStorage, MemoryMonitor, SharedAccountStorage}
 import scala.util.Using
 
-/** The in-memory store; the consumer keeps its declared-id records beside it and changes them in the store's transaction,
-  * after the shared installation succeeded. */
+/** The in-memory store, under a lock the consumer gives it as a composition of stores does; the consumer keeps its
+  * declared-id records beside it and changes them in the store's transaction, after the shared installation succeeded.
+  * The administrator flag is read as a unit of the consumer's own reads the account rows: holding that lock. */
 final class MemoryServiceCallersSuite extends ServiceCallersContract {
   private given IORuntime = FrozenTime.runtime
   protected def withBackend(body: Backend => Unit): Unit = body(new Backend {
     private val ids = new AtomicReference(Map.empty[String, Boolean])
-    val storage: AccountStorage = new MemoryAccountStorage(FrozenTime.clock)
+    private val monitor = MemoryMonitor.alone()
+    private val memory = new MemoryAccountStorage(FrozenTime.clock, fingerprints => fingerprints, monitor)
+    val storage: AccountStorage = memory
     val installation: DeclaredInstallation[ChatSnapshot] = DeclaredInstallation.Own(s => storage.transaction { store =>
       val next = DeclaredIdBinding.next(ids.get, s)
       store.installDeclared(s.declared, s.users)
@@ -22,8 +25,7 @@ final class MemoryServiceCallersSuite extends ServiceCallersContract {
     })
     def recorded(): Map[String, Boolean] = storage.transaction(_ => ids.get).unsafeRunSync()
     def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
-      storage.transaction(_.imperative(settings, declared, () => declared.users, Derived.none, FrozenTime.clock, new LifecycleRecord)
-        .administrator(userId)).unsafeRunSync()
+      monitor.unit(memory.held.administrator(settings, declared, userId))
   })
 }
 
@@ -89,7 +91,7 @@ final class PostgresServiceCallersSuite extends ServiceCallersContract {
       val installation: DeclaredInstallation[ChatSnapshot] = shared.checked[ChatSnapshot]((c, s) => store(c, DeclaredIdBinding.next(records(c), s)))
       def recorded(): Map[String, Boolean] = transactions.transaction(records).unsafeRunSync()
       def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
-        transactions.transaction(c => ImperativeAccountSql.administrator(c, settings, declared, userId)).unsafeRunSync()
+        transactions.transaction(c => shared.reads(c).administrator(settings, declared, userId)).unsafeRunSync()
     }) finally empty(c)
   }
 }
