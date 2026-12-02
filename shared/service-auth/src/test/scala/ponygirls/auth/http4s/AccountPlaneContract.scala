@@ -1379,16 +1379,15 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   private def signedUp(w: World, user: String): Vector[(String, String)] =
     json :+ session(cookieOf(signUp(w, user, requireTotp = false)).getOrElse(fail("session cookie expected"))) :+ actor(user)
 
-  test("the derivations of signed-in callers have a bound of their own: while the proofs of two password changes of one session are being made, a " +
-      "third change is answered 503 with Retry-After, derives nothing and writes nothing, and so is every other operation of a signed-in caller " +
-      "that derives") {
+  test("the derivations of signed-in callers have a bound of their own: while the proofs of two accounts' password changes are being made, a " +
+      "third account's change is answered 503 with Retry-After, derives nothing and writes nothing, and so is every other operation of a signed-in " +
+      "caller that derives") {
     val paced = new Paced
     // The service's hasher is PBKDF2 here: a declared administrator's proof is checked by it against a PBKDF2 hash.
     world(gate = signedInBound(2, 0), paced = Some(paced)) { w =>
       w.snapshot.set(selfService)
       val administrator = json :+ session(w.login("alice")) :+ actor("alice")
-      val carol = signedUp(w, "carol")
-      assertEquals(signUp(w, "dave", requireTotp = false).status, Status.Ok)
+      val Vector(carol, dave, erin) = Vector("carol", "dave", "erin").map(signedUp(w, _))
       val proofs = wrongProofs(3)
       val holds = proofs.map(paced.hold(_, 1))
       def post(path: String, as: Vector[(String, String)], members: (String, Json)*): IO[(Response[IO], Json)] =
@@ -1403,10 +1402,10 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       /** The derivations made so far, the units of work entered and the imperative user rows written. */
       def counts: IO[(Int, Int, Long)] = IO((paced.checked.size + paced.hashed.size, w.store.transactions.get, w.rowWrites()))
       val (third, cost, refused, costOfOthers, held) = (for {
-        running <- proofs.take(2).traverse(proof => changing(w, carol, proof).start)
+        running <- Vector(carol -> proofs(0), dave -> proofs(1)).traverse((owner, proof) => changing(w, owner, proof).start)
         _ <- IO.interruptible(holds.take(2).foreach(_.derived.await()))
         before <- counts
-        racing <- changing(w, carol, proofs(2)).start
+        racing <- changing(w, erin, proofs(2)).start
         // Exactly one of the two happens: the third change is answered, or its proof is derived beside the two that are held.
         third <- IO.race(racing.joinWithNever, IO.interruptible(holds(2).derived.await()))
         after <- counts
@@ -1425,28 +1424,29 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       assertEquals(costOfOthers, (0, 0L), "the derivations those operations made and the imperative user rows they wrote")
       assertEquals((held.map(refusal), paced.peak.get), (Vector.fill(2)(ProofRejected), 2), "the two changes that had the gate's places, and the most derivations made at once")
       // Their deciding units refused and the places are free: an operation that was turned away is served when it is sent again.
-      assertEquals((w.runtime.gate.signedInOccupancy.unsafeRunSync(), others.last._2.unsafeRunSync()._1.status), (0, Status.Ok),
-        "the gate's places taken once the two changes were decided, and the indexing override sent again")
+      val gate = w.runtime.gate
+      assertEquals(((gate.signedInOccupancy, gate.signedInAccounts).tupled.unsafeRunSync(), others.last._2.unsafeRunSync()._1.status), ((0, 0), Status.Ok),
+        "the gate's places taken and the accounts with an entry once the two changes were decided, and the indexing override sent again")
     }
   }
-  test("with its places taken, the gate of signed-in callers lets as many derivations wait as its queue holds and serves them in the order they came; " +
-      "no unit of work is open while they wait, and the one beyond the queue is answered 503 with Retry-After") {
+  test("with its places taken, the gate of signed-in callers lets as many accounts' derivations wait as its queue holds and serves them in the order " +
+      "they came; no unit of work is open while they wait, and the one beyond the queue is answered 503 with Retry-After") {
     val paced = new Paced
     world(gate = signedInBound(1, 2), paced = Some(paced), service = FastPasswordHasher) { w =>
       w.snapshot.set(selfService)
-      val carol = signedUp(w, "carol")
+      val owners = Vector("carol", "dave", "erin", "frank").map(signedUp(w, _))
       val proofs = wrongProofs(4)
       val holds = proofs.take(3).map(paced.hold(_, 1))
       val (waited, beyond, next, replies) = (for {
-        first <- changing(w, carol, proofs(0)).start
+        first <- changing(w, owners(0), proofs(0)).start
         _ <- IO.interruptible(holds(0).derived.await())
-        second <- changing(w, carol, proofs(1)).start
+        second <- changing(w, owners(1), proofs(1)).start
         _ <- gateAt(w, occupancy = 2, waiting = 1)
-        third <- changing(w, carol, proofs(2)).start
+        third <- changing(w, owners(2), proofs(2)).start
         _ <- gateAt(w, occupancy = 3, waiting = 2)
         // One derives and two wait: the derivations being made, and the units of work open, at this moment.
         waited <- IO((paced.inside.get, w.store.open.get))
-        beyond <- changing(w, carol, proofs(3))
+        beyond <- changing(w, owners(3), proofs(3))
         _ <- IO(holds(0).release.countDown())
         // The place the first gave back goes to the one that has waited longest.
         next <- IO.race(IO.interruptible(holds(1).derived.await()), IO.interruptible(holds(2).derived.await()))
@@ -1493,25 +1493,27 @@ abstract class AccountPlaneContract extends munit.FunSuite {
         "with the gate of signed-in callers full: a second change, a sign-in sent then, and the change that held the place")
     }
   }
-  test("the gate of signed-in callers gives a place back on every path and holds it for the derivation alone: after a derivation that throws, after a " +
-      "request cancelled while it waited and one cancelled while it derived, and while the unit of work that decides is held back by the store") {
+  test("the gate of signed-in callers gives a place and a share back on every path and holds them for the derivation alone: after a derivation that " +
+      "throws, after a request cancelled while it waited and one cancelled while it derived, and while the unit of work that decides is held back " +
+      "by the store") {
     val paced = new Paced
     world(gate = signedInBound(1, 1), paced = Some(paced), service = FastPasswordHasher) { w =>
       w.snapshot.set(selfService)
-      val carol = signedUp(w, "carol")
+      val (carol, dave) = (signedUp(w, "carol"), signedUp(w, "dave"))
       val proofs = wrongProofs(5)
-      val taken = w.runtime.gate.signedInOccupancy
-      // A derivation that throws: the request is answered as a fault of the service is, and its place is free.
+      /** The requests the bound counts, and the accounts that have an entry of a share. */
+      val taken = (w.runtime.gate.signedInOccupancy, w.runtime.gate.signedInAccounts).tupled
+      // A derivation that throws: the request is answered as a fault of the service is, and its place and its share are free.
       paced.failing.set(Some(proofs(0)))
       val thrown = changing(w, carol, proofs(0)).unsafeRunSync()
-      assertEquals((turnedAway(thrown), taken.unsafeRunSync()), (TurnedAway, 0), "a change whose derivation threw, and the gate's places taken after it")
+      assertEquals((turnedAway(thrown), taken.unsafeRunSync()), (TurnedAway, (0, 0)), "a change whose derivation threw, and what the gate holds after it")
       // A request cancelled while it waits leaves the queue at once; one cancelled while its derivation is being made
-      // has its place until that derivation ended, and no longer.
+      // has its place and its share until that derivation ended, and no longer.
       val hold = paced.hold(proofs(1), 1)
       val cancelled = (for {
         deriving <- changing(w, carol, proofs(1)).start
         _ <- IO.interruptible(hold.derived.await())
-        waiting <- changing(w, carol, proofs(2)).start
+        waiting <- changing(w, dave, proofs(2)).start
         _ <- gateAt(w, occupancy = 2, waiting = 1)
         _ <- waiting.cancel
         afterWaiting <- taken
@@ -1521,11 +1523,11 @@ abstract class AccountPlaneContract extends munit.FunSuite {
         _ <- cancelling.joinWithNever
         afterDeriving <- taken
       } yield (afterWaiting, whileDeriving, afterDeriving)).unsafeRunSync()
-      assertEquals(cancelled, (1, 1, 0), "the gate's places taken after the waiting request was cancelled, while the cancelled derivation was still " +
-        "being made, and once it ended")
-      // A unit of work that the store holds back has no place: while the unit that decides one proof waits to begin,
-      // another proof is derived and decided. The change's units: the read of the presented session, the unit that
-      // asks for the proof, the unit that decides.
+      assertEquals(cancelled, ((1, 1), (1, 1), (0, 0)), "what the gate holds after the waiting request was cancelled, while the cancelled derivation was " +
+        "still being made, and once it ended")
+      // A unit of work that the store holds back has neither place nor share: while the unit that decides one proof
+      // waits to begin, another proof of the same account is derived and decided. The change's units: the read of the
+      // presented session, the unit that asks for the proof, the unit that decides.
       val (entered, release) = (Deferred.unsafe[IO, Unit], Deferred.unsafe[IO, Unit])
       w.store.pauses.put(w.store.transactions.get + 3, entered.complete(()) *> release.get)
       val (whileHeldBack, other, decided) = (for {
@@ -1536,9 +1538,134 @@ abstract class AccountPlaneContract extends munit.FunSuite {
         _ <- release.complete(())
         decided <- deciding.joinWithNever
       } yield (whileHeldBack, other, decided)).unsafeRunSync()
-      assertEquals((whileHeldBack, refusal(other), refusal(decided), taken.unsafeRunSync()), (0, ProofRejected, ProofRejected, 0),
-        "the gate's places taken while a deciding unit was held back, the change derived and decided meanwhile, the one that was held back, and " +
-        "the places taken at the end")
+      assertEquals((whileHeldBack, refusal(other), refusal(decided), taken.unsafeRunSync()), ((0, 0), ProofRejected, ProofRejected, (0, 0)),
+        "what the gate holds while a deciding unit was held back, the change of the same account derived and decided meanwhile, the one that was " +
+        "held back, and what the gate holds at the end")
+    }
+  }
+  test("one account that keeps sending password changes has one derivation and one waiting request in the gate of signed-in callers, and its " +
+      "further requests are answered 503 at once: another account's change is derived and answered meanwhile") {
+    val paced = new Paced
+    world(paced = Some(paced), service = FastPasswordHasher) { w =>
+      w.snapshot.set(selfService)
+      val (carol, dave) = (signedUp(w, "carol"), signedUp(w, "dave"))
+      // As many requests of carol's as the bound has places and waiters: before the share they were the whole of it.
+      val flood = CredentialGate.SignedInConcurrency + CredentialGate.SignedInQueueLength
+      val proofs = wrongProofs(3)
+      val (held, others) = (paced.hold(proofs(0), 1), paced.hold(proofs(1), flood - 1))
+      val answered = new AtomicInteger
+      def sent(proof: String): IO[(Response[IO], Json)] = changing(w, carol, proof).flatTap(_ => IO(answered.incrementAndGet()).void)
+      /** Every request of carol's is in the gate, running or waiting, or was answered. */
+      def settled: IO[Unit] = w.runtime.gate.signedInOccupancy.flatMap(inGate => if (inGate + answered.get == flood) IO.unit else IO.cede *> settled)
+      val (other, replies) = (for {
+        first <- sent(proofs(0)).start
+        _ <- IO.interruptible(held.derived.await())
+        rest <- Vector.fill(flood - 1)(sent(proofs(1)).start).sequence
+        _ <- settled
+        other <- changing(w, dave, proofs(2))
+        _ <- IO(paced.releaseAll())
+        replies <- (first +: rest).traverse(_.joinWithNever)
+      } yield (other, replies)).unsafeRunSync()
+      assertEquals(refusal(other), ProofRejected, "another account's password change, sent while one account's requests had the gate of signed-in callers: " +
+        "it was turned away, the places and the queue being that account's")
+      assertEquals(replies.map(refusal).groupMapReduce(identity)(_ => 1)(_ + _),
+        Map[(Status, Option[String]), Int](ProofRejected -> 2, (Status.ServiceUnavailable, Some("unavailable")) -> (flood - 2)),
+        "the answers to carol's requests: one derived, one waited for it and derived after it, the others were turned away")
+      assertEquals(paced.peak.get, 2, "the most derivations made at once: carol's one and dave's")
+    }
+  }
+  /** Completes once `account` has `requests` requests in the gate of signed-in callers, `waiting` of them for its turn. */
+  private def shareAt(w: World, account: String, requests: Int, waiting: Int): IO[Unit] =
+    w.runtime.gate.signedInShare(account).flatMap(found => if (found == (requests, waiting)) IO.unit else IO.cede *> shareAt(w, account, requests, waiting))
+  test("one account's second derivation waits for its first, although the gate of signed-in callers has a place free, and its third request is " +
+      "answered 503 at once and takes no place; a password change, which derives twice, takes and gives back its share for each") {
+    val paced = new Paced
+    world(paced = Some(paced), service = FastPasswordHasher) { w =>
+      w.snapshot.set(selfService)
+      val carol = signedUp(w, "carol")
+      val proofs = wrongProofs(3)
+      val holds = proofs.take(2).map(paced.hold(_, 1))
+      val gate = w.runtime.gate
+      val (waited, third, cost, replies) = (for {
+        first <- changing(w, carol, proofs(0)).start
+        _ <- IO.interruptible(holds(0).derived.await())
+        second <- changing(w, carol, proofs(1)).start
+        _ <- shareAt(w, "carol", requests = 2, waiting = 1)
+        // The second is counted among the bound's and waits for no place of it: for its account's turn.
+        waited <- (IO(paced.inside.get), gate.signedInOccupancy, gate.signedInWaiting).tupled
+        before <- IO((paced.checked.size, w.store.transactions.get))
+        third <- changing(w, carol, proofs(2))
+        cost <- (IO(paced.checked.size - before._1), IO(w.store.transactions.get - before._2), gate.signedInOccupancy).tupled
+        _ <- IO(holds(0).release.countDown())
+        _ <- IO.interruptible(holds(1).derived.await())
+        _ <- IO(paced.releaseAll())
+        replies <- Vector(first, second).traverse(_.joinWithNever)
+      } yield (waited, third, cost, replies)).unsafeRunSync()
+      assertEquals(waited, (1, 2, 0), "while carol's second request waited: the derivations being made, the requests the bound counted, and those waiting for a place")
+      assertEquals((turnedAway(third), cost), (TurnedAway, (0, 2, 2)), "carol's third request, and what it cost: derivations, units of work entered (the read of " +
+        "the session, the unit that asked), and the requests the bound counted after it")
+      assertEquals((replies.map(refusal), paced.peak.get, gate.signedInAccounts.unsafeRunSync()), (Vector.fill(2)(ProofRejected), 1, 0),
+        "the two requests that were admitted, the most derivations made at once, and the accounts with an entry afterwards")
+      // The proof and the hash of a change with the right password: the share is taken for each and kept across neither.
+      val made = paced.checked.size + paced.hashed.size
+      val changed = changing(w, carol, ImperativePassword).unsafeRunSync()
+      assertEquals((changed._1.status, paced.checked.size + paced.hashed.size - made, gate.signedInAccounts.unsafeRunSync()), (Status.Ok, 2, 0),
+        "a change with the right password, its derivations, and the accounts with an entry after it")
+    }
+  }
+  test("with one account holding its place and its waiter, the other accounts fill the bound of signed-in callers as before and are served in the " +
+      "order they came; the account's second derivation is made when its first has ended and its turn in that order has come") {
+    val paced = new Paced
+    world(gate = signedInBound(1, 3), paced = Some(paced), service = FastPasswordHasher) { w =>
+      w.snapshot.set(selfService)
+      val names = Vector("carol", "dave", "erin", "frank")
+      val owners = names.map(signedUp(w, _))
+      val hashes = paced.hashed.asScala.toVector.takeRight(names.size).zip(names).toMap
+      val proofs = wrongProofs(5)
+      val hold = paced.hold(proofs(0), 1)
+      val checked = paced.checked.size
+      val (beyond, replies) = (for {
+        first <- changing(w, owners(0), proofs(0)).start
+        _ <- IO.interruptible(hold.derived.await())
+        second <- changing(w, owners(0), proofs(1)).start
+        _ <- shareAt(w, "carol", requests = 2, waiting = 1)
+        dave <- changing(w, owners(1), proofs(2)).start
+        _ <- gateAt(w, occupancy = 3, waiting = 1)
+        erin <- changing(w, owners(2), proofs(3)).start
+        _ <- gateAt(w, occupancy = 4, waiting = 2)
+        beyond <- changing(w, owners(3), proofs(4))
+        _ <- IO(paced.releaseAll())
+        replies <- Vector(first, second, dave, erin).traverse(_.joinWithNever)
+      } yield (beyond, replies)).unsafeRunSync()
+      assertEquals(turnedAway(beyond), TurnedAway, "the request of a fourth account, beyond the bound's place and three waiters")
+      assertEquals((paced.checked.asScala.toVector.drop(checked).map(hashes), replies.map(refusal)),
+        (Vector("carol", "dave", "erin", "carol"), Vector.fill(4)(ProofRejected)), "whose proof was derived, in order, and the four answers")
+    }
+  }
+  test("an administrator's operation on another account takes, in the gate of signed-in callers, the administrator's share, the caller who derives: " +
+      "her second waits for her first and her third is answered 503, while the account they are about derives for its own change") {
+    val paced = new Paced
+    world(paced = Some(paced)) { w =>
+      w.snapshot.set(selfService)
+      val administrator = json :+ session(w.login("alice")) :+ actor("alice")
+      val dave = signedUp(w, "dave")
+      Vector("erin", "frank").foreach(name => assertEquals(signUp(w, name, requireTotp = false).status, Status.Ok))
+      def post(path: String, members: (String, Json)*): IO[(Response[IO], Json)] = w.send(w.request(Method.POST, s"/api/account/v1$path", fields(members*), administrator*))
+      // The next check of the administrator's password is her proof for the reset.
+      val hold = paced.hold(Password, 1)
+      val (target, share, third, replies) = (for {
+        reset <- post("/admin/users/dave/reset", "currentPassword" -> text(Password)).start
+        _ <- IO.interruptible(hold.derived.await())
+        target <- changing(w, dave, wrongProofs(1).head)
+        flag <- post("/admin/users/erin/admin", "admin" -> Json.True, "currentPassword" -> text(Password)).start
+        _ <- shareAt(w, "alice", requests = 2, waiting = 1)
+        share <- w.runtime.gate.signedInShare("dave")
+        third <- post("/admin/indexing", "userId" -> text("frank"), "override" -> text("disabled"), "currentPassword" -> text(Password))
+        _ <- IO(paced.releaseAll())
+        replies <- Vector(reset, flag).traverse(_.joinWithNever)
+      } yield (target, share, third, replies)).unsafeRunSync()
+      assertEquals((refusal(target), share), (ProofRejected, (0, 0)), "dave's own change while the administrator's proof for his reset was being made, and dave's share then")
+      assertEquals((turnedAway(third), replies.map(_._1.status)), (TurnedAway, Vector(Status.Ok, Status.Ok)), "the administrator's third operation, and her first two")
     }
   }
 

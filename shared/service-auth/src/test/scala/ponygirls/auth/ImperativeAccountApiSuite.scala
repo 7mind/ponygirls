@@ -684,19 +684,21 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
 
       val limit = AttemptLimiter.ProofFailuresPerActor
       val entered = CountDownLatch[IO](limit).unsafeRunSync()
-      val release = Deferred.unsafe[IO, Unit]
-      val verifications = new AtomicInteger(0)
+      // One account's derivations run one at a time, and a third that comes while one runs and one waits is 503 (owner
+      // decision Q299): the held proofs are let go one after another, each when the one before it was answered.
+      val release = cats.effect.std.Semaphore[IO](0L).unsafeRunSync()
+      val (verifications, answered) = (new AtomicInteger(0), new AtomicInteger(0))
       val held: ImperativeTransactions = new ImperativeTransactions {
         def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A] =
-          IO(verifications.incrementAndGet()).flatMap(count => if (count <= limit) entered.release *> release.get else IO.unit) *> fixture.transactions.run(derived)(work)
+          IO(verifications.incrementAndGet()).flatMap(count => if (count <= limit) entered.release *> release.acquire else IO.unit) *> fixture.transactions.run(derived)(work)
       }
       def attempt(secret: String): IO[AccountReply] = fixture.api.handle(fixture.settings, fixture.declared, held,
         fixture.requestAs(root, E.Post, "/admin/users/alice/admin", json(s"""{"admin":true,"currentPassword":"$secret"}""")))
       val (failed, excess) = (for {
-        running <- List.fill(limit)(attempt(wrongPassword)).traverse(_.start)
+        running <- List.fill(limit)(attempt(wrongPassword).flatTap(_ => IO(answered.incrementAndGet()).void)).traverse(_.start)
         _ <- entered.await
         excess <- attempt(password)
-        _ <- release.complete(())
+        _ <- (1 to limit).toList.traverse_(n => release.release *> IO.cede.whileM_(IO(answered.get < n)))
         failed <- running.traverse(_.joinWithNever)
       } yield (failed, excess)).unsafeRunSync()
       // Each of the proofs entered two units of work: the one that asked for its derivation, held above, and the one
