@@ -226,6 +226,7 @@ object MemoryChatStore {
         messages = state.messages.updated(room.id, stored(room.id).updated(message.seq, Stored(message, requestId, outlooks))))
     }
     def indexSource(source: SourceProjection): Unit = state = state.copy(index = state.index.updated(source.id, source))
+    def indexSources(sources: Vector[SourceProjection]): Unit = sources.foreach(indexSource)
     def purgeSource(id: String): Unit = state = state.copy(index = state.index - id)
     def absent(room: String, seenBefore: Instant, at: Instant): Int = {
       val gone = participants(room).filter(p => p.active && p.lastSeenAt.fold(p.activeSince)(seen => if (seen.isAfter(p.activeSince)) seen else p.activeSince).isBefore(seenBefore))

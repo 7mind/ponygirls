@@ -162,6 +162,37 @@ abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
     } yield ()
   }
 
+  check("indexSources stores the projection of each of its sources as indexSource of each in their order does: every one of them is found, of two projections of one source the later is the one the index holds, no source is a call that changes nothing, and nothing of a unit whose work threw is kept") { store =>
+    /** What the index finds of the room for each of the three words. */
+    def words: IO[(Long, Long, Long)] = store.read(t => (found(t, MainRoom, "harbour"), found(t, MainRoom, "quay"), found(t, MainRoom, "lantern")))
+    for {
+      alice <- agent(store, MainRoom, "alice", "pi:a1", "api")
+      // Three messages stored without a projection, each with the projection it would have.
+      sources <- store.transaction { t => (1 to 3).toVector.map { n =>
+        val room = t.lockRoom(MainRoom).getOrElse(fail("the room is absent"))
+        val message = chat(MainRoom, room.lastSeq + 1, alice, s"harbour $n", Start)
+        t.appendMessage(message, Some("request-" + message.seq), Vector.empty)
+        (room, message, MessageProjection.of(Projection, room, message))
+      } }
+      none <- words
+      thrown <- store.transaction { t => t.indexSources(sources.map(_._3)); throw new IllegalStateException("the work fails") }.attempt
+      dropped <- words
+      _ <- store.transaction(_.indexSources(Vector.empty))
+      nothing <- words
+      _ = assertEquals((none, thrown.isLeft, dropped, nothing), ((0L, 0L, 0L), true, (0L, 0L, 0L), (0L, 0L, 0L)))
+      _ <- store.transaction(_.indexSources(sources.map(_._3)))
+      all <- words
+      _ = assertEquals(all, (3L, 0L, 0L))
+      // The first message projected twice in one call, under two further versions (another chunk size is another
+      // version of a source) and with other words: what the index holds of it is what the later of the two says.
+      (room, first, _) = sources.head
+      again = Vector(4096 -> "quay first", 2048 -> "lantern second").map((chunk, body) => MessageProjection.of(blabber.retrieval.ProjectionPolicy(chunk), room, first.copy(body = body)))
+      _ <- store.transaction(_.indexSources(again))
+      later <- words
+      _ = assertEquals(later, (2L, 0L, 1L))
+    } yield ()
+  }
+
   /** Retention of one room through `store`: three messages and a participant that are due, a message and a participant
     * that are not. `expire` is called in units of work of its own until it answers that nothing more is left: a store
     * may delete all of it in one call or a part in each. */

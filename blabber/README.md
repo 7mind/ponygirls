@@ -545,7 +545,11 @@ endpoint (design section 8; rulings R37 to R48 in the model's comments; `applica
   worker reuses accepted vectors only for a batch range accepted entirely).
 - **At start**, after the migrations, every retained Chat message is projected again under the current policy, profile
   and answers, room by room under the room's lock: a changed `maxChunkBytes` or embedding profile rebuilds the index (the
-  worker embeds again); the preferences need nothing (they are read at query time). Before it, a retained message that the
+  worker embeds again); the preferences need nothing (they are read at query time). A room is projected in units of
+  work of at most 256 messages, and a unit gives the store the projections of its messages in one call, in their
+  order (`ChatTransaction.indexSources`): what the index holds afterwards is what a call for each message would
+  leave, and a store may first ask its index which of them it already holds as projected. PostgreSQL does not ask:
+  it runs the index's statements for each message, as before the port had that call. Before it, a retained message that the
   library could not accept under the configured `maxChunkBytes` (more than 100000 chunks; possible after a lower
   `bodyBytes` and `maxChunkBytes`) refuses the start (F10): `blabber failure stage=projection code=config ...
   message="retrieval.maxChunkBytes: a retained message needs N chunks, at most 100000"`, without text or ids.
@@ -731,8 +735,8 @@ replica), like the pull signals.
   write a sight of the person (at most once per third of the presence window and room).
 - `pilot-server.sh run` identifies the PostgreSQL it started by process id.
 - Search: the semantic leg's exact scan costs time linear in the published chunks of a caller's scope ("Search"). The
-  projection at start rewrites every retained message (about ten statements each), so a start takes longer with more
-  retained messages. A source written under the earlier `<room>/<seq>` form of the id (before F5) is not rewritten: no
+  projection at start rewrites every retained message (about ten statements each on PostgreSQL, whose index is not
+  asked what it holds; "Search", "At start"), so a start takes longer with more retained messages. A source written under the earlier `<room>/<seq>` form of the id (before F5) is not rewritten: no
   deployment holds one.
 
 ## Accounts
@@ -884,7 +888,8 @@ a second implementation of the library's guarantees without an embedding profile
 kind of caller against every kind of message, direct messages in an archived room included, with the service's
 `othersDirect` setting on and off, `total` and `pending` included), the comparison of every answer a non-party gets with
 and without a direct message between others, the order of the refusals (R38), the scope limit, paging, expiry and
-retention, a rolled-back post, the configured answer off, blankness and NUL (R37), and equal scores across a digit
+retention, a rolled-back post, the configured answer off, blankness and NUL (R37), the units of work of a start and the one call
+of the index each makes for its messages, and equal scores across a digit
 boundary with and without a hidden message before them (F5); `storage.PostgresSearchSuite` holds the same table (both settings) and
 comparison for Semantic and Hybrid with a scripted endpoint (before and after the worker), hidden sources nearer to the
 query than every visible one and more than a small ranking window, the statements of a semantic query (no count of the

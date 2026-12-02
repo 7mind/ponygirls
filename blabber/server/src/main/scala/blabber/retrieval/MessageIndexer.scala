@@ -12,6 +12,12 @@ final class MessageIndexer(policy: ProjectionPolicy) {
   /** At the post. */
   def stored(transaction: ChatTransaction, room: Room, message: Message): Unit =
     if (message.kind == MessageKind.Chat) transaction.indexSource(MessageProjection.of(policy, room, message))
-  /** At start: the projection under the current projection policy and profile. */
-  def reproject(transaction: ChatTransaction, room: Room, message: Message): Unit = stored(transaction, room, message)
+  /** At start: the projections of `messages`, a unit's batch of one room, under the current projection policy and
+    * profile, in the order of the messages and as one call of the store ([[ChatTransaction.indexSources]]): a store
+    * whose index can say which of them it holds as projected then reads for the batch and not for each message.
+    * Nothing is asked of the index for a batch without a Chat message. */
+  def reproject(transaction: ChatTransaction, room: Room, messages: Vector[Message]): Unit = {
+    val sources = messages.filter(_.kind == MessageKind.Chat).map(MessageProjection.of(policy, room, _))
+    if (sources.nonEmpty) transaction.indexSources(sources)
+  }
 }

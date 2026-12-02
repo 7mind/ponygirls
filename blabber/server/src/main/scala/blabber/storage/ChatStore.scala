@@ -391,6 +391,13 @@ trait ChatTransaction extends ChatReads {
 
   /** Stores the projection in the search index, replacing what the index held for its source. */
   def indexSource(source: SourceProjection): Unit
+  /** [[indexSource]] of each of `sources`, in their order, as one call: what the index holds afterwards, and what it
+    * refuses, are those of the calls made one after another, and nothing else. A store may ask its index which of the
+    * sources it holds as projected already and write the others alone, reading what they need together and not
+    * source by source: a caller that projects again what it holds (the projection at start) gives a unit's sources
+    * in one call, so that a start costs such a store a read for each batch and not one for each retained message.
+    * Nothing for no source. */
+  def indexSources(sources: Vector[SourceProjection]): Unit
   /** Removes every row the search index holds for the source; nothing for a source it does not hold. */
   def purgeSource(id: String): Unit
 
