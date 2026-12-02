@@ -231,7 +231,12 @@ to memory and PostgreSQL to memory here (`MemoryToMemoryAccountTransferSuite`,
 memory and ClickHouse to ClickHouse in `shared/service-auth-clickhouse`; PostgreSQL to ClickHouse needs both servers
 in one run and is held by Haystack's suites of both stores, with the same corpus and answers. Every call of the
 sign-in path that the corpus and the answers make is in `AccountTransferSupport.Ports`, the one place to change
-when those signatures change.
+when those signatures change. Its two calls that may need a password derivation (a declared sign-in, an operation
+of the imperative core) are whole operations of a storage: `Ports` opens their units of work itself and runs them
+through `PasswordDerivations`, so a derivation is made between two units and never inside one (owner decision
+Q266), and it holds the corpus's test hasher, which no unit sees. Those units and the hasher's calls are told to the
+guard (`UnitsOpen`): Haystack's suites of the migration run their cases under it (`DerivationsOutsideUnits`), on
+memory, PostgreSQL and ClickHouse.
 
 ## Session and token guarantees
 
