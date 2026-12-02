@@ -22,25 +22,33 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
   import PortOperation.*
   override val munitTimeout=2.minutes
   private def withStore(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
-  private final class Annotator(answer: Int => IO[Unit]=_ => IO.unit) extends ScriptedAnnotator {
+  /** Answers its n-th call (from 1) after `answer(n)`: one Problem part from the request's first fragment to its end,
+    * or to the boundary of fragment `stop(n)`, where a stopped answer covers a prefix of its request that annotation
+    * continuations keep. `fits`: whether the rest of a window after a kept prefix may be asked (tailRequestFits). */
+  private final class Annotator(answer: Int => IO[Unit]=_ => IO.unit,stop: Int => Option[Int]=_ => None,fits: Boolean=true) extends ScriptedAnnotator {
     val calls=new AtomicInteger(0)
     def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
-      IO(calls.incrementAndGet()).flatMap(answer).as(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0,0),window.terminal,previous.nonEmpty,"synthetic goal",Nil))))
+      IO(calls.incrementAndGet()).flatMap(call => answer(call).as(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0,0),stop(call).fold(window.terminal)(ProblemPassages.Point(_,0)),previous.nonEmpty,"synthetic goal",Nil)))))
+    override def tailRequestFits(window: ProblemPassages.Window,covered: Int,previous: Option[ProblemPassages.Carry]): Boolean = fits
   }
-  private final class Embeddings extends Embedder {
+  /** Answers its n-th call (from 1) after `answer(n)`. */
+  private final class Embeddings(answer: Int => IO[Unit]=_ => IO.unit) extends Embedder {
     val calls=new AtomicInteger(0)
     def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("no query embedding"))
-    def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO(calls.incrementAndGet()).as(text.map(_ => List(1.0,0.0,0.0)))
+    def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO(calls.incrementAndGet()).flatMap(answer).as(text.map(_ => List(1.0,0.0,0.0)))
   }
   /** A refused unit is made again at most three times in these cases, after a millisecond: the production bound is
     * asserted by its own case. */
   private val repeats=StoreUnits.Repeats(1.millisecond,3)
   private val backoff=Worker.FailureBackoff(20.millis)
-  private final class Lane(val store: ContractStore,config: Config,leases: Worker.Leases=Worker.Leases.production,answer: Int => IO[Unit]=_ => IO.unit,pause: Worker.FailureBackoff=backoff) {
-    val failing=new FailingArchive(store.opened()); val log=new WorkerLog; val annotator=new Annotator(answer); val embedder=new Embeddings
+  private final class Lane(val store: ContractStore,config: Config,leases: Worker.Leases=Worker.Leases.production,answer: Int => IO[Unit]=_ => IO.unit,pause: Worker.FailureBackoff=backoff,
+    stop: Int => Option[Int]=_ => None,fits: Boolean=true,embedding: Int => IO[Unit]=_ => IO.unit) {
+    val failing=new FailingArchive(store.opened()); val log=new WorkerLog; val annotator=new Annotator(answer,stop,fits); val embedder=new Embeddings(embedding)
     def failures: ArmedFailures = failing.failures
     val worker=new Worker(failing,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),log.logger,pause,ModelFixtures.snapshots,leases,Worker.CoolDown.production,repeats)
     def once(): Boolean = worker.once.unsafeRunSync()
+    /** One claim of `lane` in the waiting order. */
+    def onceIn(lane: ClaimLane): Boolean = worker.onceInLane(lane).unsafeRunSync()
     def lines(prefix: String): List[String] = log.lines.filter(_.startsWith(prefix))
     def calls: (Int,Int) = (annotator.calls.get,embedder.calls.get)
   }
@@ -249,6 +257,181 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     val (slow,second)=holding("a",repeats.limit+2)
     assertEquals((f.job(second).copy(until=None),slow.failures.asked(HoldTransient),slow.failures.pending),(held,repeats.limit+3,0))
     assertEquals(repeated(slow,second,HoldTransient).map(_.replaceAll("^.* repeat=(\\d+) .*$","$1")),((1 to repeats.limit).toList:+1).map(_.toString))
+  }}
+
+  // The sites at which the worker makes a refused unit again and which no case above reaches (the record of ports,
+  // section 10.7). A case runs its arrangement twice in one store, on two jobs: as it is, and with the site's unit
+  // refused once for another writer. What a run left is all that the case reads of it: the job as the store keeps
+  // it, what its attempts wrote, how often each model was called, and the lines of the attempt but a repeat's own.
+  /** What a run left of its job: the job's record, its first window's ledger (a rejection's reason, `continued` for a
+    * kept answer, `accepted(n)` after n kept answers, `none` for a call without an outcome), how many partial answers
+    * the store keeps, its accepted parts (annotation, embedding), and its claims, reservations and rejections. */
+  private final case class Kept(job: JobRecord,ledger: List[String],partials: Int,accepted: (Int,Int),evidence: WorkerEvidence)
+  private def kept(f: ContractStore,job: UUID): Kept = Kept(f.job(job),
+    f.ledger(job,0).map(row => row.reason.map(reason => if(reason!=AnnotationAttempts.continuedReason) reason else if(row.kept) "continued" else "continued-unkept").orElse(row.accepted.map(n => s"accepted($n)")).getOrElse("none")),
+    f.partials(job).size,(f.acceptedParts(job,IndexingStage.Annotation),f.acceptedParts(job,IndexingStage.Embedding)),f.evidence(job))
+  /** The lines of a lane but a repeat's own, without what differs between two runs that did the same: the job, its
+    * fence, the store's instants, elapsed seconds, and the place in this file that raised a scripted failure. */
+  private def course(lane: Lane): List[String] = lane.log.lines.filterNot(line => line.startsWith("job unit repeated") || line.startsWith("job claim repeated"))
+    .map(_.replaceAll("jobId=\\S+","jobId=J").replaceAll("fence=\\d+","fence=F").replaceAll("(nextAttemptAt|holdEnds)=\\S+","$1=T").replaceAll("(seconds|waitingSeconds|leaseEndedSeconds)=\\S+","$1=N").replaceAll("origin=\\S+","origin=O"))
+  /** What a run left, with the lane of the attempt that met the site, and its job. */
+  private final case class Ran[A](lane: Lane,job: UUID,left: A)
+  /** The run without a refusal leaves `expected`. So does the run in which the store refused `operation` once: it
+    * asked the store for the unit once more than the other, and logged the one line of its repeat. */
+  private def madeAgain[A](operation: PortOperation,as: RaisedAs,expected: A)(run: (ArmedFailures => Unit) => Ran[A])(using munit.Location): Unit = {
+    val plain=run(_ => ())
+    val refused=run(_.refuse(operation,conflict(as),1))
+    assertEquals(plain.left,expected,s"$operation: the run without a refusal")
+    assertEquals(refused.left,expected,s"$operation refused once (raised $as): what the run without a refusal leaves")
+    assertEquals((refused.lane.failures.asked(operation),refused.lane.failures.pending),(plain.lane.failures.asked(operation)+1,0),s"$operation: asked once more than without the refusal")
+    assertRepeats(refused.lane,refused.job,operation,1); assertRepeats(plain.lane,plain.job,operation,0)
+  }
+  private val unavailable: () => Throwable = () => StorageFailure(StorageFailureClass.Unavailable,None,new StoreRefusal(StorageFailureClass.Unavailable))
+  private def rejection: IO[Unit] = IO.raiseError(DomainError("model-output","synthetic: an answer that does not validate"))
+  private val accepted="windows accepted jobId=J fence=F totalWindows=1 reusedDecisions=0 reusedEmbeddingParts=0"
+  private val published=List("publication started jobId=J fence=F totalWindows=1 publication=root","publication switched jobId=J fence=F totalWindows=1 seconds=N")
+  private def rejected(attempt: Int,rejections: Int): String =
+    s"annotation attempt failed jobId=J fence=F windowOrdinal=0 totalWindows=1 attempt=$attempt rejected=$rejections rejectionLimit=5 reservationLimit=10 code=model-output reason=model-output-invalid structure={}"
+  private val continued="annotation answer continued jobId=J fence=F windowOrdinal=0 totalWindows=1 attempt=1 coveredFragments=10 windowFragments=16"
+  /** A source of one window of 16 fragments, which one part of the embedding model takes: an answer that stops at the
+    * boundary of fragment 10 covers a prefix of it. */
+  private def window: IngestRequest = ClaimOrderFixtures.messages(16)
+
+  RaisedAs.values.foreach { as => test(s"a lane's claim of the waiting order that the store refuses for another writer is made again as today's claim is: the job is claimed once and completes, the models called once (raised $as)") {
+    adapter.store(ClaimOrderFixtures.waiting(Fixtures.config())) { f =>
+      val claimed="job claimed jobId=J lane=2 laneKind=fresh class=fresh step=Preferred reclaimed=false invalidated=false leaseEndedSeconds=N waitingSeconds=N"
+      madeAgain(Claim,as,(Kept(complete,List("none"),0,(1,1),WorkerEvidence(1,1,0)),(1,1),claimed::accepted::published)) { arm =>
+        val lane=new Lane(f,f.config)
+        val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
+        arm(lane.failures)
+        assert(lane.onceIn(ClaimOrderFixtures.freshLane),"a job was claimed")
+        Ran(lane,job,(kept(f,job),lane.calls,course(lane)))
+      }
+    }
+  }}
+
+  test("a large job's deferral that the store refuses for another writer is made again: the job is back in the queue with its window count, its attempt not charged and no hold, and no model was called") {
+    adapter.store(ClaimOrderFixtures.waiting(Fixtures.config())) { f =>
+      val total=LargeJobs.windows+1
+      val lines=List("job claimed jobId=J lane=2 laneKind=fresh class=fresh step=Preferred reclaimed=false invalidated=false leaseEndedSeconds=N waitingSeconds=N",
+        s"large job deferred jobId=J totalWindows=$total indexedWindows=$total largeJobWindows=${LargeJobs.windows} waitingSeconds=N")
+      // Queued under its second fence, sized, with no attempt, no failure and no hold.
+      val deferred: (JobState,Int,Long,Option[Int],Option[String],Int,Option[java.time.Instant]) = (JobState.Queued,0,2L,Some(total),None,0,None)
+      madeAgain(Defer,RaisedAs.Common,(deferred,(0,0),lines)) { arm =>
+        val lane=new Lane(f,f.config)
+        val job=f.archive.ingest("a",ClaimOrderFixtures.windows(total)).jobId
+        arm(lane.failures)
+        // A class lane takes the job unsized, counts its windows and gives it back for lane 0.
+        assert(lane.onceIn(ClaimOrderFixtures.freshLane),"a job was claimed")
+        val row=f.queueRow(job)
+        Ran(lane,job,((row.state,row.attempts,row.fence,row.total,row.error,row.consecutive,row.until),lane.calls,course(lane)))
+      }
+    }
+  }
+
+  test("with annotation continuations a kept answer's write that the store refuses for another writer is made again: the answer is kept once and only the rest of the window is asked, as without the refusal") { withStore { f =>
+    val config=ModelFixtures.continuations(f.config)
+    val expected=(Kept(complete,List("continued","accepted(1)"),0,(1,1),WorkerEvidence(1,2,1)),(2,1),continued::s"$accepted continuedWindows=1 resumedWindows=0"::published)
+    madeAgain(ContinueAnnotation,RaisedAs.Common,expected) { arm =>
+      // The first answer stops at the boundary of fragment 10: it is kept, and the second call asks the rest.
+      val lane=new Lane(f,config,stop=call => Option.when(call==1)(10))
+      val job=f.archive.ingest("a",window).jobId
+      arm(lane.failures)
+      assert(lane.once(),"a job was claimed")
+      Ran(lane,job,(kept(f,job),lane.calls,course(lane)))
+    }
+  }}
+
+  test("with annotation continuations a rejection's record after a kept prefix that the store refuses for another writer is made again: the rejection is recorded once, the prefix stays, and the rest is asked again in the same attempt") { withStore { f =>
+    val config=ModelFixtures.continuations(f.config)
+    val expected=(Kept(complete,List("continued","model-output-invalid","accepted(1)"),0,(1,1),WorkerEvidence(1,3,2)),(3,1),List(continued,rejected(2,2),s"$accepted continuedWindows=1 resumedWindows=0"):::published)
+    madeAgain(RejectAnnotation,RaisedAs.Classified,expected) { arm =>
+      // A prefix kept at fragment 10; the answer to the rest does not validate; the rest is asked again and accepted.
+      val lane=new Lane(f,config,stop=call => Option.when(call==1)(10),answer=call => if(call==2) rejection else IO.unit)
+      val job=f.archive.ingest("a",window).jobId
+      arm(lane.failures)
+      assert(lane.once(),"a job was claimed")
+      Ran(lane,job,(kept(f,job),lane.calls,course(lane)))
+    }
+  }}
+
+  test("the renewal of the lease between two asks of a window, refused for another writer, is made again: after a rejection, after a kept answer and after a rejection in a window's chain the next ask follows in the same attempt") { withStore { f =>
+    val chain=ModelFixtures.continuations(f.config)
+    /** One window whose first ask is followed by a renewal and a second ask. The renewal beside the attempt, 30 s
+      * after its start, has not come by then: the store is asked for the one renewal of the two asks. */
+    def between(name: String,expected: (Kept,(Int,Int),List[String]))(lane: => Lane): Unit = {
+      madeAgain(Renew,RaisedAs.Common,(expected,1)) { arm =>
+        val asking=lane
+        val job=f.archive.ingest("a",window).jobId
+        val before=asking.failures.asked(Renew)
+        arm(asking.failures)
+        assert(asking.once(),s"$name: a job was claimed")
+        // The renewals the store took, the refused one apart: one, between the two asks.
+        Ran(asking,job,((kept(f,job),asking.calls,course(asking)),asking.failures.asked(Renew)-before-repeated(asking,job,Renew).size))
+      }
+    }
+    between("after a rejection",(Kept(complete,List("model-output-invalid","none"),0,(1,1),WorkerEvidence(1,2,1)),(2,1),rejected(1,1)::accepted::published))(
+      new Lane(f,f.config,answer=call => if(call==1) rejection else IO.unit))
+    between("after a kept answer",(Kept(complete,List("continued","accepted(1)"),0,(1,1),WorkerEvidence(1,2,1)),(2,1),continued::s"$accepted continuedWindows=1 resumedWindows=0"::published))(
+      new Lane(f,chain,stop=call => Option.when(call==1)(10)))
+    between("after a rejection in a chain",(Kept(complete,List("model-output-invalid","accepted(0)"),0,(1,1),WorkerEvidence(1,2,1)),(2,1),rejected(1,1)::s"$accepted continuedWindows=0 resumedWindows=0"::published))(
+      new Lane(f,chain,answer=call => if(call==1) rejection else IO.unit))
+  }}
+
+  test("with annotation continuations the discard of a stored partial answer that the store refuses for another writer is made again: the partial is discarded once and the whole window asked once, as without the refusal") { withStore { f =>
+    val config=ModelFixtures.continuations(f.config)
+    val discarded="annotation partial discarded jobId=J fence=F windowOrdinal=0 totalWindows=1 reason=carry"
+    val expected=(Kept(complete,List("continued","none","accepted(0)"),0,(1,1),WorkerEvidence(1,3,1)),(1,1),discarded::s"$accepted continuedWindows=0 resumedWindows=0"::published)
+    madeAgain(DiscardPartial,RaisedAs.Common,expected) { arm =>
+      val job=f.archive.ingest("a",window).jobId
+      // An attempt keeps a prefix and ends while the store cannot be reached: the job is held with its partial answer.
+      val first=new Lane(f,config,stop=call => Option.when(call==1)(10),answer=call => if(call==2) IO.raiseError(unavailable()) else IO.unit)
+      assert(first.once(),"a job was claimed")
+      assertEquals((f.job(job).copy(until=None),f.partials(job).map(partial => (partial.covered,partial.continuations)),first.calls),(JobRecord(JobState.Queued,0,Some(Jobs.transientCode),Some(IndexingStage.Annotation),1,None),List((10,1)),(2,0)))
+      f.advance(Jobs.transientBackoff.delay(1))
+      // The next attempt's request bounds have no room for the rest after the prefix: the partial is discarded.
+      val lane=new Lane(f,config,fits=false)
+      arm(lane.failures)
+      assert(lane.once(),"the held job is claimed when its hold has ended")
+      Ran(lane,job,(kept(f,job).copy(job=f.job(job).copy(error=None,consecutive=0)),lane.calls,course(lane)))
+    }
+  }}
+
+  test("the discard of embedding parts accepted under another batch size that the store refuses for another writer is made again: the parts are discarded once and the window embedded once under the current size, the annotation not asked again") { withStore { f =>
+    def configured(batch: Int): Config = f.config.copy(indexing=f.config.indexing.copy(embeddingBatchSize=batch))
+    val discarded="accepted work discarded jobId=J fence=F windowOrdinal=0 totalWindows=1 stage=embedding discardedParts=2 currentParts=2 embeddingBatchSize=4"
+    val expected=(Kept(complete.copy(attempts=2),List("none"),0,(1,2),WorkerEvidence(2,1,0)),(0,2),discarded::"windows accepted jobId=J fence=F totalWindows=1 reusedDecisions=0 reusedEmbeddingParts=0"::published)
+    madeAgain(DiscardCheckpoints,RaisedAs.Common,expected) { arm =>
+      val job=f.archive.ingest("a",ClaimOrderFixtures.messages(5)).jobId
+      // Five pieces in parts of two: two parts are accepted, and the third call of the embedding model fails the attempt.
+      val first=new Lane(f,configured(2),embedding=call => if(call==3) IO.raiseError(DomainError("model-timeout","synthetic: the embedding model does not answer")) else IO.unit)
+      assert(first.once(),"a job was claimed")
+      assertEquals((f.job(job),f.acceptedParts(job,IndexingStage.Embedding),first.calls),(JobRecord(JobState.Queued,1,Some("model-timeout"),Some(IndexingStage.Embedding),0,None),2,(1,3)))
+      // Under parts of four the accepted parts address other pieces: they are discarded and the window embedded again.
+      val lane=new Lane(f,configured(4))
+      arm(lane.failures)
+      assert(lane.once(),"the job is claimed again")
+      Ran(lane,job,(kept(f,job).copy(job=f.job(job).copy(error=None)),lane.calls,course(lane)))
+    }
+  }}
+
+  test("a provider hold's record that the store refuses for another writer is made again at once: the job is held once for the provider's refusal, its attempt refunded, and the model is asked again only when the hold has ended") { withStore { f =>
+    val config=f.config.copy(indexing=f.config.indexing.copy(providerBackoff=true))
+    val failed="window failed jobId=J fence=F windowOrdinal=0 totalWindows=1 stage=annotation annotationAttempt=1 annotationRejectionLimit=5 code=model-http exceptionClass=chronicle.ModelHttpStatus origin=O reason=http-status httpStatus=503 structure={}"
+    val held="job held jobId=J code=model-http httpStatus=503 stage=Annotation class=refunded hold=1 holdEnds=T reservation=1"
+    val expected=((JobRecord(JobState.Queued,0,Some("model-http"),Some(IndexingStage.Annotation),1,None),true,(1,0),List(failed,held)),(complete,(2,1)))
+    madeAgain(HoldProvider,RaisedAs.Common,expected) { arm =>
+      // The provider refuses the first call with HTTP 503: the job is held for it, and the attempt is given back.
+      val lane=new Lane(f,config,answer=call => if(call==1) IO.raiseError(new ModelHttpStatus(503,"model returned HTTP 503")) else IO.unit)
+      val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
+      arm(lane.failures)
+      assert(lane.once(),"a job was claimed")
+      val record=f.job(job)
+      val hold=(record.copy(until=None),record.until.exists(_.isAfter(f.now)),lane.calls,course(lane))
+      f.advance(Jobs.transientBackoff.delay(1))
+      assert(lane.once(),"the held job is claimed when its hold has ended")
+      Ran(lane,job,(hold,(f.job(job).copy(error=None,consecutive=0),lane.calls)))
+    }
   }}
 
   // Every class a second store raises, as it raises it, and the classes it shares with PostgreSQL as an adapter classifies them.
