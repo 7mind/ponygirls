@@ -13,7 +13,9 @@ torn write. The image is a disk without a write cache: the kernel inside sends i
 completed is on it.
 
 PONYGIRLS_POWER_LOSS_TOOLS names the directory of nix/tests/power-loss/tools.nix (the pinned shell sets it). The host
-needs /dev/fuse and a setuid fusermount3; the image is kept in memory (/dev/shm) when that exists.
+needs /dev/fuse and a setuid fusermount3; the image is kept in memory (/dev/shm) when that exists. The file system
+process and the server end with this process, however it ends, and the mount goes with the file system process
+(auto_unmount); the directory of a run that was killed is removed by the next run, once its owner is gone.
 
 The command gets what with-owned-clickhouse.py gives (CLICKHOUSE_TEST_URL, CLICKHOUSE_TEST_USER,
 CLICKHOUSE_TEST_CONTROL, PONYGIRLS_OWNED_CLICKHOUSE_ROOT) and
@@ -32,6 +34,7 @@ import mmap
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -56,6 +59,26 @@ CONTROL_FIELDS=('events','writes','flushes','cut_at','tear_bytes','kill_group','
 CONTROL_FORMAT='<5Qq5Q'
 EVENT_KINDS={1:'write',2:'flush'}
 SECTOR=512
+PREFIX='ponygirls-power-loss-'
+OWNER='owner.pid'
+PR_SET_PDEATHSIG=1
+LIBC=ctypes.CDLL(None,use_errno=True)
+
+
+def with_parent():
+    """In a child before its exec: it is killed when the thread of the fixture that started it ends."""
+    LIBC.prctl(PR_SET_PDEATHSIG,int(signal.SIGKILL),0,0,0)
+
+
+def sweep(directory):
+    """Removes what a killed run left: a directory of this fixture and this user whose owner's process is gone and
+    under which nothing is mounted. A directory of a run that lives, or of anybody else, is not touched."""
+    mounts=Path('/proc/self/mounts').read_text()
+    for left in directory.glob(PREFIX+'*'):
+        with contextlib.suppress(OSError,ValueError):
+            if left.stat().st_uid!=os.getuid() or str(left)+'/' in mounts: continue
+            if Path(f'/proc/{int((left/OWNER).read_text())}').exists(): continue
+            shutil.rmtree(left)
 
 
 def fusermount():
@@ -103,8 +126,8 @@ class Disk:
         started=time.monotonic()
         with open(self.output,'wb') as output:
             self.process=subprocess.Popen([self.tools/'bin/lklfuse',self.image,self.mount_point,'-f','-o',
-                f'type=ext4,mb={KERNEL_MEGABYTES},uid={os.getuid()},gid={os.getgid()}'],env=environment,stdin=subprocess.DEVNULL,stdout=output,
-                stderr=subprocess.STDOUT,start_new_session=True)
+                f'type=ext4,mb={KERNEL_MEGABYTES},uid={os.getuid()},gid={os.getgid()},auto_unmount'],env=environment,stdin=subprocess.DEVNULL,stdout=output,
+                stderr=subprocess.STDOUT,start_new_session=True,preexec_fn=with_parent)
         while not self.mounted():
             if not self.alive() or time.monotonic()-started>MOUNT_SECONDS:
                 raise RuntimeError(f'the file system did not mount within {MOUNT_SECONDS}s: {self.diagnostics()}')
@@ -133,11 +156,12 @@ class Disk:
             self.process.wait()
 
     def unmount(self):
-        """After the file system process ended. The mount point stays busy while the server's processes are being reaped."""
+        """After the file system process ended: the mount goes by itself (auto_unmount) or is taken away here. The mount
+        point stays busy while the server's processes are being reaped."""
         deadline=time.monotonic()+UNMOUNT_SECONDS
         while self.mounted():
             done=subprocess.run([self.fusermount,'-u',self.mount_point],stdin=subprocess.DEVNULL,capture_output=True,text=True)
-            if done.returncode!=0 and time.monotonic()>deadline: raise RuntimeError(f'the disk could not be unmounted: {done.stderr.strip()}')
+            if done.returncode!=0 and self.mounted() and time.monotonic()>deadline: raise RuntimeError(f'the disk could not be unmounted: {done.stderr.strip()}')
             if done.returncode!=0: time.sleep(0.02)
 
 
@@ -158,7 +182,17 @@ class PowerLossServer(owned.NativeServer):
         arguments=[self.binary,'server','--',f'--path={self.data}/',f'--http_port={self.port}','--listen_host=127.0.0.1','--logger.level=information',
             f'--logger.log={log}',f'--logger.errorlog={self.logs}/server.{self.starts}.err.log','--logger.console=0']
         arguments+=[f'--{name}={port}' for name,port in zip(owned.NATIVE_OTHER_PORTS,self.others)]
-        self.process=subprocess.Popen(arguments,cwd=self.data,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+        self.process=subprocess.Popen(arguments,cwd=self.data,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True,
+            preexec_fn=with_parent)
+
+    def wait_ready(self):
+        deadline=time.monotonic()+owned.READY_SECONDS
+        while time.monotonic()<deadline:
+            if not self.disk.alive(): raise RuntimeError('the power went while the server was starting')
+            if not self.running(): raise RuntimeError(f'the server ended while starting: {self.diagnostics()}')
+            if self.answers(): return
+            time.sleep(owned.POLL_SECONDS)
+        raise RuntimeError(f'the server did not answer within {owned.READY_SECONDS}s: {self.diagnostics()}')
 
     def diagnostics(self):
         log=self.logs/f'server.{self.starts}.err.log'
@@ -203,7 +237,10 @@ class PowerLossServer(owned.NativeServer):
             return f'fired {fired} kind={EVENT_KINDS[state["fired_kind"]]} mount={self.after_cut():.3f}'
         if verb=='keep' and len(arguments)==1 and self.evidence is not None:
             kept=self.evidence/arguments[0]
-            shutil.copytree(self.logs,kept/'logs',dirs_exist_ok=True)
+            (kept/'logs').mkdir(parents=True,exist_ok=True)
+            # The last start's log and the one before it, and the file system's of the last mount.
+            for log in [self.logs/f'server.{start}{kind}.log' for start in (self.starts-1,self.starts) for kind in ('','.err')]+[self.disk.output]:
+                if log.exists(): shutil.copy(log,kept/'logs')
             if self.disk.alive():
                 listing=subprocess.run(['find',self.disk.mount_point,'-printf','%y %s %P\\n'],stdin=subprocess.DEVNULL,capture_output=True,text=True)
                 (kept/'disk-listing.txt').write_text(listing.stdout)
@@ -317,8 +354,11 @@ def main(termination,child_timeout,evidence,command):
     if not binary or not tools: raise owned.Usage('CLICKHOUSE_BIN and PONYGIRLS_POWER_LOSS_TOOLS must be set (nix develop .#backend)')
     if evidence is not None: evidence.mkdir(parents=True,exist_ok=True)
     memory=Path('/dev/shm')
-    with tempfile.TemporaryDirectory(prefix='ponygirls-power-loss-',dir=memory if memory.is_dir() and os.access(memory,os.W_OK) else None) as name:
+    place=memory if memory.is_dir() and os.access(memory,os.W_OK) else Path(tempfile.gettempdir())
+    sweep(place)
+    with tempfile.TemporaryDirectory(prefix=PREFIX,dir=place) as name:
         root=Path(name)
+        (root/OWNER).write_text(str(os.getpid()))
         logs=root/'logs'
         logs.mkdir()
         disk=Disk(root,Path(tools),logs)
@@ -333,7 +373,7 @@ def main(termination,child_timeout,evidence,command):
         control=root/'control'
         control.write_text(CONTROL_CLIENT.format(python=sys.executable,seconds=owned.CONTROL_SECONDS,address=address))
         control.chmod(0o700)
-        if ctypes.CDLL(None,use_errno=True).prctl(owned.PR_SET_CHILD_SUBREAPER,1,0,0,0)!=0:
+        if LIBC.prctl(owned.PR_SET_CHILD_SUBREAPER,1,0,0,0)!=0:
             raise OSError(ctypes.get_errno(),'prctl(PR_SET_CHILD_SUBREAPER)')
         try:
             with termination.interruptible():
