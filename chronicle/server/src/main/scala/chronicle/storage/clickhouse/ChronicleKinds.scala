@@ -156,7 +156,7 @@ object ChronicleKinds {
   val Receipt: Kind = kind("receipt", List(Id("source"), Id("request id")), "payload digest, the receipt", "", "ch_ingest_receipts", "A1")
   val Rev: Kind = kind("rev", List(Id("source"), revision),
     "envelope, counts, raw files, digest state, chain, binding, the epoch and how many of its segments it holds",
-    "n1 messages, n2 what its description costs a read, s1 epoch", "ch_revisions, ch_revision_info", "A1")
+    "n1 messages, n2 what its description costs a read, s1 epoch, s2 how many of the epoch's segments it holds, in digits", "ch_revisions, ch_revision_info", "A1")
   /** One step of an epoch's growth: what one ingest (later: one upload part) staged for it. The engine opens a stage for
     * one table, so a segment names up to four stages, in `a1` at the places of [[ChronicleTables.SegmentTables]]; the
     * empty text stands for a table the segment staged no row of. */
@@ -237,8 +237,12 @@ object ChronicleKinds {
   /** The layout of these kinds and of [[ChronicleTables]] that this code reads and writes. A start lays an empty store
     * out in it and refuses a store of any other number (`ClickHouseStorage.start`). Until a configuration can select
     * this store (the design's slice A7) no store of an earlier number has to be carried on: a slice that changes what
-    * an existing kind or table holds raises the number, and this code then refuses what it wrote before. */
-  val LayoutVersion = 2
+    * an existing kind or table holds raises the number, and this code then refuses what it wrote before.
+    *
+    * 3: a revision's row holds its extent in typed columns (`ch.rev`: `s2`, how many of its epoch's segments it holds),
+    * which a page of a session reads in place of the row. A store of layout 2 has revisions without it: no upgrade is
+    * built, and a start refuses such a store as it refuses any other layout. */
+  val LayoutVersion = 3
 }
 
 /** Chronicle's staged tables (the design's section 2.3): bulk rows that a row of `control` names by its stage. Each has

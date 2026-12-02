@@ -140,7 +140,8 @@ private[clickhouse] object Content {
     *
     * `internal` when the raw's digest state does not reproduce the request's digest, as the PostgreSQL writer checks
     * what it stored. A message or a raw row that would travel in more than `rowBytes` is refused before any row is
-    * staged, with a storage failure of the class `UnitTooLarge` ([[within]]). */
+    * staged, with a storage failure of the class `UnitTooLarge` ([[within]]): a message by its stored value, which
+    * holds its every field, and the fold of its text; a raw row by its lines. */
   def stage(staging: Staging, owner: String, source: UUID, base: Option[StoredRevision], described: Option[HeadDescription], snapshot: IngestRequest, rowBytes: Long): StagedRevision = {
     // What a row's values may travel in: the bound of a row, less the owner's name, which every row carries.
     val room = rowBytes - Measure.json(owner)
@@ -190,19 +191,25 @@ private[clickhouse] object Content {
     // The stored state must give the digest the request was validated with: the head's state continued over the delta.
     digest.foreach(state => Check(hex(state.digest) == snapshot.digest, "internal", "stored raw digest state does not reproduce the request digest"))
 
-    // The messages past the base, and the fragments of their folds. A message whose row could not travel is found
-    // before the first INSERT: sixteen bytes are the most a character of a text takes in its value and its fold together.
-    delta.foreach { message =>
-      if (message.text.length.toLong * 16L > room) within(room, ChronicleTables.Messages, message.id, Wire.encode(Message.codecJson, message).noSpaces, TextFold.fold(message.text))
-    }
-    var (messageBytes, fragmentBound, fragmentRows) = (0L, 0L, 0)
-    val messages = delta.iterator.zipWithIndex.map { (message, index) =>
+    // The messages past the base as they are stored, each encoded once: its value and what its row costs a read. A
+    // message whose row could not travel is found here, before the first INSERT, and by its value, not by its text:
+    // the value holds every field of the message, and no rule of a request bounds a timestamp. A row is the id, the
+    // value and the fold of the text. The id's characters and the text's are in the value, a fold has at most two
+    // characters for each of its text (`TextFold`: U+0130 alone folds to two), and a character travels in six bytes
+    // at the most: so a row travels in at most twenty-four bytes for each character of its value, and only a value
+    // that long is measured as it travels.
+    val stored = delta.map { message =>
       val encoded = Wire.encode(Message.codecJson, message)
       val value = encoded.noSpaces
+      if (value.length.toLong * 24L > room) within(room, ChronicleTables.Messages, message.id, value, TextFold.fold(message.text))
+      value -> ReadBudget.bytes(Json.obj("value" -> encoded))
+    }
+    var (messageBytes, fragmentBound, fragmentRows) = (0L, 0L, 0)
+    val messages = delta.iterator.zip(stored).zipWithIndex.map { case ((message, (value, cost)), index) =>
       val size = value.getBytes(UTF_8).length.toLong
       messageBytes += size
       fragmentBound += (message.text.getBytes(UTF_8).length + EpochWriter.fragmentTextBytes - 1) / EpochWriter.fragmentTextBytes
-      StagedRow((firstPosition + index).toLong, List(text(message.id), text(value), text(TextFold.fold(message.text)), text(ReadBudget.bytes(Json.obj("value" -> encoded)).toString), text(size.toString)))
+      StagedRow((firstPosition + index).toLong, List(text(message.id), text(value), text(TextFold.fold(message.text)), text(cost.toString), text(size.toString)))
     }
     val fragments = delta.iterator.flatMap(message => ArchiveProjection.fragments(TextFold.fold(message.text))).map { fragment =>
       fragmentRows += 1
@@ -224,8 +231,9 @@ private[clickhouse] object Content {
   }
 
   /** The content a revision holds, for the statements of a unit: the rows of `ch_messages` (and of the other tables of
-    * a segment) under the stages that the first `revision.segments` segments of its epoch name, in the unit's state. */
-  final case class Held(owner: String, revision: StoredRevision) {
+    * a segment) under the stages that the first `revision.segments` segments of its epoch name, in the unit's state.
+    * It takes the revision's extent, which a read has without the revision's row ([[Reads.extent]]). */
+  final case class Held(owner: String, revision: RevisionExtent) {
     val table: SnapshotTable = SnapshotTable("segs", ChronicleKinds.Seg.name, ChronicleKinds.Seg.prefix(revision.source, revision.epoch))
     /** Every key of a segment the revision holds is below this one, and no other key of the epoch's segments is. */
     private val below = ChronicleKinds.Seg.key(revision.source, revision.epoch, revision.segments)
@@ -234,6 +242,10 @@ private[clickhouse] object Content {
       * [[ChronicleTables.SegmentTables]], `also` narrowing the segments. */
     def rows(place: Int, also: String = ""): String =
       s"namespace = {owner:String} AND source = {source:String} AND stage IN (SELECT a1[$place] FROM segs WHERE key < {held:String}$also)"
+  }
+  object Held {
+    /** The content of a revision whose whole row a unit has read. */
+    def apply(owner: String, stored: StoredRevision): Held = Held(owner, stored.extent)
   }
   private val MessagesPlace = ChronicleTables.SegmentTables.indexOf(ChronicleTables.Messages) + 1
   private def between(from: Int, until: Int): List[(String, Parameter)] = List("from" -> Parameter.Whole(from.toLong), "until" -> Parameter.Whole(until.toLong))

@@ -5,7 +5,7 @@ import chronicle.api.*
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import ponygirls.clickhouse.RecordingWire
+import ponygirls.clickhouse.{RecordingWire, SnapshotQuery, SnapshotTable, StatementLimits}
 import scala.collection.mutable
 import scala.concurrent.duration.*
 
@@ -174,9 +174,9 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     }
     val source = List("opening read", "several reads")
     val again = List("opening read")
-    assertEquals(marked(storage.messages("a", id, 0, 100, None, _)), List(source, List("key of ch.rev", "statement: costs"), List("statement: values") ++ again))
-    assertEquals(refusedAt(storage.messages("a", id, 0, 100, None, _)), source ++ List("key of ch.rev", "statement: costs"), "no value of a refused page is fetched")
-    assertEquals(marked(storage.messages("a", id, 0, 100, Some(view(1)), _)), List(source, List("statement: costs"), List("statement: values")))
+    assertEquals(marked(storage.messages("a", id, 0, 100, None, _)), List(source, List("statement: extent of a revision", "statement: costs"), List("statement: values") ++ again))
+    assertEquals(refusedAt(storage.messages("a", id, 0, 100, None, _)), source ++ List("statement: extent of a revision", "statement: costs"), "no value of a refused page is fetched")
+    assertEquals(marked(storage.messages("a", id, 0, 100, Some(view(1)), _)), List(source, List("statement: extent of a revision", "statement: costs"), List("statement: values")))
     assertEquals(marked(storage.readSession("a", id, None, _)), List(source, List("statement: cost of a description"), List("key of ch.rev") ++ again))
     assertEquals(refusedAt(storage.readSession("a", id, None, _)), source ++ List("statement: cost of a description"), "no revision of a refused description is fetched")
     assertEquals(marked(storage.statuses("a", 0, 100, _)), List(source ++ List("statement: costs of jobs"), List("statement: jobs") ++ again))
@@ -328,25 +328,26 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     assertEquals(code(reader.read(11)), ("stale-claim", "indexing claim is no longer current"), "also where the sizes were read before the purge")
   }}
 
-  test("what the reads cost: a description two statements of reads and the last step, a page of messages the costs' statement and the values' beside them, a pinned view one statement less") { ClickHouseFixture { fixture =>
+  test("what the reads cost: a description two statements of reads and the last step, a page of messages the extent's statement, the costs' and the values' after the source's, a pinned view the same statements as the default one") { ClickHouseFixture { fixture =>
     val (storage, wire) = recorded(fixture)
     val of = identity()
     // 300 messages of about 1.1 KiB each: a page of 100 is about 112 KiB of stored messages.
     val all = (0 until 300).map(index => s"m$index" -> (s"message $index " + "lorem ipsum dolor " * 60)).toList
     val id = storage.ingest("a", revision(of, 0, all)).sessionId
     val (source, last) = (List("opening read", "several reads"), List("opening read"))
-    val page = List("statement: costs", "statement: values")
+    val extent = List("statement: extent of a revision")
+    val page = extent ++ List("statement: costs", "statement: values")
     val costs = List[(String, () => Any, List[String])](
       ("session", () => storage.session("a", id), source ++ List("key of ch.rev") ++ last),
       ("readSession, the default view", () => storage.readSession("a", id, None), source ++ List("key of ch.rev") ++ last),
-      ("readSession, a pinned view", () => storage.readSession("a", id, Some(view(1))), source ++ last),
+      ("readSession, a pinned view", () => storage.readSession("a", id, Some(view(1))), source ++ List("key of ch.rev") ++ last),
       ("readSession, the default view, admitted", () => storage.readSession("a", id, None, limited(1000000)), source ++ List("statement: cost of a description", "key of ch.rev") ++ last),
-      ("messages, a page of 100 of the default view", () => storage.messages("a", id, 100, 100, None), source ++ List("key of ch.rev") ++ page ++ last),
+      ("messages, a page of 100 of the default view", () => storage.messages("a", id, 100, 100, None), source ++ page ++ last),
       ("messages, a page of 100 of a pinned view", () => storage.messages("a", id, 200, 100, Some(view(1))), source ++ page),
       ("messages, a page of 100 of a pinned view, admitted", () => storage.messages("a", id, 0, 100, Some(view(1)), limited(1000000)), source ++ page),
-      ("messages, past the last", () => storage.messages("a", id, 300, 100, Some(view(1))), source),
-      ("pageChunks, a view without a generation", () => storage.pageChunks("a", id, 0, 100, Some(view(1))), source),
-      ("locateMessage", () => storage.locateMessage("a", id, view(1), "m299"), source ++ List("statement: locate")),
+      ("messages, past the last", () => storage.messages("a", id, 300, 100, Some(view(1))), source ++ extent),
+      ("pageChunks, a view without a generation", () => storage.pageChunks("a", id, 0, 100, Some(view(1))), source ++ extent),
+      ("locateMessage", () => storage.locateMessage("a", id, view(1), "m299"), source ++ extent ++ List("statement: locate")),
       ("statuses", () => storage.statuses("a", 0, 100), source ++ List("statement: jobs") ++ last),
       ("statuses, admitted", () => storage.statuses("a", 0, 100, limited(1000000)), source ++ List("statement: costs of jobs", "statement: jobs") ++ last))
     costs.foreach { (what, read, expected) =>
@@ -360,6 +361,68 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     assert(bytes > 100 * 1024 && bytes < 128 * 1024, s"a page of $bytes bytes")
   }}
 
+  test("a page of a session answers nothing of its revision's envelope: a revision whose envelope is megabytes is paged, located and asked for its chunks in answers of a few hundred bytes together, whoever asks and under any budget; the envelope travels for a description alone, by its row's key, once the reader may read the source and the description is charged") { ClickHouseFixture { fixture =>
+    val (engine, wire) = fixture.answered()
+    val storage = started(fixture, engine)
+    // Three short messages under an envelope (the request without messages and files) of 3 MiB of title.
+    val megabytes = 3 * 1024 * 1024
+    val original = request(List("one", "two", "three"))
+    val id = storage.ingest("a", original.copy(metadata = original.metadata.copy(title = "t" * megabytes))).sessionId
+    val pinned = Some(view(1))
+    /** How `read` ended, and what the server answered for it: each statement with the bytes of its answer. */
+    def answered(read: => Any): (String, List[(String, Long)]) = {
+      val before = wire.answers.size
+      val outcome = try { read; "answered" } catch { case refused: DomainError => refused.code }
+      outcome -> wire.answers.drop(before)
+    }
+    def shown(what: String, outcome: String, statements: List[(String, Long)]): Unit =
+      println(s"chronicle-clickhouse answered: $what: $outcome; ${statements.map(_._2).sum} bytes in ${statements.size} statements: ${statements.map((name, bytes) => s"$name $bytes").mkString(", ")}")
+    // What a page and a description charge: the session's view, then the page or the description.
+    val (page, description) = (new Charged, new Charged)
+    storage.messages("a", id, 0, 100, None, page.budget); storage.readSession("a", id, None, description.budget)
+    assertEquals((page.taken.size, description.taken.size), (2, 2))
+    def short(charged: Charged): ReadBudget = limited(charged.taken.sum - 1)
+    val (budget, noSession) = ("read-budget", "not-found")
+    val small = List[(String, String, () => Any)](
+      ("messages, the default view, a budget that refuses the page", budget, () => storage.messages("a", id, 0, 100, None, short(page))),
+      ("messages, a pinned view, a budget that refuses the page", budget, () => storage.messages("a", id, 0, 100, pinned, short(page))),
+      ("messages, the default view, a budget of 0", budget, () => storage.messages("a", id, 0, 100, None, limited(0))),
+      ("messages, a pinned view, a budget of 0", budget, () => storage.messages("a", id, 0, 100, pinned, limited(0))),
+      ("messages, the default view, a reader who may not read the source", noSession, () => storage.messages("b", id, 0, 100, None)),
+      ("messages, a pinned view, a reader who may not read the source", noSession, () => storage.messages("b", id, 0, 100, pinned)),
+      ("pageChunks, a pinned view, a budget of 0", budget, () => storage.pageChunks("a", id, 0, 100, pinned, limited(0))),
+      ("pageChunks, a pinned view, a reader who may not read the source", noSession, () => storage.pageChunks("b", id, 0, 100, pinned)),
+      ("locateMessage, a reader who may not read the source", noSession, () => storage.locateMessage("b", id, view(1), "m1")),
+      ("readSession, a pinned view, a reader who may not read the source", noSession, () => storage.readSession("b", id, pinned)),
+      ("readSession, a pinned view, a budget that refuses the description", budget, () => storage.readSession("a", id, pinned, short(description))),
+      ("readSession, a pinned view, a budget of 0", budget, () => storage.readSession("a", id, pinned, limited(0))),
+      ("messages, the default view, the owner's page", "answered", () => storage.messages("a", id, 0, 100, None)),
+      ("messages, a pinned view, the owner's page within its budget", "answered", () => storage.messages("a", id, 0, 100, pinned, limited(page.taken.sum))),
+      ("pageChunks, the default view, the owner's page", "answered", () => storage.pageChunks("a", id, 0, 100, None)),
+      ("locateMessage, the owner's", "answered", () => storage.locateMessage("a", id, view(1), "m1")))
+    val read = small.map { (what, expected, read) =>
+      val (outcome, statements) = answered(read())
+      shown(what, outcome, statements)
+      assertEquals(outcome, expected, what)
+      what -> statements.map(_._2).sum
+    }
+    assertEquals(read.filter(_._2 >= 4096), Nil, "each of these reads is answered in less than 4 KiB")
+    // The envelope travels for a description: one statement, the row by its key, after the statement that says whether
+    // the reader may read the source and, in an admitted read, after the description's cost.
+    val before = List("opening read", "several reads")
+    List[(String, () => Any, List[String])](
+      ("session", () => storage.session("a", id), before), ("readSession, the default view", () => storage.readSession("a", id, None), before),
+      ("readSession, a pinned view", () => storage.readSession("a", id, pinned), before),
+      ("readSession, a pinned view, within its budget", () => storage.readSession("a", id, pinned, limited(description.taken.sum)), before ++ List("statement: cost of a description"))).foreach { (what, read, first) =>
+      val (outcome, statements) = answered(read())
+      shown(what, outcome, statements)
+      assertEquals(outcome, "answered", what)
+      assertEquals(statements.map(_._1).take(first.size + 1), first ++ List("key of ch.rev"), what)
+      assertEquals(statements.filter(_._2 >= 4096).map(_._1), List("key of ch.rev"), what)
+      assert(statements(first.size)._2 > megabytes, s"$what: the row was answered in ${statements(first.size)._2} bytes")
+    }
+  }}
+
   test("a statement of the storage's own in an admitted read is ended after 5 seconds, and the read then fails as DeadlineExceeded; the statements of a read without a budget, and the engine's own statements of any read, have the engine's bound") { ClickHouseFixture { fixture =>
     val (engine, wire) = fixture.recorded()
     val storage = started(fixture, engine)
@@ -369,10 +432,10 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
       val before = wire.requests.size; read
       wire.requests.drop(before).map(request => ClickHouseFixture.named(request) -> BigDecimal(request.query.toMap.apply("max_execution_time")))
     }
-    assertEquals(StorageLimits.production.admittedStatement, 5.seconds)
+    assertEquals(fixture.limits.admittedStatement, 5.seconds)
     val (engines, own) = (BigDecimal(20), BigDecimal(5))
     def admitted: ReadBudget = limited(1000000)
-    assertEquals(bounds(storage.messages("a", id, 0, 100, None, admitted)), List("opening read" -> engines, "several reads" -> engines, "key of ch.rev" -> engines,
+    assertEquals(bounds(storage.messages("a", id, 0, 100, None, admitted)), List("opening read" -> engines, "several reads" -> engines, "statement: extent of a revision" -> own,
       "statement: costs" -> own, "statement: values" -> own, "opening read" -> engines))
     assertEquals(bounds(storage.readSession("a", id, None, admitted)), List("opening read" -> engines, "several reads" -> engines, "statement: cost of a description" -> own,
       "key of ch.rev" -> engines, "opening read" -> engines))
@@ -391,7 +454,7 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     fixture.db.command("CREATE VIEW ch_messages AS SELECT namespace, source, stage, ordinal, message_id, value, fold, toString(toUInt64(kept.cost) + sleepEachRow(0.5)) AS cost, size FROM ch_messages_kept AS kept")
     val (page, slow) = timed(storage.messages("a", id, 0, 100, Some(view(1))))
     assertEquals(page.messages.map(_.text), List("one", "two", "three")); assert(slow >= 1400, s"the unrestricted page took $slow ms")
-    val quick = fixture.storage(engine, config, StorageLimits.production.copy(admittedStatement = 400.millis))
+    val quick = fixture.storage(engine, config, fixture.limits.copy(admittedStatement = 400.millis))
     val charged = new Charged
     val (ended, took) = timed(failure(quick.messages("a", id, 0, 100, Some(view(1)), charged.budget)))
     assertEquals(ended, (Some(StorageFailureClass.DeadlineExceeded), Some("unit-too-long")))
@@ -400,5 +463,36 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     // Under production's bound the same admitted read is answered: its statement ends before 5 seconds.
     assertEquals(storage.messages("a", id, 0, 100, Some(view(1)), admitted), page)
     assertEquals(quick.messages("a", id, 0, 100, Some(view(1))), page, "a read without a budget is not bounded so")
+  }}
+
+  test("the bound of an admitted read's statement is stated within what the engine lets a statement's own bound be, how long its server lets a statement run or its client's wait less a second: limits beyond it are refused where they are stated, and the engine refuses a statement so bounded where a unit runs it") { ClickHouseFixture { fixture =>
+    val (engine, wire) = fixture.recorded()
+    val storage = started(fixture, engine)
+    val id = storage.ingest("a", request(List("one", "two", "three"))).sessionId
+    /** Whether the engine behind `of` takes a statement of the storage's kind with `bound` as its own. */
+    def taken(of: ClickHouseStorage, bound: FiniteDuration): Boolean =
+      try { of.reading(_.select(SnapshotQuery("SELECT count() AS rows FROM revs", List(SnapshotTable("revs", "ch.rev", "")), Nil, Some(bound)))(_.whole("rows"))); true }
+      catch { case _: IllegalArgumentException => false }
+    // The suites' engines, as production's: the server ends a statement after 20 s and the client waits 25 s.
+    assertEquals((StorageLimits.statementBound(StatementLimits(20, 25.seconds)), fixture.limits.statement), (20.seconds, 20.seconds))
+    assertEquals((taken(storage, 20.seconds), taken(storage, 20.seconds + 1.milli)), (true, false))
+    intercept[IllegalArgumentException](fixture.limits.copy(admittedStatement = 20.seconds + 1.milli))
+    List(Duration.Zero, 1500.micros).foreach(bound => intercept[IllegalArgumentException](fixture.limits.copy(admittedStatement = bound)))
+    // At the engine's bound an admitted read is answered, its statements sent with that bound.
+    val longest = fixture.storage(engine, config, fixture.limits.copy(admittedStatement = 20.seconds))
+    val before = wire.requests.size
+    assertEquals(longest.messages("a", id, 0, 100, None, limited(1000000)).messages.map(_.text), List("one", "two", "three"))
+    val own = wire.requests.drop(before).filter(request => ClickHouseFixture.named(request).startsWith("statement: "))
+    assertEquals((own.size, own.map(request => BigDecimal(request.query.toMap.apply("max_execution_time"))).distinct), (3, List(BigDecimal(20))), "the extent, the costs and the values")
+    // An engine whose client waits half a second longer than its server lets a statement run: 19.5 s. Its limits say
+    // so, and the engine takes a statement at that bound and none a millisecond beyond it.
+    val (close, limits) = fixture.configured(_.copy(statements = StatementLimits(20, 20500.millis)))
+    assertEquals((limits.statement, limits.admittedStatement), (19500.millis, 5.seconds))
+    val closer = fixture.storage(close, config, limits)
+    assertEquals((taken(closer, 19500.millis), taken(closer, 19501.millis)), (true, false))
+    intercept[IllegalArgumentException](limits.copy(admittedStatement = 19501.millis))
+    // An engine that lets no statement run as long as an admitted read's has no limits: its wiring is refused.
+    val short = intercept[IllegalArgumentException](fixture.configured(_.copy(statements = StatementLimits(4, 25.seconds))))
+    assert(short.getMessage.contains("5000 ms") && short.getMessage.contains("4000 ms"), short.getMessage)
   }}
 }
