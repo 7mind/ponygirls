@@ -952,3 +952,72 @@ every class but the two that only a second store raises, which are asserted to b
 `UnitTooLarge`. `AnnotationContinuationContract`, "SWITCH S7": its list of paid-write failures, one for each class,
 leaves out the class that the worker makes again (`Worker.repeatedClasses`); `UnitTooLarge` joined the list with the
 outcome `failed`. No case was skipped or loosened, and no timeout changed.
+
+**Mutations** (`mutations/summary.txt` and `summary-m11-m12.txt`, each mutation with its diff and its log): 16
+changes of the product, each applied alone and reverted, with the four suites run on one owned cluster. The five the
+slice was asked for: a refused unit of a claimed job charged as an attempt; the repeat unbounded (in `StoreUnits`,
+and in a record's tries); `conflict-with-writer` handled as `Unavailable` at one stage (the publication; the write of
+accepted work; a hold's record, which then waits the failure back-off); `unit-too-large` made again; a route that
+answers a refused unit with a final error (413, and 500 as any failure). Nine more: a route that does not make the
+unit again; a claim and a start that are not made again; a route that answers a unit too large as an unavailable
+store; a unit refused beyond the bound charged instead of held; a maintenance pass that goes on after a failed step;
+`unit-too-long` taken for a fault. Each failed at least one case on every leg it concerns (the worker's, the start's
+and the pass's on both stores, the routes' on both legs), and none failed to compile. Nineteen of the 21 contract
+cases fail under at least one; the two others state what an idle claim leaves and the production bound.
+
+**Statement trace of Chronicle's PostgreSQL suites** (`trace/comparison.txt`; the method of 9.5 on the complete
+runner: 226 suites in 16 groups, about 4.15 million statements and 620,000 units a run; three runs of the base
+`4ca41490`, two of the slice and one of the slice with the base's cases, each without the slice's new suites so that
+both trees run the same suites in the same groups).
+
+- **By statement text.** The base's runs sent 3,836 distinct statement texts. Every run of the slice sent 3,836:
+  none that no run of the base sent, and every one that every run of the base sent.
+- **By number of executions.** 3,710 of them are executed the same number of times in all three runs of the base.
+  The slice's product code under the base's cases executes 3,705 of those the same number of times; the five others
+  are polls and probes of racing cases, off by one to three. Under the slice's own cases 53 and 56 differ: the
+  statements of two more failed writes in each of the two PostgreSQL suites of `AnnotationContinuationContract`,
+  whose case "SWITCH S7" goes through one class more (`UnitTooLarge`). That is the one difference that is the
+  slice's: a case's, not a statement's of the product.
+- **By unit shape** (about 6,500 in all groups). Two runs of the base differ in 14 to 67 shapes and in the counts of
+  85 to 97 (rows visited in the order of random ids inside one transaction; statements of the archive's search whose
+  combination follows the time of day; racing cases and the fixtures' polls). The slice differs from the base by as
+  much and by the same kinds, and every unit shape of a slice's run that no run of the base has is made of statements
+  the base sent.
+
+The order of statements across sessions was not compared. Nothing was built for C6 and C7 on PostgreSQL, and the
+trace shows it: no statement text is new and none is gone.
+
+### 10.5 Found, and what is open
+
+- **`unit-too-long` over REST is `500`.** It is the class of PostgreSQL's statement timeout, which Chronicle answers
+  `500 unavailable` "request failed" on its REST routes and `503` on the account plane. Haystack answers its time
+  bound `503`. Options for the owner: (a) as it is; (b) `DeadlineExceeded` joins the classes answered `503` with
+  `Retry-After`, which changes what a PostgreSQL statement timeout is answered today.
+- **The account plane and `Auth` are not touched.** `handleAccount` answers a unit refused for another writer `503
+  unavailable` (without `Retry-After` on the five declared routes and the profile switch) and a unit too large `503`
+  as well, which a client takes for transient; neither is made again inside the request. The units of `Auth` (a
+  sign-in, a session's refresh and logout, tokens) are made again nowhere. Both belong to the slices that move the
+  credential code behind ports (F5, S2-PC2).
+- **No case holds the job route's mutation, the socket's mutation and the socket's `too-large`.** Their units are
+  `Auth`'s, over `Database`: there is no store under them that a case could make fail. The repeat there is the same
+  combinator, read in the code; a case becomes possible with `OwnerMutations` (F5).
+- **The message of the `503` for a refusal is "database unavailable"**, the existing reply's. A message of its own
+  would be a body the contract does not have: the owner's to decide. `chronicle/CONTRACT.md` is not changed: no store
+  that raises the classes can be selected yet; the slice that selects one (A7) adds the two replies to "Database
+  unavailable".
+- **A publication made again replays its windows from the checkpoints** before it reaches the part that was refused
+  (the port's operation is the whole publication). The adapter may make the refused unit again inside the
+  publication instead, which the port allows.
+- **Units that grow**, to be measured against the engine's bounds by the adapter slices (the design's section 9): a
+  start's first phase and `reseedClaimOrder` (the unfinished jobs and the users), a claim that ends many jobs on its
+  way, a publication's switch with a rebuild's retirements. The ports now say that a store with a bound refuses them
+  beyond it.
+- **PostgreSQL's serialisation failure and deadlock** (40001, 40P01) are `Fault`, as before: a unit that failed so is
+  charged and not made again. Under read committed with the locks the adapters take neither is expected; not changed.
+- **C2 as the design words it** ("what an attempt that lost its job still writes is never part of a generation")
+  is false of PostgreSQL; the port states it for a store that records a part only under a current claim.
+- **C9's contract case** (`PublicationTest`, the resume hint of the last phase) is not changed: both stores of today
+  have the phase. The adapter slice A3 gives the adapter object the property and defines the case for the stores that
+  have it.
+- **The in-memory archive** raises no class by itself and runs every unit under one monitor: no case on it shows a
+  claim that waits for the unit in front of it, or one that another process's commit refused. A ClickHouse leg can.
