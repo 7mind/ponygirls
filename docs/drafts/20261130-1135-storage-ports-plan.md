@@ -15,22 +15,24 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-02 12:35 UTC, host clock)
+## State and how to resume (2026-12-02 13:27 UTC, host clock)
 
-- **Update 2026-12-02 12:35 UTC (read this first; the bullets below are older).** `main` is `b9c93f0f`:
-  the fourth landing (`455be7d1`) plus commits of other sessions. **Nothing of this work has landed since
-  06:02 UTC**: the fifth attempt passed every step on `25bbf6e7` and could not fast-forward because `main`
-  had moved during its run. The integration branch `agent/storage-ports-2` (head `e5a999ef` before this
-  document's commit, `main` merged in) holds, reviewed and merged and not on `main`: C1 with C1-2, X2c, B2
-  with B2-merge, R1, A0, S2-PC1, L1 with L1-2, H7-2, and the README notice of the provider's isolation
-  defect. **The sixth landing attempt runs since 12:52 UTC** (noted 12:58 UTC) on `e907de14` (`main` at
-  `851a2bb0` merged in): `land-storage-ports-2.sh`, a background task of the session; worktree
-  `.worktrees/wt-ponygirls-landing-e907de146`; output `.local/storage-ports/landing-e907de14-1/`; its
-  last line is `LANDED: …` or `NOT LANDED: …` (check `git rev-parse main`). No pre-build was needed: a
-  dry run showed every VM and browser check of that tree already built. If it ends "NOT LANDED: main
-  moved": merge `main` into the integration branch, make a clean detached worktree of the new head, and
-  run the script again at once (the Nix checks are reused where their inputs did not change). If it
-  fails in a check: diagnose, do not re-run.
+- **Update 2026-12-02 13:27 UTC (read this first; the bullets below are older).** **`main` is
+  `e907de14`, the fifth landing of this work (13:18 UTC; Log)**: it carries C1 with C1-2, X2c, B2 with
+  B2-merge, R1, A0, S2-PC1, L1 with L1-2, H7-2 and the README notice of the provider's isolation defect.
+  The integration branch `agent/storage-ports-2` is ahead of `main` by this document's commits only.
+  `origin/main` is `22d91714` (pushed by somebody else; this session never pushes). **How a landing is
+  made while other sessions land on `main` every hour or so:** check by a dry run whether the VM and
+  browser checks of the head still need building (`nix build --dry-run --no-link
+  .#checks.x86_64-linux.<check>`; if so, pre-build them with `build-checks.sh` at a load below 32); merge
+  `main` if it moved; make a clean detached worktree of the head; run
+  `LOAD_WAIT_SECONDS=14400 .local/storage-ports/land-storage-ports-2.sh WORKTREE HEAD OUTDIR`; if it ends
+  "NOT LANDED: main moved", merge `main` and run it again at once (the Nix checks are reused where their
+  inputs did not change); a failing check is diagnosed, never re-run. **Approved since, with a follow-up
+  running before its merge:** G4-2 (Q299; its follow-up G4-2b is task run
+  `98dcd1c3-53b7-4df7-b7aa-00782dbfcce2` of the same agent, which replaces the task run listed for G4-2
+  below). A1 and S2-ML have delivered and are in review. Last `wait_agent` cursor 66616 (the number in
+  the next sentence is older).
   **Running, with agent and task-run ids** (worktrees `.worktrees/wt-ponygirls-<slug>`, evidence
   `.local/storage-ports/evidence/<slug>/`; last `wait_agent` cursor 65579):
   - X1a-E-2, slug `engine-collection` (**collection and X6 brought into one tree**, with the advisories of
@@ -2635,6 +2637,42 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   `.local/storage-ports/landing-e907de14-1/`). Left to build there by a dry run: the JVM suites whose inputs
   L1, S2-PC1 and H7-2 changed (`chronicle-backend-full`, `haystack-jvm`, `haystack-clickhouse-jvm`,
   `chronicle-clickhouse-jvm`, `clickhouse-runtime-jvm` and their like).
+- 2026-12-02 13:15 UTC: **G4-2 approved, not merged** (Q299; tip `1d8b01a6`; one round). A: failing first on three
+  stores for both moments (the switch published when the unit calls the store for its write; when that call
+  returned); the second judgement is `DeclarativeAccountService.judgedAgain`, after `store.issue` or
+  `store.revoke` returned and before the unit ends, of the published configuration in memory (PostgreSQL: the
+  owner's advisory lock held, the refusal rolls back; memory: rows restored; ClickHouse: the unit ends without a
+  block); the remainder is pinned (a switch published once the transaction committed gives 401 with the row
+  kept); PostgreSQL: 58 of 62 operations identical, the four refused at the second judgement send 17 → 13 and
+  18 → 14 statements. B: the share is keyed by the session owner's id (an administrator's operation on another
+  account takes the administrator's share), entered before the process's bound, released per derivation on
+  every path; an entry exists only while the account has a request in the gate; no statement changes. Changed
+  cases, arrangement only: three gate cases (one session's several requests → several accounts), the admin
+  proofs let go one after another, `signedIn(account)(work)`. **G4-2b started** for its review's four
+  advisories before the merge (same agent `3ff35816-…`, task run `98dcd1c3-53b7-4df7-b7aa-00782dbfcce2`): a
+  case for two sessions of one account; the contract's waits raced against the awaited request, so that a
+  regression fails an assertion instead of hanging the suite; a README sentence (nine accounts together can
+  still fill the bound); the six commands on the merged tree. **Possibly a defect of its own, to be put to the
+  owner if it recurs:** Manure's `CheckConfigSuite` failed once in the author's run (a two-second wait for a
+  child JVM under load) and passed on a second run.
+- 2026-12-02 13:18 UTC: **the fifth landing of this work: `main` `851a2bb0` → `e907de14`** (fast-forward by
+  `land-storage-ports-2.sh`, the sixth attempt; recorded at 13:21 UTC). On a clean detached worktree of
+  `e907de14`: `scripts/verify all` exit 0 in 17 minutes (12:53 to 13:10 UTC, load 51 to 109), 70 member
+  checks, 11 built and 59 reused (the VM and browser checks among the reused: built before on the same exact
+  inputs); the restart acceptance POOL 8 of 8 PASS in 483 s; the indexing recovery exit 0. Built suites:
+  `chronicle-backend-full` 231 suites / 2,354 cases; `chronicle-clickhouse-jvm` 4 / 21; `haystack-jvm` 71 /
+  1,093; `haystack-clickhouse-jvm` 26 / 348; `haystack-both-stores-jvm` 2 / 11;
+  `haystack-clickhouse-provisioned-jvm` 5 cases; `clickhouse-runtime-jvm` 14 / 279;
+  `service-auth-clickhouse-jvm` 13 / 220; `retrieval-clickhouse-jvm` 15 / 103; `blabber-contract-native` 140
+  cases; no failure, error or skip. Logs: `.local/storage-ports/landing-e907de14-1/`. **Now on `main`,
+  beyond the fourth landing:** C1 with C1-2 (Chronicle's credential store characterised, the shared tables at a
+  start, the check script), X2c (bounds for a row and a key), B2 with B2-merge (step 1 complete for Blabber),
+  R1 (`purgeAll` and a query's id prefixes), A0 (Chronicle's storage skeleton on the engine, with the check
+  `chronicle-clickhouse-jvm`), S2-PC1 (Chronicle's ports for a second store), L1 with L1-2 (the account
+  library's rows and rules), H7-2 (the second sampling correction), and the README notice that the managed
+  ClickHouse provider does not isolate the services of one server. The integration branch is one commit ahead
+  (this document). `origin/main` is `22d91714` (somebody pushed; not this session): `main` is 133 commits
+  ahead of it.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
