@@ -2,7 +2,8 @@
 
 Main class `haystack.Main`; independent assembly `haystack/server/target/haystack-server.jar`.
 `haystack-server serve CONFIG.json`, `migrate CONFIG.json`, `check-config CONFIG.json`, and `migrate-store CONFIG.json`,
-which carries a PostgreSQL store into ClickHouse ("Migrating a PostgreSQL store to ClickHouse" below).
+which carries a PostgreSQL store into ClickHouse, with `revert-store CONFIG.json [--target-unreachable]`, which goes
+back from it ("Migrating a PostgreSQL store to ClickHouse" below).
 The native binary has the same CLI; there is no Node fallback. It is built for the packaging's CPU target, by default
 for a CPU with x86-64 level 3 and the SHA extensions (as examples from general knowledge, not a check: AMD Zen and later and Intel Ice Lake and later generally have
 them, but low-power and older server lines of the same years can lack AVX2 or SHA; `/proc/cpuinfo` decides); on a CPU
@@ -1112,7 +1113,11 @@ Twenty-four mutations of the export, the import and the migration each failed ca
 the logs: `.local/storage-ports/evidence/haystack-migrate-store/mutations/`), and five more since (the layout's row
 not read by a start, and read by every page; an import that retains the identities of its recorded writes alone,
 on ClickHouse and in memory, which no case failed before; a target written during the read-back told as the export
-tells it: `.local/storage-ports/evidence/haystack-migrate-store-merge/mutations/`).
+tells it: `.local/storage-ports/evidence/haystack-migrate-store-merge/mutations/`). Five of the retirement and of
+going back each failed a case too (the target completed before the source is retired; the source retired before
+the verification; a run that goes on from a source retired for another store; the source taken back before the
+target is left; going back without a target that was not reached, unasked:
+`.local/storage-ports/evidence/haystack-retire-source/mutations/`).
 
 ### Tests
 

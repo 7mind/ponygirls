@@ -38,7 +38,7 @@ final case class StoreMigrationRefused(refusal: StoreMigrationRefusal) extends R
   * the source through [[StoreExport]] and its `items`, fills the target through [[StoreImport]] and reads it back
   * through [[StoreExport]] and its `items`. It names no backend.
   *
-  * '''One run''', every step of which only reads the source:
+  * '''One run''', every step of which but the fifth only reads the source:
   *  1. `source`. One export of the source is opened and stays open until the last piece is copied. All of it is read
   *     once and counted and digested by kind ([[StoreDigest]]): that is the ''content'' the run carries, and with the
   *     store's own name what the target is told its records come from.
