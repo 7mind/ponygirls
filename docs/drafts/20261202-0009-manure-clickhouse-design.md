@@ -78,7 +78,8 @@ engine's statements over HTTP, as its own design's experiments do.
    from the payload root every artifact uploaded since, because the cleaner removes every tree its store does not
    name `[R manure/backend/src/main/scala/manure/Payloads.scala:147-150]`. The tool therefore retires the source,
    by a row of the migration ledger, which every build refuses before it recovers anything, earlier builds
-   included (question Q-M4).
+   included (question Q-M4). A switch of `storage` made by hand, without the tool, is refused where it would bind the
+   root to a second store (7.1).
 7. Two bounds of the engine that PostgreSQL does not have shape the rest (2.5, 2.6): a unit ends within 60 s and
    changes at most about a million row versions. Three of Manure's units ask the store once for each file of a
    manifest or read every artifact whole (a repair, `status`, the cleaner); the sweeper opens a unit for every
@@ -212,7 +213,7 @@ root commands and "which failures are the store's own" (`JdbcFailure`) `[R plugi
   advisory lock; and it is left before `COMMIT`
   `[R shared/service-runtime/src/main/scala/ponygirls/runtime/JdbcDatabase.scala:17-18]`
   `[R shared/service-runtime/src/main/scala/ponygirls/runtime/JdbcTransactionEngine.scala:113-117]`. A unit that waits
-  for another unit of its process therefore waits at the monitor, holding a connection and having sent no statement;
+  for another unit of its process therefore waits at the monitor, holding a connection, before its first statement;
   the advisory lock is waited for only while the unit before commits, and between processes. (`Metadata`'s Scaladoc
   gives the order as root lease, then process exclusion `[R Metadata.scala:10-12]`; the code takes the gate first.)
 
