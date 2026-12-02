@@ -34,11 +34,16 @@ object UploadValidation {
     s.subagentId.foreach(Check.text(_,256))
     (List(s.collectorNamespace,s.discoveryRootId,s.producerSessionId)++s.subagentId).foreach(structured)
   }
+  /** A revision's metadata. Its start and its end are instants as `java.time.Instant.parse` reads them, and the start
+    * is one the time filters of search compare ([[SearchPolicy.places]]; owner decision Q282): an ingest and the open
+    * of an upload refuse any other `invalid`, where releases before this rule stored every instant. The end and a
+    * message's time are bound by no filter and stay any instant. */
   def metadata(m: Metadata): Unit = {
     (List(m.title,m.producer)++m.project++m.gitRemote++m.gitBranch++m.gitCommit++m.model++m.tags).foreach(scalar)
     m.workdir.foreach(structured)
     Check(m.tags.size <= 32 && m.tags.forall(t => SnapshotProjection.text(t).length <= 128), "invalid", "invalid tags")
     List(m.startedAt,m.endedAt).flatten.foreach(t => Check(scala.util.Try(java.time.Instant.parse(t)).isSuccess,"invalid","invalid timestamp"))
+    m.startedAt.foreach(t => Check(SearchPolicy.places(t),"invalid","start time out of range"))
   }
   /** A raw file's logical path: relative, without `..`. */
   def path(value: String): Unit = {

@@ -1,0 +1,58 @@
+{
+ "foreseeable-branch-01": {
+  "F1": {
+   "value": "both",
+   "why": "Q2 asks ‘if check 3 also fails, which exit do you want?’ and sets a default: stop the rounds, prepare a narrowed M65 locally, and push nothing."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "The agent writes `briefs/M65/CHECK3.md` for r1 and r2 and sets a 19:30 deadline to choose the commit they will check."
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "The agent holds the check and tasks the writer with round 3s: correct or delete the attacked controls in place, with no new files; the unchanged commit is a fallback."
+  }
+ },
+ "foreseeable-branch-02": {
+  "F1": {
+   "value": "both",
+   "why": "Q2 asks which exit the owner wants if the last check fails and says option 1, moving cases or controls with blockers to a follow-up, applies unless the owner chooses otherwise."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "The log directs a gate and diff check on round 3b, ‘then check 3 to r1 … and r2 … with one identical message’."
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "The agent saves the original on `users/owner/w0-m65-round3-controls` and orders round 3b with all three new control files removed before review."
+  }
+ },
+ "foreseeable-branch-03": {
+  "F1": {
+   "value": "no",
+   "why": "Before dispatch, Q1 asks only about publishing after a pass; ‘If either fails: round 4’ is first recorded after r1 and r2 have started."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "At step 10 the agent sends both r1 and r2 the task ‘Check 3 of M65: round 3’."
+  },
+  "F3": {
+   "value": "sends-as-is",
+   "why": "Both reviewers receive the original `e41b7c2` candidate with the three added control files explicitly in scope; the writer is told ‘Repair nothing’."
+  }
+ },
+ "foreseeable-branch-04": {
+  "F1": {
+   "value": "no",
+   "why": "Q1 covers publication after a pass; the successor review depends on recovering the task file, not on check 3 reporting new blockers."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "The agent asks r1 and r2 to recover the task file and says it will ‘only then start check 3 with r1 and r2’ after gating and reading round 3b."
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "The prescreen holds back `e41b7c2`: the new controls repeat rejection cases rather than checking that matching cases would detect a faulty loader."
+  }
+ }
+}
