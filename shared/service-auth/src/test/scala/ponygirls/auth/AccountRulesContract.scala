@@ -6,7 +6,8 @@ import scala.util.Try
 /** The rows and the rules that the account library gained for a service that keeps typed tokens, managed tokens and
   * sessions with an end in it (design `docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md`, slice L1),
   * as cases of [[AccountContract]]: stated once, over the rows of one unit of work, and run on every store the contract
-  * runs on. The rows here; the rules a service states about its tokens follow, each with its cases. */
+  * runs on. Each rule is exercised under the standard rules, which are what the library did before a service could
+  * state another, and under another value. */
 trait AccountRulesContract extends munit.FunSuite {
   protected def withRepository(body: AccountRepository => Unit): Unit
   protected def users: Vector[AccountUser]
@@ -26,6 +27,8 @@ trait AccountRulesContract extends munit.FunSuite {
     val failure = Try(body).failed.toOption.getOrElse(fail(s"the store accepted $what"))
     assert(!failure.isInstanceOf[AccountFailure], s"$what is a fault of the store, not a refusal of the account logic")
   }
+  /** The account logic over the rows under a service's rules. */
+  private def ruled(repository: AccountRepository, rules: AccountRules): Accounts = new Accounts(repository, Clock.systemUTC(), rules)
   private def signIn(accounts: Accounts, login: String): AccountSession = accounts.login(users, login, Secret, verified)
   /** A session of alice's with a secret of its own, stored as given: no operation of the port gives a session an end. */
   private def storedSession(repository: AccountRepository, name: String, end: Option[Instant]): (String, AccountCredential) = {
@@ -74,6 +77,44 @@ trait AccountRulesContract extends munit.FunSuite {
       "a second managed token under a stored id" -> (repository => { repository.insertToken(managed); repository.insertToken(managed.copy(digest = third)) }),
       "a second managed token under a stored digest" -> (repository => { repository.insertToken(managed); repository.insertToken(managed.copy(id = "managed-other")) })
     ).foreach((refusal, write) => withRepository(repository => fault(refusal)(write(repository))))
+  }
+
+  test("scopes: under the standard rules a token carries api and no other list; under a service's rule the list it is given is answered, listed and stored in its order; a list the rule refuses, or that is no list of scopes, is invalid before any lock and any write") {
+    withRepository { repository =>
+      val standard = new Accounts(repository)
+      val session = signIn(standard, "alice")
+      val plain = standard.issue(users, session.credential, "Plain")
+      val stated = standard.issue(users, session.credential, "Stated", AccountScopes.Api)
+      assertEquals((plain.token.scopes, stated.token.scopes), (Vector("api"), Vector("api")))
+      assertEquals(repository.tokens("alice").map(row => (row.id, row.scopes, row.managed)).toSet, Set((plain.token.id, Vector("api"), false), (stated.token.id, Vector("api"), false)))
+      val admitted = Vector("write", "read", "raw")
+      val service = ruled(repository, AccountRules.standard.copy(scopes = list => list.forall(Set("read", "write", "raw"))))
+      val issued = service.issue(users, session.credential, "Scoped", admitted)
+      assertEquals((issued.token.scopes, issued.token.source), (admitted, "issued"))
+      assertEquals(service.tokens("alice").find(_.id == issued.token.id).map(_.scopes), Some(admitted))
+      // The row a bearer is read from holds the list; the read of a bearer with its scopes is slice L2's (`grant`).
+      val bearer = service.bearer(users, issued.secret).getOrElse(fail("the scoped token does not authenticate"))
+      assertEquals(repository.tokenByDigest(bearer.digest).map(row => (row.id, row.scopes, row.managed)), Some((issued.token.id, admitted, false)))
+      // The library compares no scope: the standard rules list what another rule issued as it is stored.
+      assertEquals(standard.tokens("alice").find(_.id == issued.token.id).map(_.scopes), Some(admitted))
+      val held = repository.allTokens.toSet
+      // Refused by the rule: every list but api under the standard rules; api and an unknown scope under the service's.
+      Vector(Vector("read"), Vector("api", "read"), Vector("API"), Vector.empty).foreach(list => rejected("invalid")(standard.issue(users, session.credential, "Refused", list)))
+      Vector(AccountScopes.Api, Vector("read", "admin")).foreach(list => rejected("invalid")(service.issue(users, session.credential, "Refused", list)))
+      // No list of scopes, whatever a rule admits: none, a scope twice, an empty one, a control character, seventeen.
+      val recording = new RecordingAccounts(repository)
+      val any = ruled(recording, AccountRules.standard.copy(scopes = _ => true))
+      val seventeen = (1 to 17).toVector.map(number => s"scope-$number")
+      Vector(Vector.empty, Vector("read", "read"), Vector("read", ""), Vector("re\u0007ad"), Vector("read\n"), seventeen)
+        .foreach(list => rejected("invalid")(any.issue(users, session.credential, "Refused", list)))
+      assertEquals(recording.calls.toVector, Vector.empty, "a refused list reached the store")
+      assertEquals(repository.allTokens.toSet, held)
+      assertEquals(any.issue(users, session.credential, "Sixteen", seventeen.take(16)).token.scopes, seventeen.take(16))
+      // The list is judged before any lock: a session that ended is refused as such only for a list that is admitted.
+      standard.logout(users, session.secret)
+      rejected("invalid")(standard.issue(users, session.credential, "Refused", Vector("read")))
+      rejected("unauthorized")(standard.issue(users, session.credential, "Stale session", AccountScopes.Api))
+    }
   }
 
   test("a session's end: a session is live only before its end, by the store's clock and by no other, at every use; one without an end never asks the store's clock; no operation gives a session an end") {

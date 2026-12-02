@@ -1,7 +1,7 @@
 package ponygirls.auth.clickhouse
 
 import java.time.Clock
-import ponygirls.auth.{AccountExport, AccountFailure, AccountReads, AccountRecord, AccountStore, IdentityHistory, IndexingPreference, IndexingService,
+import ponygirls.auth.{AccountExport, AccountFailure, AccountReads, AccountRecord, AccountRules, AccountStore, IdentityHistory, IndexingPreference, IndexingService,
   RepositoryAccountReads, RepositoryAccountStore}
 import ponygirls.clickhouse.{ReadView, WriteView}
 
@@ -22,6 +22,9 @@ import ponygirls.clickhouse.{ReadView, WriteView}
   * of a second factor) is judged by the clock the imperative core is given with `AccountStore.imperative`, the
   * service's own, on this store as on the others; `clock` here stamps the creation time of an issued token
   * (`SharedAccountStorage` takes the system's).
+  *
+  * '''Rules.''' `writing` and `reading` without rules run under the standard ones (`AccountRules.standard`); a
+  * service that states others gives the same rules to both, and to every unit of its store.
   */
 object ClickHouseAccounts {
   /** The layout of the account kinds that this code reads and writes. Layout 2: the body of a session has its end, the
@@ -41,24 +44,29 @@ object ClickHouseAccounts {
     case Some(_) => throw AccountFailure("config")
   }
 
-  private[clickhouse] def store(rows: UnitRows, clock: Clock, history: IdentityHistory => IdentityHistory): RepositoryAccountStore =
-    new RepositoryAccountStore(new AccountRows(rows), new ImperativeRows(rows), (service, policy) => new PreferenceRows(rows, service, policy), clock, history)
+  private[clickhouse] def store(rows: UnitRows, clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules): RepositoryAccountStore =
+    new RepositoryAccountStore(new AccountRows(rows), new ImperativeRows(rows), (service, policy) => new PreferenceRows(rows, service, policy), clock, history, rules)
 
   /** `work` over the account storage of a unit that may write, which the caller runs: every call of the store reads
     * and writes through `view`. `history` adds the service's own retained identities to the fingerprint rows, read in
     * the same unit. When `work` has returned, a refusal of the store that `work` did not pass on is raised here, so
     * that the caller's unit does not commit: call it inside the unit's work and let its failure end the unit. */
-  def writing[A](view: WriteView, clock: Clock, history: IdentityHistory => IdentityHistory)(work: AccountStore => A): A = {
+  def writing[A](view: WriteView, clock: Clock, history: IdentityHistory => IdentityHistory)(work: AccountStore => A): A =
+    writing(view, clock, history, AccountRules.standard)(work)
+  /** `writing` under the rules a service states about its tokens (`AccountRules`). */
+  def writing[A](view: WriteView, clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules)(work: AccountStore => A): A = {
     val rows = new UnitRows(view, Some(view))
-    val result = work(store(rows, clock, history))
+    val result = work(store(rows, clock, history, rules))
     rows.verify()
     result
   }
   /** `work` over the reads of the account storage in a unit the caller runs, which may be one that only reads: every
     * call answers from the unit's one state. A failure of the store that `work` did not pass on is raised here. */
-  def reading[A](view: ReadView, clock: Clock)(work: AccountReads => A): A = {
+  def reading[A](view: ReadView, clock: Clock)(work: AccountReads => A): A = reading(view, clock, AccountRules.standard)(work)
+  /** `reading` under the rules a service states about its tokens (`AccountRules`). */
+  def reading[A](view: ReadView, clock: Clock, rules: AccountRules)(work: AccountReads => A): A = {
     val rows = new UnitRows(view, None)
-    val result = work(new RepositoryAccountReads(new AccountRows(rows), new ImperativeRows(rows), clock))
+    val result = work(new RepositoryAccountReads(new AccountRows(rows), new ImperativeRows(rows), clock, rules))
     rows.verify()
     result
   }

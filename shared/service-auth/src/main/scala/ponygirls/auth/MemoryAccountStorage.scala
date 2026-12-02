@@ -11,7 +11,9 @@ import java.time.Clock
   * wiring never names it.
   *
   * `history` adds the service's own retained identities to the fingerprint rows, as `SharedAccountStorage`'s does; what
-  * it reads must not wait for a transaction of this storage.
+  * it reads must not wait for a transaction of this storage. `rules` are the service's choices about its tokens
+  * ([[AccountRules]]); without them the standard ones. `clock` is also the rows' clock, by which the end of a session
+  * is judged: PostgreSQL judges it by the database's clock, this storage by the one it is given.
   *
   * Where it cannot equal PostgreSQL:
   *  - Concurrency. Transactions run one at a time, so none waits for a lock that another holds: what PostgreSQL
@@ -30,15 +32,16 @@ import java.time.Clock
   *    one transaction of this storage with `AccountStore.installDeclared` (`DeclaredInstallation.Own`).
   *  - Order, text and time, as the rows' own Scaladoc lists them: ids compared by code unit, strings and instants kept
   *    as given. */
-final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => IdentityHistory) extends AccountStorage {
+final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules) extends AccountStorage {
+  def this(clock: Clock, history: IdentityHistory => IdentityHistory) = this(clock, history, AccountRules.standard)
   def this(clock: Clock) = this(clock, fingerprints => fingerprints)
   private val rows = new MemoryAccounts(clock)
   private val imperativeUsers = new MemoryImperativeUsers
   private val preferences = new MemoryIndexingPreferences
   private var open = false
   /** The view of a unit that only reads: the object itself has no call that writes. */
-  private val reads = new RepositoryAccountReads(rows, imperativeUsers, clock)
-  private val store = new RepositoryAccountStore(rows, imperativeUsers, preferences.store, clock, history)
+  private val reads = new RepositoryAccountReads(rows, imperativeUsers, clock, rules)
+  private val store = new RepositoryAccountStore(rows, imperativeUsers, preferences.store, clock, history, rules)
 
   /** Nothing follows the commit of an in-memory transaction. */
   def afterCommit(failure: Throwable): Boolean = false
