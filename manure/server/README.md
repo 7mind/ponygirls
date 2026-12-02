@@ -77,11 +77,14 @@ or actual static native process. The probe exits **0** only after every scenario
 passes; there is no old `REFUSED`/exit-2 gate. It exposes no server routes and uses
 synthetic temporary storage (plus read-only `/dev/null` type rejection).
 
-The 26 active, specified/regression-origin scenarios cover literal Unicode and
+The 37 active, specified/regression-origin scenarios cover literal Unicode and
 malformed-input policy, IO/EOF/ranges/size/truncate, fsync/mkdir/rename, safe existing read/write
 and readonly handles, symlink roots/ancestors/parents/leaves, root replacement,
 pinned file lifetime, no release on failed root close, raw invalid-UTF8 cleanup and
-root rejection, exact/exceeded cleanup bounds and a 1500-level tree, close idempotence, sanitized errors,
+root rejection, exact/exceeded cleanup bounds and a 1500-level tree, the orphan pass's kept names
+(a name is kept for exactly its bytes: prefixes, extensions and last-byte neighbours, invalid-UTF8 entries
+beside the kept names a decoder would make of them, names with one hash code, kept names given twice or
+that no entry has, and none) and its entry bound, close idempotence, sanitized errors,
 actual FIFO/device rejection, cross-process contention and forced-death release,
 and two-direction Python-stdlib claim interoperability through inode rename.
 Special-file tests execute in killable children with 15-second deadlines; readiness
