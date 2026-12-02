@@ -234,7 +234,10 @@ scope is not a member of the filter), and a call without the new arguments is an
   listed as `required` in their schemas): of the sessions the id names, the only one; of several, the only one whose
   source has no `subagentId`; otherwise `conflict`, "producer session id names N sessions; read one by sessionId: …"
   with at most five ids, all readable by the caller; none: `not-found`, "session not found", the answer of an unknown
-  `sessionId`. The lookup is a read of its own before the session's read, which authorizes again.
+  `sessionId`. The lookup is a read of its own before the session's read, which authorizes again. The result of a read
+  named by the producer's id carries Chronicle's id of the session that was read as `_meta.sessionId` (both response
+  formats; a read by `sessionId` has no `_meta`, as before): its text is rendered of that session, and the MCP
+  tester's projection for its model takes the id from there.
 - **WebSocket.** `data SearchScope { sessionIds: lst[uid] producerSessionIds: lst[str] }` and the operations
   `ScopedSearch { query: SearchQuery scope: SearchScope }` → `Result.Search` and `ScopedFacets { filter: SearchFilter
   scope: SearchScope }` → `Result.Facets`, Read scope, authorized as `Search` and `Facets`. A scoped operation names
