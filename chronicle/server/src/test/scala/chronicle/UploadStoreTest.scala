@@ -283,6 +283,28 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(s.archive.session("a",receipt.sessionId).revision,1)
   }}
 
+  test("an open refuses a declared start that the time rule of search does not place as `invalid` and starts no attempt; a start at the ends of the rule's domain opens, and its revision keeps it as it is written") { store { s =>
+    val uploads=s.uploads(s.config,UploadPolicy.production)
+    def declared(text: String): UploadOpen = { val open=declaration(source(),0,head,None); open.copy(metadata=open.metadata.copy(startedAt=Some(text))) }
+    // The year 0000 and a year with a sign; an offset of 16 hours or more; a second 60 with a fraction of a microsecond or more.
+    val outside=List("0000-01-01T00:00:00Z","0000-12-31T24:00:00Z","+10000-01-01T00:00:00Z","+09999-12-31T00:00:00Z","-0001-01-01T00:00:00Z","+1000000000-12-31T23:59:59.999999999Z",
+      "2026-01-01T00:00:00+16:00","2026-01-01T00:00:00+17:00","2026-01-01T00:00:00-16:00","2026-01-01T00:00:00-18:00","2026-02-03T23:59:60.5Z","2026-02-03T23:59:60.000000501Z")
+    val admitted=outside.filter(text => code(uploads.open("a",declared(text)))!="invalid")
+    assertEquals(admitted,Nil,"declared starts outside the domain that an open did not refuse `invalid`")
+    assertEquals(s.liveUploads("a"),0,"a refused declaration starts no attempt")
+    val inside=List("0001-01-01T00:00:00Z","9999-12-31T23:59:59.999999999Z","9999-12-31T24:00:00Z","2026-01-01T00:00:00+15:59:59","2026-01-01T00:00:00-15:59","2026-02-03T23:59:60Z","2026-02-03T23:59:60.0000005Z","2026-02-03t00:00:00.z")
+    inside.foreach { text =>
+      val opened=uploads.open("a",declared(text)).uploadId
+      send(uploads,"a",opened,part(0,head))
+      assertEquals(s.headSnapshot("a",uploads.commit("a",opened).sessionId).metadata.startedAt,Some(text))
+    }
+    // The end of a session is bound by no filter: any instant.
+    val ended=declaration(source(),0,head,None); val end=Some("0000-01-01T00:00:00+17:00")
+    val opened=uploads.open("a",ended.copy(metadata=ended.metadata.copy(endedAt=end))).uploadId
+    send(uploads,"a",opened,part(0,head))
+    assertEquals(s.headSnapshot("a",uploads.commit("a",opened).sessionId).metadata.endedAt,end)
+  }}
+
   test("an intent is bound to its declaration for as long as the store keeps an attempt of it or its receipt; the request ids of a source are one name space for uploads and ingest") { store { s =>
     val uploads=s.uploads(s.config,UploadPolicy.production); val archive=s.archive
     val identity=source()
