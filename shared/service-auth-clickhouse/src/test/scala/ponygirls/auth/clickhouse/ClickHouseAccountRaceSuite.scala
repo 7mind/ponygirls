@@ -162,8 +162,8 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
   private final case class Unique(what: String, first: Stores => Unit, second: Stores => Unit, again: Again)
   private val uniques: Vector[Unique] = {
     val (digest, other) = (Secrets.digest("synthetic row"), Secrets.digest("synthetic other row"))
-    val token = StoredToken("issued-synthetic", "alice", digest, "Synthetic client", At, false)
-    val session = StoredSession("session-synthetic", "alice", digest, Secrets.digest("synthetic password identity"))
+    val token = StoredToken("issued-synthetic", "alice", digest, "Synthetic client", At, false, AccountScopes.Api, false)
+    val session = StoredSession("session-synthetic", "alice", digest, Secrets.digest("synthetic password identity"), None)
     val enrollment = StoredEnrollment("enrollment-synthetic", digest, "ivy", EnrollmentKind.Invite, "root", At, At.plusSeconds(3600))
     val user = StoredImperativeUser("ivy", AccountStatus.Active, "ivy@example.test", FastPasswordHasher.hash(ImperativePassword.toCharArray),
       SealedTotp("key", new Array[Byte](12), new Array[Byte](36)), 0L, false, false, FailureCounter.Clear, FailureCounter.Clear, FailureCounter.Clear, At,

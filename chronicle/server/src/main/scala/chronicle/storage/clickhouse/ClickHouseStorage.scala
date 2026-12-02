@@ -21,7 +21,7 @@ final class NotBuilt(what: String, slice: String) extends UnsupportedOperationEx
   * | `outcome-unknown` | `OutcomeUnknown` |
   * | `unit-too-long` | `DeadlineExceeded` |
   * | `runtime-closed` | `Closed` |
-  * | `conflict-with-writer`, `unit-too-large` | passed on as the engine raised them, `ponygirls.storage.StorageFailure`: Chronicle's classes have none for them yet (the design's C3 and C7; slice S2-PC1 unifies the two types) |
+  * | `conflict-with-writer`, `unit-too-large` | passed on as the engine raised them, `ponygirls.storage.StorageFailure`: to every caller a failure of Chronicle's class `ConflictWithWriter` or `UnitTooLarge`, which `chronicle.StorageFailure.classOf` answers for the common type (the design's C3 and C7; slice S2-PC1 made the two vocabularies one) |
   * | `store-fault`, `lease-ended` | passed on: after the first the service stops; no unit of this storage relies on a lease yet |
   *
   * The state of the failure is the engine's code. What a unit's work threw (a `DomainError`, a storage failure of the

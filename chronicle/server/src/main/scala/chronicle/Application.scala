@@ -46,6 +46,11 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
       case Operation.PreviewRetryFailed() => IO.blocking(Result.RetryFailedPreview(auth.previewRetryFailed(i)))
       case Operation.PreviewOwnerReindex() => IO.blocking(Result.OwnerReindexPreview(auth.previewOwnerReindex(i)))
       case Operation.GetReindexStatus(id) => IO.blocking(Result.ReindexStatus(auth.reindexStatus(i,id)))
+      // A browser's mutation is one unit of work under its request id that leaves nothing outside the store: a unit
+      // that the store refused because another writer committed first left nothing, and is made again inside the
+      // operation (StoreUnits). A token's mutation is not: its unit charges the owner's budget in this process's memory
+      // at every fresh execution (Auth.receipted), which a refused unit does not give back.
+      case _ if i.browser => StoreUnits.unrefused(StoreUnits.Repeats.production)(IO.blocking(auth.mutate(i,e)))
       case _ => IO.blocking(auth.mutate(i,e))
     }
   }
