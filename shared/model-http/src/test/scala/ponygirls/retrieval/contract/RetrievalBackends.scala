@@ -130,6 +130,7 @@ private[retrieval] final class FailingStore(inner: RetrievalStore) extends Retri
     def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = { made(IndexCall.BackfillPublishedOwners); view.backfillPublishedOwners(id)(ownersForVersion) }
     def remove(id: String): Unit = { made(IndexCall.Remove); view.remove(id) }
     def purge(id: String): Unit = { made(IndexCall.Purge); view.purge(id) }
+    def purgeAll(ids: Seq[String]): Unit = { made(IndexCall.Purge); view.purgeAll(ids) }
     def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = { made(IndexCall.Claim); view.claim(leaseSeconds,now) }
     def renew(claim: WorkClaim,leaseSeconds: Int): Unit = { made(IndexCall.Renew); view.renew(claim,leaseSeconds) }
     def accept(claim: WorkClaim,firstOrdinal: Int,vectors: List[List[Double]]): Unit = { made(IndexCall.Accept); view.accept(claim,firstOrdinal,vectors) }
