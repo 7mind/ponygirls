@@ -69,7 +69,7 @@ final class RequestLimitsSuite extends ServerSuite {
     })
   }
 
-  store.test("a key, a prefix and a bound that travel in 131 072 bytes are asked and answered, by a key read, a range read, several reads in one statement and an adapter's statement; one byte more is refused before anything is sent and the unit goes on; the server refuses that byte too; and a row is written under a key that cannot be asked") { db =>
+  store.test("a key, a prefix and a bound that travel in 131 072 bytes are asked and answered, by a key read, a range read, several reads in one statement and an adapter's statement; one byte more is refused before anything is sent and the unit goes on; the server refuses that byte too; and no row is written under a key that cannot be asked") { db =>
     val wire = new RecordingWire(db.wire())
     // In a request's line a letter is one byte, a euro sign nine (three bytes of UTF-8, each as %XX) and a line break
     // four (escaped as a parameter, and the backslash of that as %5C).
@@ -79,15 +79,16 @@ final class RequestLimitsSuite extends ServerSuite {
     def under(prefix: String, wanted: String): SnapshotQuery = SnapshotQuery("SELECT body FROM items WHERE key = {wanted:String}", List(SnapshotTable("items", "item", prefix)), List("wanted" -> Parameter.Text(wanted)))
     run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
       for {
-        // The row under the key of 131 073 bytes has a body of four mebibytes beside it: a block's rows are the body of
-        // its request, and no limit of a request's line is on them.
-        _ <- engine.write { unit =>
+        // A row with a body of four mebibytes: a block's rows are the body of its request, and no limit of a request's
+        // line is on them. Its key is the next after the longest. A key of 131 073 bytes is refused where it is written.
+        unwritten <- engine.write { unit =>
           List(most -> "at the limit", euros -> "euros", breaks -> "breaks").foreach((key, body) => unit.put(row("item", key, body)))
-          unit.put(row("item", beyond, "b" * (4 << 20)))
+          unit.put(row("item", "kl", "b" * (4 << 20)))
+          refusal(unit.put(row("item", beyond, "x")))
         }
         read <- engine.read { unit =>
           val answered = (unit.get("item", most).map(_.body), unit.get("item", euros).map(_.body), unit.get("item", breaks).map(_.body),
-            unit.range(KeyRange("item", most, None, 10, reverse = false)).map(_.body.length), unit.range(KeyRange("item", "k", Some(most), 10, reverse = false)).map(_.key == beyond),
+            unit.range(KeyRange("item", most, None, 10, reverse = false)).map(_.body.length), unit.range(KeyRange("item", "k", Some(most), 10, reverse = false)).map(_.key),
             unit.getAll(Vector("item" -> most, "item" -> "none"), Vector(KeyRange("item", "", Some(most), 1, reverse = true))).rows.map(_.map(_.body)),
             unit.select(under(most, most))(_.text("body")))
           val asked = wire.requests.find(_.query.contains("param_key" -> most)).get
@@ -97,16 +98,17 @@ final class RequestLimitsSuite extends ServerSuite {
             refusal(unit.range(KeyRange("item", beyond, None, 10, reverse = false))), refusal(unit.range(KeyRange("item", "k", Some(beyond), 10, reverse = false))),
             refusal(unit.getAll(Vector("item" -> "none", "item" -> beyond), Vector.empty)), refusal(unit.getAll(Vector.empty, Vector(KeyRange("item", "", Some(beyond), 1, reverse = true)))),
             refusal(unit.select(under(beyond, "a"))(_.text("body"))), refusal(unit.select(under("", beyond))(_.text("body"))))
-          // Nothing went out for the ten, and the unit goes on: the row that cannot be asked by its key is read by a range.
+          // Nothing went out for the ten, and the unit goes on: it reads the row after the longest key.
           (answered, refused, wire.requests.size - sent, unit.range(KeyRange("item", "k", Some(most), 10, reverse = false)).map(_.body.length), asked)
         }
       } yield {
         val (answered, refused, sent, after, asked) = read
-        assertEquals(answered, (Some("at the limit"), Some("euros"), Some("breaks"), Vector(12, 4 << 20), Vector(true), Vector(Some("at the limit"), None), Vector("at the limit")))
+        assertEquals(answered, (Some("at the limit"), Some("euros"), Some("breaks"), Vector(12), Vector("kl"), Vector(Some("at the limit"), None), Vector("at the limit")))
         assertEquals(refused, List(value.format("param_key", 131073), value.format("param_kind", 131073), value.format("param_key", 131076), value.format("param_key", 131076),
           value.format("param_prefix", 131073), value.format("param_beyond", 131073), value.format("param_v1", 131073), value.format("param_rb0", 131073),
           value.format("param_snapshot_prefix_0", 131073), value.format("param_wanted", 131073)))
         assertEquals((sent, after), (0, Vector(4 << 20)))
+        assertEquals(unwritten, "requirement failed: a key that travels in 131073 bytes, which no read could name: the server takes 131072 of a field (http_max_field_value_size)")
         // The limit is the server's: the key read that it answered, with one byte more in its key, it refuses.
         assertEquals((encoded(most), server(db, asked) match { case (status, _) => status }, server(db, changed(asked, "param_key")(_ + "k"))), (131072, 200, (500, Some("1000"))))
       }
@@ -287,6 +289,32 @@ final class RequestLimitsSuite extends ServerSuite {
         assertEquals((range, statement, lines), (Vector("committed" -> 1L, own), Vector("committed" -> 1L, own), List(4096, 4096)))
         assertEquals((byRange, byStatement, sent, next), ((Some("unit-too-large"), 0, Left("unit-too-large")), (Some("unit-too-large"), 0, Left("unit-too-large")), 0, Right(())))
         assertEquals(read, Vector("after" -> 1L, "committed" -> 1L, "own" -> 5L))
+      }
+    })
+  }
+
+  store.test("a key at the bound of what a read can name is written, read by a key read and in several reads, and passed as the bound of a range, so that a caller that pages a kind by its last key steps past it; a key or a kind one byte longer is refused where it is written, with nothing sent") { db =>
+    val wire = new RecordingWire(db.wire())
+    val (most, beyond) = ("k" * 131072, "k" * 131073)
+    /** Every key of the kind by its length, a page of one row at a time, each page beyond the last key of the one before. */
+    def paged(unit: ReadView): Vector[Int] =
+      Iterator.unfold(Option.empty[String])(last => unit.range(KeyRange("item", "", last, 1, reverse = false)).headOption.map(found => found.key.length -> Some(found.key))).toVector
+    def written(write: => Unit): Option[String] = try { write; None } catch { case refused: IllegalArgumentException => Some(refused.getMessage) }
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      for {
+        unwritten <- engine.write { unit =>
+          List("a", most, "z").foreach(key => unit.put(row("item", key, "x")))
+          val sent = wire.requests.size
+          (List(written(unit.put(row("item", beyond, "x"))), written(unit.delete("item", beyond)), written(unit.put(row(beyond, "a", "x"))), written(unit.delete(beyond, "a")),
+            written(unit.attempt(unit.put(row("item", beyond, "inside a scope"))))), wire.requests.size - sent)
+        }
+        // A row under a key that no read can name would end the paging at the page beyond it.
+        read <- engine.read(unit => (paged(unit), unit.get("item", most).map(_.key.length),
+          unit.getAll(Vector("item" -> most, "item" -> "none"), Vector(KeyRange("item", "", Some(most), 10, reverse = false))).ranges.map(_.map(_.key))))
+      } yield {
+        def refused(what: String): Option[String] = Some(s"requirement failed: a $what that travels in 131073 bytes, which no read could name: the server takes 131072 of a field (http_max_field_value_size)")
+        assertEquals(read, (Vector(1, 131072, 1), Some(131072), Vector(Vector("z"))))
+        assertEquals(unwritten, (List(refused("key"), refused("key"), refused("kind"), refused("kind"), refused("key")), 0))
       }
     })
   }

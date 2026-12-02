@@ -1008,4 +1008,27 @@ final class UnitMachineSuite extends munit.FunSuite {
     // The registration, the opening read and the three reads without rows of the unit's own do not carry it; the two reads with them and the block do.
     assertEquals(b.script.requests.map(_.query.collect { case ("input_format_json_max_object_size", value) => value }), List(Nil, Nil, Nil, Nil, Nil, List("4160"), List("4160"), List("4160"), Nil))
   }
+
+  test("a kind or a key that no read could name is not written: put and delete refuse one that travels in more than 131 072 bytes, by the measure of a read's field, and the staging a namespace or a source; one of 14 563 characters always passes; nothing is sent, and the unit commits what it wrote") {
+    val chunks = StagedTable("chunks", List(StagedColumn.Text("body")))
+    // A euro sign travels in nine bytes, the most a character does: 14 563 of them are 131 067 bytes, one more is beyond.
+    val (longest, beyond) = ("\u20ac" * 14563, "\u20ac" * 14564)
+    def refused(what: String): String = s"requirement failed: a $what that travels in 131076 bytes, which no read could name: the server takes 131072 of a field (http_max_field_value_size)"
+    val b = bench()
+    // The stage that the unit opens at its end takes the writer's second id, so the unit's commit id is the third.
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-3") }
+    assertEquals(b.unit { unit =>
+      val refusals = List[(String, () => Any)]("key" -> (() => unit.put(row("item", beyond, "x"))), "kind" -> (() => unit.put(row(beyond, "a", "x"))),
+        "key" -> (() => unit.delete("item", beyond)), "kind" -> (() => unit.delete(beyond, "a")), "key" -> (() => unit.attempt(unit.put(row("item", beyond, "x")))),
+        "namespace" -> (() => unit.staging.open(chunks, beyond, "source")), "source" -> (() => unit.staging.open(chunks, "ns", beyond)))
+        .map((what, write) => what -> intercept[IllegalArgumentException](write()).getMessage)
+      unit.put(row(longest, longest, "x"))
+      unit.delete(longest, longest + "a".take(0))
+      unit.put(row("item", longest, "written after the refusals"))
+      unit.staging.open(chunks, longest, longest)
+      (refusals.filterNot((what, message) => message == refused(what)), unit.get("item", longest).map(_.body), unit.get(longest, longest))
+    }, Right((Nil, Some("written after the refusals"), None)))
+    ended(b)
+    assertEquals((b.script.requests.size, b.script.commits.head.rows.size, RequestLimits.server.valueBytes / 9), (4, 3, 14563))
+  }
 }
