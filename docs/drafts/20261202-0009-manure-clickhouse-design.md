@@ -371,7 +371,7 @@ sentence.
 | P6 | `RootMigrationStore` | 2.7 | 2.7 | | 2.7 |
 | P10 | `Artifacts.putChunk` ("IO result exists only after durable transaction COMMIT") `[R Artifacts.scala:163]` | kept | kept | PG: `COMMIT` | with `fsync` of every part and the read-back; power loss not tested `[R shared/clickhouse-runtime/README.md:49-50]` |
 | P19 | the four ports | nothing | a store may bound how long one unit lasts, the file work inside it included: `unit-too-long`, nothing of the unit exists (2.6) | PG: the role's statement and idle-in-transaction timeouts end a unit with an unclassified failure | 60 s from the opening read |
-| P20 | the four ports; `MetadataTxn.delete`, `revokeArtifact`, `revokeCredential`, `sweepGrants`, `clearReceipts` | nothing; each of the four removes everything in its one unit | a store may bound how much one unit changes: `unit-too-large`, nothing exists. What grows with the store's use under no limit of the configuration proceeds in parts (2.5): `sweepGrants(now)`, `revokeCredential(user, token)`, `revokeArtifact(id)` and `delete(id)` answer a `Boolean`; a store may remove a part and answer `true` (more is left), having removed something, and the caller asks again in a later unit. In a part `delete` removes nothing but grants; it removes the artifact, with all that is left of it, in the unit in which it answers `false`. A unit that ends a credential ends it whatever `revokeCredential` answers. What `clearReceipts` removes is bounded by the limits | PG: the `DELETE`s it has, everything, `false`, so no later unit is ever asked `[R Metadata.scala:195-196, 228-236]`. Memory: everything, `false`; for the cases, a store told to remove in parts | yes |
+| P20 | the four ports; `MetadataTxn.delete`, `revokeArtifact`, `revokeCredential`, `sweepGrants`, `clearReceipts` | nothing; each of the four removes everything in its one unit | a store may bound how much one unit changes: `unit-too-large`, nothing exists. What grows with the store's use under no limit of the configuration proceeds in parts (2.5): `sweepGrants(now)`, `revokeCredential(user, token)`, `revokeArtifact(id)` and `delete(id)` answer a `Boolean`; a store may remove a part and answer `true` (more is left), having removed something, and the caller asks again in a later unit. In a part `delete` removes grants, or snapshots once it has hidden the artifact from every query; it removes the artifact, with all that is left of it, in the unit in which it answers `false`. A unit that ends a credential ends it whatever `revokeCredential` answers. What `clearReceipts` removes is bounded by the limits | PG: the `DELETE`s it has, everything, `false`, so no later unit is ever asked `[R Metadata.scala:195-196, 228-236]`. Memory: everything, `false`; for the cases, a store told to remove in parts | yes |
 
 Two sentences of `SearchStore` are kept as they stand and are easier on the engine than on PostgreSQL: "another
 unit of work may end between two calls of one unit (a store may exclude that, none promises it)"
@@ -414,6 +414,7 @@ section 3.2 (three rows a grant, one a receipt).
 | `sweepGrants` | three tombstones for each grant that expired since the last pass | every grant made in a sweep's interval |
 | `revokeCredential`: a sign-out, the revocation of an issued token, a sign-in that replaces a session, a configured token's logout `[R Auth.scala:196, 218, 222]` `[R Artifacts.scala:311]` | three for each grant the credential made | A credential's content grants are bounded for each artifact only (`max_grants_per_artifact`, 10 000), and it makes them for every internal artifact, 600 a minute through each of two routes (`createGrant` and then `redeem`, which has no limit of its own) `[R Http.scala:106, 363, 758, 904-907]`. The engine's bound is 349 483 grants: 35 artifacts and under ten hours at the defaults, inside the grants' 24 h |
 | `revokeArtifact` (a patch that changes the visibility, a rotation) and `delete` | three for each content grant of the artifact (`max_grants_per_artifact` at the most) and for each of its one-time grants | one-time grants have no bound an artifact; they leave with the sweep |
+| `delete` | one for each snapshot of the artifact | a snapshot is kept for each version that was ever projected and lives as long as its artifact `[R Search.scala:62-64]`: one more with each patch of a ready artifact's name, visibility or expiry, 600 a minute |
 
 On PostgreSQL each is two `DELETE`s. As one unit of the engine a sign-out could be refused `unit-too-large` with
 nothing of it existing: the credential would stay live, and whoever held a stolen token could keep it from being
@@ -439,7 +440,12 @@ PostgreSQL never answers `true`, so its units stay the ones it has:
   other `[R Artifacts.scala:320]`. The caller asks again until `false`; if a later part fails, the rotation stands
   and what is left leaves with the grants' sweep.
 - **`delete`**, the sweep's deletions included: asked again inside the gate until `false`; the files are removed
-  after that, as today.
+  after that, as today. A part removes grants: the artifact is as it was but for them, and the deletion was asked
+  for. Where the artifact's snapshots are more than the last unit may remove, a part first hides the artifact from
+  every query, as `SearchProjection.remove` does `[R Search.scala:105]`
+  `[R shared/retrieval-core/src/main/scala/ponygirls/retrieval/RetrievalUnit.scala:168-171]`, and then removes
+  snapshots, which no hit can name any more. A deletion that is interrupted after such a part leaves an artifact
+  that is served by its id and not found by a query until it is projected again (the next start) or deleted.
 - **`sweepGrants`**: asked again until `false`.
 
 A part is the adapter's own constant, 10 000 grants: 30 000 row versions, where a block of 45 000 took 141 ms
@@ -485,7 +491,16 @@ whole staged tree and, when it is incomplete, repairs it in the same unit: stage
 acknowledged chunk, truncates. A repair at start does the same. The cleaner removes trees
 `[R Artifacts.scala:52, 165-174, 206-209, 252]` `[R Payloads.scala:54-70, 88-120]`. None of it was measured. At the
 default 2 GiB an artifact, a hash and a repair are 29 s each at 70 MiB/s: on slower storage the two together pass
-60 s, where PostgreSQL, which counts each pause for itself, passes them. `[I]`
+60 s, where PostgreSQL, which counts each pause for itself, passes them. The cleaner's removals stay done when its
+unit fails, so a cleaner that passes the bound finishes over several passes. `[I]`
+
+**Start-up's pages.** `reconcile` reads the store in pages of 1 000 whole artifacts, a constant
+`[R Domain.scala:83]` `[R Artifacts.scala:226]`, and a page must be as long as asked while more follow, since its
+length is how the caller knows. On the engine a page is one unit that reads its manifests at 16 ms a MiB
+`[R docs/drafts/20261201-1717-chronicle-clickhouse-design/results/05_large_rows.txt:11]`: the bound is reached at
+3.7 GiB of manifests in one page, which the default limits admit only where the artifacts of a page have manifests
+near the request's bound (4 MiB each). PostgreSQL reads the same page by one statement under its own timeout, and
+both hold it in memory. Not changed; a failure there ends the start on either store. `[I]`
 
 **What a caller does with `unit-too-long`.**
 
@@ -540,8 +555,9 @@ read again `[R RootMigrationPlan.scala:36, 58-60]`.
   revocation and a sign-in that replaces a session end the credential in their first unit, and a grant that is
   still stored is refused from then on; a patch changes the visibility only in its last unit; a rotation's
   leftover grants are refused; a deletion removes the artifact in its last unit, and one that is interrupted
-  between two parts leaves the artifact readable and is completed when made again; `sweepGrants` asked again while
-  it answers `true`. On PostgreSQL the trace shows that no such later unit runs.
+  between two parts leaves the artifact readable and is completed when made again; a deletion of an artifact with
+  more snapshots than a part is not found by a query after its first part and is found again after a start;
+  `sweepGrants` asked again while it answers `true`. On PostgreSQL the trace shows that no such later unit runs.
 - **The gate**: the contract suites on memory once more with the *shared* kind, so that the kind ClickHouse will
   run is exercised before the store exists: a deletion beside readers of the same artifact answers `200` or `404`,
   never a failure.
@@ -671,7 +687,7 @@ read-back; a unit that changes nothing sends no block and takes no slot `[R shar
 | `init` | 1 write, alone in its group (the manifest) | the admission statement | head, listed, manifest, password |
 | `putChunk` | 1 write | head; manifest (kept by the process, below); the file's receipts (a range) | head, receipt |
 | `finish` | 1 read; 1 write; file work; 1 write (`ready`) | (2) head, manifest. (3) head, the keys of the artifact's receipts (one statement: 51 ms for 12 000 `[O 02 C]`); the index's reads for a new head (the source, the owners' preferences, the job) and the staged `INSERT` of its chunks; the snapshot | (2) head, listed. (3) head, listed, a tombstone a receipt, the index's rows, the snapshot |
-| `delete`, a sweep's deletion | 1 write for each part (2.5), then the files | head, manifest. In a part: a range of the artifact's `-of` rows with the part's limit. In the last: the keys of its receipts, the rest of its grants, its snapshots; the index's source, job and accepted rows | a part: three tombstones a grant. The last: tombstones for everything that is left |
+| `delete`, a sweep's deletion | 1 write for each part (2.5), then the files | head, manifest. In a part: a range of the artifact's `-of` rows with the part's limit; or, for an artifact with more snapshots than the last unit may remove, the index's rows (the source is hidden) and a range of its snapshots. In the last: the keys of its receipts, the rest of its grants and snapshots; the index's source, job and accepted rows | a part: three tombstones a grant, or one a snapshot. The last: tombstones for everything that is left |
 | `patch`, `rotate` | 1 write; more while grants are left to revoke (2.5) | head, manifest; a range of the artifact's `-of` rows when grants are revoked; the index's reads when the head is ready | head; listed if its content changed; password; three tombstones a revoked grant; the index's rows; a snapshot for a new version |
 | `createGrant` | 1 write | head, manifest | three rows |
 | `redeem`, `unlock` | 1 write | head, manifest; the one-time grant; one statement over the artifact's `content-of` rows that returns the grants beyond the newest `max - 1` (`trimContent`'s `OFFSET`) | the grant's rows, the trimmed ones' tombstones |
@@ -885,6 +901,9 @@ opened after it `[O 01 E]`.
 | A session of another account | not seen `[R PostgresRootBinding.scala:40-43]` | refused if it writes through this storage; an administrator's own statement is seen by nothing on either store |
 | Cost | one statement a unit of the commands | one point read in each writing unit (5 to 8 ms `[D 5.9]`), none once the unit's reads are one statement (X2) |
 | A server in the mode `unsafe-off` or `inode-anchored` | seen as any client is | fenced by the receipt, which a root-identity migration writes in its first unit and which no start in those modes accepts `[R RootOwnership.scala:24-25]`. In `unsafe-off` the binding is not compared, as that mode's start does not compare it `[R RootOwnership.scala:58]` |
+
+No build that can use a ClickHouse store is without the fence: it lands with the storage (S2-M2), before a
+configuration can select the store (S2-M4).
 
 Units that only read are not fenced: a root-identity migration changes the binding's form and never the root it
 names (`legacy.inode == observed.inode` is required of a plan `[R RootMigrationPlan.scala:15]`), so a reader
