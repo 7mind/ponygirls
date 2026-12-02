@@ -19,6 +19,20 @@ object RetrievalChecks {
   def apply(ok: Boolean, code: String, detail: String): Unit = if(!ok) throw RetrievalError(code,detail)
   def hash(text: String): String = MessageDigest.getInstance("SHA-256").digest(text.getBytes(UTF_8)).map(b => f"${b & 255}%02x").mkString
   def text(value: String, maximum: Int): Unit = apply(value.nonEmpty && value.length<=maximum && !value.contains('\u0000') && UTF_8.newEncoder().canEncode(value),"invalid","invalid retrieval identifier/text")
+  /** The most bytes a source id has, and an id prefix of a query: those of its UTF-8 form, not its characters (owner
+    * decision Q307). A longer id has one answer on every store, `invalid`, where each store failed in its own way
+    * before. The bound refuses nothing a service builds: the longest id one of them can build has 4 609 bytes
+    * (Haystack: an item's key, two components of 256 three-byte characters, percent-encoded), Blabber's have 69 and
+    * Manure's 32. */
+  val MaxSourceIdBytes = 8192
+  /** Whether `id` is within the bound of a source id: its UTF-8 form has at most [[MaxSourceIdBytes]] bytes. The one
+    * measure of the bound, for a source id and for an id prefix. No more than the bound is ever encoded: a text of more
+    * UTF-16 units has more bytes, since each unit is at least a byte of that form. */
+  def idWithinBound(id: String): Boolean = id.length<=MaxSourceIdBytes && id.getBytes(UTF_8).length<=MaxSourceIdBytes
+  /** Passes for a source id within its bound ([[idWithinBound]]), else `invalid`: what every call of an index makes of
+    * an id its caller gives, before it reads or writes anything by it ([[RetrievalUnit]], "The bound of a source
+    * id", says which calls). */
+  def sourceId(id: String): Unit = apply(idWithinBound(id),"invalid","source id beyond its bound")
 }
 
 final case class EmbeddingSpace(model: String, revision: String, dimensions: Int, sendDimensions: Boolean, queryPrefix: String, documentPrefix: String, normalization: String) {
@@ -144,8 +158,11 @@ object Principals {
 }
 /** Beginnings of source ids, which a query gives as a hint of where its scope lies ([[RetrievalQuery.under]]): a source
   * lies under them when its id begins with one of them. Non-empty and bounded: at most [[IdPrefixes.Max]] beginnings,
-  * each a non-empty text that can be encoded as UTF-8; there is no value meaning "every source" (a query without a
-  * hint gives none). Not a case class: no mirror, `apply` or `copy` skips `of`. */
+  * each a non-empty text that can be encoded as UTF-8 in at most as many bytes as a source id has
+  * ([[RetrievalChecks.MaxSourceIdBytes]]: a longer text begins no id, and one of exactly that many bytes begins the
+  * one id that is equal to it); there is no value meaning "every source" (a query without a hint gives none). Not a
+  * case class: no mirror, `apply` or `copy` skips `of`, so no query holds a prefix beyond the bound and no index has
+  * to check one. */
 final class IdPrefixes private (val values: Set[String]) {
   /** Whether the source of this id lies under the prefixes. */
   def holds(id: String): Boolean = values.exists(id.startsWith)
@@ -159,9 +176,10 @@ final class IdPrefixes private (val values: Set[String]) {
 object IdPrefixes {
   /** Blabber's largest query: 512 rooms, the beginning of a room's source ids for each. */
   val Max = 512
-  /** `invalid` unless there are 1 to [[Max]] of them, each non-empty and encodable as UTF-8. */
+  /** `invalid` unless there are 1 to [[Max]] of them, each non-empty, encodable as UTF-8 and within the bound of a
+    * source id ([[RetrievalChecks.idWithinBound]]). */
   def of(values: Set[String]): IdPrefixes = {
-    RetrievalChecks(values.nonEmpty && values.size<=Max && values.forall(value => value.nonEmpty && UTF_8.newEncoder().canEncode(value)),"invalid","invalid retrieval id prefixes")
+    RetrievalChecks(values.nonEmpty && values.size<=Max && values.forall(value => value.nonEmpty && RetrievalChecks.idWithinBound(value) && UTF_8.newEncoder().canEncode(value)),"invalid","invalid retrieval id prefixes")
     new IdPrefixes(values)
   }
   def one(value: String): IdPrefixes = of(Set(value))

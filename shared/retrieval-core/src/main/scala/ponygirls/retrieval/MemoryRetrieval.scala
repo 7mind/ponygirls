@@ -93,6 +93,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
 
   private final class View(var rows: Namespace) extends RetrievalUnit {
     def put(source: SourceProjection): Unit = {
+      RetrievalChecks.sourceId(source.id)
       RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
       RetrievalChecks(source.attributes.map(_.key).distinct.size==source.attributes.size,"invalid","duplicate projection attribute")
       source.expiresAt.foreach(EpochSeconds.check)
@@ -130,7 +131,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
       Outstanding(projection.map(_.id).toSet,attribution.map(_.id).toSet)
     }
     def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = if(controlsIndexing) {
-      encodable(id)
+      sourceId(id)
       for {
         source <- rows.sources.get(id)
         published <- source.published
@@ -147,7 +148,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
       }
     }
     def remove(id: String): Unit = {
-      encodable(id)
+      sourceId(id)
       rows.sources.get(id).foreach { source =>
         rows=Namespace(
           rows.sources.updated(id,source.copy(eligible=false,epoch=source.epoch+1,published=None,headGeneration="",headParked=false,audience=Set.empty,indexed=Nil)),
@@ -156,7 +157,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
       }
     }
     def purge(id: String): Unit = {
-      encodable(id)
+      sourceId(id)
       rows=Namespace(rows.sources-id,rows.jobs.filterNot((_,job) => job.source==id),rows.generations.filterNot((_,generation) => generation.source==id),rows.chunks-id)
     }
     def purgeAll(ids: Seq[String]): Unit = ids.foreach(purge)
@@ -185,7 +186,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
       }
     }
     private def current(claim: WorkClaim,at: Instant): Boolean = {
-      encodable(claim.sourceId); encodable(claim.version)
+      sourceId(claim.sourceId); encodable(claim.version)
       rows.sources.get(claim.sourceId).exists { source =>
         source.epoch==claim.epoch && source.targetProfile==claim.profile && source.eligible && source.version==claim.version && source.input==claim.chunks &&
           source.expiresAt.forall(_.value>EpochSeconds.fromInstant(at).value) && preferenceEpoch(source.owners).contains(claim.preferenceEpoch)
@@ -222,7 +223,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
       rows=rows.copy(jobs=rows.jobs.updated(claim.jobId,job.copy(accepted=accepted)))
     }
     def publish(claim: WorkClaim): String = {
-      encodable(claim.sourceId); encodable(claim.version)
+      sourceId(claim.sourceId); encodable(claim.version)
       val completed=for {
         source <- rows.sources.get(claim.sourceId)
         if source.epoch==claim.epoch && source.version==claim.version && source.input==claim.chunks && source.targetProfile==claim.profile && source.eligible
@@ -302,7 +303,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
     private def visibleSource(query: RetrievalQuery,id: String,hit: Option[RetrievalHit]): Boolean = {
       checked(query)
       def scoped(found: Source => Boolean): Boolean = {
-        encodable(id)
+        sourceId(id)
         rows.sources.get(id).filter(inScope(query,_)).exists(found)
       }
       def pinned(): Unit = hit.foreach(named => encodable(named.version))
@@ -362,6 +363,8 @@ object MemoryRetrieval {
   /** The form ids are ordered by. */
   private def key(value: String): String = Base64.getUrlEncoder.withoutPadding.encodeToString(value.getBytes(UTF_8))
   private def encodable(value: String): Unit = RetrievalChecks(UTF_8.newEncoder().canEncode(value),"invalid","invalid Unicode retrieval value")
+  /** A source id that a caller names: within its bound ([[RetrievalChecks.sourceId]]) and encodable, else `invalid`. */
+  private def sourceId(value: String): Unit = { RetrievalChecks.sourceId(value); encodable(value) }
   private val NanosPerMicro = 1000
   /** Decimal digits that tell any two single-precision numbers apart. */
   private val SinglePrecisionDigits = 9
