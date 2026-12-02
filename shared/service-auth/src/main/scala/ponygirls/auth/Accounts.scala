@@ -246,7 +246,7 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock, 
     val user = sessionAuthority(users, session)
     check(repository.tokens(user.id).count(!_.revoked) < Accounts.maximumActiveTokens, "invalid")
     val secret = Secrets.generate()
-    val row = StoredToken("issued-" + UUID.randomUUID().toString, user.id, Secrets.digest(secret), name, clock.instant().truncatedTo(ChronoUnit.MICROS), false, scopes, false)
+    val row = StoredToken(rules.tokenIds.make(), user.id, Secrets.digest(secret), name, clock.instant().truncatedTo(ChronoUnit.MICROS), false, scopes, false)
     repository.insertToken(row)
     AccountIssued(listed(row), secret)
   }

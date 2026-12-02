@@ -44,6 +44,7 @@ trait AccountRulesContract extends munit.FunSuite {
     repository.insertToken(row)
     row
   }
+  private val Uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
   test("rows: a session is kept with its end, a token with its scopes in their order and whether configuration manages it, by every read and through a change of the row; the store refuses U+0000 in a scope") {
     val (digest, other, third) = (Secrets.digest("synthetic-row"), Secrets.digest("synthetic-other-row"), Secrets.digest("synthetic-third-row"))
@@ -114,6 +115,30 @@ trait AccountRulesContract extends munit.FunSuite {
       standard.logout(users, session.secret)
       rejected("invalid")(standard.issue(users, session.credential, "Refused", Vector("read")))
       rejected("unauthorized")(standard.issue(users, session.credential, "Stale session", AccountScopes.Api))
+    }
+  }
+
+  test("token ids: the standard rule makes issued- and a random UUID, the other a random UUID in its canonical text; either rule lists, authenticates and revokes a token of either form") {
+    withRepository { repository =>
+      val standard = new Accounts(repository)
+      val session = signIn(standard, "alice")
+      val prefixed = (1 to 3).map(n => standard.issue(users, session.credential, s"Prefixed $n").token.id)
+      prefixed.foreach(id => assert(id.matches("issued-" + Uuid), id))
+      val service = ruled(repository, AccountRules.standard.copy(tokenIds = TokenIds.Uuid))
+      val plain = (1 to 3).map(n => service.issue(users, session.credential, s"Plain $n"))
+      plain.foreach { issued =>
+        assert(issued.token.id.matches(Uuid), issued.token.id)
+        assertEquals(java.util.UUID.fromString(issued.token.id).toString, issued.token.id)
+        assertEquals(repository.token(issued.token.id).map(_.digest), Some(Secrets.digest(issued.secret)))
+      }
+      assertEquals((prefixed ++ plain.map(_.token.id)).distinct.size, 6)
+      Vector(standard, service).foreach { accounts =>
+        assertEquals(accounts.tokens("alice").map(_.id).toSet, (prefixed ++ plain.map(_.token.id)).toSet)
+        assert(plain.forall(issued => accounts.bearer(users, issued.secret).exists(_.tokenId == issued.token.id)))
+      }
+      standard.revoke(users, session.credential, plain.head.token.id)
+      service.revoke(users, session.credential, prefixed.head)
+      assertEquals(standard.tokens("alice").filter(_.revoked).map(_.id).toSet, Set(plain.head.token.id, prefixed.head))
     }
   }
 
