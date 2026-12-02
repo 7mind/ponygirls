@@ -132,10 +132,30 @@ decision Q295). `ClickHouseQueueSuite` holds what follows.
   block: it takes no slot of the log. The same at 10 and at 10 000 jobs in the queue, and whatever the namespace
   holds beside them. The first claim of an object also reads the namespace's layout row, and where there is none,
   every job of the namespace once (below).
-- **What it still costs.** The statement reads every row of the queue from the bound on: its cost grows with the
-  jobs that are unfinished, and not with the sources (a claim beside 10 000 queued jobs was measured: below). A job that stays unfinished and cannot be claimed (its owner refuses, its source expired and
-  was not purged) keeps the bound at its row, and the rows that were deleted after it are read again at each claim
-  until the engine collects them or the job is finished. A poll is still a unit that may write, and waits in the
+- **What it still costs.** The statement reads every row of the queue from the bound on, with every version of it
+  that `control` still holds. The bound is the oldest row that is left, so two things grow a poll. *The jobs that
+  are unfinished*: each has a row, read at every poll. *The history since the oldest of them*: a job that was
+  finished after the oldest unfinished job was queued left three versions of its row (put, changed by its claim,
+  deleted), and all of them are read at each poll until the engine collects: 3.2 rows read for each such job were
+  measured ("A queue that holds jobs which cannot be claimed"). While every job is claimed soon after it is
+  queued, the oldest row is recent and neither is much. A job that stays unfinished holds the bound at its row for
+  as long as it stays. Which jobs stay, and what ends each (`RetrievalStatements.due`, `DueRow.of` and the
+  writers):
+  - *A job whose owner refuses*, in an account-controlled index: its head is parked, or was projected before the
+    owner refused; the job is queued and the statement passes it over. It ends when every owner allows (the job is
+    claimed), with a new head, a `remove`, a `purge`, or a projection that makes the source ineligible. With
+    `defaultEnabled = false` every source of an account that has not allowed indexing is such a job: the queue
+    holds a row for every parked head.
+  - *A job whose source expired* and was not purged: the statement compares the expiry at each claim. It ends with
+    a `purge` or a `remove` (a service's retention), or with a projection of a later expiry.
+  - *A job that fails on every attempt*: `fail` returns it with a back-off of five minutes at the most, no number
+    of attempts is final, and the job keeps its row and the row's key through every claim and return. It can be
+    claimed, and is, each five minutes; it holds the bound all the same. It ends with a publication, a new head, a
+    `remove` or a `purge`.
+  - Not such jobs: one whose source is not eligible or was removed (it has no row), one of another profile
+    (another queue), a claimed job whose worker is gone (it is claimed again once its lease has ended).
+
+  A poll is still a unit that may write, and waits in the
   process's queue of writers: the port's `claim` is a call inside a unit that its caller opened
   (`RetrievalStore.unit`), which runs its work once, so the index cannot look at a snapshot first and open a
   writing unit only for a job that is due. What it holds the queue for is in "Measured".
@@ -159,10 +179,27 @@ the queue, and no row recorded it. A job of layout 1 is known by its body, which
   first". So is every claim after it, and nothing is claimed. A namespace that this binary began has no layout row
   either, until `migrate` is asked: its first claim reads its jobs once, finds none of layout 1 and goes on.
 - **A later layout.** A layout row with another number refuses `migrate` and every claim (`config`).
-- **An earlier binary on a store of layout 2** knows no layout row of the index, and would write jobs without
-  their rows of the queue, which no claim finds. A service keeps it out by a layout number of its own: Haystack's
-  is 3 with this layout of the index (`HaystackKinds.LayoutVersion`), and a Haystack binary of layout 2 refuses
-  such a store at its start.
+- **Beside an earlier binary: the rule.** Every process of the earlier binary is stopped before this binary's
+  first `migrate`, and none is started afterwards. The managed units keep the rule: the unit that serves requires
+  the unit that migrates and is ordered after it, so the serving process of the earlier binary is stopped before
+  this binary's `migrate` runs. Where a service is run by hand, it is the operator's rule. A service's own layout
+  number refuses an earlier binary at its start (Haystack's is 3 with this layout of the index, and a Haystack
+  binary of layout 2 ends at `migrate` with `unknown database migration`); nothing refuses a process that was
+  started before the step and keeps writing.
+- **What such a process leaves.** *Jobs without a row of the queue*: every job it queues. No claim finds them and
+  no call reports them: the layout's row is recorded, so no claim looks for jobs of layout 1, and `migrate` finds
+  the row and reads no job; `outstanding` does not name their sources, since `put` would change nothing of them.
+  They show only as `pending` in the pages of semantic and hybrid queries that have them in scope, for as long as
+  they stay. A new head of the source, or a projection of the same head with another eligibility, expiry or
+  owners, gives the job its row; nothing else does. *Rows of the queue that no job names*: the row of every job
+  that the earlier process claims, renews, returns, publishes, replaces by a new head, removes or purges, since it
+  writes the job's row without the field that names the row, and never the row. A claim whose statement takes such
+  a row fails with `retrieval invariant: a row of the queue is not its job's` and writes nothing, and so does every
+  claim after it: once the row is the first due one by id, no job of the profile is claimed. No call of this
+  binary removes it: `purge`, `purgeAll`, `remove` and a new head delete the row that the job's own row names, and
+  this job's row names none.
+- **Nothing in the adapter repairs such a store**, and no pass looks for either kind of row. The check that fails
+  the claim stays as it is: a row of the queue that is not its job's is a store that this code did not write.
 
 ## Sources projected again
 
@@ -350,9 +387,12 @@ JSON body.
   every job behind it waits: no size-aware paging is built. Haystack bounds a chunk (`maxChunkBytes`), which keeps a
   page far below the bound.
 - **A worker's poll is a unit that may write**, and holds the process's queue of writing units for its opening
-  read and one statement over the queue of the jobs that can be claimed: 36 ms at 100 000 sources and 28 ms at
-  1 000, where it was 319 ms and 39 ms while a poll read every job and every source of the namespace ("The
-  worker's units, and what a poll reads").
+  read and one statement over the queue of the jobs that can be claimed. While no unfinished job precedes the
+  history that the statement reads, that is 36 ms at 100 000 sources and 28 ms at 1 000, where it was 319 ms and
+  39 ms while a poll read every job and every source of the namespace ("The worker's units, and what a poll
+  reads"). With one job that cannot be claimed queued before 100 000 others were finished it is 213 ms: until the
+  engine collects, a poll grows with the queue's history since the oldest unfinished job, and after it with the
+  unfinished jobs alone, 173 ms at 100 000 of them ("A queue that holds jobs which cannot be claimed").
 
 ## Measured
 
@@ -470,8 +510,12 @@ ended, which with no other writer is how long it holds the writers' queue:
 | a claim beside 10 000 queued jobs (sources without chunks) | | 124 / 257 ms | 5 | 87 246 to 190 587 |
 | the first poll of an index's object | 116 ms | 449 ms | 4 | 699 710 |
 
-- **A poll no longer grows with the namespace.** At 100 000 sources it holds the writers' queue for 36 ms where it
-  held it for 319 ms: with the worker's poll each 500 ms, 7 % of the queue where it was 64 %. What is left is the
+- **A poll no longer grows with the namespace, while no unfinished job precedes the history it reads.** In this
+  corpus every job was finished, and the bound an index reads from is at the queue's end. Under that condition, at
+  100 000 sources a poll holds the writers' queue for 36 ms where it held it for 319 ms: with the worker's poll
+  each 500 ms, 7 % of the queue where it was 64 %. With a job that stays unfinished among the history the figures
+  are those of the next section: until the engine collects, a poll grows with the queue's history since the oldest
+  unfinished job. What is left is the
   unit's opening read and a statement that reads a few granules of `control` (8 192 rows each) whatever the queue
   holds: the table is declared under beginnings of keys, and the server reads the granules they touch.
 - **A claim** is one read more than it was (the job's row and its source's by key, after the statement names
@@ -485,6 +529,45 @@ ended, which with no other writer is how long it holds the writers' queue:
   once. In a namespace that `migrate` has recorded, the read of the jobs is not made.
 - The design of Blabber on the engine expected "seconds" for a poll at this size, from the 26 ms at 1 030 sources;
   it was a third of a second.
+
+### A queue that holds jobs which cannot be claimed
+
+By `scripts/measure-queue.sh pinned 100000 30` (`MeasureQueue`'s second section), 2026-12-02, the same server and
+host; the program waits while the 1-minute load is 64 or more, and the load was 51 to 66 when each line was taken.
+Six namespaces of one database, written as the corpus above, each read by an index's object of its own after that
+object's first poll. A poll finds nothing due in any of them. Median / 90th percentile of 30 units, the rows the
+server read for a unit at the median, the share of the writers' queue that a poll each 500 ms holds, and a claim
+of a source of three chunks in the same queue:
+
+| The queue | A poll | Rows read | Share at 500 ms | A claim |
+|---|---|---|---|---|
+| (a) one job whose source expired and was not purged, queued before 50 000 sources were finished | 170 / 186 ms | 205 235 | 34 % | |
+| (a) the same, before 100 000 were finished | 213 / 232 ms | 364 697 | 43 % | 263 / 291 ms |
+| (a) one job of a head whose owner refuses, in an account-controlled index, before 100 000 were finished | 224 / 264 ms | 396 434 | 45 % | 288 / 336 ms |
+| (b) 1 000 jobs of expired sources, queued evenly through the history of 100 000 finished sources | 209 / 273 ms | 382 834 | 42 % | |
+| (b) 10 000 such jobs through the same history | 243 / 306 ms | 367 186 | 49 % | |
+| (c) no history: 10 000 jobs of expired sources and nothing else, one version of each row | 51 / 65 ms | 57 306 | 10 % | |
+| (c) no history: 100 000 such jobs | 173 / 211 ms | 153 096 | 35 % | 225 / 268 ms |
+| no unfinished job, 100 000 finished (the section above) | 36 / 48 ms | 32 760 to 55 682 | 7 % | 123 / 144 ms |
+| before the queue, 100 000 finished (the section above) | 319 / 419 ms | 525 014 | 64 % | 368 / 454 ms |
+
+- **What one unfinished job costs.** 3.19 rows read for each source that was finished after it was queued (from the
+  two first lines: 159 462 rows more for 50 000 sources more): the three versions of each finished job's row of
+  the queue, and the granules' ends. In time, 0.85 ms for each thousand. With 100 000 finished after it a poll is
+  six times what it is without it, and two thirds of what it was before the queue; a claim is twice what it is
+  without it.
+- **It is the oldest unfinished job that counts, not their number** (b): a thousand or ten thousand of them through
+  the same history read the same rows within a twentieth, and a poll takes the same time within the spread.
+- **What remains once the engine has collected** is (c). By the engine's rule (its design's 5.8 and the Chronicle
+  design's 3.2; not built here, and no collection was run for these figures) a pass removes, below its floor, every
+  version that is not the newest of its key, and every delete that is the only version left of its key: of a
+  finished job's row of the queue all three versions, in one pass or two; of an unfinished job's row nothing. So
+  (c) was written as it would be left: one version of each row. After a collection a poll costs what the
+  unfinished jobs are, 51 ms at 10 000 and 173 ms at 100 000 of them (a third of the writers' queue at a poll
+  each 500 ms), and grows again with what is finished until the next pass. An index with `defaultEnabled = false`
+  has such a job for every parked head, and one whose service keeps expired sources for each of those.
+- No remedy is built: the history is the engine's to collect, which production use needs already; a poll outside
+  the writers' queue, which would take all of these out of it, needs the port ("What is not built").
 
 `purgeAll` of 256 sources that are neighbours (the first 256 of a room of 1 000) against `purge` of each of 256
 such sources, each in one unit that writes, in turn on rooms of one size (eight turns; load 21 to 59 when a turn began):
@@ -511,7 +594,8 @@ shared/scripts/test.sh retrieval-clickhouse                       # the same run
 nix build .#checks.x86_64-linux.retrieval-clickhouse-jvm          # the check, a member of verify-haystack and verify-all
 shared/retrieval-clickhouse/scripts/measure.sh 768 1000 3 150 50  # the first measurement above
 shared/retrieval-clickhouse/scripts/measure-scope.sh 100000 20 30 # the second: three quarters of an hour of loading
-shared/retrieval-clickhouse/scripts/measure-queue.sh 100000 30    # the worker's units, and what a poll reads
+shared/retrieval-clickhouse/scripts/measure-queue.sh 100000 30 10000 # the worker's units, and what a poll reads
+shared/retrieval-clickhouse/scripts/measure-queue.sh pinned 100000 30 # a queue that holds jobs which cannot be claimed
 ```
 
 The suites never start a server: the runner owns one (`nix/tests/with-owned-clickhouse.py`, the engine's fixture) and
@@ -579,18 +663,19 @@ Wall time of the contract suites on ClickHouse (the forked test JVM's own figure
 
 | Suite | Cases | Host's load 47 to 73 | Host's load 16 to 24 |
 |---|---|---|---|
-| `RetrievalContractTest` | 22 | 71.7 s | 70.2 s |
+| `RetrievalContractTest` | 26 | 71.7 s | 70.2 s |
 | of it "caller-owned page limits above 100 …": 805 units that write (201 projections; a claim, an acceptance and a publication for each; one claim that finds nothing) and 12 that read | 1 | | 46.8 s |
 | `AuthorizedCandidateTest` | 3 | 49.5 s | 50.6 s |
 | of it "ACL and typed filters precede each candidate-window leg": 6 units, about 2 200 statements, 480 of them synced staged `INSERT`s (240 sources projected in one unit, claimed, accepted and published in another) | 1 | | 29.8 s |
 | `IndexingWorkerTest` | 15 | 16.9 s | |
 | `IndexingPreferenceGateTest` | 9 | 13.7 s | |
 | `PublicationFenceTest` | 16 | 6.7 s | |
-| `PurgeTest` | 3 | 6.0 s | |
+| `PurgeTest` | 5 | 6.0 s | |
 | `SemanticWindowTest` | 1 | 1.1 s | |
 | `ProjectedAgainTest` | 8 | | 7.1 s |
 
-The same suites take 0.1 to 9 s on the in-memory index and 1 to 14 s on PostgreSQL (the worker's cases wait for real
+The cases are counted as the suites are today; the times are of the runs named, when `RetrievalContractTest` had 22
+cases and `PurgeTest` 3. The same suites take 0.1 to 9 s on the in-memory index and 1 to 14 s on PostgreSQL (the worker's cases wait for real
 leases on every store).
 
 ## What is not built
