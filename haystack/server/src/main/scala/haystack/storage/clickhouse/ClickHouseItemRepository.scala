@@ -195,6 +195,15 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     * had nothing to do: a store whose items are projected is read in few large pages, and one whose items are not is
     * read no further than a unit projects.
     *
+    * '''A store in the middle of an import''' ([[haystack.storage.StoreImport]]) is not a server's to project. The
+    * first page's unit reads the store's layout row before anything else, and while the row says that an import has
+    * not ended the unit fails as a configuration fault: it has read no item and writes nothing. The row is read in
+    * that unit, and not in a unit of its own before it, so that the refusal and the first read of items are of one
+    * state. No later page asks again: an import begins only on a store that holds nothing, so a store in which the
+    * first page found an item beside a layout that is not an import's will never be in the middle of one, and a
+    * first page that found no item is the last. A start pays one statement for it (a row by its key), whatever the
+    * store holds; a first page that is decided again reads the row again, as it reads everything again.
+    *
     * '''What a failure leaves.''' A unit is whole or absent, and each item is with its projection in the unit that
     * read it. A start that ends at any point, by this process or by the store, leaves the pages whose units
     * committed as a complete start leaves them: the next start finds them so and goes on with the rest. A unit that

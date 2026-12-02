@@ -407,7 +407,7 @@ a transaction, two advisory locks and its constraints.
 | An account transaction reads the identities the items name | A row for each identity, written by the first commit that names it, under the name with ASCII letters in lower case; the account storage reads it through its unit's view (`HaystackIdentityHistory`) |
 | A committed preference decides every later query, claim and free-text atom | The index reads the preference rows in its statements, the item search in its unit, each at its snapshot |
 | `migrate`: the layout and the activity project, or both verified; a refused call changes nothing for a reader; of concurrent calls one takes effect | The tables are made by repeatable statements and stay; the layout of Haystack's kinds, the layout of the account kinds and the binding are one unit, which a refusal leaves unwritten. A second process fails `conflict-with-writer` and, called again, finds the work done |
-| `initializeProjection`: every current item, in units of a bounded number of items | The staged tables of this storage's index, then the items in key order, page by page, each page one unit: at most 1 000 items and 8 MiB of them, read by two ranges of keys with a limit, and what the index holds of them by two more. The unit writes the projections the index does not hold, 32 items at the most, and a page with more to do ends there ("The projection at a start"). A unit that changes nothing takes no slot |
+| `initializeProjection`: every current item, in units of a bounded number of items | The staged tables of this storage's index, then the items in key order, page by page, each page one unit: at most 1 000 items and 8 MiB of them, read by two ranges of keys with a limit, and what the index holds of them by two more. The unit writes the projections the index does not hold, 32 items at the most, and a page with more to do ends there ("The projection at a start"). A unit that changes nothing takes no slot. The first page's unit reads the store's layout row before its items and refuses a store in the middle of an import, as `migrate` does |
 | `background`: with one capacity, requests wait behind no more of the worker than its units in progress | One queue of units that write: `background` is `index`. Each poll of the worker for a job is a unit in that queue, also one that finds none |
 | Durable when the effect ends | The engine's statement: the block was acknowledged and read back and the table syncs every part; a crash of the server process leaves a unit whole or absent. Power loss was not tested |
 | Failures of the store | The engine's, passed on as they are: the four classes as `StorageFailure`; `store-unavailable` and `store-fault` (`ClickHouseFailure`) and the queue's and the admission's (`RuntimeFailure`) without a class. The routes answer `unit-too-large` `413 too-large` and each of the others `503 unavailable`; a serving process ends on `store-fault`; `index.failureCode` names all of them |
@@ -520,6 +520,19 @@ unit takes no slot, stages nothing and writes nothing. "Holds as it is projected
 exactly what `put` would do: the same version with the same chunks, attributes, audience, flags, expiry and owners,
 for the storage's profile, a head that was not removed, and no parked head whose owners have come to allow indexing.
 
+**A start costs one statement beside its pages.** The first page's unit reads the store's layout row by its key,
+after its opening read and before its items, and while the row says that a migration into the store has not ended
+(`2/importing`: "Migrating a PostgreSQL store to ClickHouse") the unit fails as the configuration fault `migrate`
+ends with; it has read no item then and writes nothing. The row is read in that unit, and not in a unit of its own
+before the pages (two statements, and another state than the first page's), so that the refusal and the first read
+of items are of one state. No later page reads it: a migration begins only in a store that holds nothing, so a
+store in which the first page found an item, and a layout's row that is not a migration's, will never be in the
+middle of one, and a first page that found no item is the last. A start on a store of *p* pages whose items the index holds as they are
+projected therefore sends 5 + 5 *p* statements: the four tables of the engine and of a lexical index, each made
+where it is not there, the layout's row, and five for each page (and a range more for each place where a page's
+sources lie apart in the index, below). A first page that is decided again after another writer's commit reads the
+row again, as it reads everything again.
+
 **How a page is cut.** A unit projects or attributes at most 32 items (`ProjectionItems`), whose projections have
 at most 20 000 chunks together (`ProjectionChunks`; always one item). Each such item costs a staged `INSERT`,
 synced, so a unit of 32 takes 0.7 s here and stays far inside the engine's 60 s; its block is one or two rows for
@@ -571,17 +584,18 @@ start does beside the projection, 0.2 to 0.3 s. Milliseconds for each item, with
 | 3 000 items | 7.4 to 10.4 (22 to 31 s; load 59 to 93) | 64 to 65 (191 to 194 s; load 26 to 64) | 22 to 25 (67 to 76 s; load 34 to 92) |
 | 20 000 items | 6.2 to 7.8 (124 to 156 s; load 49 to 86) | not run | 30 (597 s; load 60 to 100) |
 | **At the port, the first start of a store**, as after an import: 3 000 items | none: its commits project | 76 (227 s; load 30 to 178); 61 at 200 items (load 29) | 21 (64 s; load 34) |
-| Statements for each item: nothing changed; every item projected again | | 3.1; 5.2 | 0.095 at 200 items, 0.016 at 3 000, 0.007 at 20 000; 1.3 |
+| Statements for each item: nothing changed; every item projected again | | 3.1; 5.2 | 0.1 at 200 items, 0.016 at 3 000, 0.0075 at 20 000; 1.3 |
 | **Until ready, nothing changed**: 200 items; 3 000 items | 0.86 to 1.2 s; 11.4 to 18 s (load 24 to 84) | 4.6 s; 71.9 s (load 24 to 66) | 0.41 to 0.56 s; 1.5 to 1.8 s (load 39 to 137) |
 | **Until ready, every item projected again**: 200 items; 3 000 items | 1.4 to 1.5 s; 20 to 25 s (load 70 to 104) | not run | 4.9 to 6.7 s; 99 to 115 s (load 57 to 128) |
 
 - **Nothing changed: what remains for an item** is its share of a page and what the process does for it. A page
-  of up to 1 000 items is five statements: 47 statements for 3 000 items (eight pages, and three ranges more where
-  a page's sources lie in two pieces in the index), 149 for 20 000, where it was three statements for each item.
-  The process reads and parses the item's row, projects it and digests its chunks, about 0.1 ms; at 3 000 items
-  that is a third to a half of the start. A small store pays for the first pages of 32 and 64 items: 19
-  statements for 200 items, 0.8 to 1.0 ms an item. A store of 20 000 items, eight minutes before by its
-  statements, starts in 4 to 5 s.
+  of up to 1 000 items is five statements, and a start one more: 48 statements for 3 000 items (the four tables,
+  the layout's row, eight pages, and three ranges more where a page's sources lie in two pieces in the index), 150
+  for 20 000, where it was three statements for each item. The process reads and parses the item's row, projects
+  it and digests its chunks, about 0.1 ms; at 3 000 items that is a third to a half of the start. A small store
+  pays for the first pages of 32 and 64 items: 20 statements for 200 items, 0.8 to 1.0 ms an item. A store of
+  20 000 items, eight minutes before by its statements, starts in 4 to 5 s. (The times of this table were taken
+  when a start did not yet read the layout's row and sent 47, 149 and 19: one statement of 5 to 15 ms less.)
 - **Every item projected again: what remains for an item** is the statement that stages its chunks. The engine
   stages under a stage of one source and syncs each staged `INSERT` as it syncs a block: 16 to 18 ms at the median
   here and four fifths of the start, more while the disk is busy (24 ms a statement in the run of 20 000 items).
@@ -834,8 +848,9 @@ goes on from the target.
 **The target's marker.** From the first unit to the last the store's layout row holds `2/importing` and its row
 `import` the source and the progress ("What it owns"). `migrate` and `serve` of this binary end at once:
 `haystack failure stage=migrate code=config error=Fault message="the store is in the middle of a migration: run
-migrate-store again to finish it, or empty the store"`, exit 1; `initializeProjection` refuses the same way; a binary
-that does not know imports ends `unknown database migration`. The last unit writes the layout's number and marks the
+migrate-store again to finish it, or empty the store"`, exit 1; `initializeProjection` refuses the same way, in the
+unit of its first page and before it reads an item ("The projection at a start"); a binary that does not know
+imports ends `unknown database migration`. The last unit writes the layout's number and marks the
 row `import` complete in one block, after the verification: a run that failed its verification leaves the marker.
 The completed row stays as the record of where the store came from; a second run on it ends `target-complete`.
 
@@ -1031,8 +1046,8 @@ side.
   exists, though the chunks are in their table) and after the block landed (the commit is answered as done once the
   server is back, and all of it exists). Ten cases hold a start's projection ("The projection at a start"), with what
   the engine sent read on its wire and the index's rows read below the ports: a start on a store whose items the
-  index holds sends five statements for a page, with their exact shapes, opens no more units than pages, commits
-  none and stages nothing; the index is read by ranges of keys with a limit also where its order is not the items'
+  index holds sends one statement for the start (the store's layout row, in the first page's unit) and five for a
+  page, with their exact shapes, opens no more units than pages, commits none and stages nothing; the index is read by ranges of keys with a limit also where its order is not the items'
   (a range more for a page in two pieces), never by a key; a start writes exactly the heads that lack their
   projection (a source the index lost, a revision that was never projected, a removed source) and leaves every other
   row; a page that grew and then holds more to project than a unit takes is cut there, and none of its items is

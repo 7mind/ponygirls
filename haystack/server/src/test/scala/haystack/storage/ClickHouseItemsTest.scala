@@ -354,8 +354,12 @@ final class ClickHouseItemsTest extends ContractSuite {
     * opening read, the weights, the items (one more is asked for where no weight says that none follows). */
   private def read(rows: Int, weights: Int, items: Int): Vector[String] =
     Vector(Observed.Opening, Observed.range(HaystackKinds.Weight, rows + 1), Observed.range(HaystackKinds.Item, if (weights > items) items else items + 1))
+  /** The unit of a start's first page: after its opening read it reads the store's layout row by its key, which
+    * says whether an import of the store has not ended ([[StoreImport]]), and then its page. No other unit of a start
+    * reads that row. */
+  private def first(page: Vector[String]): Vector[String] = page.head +: Observed.key(HaystackKinds.Store) +: page.tail
 
-  test("a start on a store whose items the index holds as they are projected sends five statements for a page and none for an item, and writes nothing: a page is 32 items, then twice as many as the page before, each read by ranges of keys with a limit; no unit commits and nothing is staged") {
+  test("a start on a store whose items the index holds as they are projected sends one statement for the start, five for a page and none for an item, and writes nothing: the first page's unit reads the store's layout row, by which a store in the middle of an import is refused; a page is 32 items, then twice as many as the page before, each read by ranges of keys with a limit; no unit commits and nothing is staged") {
     run(ClickHouseStorageAdapter.processes(1).use { case (db, stores) =>
       val (store, wire) = stores.head
       // Pages of 32 and of 64 items, and the 4 that are left for a page of up to 128.
@@ -371,10 +375,11 @@ final class ClickHouseItemsTest extends ContractSuite {
         sent <- IO(wire.sent.drop(before._2))
         counts <- IO(wire.counts.zip(before._1).map(_ - _))
         after <- (heads(db), slot(db), written(db, at)).tupled
-        // The tables of the engine and of a lexical index, each made where it is not there; then the three pages.
-        _ = assertEquals(sent, Vector.fill(4)(Observed.Created) ++ read(32, 33, 32) ++ asked(32) ++ read(64, 65, 64) ++ asked(64) ++ read(128, 4, 4) ++ asked(4))
-        _ = assertEquals(sent.size, 4 + 5 * 3, "five statements for each of three pages")
-        _ = assertEquals(counts, Vector(4 + 5 * 3, 3, 0, 3), "statements, units opened, blocks, units that ended without one")
+        // The tables of the engine and of a lexical index, each made where it is not there; then the three pages, of
+        // which the first reads the store's layout row before its items and the other two do not.
+        _ = assertEquals(sent, Vector.fill(4)(Observed.Created) ++ first(read(32, 33, 32)) ++ asked(32) ++ read(64, 65, 64) ++ asked(64) ++ read(128, 4, 4) ++ asked(4))
+        _ = assertEquals(sent.size, 4 + 1 + 5 * 3, "one statement for the start and five for each of three pages")
+        _ = assertEquals(counts, Vector(4 + 1 + 5 * 3, 3, 0, 3), "statements, units opened, blocks, units that ended without one")
         _ = assertEquals(wire.readsOf(Set(SourceRows, PublicationRows, JobRows)).drop(before._3).map(_._2), Vector(32L, 32L, 64L, 64L, 4L, 4L).map(Observed.Read.Range(_)))
         _ = assertEquals(after, (held, at, Vector.empty))
         _ = assertEquals(held.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(1)).toMap)
