@@ -1069,17 +1069,18 @@ every class but the two that only a second store raises, which are asserted to b
 leaves out the class that the worker makes again (`Worker.repeatedClasses`); `UnitTooLarge` joined the list with the
 outcome `failed`. No case was skipped or loosened, and no timeout changed.
 
-**Mutations** (`mutations/summary.txt` and `summary-m11-m12.txt`, each mutation with its diff and its log): 16
-changes of the product, each applied alone and reverted, with the four suites run on one owned cluster. The five the
-slice was asked for: a refused unit of a claimed job charged as an attempt; the repeat unbounded (in `StoreUnits`,
-and in a record's tries); `conflict-with-writer` handled as `Unavailable` at one stage (the publication; the write of
-accepted work; a hold's record, which then waits the failure back-off); `unit-too-large` made again; a route that
-answers a refused unit with a final error (413, and 500 as any failure). Nine more: a route that does not make the
-unit again; a claim and a start that are not made again; a route that answers a unit too large as an unavailable
-store; a unit refused beyond the bound charged instead of held; a maintenance pass that goes on after a failed step;
-`unit-too-long` taken for a fault. Each failed at least one case on every leg it concerns (the worker's, the start's
-and the pass's on both stores, the routes' on both legs), and none failed to compile. Nineteen of the 21 contract
-cases fail under at least one; the two others state what an idle claim leaves and the production bound.
+**Mutations** (`mutations/summary.txt`, each mutation with its diff and its log; the campaign before the review's
+follow-up is in `mutations/round-0/`): 17 changes of the product, each applied alone to the follow-up's tree and
+reverted, with the four suites run on one owned cluster. The five the slice was asked for: a refused unit of a claimed
+job charged as an attempt; the repeat unbounded (in `StoreUnits`, and in a record's tries); `conflict-with-writer`
+handled as `Unavailable` at one stage (the publication; the write of accepted work; a hold's record, which then
+waits the failure back-off); `unit-too-large` made again; a route that answers a refused unit with a final error
+(413, and 500 as any failure). Ten more: a route that does not make the unit again; a claim and a start that are not
+made again; a route that answers a unit too large as an unavailable store; a unit refused beyond the bound charged
+instead of held; a maintenance pass that goes on after a failed step; `unit-too-long` taken for a fault; an unknown
+outcome made again in place. Each failed at least one case on every leg it concerns (the worker's, the start's and
+the pass's on both stores, the routes' on both legs), and none failed to compile. Twenty-two of the 24 contract cases
+fail under at least one; the two others state what an idle claim leaves and the production bound.
 
 **Statement trace of Chronicle's PostgreSQL suites** (`trace/comparison.txt`; the method of 9.5 on the complete
 runner: 226 suites in 16 groups, about 4.15 million statements and 620,000 units a run; three runs of the base
@@ -1102,6 +1103,19 @@ both trees run the same suites in the same groups).
 
 The order of statements across sessions was not compared. Nothing was built for C6 and C7 on PostgreSQL, and the
 trace shows it: no statement text is new and none is gone.
+
+After the review's follow-up one more run (the follow-up's product code on the base, the base's cases) gave the
+same: 3,836 statement texts, none new and none gone; six of the 3,710 constant ones executed another number of
+times. One of them, a candidates statement of the claim order, had one count in all three runs of the base and
+another in all four of the slice, which looked like the slice's doing. So the suites that claim were run alone, base
+against slice (`trace/suites/summary.txt`). Seven of them are identical in every unit shape and every count:
+`AnnotationContinuationTest` (198,802 statements, two runs of each tree), `TransientRecordPostgresTest`,
+`PublicationPostgresTest`, `ProviderCoolDownPostgresTest`, `ClaimRulePostgresTest`, `ClaimOrderAuthorityTest` and
+`ClaimOrderDifferentialTest`. The count came from two suites that vary by themselves. `ClaimOrderLargeTest` restarts
+a real worker of three lanes on one job: whether a class lane or lane 0 takes it first is a race, and four runs of
+each tree gave 4, 3, 3, 4 deferrals on the base and 3, 4, 3, 3 on the slice. `ClaimOrderReplayTest` runs no worker,
+no route and no start (the two trees differ in nothing it executes); how many jobs its class lanes defer follows the
+random ids of 892 sources: seven runs of each tree gave 14 to 24 deferrals on the base and 18 to 26 on the slice.
 
 ### 10.5 Found, and what is open
 
