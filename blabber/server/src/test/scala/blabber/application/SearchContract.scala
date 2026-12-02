@@ -272,6 +272,27 @@ trait SearchContract { self: ContractBase =>
     } yield () } })
   }
 
+  test(s"the projection at start hands a batch whose projections have more chunks together than one source may have (${blabber.retrieval.MessageProjection.MaxSourceChunks}) to the index in parts too, though its bodies are light: two bodies whose chunks are exactly that many are one call, and the next message is another, in the batch's one unit of work [${label}]") {
+    // The smallest chunks a configuration permits: a body of 200,000 bytes is 50,000 chunks, and 400,004 bytes of
+    // bodies, well within the weight of one call, are 100,001 chunks.
+    val small = SearchSetup(None, ponygirls.retrieval.CandidatePolicy.candidatesPerLeg, blabber.retrieval.ProjectionPolicy(4))
+    val roomy = limits.copy(bodyBytes = 249999, postsPerMinute = 6000)
+    val bodies = Vector("sea " * 50000, "sea " * 49999 + "bay ", "sea!")
+    run(around(new IndexCallsStore(_)).use { (store, index) => World.create(store, store, roomy, PostLimiter.Capacity, othersDirectAllowed = true, small).flatMap { world => for {
+      _ <- world.attach(Alice, "pi:a1", "api")
+      _ <- bodies.traverse_(body => world.post(Alice, "pi:a1", body))
+      before <- (world.store.used, index.units, index.handed).tupled
+      _ <- world.search.reproject
+      after <- (world.store.used, index.units, index.handed).tupled
+      sources = (seqs: Range) => seqs.toVector.map(blabber.storage.SearchSource.id(MainRoom, _))
+      _ = assertEquals(after._1.ended - before._1.ended, 2 + 2)
+      _ = assertEquals(after._2.drop(before._2.size), Vector(IndexCalls(Vector.empty, Vector(sources(1 to 2), sources(3 to 3))), IndexCalls(Vector.empty, Vector.empty)))
+      _ = assertEquals(after._3.drop(before._3.size), Vector((2, 400000L), (1, 4L)))
+      found <- world.find(Alice, "sea", limit = 1)
+      _ = assertEquals(found.total, 3L)
+    } yield () } })
+  }
+
   check("F5: equal scores are ordered by numeric sequence across a digit boundary, whether or not a hidden message precedes them") { world =>
     /** Alice's view of two messages of equal score: the same words in another order. */
     def ordered(hidden: Boolean): IO[Vector[String]] = fresh { other => for {
