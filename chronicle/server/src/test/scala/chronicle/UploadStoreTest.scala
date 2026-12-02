@@ -14,6 +14,7 @@ import scala.concurrent.duration.*
   * the policy, whose production value TimingDefaultsTest pins. What the maintenance does for uploads is
   * StorageMaintenanceContract's. */
 abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import UploadFixtures.*
   import ArchiveStateFixtures.{claim,pass,reads}
   private val mebibyte=1024*1024

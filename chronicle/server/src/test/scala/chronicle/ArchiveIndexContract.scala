@@ -22,6 +22,7 @@ import scala.collection.mutable.ListBuffer
   * ArchivePublishedFormatTest the two named "Blackbox GoodCommunication ...". Each of those suites says of the cases
   * it keeps why PostgreSQL alone has them. The last cases state the port's guarantees. */
 abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   private def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   private val east=List(1.0,0.0,0.0)
   private def snapshot(texts: List[String]): IngestRequest = {
