@@ -6,7 +6,7 @@ import chronicle.api.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.{Clock, Instant}
 import java.util.UUID
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, OwnedServer, RecordingWire, TestDatabase, WireRequest}
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, FaultProxy, OwnedServer, ReadView, RecordingWire, SnapshotQuery, TestDatabase, UnitLimits, WireRequest}
 import scala.concurrent.duration.FiniteDuration
 
 /** A database of its own on the ClickHouse server the runner owns (`nix/tests/with-owned-clickhouse.py`, started by
@@ -21,24 +21,39 @@ final class ClickHouseFixture extends AutoCloseable {
     value
   }
   /** An engine over the database: a writer of its own, as a process is. It makes no table. */
-  def engine(): ClickHouseEngine = opened(ClickHouseEngine.resource(Engines.config(db, Engines.Units)))
+  def engine(): ClickHouseEngine = engine(Engines.Units)
+  /** The same with these bounds of a unit in the place of production's. */
+  def engine(units: UnitLimits): ClickHouseEngine = opened(ClickHouseEngine.resource(Engines.config(db, units)))
   /** An engine whose statements are recorded; opening it makes the engine's two tables, which records two statements. */
   def recorded(): (ClickHouseEngine, RecordingWire) = {
     val wire = new RecordingWire(db.wire())
     opened(Engines.over(db, Engines.Units, wire)) -> wire
   }
-  def storage(engine: ClickHouseEngine): ClickHouseStorage = new ClickHouseStorage(engine, global)
+  /** A storage over `engine`, as a server configured with `config` has it. */
+  def storage(engine: ClickHouseEngine, config: Config): ClickHouseStorage = new ClickHouseStorage(engine, config, IndexProfileCatalog.current(config), global)
+  def storage(engine: ClickHouseEngine): ClickHouseStorage = storage(engine, ClickHouseFixture.config)
   /** A storage over an engine of its own. */
   def storage(): ClickHouseStorage = storage(engine())
+  /** An engine whose statements pass through a proxy, which a case arms with the faults it wants; opening it makes the
+    * engine's two tables. */
+  def proxied(units: UnitLimits = Engines.Units): (ClickHouseEngine, FaultProxy) = {
+    val proxy = new FaultProxy(db.server.uri)
+    releases.push(cats.effect.IO(proxy.close()))
+    opened(Engines.over(db, units, db.wire(proxy.uri))) -> proxy
+  }
   def close(): Unit = try while (!releases.isEmpty) releases.pop().unsafeRunSync() finally db.close()
 }
 object ClickHouseFixture {
   def apply[A](work: ClickHouseFixture => A): A = { val fixture = new ClickHouseFixture; try work(fixture) finally fixture.close() }
+  /** The suites' configuration, for a storage whose case gives none. */
+  lazy val config: Config = Fixtures.config()
 
   /** What a statement of the engine is, by its text and its parameters: the names the cases of a unit's cost use. */
+  /** The text of a statement as it was sent. */
+  def text(request: WireRequest): String = request.query.toMap.getOrElse("query", new String(request.body, UTF_8))
   def named(request: WireRequest): String = {
     val parameters = request.query.toMap
-    val text = parameters.getOrElse("query", new String(request.body, UTF_8))
+    val text = this.text(request)
     def count(prefix: String): Int = parameters.keysIterator.count(_.startsWith(prefix))
     if (text.startsWith("CREATE TABLE IF NOT EXISTS ")) "create " + text.stripPrefix("CREATE TABLE IF NOT EXISTS ").takeWhile(char => char.isLetterOrDigit || char == '_')
     else if (text.startsWith("INSERT INTO incarnation")) "registration"
@@ -49,7 +64,18 @@ object ClickHouseFixture {
     else if (parameters.contains("param_kind") && parameters.contains("param_key")) s"key of ${parameters("param_kind")}"
     else if (parameters.contains("param_kind") && parameters.contains("param_limit")) s"range of ${parameters("param_kind")}"
     else if (count("param_k") + count("param_r") > 0) "several reads"
+    else if (text.startsWith("INSERT INTO ch_")) "staged " + text.stripPrefix("INSERT INTO ").takeWhile(char => char.isLetterOrDigit || char == '_')
+    else if (text.startsWith("WITH ")) statement(text)
     else text.take(60)
+  }
+  /** A statement of the storage's own: what it selects, and of which tables. */
+  private def statement(text: String): String = {
+    val select = text.indexOf(") SELECT ")
+    val selected = if (select < 0) text else text.substring(select + 2)
+    val what = if (selected.contains("base64Encode(substring(value")) "a window of a value" else if (selected.startsWith("SELECT ordinal, value ")) "values"
+      else if (selected.contains("toUInt64(cost)")) "costs" else if (selected.contains("message_id = ")) "locate" else if (selected.contains("n2 AS described")) "cost of a description"
+      else if (selected.contains("FROM jobs")) (if (selected.contains("key, body AS body")) "jobs" else "costs of jobs") else selected.take(40)
+    s"statement: $what"
   }
 }
 
@@ -59,10 +85,11 @@ object ClickHouseFixture {
   * another is no case of this backend, and a member of [[ClickHouseStore]] for a part that is not built raises
   * [[NotBuilt]]. */
 object ClickHouseAdapter extends StoreAdapter {
-  /** None beside the start, the users and the epochs, which every store has (slice A0). */
-  override val parts: Set[StorePart] = Set.empty
+  /** Beside the start, the users and the epochs, which every store has (slice A0): sources and their revisions, with
+    * the reads of a session's description and messages and the status page (slice A1). */
+  override val parts: Set[StorePart] = Set(StorePart.Content)
   def store(config: Config)(run: ContractStore => Unit): Unit = ClickHouseFixture { fixture =>
-    val store = new ClickHouseStore(config, fixture.storage())
+    val store = new ClickHouseStore(config, fixture.storage(fixture.engine(), config), () => fixture.storage(fixture.engine(), config))
     store.lifecycle.start(store.declaration(config), _ => ())
     run(store)
   }
@@ -72,7 +99,7 @@ object ClickHouseAdapter extends StoreAdapter {
 
 /** One started store for one case. What a case arranges or observes beside the ports is read and written through the
   * storage's own units and building blocks, in this file and not in the suites. */
-final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage) extends ContractStore {
+final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, another: () => ClickHouseStorage) extends ContractStore {
   private def later(what: String, slice: String): Nothing = throw new NotBuilt(what, slice)
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
   val epochs: AccessEpochs = storage
@@ -80,25 +107,62 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage) 
   def declaration(declared: Config): ArchiveDeclaration = ArchiveDeclaration.of(declared, IndexProfileCatalog.current(declared))
   /** The store's clock: the server's, as a unit reads it with its head. */
   def now: Instant = Instant.ofEpochMilli(storage.reading(_.stamp))
-  /** The users as owners, each with its target, at one head. The store keeps no job yet, and no owner has made an
+  /** The jobs with their sources and the users as owners, each with its target, at one head. No owner has made an
     * indexing choice: the account plane is not built, so every owner's indexing is the configuration's default. */
   def queue: QueueSnapshot = storage.reading { view =>
     val targets = Users.rest(view, TargetRow.kind, view.range(TargetRow.kind.page()(None, Users.PageRows))).map(TargetRow.value).toMap
     val owners = Users.all(view).flatMap(user => targets.get(user.id).map(target =>
       user.id -> QueueSnapshot.Owner(user.id, user.enabled, target.profile, target.epoch, config.indexingPolicy.defaultEnabled, 0L)))
-    QueueSnapshot(Instant.ofEpochMilli(view.stamp), Nil, owners.toMap)
+    val sources = Users.rest(view, SrcRow.kind, view.range(SrcRow.kind.page()(None, Users.PageRows))).map(SrcRow.value).map(source => source.id -> source).toMap
+    val jobs = Users.rest(view, JobRows.kind, view.range(JobRows.kind.page()(None, Users.PageRows))).map(row => JobRows.value(JobRows.kind, row.body))
+    def instant(milliseconds: Long): Instant = Instant.ofEpochMilli(milliseconds)
+    QueueSnapshot(instant(view.stamp), jobs.toList.map { job =>
+      val source = sources(job.source)
+      QueueSnapshot.Row(ClaimRule.Job(job.id, job.source, job.revision, job.profile, job.state, job.attempts, job.until.map(instant), job.indexingEpoch, job.total,
+        Some(instant(job.waitingSince)), Some(job.bulk)), source.owner, source.head, source.tombstone)
+    }, owners.toMap)
   }
   def disable(user: String): Unit = storage.writing(Users.enable(_, user, false))
   def enable(user: String): Unit = storage.writing(Users.enable(_, user, true))
 
   // Content (slice A1).
-  def archive: SessionArchive & SessionReads = later("SessionArchive", "A1")
-  def opened(): SessionArchive = later("SessionArchive", "A1")
-  def headSnapshot(reader: String, id: UUID): IngestRequest = later("SessionArchive", "A1")
-  def ingestLegacy(owner: String, request: IngestRequest): IngestReceipt = later("SessionArchive", "A1")
-  def raw(reader: String, id: UUID, revision: Int): RawResult = later("RawStore", "A6")
-  def messagesWithin(reader: String, id: UUID, offset: Int, limit: Int, view: ContentView, pageBytes: Long): MessagesResult = later("SessionReads", "A1")
-  def leftBehind(source: UUID): Int = later("SessionArchive", "A1")
+  def archive: SessionArchive & SessionReads = storage
+  /** A storage over an engine of its own on the same database, as a process started beside the first has one. */
+  def opened(): SessionArchive = another()
+  /** The head revision as it is stored, for a reader that may read the source: its envelope, its messages by the
+    * storage's own pages and its raw files from the staged rows that its segments name, all in one unit. */
+  def headSnapshot(reader: String, id: UUID): IngestRequest = storage.reading { view =>
+    val (source, _, _) = Reads.source(view, reader, id)
+    stored(view, source, Reads.revision(view, id, source.head))
+  }
+  private def stored(view: ReadView, source: StoredSource, revision: StoredRevision): IngestRequest = {
+    val held = Content.Held(source.owner, revision)
+    val messages = (0 until revision.messages by 1000).toList.flatMap(from => Content.values(view, held, Content.sizes(view, held, from, math.min(revision.messages, from + 1000))).map(Content.message))
+    revision.request.copy(messages = messages, files = files(view, held))
+  }
+  /** The raw files of a revision: the rows of `ch_raw` under the stages its segments name, each file's in the order
+    * of their offsets, which must follow one another from 0 to the file's bytes. Whole files in one answer: a case's
+    * read, where the raw port reads windows (slice A6). */
+  private def files(view: ReadView, held: Content.Held): List[RawFile] = {
+    val place = ChronicleTables.SegmentTables.indexOf(ChronicleTables.Raw) + 1
+    val rows = view.select(SnapshotQuery(s"SELECT toUInt32(file) AS file, toUInt64(byte_offset) AS offset, content FROM ${ChronicleTables.Raw.name} WHERE ${held.rows(place)} LIMIT 100000",
+      List(held.table), held.parameters))(record => (record.whole("file").toInt, record.whole("offset"), record.text("content")))
+    held.revision.files.zipWithIndex.map { (file, index) =>
+      val segments = rows.filter(_._1 == index).sortBy(_._2)
+      val offsets = segments.scanLeft(0L)((offset, segment) => offset + segment._3.getBytes(UTF_8).length)
+      Check(segments.map(_._2) == offsets.init && offsets.last == file.bytes, "test", s"the raw rows of file $index do not follow one another to its ${file.bytes} bytes")
+      RawFile(file.path, file.sha256, segments.map(_._3).mkString)
+    }
+  }
+  def ingestLegacy(owner: String, request: IngestRequest): IngestReceipt = storage.ingest(owner, request, LegacyStart.judged(request))
+  def raw(reader: String, id: UUID, revision: Int): RawResult = storage.reading { view =>
+    val (source, _, _) = Reads.source(view, reader, id)
+    Check(revision > 0, "invalid", "content revision must be positive")
+    RawResult(files(view, Content.Held(source.owner, Reads.revision(view, id, revision))), revision)
+  }
+  def messagesWithin(reader: String, id: UUID, offset: Int, limit: Int, view: ContentView, pageBytes: Long): MessagesResult =
+    storage.messages(reader, id, offset, limit, Some(view), ReadBudget.unrestricted, pageBytes)
+  def leftBehind(source: UUID): Int = later("the owner's purge", "A5")
   // Jobs (A2).
   def queueRow(job: UUID): QueueRow = later("JobClaims", "A2")
   def plant(job: UUID)(change: QueueRow => QueueRow): Unit = later("JobClaims", "A2")
