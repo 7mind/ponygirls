@@ -266,6 +266,9 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
       // The unit found the lease valid and sent its block, which the server refused: no slot was written.
       assertEquals((statements.count(_ == "block"), slots(fixture)), (1, blocks), s"$operation: $statements")
       val left = jobOf(storage, receipt.jobId)
+      // The same call once a unit's read finds the lease ended: the same answer, and no block is sent.
+      val late = sent(wire) { assertEquals(try run(claim) catch { case refused: DomainError => refused.code }, answer, s"$operation after the lease's end") }
+      assert(!late.contains("block") && jobOf(storage, receipt.jobId) == left, s"$operation after the lease's end: $late")
       storage.fail(owned(storage).getOrElse(fail("the lease has ended: the job is claimable")), AnnotationAttempts.exhaustedCode)
       (answer, leased, left)
     }
@@ -276,7 +279,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals((reported, unreported.completed, unreported.total), (false, 0, None))
     val (accepted, _, _) = expiring(Units.Checkpoint)(claim => storage.checkpoint(claim, key(claim, 0), value))
     assertEquals(accepted, "stale-claim")
-    assertEquals(values(fixture), (0L, 1L), "the value staged for the refused unit is named by no row")
+    assertEquals(values(fixture), (0L, 2L), "the values staged for the refused unit and for the call after it are named by no row")
     // Each of the three jobs: an ingest, a claim, the reclaim and its failure record; nothing of the refused units.
     assertEquals(slots(fixture), before + 3 * 4)
   }}
