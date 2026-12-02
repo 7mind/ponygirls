@@ -69,21 +69,18 @@ object BearerForm {
   *    says, a list is one to sixteen distinct non-empty texts without control characters ([[AccountScopes.wellFormed]]).
   *    A list the rule refuses is `invalid`, before any lock and any write.
   *  - `tokenIds`, `ownerTokens`, `bearerForm`: see each.
-  *  - `revokedKept`: of the issued tokens of an owner that are revoked, the newest so many are kept (by creation time,
-  *    then id); the others are removed when a token of the owner is revoked. 100 is the standard.
   *
   * No rule value changes these: the name of an issued token is 1 to 128 characters, none of them a control character
   * (another name is `invalid` before anything is written; the name of a token that configuration manages is kept as
-  * its row gives it); an owner holds at most 100 tokens that are not revoked, issued and managed together
+  * its row gives it); of the issued tokens of an owner that are revoked the 100 newest are kept, by creation time and
+  * then id, and the others removed when one more token of the owner is revoked; an owner holds at most 100 tokens that are not revoked, issued and managed together
   * (an issue beyond it is `invalid`); a token that configuration manages is not revoked (`forbidden`) and is neither
   * revoked for its owner's state nor removed with the revoked ones; a session is live only before its end, by the
   * store's clock, and no operation gives a session an end. */
-final case class AccountRules(scopes: Vector[String] => Boolean, tokenIds: TokenIds, ownerTokens: OwnerTokens, revokedKept: Int, bearerForm: BearerForm) {
-  require(revokedKept >= 0, "the number of revoked tokens kept is not negative")
-}
+final case class AccountRules(scopes: Vector[String] => Boolean, tokenIds: TokenIds, ownerTokens: OwnerTokens, bearerForm: BearerForm)
 object AccountRules {
   /** The rules of a service with one authority, as the library was before a service could state another: tokens carry
     * `AccountScopes.Api` and no other list, ids are `issued-<uuid>`, an owner that is not eligible has its tokens
-    * revoked, the 100 newest revoked tokens of an owner are kept, and only a canonical secret is looked up. */
-  val standard: AccountRules = AccountRules(_ == AccountScopes.Api, TokenIds.Prefixed, OwnerTokens.Revoked, Accounts.maximumRetainedRevoked, BearerForm.Canonical)
+    * revoked, and only a canonical secret is looked up. */
+  val standard: AccountRules = AccountRules(_ == AccountScopes.Api, TokenIds.Prefixed, OwnerTokens.Revoked, BearerForm.Canonical)
 }

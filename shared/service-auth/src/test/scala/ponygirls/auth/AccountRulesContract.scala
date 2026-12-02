@@ -245,7 +245,7 @@ trait AccountRulesContract extends munit.FunSuite {
     }
   }
 
-  test("a token that configuration manages: listed as configured with its scopes and its creation time, authenticated as an issued one is, not revoked by its owner (forbidden), by an installation or by the core, and not removed with the revoked ones") {
+  test("a token that configuration manages: listed as configured with its scopes and its creation time, authenticated as an issued one is, not revoked by its owner (forbidden), by an installation or by the core") {
     withRepository { repository =>
       val accounts = new Accounts(repository)
       val (session, bob) = (signIn(accounts, "alice"), signIn(accounts, "bob"))
@@ -271,17 +271,10 @@ trait AccountRulesContract extends munit.FunSuite {
       assertEquals((accounts.bearer(users, secret), accounts.bearer(users, issued.secret)), (Some(bearer), None))
       accounts.revokeTokens("alice")
       assertEquals(repository.token("managed-read"), Some(managed))
-      // A managed row that is stored revoked (a store carried from elsewhere) is refused, and not removed with the
-      // revoked issued ones: the rule keeps one of those here, and removes the older.
-      val keepingOne = ruled(repository, AccountRules.standard.copy(revokedKept = 1))
+      // A managed row that is stored revoked (a store carried from elsewhere) is refused.
       val revokedSecret = Secrets.generate()
-      val revoked = managedToken(repository, "alice", "managed-revoked", revokedSecret, AccountScopes.Api, at = Instant.parse("2000-01-01T00:00:00Z"), revoked = true)
+      managedToken(repository, "alice", "managed-revoked", revokedSecret, AccountScopes.Api, revoked = true)
       assertEquals(accounts.bearer(users, revokedSecret), None)
-      val again = signIn(accounts, "alice")
-      val later = keepingOne.issue(users, again.credential, "Revoked later")
-      keepingOne.revoke(users, again.credential, later.token.id)
-      assertEquals(repository.tokens("alice").filter(_.revoked).map(_.id).toSet, Set("managed-revoked", later.token.id))
-      assertEquals(repository.token("managed-revoked"), Some(revoked))
     }
   }
 
@@ -303,38 +296,25 @@ trait AccountRulesContract extends munit.FunSuite {
     }
   }
 
-  test("the revoked tokens kept: of an owner's revoked issued tokens the newest so many stay, by creation time and then id, 100 under the standard rules and the rule's number under another; none is removed before one more is revoked") {
+  test("the revoked tokens kept: of an owner's revoked issued tokens the 100 newest stay, by creation time and then id; none is removed before one more is revoked, and a revoked token that configuration manages is neither counted nor removed") {
     withRepository { repository =>
       def revokedRow(owner: String, number: Int): StoredToken =
         StoredToken(f"issued-$owner-$number%03d", owner, Secrets.digest(s"synthetic revoked $owner $number"), s"Revoked $number", At.plusSeconds(number.toLong), true, AccountScopes.Api, false)
-      // 102 revoked rows of alice, as a store holds that was written under a rule that keeps more; bob has fewer,
-      // two of them of one instant, between which the id decides.
-      (1 to 102).foreach(number => repository.insertToken(revokedRow("alice", number)))
+      // 100 revoked rows of alice: 99 of an instant each and one more of the oldest instant, between which the id
+      // decides; and an older revoked row that configuration manages. Bob has fewer.
+      (1 to 99).foreach(number => repository.insertToken(revokedRow("alice", number)))
+      repository.insertToken(revokedRow("alice", 1).copy(id = "issued-alice-001-a", digest = Secrets.digest("synthetic twin")))
+      managedToken(repository, "alice", "managed-revoked", Secrets.generate(), AccountScopes.Api, at = At, revoked = true)
       (1 to 5).foreach(number => repository.insertToken(revokedRow("bob", number)))
-      repository.insertToken(revokedRow("bob", 6).copy(id = "issued-bob-005-a", digest = Secrets.digest("synthetic twin"), createdAt = At.plusSeconds(5)))
-      val standard = new Accounts(repository)
-      val session = signIn(standard, "alice")
-      val issued = standard.issue(users, session.credential, "Revoked now")
-      assertEquals(repository.tokens("alice").count(_.revoked), 102, "a sign-in or an issue removed revoked tokens")
-      standard.revoke(users, session.credential, issued.token.id)
-      // 103 revoked: the 100 newest stay, which are the one revoked now (created today) and the rows 4 to 102.
-      assertEquals(repository.tokens("alice").filter(_.revoked).map(_.id).toSet, (4 to 102).map(number => f"issued-alice-$number%03d").toSet + issued.token.id)
-      assertEquals(repository.tokens("bob").size, 6)
-      // Another number: 3 of bob's 7 stay, the newest by creation time and then id.
-      val keepingThree = ruled(repository, AccountRules.standard.copy(revokedKept = 3))
-      val bob = signIn(keepingThree, "bob")
-      val last = keepingThree.issue(users, bob.credential, "Bob's last")
-      keepingThree.revoke(users, bob.credential, last.token.id)
-      assertEquals(repository.tokens("bob").filter(_.revoked).map(_.id).toSet, Set(last.token.id, "issued-bob-005", "issued-bob-005-a"))
-      // None kept, and everything kept.
-      val keepingNone = ruled(repository, AccountRules.standard.copy(revokedKept = 0))
-      val next = keepingNone.issue(users, bob.credential, "Bob's next")
-      keepingNone.revoke(users, bob.credential, next.token.id)
-      assertEquals(repository.tokens("bob"), Vector.empty)
-      val keepingAll = ruled(repository, AccountRules.standard.copy(revokedKept = Int.MaxValue))
-      (1 to 3).map(number => keepingAll.issue(users, session.credential, s"More $number")).foreach(token => keepingAll.revoke(users, session.credential, token.token.id))
-      assertEquals(repository.tokens("alice").count(_.revoked), 103)
-      intercept[IllegalArgumentException](AccountRules.standard.copy(revokedKept = -1))
+      val accounts = new Accounts(repository)
+      val session = signIn(accounts, "alice")
+      val issued = accounts.issue(users, session.credential, "Revoked now")
+      assertEquals(repository.tokens("alice").count(_.revoked), 101, "a sign-in or an issue removed revoked tokens")
+      accounts.revoke(users, session.credential, issued.token.id)
+      // 101 revoked issued tokens: the 100 newest stay, so the older of the two of the oldest instant goes, by its id.
+      assertEquals(repository.tokens("alice").filter(_.revoked).map(_.id).toSet,
+        (2 to 99).map(number => f"issued-alice-$number%03d").toSet + "issued-alice-001-a" + issued.token.id + "managed-revoked")
+      assertEquals(repository.tokens("bob").size, 5)
     }
   }
 
