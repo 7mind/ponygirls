@@ -23,6 +23,10 @@ private[clickhouse] object Names {
   val Job = "retrieval.job"
   val Accepted = "retrieval.accepted"
   val Publication = "retrieval.publication"
+  /** The queue: one row for each job that can be claimed, now or once its time has come ([[DueRow]], [[Queue]]). */
+  val Due = "retrieval.due"
+  /** The layout of a namespace's rows: its number ([[ClickHouseRetrieval.Layout]]), under the namespace's key. */
+  val Layout = "retrieval.layout"
 
   /** A head's chunks as queries by words read them: the text index is over `words`. */
   val Chunks: StagedTable = StagedTable("retrieval_chunks", List(StagedColumn.Text("chunk_id"), StagedColumn.Text("body"), StagedColumn.Text("provenance"),
@@ -136,31 +140,95 @@ private[clickhouse] enum JobState(val code: String) {
 /** The indexing job of a source's head: one row per source, replaced when a new head queues a job. `fence` counts its
   * claims and supersessions, `run` never changes. `lease`: until when the current claim holds it, on the server's
   * clock in milliseconds. `retry`: its earliest retry on the caller's clock in microseconds. `preference`: the fence
-  * of the owners' preferences its last claim was taken under. */
+  * of the owners' preferences its last claim was taken under. `queue`: where its row of the queue is ([[Queue]]: the
+  * head of the unit that put that row), none while it has no such row. */
 private[clickhouse] final case class JobRow(id: String, epoch: Long, profile: String, run: String, state: JobState, fence: Long, attempts: Int, lease: Option[Long],
-  retry: Option[Long], preference: Option[Long]) {
+  retry: Option[Long], preference: Option[Long], queue: Option[Long]) {
+  /** Queued or claimed: the job can still be claimed, at once or later. */
+  def unfinished: Boolean = state == JobState.Queued || state == JobState.Running
   /** `n1`, the instant from which the job is due, in microseconds: a queued job's earliest retry on the caller's
     * clock, a running job's lease on the server's. */
-  private def due: Long = state match {
+  def instant: Long = state match {
     case JobState.Queued => retry.getOrElse(JobRow.AtOnce)
     case JobState.Running => Math.multiplyExact(lease.getOrElse(0L), JobRow.MicrosPerMilli)
     case JobState.Complete | JobState.Superseded => 0L
   }
   def row(key: String): Row = Row(Names.Job, key, Json.obj(
     "id" -> Json.fromString(id), "run" -> Json.fromString(run), "fence" -> Json.fromLong(fence), "attempts" -> Json.fromInt(attempts),
-    "lease" -> lease.fold(Json.Null)(Json.fromLong), "retry" -> retry.fold(Json.Null)(Json.fromLong), "preference" -> preference.fold(Json.Null)(Json.fromLong)).noSpaces,
-    Columns(profile, state.code, due, epoch, 0L, Vector.empty, Vector.empty))
+    "lease" -> lease.fold(Json.Null)(Json.fromLong), "retry" -> retry.fold(Json.Null)(Json.fromLong), "preference" -> preference.fold(Json.Null)(Json.fromLong),
+    JobRow.QueueField -> queue.fold(Json.Null)(Json.fromLong)).noSpaces,
+    Columns(profile, state.code, instant, epoch, 0L, Vector.empty, Vector.empty))
 }
 private[clickhouse] object JobRow {
   val AtOnce: Long = Long.MinValue
   val MicrosPerMilli = 1000L
-  def queued(id: String, run: String, epoch: Long, profile: String): JobRow = JobRow(id, epoch, profile, run, JobState.Queued, 0L, 0, None, None, None)
+  /** The field of a job's body that says where its row of the queue is, or that it has none. A body without the
+    * field is a job of layout 1, written before the queue: [[ClickHouseRetrieval.migrate]] gives it the field. */
+  val QueueField = "queue"
+  def queued(id: String, run: String, epoch: Long, profile: String): JobRow = JobRow(id, epoch, profile, run, JobState.Queued, 0L, 0, None, None, None, None)
+  /** Whether the row is of the layout with the queue: its body has [[QueueField]]. */
+  def settled(row: Row): Boolean = Bodies.parse(row).hcursor.downField(QueueField).succeeded
   def of(row: Row): JobRow = {
     val body = Bodies.parse(row)
     val state = JobState.values.find(_.code == row.columns.s2).getOrElse(throw Bodies.unreadable(row))
     JobRow(Bodies.string(body, "id"), row.columns.n2, row.columns.s1, Bodies.string(body, "run"), state, Bodies.long(body, "fence"), Bodies.int(body, "attempts"),
-      Bodies.optionalLong(body, "lease"), Bodies.optionalLong(body, "retry"), Bodies.optionalLong(body, "preference"))
+      Bodies.optionalLong(body, "lease"), Bodies.optionalLong(body, "retry"), Bodies.optionalLong(body, "preference"), Bodies.optionalLong(body, QueueField))
   }
+}
+
+/** The row of the queue of a job that can be claimed, at once or when its time has come: everything the claim's
+  * statement decides by, so that a claim reads the queue and neither the jobs nor the sources of the namespace.
+  * `state`, `instant` and `preference` are the job's (queued or running; [[JobRow.instant]]; the fence of the owners'
+  * preferences a running job was claimed under), `expires` and `owners` its source's.
+  *
+  * A job has the row exactly while it is unfinished, is the job of its source's head (their epochs are equal), and
+  * its source is eligible and targets the job's profile ([[DueRow.of]]): what no passing of time and no account's
+  * preference changes. Whether the job is due is then a matter of the two clocks, of the source's expiry and of its
+  * owners' preferences, which the statement compares at each claim. The row is written and deleted in the unit that
+  * writes the row of the job or of the source it is made of, never in another. */
+private[clickhouse] final case class DueRow(state: JobState, instant: Long, preference: Long, expires: String, owners: Vector[String]) {
+  def row(key: String): Row = Row(Names.Due, key, "", Columns(state.code, expires, instant, preference, 0L, Vector.empty, owners))
+}
+private[clickhouse] object DueRow {
+  /** The row of the queue that the job has beside this row of its source; none for a job that cannot be claimed
+    * whatever the time. */
+  def of(job: JobRow, source: SourceRow): Option[DueRow] =
+    Option.when(job.unfinished && job.epoch == source.epoch && source.eligible && source.target == job.profile)(
+      DueRow(job.state, job.instant, job.preference.getOrElse(0L), source.expires, source.owners))
+}
+
+/** Where the rows of a queue are. The queue of one profile in one namespace is the rows of [[Names.Due]] whose keys
+  * begin with the namespace, `/`, the profile's id and `/`. Then come [[Queue.Digits]] binary digits and `/`, then
+  * the source in base64url form, as in every key of the index.
+  *
+  * The digits are the head of the unit that put the row (`view.head`: the slot of the newest header when that unit
+  * opened), not a time of any clock. A row is put under the head of its unit, changed in place while it is there,
+  * and deleted; a key that was deleted is never written again. Units commit in the order of their heads (the engine:
+  * a unit lands only in the slot after the head it read), so a row that is put later has a greater key, and what a
+  * reader once found, at the state of some head, to be the least key of the queue stays below every row that is put
+  * afterwards: the rows before it are deleted for good. An index keeps that bound in memory
+  * ([[ClickHouseRetrieval.floor]]) and declares the queue from it on, so a claim does not read the rows of the jobs
+  * that were finished before, which stay in the table until the engine collects.
+  *
+  * The digits order nothing a caller sees: a claim takes the first source by id among the rows it reads. */
+private[clickhouse] object Queue {
+  /** Heads below 2^48: at a thousand units a second, nine thousand years. */
+  val Digits = 48
+  def digits(head: Long): String = {
+    require(head >= 0L && head < (1L << Digits), "a head of the log within the digits of a queue's key")
+    val bits = java.lang.Long.toBinaryString(head)
+    "0" * (Digits - bits.length) + bits
+  }
+  def head(digits: String): Long = java.lang.Long.parseLong(digits, 2)
+  /** The beginnings that the digits of every head from `floor` on have, and of no head below it: for each digit of
+    * `floor` that is 0, the digits before it and a 1; and the digits of `floor` itself. At most [[Digits]] + 1 of
+    * them, no two of which begin the same digits. Every head: the empty beginning. */
+  def from(floor: Long): Vector[String] =
+    if (floor <= 0L) Vector("")
+    else {
+      val bits = digits(floor)
+      bits.indices.collect { case place if bits(place) == '0' => bits.substring(0, place) + "1" }.toVector :+ bits
+    }
 }
 
 /** What one `accept` added to a job (design 5.6): the stage its vectors are under and the ordinals that stage holds,
