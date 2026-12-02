@@ -86,6 +86,19 @@ final class StoreClock(start: Instant) extends Clock {
   override def withZone(zone: ZoneId): Clock = this
 }
 
+/** The request whose rules an ingest of a legacy start is judged by (ContractStore.ingestLegacy). */
+object LegacyStart {
+  /** A start of the domain: it stands in the place of the legacy one where the rules of an ingest are judged. */
+  val placed: String = "2000-01-01T00:00:00Z"
+  /** `request` with a start of the domain. Its own start is a text `java.time.Instant.parse` reads: no release
+    * admitted another, so none is planted. */
+  def judged(request: IngestRequest): IngestRequest = {
+    val started=request.metadata.startedAt.getOrElse(throw DomainError("test","a legacy ingest has a start"))
+    Check(scala.util.Try(Instant.parse(started)).isSuccess,"test","a legacy start is a text Instant.parse reads: no release stored another")
+    request.copy(metadata=request.metadata.copy(startedAt=Some(placed)))
+  }
+}
+
 /** One empty store for one case of a contract suite: its ports, and what a case arranges or observes that no port gives.
   * A suite states its behaviour once against this trait; both backends honour every member. */
 trait ContractStore extends QueueHooks with ActivityHooks {
@@ -159,6 +172,14 @@ trait ContractStore extends QueueHooks with ActivityHooks {
 
   /** The head revision as it was stored (no production read materializes a whole revision). */
   def headSnapshot(reader: String,id: UUID): IngestRequest
+  /** An ingest as a release before the start's domain made it (owner decision Q282): `request`, whose start is a text
+    * that `java.time.Instant.parse` reads and the time rule of search does not place (SearchPolicy), is stored as
+    * that release stored it, the start as it is written. No port stores such a start any more: an ingest and an
+    * upload refuse it `invalid`. The revisions those releases stored are still read as they are. Every other rule of
+    * an ingest applies to `request`. PostgreSQL: the port's ingest of the request with a start of the domain, and then
+    * the request's own start wherever the store keeps a revision's start (PostgresStore.ingestLegacy says where); in
+    * memory: the archive's ingest, its rules judged of the request with a start of the domain. */
+  def ingestLegacy(owner: String,request: IngestRequest): IngestReceipt
   /** The first page of a view's chunks. */
   def chunks(reader: String,id: UUID,view: ContentView): ChunksResult = archive.pageChunks(reader,id,0,100,Some(view))
   /** The page of a view's chunks with ordinals in [offset, offset+limit). */
@@ -253,6 +274,7 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def retire(generation: UUID): Unit = value.retireGeneration(generation)
   def leftover(generation: UUID)(body: => Unit): Unit = value.leftover(generation)(body)
   def headSnapshot(reader: String,id: UUID): IngestRequest = value.headSnapshot(reader,id)
+  def ingestLegacy(owner: String,request: IngestRequest): IngestReceipt = value.ingestLegacy(owner,request)
   def raw(reader: String,id: UUID,revision: Int): RawResult = value.raw(reader,id,Some(revision))
   def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult = value.messagesWithin(reader,id,offset,limit,Some(view),ReadBudget.unrestricted,pageBytes)
   def job(id: UUID): JobRecord = value.jobRecord(id)

@@ -467,8 +467,12 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     targets(owner)=OwnerTarget(profile,if(sources.values.exists(_.owner==owner)) target(owner).epoch+1 else 0)
   }
   private def key(r: IngestRequest) = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson,r.source)))
-  def ingest(owner: String,r: IngestRequest): IngestReceipt = synchronized {
-    SnapshotValidation.validate(r,config)
+  def ingest(owner: String,r: IngestRequest): IngestReceipt = ingest(owner,r,r)
+  /** ContractStore.ingestLegacy: `r` stored, the rules of an ingest judged of `r` with a start of the domain. */
+  def ingestLegacy(owner: String,r: IngestRequest): IngestReceipt = ingest(owner,r,LegacyStart.judged(r))
+  /** `r` stored as the source's next revision, once `judged` passes the rules of an ingest. */
+  private def ingest(owner: String,r: IngestRequest,judged: IngestRequest): IngestReceipt = synchronized {
+    SnapshotValidation.validate(judged,config)
     Check(enabled(owner),"unauthorized","owner disabled")
     val k=key(r); val digest=Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson,r)))
     receipts.get((owner,k,r.requestId)) match {
