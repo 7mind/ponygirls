@@ -15,8 +15,31 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-02 08:04 UTC, host clock)
+## State and how to resume (2026-12-02 09:31 UTC, host clock)
 
+- **Update 2026-12-02 09:31 UTC (read this first; the bullets below are older).** `main` is `455be7d1`.
+  The integration branch `agent/storage-ports-2` (head `f8e6ac43` before this document's commit) holds
+  beyond it C1 with C1-2, X2c, B2 with B2-merge and R1. **A security finding stopped part of X1a: the
+  grant of Q278 (`ALTER DELETE` for a service's own ClickHouse user) lets that user read every other
+  service's data on the server; reproduced by the author and again by the integrator; nothing on `main`
+  or the integration branch has the grant; Q308 asks the owner who runs collection.** X1a's engine part
+  is being delivered without the grant by a new author (X1a-E, a gate of both model families), which
+  also checks whether today's five privileges are tight against the same class: **a leak there would be
+  a hole on `main`; read its result first.** X6's first review showed that the head check narrows the
+  independent review's void-header finding to the protocol's base assumption and does not close it; the
+  integrator's direction is in the Log (09:09 UTC). **Approved and not merged:** S2-M2 (follow-up
+  S2-M2-2: the interlock during an automatic restart) and L1 (follow-up L1-2: the initialiser's lock
+  order; a rule value removed). **Running** (ids in the Log entries of 06:19, 06:39, 06:46, 07:32, 07:51,
+  08:11, 09:23 and 09:26 UTC): S2-PC1 and A0 (Chronicle), X5 (power loss), X6, X1a-E, S2-PB3 (Blabber),
+  S2-M2-2, L1-2. Kept open for a follow-up once their question is answered: H7's agent (Q292) and G4's
+  (Q299). **To start next:** X3 (group commit) only after X6 and X1a-E are merged; L2 after L1-2; A1
+  after A0 and S2-PC1; S2-B1 after S2-PB3 and Q297; X1b after Q308. **Owner decisions pending (16):**
+  **Q308 (who runs collection: the one that matters most)**; Q292; Q293 to Q297 (Blabber); Q299; Q300 to
+  Q306 (Manure); Q307 (a bound on a retrieval source's id). **Still to be asked,** each when its slice
+  has the facts: a server-side fence for the slot, the bound on a commit in doubt and the server's clock
+  (X6's `options.md`); what holds Haystack's server stopped between a completed migration and the
+  cut-over (S2-M2-2); older engines on a collected store (X1b); the export's catalog read (with C2a);
+  Blabber's Q-B2, Q-B6, Q-B8, Q-B9; Chronicle's Q-C6 to Q-C8; a canonical token id at revocation (C2b).
 - **Update 2026-12-02 08:04 UTC (read this first; the bullets below are older).** `main` is `455be7d1`
   (the fourth landing). The integration branch `agent/storage-ports-2` (head `ce7143a9` before this
   document's commit) holds beyond it, each reviewed and merged: C1 and C1-2, X2c, **B2 with B2-merge (step 1
@@ -1935,11 +1958,96 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   counts again after each delete, and bounds deletes by hash buckets; stage ids without a clock are never
   collected; the user also sees `system` with the one table `mutations`; the floor rule assumes a clock that
   does not step.
+- 2026-12-02 08:11 UTC: **A0 started** on `f8e6ac43` (Chronicle's storage on the engine, the skeleton: the
+  package `chronicle.storage.clickhouse`, all row kinds and key layouts declared in one place, the layout row,
+  the codec of rows, `ArchiveLifecycle`'s first phase and `AccessEpochs`, the fixture's third leg on an owned
+  server, a ClickHouse lane and the check `chronicle-clickhouse-jvm` in the verify sets; nothing wired):
+  branch `agent/chronicle-clickhouse-skeleton`, worktree `.worktrees/wt-ponygirls-chronicle-clickhouse-skeleton`,
+  agent `2126c086-0c8c-4780-aa9f-f072496ae65c`, task run `54e4ab58-5406-4bc2-9d5b-ed6e46f68896`. The Chronicle
+  design says A0 can run beside S2-PC1; it is written against the ports as they are and adapts the failure
+  type when S2-PC1 lands. Chronicle's adapter chain (A0 to A7) is the longest remaining path.
+- 2026-12-02 09:09 UTC: **X6, first review round (both model families): the head check does not close F1 by
+  itself.** The second reviewer's schedule: writer A enters the close on a read that shows its slot k as the
+  head's successor and sends the void; the void is held in transit; B skips k (a ghost token), commits k+1
+  and goes on until k's token has left the window; the void is released before its own stamp is stale and
+  lands in k. The author reproduces it with a window of three. **Integrator's direction** (in answer to the
+  author's question): keep the head check and name the result exactly: before, a void was sent with a fresh
+  stamp in every round whatever the head, so its exposure was unbounded; now it lives no longer than the
+  table's `not_stale` bound after a read that showed its slot to be the head's successor, which is an ordinary
+  block's exposure: **F1 is reduced to the protocol's base assumption (the design's I2: a token outlives every
+  attempt that can still arrive)** and not closed beyond it. The slice states that assumption as a relation
+  between named constants with production's numbers (the window of 100,000 against the blocks that can be
+  committed within a block's life at the engine's highest rate), enforces the two sides the engine controls
+  (the table's bound and window verified at `open`; the `require` at creation), keeps the reviewer's schedule
+  as a case that shows the relation is necessary, and puts the fence options to the owner in its
+  `options.md` (a constraint that reads the head at the block's check; a back-dated void), not built.
+  **Approved by the integrator, for the owner's information:** three existing cases of `UnitMachineSuite` and
+  one of `FaultSuite` change their scripted answers because the close's statement changes from the stamp read
+  to the head-and-stamp read (`Sent.Stamp` becomes `Sent.Open`; a lost, cut or malformed stamp row becomes
+  the same fault on the head-and-stamp row); no assertion changes; the brief's rule on changed cases was too
+  narrow for that statement's change. The failure kind `store-layout` is spelled as on X1a's branch.
+- 2026-12-02 09:23 UTC: **the grant decided in Q278 is unsafe, and is not delivered; Q308 asked.** X1a-3's
+  first experiment (`validate_mutation_query = 0`) found nothing: every form was refused, and the setting is
+  obsolete on 26.10.4.207. Its reviewer then named conditions that name only what the key MAY read and whose
+  content the server decides by who reads (`merge()` over a pattern of databases, `system.mutations`,
+  `system.tables`, `system.databases`); the author ran them: of 66 deletes of the user's own table, something
+  of another key came back in 40 (`.local/storage-ports/evidence/engine-collection/round5/x1_grants4.txt`).
+  **Reproduced by the integrator with a script of his own**
+  (`.local/storage-ports/evidence/engine-collection/integrator-check/cross_key_read.py`, `.txt`): a user with
+  exactly Q278's privileges is refused another key's table directly (403/497) and sees only its own database,
+  but `ALTER TABLE <own> DELETE WHERE b IN (SELECT body FROM merge(REGEXP('.'), '^control$'))` is accepted and
+  deletes the user's row that holds the other key's value; a failing conversion returns the value verbatim in
+  `system.mutations.latest_fail_reason`; the same over `system.databases`; without `ALTER DELETE` the
+  statement is refused. A second script (`on_initiator.py`): `mutations_execute_subqueries_on_initiator = 1`,
+  sent by the user or held as a constant by its profile, closes scalar subqueries only (4 of 6 forms still
+  leak). A web search shows an open upstream issue of the same class (ClickHouse #107588) and a pull request;
+  not verified to cover this form; nothing was reported upstream. **Nothing on `main` or the integration
+  branch has the grant.** The old author's agent is closed (context 82%); the gate of its last round ended
+  with a reviewer execution error after the author's stop report. **X1a-E started** in the same worktree with
+  a new author (agent `56355dab-b873-493d-9213-1643dd7d0897`, task run
+  `b782a3a9-6dde-4213-84db-12991d4d3cb9`; a gate of both model families): the grant taken out again, with a
+  check whether today's five privileges are tight against the same class (expressions the user writes and the
+  server evaluates later: TTL, DEFAULT, CHECK, projections, views; **a leak there would be a hole on `main`
+  and stops the slice**); a pass by a user without the privileges fails before it writes anything; the
+  advisories (a kill during a rewrite; whether a collected slot's token comes free; the statement comparison).
+  **Q308** (pending) asks who runs collection: a collector user per key held by a collection unit of the
+  service's module (recommended), a ClickHouse server per service, or the grant as decided with the isolation
+  between services' users given up. X1b (a service scheduling a pass) waits for it.
+- 2026-12-02 09:24 UTC: **L1 approved, not merged** (U0's library slice; tip `7cca8400`, one round; recorded at
+  09:26 UTC). PostgreSQL: tokens gain `scopes text[]` (default `{api}`) and `managed` (default false), sessions
+  a nullable `expires_at`, added by `AccountSql.initialize` only where missing; the schema's version stays 2.
+  The older binary (the base's library on a database the head's initialiser touched) passes Haystack 71 suites
+  / 1,093 cases, Manure 34 / 507, Blabber 38 / 970. Memory: fields. ClickHouse: body fields under account
+  layout 2, read strictly; layout 1 is refused `config` at `initialize`. `AccountRules`: each standard value
+  is a line of `Accounts.scala` on the base (`scopes` api only, `tokenIds` Prefixed, `ownerTokens` Revoked,
+  `revokedKept` 100, `issuedNames` NoControl, `bearerForm` Canonical); the pruning of revoked tokens and the
+  control-character rule exist on the base and L1 changes neither for any service. A session's end is judged
+  by the store's clock (`clock_timestamp()`, the rows' clock in memory, the unit's stamp on ClickHouse); no
+  operation sets one yet. The account transfer carries the three values. PostgreSQL: the four contract suites
+  are identical after mapping 670 inserts and dropping 29 catalog reads and 54 `ALTER TABLE`; 58 plane
+  operations identical; no service main source in the diff. 57 cases added (memory 17, PostgreSQL 19,
+  ClickHouse 21, one of them from B2's review); 16 mutations fail. Suites on the tip (integration `f8e6ac43`
+  merged): shared 75 / 825, accounts-clickhouse 13 / 221, Haystack 71 / 1,093 and 26 / 348, both-stores 2 / 11,
+  Manure 34 / 507, Blabber 45 / 1,006. **L1-2 started** (same agent `e2db8afa-…`, task run
+  `7c191139-5773-4552-a019-070173ea8ea3`) for two of the review's advisories before the merge: the
+  initialiser holds `SHARE` on the session and token tables when it asks `ACCESS EXCLUSIVE` for its two
+  `ALTER TABLE`, so the first start of this release beside a serving process can deadlock with a request
+  (reproduce, then run the catalog read and the `ALTER`s before the index statements; the operators' rule in
+  the READMEs); and the rule value `IssuedNames.AnyText`, which nobody asked for, is removed (`revokedKept`
+  examined the same way). **For the owner's acceptance, recorded here and asked with C2a's questions:** the
+  account export gained a catalog read (an export's opening is 11 statements, was 10; one pinned case changed)
+  because under P3 the schema's version does not tell an older database: a third trace difference beyond the
+  two the design's 5.2 names, in the migration tool only. **For C2b:** token rows cannot be read or written in
+  a deadline-bound transaction (`GuardedConnection` refuses the three array calls); no caller does today.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
 - Deletion and collection of old log rows and versions (design 5.8): without it the log, the start-up chain check
   and every credential check grow without bound, the last one driven by unauthenticated sign-in attempts.
+  **The engine's collection is built (X1a) and is being delivered without the grant of Q278, which was found
+  unsafe on 2026-12-02: with `ALTER DELETE` on its own database a service's user reads every other service's
+  data on the same server (Log, 09:23 UTC). Who runs a pass is the owner's decision Q308; until it is answered
+  and built, nothing collects.**
 - Sign-in verification outside the writer queue (Q266).
 - A power-loss test (slice X5, running since 2026-12-02 06:39 UTC), with merged and mutated parts: the tables
   sync inserted parts and set nothing for merged ones.

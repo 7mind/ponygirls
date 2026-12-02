@@ -2,15 +2,20 @@
 # Inner loop: runs Chronicle test parts with their existing runners, concurrently where they share no state (the sbt
 # parts share one build and run in sequence). Run inside `nix develop .#chronicle` after `npm ci` in chronicle/web,
 # chronicle/collector and chronicle/cli. It is for iteration, not evidence: full verification is `scripts/verify chronicle`.
-# Without arguments every part except `fast` runs (`fast` is a subset of `backend`).
+# Without arguments every part except `fast` runs (`fast` is a subset of `backend`). `backend` runs the server's suites
+# in memory and on PostgreSQL, `clickhouse` their ClickHouse legs and the suites of the ClickHouse storage
+# (chronicle.storage.clickhouse), against a ClickHouse server the runner owns.
 set -euo pipefail
-usage='Usage: chronicle/scripts/test.sh [backend|fast|web|browser|collector|cli|codecs|eval]...'
-all_parts=(backend fast web browser collector cli codecs eval)
-default_parts=(backend web browser collector cli codecs eval)
-sbt_parts=(backend codecs fast)
+usage='Usage: chronicle/scripts/test.sh [backend|clickhouse|fast|web|browser|collector|cli|codecs|eval]...'
+all_parts=(backend clickhouse fast web browser collector cli codecs eval)
+default_parts=(backend clickhouse web browser collector cli codecs eval)
+# The sbt parts share one build (and chronicle/target/test-reports): they run in sequence.
+sbt_parts=(backend clickhouse codecs fast)
 cd "$(dirname "$0")/../.."
 
 part_backend() { bash chronicle/scripts/test-postgres.sh; }
+# The ClickHouse legs of the contract suites and what only that store has (the runner of chronicle-clickhouse-jvm).
+part_clickhouse() { bash chronicle/scripts/test-clickhouse.sh; }
 part_fast() { bash chronicle/scripts/test-fast.sh; }
 part_web() { cd chronicle/web && npm run typecheck && npm test; }
 part_browser() { cd chronicle/web && npm run test:browser; }

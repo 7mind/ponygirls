@@ -1,0 +1,250 @@
+package chronicle.storage.clickhouse
+
+import java.util.UUID
+import ponygirls.clickhouse.{KeyRange, StagedColumn, StagedTable}
+
+/** One component of a key. Every form is written without a `/`, which is the separator of the components, and so that
+  * two values of one component never give the same text: a key has one reading, and the keys that begin with some
+  * components' values are exactly the keys of those values ([[Kind.prefix]]). */
+enum KeyPart(val label: String) {
+  /** Any text: a user's id, a login, a name, a tag, a digest. Written by [[Keys.text]]: `%` as `%25`, `/` as `%2F`, the
+    * empty text as `%`, every other character as it is. Keys of one component order as the texts' UTF-8 bytes do but
+    * for those two characters. */
+  case Text(name: String) extends KeyPart(name)
+  /** A UUID in its canonical form: 36 characters, lower case. */
+  case Id(name: String) extends KeyPart(name)
+  /** A whole number from 0 in `digits` decimal digits, zero-padded, so that the keys order as the numbers do: 10 digits
+    * hold every `Int`, 19 every `Long`. */
+  case Number(name: String, digits: Int) extends KeyPart(name)
+  /** One of the fixed keys of a kind that has no other. */
+  case Fixed(values: List[String]) extends KeyPart(values.mkString("|"))
+}
+
+/** What a component of a key is built from: a text, a UUID or a number, as its [[KeyPart]] asks. */
+type KeyValue = String | UUID | Long | Int
+
+/** One kind of Chronicle's rows in its `control` table: the logical table of the design's section 2.2
+  * (`docs/drafts/20261201-1717-chronicle-clickhouse-design.md`).
+  *
+  * @param name the kind as `control` holds it; every kind of Chronicle's begins with [[ChronicleKinds.Prefix]]
+  * @param parts the components of a row's key, in their order; they are joined by `/`
+  * @param body what the row's body holds, in words; a body is one line of JSON unless said otherwise
+  * @param columns which typed columns the row sets, and to what: the values ClickHouse itself filters or orders by
+  * @param replaces what the kind is in PostgreSQL
+  * @param slice the slice of the design's section 7 that writes and reads the kind */
+final case class Kind(name: String, parts: List[KeyPart], body: String, columns: String, replaces: String, slice: String) {
+  private def written(part: KeyPart, value: KeyValue): String = (part, value) match {
+    case (KeyPart.Text(_), text: String) => Keys.text(text)
+    case (KeyPart.Id(_), id: UUID) => id.toString
+    case (KeyPart.Number(_, digits), number: Long) => Keys.number(number, digits)
+    case (KeyPart.Number(_, digits), number: Int) => Keys.number(number.toLong, digits)
+    case (KeyPart.Fixed(values), text: String) if values.contains(text) => text
+    case _ => throw new IllegalArgumentException(s"$name: ${part.label} is not written from $value")
+  }
+  private def joined(values: Seq[KeyValue]): String = parts.zip(values).map(written).mkString(Keys.Separator)
+  /** The key of the row with these components, all of them, in the order of [[parts]]. */
+  def key(values: KeyValue*): String = {
+    require(values.size == parts.size, s"$name: a key has ${parts.size} components")
+    joined(values)
+  }
+  /** What the keys of the rows with these leading components begin with, and no other key of the kind: the components
+    * and the separator after them. Without a component it is the empty prefix, every row of the kind. */
+  def prefix(values: KeyValue*): String = {
+    require(values.size < parts.size, s"$name: a prefix has fewer than ${parts.size} components")
+    if (values.isEmpty) "" else joined(values) + Keys.Separator
+  }
+  /** A page of the kind's rows under the leading components `values`, in key order, after the key `beyond`. */
+  def page(values: KeyValue*)(beyond: Option[String], limit: Int): KeyRange = KeyRange(name, prefix(values*), beyond, limit, reverse = false)
+}
+
+/** How the components of a key are written. */
+object Keys {
+  val Separator = "/"
+  /** A text as a component: without a `/`, never empty (a key is not), and read back by [[textOf]]. */
+  def text(value: String): String = if (value.isEmpty) "%" else value.replace("%", "%25").replace("/", "%2F")
+  /** The text of a component [[text]] wrote; anything else is no component. */
+  def textOf(component: String): String = if (component == "%") "" else {
+    val text = new StringBuilder
+    var index = 0
+    while (index < component.length) {
+      val char = component.charAt(index)
+      if (char == '%') {
+        val escaped = component.substring(index, math.min(index + 3, component.length))
+        text.append(escaped match { case "%25" => '%'; case "%2F" => '/'; case _ => throw new IllegalArgumentException("not a key component") })
+        index += 3
+      } else {
+        require(char != '/', "not a key component")
+        text.append(char)
+        index += 1
+      }
+    }
+    require(text.nonEmpty, "not a key component")
+    text.result()
+  }
+  def number(value: Long, digits: Int): String = {
+    require(digits >= 1 && digits <= 19 && value >= 0 && (digits == 19 || value < math.pow(10, digits).toLong), s"$value is not a number of $digits digits")
+    String.format("%0" + digits + "d", java.lang.Long.valueOf(value))
+  }
+}
+
+/** The name space of Chronicle's own rows in its `control` table: every kind that begins with `ch.`, and no other. The
+  * shared account adapter owns `account.` and the retrieval adapter `retrieval.`; nothing here reads or writes theirs.
+  *
+  * Every kind of the design's section 2.2 is declared here, also those that later slices fill, so that the keys, their
+  * order and their prefixes are settled in one place. A kind that orders or filters its rows for a statement of the
+  * adapter is small by rule M8 of the design: an index row of its own, keyed by what the statement selects by, and
+  * deleted when it stops applying. `→` in a body: the row holds another row's key, as that row's kind writes it.
+  *
+  * Keys order by their UTF-8 bytes. A number inside a key is zero-padded ([[KeyPart.Number]]); a text inside a key is
+  * written without `/` ([[KeyPart.Text]]), so `<owner>/` is the prefix of exactly one owner's rows whatever a user's id
+  * holds. */
+object ChronicleKinds {
+  import KeyPart.*
+  /** The prefix of every kind of Chronicle's own. */
+  val Prefix = "ch."
+  private val revision = Number("revision", 10)
+  private val window = Number("window", 10)
+  private def kind(name: String, parts: List[KeyPart], body: String, columns: String, replaces: String, slice: String): Kind =
+    Kind(Prefix + name, parts, body, columns, replaces, slice)
+
+  // The store's own rows.
+  /** The layout of these kinds that the store is written in: the one row, [[LayoutKey]]. Body: the number, in digits. */
+  val Layout: Kind = kind("layout", List(Fixed(List("chronicle"))), "the layout's number, in digits", "n1 the number", "ch_schema_migrations", "A0")
+  /** The two counters of AccessEpochs, under [[SecurityKey]] and [[IndexingKey]]. No body. */
+  val Epoch: Kind = kind("epoch", List(Fixed(List("security", "indexing"))), "none", "n1 the counter", "ch_security_epoch and its triggers", "A0")
+
+  // Users, and what the credential store keeps of them.
+  val User: Kind = kind("user", List(Text("user id")), "login, enabled, admin, credential hash", "s1 login", "ch_users", "A0")
+  val Login: Kind = kind("login", List(Text("login")), "→ user", "", "the unique login of ch_users", "A0")
+  val Session: Kind = kind("session", List(Text("hash")), "owner, end", "s1 owner, t1 end", "ch_sessions", "A5")
+  val SessionBy: Kind = kind("sessionby", List(Text("owner"), Text("hash")), "none", "", "all sessions of an owner", "A5")
+  val Token: Kind = kind("token", List(Id("token id")), "owner, name, scopes, hash, created, revoked", "s1 owner", "ch_tokens", "A5")
+  val TokenHash: Kind = kind("tokenhash", List(Text("hash")), "→ token", "", "the unique hash of ch_tokens", "A5")
+  val Group: Kind = kind("group", List(Id("group")), "owner, name", "s1 owner", "ch_groups", "A5")
+  val Member: Kind = kind("member", List(Id("group"), Text("user")), "none", "", "ch_members", "A5")
+  val MemberOf: Kind = kind("memberof", List(Text("user"), Id("group")), "none", "", "the groups of a user", "A5")
+  val Invite: Kind = kind("invite", List(Id("invite")), "group, target, accepted", "t1 the invitation's end", "ch_invites", "A5")
+  val Mutation: Kind = kind("mutation", List(Text("owner"), Id("request id")), "operation digest, stored result", "", "ch_mutations", "A5")
+
+  // Owner targets and the registry of profiles.
+  val Target: Kind = kind("target", List(Text("owner")), "profile, epoch", "s1 profile, n1 epoch", "ch_owner_targets", "A0")
+  val Profile: Kind = kind("profile", List(Text("name")), "embedding space, policy, descriptor", "", "ch_index_profiles", "A0")
+  val Space: Kind = kind("space", List(Text("name")), "the registered descriptor, as it is", "", "ch_embedding_spaces", "A0")
+
+  // Sources, revisions and their content.
+  val Source: Kind = kind("source", List(Text("owner"), Text("digest of the source key")), "→ src", "", "one source per owner and key", "A1")
+  val Src: Kind = kind("src", List(Id("source")), "owner, key, head revision, published generation, tombstone, current epoch", "s1 owner, n1 head", "ch_sources", "A1")
+  val SrcBy: Kind = kind("srcby", List(Text("owner"), Id("source")),
+    "the head's description for the archive index: folded sort keys, filter values, tags; the stage of the fragments of its metadata values", "s1, s2, a1",
+    "ch_revision_info of the head; the head's rows of ch_archive_fragments", "A1, A4b")
+  val Receipt: Kind = kind("receipt", List(Id("source"), Id("request id")), "payload digest, the receipt", "", "ch_ingest_receipts", "A1")
+  val Rev: Kind = kind("rev", List(Id("source"), revision),
+    "envelope, metadata, counts, digest state, chain, binding, the epoch and how many of its segments it holds", "n1 messages", "ch_revisions, ch_revision_info", "A1")
+  val Seg: Kind = kind("seg", List(Id("source"), Id("epoch"), Number("n", 10)),
+    "one recorded stage of an epoch: first position, messages, the byte range of each raw file, records, fragments", "s1 stage",
+    "the rows below a revision's counts of ch_epoch_*", "A1")
+
+  // Uploads.
+  val Upload: Kind = kind("upload", List(Id("upload")), "declaration, phase, counters, digest state, terminal time", "s1 owner, s2 source, t1 lease end", "ch_uploads", "A6")
+  val UploadBy: Kind = kind("uploadby", List(Text("owner"), Id("upload")), "none", "", "the owner's count of live attempts", "A6")
+  val UploadSrc: Kind = kind("uploadsrc", List(Id("source")), "→ upload", "", "one live attempt of a source", "A6")
+  val Intent: Kind = kind("intent", List(Id("source"), Text("request id")), "→ upload", "", "one attempt of an intent", "A6")
+  val Part: Kind = kind("part", List(Id("upload"), Number("ordinal", 10)), "digest, counts, pending parents", "s1 stage", "ch_upload_parts, ch_upload_parents", "A6")
+
+  // Jobs, checkpoints and the annotation ledger.
+  val Job: Kind = kind("job", List(Id("job")),
+    "source, revision, profile, state, fence, run, attempts, lease, hold, error, stage, window counts, indexing and target epoch, order values",
+    "s1 owner, s2 source, t1 end of lease or hold", "ch_jobs", "A2")
+  val JobKey: Kind = kind("jobkey", List(Id("source"), revision, Text("profile")), "→ job", "", "one job per source, revision and profile", "A2")
+  val JobQ: Kind = kind("jobq", List(Id("job")), "present while the job is Queued or Running",
+    "s1 owner, s2 profile, n1 state, sized, attempts; n2 revision; t1 due; a1 class and waiting time", "what ClaimOrder selects by", "A2")
+  val JobBy: Kind = kind("jobby", List(Text("owner"), Id("job")), "what statuses and Activity show of a job", "n1 state", "their joins", "A2")
+  val JobSrc: Kind = kind("jobsrc", List(Id("source"), Id("job")), "what statuses and Activity show of a job", "n1 state", "their joins", "A2")
+  val Ckpt: Kind = kind("ckpt", List(Id("job"), Id("run"), Text("stage"), window, Number("part", 10)), "input hash; the stage of its value", "s1 content hash",
+    "ch_index_checkpoints", "A2")
+  val CkHash: Kind = kind("ckhash", List(Id("source"), Text("profile"), Text("content hash"), Id("run")), "→ ckpt", "", "the reuse of a checkpoint", "A2")
+  val CkRef: Kind = kind("ckref", List(Id("job"), Id("run"), Text("stage"), window, Number("part", 10)), "→ ckpt of another run", "", "ch_index_checkpoint_refs", "A2")
+  val Att: Kind = kind("att", List(Id("job"), Number("epoch", 19), window, Number("attempt", 10)), "the ledger's record of one authorization", "",
+    "ch_annotation_attempts", "A2")
+  val Partial: Kind = kind("partial", List(Id("job"), window), "the kept parts (their value staged), the chain marker", "",
+    "ch_annotation_partials, ch_annotation_active_chains", "A2")
+
+  // Publication, generations and retirement.
+  val SGen: Kind = kind("sgen", List(Id("job"), Id("run")),
+    "generation, parent, horizon; for each phase the step it resumes at and, for each kind of row, the last ordinal a recorded part added", "",
+    "ch_staged_generations", "A3")
+  val Batch: Kind = kind("batch", List(Id("generation"), Text("phase"), Number("n", 10)),
+    "a recorded part: its stage, its last step and, for each kind of row, the range of ordinals it adds", "s1 stage; n1, n2 the pieces it adds",
+    "the committed batches of PassageStorage", "A3")
+  val Gen: Kind = kind("gen", List(Id("source"), Id("generation")), "revision, profile, format, lineage, version, counts, cut, published, retired", "s1 state",
+    "ch_generations, ch_generation_lineage", "A3")
+  val LSeg: Kind = kind("lseg", List(Id("lineage"), Text("kind"), Id("origin"), Number("lo", 10)), "the range of an origin's rows", "n1 since, n2 until",
+    "ch_lineage_segments", "A3")
+  val Pub: Kind = kind("pub", List(Text("owner"), Id("source")),
+    "the published generation of the source: the stages, with their ranges of ordinals, that hold its pieces and vectors", "a1 stages",
+    "what GenerationRows.piece joins for a search (M9)", "A3, A4b")
+  val LTag: Kind = kind("ltag", List(Id("lineage"), Text("tag")), "a lineage's count of pieces with the tag", "n1", "ch_lineage_tags", "A3")
+  val GTag: Kind = kind("gtag", List(Id("generation"), Text("tag")), "a generation's tag", "n1", "ch_generation_tags", "A3")
+  val GCount: Kind = kind("gcount", List(Id("generation"), Text("tag")), "a staged generation's change of its lineage's count", "n1", "ch_lineage_tag_deltas", "A3")
+  val Retire: Kind = kind("retire", List(Id("source"), Number("n", 19)), "what a switch left to remove", "", "the three retirement queues", "A3")
+
+  // Rebuilds and collectors.
+  val Reindex: Kind = kind("reindex", List(Text("owner"), Id("request")), "target profile, selection hash, result", "", "ch_reindex_requests", "A5")
+  val Cohort: Kind = kind("cohort", List(Id("request"), Id("source")), "revision, job, run, target epoch, generations", "", "ch_reindex_members", "A5")
+  val Collector: Kind = kind("collector", List(Text("owner"), Text("collector id")), "the report, received at", "n1 sequence", "ch_collector_progress", "A4a")
+
+  /** Every kind of Chronicle's own, in the order of the design's table. */
+  val All: Vector[Kind] = Vector(User, Login, Session, SessionBy, Token, TokenHash, Group, Member, MemberOf, Invite, Mutation, Epoch, Target, Profile, Space, Source, Src,
+    SrcBy, Receipt, Rev, Seg, Upload, UploadBy, UploadSrc, Intent, Part, Job, JobKey, JobQ, JobBy, JobSrc, Ckpt, CkHash, CkRef, Att, Partial, SGen, Batch, Gen, LSeg, Pub,
+    LTag, GTag, GCount, Retire, Reindex, Cohort, Collector, Layout)
+
+  val LayoutKey: String = Layout.key("chronicle")
+  val SecurityKey: String = Epoch.key("security")
+  val IndexingKey: String = Epoch.key("indexing")
+  /** The layout of these kinds and of [[ChronicleTables]] that this code reads and writes. A start lays an empty store
+    * out in it and refuses a store of any other number (`ClickHouseStorage.start`). Until a configuration can select
+    * this store (the design's slice A7) no store of an earlier number has to be carried on: a slice that changes what
+    * an existing kind or table holds raises the number, and this code then refuses what it wrote before. */
+  val LayoutVersion = 1
+}
+
+/** Chronicle's staged tables (the design's section 2.3): bulk rows that a row of `control` names by its stage. Each has
+  * the engine's four columns, `namespace, source, stage, ordinal`, and is ordered by them; `namespace` is the owner
+  * where a reader's scope is made of owners, so that one owner's rows lie together. A staged row never changes, and an
+  * ordinal can be staged more than once: which staged row counts is recorded in `control`, as the stages and the ranges
+  * of ordinals that a revision or a generation holds.
+  *
+  * A number travels as its digits in a text column and is read through `toUInt64` in the adapter's statement: the
+  * engine's staged tables have no numeric column. No slice stages a row yet; the tables are declared here so that a
+  * start creates them and their order is settled with the kinds'. */
+object ChronicleTables {
+  import StagedColumn.{SearchableText, Text, Vector as Embedding}
+  /** A revision's messages. Ordinal: the position in the revision. `value` the stored message, `fold` the port's fold of
+    * its text, `cost` what its row charges a read (`ReadBudget.bytes`). Named by a `ch.seg` row that a `ch.rev` holds. */
+  val Messages: StagedTable = StagedTable("ch_messages", List(Text("message_id"), Text("value"), Text("fold"), Text("cost")))
+  /** The raw files' whole lines. Ordinal: the number of the segment. Named as the messages are. */
+  val Raw: StagedTable = StagedTable("ch_raw", List(Text("file"), Text("byte_offset"), Text("content")))
+  /** The digests of a record's keys. Ordinal: the number of the record. Named as the messages are. */
+  val Records: StagedTable = StagedTable("ch_records", List(Text("keys")))
+  /** The fragments of the fold and of a revision's metadata values, which the archive's literal search reads. Ordinal:
+    * the number of the fragment. Named by a `ch.seg` row of a head, or by the head's `ch.srcby` row. */
+  val Fragments: StagedTable = StagedTable("ch_fragments", List(Text("value")))
+  /** The rows of a publication's passages, spans and context. Ordinal: the row's ordinal in its origin. Named by a
+    * `ch.batch` row of an origin that a `ch.lseg` row valid at the generation's version holds. */
+  val Passages: StagedTable = StagedTable("ch_passages", List(Text("value")))
+  val Spans: StagedTable = StagedTable("ch_spans", List(Text("value")))
+  val Context: StagedTable = StagedTable("ch_context", List(Text("value")))
+  /** The pieces a search answers with. Ordinal: the piece's ordinal. `words` its folded words, under the text index. */
+  val Pieces: StagedTable = StagedTable("ch_pieces", List(Text("value"), SearchableText("words"), Text("cost")))
+  /** Accepted checkpoint values and kept partial answers, as text. Ordinal: the part. Named by a `ch.ckpt` or a
+    * `ch.partial` row. */
+  val Values: StagedTable = StagedTable("ch_values", List(Text("value")))
+  /** The vectors of the pieces of an embedding space of `dimension` dimensions, in the stage of their pieces. Ordinal:
+    * the piece's ordinal. No vector index: the semantic search is an exact scan of one owner's vectors. */
+  def vectors(dimension: Int): StagedTable = StagedTable(s"ch_vectors_$dimension", List(Embedding("embedding", dimension)))
+
+  /** The tables whose names do not depend on a declaration. */
+  val Fixed: List[StagedTable] = List(Messages, Raw, Records, Fragments, Passages, Spans, Context, Pieces, Values)
+  /** Every table of a store whose embedding spaces have these dimensions. */
+  def all(dimensions: Seq[Int]): List[StagedTable] = Fixed ++ dimensions.distinct.sorted.map(vectors)
+}
