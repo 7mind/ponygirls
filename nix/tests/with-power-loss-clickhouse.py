@@ -25,8 +25,11 @@ CLICKHOUSE_TEST_CONTROL, PONYGIRLS_OWNED_CLICKHOUSE_ROOT) and
   PONYGIRLS_POWER_LOSS_EVIDENCE  the directory given by --evidence, when one was given
 Verbs: kill, start (as the owned server's); counters; cut (the power goes now); arm AFTER TEAR_BYTES (the power goes
 at the AFTER-th write of the image from now, of which TEAR_BYTES bytes still reach it); settle SECONDS (waits so long
-for an armed cut, then disarms); keep LABEL (copies the logs and a listing of the disk to the evidence). After a cut
-the file system is mounted again and the server is not running: `start` starts it.
+for an armed cut, then disarms); start-cut MILLISECONDS (starts the server and takes the power away so long after;
+answers whether the server had said that it was ready); force-restore (the flag flags/force_restore_data, what an
+operator sets when a start refuses a table); keep LABEL (copies the logs and a listing of the disk to the evidence).
+After a cut the file system is mounted again and the server is not running: `start` starts it and answers how many
+writes of the image it made until it answered.
 """
 import contextlib
 import ctypes
@@ -212,9 +215,24 @@ class PowerLossServer(owned.NativeServer):
     def control(self,line):
         verb,*arguments=line.split()
         if verb in owned.CONTROL_VERBS and not arguments:
-            started=time.monotonic()
+            started,before=time.monotonic(),self.disk.state()['events']
             super().control(verb)
-            return f'starts={self.starts} seconds={time.monotonic()-started:.3f}' if verb=='start' else ''
+            return f'starts={self.starts} seconds={time.monotonic()-started:.3f} writes={self.disk.state()["events"]-before}' if verb=='start' else ''
+        if verb=='start-cut' and len(arguments)==1:
+            if self.running() or not self.disk.alive(): raise RuntimeError('the server is running, or the disk has no power')
+            before=self.disk.state()['events']
+            self.start()
+            time.sleep(int(arguments[0])/1000)
+            writes=self.disk.state()['events']-before
+            self.disk.kill()
+            mount=self.after_cut()
+            log=self.logs/f'server.{self.starts}.log'
+            answered=int(log.exists() and 'Ready for connections' in log.read_text(errors='replace'))
+            return f'writes={writes} answered={answered} mount={mount:.3f}'
+        if verb=='force-restore' and not arguments:
+            (self.data/'flags').mkdir(exist_ok=True)
+            (self.data/'flags'/'force_restore_data').touch()
+            return ''
         if verb=='counters' and not arguments:
             state=self.disk.state()
             return ' '.join(f'{name}={state[name]}' for name in ('events','writes','flushes'))
@@ -302,12 +320,14 @@ def mechanism(server,report):
     write('torn',old,True)
     write('cached',old,True)
     write('moved-from',old,True)
+    (base/'late-tmp').mkdir()
+    write('late-tmp/data',old,True)
     (base/'part-tmp').mkdir()
     write('part-tmp/data',old,True)
     os.rename(base/'part-tmp',base/'part')
+    # The last sync of anything before the cut is this one, of the renamed directory itself: no sync of a file follows
+    # that could have committed the rename in its place.
     sync_directory(base/'part')
-    (base/'late-tmp').mkdir()
-    write('late-tmp/data',old,True)
     # Nothing below is followed by a sync of anything.
     os.rename(base/'late-tmp',base/'late')
     os.rename(base/'moved-from',base/'moved-to')
@@ -317,7 +337,7 @@ def mechanism(server,report):
     expect('a file synced at 4096 bytes and grown to 8192 without a sync: its size',size('grown'),4096)
     expect('a synced file renamed with no sync after the rename: the old name is there',size('moved-from'),8192)
     expect('  and the new name',size('moved-to'),None)
-    expect('a directory whose file was synced, renamed and then synced itself (as a part of a table with fsync_part_directory): the file under the new name',size('part/data'),8192)
+    expect('a directory whose file was synced, renamed and then synced itself, the last sync before the cut (as a part of a table with fsync_part_directory): the file under the new name',size('part/data'),8192)
     expect('the same without the sync of the renamed directory (fsync_after_insert alone): the file under the new name',size('late/data'),None)
     expect('  and under the temporary name',size('late-tmp/data'),8192)
     expect('a file created after the last sync and not synced',size('late-file'),None)
