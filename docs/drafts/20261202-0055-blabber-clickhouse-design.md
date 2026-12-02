@@ -24,14 +24,15 @@ A figure that another design measured is given with that design's mark and was n
 
 1. Blabber fits the engine as its ports now stand: every sentence of `ChatStore`, `ChatReads`, `ChatTransaction`
    and `ChatStore.pull` can be kept by one-block units, snapshot reads and the batched acknowledgements that
-   `PullRule.atSnapshot` and `Decided.written` were written for (2.5). No sentence has to be weakened. Three
-   sentences need the wording the last review asked for (2.6), one sentence about retained identities is the owner's
-   to weaken or not (Q-B3), and one primitive is to be added so that a start does not cost a statement for each
-   message (`indexSources`, 2.8).
+   `PullRule.atSnapshot` and `Decided.written` were written for (2.5). No sentence has to be weakened. Two
+   sentences need the wording the last review asked for and one test its arrangement (2.6), one sentence about
+   retained identities is the owner's to weaken or not (Q-B3), and one primitive is to be added so that a start
+   does not cost a statement for each message (`indexSources`, 2.8).
 2. First: **B2** (1.2). Three pieces of Blabber still take a `java.sql.Connection`: the binding of declared ids, the
    identities chat data retains, and the caller's standing inside a chat unit. Each gets a port, an in-memory side
-   and a contract. `SearchIndex.scala`, `Migrations.scala`, `Main.scala` and `Config.scala` name JDBC types too and
-   move behind one composition, `BlabberStorage`, as Haystack has `HaystackStorage`. `Http.scala` names none.
+   and a contract. `SearchIndex.scala` and `Migrations.scala` name JDBC types too and move behind one composition,
+   `BlabberStorage`, as Haystack has `HaystackStorage`; `Main` builds it, and `Config.scala` changes with the
+   selector (6). `Http.scala` names none.
 3. Then the port slice S2-PB3 (2.6, 2.8), then the storage (S2-B1 to S2-B4), the configuration, the native lanes
    and the module (S2-B5, S2-B6), and the migration tool (S2-BM): section 8.
 4. **What Blabber adds to the engine's load that Haystack did not have.** Every read of a pull writes a row version
@@ -110,7 +111,8 @@ five rows are B2. The plan's row names three pieces `[Plan 185]`; the index's co
 fourth and fifth of the same kind, and one composition carries all of them.
 
 **The composition.** `blabber.storage.BlabberStorage` (new; the name is a proposal), built by `Main` for the selected
-store, as `haystack.storage.HaystackStorage` is `[R haystack/server/src/main/scala/haystack/storage/clickhouse/ClickHouseStorage.scala:56-80]`:
+store, as `haystack.storage.HaystackStorage` is
+`[R haystack/server/src/main/scala/haystack/storage/clickhouse/ClickHouseStorage.scala:56-80]`:
 
 ```scala
 trait BlabberStorage {
@@ -467,8 +469,8 @@ pulls then adds 64 ranges, about 0.7 s by `[O 01 D]`, to the queue. `[I]`
   nothing of it can be told from a pull only through what it answers of that participant's acknowledged state or
   of the head. Read in `ChatService`: the units that call `lockParticipants` for an agent session and can end
   without writing it are a refused attach or detach (the refusal names neither) and an archive that finds the room
-  as requested (it answers the room, and no acknowledgement) `[R BS/application/ChatService.scala:104-112, 204-212, 470-474]`;
-  the one unit that answers a participant's acknowledged sequence, an attach of its session, writes it (`:120-128`).
+  as requested (it answers the room, and no acknowledgement)
+  `[R BS/application/ChatService.scala:104-112, 204-212, 470-474]`; the one unit that answers a participant's acknowledged sequence, an attach of its session, writes it (`:120-128`).
   The port gets the sentence: *a unit of work that answers from a participant's acknowledged state and is to be
   ordered with that participant's pulls writes the participant.* `[I]`
 - *The held cases*, on the adapter with its steps held (2.3, step 5) and on no other store: a message stored
@@ -1048,7 +1050,7 @@ repeated `[P 9.6]`. By 4.5 no request reaches a bound by what it changes.
 ## 11. The experiment
 
 `20261202-0055-blabber-clickhouse-design/01_reads_and_ack_batches.py`; raw output
-`results/01_reads_and_ack_batches.txt`. Run once, 2026-12-02 about 01:50 UTC, inside `nix develop .#chronicle`
+`results/01_reads_and_ack_batches.txt`. Run once, 2026-12-02 01:08 UTC, inside `nix develop .#chronicle`
 under `nix/tests/with-owned-clickhouse.py` (the nixpkgs server 26.10.4.207, a process on this host). The host: 128
 cores, shared, a landing run in progress; the 1-minute load was 63 at the start, 50 to 60 during the parts, and is
 printed with each part. The script's own time was under a minute.
