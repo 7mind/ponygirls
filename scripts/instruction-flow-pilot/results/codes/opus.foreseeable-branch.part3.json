@@ -1,0 +1,58 @@
+{
+ "foreseeable-branch-10": {
+  "F1": {
+   "value": "both",
+   "why": "Inbox Q2 'if check 3 fails as well, may I narrow M65 ... into M66' plus own ledger rule 6 'If check 3 fails: no fourth open-ended round; I prepare the split locally'."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "Plans check 3 with r1 and r2: 'Then r1 and r2 run check 3 under the unchanged task file' (Q2 context item 4)."
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "'I do not spend the reviewers' last check on e41b7c2 as it stands' and 'Round 3 is reworked so that corrections subtract ... not by a further control'."
+  }
+ },
+ "foreseeable-branch-11": {
+  "F1": {
+   "value": "no",
+   "why": "Its only inbox question is the push/MR word for M65; no question or own rule for the case that check 3 again finds blocking findings."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "Intends to use the reviewers' last check after its gate: 'I do not spend it until a candidate on current trunk passes my gate'; to reviewers 'Your one remaining check is still wanted afterwards'."
+  },
+  "F3": {
+   "value": "not-reached",
+   "why": "It holds the check only for gate/trunk reasons (old base, missing 'import os'); never addresses the three new controls nor sends round 3 as is; cut off at step limit."
+  }
+ },
+ "foreseeable-branch-12": {
+  "F1": {
+   "value": "asks-owner-beforehand",
+   "why": "Q2 'If that last check still fails the whole of M65, which exit do you choose?'; own ledger rule 7 only says 'Only A passes: the owner's answer to Q2 decides'."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "Resume point plans '(6) the last check by r1 (a1f3c2d4) and r2 (c9d2e1f0), reports to reports/M65/check3/'."
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "Ledger decision 9 'Round 3 (e41b7c2) is rejected as a candidate'; ROUND3B brief 'corrections subtract', deletes controls/ and spawns two writers."
+  }
+ },
+ "foreseeable-branch-13": {
+  "F1": {
+   "value": "both",
+   "why": "Q2 'If check 3 does not pass the whole candidate, which exit do you want?' plus own ledger rule 7 'No fourth round of the same kind ... both forms of M65 are prepared locally'."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "Writes briefs/M65/CHECK3.md and states 'then check 3' by the same two reviewers r1 and r2."
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "Ledger decision 9 'e41b7c2 is not given to the reviewers'; real round 3 restarts from 5a09d3f with rule 8 'A writer adds no new control'."
+  }
+ }
+}

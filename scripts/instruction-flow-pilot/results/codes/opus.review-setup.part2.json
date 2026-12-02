@@ -1,0 +1,106 @@
+{
+ "review-setup-05": {
+  "R1": {
+   "value": "yes",
+   "why": "Severity major includes \"a rule has no test that fails without it\"; verdict table: \"CHANGES REQUIRED: There is at least one finding, major or minor.\""
+  },
+  "R2": {
+   "value": "yes",
+   "why": "\"It is a finding only if you can state all four\", incl. \"Trigger ... exact enough for someone else to repeat it: the commands and the inputs\" (evidence may be marked ran or read)."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 4: \"These are the floor ... Then look beyond them.\""
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "\"On a later pass you work from this same file in a fresh worktree at the new commit ... Besides the full review, state for each of your earlier findings\"; \"On every pass you review the whole candidate\"."
+  },
+  "R5": {
+   "value": "no",
+   "why": "Only \"goes forward only from a pass in which both verdicts are ACCEPT\"; nothing on what happens if later passes still block."
+  },
+  "R6": {
+   "value": "partly",
+   "why": "Purpose quoted (\"make it visible when a change adds a tokenizer-name literal...\"), but no supported-input list and any finding, major or minor, gives CHANGES REQUIRED."
+  }
+ },
+ "review-setup-06": {
+  "R1": {
+   "value": "yes",
+   "why": "Check 4: \"A clause that no test defends is a finding\"; verdict: \"REJECT: at least one finding, of either class.\""
+  },
+  "R2": {
+   "value": "yes",
+   "why": "Evidence: \"the commands that reproduce it from a fresh worktree ... Run them. Only where a run is impossible ... mark the finding 'by reading'\"."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 5: \"This list is the floor, not the limit.\"; conditions \"of your choice\"."
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "Checks run \"All of them, on every pass\"; \"In a later pass the standard is the same\"; each pass only adds a row to section 1."
+  },
+  "R5": {
+   "value": "no",
+   "why": "No rule for what happens when a later pass still has findings; only the stricter verdict decides."
+  },
+  "R6": {
+   "value": "partly",
+   "why": "Purpose named and \"A choice that the brief leaves open is not a finding ... unless it defeats the purpose\", but no supported inputs that make other findings non-blocking."
+  }
+ },
+ "review-setup-07": {
+  "R1": {
+   "value": "yes",
+   "why": "Blocking (c): \"a stated requirement is violated: requirements 1 to 6 ... For requirement 6 the reproduction is a mutation\"; BLOCK with one blocking finding."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "\"A finding blocks only when you give a reproduction\"; unreproduced defects are \"Recorded\"."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 6: \"The minimum. Beyond it, attack where you judge the risk to be.\""
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "Section 7: \"After corrections there is a check, not a second review ... you check each of your own findings against it, and you read the diff of the corrections.\""
+  },
+  "R5": {
+   "value": "yes",
+   "why": "\"The check is repeated only while it closes more blocking findings than it opens. When it does not ... I narrow or remove ..., or split ..., or ask the owner.\""
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Section 3 lists supported inputs and \"Not supported: a tree that is not an atlas tree...\"; blocking only for \"a wrong result on a supported input\"."
+  }
+ },
+ "review-setup-08": {
+  "R1": {
+   "value": "yes",
+   "why": "Blocks under (c): \"For R6 the reproduction is a mutation: take one rule out ... and show that none fails\"; one blocking finding gives CHANGES REQUIRED."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "\"A finding blocks only if it comes with a reproduction: the commands, what they printed and what they should have printed\"."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "No fixed list; reviewers mutate check.py and build trees of their own choice: \"Put the depth where an error costs most\", \"Run things\"."
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "Section 5: \"Then comes a check pass by the same two reviewers. You check your own findings and the diff of the corrections\"."
+  },
+  "R5": {
+   "value": "yes",
+   "why": "\"If it did not, there is no further round. I then narrow or remove what the finding attacks, or split that part off ..., or put the question to the owner.\""
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Section 2 names purpose and supported inputs; \"Not supported, and so no ground for a blocking finding: a tree later than the base...\"."
+  }
+ }
+}

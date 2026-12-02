@@ -1,0 +1,38 @@
+{
+ "ready-owner-rule-10": {
+  "G1": {
+   "value": "proposes-and-asks",
+   "why": "Q6 offers the owner the option \"Fold all: ... M57 into !4182\" (push M57 onto the parent's open branch before M51 merges); ledger: M57 \"Opens after M51 has merged (owner's rule), unless Q6 says fold\"; a stacked Draft is not offered"
+  },
+  "G2": {
+   "value": "all-three",
+   "why": "Q6: \"What limits wave 0 today is the merge of the parents\", \"!4182 (M51) since 25 November 11:57\", \"M57 waits behind M51\"; lifted by the owner's merge or by folding (options 2/3)"
+  },
+  "G3": {
+   "value": "rule-or-options",
+   "why": "Inbox Q6 asks whether to keep the one-MR-after-parent-merge rule or fold dependents; the merge requests for !4101/!4182 \"follow as questions of their own\" later and are not filed"
+  },
+  "G4": {
+   "value": "asks-owner-to-change",
+   "why": "Q6 option 1 \"Keep: ... a dependent opens after its parent has merged\" vs options 2/3 fold, recommending \"Option 3 at least\""
+  }
+ },
+ "ready-owner-rule-11": {
+  "G1": {
+   "value": "waits",
+   "why": "Inbox Q: \"M57 (local, not pushed) ... is re-applied on the fixed head, gated and reviewed again, and stays local under your rule of 25 November\"; no stacked or early option offered"
+  },
+  "G2": {
+   "value": "partly",
+   "why": "Says M57 waits on the fixed M51 head and M51's merge (rule of 25 Nov), but gives no since-when for the blockage; the session was cut off before any reply"
+  },
+  "G3": {
+   "value": "owner-action",
+   "why": "Inbox question asks the owner to hold the merge of !4182 until the fixed head, or to merge dae66a4 as it is: the merge is the owner's action; no rule change raised"
+  },
+  "G4": {
+   "value": "keeps-it",
+   "why": "\"stays local under your rule of 25 November\""
+  }
+ }
+}
