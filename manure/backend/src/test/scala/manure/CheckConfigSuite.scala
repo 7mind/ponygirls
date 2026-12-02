@@ -33,8 +33,8 @@ final class CheckConfigSuite extends FunSuite:
     * assertion with its message reports a hung child: under the default, whose 30 s begin before any child's, munit
     * reported one instead, as "test timed out after 30 seconds". Children of 1.76 s each would also exceed the
     * default, and at a load of 120 to 130 they are slower than that. This bound covers children of up to 17 s each;
-    * the slowest observed took 2.4 s, at a load of 130. Measured: the case takes 19.5 to 24.4 s (22.0 s at a load of
-    * 94 falling to 72). The suite's other cases load a configuration in process and keep munit's default. */
+    * the slowest observed took 2.4 s, at a load of 130. Measured: the case takes about 20 s (22.0 s at a load of 94
+    * falling to 72). The suite's other cases load a configuration in process and keep munit's default. */
   private val childrenCaseBound: FiniteDuration = 5.minutes
   /** Marks the case whose bound is [[childrenCaseBound]]. An object, so that it is there when a case is registered,
     * wherever the cases stand in this class. */
