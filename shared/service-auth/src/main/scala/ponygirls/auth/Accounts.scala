@@ -54,8 +54,10 @@ private[auth] trait AccountRepository {
 }
 
 /** The account logic over the rows of one unit of work. `clock` stamps the creation time of an issued token and
-  * judges nothing: the end of a session is judged by the store's clock (`AccountRepository.now`). */
-private[auth] final class Accounts(repository: AccountRepository, clock: Clock) {
+  * judges nothing: the end of a session is judged by the store's clock (`AccountRepository.now`). `rules` are the
+  * service's ([[AccountRules]]); without them the standard ones. */
+private[auth] final class Accounts(repository: AccountRepository, clock: Clock, rules: AccountRules) {
+  def this(repository: AccountRepository, clock: Clock) = this(repository, clock, AccountRules.standard)
   def this(repository: AccountRepository) = this(repository, Clock.systemUTC())
   private def check(ok: Boolean, code: String): Unit = if (!ok) throw AccountFailure(code)
   private def directory(users: Vector[AccountUser]): Map[String, AccountUser] = {
@@ -233,14 +235,18 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock) 
     repository.deleteSession(current.digest)
   }
   def tokens(owner: String): Vector[AccountToken] = repository.tokens(owner).map(listed)
-  /** A token with the scopes of a service with one authority (`AccountScopes.Api`). The limit counts every token of
-    * the owner that is not revoked, issued or managed by configuration. */
-  def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = {
+  /** A token with the scopes of a service with one authority (`AccountScopes.Api`). */
+  def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = issue(users, session, name, AccountScopes.Api)
+  /** A token with the list of scopes it is given, kept in its order. A name the rule of names refuses, a list that is
+    * not well formed and a list the service's rule refuses are `invalid` before any lock and any write. The limit
+    * counts every token of the owner that is not revoked, issued or managed by configuration. */
+  def issue(users: Vector[AccountUser], session: AccountCredential, name: String, scopes: Vector[String]): AccountIssued = {
     check(name.nonEmpty && name.length <= 128 && !name.exists(_.isControl), "invalid")
+    check(AccountScopes.wellFormed(scopes) && rules.scopes(scopes), "invalid")
     val user = sessionAuthority(users, session)
     check(repository.tokens(user.id).count(!_.revoked) < Accounts.maximumActiveTokens, "invalid")
     val secret = Secrets.generate()
-    val row = StoredToken("issued-" + UUID.randomUUID().toString, user.id, Secrets.digest(secret), name, clock.instant().truncatedTo(ChronoUnit.MICROS), false, AccountScopes.Api, false)
+    val row = StoredToken("issued-" + UUID.randomUUID().toString, user.id, Secrets.digest(secret), name, clock.instant().truncatedTo(ChronoUnit.MICROS), false, scopes, false)
     repository.insertToken(row)
     AccountIssued(listed(row), secret)
   }

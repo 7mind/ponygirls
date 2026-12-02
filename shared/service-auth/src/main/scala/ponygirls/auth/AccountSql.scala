@@ -6,8 +6,11 @@ import scala.util.Using
 
 /** Connection-level account persistence. The caller owns admission, transaction,
   * commit/rollback and lifecycle; authentication never opens a nested connection.
+  *
+  * The operations here run under the standard rules ([[AccountRules.standard]]); `under` gives the same operations
+  * under the rules a service states.
   */
-object AccountSql {
+object AccountSql extends AccountSqlOperations(AccountRules.standard) {
   private val schemaVersion = 2
   /** The columns added to the tables of account schema 2 without a new version: a token's scopes and whether
     * configuration manages it, a session's end. An older binary names its columns in every insert and reads by name:
@@ -52,7 +55,14 @@ object AccountSql {
     if (versions == Vector(1)) Sql.exec(c, "UPDATE ponygirls_account_schema SET version=? WHERE version=1", schemaVersion)
     else Sql.exec(c, "INSERT INTO ponygirls_account_schema(version) VALUES(?) ON CONFLICT DO NOTHING", schemaVersion)
   }
-  private def accounts(c: Connection): Accounts = new Accounts(new PostgresAccounts(c), Clock.systemUTC())
+  /** The operations of this object under the rules a service states, on the same tables. */
+  def under(rules: AccountRules): AccountSqlOperations = new AccountSqlOperations(rules)
+}
+
+/** The account operations on the caller's connection under one service's rules: [[AccountSql]] is them under the
+  * standard rules, `AccountSql.under` under others. */
+sealed class AccountSqlOperations private[auth] (rules: AccountRules) {
+  private def accounts(c: Connection): Accounts = new Accounts(new PostgresAccounts(c), Clock.systemUTC(), rules)
   def reconcile(c: Connection, users: Vector[AccountUser]): Unit = accounts(c).reconcile(users)
   /** The declared sign-in on the caller's connection. `derived` holds the password derivations made before the caller's
     * transaction began: nothing is derived on the connection, and a transaction that was not given the derivation its
@@ -72,6 +82,9 @@ object AccountSql {
   def logout(c: Connection, users: Vector[AccountUser], secret: String): Unit = accounts(c).logout(users, secret)
   def tokens(c: Connection, owner: String): Vector[AccountToken] = accounts(c).tokens(owner)
   def issue(c: Connection, users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = accounts(c).issue(users, session, name)
+  /** `issue` with the list of scopes the token is given, which the rules admit or refuse (`AccountRules.scopes`). */
+  def issue(c: Connection, users: Vector[AccountUser], session: AccountCredential, name: String, scopes: Vector[String]): AccountIssued =
+    accounts(c).issue(users, session, name, scopes)
   def revoke(c: Connection, users: Vector[AccountUser], session: AccountCredential, id: String): Unit = accounts(c).revoke(users, session, id)
 }
 
