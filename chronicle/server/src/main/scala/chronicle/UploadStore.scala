@@ -126,12 +126,13 @@ import java.util.UUID
   * commit is new content, as an ingest is, and neither the end of an attempt nor the removal of what it received is
   * a change that the epochs count.
   *
-  * '''What is kept.''' What an ended attempt received and no revision holds is removed by the store's maintenance
-  * ([[StorageMaintenance.sweepUploads]]), or before that by a later writer of the source that needs its place (an
-  * `ingest`, a new attempt); nothing reads it meanwhile. A Committed attempt is kept, as its receipt is. An attempt
-  * that ended otherwise is forgotten, with the binding of its intent when it was the intent's last, once it is older
-  * than Uploads.retention and what it received is removed: `not-found` from then on, also for an operation that was
-  * under way when it was forgotten.
+  * '''What is kept.''' What an ended attempt received and no revision holds is removed by the store's maintenance at
+  * the latest ([[StorageMaintenance.sweepUploads]]). A store may remove it earlier (PostgreSQL does when a later
+  * writer of the source needs its place: an `ingest`, a new attempt that appends to the same head); nothing reads it
+  * meanwhile, and nothing that this port answers tells when it went. A Committed attempt is kept, as its receipt is.
+  * An attempt that ended otherwise is forgotten, with the binding of its intent when it was the intent's last, once
+  * it is older than Uploads.retention and what it received is removed: `not-found` from then on, also for an
+  * operation that was under way when it was forgotten.
   *
   * A failure of the store itself is a [[StorageFailure]]: the unit took effect whole or not at all. */
 trait UploadStore {

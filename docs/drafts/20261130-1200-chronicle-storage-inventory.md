@@ -1269,6 +1269,27 @@ arrives while it is held (`ContractStore.held`, `arriving`). (6) The in-memory a
 that ends a live attempt: `MemoryUploads.purged(owner, key)`, which `DummyArchive.purge` calls first, as `Auth`'s
 purge runs its `UPDATE ch_uploads` first; `OwnerMutations`' in-memory purge calls the same.
 
+**F6a, follow-up of its review (2026-12-02).** (7) Three amendments that the port as built asks of the ClickHouse
+design's section 2.4 (`docs/drafts/20261201-1717-chronicle-clickhouse-design.md`). Its purge must not delete the
+`ch.upload*` rows of the source: it puts the attempt that is Open Aborted with the failure `purged`, leaves the
+ended ones to the retention, and leaves a Committed attempt answering as before (its receipt to a `commit`, its
+state to `status` and to an `open` of its intent). The parts of an ended attempt (`ch.part`) may go at its `abort` or
+at the sweep only while the attempt's own row keeps what `status` answers of them: how many parts, raw bytes and
+messages it received, and the last part's digest. And its `open` must also read the receipt of the request id (the
+name space shared with `ingest`, and the replay of a committed intent) and the head revision (the base proof). (8)
+When what an ended attempt received is removed is no guarantee of the port: it promises the removal by the
+maintenance at the latest and lets a store remove it earlier. Nothing that a port answers depends on the moment: the
+attempt's state keeps its counts and its last digest, the next writer of the source succeeds either way, and the
+retention forgets an attempt in the pass that removed what it received. So `UploadStoreContract` asserts the removal
+after a pass (three cases had asserted it right after the next writer), and PostgreSQL's removal by the next writer,
+which follows from where it keeps an attempt's rows, is held on PostgreSQL alone (`UploadBoundaryTest`, "the next
+writer after a head deletes what an ended attempt staged there and marks it cleaned, before any pass"). The
+in-memory archive still models that takeover; no case of the contract tells whether it does. (9) An attempt that an
+`open` started beside a purge has its case, on PostgreSQL alone (`UploadBoundaryTest`: the open held at its owner's
+upload lock while the purge commits): a part of it is `gone`; its commit is `content-mismatch`, recorded Failed,
+unless it holds the whole declared content, when it is `gone`. (10) The admission of an owner's target is stated as
+PostgreSQL keeps it (3.2, the row of part uploads).
+
 F3, F7, F8 and F9 need nothing from F4 to F6 for their own ports and can run beside them; the cases they add to
 F4's contracts wait for F4. What stays PostgreSQL-only by nature, in every
 ordering: plans and index use, catalogs, migrations and down scripts, lock waits and `SKIP LOCKED` under contention,
