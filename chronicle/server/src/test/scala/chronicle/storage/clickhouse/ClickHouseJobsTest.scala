@@ -320,7 +320,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals((view.partials(receipt.jobId), view.chainMarkers(receipt.jobId)), (old._2, old._3), "the old run's rows are as they were")
   }}
 
-  test("a claim's statement offers the rule at most ClaimRule.maxProbes Queued jobs for each order it asks, whatever the queue holds, beside every Running job of the asked owners; the claim takes the first of its order") { ClickHouseFixture { fixture =>
+  test("a claim's statement offers the rule at most ClaimRule.maxProbes Queued jobs for each order it asks, whatever the queue holds, and of the Running jobs those the rule can act on, not the ones that are being worked on under a valid lease; the claim takes the first of its order") { ClickHouseFixture { fixture =>
     val offered = new ConcurrentLinkedQueue[Int]
     val engine = fixture.over(inner => new Wire {
       def send(request: WireRequest): WireAnswer = {
@@ -330,20 +330,29 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
       }
     })
     val storage = started(fixture, engine); val view = store(storage)
-    val receipts = (0 until 3 * ClaimRule.maxProbes).map(_ => storage.ingest("a", Fixtures.snapshot())).toList
+    val receipts = (0 until 3 * ClaimRule.maxProbes).map(_ => storage.ingest("a", Fixtures.snapshot())).toList.sortBy(_.sessionId.toString)
+    // The owner's first source holds the job that has waited least, and its last source the one that has waited longest:
+    // neither order's first job is among the first of the other order.
+    val since = receipts.map(receipt => view.queueRow(receipt.jobId).waitingSince.get)
+    view.plant(receipts.head.jobId)(_.copy(waitingSince = Some(since.max.plusSeconds(3600))))
+    view.plant(receipts.last.jobId)(_.copy(waitingSince = Some(since.min.minusSeconds(3600))))
     def rows(claim: => Any): List[Int] = { offered.clear(); claim; offered.asScala.toList }
     // Today's order: the read's statement and the unit's, each of the first maxProbes Queued jobs.
     var first = Option.empty[Claim]
     assertEquals(rows { first = storage.claim(profiles, ClaimScope.AllOwners, 300) }, List(ClaimRule.maxProbes, ClaimRule.maxProbes))
-    assertEquals(first.map(_.sessionId.toString), Some(receipts.map(_.sessionId.toString).min), "the owner's first source")
-    // A lane: its two steps, of which the fresh one has candidates, and the one Running job.
+    assertEquals(first.map(_.jobId), Some(receipts.head.jobId), "the owner's first source, whatever its job's age")
+    // A lane: its two steps, of which the fresh one has candidates. The job just taken is Running under a valid lease,
+    // its source has no other unfinished job: no claim reads it.
     var second = Option.empty[ClaimOutcome]
-    assertEquals(rows { second = Some(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1))) }, List(ClaimRule.maxProbes + 1, ClaimRule.maxProbes + 1))
-    val waiting = receipts.filterNot(receipt => first.exists(_.jobId == receipt.jobId)).map(receipt => receipt -> view.queueRow(receipt.jobId).waitingSince.get)
-    val longest = waiting.minBy((receipt, since) => (since, receipt.sessionId.toString))._1
-    assertEquals(second.collect { case ClaimOutcome.Claimed(claim) => claim.jobId }, Some(longest.jobId), "the job that waits longest")
-    // Lane 0: the sized step has none, the step of any job the first maxProbes; two Running jobs.
-    assertEquals(rows(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1))), List(ClaimRule.maxProbes + 2, ClaimRule.maxProbes + 2))
+    assertEquals(rows { second = Some(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1))) }, List(ClaimRule.maxProbes, ClaimRule.maxProbes))
+    assertEquals(second.collect { case ClaimOutcome.Claimed(claim) => claim.jobId }, Some(receipts.last.jobId), "the job that waits longest, whatever its source's place")
+    // Lane 0: the sized step has none, the step of any job the first maxProbes. Of the two Running jobs the one whose
+    // lease has ended is read, as a candidate: its source comes first, and today's order takes it again.
+    view.plant(first.get.jobId)(row => row.copy(until = Some(view.now.minusSeconds(60))))
+    assertEquals(rows(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1))), List(ClaimRule.maxProbes + 1, ClaimRule.maxProbes + 1))
+    var again = Option.empty[Claim]
+    assertEquals(rows { again = storage.claim(profiles, ClaimScope.AllOwners, 300) }, List(ClaimRule.maxProbes + 1, ClaimRule.maxProbes + 1))
+    assertEquals(again.map(claim => (claim.jobId, claim.fence)), first.map(claim => (claim.jobId, claim.fence + 1)))
   }}
 
   test("a status page shows a Running job that its owner's indexing no longer admits as the record of its attempt will park it, charges what it shows before it fetches a job, and leaves the job as it is kept") { ClickHouseFixture { fixture =>
@@ -401,9 +410,10 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     val (storage, wire) = recorded(fixture); val view = store(storage)
     val kept = ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0, 0), ProblemPassages.Point(1, 0), false, "synthetic goal", Nil)))
     def partial(): AnnotationPartial = AnnotationPartial(kept, 4, 2, 1, Vector(2), UUID.randomUUID())
-    /** A job of a new source of owner a whose claim kept a window's parts; the request, the receipt and the claim. */
-    def keeping(): (IngestRequest, IngestReceipt, Claim) = {
-      val request = Fixtures.snapshot(); val receipt = storage.ingest("a", request); val claim = owned(storage).get
+    /** A job of a new source of `owner`, its only unfinished one, whose claim kept a window's parts; the request, the
+      * receipt and the claim. */
+    def keeping(owner: String): (IngestRequest, IngestReceipt, Claim) = {
+      val request = Fixtures.snapshot(); val receipt = storage.ingest(owner, request); val claim = owned(storage, owner).get
       assertEquals(claim.jobId, receipt.jobId)
       assertEquals(storage.reserveAnnotation(claim, key(claim, 0, content = true), false), AnnotationReservation.Reserved(1))
       assertEquals(storage.continueAnnotation(claim, key(claim, 0, content = true), 1, partial()), 1)
@@ -414,7 +424,7 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     def left(job: UUID) = (view.job(job).state, view.job(job).error, view.partials(job), view.chainMarkers(job), view.ledger(job, 0).size, view.acceptedParts(job, IndexingStage.Embedding), jobOf(storage, job).kept)
     val ended = (JobState.Failed, Some(Jobs.supersededRevision), Nil, Nil, 1, 1, false)
     // A head switch: the Queued job of the older revision (its claim's hold recorded) ends superseded.
-    val (request, older, claim) = keeping()
+    val (request, older, claim) = keeping("a")
     assert(storage.holdTransient(claim, None, Deadline.now + 30.seconds).isInstanceOf[TransientOutcome.Held])
     val switching = sent(wire) { storage.ingest("a", again(request, 1)); () }
     assertEquals(left(older.jobId), ended)
@@ -422,8 +432,8 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals(switching.count(_ == "several reads"), plain.count(_ == "several reads") + 1, "the rows of the windows are read by one statement, only where the job kept a part")
     assertEquals(switching.filterNot(_ == "several reads"), plain.filterNot(_ == "several reads"))
     // A start: a job of an older revision that a valid lease kept through the head switch ends superseded, whatever its lease.
-    val (leasedRequest, leased, _) = keeping()
-    storage.ingest("a", again(leasedRequest, 1))
+    val (leasedRequest, leased, _) = keeping("c")
+    storage.ingest("c", again(leasedRequest, 1))
     assertEquals((view.job(leased.jobId).state, view.partials(leased.jobId).size), (JobState.Running, 1), "a valid lease keeps its claim and its kept parts")
     storage.start(declared(), _ => ())
     assertEquals(left(leased.jobId), ended)
