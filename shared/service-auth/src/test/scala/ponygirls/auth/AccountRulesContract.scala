@@ -338,6 +338,24 @@ trait AccountRulesContract extends munit.FunSuite {
     }
   }
 
+  test("the name of an issued token: 1 to 128 characters; no control character under the standard rule, any character but U+0000 under the other; a refused name writes nothing") {
+    withRepository { repository =>
+      val standard = new Accounts(repository)
+      val session = signIn(standard, "alice")
+      val any = ruled(repository, AccountRules.standard.copy(issuedNames = IssuedNames.AnyText))
+      val controls = Vector("tab\there", "line\nbreak", "bell\u0007", "delete\u007f", "next line\u0085")
+      controls.foreach(name => rejected("invalid")(standard.issue(users, session.credential, name)))
+      assertEquals(repository.tokens("alice"), Vector.empty)
+      assertEquals(controls.map(name => any.issue(users, session.credential, name).token.name), controls)
+      assertEquals(any.tokens("alice").map(_.name).toSet, controls.toSet)
+      Vector(standard, any).foreach { accounts =>
+        Vector("", "x" * 129, "nul\u0000here").foreach(name => rejected("invalid")(accounts.issue(users, session.credential, name)))
+        assertEquals(accounts.issue(users, session.credential, "x" * 128).token.name, "x" * 128)
+      }
+      assertEquals(repository.tokens("alice").size, controls.size + 2)
+    }
+  }
+
 }
 
 /** In memory the store's clock is the rows' own, which a case moves: the exact end. */
