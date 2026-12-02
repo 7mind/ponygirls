@@ -28,9 +28,8 @@ A figure that another design measured is given with that design's mark and was n
    condition that the first version of this design missed: a store that lets an answer stand although the room's
    head moved must write the acknowledgement as the answer's state decided it, the smaller of the cursor and the
    answer's head, and not the cursor (2.6 (a)). Two sentences need the wording the last review asked for and one
-   test its arrangement (2.6), one sentence about
-   retained identities is the owner's to weaken or not (Q-B3), and one primitive is to be added so that a start
-   does not cost a statement for each message (`indexSources`, 2.8).
+   test its arrangement (2.6), one sentence about retained identities is the owner's to weaken or not (Q-B3), and
+   one primitive is to be added so that a start does not cost a statement for each message (`indexSources`, 2.8).
 2. First: **B2** (1.2). Three pieces of Blabber still take a `java.sql.Connection`: the binding of declared ids, the
    identities chat data retains, and the caller's standing inside a chat unit. Each gets a port, an in-memory side
    and a contract. `SearchIndex.scala` and `Migrations.scala` name JDBC types too and move behind one composition,
@@ -54,7 +53,8 @@ A figure that another design measured is given with that design's mark and was n
    worker `[R shared/retrieval-clickhouse/README.md:197-206]`; Haystack holds thousands of sources, a chat holds
    one for each message. Lexical search at Blabber's size needs the scope restricted by the sources' id prefix
    (the engine design's P16, which names Blabber), and semantic search needs the worker's claim reworked. Both are
-   work in `shared/retrieval-clickhouse`, sized by the production store, which was not read (Q-B5).
+   slices of the shared adapter (R1, R2, section 8); how urgent they are follows from the production store's size,
+   which was not read (Q-B5), and R2 also decides whether the wire contract's lane runs all of its cases (Q-B4).
 
 **The numbers** (this host, 128 cores, 1-minute load 50 to 63, one merged part, the nixpkgs server 26.10.4.207;
 section 11):
