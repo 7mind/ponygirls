@@ -212,14 +212,14 @@ abstract class ServiceCallersContract extends munit.FunSuite {
     private final class Recording(store: AccountStore) extends Counting(store) with AccountStore {
       var mutated = false
       def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = store.installDeclared(declared, users)
-      def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin =
-        store.loginReplacing(users, login, password, previous)
+      def loginReplacing(users: Vector[AccountUser], login: String, password: String, derived: Derived, previous: Option[String]): AccountLogin =
+        store.loginReplacing(users, login, password, derived, previous)
       def logout(users: Vector[AccountUser], secret: String): Unit = { mutated = true; store.logout(users, secret) }
       def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = store.issue(users, session, name)
       def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = { mutated = true; store.revoke(users, session, id) }
       def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
-          hasher: PasswordHasher, clock: java.time.Clock, record: LifecycleRecord): ImperativeAccounts =
-        store.imperative(settings, declared, directory, hasher, clock, record)
+          derived: Derived, clock: java.time.Clock, record: LifecycleRecord): ImperativeAccounts =
+        store.imperative(settings, declared, directory, derived, clock, record)
       def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = store.indexing(service, policy)
     }
   }

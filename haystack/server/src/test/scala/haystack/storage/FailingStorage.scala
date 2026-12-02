@@ -19,19 +19,22 @@ enum FailurePoint {
   /** The store does the operation, commits it and then fails: all of it exists, and the caller is not told. */
   case AfterCommit
 }
-/** The failure a case arms for a storage it wraps: the next call of the operation fails with it, once. A failure that
-  * says that nothing of the unit exists (another writer, a unit too long or too large) cannot follow a commit. */
+/** The failure a case arms for a storage it wraps: the next call of the operation fails with it, once (`failNext`), or
+  * the call a case names by the calls that pass before it (`failAfter`). A failure that says that nothing of the unit
+  * exists (another writer, a unit too long or too large) cannot follow a commit. */
 final class StoreFailures {
+  /** The armed failure, and how many calls of its operation pass before the one it fails. */
   private val armed = new AtomicReference(Option.empty[(StorageOperation, Throwable, FailurePoint, java.util.concurrent.atomic.AtomicInteger)])
   def failNext(operation: StorageOperation, failure: Throwable, point: FailurePoint): IO[Unit] = failAfter(operation, 0, failure, point)
-  /** As `failNext`, for the call of the operation that follows `passed` calls of it, which go through. */
+  /** As `failNext`, for the call of the operation that follows `passed` calls of it, which go through: of a request
+    * that is several units of work, the unit that fails. */
   def failAfter(operation: StorageOperation, passed: Int, failure: Throwable, point: FailurePoint): IO[Unit] = IO {
     val nothingExists = StorageFailure.classOf(failure).exists(_ != StorageFailureClass.OutcomeUnknown)
     require(point == FailurePoint.Refused || !nothingExists, "a failure after which nothing of the unit exists cannot follow its commit")
     require(passed >= 0, "a number of calls")
     armed.set(Some((operation, failure, point, new java.util.concurrent.atomic.AtomicInteger(passed))))
   }
-  /** The armed failure, taken by the call of its operation it was armed for. */
+  /** The armed failure, taken by the call of its operation it was armed for; a call before that one passes. */
   private[storage] def take(operation: StorageOperation): Option[(Throwable, FailurePoint)] = {
     val plan = armed.get
     plan.collect { case (`operation`, failure, point, passed) if passed.getAndDecrement() <= 0 && armed.compareAndSet(plan, None) => (failure, point) }

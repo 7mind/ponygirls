@@ -4,7 +4,11 @@ import blabber.domain.{Fault, FaultCode, FaultReason}
 import cats.effect.IO
 import scala.concurrent.duration.*
 
-abstract class ChatSuite extends munit.FunSuite {
+/** The base of the server's suites. Every case of them runs under the guard of owner decision Q266
+  * (`ponygirls.auth.DerivationsOutsideUnits`): one in which a password is verified or hashed inside the work of a unit
+  * of work of the account storage fails, on the in-memory store, behind the store that writes later and on PostgreSQL
+  * alike. The routes' fixture counts the units (`blabber.http.Routes.over`). */
+abstract class ChatSuite extends munit.FunSuite with ponygirls.auth.DerivationsOutsideUnits {
   import cats.effect.unsafe.implicits.global
   private val RunBound = 60.seconds
   override val munitTimeout: Duration = RunBound + 30.seconds

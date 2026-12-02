@@ -29,6 +29,14 @@ let
   # The shared test-only password hasher, which Manure's suites give their account plane on both stores (sbt test->test
   # dependency). The shared in-memory account stores are main sources and come with `shared`.
   manureSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/FastPasswordHasher.scala" ];
+  # The guard alone, which Blabber's suites run every case under (sbt test->test dependency): the guard and the probe of
+  # PBKDF2 it rests on.
+  accountGuardTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/UnitsOpen.scala"
+    "shared/service-auth/src/test/scala/ponygirls/auth/Pbkdf2Probe.scala" ];
+  # The account module's test sources, which Haystack's suites take whole (sbt test->test dependency): the guard of
+  # the password derivations (no derivation while a unit of work of the account storage is open) and the account
+  # plane's contract, which they run on each of Haystack's stores.
+  serviceAuthTests = [ "shared/service-auth/src/test" ];
   # Web assets the JVM HTTP suites serve from MANURE_SOURCE_ROOT.
   manureServedAssets = [ "manure/web/dashboard/index.html" "manure/web/dashboard/favicon.svg" "manure/web/dashboard/current"
     "manure/web/unlock" "manure/web/viewer/index.html" "manure/web/viewer/styles.css" ];
@@ -85,16 +93,16 @@ in {
     "haystack/docs/scala-config.example.json" "haystack/generated/typescript" "haystack/package.json" "haystack/package-lock.json" "haystack/web/package.json" "haystack/server/package.json" ]);
   # The server's test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures
   # (sbt test->test): they compile here and run in haystack-clickhouse-jvm.
-  haystackJvmTests = backendSource "haystack-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [ "haystack/generated/scala"
+  haystackJvmTests = backendSource "haystack-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ serviceAuthTests ++ [ "haystack/generated/scala"
     "haystack/models" "haystack/server/src" "haystack/migrations" "haystack/scripts/test-postgres-scala.sh" "scripts/junit-gate.py"
     # LegacyFreeCheckTest runs the retained post-deployment check.
     "haystack/scripts/check-legacy-free.sql" ]);
   # The suites of Haystack's ClickHouse storage: the same test sources, their runner and the fixture it starts.
-  haystackClickhouseJvmTests = backendSource "haystack-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [
+  haystackClickhouseJvmTests = backendSource "haystack-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ serviceAuthTests ++ [
     "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
     "haystack/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
   # The provisioned lane: the same test sources, its runner, the fixture and the provider's script that the fixture runs.
-  haystackClickhouseProvisionedJvmTests = backendSource "haystack-clickhouse-provisioned-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [
+  haystackClickhouseProvisionedJvmTests = backendSource "haystack-clickhouse-provisioned-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ serviceAuthTests ++ [
     "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
     "haystack/scripts/test-clickhouse-provisioned.sh" "nix/tests/with-provisioned-clickhouse.py" "nix/clickhouse/provider.py" "scripts/junit-gate.py" ]);
   haystackBrowserTests = backendSource "haystack-browser-tests-source" (common ++ shared ++ [ "haystack" "shared/account-web" "shared/ui-web" ]);
@@ -104,7 +112,7 @@ in {
     "manure/scripts/target-suite.py" "manure/scripts/run-owned-target.sh" "manure/scripts/acceptance-tools-x86_64-linux.json"
     "manure/pyproject.toml" "shared/account-web" "shared/ui-web" ]);
   # ConfigSuite reads the example configuration; the runner takes its database from the owned fixture only.
-  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ [ "blabber/generated/scala"
+  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ accountGuardTestFixtures ++ [ "blabber/generated/scala"
     "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json" "blabber/scripts/test-postgres.sh"
     "scripts/junit-gate.py" ]);
   # The native executable: the server's main sources, its generated contract code and the migrations it embeds.

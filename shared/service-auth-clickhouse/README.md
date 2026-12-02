@@ -136,9 +136,15 @@ row). What a caller can observe that it cannot on PostgreSQL:
 - **Nothing waits between processes.** Where PostgreSQL makes a unit wait for an owner's lock, the unit that commits
   second fails `conflict-with-writer` here, also when the other unit touched other accounts. With one process for
   each service no unit is ever refused so. The account plane answers the failure `503 unavailable`.
-- **In one process every unit that may write waits for the one before it**, a sign-in's password derivation
-  included: `loginReplacing` verifies inside its unit, as on every store, so a declared sign-in holds the queue of
-  the whole service for one PBKDF2 ("Measured"). PostgreSQL holds one connection and one owner's lock meanwhile.
+- **In one process every unit that may write waits for the one before it.** No unit contains a password
+  derivation (owner decision Q266, `shared/service-auth`: "Password derivations outside units of work"): the units
+  take the derivations made before them, and a sign-in is two short units with its PBKDF2 between them, where it
+  held the queue of the whole service for one PBKDF2 until slice S2-AP ("Measured"). The first of the two ends
+  without writing and takes no slot of the log. A lock that starts or ends between the two adds no unit and no
+  derivation, nor does a password that ceases or comes to be a refused bearer secret between them; a third unit,
+  after a second derivation, is entered only by a sign-in whose hash was replaced in between (and, with imperative
+  accounts on, by one that a reload handed from the imperative core to the declared sign-in between its units:
+  recorded in `shared/service-auth`, not built).
 - **After a restart of the server, the first unit of each process that writes fails `store-unavailable`** (the
   engine's writer is registered with the server that died); nothing of it exists, and the next one runs. Units that
   only read are not affected.
@@ -171,7 +177,7 @@ counted by a proxy.
 
 | Unit | Statements on ClickHouse | In memory | PostgreSQL | ClickHouse |
 |---|---|---|---|---|
-| declared sign-in (`loginReplacing`; one PBKDF2 inside the unit) | 7: the opening read, the merged directory, 3 point reads, the commit, its read-back | 134 (145) | 139 (224) | 190 (208) |
+| declared sign-in (two units, one PBKDF2 between them; measured again on 2026-12-01 at `5d0d539b`) | 9: the opening read and the merged directory twice, 3 point reads, the commit, its read-back | 135 (145) | 138 (227) | 197 (226) |
 | token check (`bearer`; a unit that only reads) | 4: the opening read, the merged directory, 2 point reads | 0.3 (0.6) | 1.1 (1.8) | 24 (26) |
 | session check (`browser`; a unit that only reads) | 4 | 0.2 (0.5) | 0.9 (1.6) | 25 (30) |
 | account read (the session, the directory, the token list) | 6 | 0.3 (0.5) | 1.0 (1.5) | 37 (40) |
@@ -185,11 +191,30 @@ One PBKDF2 verification alone took 145 ms (186) in the same run. So:
   its commit and read-back.
 - Every request that presents a token or a session pays those 24 to 25 ms. Such units run beside each other (8 at once
   with production's bounds) and never wait for a writer.
-- A declared sign-in holds the queue of the process's writing units for 190 ms, 135 to 145 ms of it the password
-  derivation: a wrong password too, since the verification is inside the unit on every store. On PostgreSQL the two
-  derivations the credential gate admits run beside each other and hold two connections; here they run one after the
-  other, and every other unit of the service that writes waits behind them: about five sign-in attempts a second
-  take the whole queue. Verifying before the unit would need a change of `AccountStore.loginReplacing`; not built.
+- A sign-in no longer holds the queue of the process's writing units for its password derivation (slice S2-AP,
+  decision Q266). Before, a declared sign-in was one unit of 190 ms, 135 to 145 ms of it PBKDF2, a wrong password
+  too, and about five attempts a second took the whole queue. Now it is two units of two statements each (a right
+  one: two and seven) with the derivation between them. Its own latency rose by the two statements of the first
+  unit: 196, 191 and 199 ms at the median in three runs before, 197 and 207 ms after (a third run was disturbed), 4
+  to 11 ms net of the PBKDF2 measured beside each sign-in; on PostgreSQL 138, 139, 139 ms before and 138, 143, 138 ms
+  after, no difference seen. What another unit that writes waits for, measured with N clients
+  sending wrong passwords one after another through the production gate (2 derivations at once, 16 waiting), 100
+  probes each, median (90th percentile, maximum) in ms from submission until the unit's work begins:
+
+  | N | a unit that writes nothing, before | after | a token issue, before | after |
+  |---|---|---|---|---|
+  | 0 | 7 (9, 57) | 7 (8, 19) | 7 (9, 39) | 7 (8, 9) |
+  | 1 | 102 (150, 196) | 6 (15, 44) | 76 (145, 208) | 6 (15, 128) |
+  | 5 | 267 (318, 463) | 11 (30, 151) | 246 (316, 614) | 9 (18, 93) |
+  | 20 | 269 (344, 408) | 9 (26, 61) | 248 (353, 645) | 8 (19, 45) |
+
+  The attempts answered rose from 5 to 9 a second at N of 5 and 20, since the gate's two derivations now run
+  beside each other. The table is the first of three runs of each on a host with a load average of 25 to 50; the
+  three agree in the medians and the 90th percentiles, the maxima are noisy. Raw output, the pooled figures and the
+  probe: `.local/storage-ports/evidence/account-derivations/` of the main checkout (`measure-*`).
+- Not built: the unit that only finds out which derivation is needed could be one that only reads (it would not
+  enter the queue at all); it is a unit that may write, because the account rules that name the material are the
+  ones that then decide and write.
 - Token issue and revoke read the same rows several times in one unit (the directory twice, the session and its
   owner's fingerprint twice, a token on its way to being revoked twice): a read cache inside a unit would save 3 of 12
   and 5 of 14 statements; not built.
@@ -219,7 +244,7 @@ moved or copied; its in-memory and PostgreSQL legs are as they were):
 | `ImperativeAccountContract` | `ClickHouseImperativeAccountSuite` | every contract transaction one unit |
 | `IndexingPreferencesContract` | `ClickHouseIndexingPreferencesSuite` | two services in one unit |
 | `AccountStorageContract` | `ClickHouseAccountStorageSuite` | units side by side |
-| `AccountPlaneContract` | `ClickHouseAccountPlaneSuite` | an engine for each case |
+| `AccountPlaneContract` | `ClickHouseAccountPlaneSuite` | an engine for each case; the writes of imperative user rows, which the contract's cases on a sign-in's cost count, are the row versions of `account.imperative-user` in `control`, read straight from the table |
 | `ServiceCallersContract` | `ClickHouseServiceCallersSuite` | the consumer's records as rows of its own kind, changed in the installing unit |
 
 The three row-level contracts run a transaction's work on the test's thread and assert inside it; the engine runs a

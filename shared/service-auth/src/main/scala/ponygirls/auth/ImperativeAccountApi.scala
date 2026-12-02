@@ -84,9 +84,15 @@ final case class AccountReply(status: Int, body: Json, cookie: CookieEffect, ret
   * exclude the other units of its owner or of the directory first and delete enrollments that have expired, and one
   * that is refused early does neither. A failure of the store itself is as the store's port states it
   * (`AccountStorage`: an unknown outcome, another writer, a unit too long or too large).
+  *
+  * No password is verified or hashed in the unit (owner decision Q266): the adapter has no hasher, and builds the core
+  * with `derived`, the derivations made before the unit began. A core that needs another raises `DerivationRequired`
+  * through `work`; the unit is then rolled back as for any other throw, and the failure reaches the caller unchanged
+  * (`PasswordDerivations`, which makes the derivation and calls `run` again, in a new unit). So `work` may run in
+  * several units for one operation, of which only the last commits.
   */
 trait ImperativeTransactions {
-  def run[A](work: ImperativeAccounts => A): IO[A]
+  def run[A](derived: Derived)(work: ImperativeAccounts => A): IO[A]
 }
 
 /** The service's existing password login for a declared login; it signals a refusal by raising `AccountFailure`. */
@@ -141,10 +147,15 @@ final case class AccountRoute(endpoint: AccountEndpoint, id: Option[String])
 /** Transport-neutral dispatcher of the account endpoints added for imperative accounts (design §5.1 with the
   * amendments of §12) and of the imperative part of `POST /login`. It owns, per request: routing and
   * availability, the strict codec, the actor binding, the per-address and admin-proof windows, the credential
-  * gate, the mapping of outcomes to replies after commit (D27) and the audit events. Long-lived; `settings`,
-  * `declared` and `transactions` are passed per request because a service may reload them.
+  * gate, the password derivations, the mapping of outcomes to replies after commit (D27) and the audit events.
+  * Long-lived; `settings`, `declared` and `transactions` are passed per request because a service may reload them.
+  *
+  * Every operation runs through `derivations` (`unit`): its units of work are `transactions.run`, and a password is
+  * verified or hashed only between two of them, never inside one. Where the credential gate brackets an operation it
+  * brackets all of it, the units and the derivations between them; the windows are taken before the first unit and
+  * settled by the unit that completes. An operation that used up its derivations answers `503 unavailable`.
   */
-final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) {
+final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate, derivations: PasswordDerivations) {
   import AccountEndpoint as E
   import AccountOutcome.{Completed, Rejected}
   import ImperativeAccountApi.*
@@ -167,20 +178,20 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) 
     IndexingAccountEndpoint.route(request.method, request.path) match {
       case Some(Profile) => authenticated(request, mutation = false) { session =>
         noBody(request.body)
-        transactions.run((core, preferences) => core.indexingProfile(session, preferences))
+        unit(transactions)((core, preferences) => core.indexingProfile(session, preferences))
           .map(reply(request, _, None, None, None)(profile => ok(IndexingAccountJson.profile(policy, profile))))
       }
       case Some(SetChoice) => authenticated(request, mutation = true) { session =>
         val choice = IndexingAccountJson.choice(body(request.body, Set("choice"), Set.empty).text("choice", MaximumTextLength))
         val self = Some(session.userId)
-        transactions.run((core, preferences) => core.setIndexingChoice(session, choice, policy, preferences))
+        unit(transactions)((core, preferences) => core.setIndexingChoice(session, choice, policy, preferences))
           .map(reply(request, _, self, self, self) { case (profile, changed) =>
             ok(IndexingAccountJson.profile(policy, profile)).copy(events = indexingEvent(request, changed, AccountEventKind.IndexingChoiceChanged, session, session.userId, choice))
           })
       }
       case Some(Users) => authenticated(request, mutation = false) { session =>
         noBody(request.body)
-        transactions.run((core, preferences) => core.indexingUsers(session, preferences))
+        unit(transactions)((core, preferences) => core.indexingUsers(session, preferences))
           .map(reply(request, _, None, None, None)(users => ok(IndexingAccountJson.users(policy, users))))
       }
       case Some(SetOverride) => authenticated(request, mutation = true) { session =>
@@ -191,7 +202,7 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) 
         val password = fields.text("currentPassword", PasswordMaximumLength)
         val actor = Some(session.userId)
         proven(declared, session) { hold =>
-          gated(transactions.run((core, preferences) => hold.keepWhen(core.setIndexingOverride(session, id, choice, password, preferences))(proofFailed))
+          gated(unit(transactions)((core, preferences) => hold.keepWhen(core.setIndexingOverride(session, id, choice, password, preferences))(proofFailed))
             .map(reply(request, _, actor, actor, Some(id)) { changed =>
               ok(ImperativeAccountJson.ok).copy(events = indexingEvent(request, changed, AccountEventKind.IndexingOverrideChanged, session, id, choice))
             }))
@@ -217,7 +228,7 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) 
     val totp = fields.optionalText("totp", Totp.Digits)
     def fallback: IO[AccountOutcome[SignedIn]] = declarative.login(name, password, request.sessionSecret).map(Completed(_))
     gated {
-      val decided = if (declared.hasLogin(name)) fallback else transactions.run(_.login(name, password, totp, request.sessionSecret)).flatMap {
+      val decided = if (declared.hasLogin(name)) fallback else unit(transactions)(_.login(name, password, totp, request.sessionSecret)).flatMap {
         case LoginDecision.NotImperative => fallback
         case LoginDecision.Imperative(outcome) => IO.pure(outcome)
       }
@@ -247,7 +258,7 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) 
         val (name, email, offered) = (fields.text("username", MaximumTextLength), fields.text("email", EmailMaximumLength), credentials(fields))
         admitted(request, CredentialEndpoint.Signup) {
           holding(limiter.reserveSignup(request.clientAddress)) { hold =>
-            gate.run(transactions.run(core => hold.keepWhen(core.signup(name, email, offered, previous)) { case Completed(_) => true; case _ => false })).map {
+            gate.run(unit(transactions)(core => hold.keepWhen(core.signup(name, email, offered, previous)) { case Completed(_) => true; case _ => false })).map {
               case Some(Completed(SignupResult.Pending)) =>
                 AccountReply(Accepted, ImperativeAccountJson.signupPending, CookieEffect.Keep, None,
                   Vector(event(AccountEventKind.Signup, None, Some(name), Some(AccountStatus.Pending.text))))
@@ -262,14 +273,14 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) 
       case E.InspectEnrollment =>
         val code = body(request.body, Set("code"), Set.empty).text("code", MaximumTextLength)
         admitted(request, CredentialEndpoint.Inspect) {
-          transactions.run(_.inspectEnrollment(code)).map(reply(request, _, None, None, None)(info => ok(ImperativeAccountJson.inspected(info))))
+          unit(transactions)(_.inspectEnrollment(code)).map(reply(request, _, None, None, None)(info => ok(ImperativeAccountJson.inspected(info))))
         }
       case E.RedeemEnrollment =>
         val fields = body(request.body, Set("code", "password", "totpSecret", "totpCode", "requireTotp"), Set("email"))
         val (code, email, offered) = (fields.text("code", MaximumTextLength), fields.optionalText("email", EmailMaximumLength), credentials(fields))
         val kind = if (email.nonEmpty) AccountEventKind.EnrollmentRedeemed else AccountEventKind.ResetRedeemed
         admitted(request, CredentialEndpoint.Redeem) {
-          gated(transactions.run(_.redeemEnrollment(code, email, offered, previous)).map(reply(request, _, None, None, None) { signedIn =>
+          gated(unit(transactions)(_.redeemEnrollment(code, email, offered, previous)).map(reply(request, _, None, None, None) { signedIn =>
             established(signedIn, Vector(event(kind, None, Some(signedIn.user.id), None)))
           }))
         }
@@ -277,7 +288,7 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) 
         val fields = body(request.body, Set("username", "totp", "password"), Set.empty)
         val (name, totp, password) = (fields.text("username", MaximumTextLength), fields.text("totp", Totp.Digits), fields.text("password", PasswordMaximumLength))
         admitted(request, CredentialEndpoint.Recover) {
-          gated(transactions.run(_.recover(name, totp, password, previous)).map {
+          gated(unit(transactions)(_.recover(name, totp, password, previous)).map {
             case refused: Rejected =>
               val refusal = rejection(request, refused, None, username(name), None)
               refusal.copy(events = refusal.events :+ event(AccountEventKind.RecoveryRejected, None, username(name), Some(refused.reason.code)))
@@ -288,17 +299,17 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) 
         }
       case E.Profile => authenticated(request, mutation = false) { session =>
         noBody(request.body)
-        transactions.run(_.profile(session)).map(reply(request, _, None, None, None)(found => ok(ImperativeAccountJson.profile(found, active))))
+        unit(transactions)(_.profile(session)).map(reply(request, _, None, None, None)(found => ok(ImperativeAccountJson.profile(found, active))))
       }
       case E.ChangeEmail => authenticated(request, mutation = true) { session =>
         val email = body(request.body, Set("email"), Set.empty).text("email", EmailMaximumLength)
-        selfService(request, session, transactions.run(_.changeEmail(session, email)), AccountEventKind.EmailChanged, None)
+        selfService(request, session, unit(transactions)(_.changeEmail(session, email)), AccountEventKind.EmailChanged, None)
       }
       case E.ChangePassword => authenticated(request, mutation = true) { session =>
         val fields = body(request.body, Set("currentPassword", "newPassword"), Set.empty)
         val (current, replacement) = (fields.text("currentPassword", PasswordMaximumLength), fields.text("newPassword", PasswordMaximumLength))
         val self = Some(session.userId)
-        transactions.run(_.changePassword(session, current, replacement)).map(reply(request, _, self, self, self) { signedIn =>
+        unit(transactions)(_.changePassword(session, current, replacement)).map(reply(request, _, self, self, self) { signedIn =>
           AccountReply(Ok, ImperativeAccountJson.ok, CookieEffect.Set(signedIn.session.secret), None,
             Vector(event(AccountEventKind.PasswordChanged, self, self, None)))
         })
@@ -307,48 +318,48 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) 
         val fields = body(request.body, Set("currentPassword", "totpSecret", "totpCode"), Set("currentTotp"))
         val (current, secret, code, currentTotp) = (fields.text("currentPassword", PasswordMaximumLength),
           fields.text("totpSecret", Totp.SecretTextLength), fields.text("totpCode", Totp.Digits), fields.optionalText("currentTotp", Totp.Digits))
-        selfService(request, session, transactions.run(_.replaceTotp(session, current, secret, code, currentTotp)), AccountEventKind.TotpReplaced, None)
+        selfService(request, session, unit(transactions)(_.replaceTotp(session, current, secret, code, currentTotp)), AccountEventKind.TotpReplaced, None)
       }
       case E.SetTotpRequired => authenticated(request, mutation = true) { session =>
         val fields = body(request.body, Set("required", "totp"), Set.empty)
         val (required, totp) = (fields.flag("required"), fields.text("totp", Totp.Digits))
-        selfService(request, session, transactions.run(_.setTotpRequired(session, required, totp)), AccountEventKind.TotpRequiredChanged,
+        selfService(request, session, unit(transactions)(_.setTotpRequired(session, required, totp)), AccountEventKind.TotpRequiredChanged,
           Some(if (required) RequiredOn else RequiredOff))
       }
       case E.ListUsers => authenticated(request, mutation = false) { session =>
         noBody(request.body)
-        transactions.run(_.listUsers(session)).map(reply(request, _, None, None, None)(listed => ok(ImperativeAccountJson.users(listed))))
+        unit(transactions)(_.listUsers(session)).map(reply(request, _, None, None, None)(listed => ok(ImperativeAccountJson.users(listed))))
       }
       case E.Approve => administered(request, transactions)(_.approve(_, id), AccountEventKind.Approved, Some(id))
       case E.Reject => administered(request, transactions)(_.reject(_, id), AccountEventKind.ApplicationRejected, Some(id))
       case E.SetEnabled => authenticated(request, mutation = true) { session =>
         val enabled = body(request.body, Set("enabled"), Set.empty).flag("enabled")
         val kind = if (enabled) AccountEventKind.Enabled else AccountEventKind.Disabled
-        transactions.run(_.setEnabled(session, id, enabled)).map(administration(request, session, kind, Some(id)))
+        unit(transactions)(_.setEnabled(session, id, enabled)).map(administration(request, session, kind, Some(id)))
       }
       case E.SetAdmin => authenticated(request, mutation = true) { session =>
         val fields = body(request.body, Set("admin", "currentPassword"), Set.empty)
         val (admin, current) = (fields.flag("admin"), fields.text("currentPassword", PasswordMaximumLength))
         val kind = if (admin) AccountEventKind.AdminGranted else AccountEventKind.AdminRevoked
-        proven(declared, session)(hold => transactions.run(core => hold.keepWhen(core.setAdmin(session, id, admin, current))(proofFailed))
+        proven(declared, session)(hold => unit(transactions)(core => hold.keepWhen(core.setAdmin(session, id, admin, current))(proofFailed))
           .map(administration(request, session, kind, Some(id))))
       }
       case E.IssueReset => authenticated(request, mutation = true) { session =>
         val current = body(request.body, Set("currentPassword"), Set.empty).text("currentPassword", PasswordMaximumLength)
         val actor = Some(session.userId)
-        proven(declared, session)(hold => transactions.run(core => hold.keepWhen(core.issueReset(session, id, current))(proofFailed))
+        proven(declared, session)(hold => unit(transactions)(core => hold.keepWhen(core.issueReset(session, id, current))(proofFailed))
           .map(reply(request, _, actor, actor, Some(id)) { issued =>
             AccountReply(Ok, ImperativeAccountJson.issued(issued), CookieEffect.Keep, None, Vector(event(AccountEventKind.ResetIssued, actor, Some(id), None)))
           }))
       }
       case E.ListEnrollments => authenticated(request, mutation = false) { session =>
         noBody(request.body)
-        transactions.run(_.listEnrollments(session)).map(reply(request, _, None, None, None)(listed => ok(ImperativeAccountJson.enrollments(listed))))
+        unit(transactions)(_.listEnrollments(session)).map(reply(request, _, None, None, None)(listed => ok(ImperativeAccountJson.enrollments(listed))))
       }
       case E.IssueInvitation => authenticated(request, mutation = true) { session =>
         val name = body(request.body, Set("username"), Set.empty).text("username", MaximumTextLength)
         val actor = Some(session.userId)
-        transactions.run(_.issueInvitation(session, name)).map(reply(request, _, actor, None, Some(name).filter(validUsername)) { issued =>
+        unit(transactions)(_.issueInvitation(session, name)).map(reply(request, _, actor, None, Some(name).filter(validUsername)) { issued =>
           AccountReply(Ok, ImperativeAccountJson.issued(issued), CookieEffect.Keep, None,
             Vector(event(AccountEventKind.EnrollmentCreated, actor, Some(issued.enrollment.username), None)))
         })
@@ -358,6 +369,13 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) 
   }
 
   // ---- building blocks ----
+
+  /** One operation of the core: `work` in units of work of `transactions`, with the derivations it asks for made
+    * between them (`PasswordDerivations.deriving`). */
+  private def unit[A](transactions: ImperativeTransactions)(work: ImperativeAccounts => A): IO[A] =
+    derivations.deriving(derived => transactions.run(derived)(work))
+  private def unit[A](transactions: IndexingAccountTransactions)(work: (ImperativeAccounts, IndexingPreferences) => A): IO[A] =
+    derivations.deriving(derived => transactions.run(derived)(work))
 
   /** Maps the failures raised outside the core's returned outcomes: codec, actor binding, aborted transactions. */
   private def guarded(work: => IO[AccountReply]): IO[AccountReply] = IO.defer(work).recover { case AccountFailure(code) => failure(code, None, Vector.empty) }
@@ -385,7 +403,7 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) 
     work: (ImperativeAccounts, AccountCredential) => AccountOutcome[Unit], kind: AccountEventKind, target: Option[String]): IO[AccountReply] =
     authenticated(request, mutation = true) { session =>
       body(request.body, Set.empty, Set.empty)
-      transactions.run(work(_, session)).map(administration(request, session, kind, target))
+      unit(transactions)(work(_, session)).map(administration(request, session, kind, target))
     }
   private def administration(request: AccountRequest, session: AccountCredential, kind: AccountEventKind, target: Option[String])(
     outcome: AccountOutcome[Unit]): AccountReply = {
