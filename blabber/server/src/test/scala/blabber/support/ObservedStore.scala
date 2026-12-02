@@ -83,6 +83,7 @@ class ForwardingTransaction(underlying: ChatTransaction) extends ForwardingReads
   def absent(room: String, seenBefore: Instant, at: Instant): Int = underlying.absent(room, seenBefore, at)
   def expire(room: String, cutoff: Instant): ExpiredPart = underlying.expire(room, cutoff)
   def indexSource(source: SourceProjection): Unit = underlying.indexSource(source)
+  def indexSources(sources: Vector[SourceProjection]): Unit = underlying.indexSources(sources)
   def purgeSource(id: String): Unit = underlying.purgeSource(id)
 }
 

@@ -195,7 +195,7 @@ object Config {
 
     val m = root.section("limits", Set("bodyBytes", "recipients", "participantsPerRoom", "postsPerMinute", "duplicateWindowMs", "pullMaxWaitMs",
       "pullMaxLimit", "historyMaxLimit"), Set.empty)
-    val limits = Limits(m.int("bodyBytes", 1, 1024 * 1024), m.int("recipients", 1, 256), m.int("participantsPerRoom", 2, 1024),
+    val limits = Limits(m.int("bodyBytes", 1, Limits.MaxBodyBytes), m.int("recipients", 1, 256), m.int("participantsPerRoom", 2, 1024),
       m.int("postsPerMinute", 1, 6000), m.millis("duplicateWindowMs", 1, hour), m.millis("pullMaxWaitMs", 0, MaxPullWait.toMillis.toInt),
       m.int("pullMaxLimit", 1, 1000), m.int("historyMaxLimit", 1, 1000))
     val v = root.section("live", Set("socketsPerAccount", "socketsPerSession", "frameBytes", "queuedFrames", "queuedBytes"), Set.empty)
