@@ -27,7 +27,7 @@ import { parseParentModel, parseProviderRequestAuth, type ParentModels } from ".
 import { GateController, fingerprintSummary, restoreGateSpec, type CandidateRecord, type GateDecisionInput, type GateFinding, type GateHost, type GateSpecInput, type GateTerminalOutcome, type NormalizedGateCheck, type NormalizedGateSpec, type NormalizedReviewerSpec, type ReviewFeedback, type ReviewSpecInput, type WorkspaceFingerprint } from "./gate.ts";
 import { EMPTY_INSTRUCTIONS, instructionHash, parseSelection, selectInstructions } from "./instructions.ts";
 import { ISOLATION_LEVELS } from "./types.ts";
-import { intersectGrants, pathWithin, resolveAllowedConcrete, rootGrants, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
+import { intersectGrants, isReservedToolName, matchesAllowedTool, pathWithin, resolveAllowedConcrete, rootGrants, type RegisteredRepo, type SupervisorPolicy } from "./policy.ts";
 import { GoverningToolDispatcher, type GoverningRegistry } from "./external-dispatcher.ts";
 import { snapshotGoverningHandles } from "./governing-runtime.ts";
 import type { DelegatedCall } from "./delegated-call.ts";
@@ -35,7 +35,7 @@ import { killAndConfirm, readProcessIdentity, type ProcessIdentity } from "./pro
 import { AdmissionScheduler, PathRegistry, type AgentCreationReservation, type CapacitySnapshot, type LeaseTicket, type SchedulerLimits } from "./scheduler.ts";
 import { BwrapToolExecutor, HostToolExecutor, sandboxRuntimePath } from "./sandbox.ts";
 import { InMemoryRunStore, RootLock, checkpointSha256, fsyncDir, fsyncFile, type JournalKind, type JournalRecord, type ResultRef, type RunStore, type StoreFailure } from "./store.ts";
-import { CHILD_CONTROL_TOOLS, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
+import { CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, FILE_TOOLS, GATE_DECISION_TOOL, RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX, SHELL_TOOL, WRITE_TOOLS } from "./tools.ts";
 import type {
   AgentId,
   AgentRecord,
@@ -146,6 +146,16 @@ export interface AgentView extends ModelView {
   gateTaskRunId: TaskRunId | null;
   /** Open question this agent asked (bounded text), for its addressee to answer. */
   openQuestion: { messageId: MessageId; to: string; text: string; deadlineAt: string } | null;
+}
+
+export type AgentToolEntry =
+  | { name: string; enabled: true }
+  | { name: string; enabled: false; reason: string | null };
+
+export interface AgentToolsView {
+  path: string;
+  basis: "worker" | "configured" | "closed";
+  entries: AgentToolEntry[];
 }
 
 /** A gate evaluation shown in a transcript. */
@@ -484,6 +494,8 @@ function escapeRegExp(text: string): string {
 
 export class Supervisor implements GateHost {
   private readonly backendSessions = new Map<WorkerPort, BackendSlot>();
+  /** Registration is fixed per worker, even when its external grants are re-evaluated. */
+  private readonly workerTools = new WeakMap<WorkerPort, ReadonlySet<string>>();
   private readonly backendClosures = new Set<Promise<void>>();
   private readonly parentUsageRuns = new Set<string>();
   readonly rootId: string;
@@ -2637,28 +2649,28 @@ export class Supervisor implements GateHost {
   }
 
   /** The exact tool allowlist a child's worker registers (the supervisor re-checks every call). */
-  private childTools(rt: AgentRuntime): string[] {
+  private childTools(rt: AgentRuntime, grants: GrantSet, currentExternal?: ReadonlySet<string>): string[] {
     // Reviewers hold only read tools + gate decision (never external).
     if (this.gate.isReviewer(rt.record.id)) return [...FILE_TOOLS, GATE_DECISION_TOOL];
     const tools: string[] = [...FILE_TOOLS];
     if (rt.record.profile === "writer" && rt.record.allocation.writableRoot) tools.push(...WRITE_TOOLS);
-    if (rt.record.grants.shell) tools.push(SHELL_TOOL);
+    if (grants.shell) tools.push(SHELL_TOOL);
     tools.push(...CHILD_CONTROL_TOOLS);
-    if (rt.record.grants.nesting && rt.record.depth < rt.record.grants.maxDepth) tools.push(...DELEGATION_TOOLS);
+    if (grants.nesting && rt.record.depth < grants.maxDepth) tools.push(...DELEGATION_TOOLS);
     // Host isolation only: sandbox never gains parent external capabilities.
     // Intersected at exposure AND re-checked at execution (no silent widening).
-    if (rt.record.grants.isolation !== "sandbox") {
-      const current = new Set(this.governingExternalConcrete());
-      for (const name of rt.record.grants.externalTools ?? []) {
+    if (grants.isolation !== "sandbox") {
+      const current = currentExternal ?? new Set(this.governingExternalConcrete());
+      for (const name of grants.externalTools ?? []) {
         if (current.has(name) && !tools.includes(name)) tools.push(name);
       }
     }
     return tools;
   }
 
-  private initPayload(rt: AgentRuntime, taskText: string | null, workdir: string): Record<string, unknown> {
+  private initPayload(rt: AgentRuntime, taskText: string | null, workdir: string) {
     this.captureUsageOwnership(rt);
-    const tools = this.childTools(rt);
+    const tools = this.childTools(rt, rt.record.grants);
     // Preserved parent schemas/descriptions for external proxies (no generic catchall).
     const externalDefs = this.externalDefinitions(
       tools.filter((name) => (rt.record.grants.externalTools ?? []).includes(name)),
@@ -2681,6 +2693,12 @@ export class Supervisor implements GateHost {
       externalTools: externalDefs,
       restore: rt.pendingRestore,
     };
+  }
+
+  private async initializeWorker(worker: WorkerPort, init: ReturnType<Supervisor["initPayload"]>, scope: { taskRunId?: string; generation?: number }): Promise<InitializeResponse> {
+    const response = (await worker.request("initialize", init, scope)) as InitializeResponse;
+    if (response?.ok === true) this.workerTools.set(worker, new Set(init.tools));
+    return response;
   }
 
   private workdirOf(rt: AgentRuntime): string {
@@ -2724,7 +2742,7 @@ export class Supervisor implements GateHost {
     // The run is active from the moment the worker may prompt.
     rt.activeRun = { taskRunId: record.currentTaskRunId!, generation: record.executionGeneration, interruptRequested: false };
     try {
-      const res = (await worker.request("initialize", init, { taskRunId: record.currentTaskRunId ?? undefined, generation: record.executionGeneration })) as InitializeResponse;
+      const res = await this.initializeWorker(worker, init, { taskRunId: record.currentTaskRunId ?? undefined, generation: record.executionGeneration });
       if (!res || res.ok !== true) throw err("INVALID", `worker initialize rejected: ${res?.message ?? "unknown"}`);
       rt.thinkingLevel = observedThinkingLevel(res.thinkingLevel);
       this.registerHistory(rt, res.sessionId, res.sessionFile, "agent", null, undefined, undefined);
@@ -2866,7 +2884,7 @@ export class Supervisor implements GateHost {
       return { ok: false, error: "STALE_GENERATION: task run superseded" };
     }
     if (rt.activeRun.interruptRequested) return { ok: false, error: "NOT_RUNNING: the generation is being interrupted" };
-    if (!this.childTools(rt).includes(payload.tool)) {
+    if (!this.childTools(rt, record.grants).includes(payload.tool)) {
       return { ok: false, error: `POLICY_DENIED: tool ${payload.tool} is not available to this agent` };
     }
     if (this.gate.isReviewer(record.id)) {
@@ -3114,7 +3132,7 @@ export class Supervisor implements GateHost {
     }
     // Supervisor-side allowlist: the worker's registry is never trusted.
     // Re-checked at execution (not just exposure) with current root-concrete.
-    if (!this.childTools(rt).includes(payload.tool)) {
+    if (!this.childTools(rt, record.grants).includes(payload.tool)) {
       return { content: `POLICY_DENIED: tool ${payload.tool} is not available to this agent`, isError: true };
     }
     // Reviewers never receive external tools (defense in depth: exposure
@@ -4178,6 +4196,50 @@ export class Supervisor implements GateHost {
   }
 
   /** The list_agents report: visible agents plus the shared admission capacity. */
+  /** Operator-only projection. Neither a grant nor a per-call authorization result. */
+  inspectTools(target: AgentId, registeredTools: readonly string[]): AgentToolsView {
+    const rt = this.agents.get(target);
+    if (!rt) throw err("NOT_FOUND", `agent ${target} unknown`);
+    const r = rt.record;
+    const grantedExternal = new Set(r.grants.externalTools);
+    const worker = rt.worker === null ? undefined : this.workerTools.get(rt.worker);
+    const closed = r.desiredLifecycle === "closed";
+    const reviewer = this.gate.isReviewer(r.id);
+    const basis = closed ? "closed" : worker === undefined ? "configured" : "worker";
+    const rootExternal = closed || reviewer || r.grants.isolation === "sandbox" ? [] : this.governingExternalConcrete();
+    const liveExternal = new Set(rootExternal);
+    // Initial spawn and review launches already have their grants; a resumed ordinary worker must re-intersect.
+    const resume = !closed && !reviewer && rt.worker === null && rt.parkedStartup === null ? this.grantsForReload(rt, rootExternal) : null;
+    const configured = new Set(closed || resume?.ok === false ? [] : this.childTools(rt, resume === null ? r.grants : resume.grants, liveExternal));
+    const assigned = worker ?? configured;
+    const names = new Set([...assigned, ...CHILD_TOOL_NAMES, ...grantedExternal, ...registeredTools]);
+    const disabledReason = (name: string): string | null => {
+      if (resume?.ok === false) return "Current policy does not allow this worker to load";
+      if (!isReservedToolName(name)) {
+        if (reviewer) return "Gate reviewers cannot use external tools";
+        if (r.grants.isolation === "sandbox") return "External tools are unavailable in sandbox isolation";
+        if (!grantedExternal.has(name)) return "Not granted";
+        if (!liveExternal.has(name)) return matchesAllowedTool(name, this.policy.allowedTools ?? [])
+          ? "External tool no longer callable in the governing session" : "Not allowed by the current root policy";
+        if (!this.checkLiveOwnerChain(rt, name).ok) return "Not granted by the current owner chain";
+      } else if (!configured.has(name)) {
+        if (!CHILD_TOOL_NAMES.has(name)) return "Governing session only";
+        if (name === GATE_DECISION_TOOL) return "Gate reviewers only";
+        if (reviewer) return "Gate reviewer has read-only access";
+        if (name === SHELL_TOOL) return r.profile === "reader" ? "Reader has no shell grant" : "No shell grant";
+        if ((WRITE_TOOLS as readonly string[]).includes(name)) return r.profile === "reader" ? "Reader workspace" : "No writable workspace";
+        if ((DELEGATION_TOOLS as readonly string[]).includes(name)) return "No delegation grant at this depth";
+      }
+      return assigned.has(name) ? null : "Not in this worker's loadout";
+    };
+    const entries = Array.from(names, (name): AgentToolEntry => {
+      if (closed) return { name, enabled: false, reason: null };
+      const reason = disabledReason(name);
+      return reason === null ? { name, enabled: true } : { name, enabled: false, reason };
+    });
+    return { path: r.path, basis, entries };
+  }
+
   listWithCapacity(caller: CallerId): { agents: AgentView[]; capacity: CapacitySnapshot; storageFailure: StoreFailure | null } {
     return { agents: this.list(caller), capacity: this.capacity(), storageFailure: this.storageFailure };
   }
@@ -4663,6 +4725,28 @@ export class Supervisor implements GateHost {
 
   // -- resume / reload -------------------------------------------------------------------
 
+  private grantsForReload(rt: AgentRuntime, rootExternal: readonly string[]): ReturnType<typeof intersectGrants> {
+    const parent = rt.record.parentId ? this.agents.get(rt.record.parentId) : undefined;
+    const ownerGrants = parent ? parent.record.grants : rootGrants(this.policy, rootExternal);
+    const granted = intersectGrants(this.policy, ownerGrants, {
+      profile: rt.record.profile,
+      isolation: rt.record.grants.isolation,
+      repoId: rt.record.grants.isolation === "sandbox" ? rt.record.allocation.repoId : null,
+      shell: rt.record.grants.shell,
+      network: rt.record.grants.network,
+      // Keep the resolved identity: the override allowlist governs changes,
+      // not inherited sessions. Unavailable models fail at worker launch.
+      model: null,
+      depth: rt.record.depth,
+    }, rootExternal);
+    if (granted.ok) {
+      // Reload never widens external authority beyond the admitted grant.
+      const previousExternal = rt.record.grants.externalTools ?? [];
+      granted.grants.externalTools = granted.grants.externalTools.filter((tool) => previousExternal.includes(tool));
+    }
+    return granted;
+  }
+
   /**
    * Load an unloaded agent's worker without starting inference: recalculate
    * authority, restore the latest validated checkpoint byte-for-byte into a
@@ -4675,23 +4759,8 @@ export class Supervisor implements GateHost {
     if (rt.worker) return;
     if (rt.quarantined) throw err("RECOVERY_OWNER_UNCONFIRMED", rt.quarantined);
     if (this.pendingLost.has(rt.record.id)) throw err("RECOVERY_OWNER_UNCONFIRMED", "an unfinished run awaits recovery reconciliation");
-    const parent = rt.record.parentId ? this.agents.get(rt.record.parentId) : undefined;
-    const ownerGrants = parent ? parent.record.grants : rootGrants(this.policy, this.governingExternalConcrete());
-    const granted = intersectGrants(this.policy, ownerGrants, {
-      profile: rt.record.profile,
-      isolation: rt.record.grants.isolation,
-      repoId: rt.record.grants.isolation === "sandbox" ? rt.record.allocation.repoId : null,
-      shell: rt.record.grants.shell,
-      network: rt.record.grants.network,
-      // Keep the resolved identity: the override allowlist governs changes,
-      // not inherited sessions. Unavailable models fail at worker launch.
-      model: null,
-      depth: rt.record.depth,
-    }, this.governingExternalConcrete());
+    const granted = this.grantsForReload(rt, this.governingExternalConcrete());
     if (!granted.ok) throw granted.error;
-    // Reload never widens external authority beyond the admitted grant.
-    const previousExternal = rt.record.grants.externalTools ?? [];
-    granted.grants.externalTools = granted.grants.externalTools.filter((tool) => previousExternal.includes(tool));
     // Durable narrowing BEFORE live mutation: a restart replaying this
     // journal must reconstruct the narrowed set, never revive the original
     // spawned grants. The append precedes the assignment, so a persistence
@@ -4728,7 +4797,7 @@ export class Supervisor implements GateHost {
     let worker: WorkerPort;
     try {
       worker = await this.launchWorker(rt);
-      const res = (await worker.request("initialize", this.initPayload(rt, null, this.workdirOf(rt)), {})) as InitializeResponse;
+      const res = await this.initializeWorker(worker, this.initPayload(rt, null, this.workdirOf(rt)), {});
       if (!res || res.ok !== true) throw err("INVALID", `worker initialize rejected: ${res?.message ?? "unknown"}`);
       rt.thinkingLevel = observedThinkingLevel(res.thinkingLevel);
       if (checkpoint) {
@@ -5408,7 +5477,7 @@ export class Supervisor implements GateHost {
           }
           return;
         }
-        const res = (await worker.request("initialize", { ...this.initPayload(rt, input.prompt, this.workdirOf(rt)), restore: null }, { taskRunId: run.taskRunId, generation })) as InitializeResponse;
+        const res = await this.initializeWorker(worker, { ...this.initPayload(rt, input.prompt, this.workdirOf(rt)), restore: null }, { taskRunId: run.taskRunId, generation });
         if (!res || res.ok !== true) throw new Error(`reviewer initialize rejected: ${res?.message ?? "unknown"}`);
         const thinkingLevel = observedThinkingLevel(res.thinkingLevel);
         this.registerHistory(rt, res.sessionId, res.sessionFile, "review", input.taskRunId, null, 0);

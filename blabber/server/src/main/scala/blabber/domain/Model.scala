@@ -261,6 +261,11 @@ final case class Limits(
   historyMaxLimit: Int
 )
 
+object Limits {
+  /** The largest `bodyBytes` a configuration permits. */
+  val MaxBodyBytes: Int = 1024 * 1024
+}
+
 /** The limits of the live socket (`live`). Per account and per browser session: how many sockets may be open at once.
   * Per socket: the largest text frame the browser may send, and how many frames and bytes may wait to be written
   * (the server's pongs and control pings; hints are not queued but taken from the socket's pending set when sent). */

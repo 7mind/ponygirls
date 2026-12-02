@@ -1447,3 +1447,58 @@ message of a chat").
 - **A source id's length.** The retrieval port does not bound a source's id; Blabber's ids are 69 bytes at the most.
   Whether the port gets a bound is with the owner (the plan's "Owner decisions").
 - The hint is a hint and never a filter (R1's contract): Blabber's authorization of a hit stays where it is.
+
+## 15. What slices R2 and R2-2 built and measured (added by the integrator, 2026-12-02; binding on S2-B2, S2-B3 and the worker's wiring)
+
+R2 (Q295, option 1) is merged on the integration branch at `827f49b9`, its follow-up R2-2 at `61676900`; the figures
+are those of `shared/retrieval-clickhouse/README.md` ("The worker's units, and what a poll reads"; "A queue that
+holds jobs which cannot be claimed"), from an owned server at loads of 51 to 80. Where section 5's item "The
+worker's poll", section 8's row R2 and its table of engine slices, or amendment 8 of section 13 say otherwise,
+this section holds.
+
+- **The worker's poll, as it is now (section 5).** Until R2 a claim's statement read every job and every source of
+  the namespace: measured, 319 ms at 100 000 sources whose jobs were finished (not "seconds", which was inferred
+  from 26 ms at 1 030), 64 % of the writers' queue at a poll each half second. Since R2 a claim reads a queue of
+  the jobs that can be claimed, `retrieval.due`: one row for each unfinished job of an eligible head, written in
+  the unit that writes the job's row. **Its key is the head of the unit that put the row, not the time from which
+  the job is due**, and the claim's statement takes the first source by id among the due rows, which is the
+  port's order; a queue ordered by due time would not keep that order and would read the same history. An index's
+  object reads the queue from the oldest row that is left. A poll is then 36 ms at 100 000 sources (7 % of the
+  writers' queue) **while no unfinished job precedes the history it reads**.
+- **A job that stays unfinished and cannot be claimed keeps that bound at its row.** Such a job is one whose owner
+  refuses (with `indexing.defaultEnabled = false` that is every parked message), one whose source expired and was
+  not purged, one that fails on every attempt or whose claim fails every time, and a head without owners. With
+  one such job queued before 100 000 others were finished a poll is 213 ms (43 % of the writers' queue) with an
+  expired source and 224 ms (45 %) with a refusing owner; with 10 000 such jobs spread through that history
+  243 ms (49 %); at least 3.2 rows are read for each job finished since, until the engine collects. **After a
+  collection a poll costs what the unfinished jobs are: 51 ms at 10 000 and 173 ms at 100 000 of them (10 % and
+  35 % of the writers' queue).** A poll is still a unit in the writers' queue: `claim` is a call inside a unit of
+  `RetrievalStore.unit`, which runs its work once.
+- **What this binds.** S2-B2 measures the poll beside posts with Blabber's own shape of index (account-controlled;
+  the senders as owners; messages that expire) and states the figure with the number of parked and of expired
+  messages it was taken at. Retention's purge of expired messages (section 14) is also what frees the queue's
+  bound: S2-B3 states how long an expired message's job can stay queued. Before production use with an embedding
+  endpoint: the engine's collection running (X1), and the two slices below decided on S2-B2's figures.
+- **R2 in the slice plan (section 8), as built.** In `shared/retrieval-clickhouse`, no port changed: the jobs that
+  can be claimed as rows of their own (`retrieval.due`), keyed by the head of the unit that put the row and
+  claimed by id; the adapter's layout number (2) with `migrate` for a namespace of layout 1 (amendment 8 of
+  section 13); the measurements above.
+- **Amendment 8 of section 13, its last sentence.** "No port changed" stands; "changes Haystack's store only for
+  the better" holds with this step under one rule: every process of the earlier binary is stopped before the new
+  binary's first `migrate`, and none is started afterwards (the managed units do that; by hand it is the
+  operator's rule). An earlier process that keeps writing leaves jobs without a row of the queue, which no claim
+  finds and no call reports (they stay `pending`), and rows of the queue that no job names, on which every claim
+  fails; nothing in the adapter repairs such a store.
+- **Two slices that follow from the figures, neither started** (the plan's candidates R4 and X9). *R4, a poll that
+  only reads*: `RetrievalStore.claim(leaseSeconds, now)`, the worker's poll as a call of the store and no longer a
+  call inside `unit`: "Claims as `RetrievalUnit.claim` does, in a unit of work of its own. A store may first look
+  for a due job in a unit that only reads, and open a unit that writes only when it found one; the claim is then
+  decided again in that unit, at its own state. A job that becomes due between the two is claimed by the next
+  call." The in-memory index and PostgreSQL implement it as that unit (PostgreSQL's statements as today);
+  ClickHouse reads the queue at a snapshot and enters the writers' queue only for a job that is due. It takes a
+  poll that finds nothing due out of the writers' queue altogether, whatever the queue holds (today 36 to 243 ms
+  of it each `pollIntervalMs` at 100 000 sources). *X9, a fence for layout steps*: a store epoch that a layout
+  step raises and every commit's condition checks, so that a process of an earlier layout cannot write after the
+  step; it would turn the rule above into a refusal.
+- **A source id's length (section 14's last item but one) is decided:** the port bounds a source id and a query's
+  id prefix at 8 192 UTF-8 bytes (Q307; slice R3). Blabber's ids are 69 bytes at the most.
