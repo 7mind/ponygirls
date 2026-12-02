@@ -34,6 +34,17 @@ final class MemoryChatStore private[storage] (monitor: MemoryMonitor, indexed: S
   /** Under the lock of the units that write, over the state as it is: every call of the unit answers from that one
     * state. */
   def read[A](work: ChatReads => A): IO[A] = IO.blocking(monitor.unit(work(new Reads(state, indexed, accounts))))
+  /** Whether chat data names the account id, for a caller that holds the composition's lock, in a unit of work of the
+    * composition that is none of this store's (an account unit that asks which identities chat data retains): the
+    * chat state as the units that ended left it, read without a unit of this store. True exactly while a room (its
+    * creator, whoever archived it), a participant (its owner), a message (its account) or a recipient names the id.
+    * Refused for a caller that does not hold the lock. */
+  private[storage] def owns(id: String): Boolean = {
+    if (!monitor.held) throw new IllegalStateException("the chat state was read by a caller that does not hold the storage's monitor")
+    state.rooms.valuesIterator.exists(room => room.createdBy == id || room.archived.exists(_.by == id)) ||
+      state.participants.valuesIterator.exists(_.owner == id) ||
+      state.messages.valuesIterator.exists(_.valuesIterator.exists(stored => stored.message.actor == id || stored.message.to.exists(_.owner == id)))
+  }
   /** The rule in one unit of work, as PostgreSQL runs it: one state for the participant, the judgement, the
     * acknowledgement and the messages, and nothing of a pull that answers empty or whose judgement throws. */
   def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)

@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Header, Headers, HttpApp, Method, Request, Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
-import ponygirls.auth.{DeclaredInstallation, ImperativeRuntime, IndexingPolicy, PasswordHasher, UnitsOpen}
+import ponygirls.auth.{ImperativeRuntime, IndexingPolicy, PasswordHasher, Totp, UnitsOpen}
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.JdbcDatabase
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
@@ -60,6 +60,12 @@ object Accounts {
     enrollmentEnabled = false, enrollmentTtlSeconds = 86400, None, Vector.empty)
   def config(users: Vector[DeclaredUserConfig], reinstated: Vector[String] = Vector.empty): AuthConfig =
     AuthConfig(users, reinstated, cookieSecure = true, Hosts, Vector(Origin), Vector(Origin), NoImperative)
+  private lazy val totpKey = file("imperative-totp.key", ponygirls.auth.Secrets.generate() + "\n")
+  /** `config` with imperative accounts and sign-up on, without approval: a sign-up makes an active account at once. */
+  def imperative(config: AuthConfig): AuthConfig = config.copy(accounts = NoImperative.copy(enabled = true, keyFile = Some(totpKey), signupEnabled = true,
+    requireApproval = false, issuer = Some("Blabber")))
+  /** The second factor's secret of every account a fixture signs up. */
+  val TotpSecret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
   lazy val auth: BlabberAuth = BlabberAuth.load(config(users))
   /** Everything a log line or a failure must never show. */
   def secrets: Vector[String] = Vector(Alice, Bob, Root, Ci, Mallory, Unknown).flatMap(token => Vector(token, credentials.digestHex(token))) ++
@@ -104,31 +110,27 @@ final case class Reply(status: Int, body: String, headers: Headers) {
 final case class Session(cookie: String, actor: String, credentialId: String)
 
 /** What the routes of a test stand on: the storage composition, built over the standing of the routes' published
-  * configuration as `Main` builds its own ([[Routes.over]]), and the installation of the declared directory on it
-  * (`log`: where the installation's lines go). */
-final case class Stood(storage: BlabberStorage, installation: (String => IO[Unit]) => DeclaredInstallation[BlabberAuth])
+  * configuration as `Main` builds its own ([[Routes.over]]). */
 trait Backend {
-  def create(clock: TestClock, standing: blabber.auth.Standing): Resource[IO, Stood]
+  def create(clock: TestClock, standing: blabber.auth.Standing): Resource[IO, BlabberStorage]
 }
 object Backend {
   /** The in-memory composition, on the routes' clock: every account's messages found. */
-  val memory: Backend = (clock, standing) => Resource.eval(IO(Stood(new MemoryBlabberStorage(clock, _ => true, standing), _ => DeclaredInstallation.Reconciled)))
-  /** The PostgreSQL composition on an owned, migrated database, as `Main` builds it: the shared tables, Blabber's
-    * installation of declared ids, the caller judged from the account reads of the chat transaction's connection.
-    * `index`: the index its chat transactions write. */
-  def postgres(database: JdbcDatabase, index: PostgresRetrieval = PostgresAdapter.index): Backend = (_, standing) => Resource.pure {
-    val storage = new PostgresBlabberStorage(database, index, standing)
-    Stood(storage, log => new DeclaredIds(log).installation(storage.accounts))
-  }
+  val memory: Backend = (clock, standing) => Resource.eval(IO(new MemoryBlabberStorage(clock, _ => true, standing)))
+  /** The PostgreSQL composition on an owned, migrated database, as `Main` builds it: the shared tables, the record of
+    * declared ids, the caller judged from the account reads of the chat transaction's connection. `index`: the index
+    * its chat transactions write. */
+  def postgres(database: JdbcDatabase, index: PostgresRetrieval = PostgresAdapter.index): Backend =
+    (_, standing) => Resource.pure(new PostgresBlabberStorage(database, index, standing))
 }
 
 /** The real routes over a service on a store, with the real account layer as `Main` wires it (on the backend
   * given: its accounts, its chat store), the log lines they wrote, the live hub, and the published
-  * configuration a test reloads. `told`: whether the account layer tells the hub of ended credentials and changed
+  * configuration a test reloads. `storage`: the composition under the routes. `told`: whether the account layer tells the hub of ended credentials and changed
   * accounts (as in production); without it a socket learns of them only by its own checks. `app` serves through a
   * WebSocket builder of its own; a listener passes its own to [[Http.app]]. */
 final class Routes(val world: World, val http: Http, val hub: LiveHub, val accounts: AccountLayer, val clock: TestClock, val lines: Ref[IO, Vector[String]],
-  val connections: Connections, val readsFail: Ref[IO, Boolean], sessions: Ref[IO, Map[String, Session]], ws: WebSocketBuilder2[IO]) {
+  val connections: Connections, val readsFail: Ref[IO, Boolean], sessions: Ref[IO, Map[String, Session]], ws: WebSocketBuilder2[IO], val storage: BlabberStorage) {
   val app: HttpApp[IO] = http.app(ws)
   def send(request: Request[IO]): IO[Reply] =
     app.run(request).flatMap(response => response.bodyText.compile.string.map(Reply(response.status.code, _, response.headers)))
@@ -164,6 +166,21 @@ final class Routes(val world: World, val http: Http, val hub: LiveHub, val accou
     account(Method.POST, "/login", previous, Some(Json.obj("login" -> Json.fromString(login), "password" -> Json.fromString(password)))).map { reply =>
       (reply, reply.all("Set-Cookie").find(_.startsWith(Routes.Cookie + "=")).map(_.takeWhile(_ != ';')).filter(_ != Routes.Cookie + "="))
     }
+  /** A sign-up of an imperative account `username` under a configuration of [[Accounts.imperative]], from the client
+    * address `client` (which the local reverse proxy, a loopback peer, names in `X-Forwarded-For`): the sign-up windows
+    * count by client address. */
+  def signUp(username: String, client: String): IO[Reply] = {
+    val loopback = com.comcast.ip4s.IpAddress.fromString("127.0.0.1").get
+    val proxy = Request.Connection(com.comcast.ip4s.SocketAddress(loopback, com.comcast.ip4s.Port.fromInt(8080).get),
+      com.comcast.ip4s.SocketAddress(loopback, com.comcast.ip4s.Port.fromInt(50000).get), false)
+    val body = Json.obj("username" -> Json.fromString(username), "email" -> Json.fromString(s"$username@example.test"),
+      "password" -> Json.fromString(s"a synthetic password for $username"), "totpSecret" -> Json.fromString(Accounts.TotpSecret),
+      "totpCode" -> Json.fromString(Totp.code(Totp.decodeSecret(Accounts.TotpSecret).get, Totp.stepAt(clock.instant()))), "requireTotp" -> Json.False)
+    send(Request[IO](Method.POST, Uri.unsafeFromString("/api/account/v1/signup")).withEntity(body.noSpaces)
+      .putHeaders(Header.Raw(CIString("Host"), Accounts.Host), Header.Raw(CIString("Origin"), Accounts.Origin),
+        Header.Raw(CIString("Content-Type"), "application/json"), Header.Raw(CIString("X-Forwarded-For"), client))
+      .withAttribute(Request.Keys.ConnectionInfo, proxy))
+  }
   /** A fresh browser session of `account`, signed in with its password, with the actor and credential id `whoami` gives. */
   def signIn(account: String): IO[Session] = login(account, Accounts.password(account)).flatMap {
     case (_, Some(cookie)) => send(request(Method.GET, "/api/v1/whoami", None, None).putHeaders(Header.Raw(CIString("Cookie"), cookie),
@@ -231,17 +248,17 @@ object Routes {
     sessions <- Resource.eval(Ref.of[IO, Map[String, Session]](Map.empty))
     log = (line: String) => lines.update(_ :+ line)
     clock = new TestClock(Fixtures.Start)
-    // As `Main`: the published configuration, the storage built over it, the account layer on the storage's accounts,
-    // then the installation.
+    // As `Main`: the published configuration, the storage built over it, the account layer on the storage's accounts
+    // with the installation of declared ids in the storage's unit, then the installation.
     published = new PublishedAuth(Accounts.auth)
-    stood <- backend.create(clock, new blabber.auth.Standing(() => published.current))
+    storage <- backend.create(clock, new blabber.auth.Standing(() => published.current))
     accounts <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2).evalMap { runtime =>
       // The units of work of the account storage are counted for the guard of the password derivations (owner decision
       // Q266; `ChatSuite`), on whichever store the backend chose and under whichever chat store the routes get.
-      AccountLayer.create(UnitsOpen.counted(stood.storage.accounts), stood.installation(log), published, runtime, IndexingPolicy.defaults,
-        Http.json, Http.labelled, Http.BodyReadTimeout, log)
+      AccountLayer.create(UnitsOpen.counted(storage.accounts), new DeclaredIds(log).installation(storage.declared), published, runtime,
+        IndexingPolicy.defaults, Http.json, Http.labelled, Http.BodyReadTimeout, log)
     }
-    built = store(stood.storage.chat)
+    built = store(storage.chat)
     _ <- Resource.eval(accounts.install(Accounts.auth))
     world <- Resource.eval(World.create(built, built, limits, blabber.application.PostLimiter.Capacity, othersDirectAllowed = true, search))
     // The service's reads; while `readsFail` is set, what an account may read cannot be read.
@@ -254,7 +271,7 @@ object Routes {
     _ <- Resource.eval(IO.whenA(told)(accounts.attach(hub)))
     ws <- Resource.eval(WebSocketBuilder2[IO])
   } yield (new Routes(world, new Http(accounts.callers, accounts.origins, accounts.accounts, world.service, world.search, hub, connections,
-    new WebRoot(pages, accounts.origins), Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws), built)
+    new WebRoot(pages, accounts.origins), Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws, storage), built)
   def create(limits: Limits, store: ChatStore => ChatStore, live: LiveLimits): Resource[IO, Routes] = create(limits, store, live, Backend.memory, told = true)
   def create(limits: Limits, store: ChatStore => ChatStore): Resource[IO, Routes] = create(limits, store, Fixtures.live)
   def create(limits: Limits): Resource[IO, Routes] = create(limits, identity)

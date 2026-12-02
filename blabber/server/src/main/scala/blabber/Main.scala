@@ -5,7 +5,7 @@ import blabber.auth.{AccountLayer, BlabberAuth, DeclaredIds, PublishedAuth, Stan
 import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
 import blabber.retrieval.{EmbeddingClients, MessageIndexer, SearchIndex}
-import blabber.storage.PostgresBlabberStorage
+import blabber.storage.{BlabberStorage, PostgresBlabberStorage}
 import cats.effect.{ExitCode, IO, IOApp, Resource}
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host, Port}
@@ -70,7 +70,7 @@ object Main extends IOApp {
   private def listener(config: Config): (Host, Port) =
     (Host.fromString(config.listenHost).getOrElse(throw ConfigFault("invalid configuration: listenHost")), Port.fromInt(config.listenPort).getOrElse(throw ConfigFault("invalid configuration: listenPort")))
 
-  private def serve(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], storage: PostgresBlabberStorage,
+  private def serve(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], storage: BlabberStorage,
     address: (Host, Port)): IO[Unit] =
     GracefulShutdown.resource.use(stop => (embeddingClient(config), ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2)).tupled
       .use((embedding, runtime) => serveOwned(config, file, auth, published, pages, storage, embedding, runtime, address)).race(stop).void)
@@ -95,12 +95,12 @@ object Main extends IOApp {
       }
     loop(None)
   }
-  private def serveOwned(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], storage: PostgresBlabberStorage,
+  private def serveOwned(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], storage: BlabberStorage,
     embedding: Option[EmbeddingClients], runtime: ImperativeRuntime, address: (Host, Port)): IO[Unit] =
     (RoomSignals.create, Connections.create, LiveCommits.create).flatMapN { (signals, connections, commits) =>
     val time = TimeSource.system
     val notice: String => IO[Unit] = line => IO.println(s"$Service: $line")
-    AccountLayer.create(storage.accounts, new DeclaredIds(notice).installation(storage.accounts), published, runtime, config.indexing,
+    AccountLayer.create(storage.accounts, new DeclaredIds(notice).installation(storage.declared), published, runtime, config.indexing,
       Http.json, Http.labelled, Http.BodyReadTimeout, notice).flatMap { accounts =>
     val indexer = new MessageIndexer(config.retrieval.policy)
     // Requests through the storage's chat store; retention through its background one (the background admission of
