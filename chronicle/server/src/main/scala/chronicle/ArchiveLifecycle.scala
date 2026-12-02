@@ -101,7 +101,14 @@ final case class ClaimOrderReseed(rows: Int,bulk: Int) {
   *
   * A failure of the store itself is a [[StorageFailure]], its refusal of a login that another user holds among them;
   * every other refusal of the start is a DomainError (`config`, `migration-required`, or the account plane's own
-  * code). */
+  * code). A unit of a start that the store refused because a unit of another process committed first
+  * ([[StorageFailureClass.ConflictWithWriter]]) left nothing, and the start made again completes it: `Main` makes a
+  * start again at once, a bounded number of times, before it gives up. A store may bound how long one unit lasts and
+  * how much it changes ([[StorageFailureClass.DeadlineExceeded]], the common `unit-too-long`;
+  * [[StorageFailureClass.UnitTooLarge]]): the first phase and `reseedClaimOrder` are one unit each, which grows with the
+  * unfinished jobs and the users of the store, so a store with such a bound refuses a first phase or a renewal of
+  * the claim order beyond it, nothing of it exists, and the start fails again until the unit fits; what its bound
+  * admits is that backend's to state. PostgreSQL bounds neither but by the time limit of each statement. */
 trait ArchiveLifecycle {
   /** Starts the archive for `declaration` (above). `report` receives the start's progress lines once the whole start
     * has succeeded, and none of a start that failed: one line, [[ArchiveLifecycle.startFillLine]], with the number of

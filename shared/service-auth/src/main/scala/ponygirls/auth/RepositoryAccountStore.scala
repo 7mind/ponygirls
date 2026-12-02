@@ -7,9 +7,10 @@ import java.time.Clock
   * the imperative core) over those rows, with owner keys equal to user ids. `clock` stamps what `Accounts` creates.
   * The in-memory storage is it over its rows, and the ClickHouse storage (`ponygirls.auth.clickhouse`, module
   * `shared/service-auth-clickhouse`) over the rows of an engine unit; the PostgreSQL side says the same over a
-  * connection (`SharedAccountStorage`, `AccountSql`, `ImperativeAccountSql`, `SharedAccountSessions`). */
-private[auth] class RepositoryAccountReads(rows: AccountRepository, imperativeUsers: ImperativeUserRepository, clock: Clock) extends AccountReads {
-  protected val accounts = new Accounts(rows, clock)
+  * connection (`SharedAccountStorage`, `AccountSql`, `ImperativeAccountSql`, `SharedAccountSessions`). `rules` are the service's choices about its tokens
+  * ([[AccountRules]]). */
+private[auth] class RepositoryAccountReads(rows: AccountRepository, imperativeUsers: ImperativeUserRepository, clock: Clock, rules: AccountRules) extends AccountReads {
+  protected val accounts = new Accounts(rows, clock, rules)
   /** The imperative core for a read of the directory or of an administrator flag, which use none of its ports. */
   private def reading(settings: Option[ImperativeSettings], declared: DeclaredDirectory): ImperativeAccounts =
     new ImperativeAccounts(imperativeUsers, settings, declared, RepositoryAccountReads.Unused, RepositoryAccountReads.Unused,
@@ -43,8 +44,8 @@ private[auth] object RepositoryAccountReads {
   * fingerprint rows, as `SharedAccountStorage`'s does. Every method runs in the caller's unit of work: what the rows
   * keep of it when the unit ends, and what excludes it from other units, is the rows' own to state. */
 private[auth] final class RepositoryAccountStore(rows: AccountRepository, imperativeUsers: ImperativeUserRepository,
-    preferences: (IndexingService, IndexingPolicy) => IndexingPreferences, clock: Clock, history: IdentityHistory => IdentityHistory)
-  extends RepositoryAccountReads(rows, imperativeUsers, clock) with AccountStore {
+    preferences: (IndexingService, IndexingPolicy) => IndexingPreferences, clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules)
+  extends RepositoryAccountReads(rows, imperativeUsers, clock, rules) with AccountStore {
 
   /** `AccountSessions` and `IdentityHistory` over the rows, with owner keys equal to user ids, recording what they end
     * and change as `RecordingSessions` does over the shared tables. */
@@ -82,6 +83,7 @@ private[auth] final class RepositoryAccountStore(rows: AccountRepository, impera
     accounts.loginReplacing(users, login, password, derived, previous)
   def logout(users: Vector[AccountUser], secret: String): Unit = accounts.logout(users, secret)
   def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = accounts.issue(users, session, name)
+  override def issue(users: Vector[AccountUser], session: AccountCredential, name: String, scopes: Vector[String]): AccountIssued = accounts.issue(users, session, name, scopes)
   def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = accounts.revoke(users, session, id)
   def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
       derived: Derived, clock: Clock, record: LifecycleRecord): ImperativeAccounts = {
