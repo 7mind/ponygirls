@@ -79,6 +79,47 @@ separate safety controls. Real annotation with constant embeddings is still a
 lexical-only experiment, not semantic-search quality evidence.
 
 
+## Session-scope cases for the tools' text (CH-M1)
+
+The MCP tester gives the model the server's tool catalogue (`Mcp.definitions`: every description and schema), so a
+change of the tools' text is a prompt change of the genuine-agent leg. `session-scope-fixtures.json`
+(`fixtureId` `session-scope-v1`) is its controlled content, in the schema of `semantic-fixtures.json`: pairs of
+sessions of one vocabulary and different facts (the crane's limit on two shifts, a firmware build on two units, a pump
+window on two plots), where the question names one session of the pair and the other is `forbidden`; one task of two
+sessions in a stated order; and the negative controls: a session that does not exist (`p02`, `p08`), a session only
+the other principal may read (`p07`; `p06` is the same question for its owner), a ledger that holds the positives'
+numbers and not the fact (`p09`), and a runtime Context message that holds another value of the asked fact in the
+asked session (`c05`/`m0`, task `p04`). Two tasks are `dev`, seven `holdout`.
+`tests/test_session_scope_fixture.py` holds the fixture to the real runner's validator and its evidence to the
+documents.
+
+What needs no provider is run with the unit tests. The live leg needs an annotation and an embedding service and was
+**not run** when the fixture was added (no network where it was written). It is the workflow of the next section with
+the fixture bound: in each bindings file `"fixture": {"path": "/frozen/session-scope-fixtures.json", "sha256": "<its
+SHA-256>"}`, then
+
+```bash
+python3 chronicle/eval/relevance/run_real.py --phase prepare --bindings /private/prepare-bindings.json --bindings-sha256 "$PREPARE_SHA"
+python3 chronicle/eval/relevance/run_real.py --phase run --bindings /private/dev-bindings.json --bindings-sha256 "$DEV_SHA" \
+  --prepared /private/prepared --prepared-sha256 "$PREPARED_JSON_SHA" --split dev
+python3 chronicle/eval/relevance/run_real.py --phase run --bindings /private/holdout-bindings.json --bindings-sha256 "$HOLDOUT_SHA" \
+  --prepared /private/prepared --prepared-sha256 "$PREPARED_JSON_SHA" --split holdout
+```
+
+once on the server before the change and once on the server with it, on the same prepared database (the comparison
+of an execution-policy change: "preserve the publication/generation IDs on an owned offline database copy"). Read of
+the traces: whether a positive is answered from its session and not from the `forbidden` one, and whether the agent
+confined a search (`sessionIds`) or read the named session after finding it. The bridge gives a document the
+producer's id `<runId>-<document id>` and no task states it, so naming a session by `producerSessionIds` is not
+exercised by this fixture: that needs the runner to put a task's producer id into its question (a runner change, with
+its acceptance leg). The catalogue nevertheless invites a model to read a hit's session by `producerSessionId`. The trace assessment
+admits such a read of `get_session`, `get_chunks` and `get_messages`: the server's result carries the session it
+resolved as `_meta.sessionId`, the protocol keeps it as the event's `sessionId` (`live_protocol.mjs`,
+`text_presentation_v1.mjs` `resolvedSession`), and every reader of a read's session takes it from one function
+(`text_presentation_v1.read_session`; `evaluate.read_of` for the strict score). A producer-named read without its
+resolved session, or with both ids, is an integrity failure. Unit cases hold it; as a runner change it owes the
+controlled real-server acceptance leg, which is with the live leg above (not run).
+
 ## Portable real-provider workflow (Linux)
 
 `run_real.py` uses the existing server `McpTestRuns`, generated Hello 1.7 codecs,
