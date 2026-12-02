@@ -84,8 +84,10 @@ final class PostgresAccountSuite extends AccountContract {
 
       AccountSql.initialize(traced)
       assertEquals(altered, Vector(
-        "ALTER TABLE ponygirls_account_tokens ADD COLUMN scopes text[] NOT NULL DEFAULT '{api}', ADD COLUMN managed boolean NOT NULL DEFAULT false",
-        "ALTER TABLE ponygirls_account_sessions ADD COLUMN expires_at timestamptz"))
+        "ALTER TABLE ponygirls_account_sessions ADD COLUMN expires_at timestamptz",
+        "ALTER TABLE ponygirls_account_tokens ADD COLUMN scopes text[] NOT NULL DEFAULT '{api}', ADD COLUMN managed boolean NOT NULL DEFAULT false"))
+      // No lock is upgraded: both ALTER TABLE come before the first CREATE INDEX IF NOT EXISTS, which takes SHARE on its table.
+      assert(statements.lastIndexWhere(_.startsWith("ALTER TABLE")) < statements.indexWhere(_.startsWith("CREATE INDEX")), statements.toVector)
       assertEquals(catalogReads, 1)
       assertEquals(AccountSql.addedColumns(c), Set("ponygirls_account_tokens.scopes", "ponygirls_account_tokens.managed", "ponygirls_account_sessions.expires_at"))
       val rows = new PostgresAccounts(c)
@@ -125,6 +127,68 @@ final class PostgresAccountSuite extends AccountContract {
       statements.clear()
       AccountSql.initialize(traced)
       assertEquals(altered, Vector("ALTER TABLE ponygirls_account_tokens ADD COLUMN managed boolean NOT NULL DEFAULT false"))
+    }
+  }
+
+  /** `body` over two more connections on a schema of the case's own, committed, with the tables as the code of
+    * 455be7d1 made them (no column added since) and one token; the schema is dropped afterwards. */
+  private def older(schema: String)(body: (Connection, Connection, Connection) => Unit): Unit = {
+    val jdbc = sys.env.getOrElse("ACCOUNT_TEST_JDBC", fail("PostgreSQL required: run shared/service-auth/scripts/test-postgres.sh or nix/tests/shared-jvm.sh"))
+    def connect(): Connection = { val c = DriverManager.getConnection(jdbc, "account_test", "synthetic-test-password"); exec(c, s"SET search_path TO $schema"); c }
+    Using.resource(DriverManager.getConnection(jdbc, "account_test", "synthetic-test-password")) { owner =>
+      exec(owner, s"DROP SCHEMA IF EXISTS $schema CASCADE")
+      exec(owner, s"CREATE SCHEMA $schema")
+      try {
+        exec(owner, s"SET search_path TO $schema")
+        exec(owner, "CREATE TABLE ponygirls_account_schema(version integer PRIMARY KEY CHECK(version>0))")
+        exec(owner, "INSERT INTO ponygirls_account_schema(version) VALUES(2)")
+        exec(owner, "CREATE TABLE ponygirls_account_users(id text PRIMARY KEY, identity text NOT NULL CHECK(identity ~ '^[0-9a-f]{64}$'), enabled boolean NOT NULL)")
+        exec(owner, """CREATE TABLE ponygirls_account_sessions(id text NOT NULL UNIQUE, owner text NOT NULL, digest text PRIMARY KEY CHECK(digest ~ '^[0-9a-f]{64}$'),
+          password_identity text NOT NULL CHECK(password_identity ~ '^[0-9a-f]{64}$'))""")
+        exec(owner, "CREATE INDEX ponygirls_account_session_owner ON ponygirls_account_sessions(owner)")
+        exec(owner, """CREATE TABLE ponygirls_account_tokens(id text PRIMARY KEY, owner text NOT NULL, digest text NOT NULL UNIQUE CHECK(digest ~ '^[0-9a-f]{64}$'),
+          name text NOT NULL, created_at timestamptz NOT NULL, revoked boolean NOT NULL DEFAULT false)""")
+        exec(owner, "CREATE INDEX ponygirls_account_token_owner ON ponygirls_account_tokens(owner)")
+        Using.resources(connect(), connect(), connect())(body)
+      } finally exec(owner, s"DROP SCHEMA IF EXISTS $schema CASCADE")
+    }
+  }
+
+  // The first start of this release beside a process that serves (task L1-2). The order is forced: the unit has read
+  // its table and is held; the initialiser is started and is seen waiting for a lock; then the unit writes.
+  Vector(
+    ("read the tokens' table and writes it, as a token's issue or revocation does", "ponygirls_account_tokens", "ALTER TABLE ponygirls_account_tokens"),
+    ("read the sessions' table and writes it and the tokens', as a sign-out and an issue do", "ponygirls_account_sessions", "ALTER TABLE ponygirls_account_sessions")
+  ).foreach { (what, read, waitsAt) =>
+    test(s"PostgreSQL: the initialiser's first run beside a serving unit that has $what: the initialiser waits for the unit and upgrades no lock, the unit's writes go through, and both succeed") {
+      older("account_rows_first_start") { (unit, initialiser, watcher) =>
+        unit.setAutoCommit(false); initialiser.setAutoCommit(false)
+        def scalar(c: Connection, sql: String): String = Using.resource(c.createStatement())(statement => Using.resource(statement.executeQuery(sql)) { r => r.next(); r.getString(1) })
+        // The unit of a serving process, of the code before: it reads, and is held before it writes.
+        assertEquals(scalar(unit, s"SELECT count(*) FROM $read WHERE owner='alice'"), "0")
+        val pid = scalar(initialiser, "SELECT pg_backend_pid()")
+        initialiser.rollback()
+        val started = new java.util.concurrent.atomic.AtomicReference(Option.empty[scala.util.Try[Unit]])
+        val start = new Thread(() => started.set(Some(scala.util.Try { try { AccountSql.initialize(initialiser); initialiser.commit() } catch { case failure: Throwable => initialiser.rollback(); throw failure } })))
+        start.setDaemon(true)
+        start.start()
+        // The initialiser waits for a lock, at the ALTER TABLE of the table the unit read: a state, read from the server.
+        def waiting: String = scalar(watcher, s"SELECT coalesce((SELECT wait_event_type || ' ' || query FROM pg_stat_activity WHERE pid = $pid), '')")
+        val deadline = System.nanoTime() + 60000000000L
+        while (started.get.isEmpty && !waiting.startsWith("Lock")) {
+          if (System.nanoTime() > deadline) fail(s"the initialiser neither ended nor waited for a lock: $waiting")
+          Thread.sleep(1)
+        }
+        assert(started.get.isEmpty && waiting.startsWith("Lock " + waitsAt), s"the initialiser did not wait for the unit at $waitsAt: ${started.get} $waiting")
+        // The unit goes on: its writes, by the older code's inserts, and its commit. None waits for the initialiser.
+        if (read == "ponygirls_account_sessions") olderSession(unit, "session-beside", Digest)
+        olderToken(unit, "issued-beside", Digest)
+        unit.commit()
+        start.join(60000)
+        assertEquals(started.get.map(_.isSuccess), Some(true), s"the initialiser did not end well: ${started.get}")
+        assertEquals(AccountSql.addedColumns(watcher).size, 3)
+        assertEquals(new PostgresAccounts(watcher).token("issued-beside").map(row => (row.scopes, row.managed)), Some((Vector("api"), false)))
+      }
     }
   }
 
