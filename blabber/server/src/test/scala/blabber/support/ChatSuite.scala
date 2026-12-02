@@ -13,13 +13,31 @@ abstract class ChatSuite extends munit.FunSuite with ponygirls.auth.DerivationsO
   /** How long one case of the suite may run: a value of the leg the suite runs on (owner decision Q297), stated by the
     * leg with its cost. A suite of a leg gives its leg's; every other suite has [[ChatSuite.Bound]]. */
   protected def bound: FiniteDuration = ChatSuite.Bound
-  override def munitTimeout: Duration = bound + 30.seconds
+  /** The bound of the one case `name` (a test's whole name) where the suite's leg declares a bound of its own for
+    * that case, with its cost beside it (owner decision Q327); the suite's [[bound]] for every other case, and for a
+    * name the suite does not know. */
+  protected def boundOf(name: String): FiniteDuration = bound
+  /** The name of the case whose body is running: set on entering the body of every test of the suite and cleared on
+    * leaving it ([[munitTestTransforms]]). The cases of a suite run one after another. */
+  @volatile private var running = Option.empty[String]
+  /** The bound that holds now: the running case's; the suite's while no case of it runs. Whatever goes wrong with the
+    * name (none set, a name no leg declared) gives the suite's bound, never a longer one. */
+  private def within: FiniteDuration = running.fold(bound)(boundOf)
+  /** munit reads this inside a test's body, each time the body is called (`BaseFunSuite.waitForCompletion`, munit
+    * 1.3.6), so behind the transform below it is the running case's own. */
+  override def munitTimeout: Duration = within + 30.seconds
+  /** Every test of the suite names itself while its body runs. The transform is the last, so it is the outermost:
+    * the name is set before anything of the body, munit's own reading of [[munitTimeout]] included. */
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+
+    new TestTransform("the bound of the running case", test => test.withBody { () => running = Some(test.name); try test.body() finally running = None })
   /** How long [[eventually]] polls before it reports that the state was never reached. */
   private val EventuallyBound = 30.seconds
 
   /** A test body blocks its thread, which munit's own timeout cannot interrupt: a program that never ends fails here. */
-  def run[A](program: IO[A]): A =
-    program.timeoutTo(bound, IO.raiseError(new AssertionError(s"the test did not end within $bound"))).unsafeRunSync()
+  def run[A](program: IO[A]): A = {
+    val limit = within
+    program.timeoutTo(limit, IO.raiseError(new AssertionError(s"the test did not end within $limit"))).unsafeRunSync()
+  }
   /** A refusal with `code` and without a reason (ruling R27: a reason only where the contract lists one). */
   def expectFault[A](program: IO[A], code: FaultCode): IO[Fault] = refusal(program, code, None)
   /** A refusal with `code` and `reason`. */
