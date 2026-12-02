@@ -57,6 +57,16 @@ final case class StatementLimits(serverSeconds: Int, deadline: FiniteDuration) {
     require(deadline >= 1.millis && deadline <= 1.hour, "invalid statement deadline")
   }
 }
+object StatementLimits {
+  /** What a statement's own time bound ([[SnapshotQuery.within]]) leaves of the client's wait: the server ends the
+    * statement at its bound, and its answer has to arrive while the client still waits, or the client gives the
+    * statement up first and the caller is told `store-unavailable` where the bound promises `unit-too-long`. The
+    * second is for the request's way to the server and the answer's way back. The server itself was observed to end
+    * a statement within a millisecond of its bound (26.10.4.207, the host under load: 1 000.02 ms and 500.5 ms for
+    * bounds of 1 s and 0.5 s). It does not cover a request that takes long to arrive (a unit's own rows of many
+    * megabytes beside the statement): such a statement can still be given up by the client first. */
+  val AnswerMargin: FiniteDuration = 1.second
+}
 
 /** What the server takes of one request of its HTTP interface. A statement of the engine is one request, and the line
   * of that request holds a field for the statement's query id, for each setting and for each parameter, and beside
@@ -266,8 +276,9 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
   private val common = ClickHouseClient.every(database, limits)
 
   /** The most a statement's own bound may be: how long the server lets every statement of this client run
-    * (`max_execution_time`), and no longer than the client waits for an answer. */
-  private[clickhouse] def bound: FiniteDuration = limits.serverSeconds.seconds.min(limits.deadline)
+    * (`max_execution_time`), and the client's wait for an answer less the margin for the server's end of the statement
+    * to arrive ([[StatementLimits.AnswerMargin]]). Nothing, for a client that waits no longer than the margin. */
+  private[clickhouse] def bound: FiniteDuration = limits.serverSeconds.seconds.min(limits.deadline - StatementLimits.AnswerMargin).max(Duration.Zero)
 
   /** A statement that returns no rows (an `INSERT`, a `CREATE`): [[Answer.Done]] only for a 200 with an empty body. */
   def command(statement: Statement): Answer[Nothing] = command(statement, limits.deadline)

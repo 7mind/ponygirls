@@ -181,10 +181,18 @@ parameters (`snapshot_…`) beside the adapter's.
   most the engine's bound for every statement (`StatementLimits.serverSeconds`, 20 s in production): it ends a
   statement earlier and never lets one run longer. A larger one is refused with an `IllegalArgumentException` where
   the unit runs the statement, before anything is sent, and the unit goes on. The client waits for the answer as for
-  any statement (25 s in production, above the engine's bound and not far): a statement that the server let run
-  longer would be given up by the client first, as `store-unavailable`, and would run on at the server; so the bound
-  is also no longer than that wait, in an engine whose client waits less than its server lets a statement run. A
-  statement without a bound of its own that the server ends at 20 s fails `store-unavailable`, as before.
+  any statement (25 s in production, five more than the engine's bound), and the server's end of the statement has to
+  arrive while it still waits: a statement that the client gives up first fails `store-unavailable` where its bound
+  promises `unit-too-long`, and runs on at the server. So the bound is also at most the client's wait less a second
+  (`StatementLimits.AnswerMargin`), which is the smaller of the two only in an engine whose client waits less than a
+  second longer than its server lets a statement run. There a bound equal to the wait was admitted before, the
+  server and the client gave up together, and the caller was told `store-unavailable` (`SnapshotQuerySuite`: an
+  engine whose client waits 3 s refuses a bound of 3 s, and a statement bounded at 2 s ends `unit-too-long`). The
+  second is for the request's way to the server and the answer's way back; the server itself ended a statement
+  within a millisecond of its bound (1 000.02 ms and 500.5 ms for bounds of 1 s and 0.5 s, the host under load). It
+  does not cover a request that takes long to arrive, a unit's own rows of many megabytes beside the statement: such
+  a statement can still fail `store-unavailable`. A statement without a bound of its own that the server ends at 20 s
+  fails `store-unavailable`, as before.
 - Fails `unit-too-long` after the deadline and `store-unavailable` otherwise, with the server's exception code when the
   server refused the text (62 for a syntax error). Either ends the unit: it will not commit.
 - Is answered as it is written, as the engine's own statements are ("Settings it relies on"): no profile and no session

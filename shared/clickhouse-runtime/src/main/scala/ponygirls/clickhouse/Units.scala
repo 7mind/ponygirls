@@ -129,10 +129,12 @@ object SnapshotTable {
   * of its own ends a statement earlier, it never lets one run longer. A larger one is refused with an
   * `IllegalArgumentException` where the unit runs the statement ([[ReadView.select]]), before anything is sent, and the
   * unit goes on. The reason is the client's wait, which is every statement's (`StatementLimits.deadline`, 25 s in
-  * production, above the engine's bound and not far): a statement that the server let run longer would be given up by
-  * the client first, as `store-unavailable` and not as the `unit-too-long` promised here, and would run on at the
-  * server. For the same reason it is no longer than that wait, in an engine whose client waits less than its server
-  * lets a statement run. */
+  * production, five more than the engine's bound): the server's end of the statement has to arrive while the client
+  * still waits, or the client gives the statement up first, as `store-unavailable` and not as the `unit-too-long`
+  * promised here, and the statement runs on at the server. For the same reason the bound is at most the client's wait
+  * less a second ([[StatementLimits.AnswerMargin]]), which is the smaller of the two only in an engine whose client
+  * waits less than a second longer than its server lets a statement run: there a bound equal to the wait would have
+  * the server and the client give up together. */
 final case class SnapshotQuery(text: String, tables: List[SnapshotTable], parameters: List[(String, Parameter)], within: Option[FiniteDuration] = None) {
   private[clickhouse] def validate(): Unit = {
     within.foreach(bound => require(bound >= 1.milli && bound <= 1.hour && bound.toMicros % 1000 == 0, "invalid statement bound"))
@@ -237,8 +239,9 @@ trait ReadView {
     * unit goes on: the caller asked too much.
     *
     * Failures. `unit-too-long` after the snapshot's deadline, and when the statement ran for the bound it was given
-    * ([[SnapshotQuery.within]]; a bound above the engine's bound for every statement is refused here with an
-    * `IllegalArgumentException`, before anything is sent). `store-unavailable` when the server or the network
+    * ([[SnapshotQuery.within]]; a bound above the engine's bound for every statement, or less than a second below
+    * the client's wait, is refused here with an `IllegalArgumentException`, before anything is sent).
+    * `store-unavailable` when the server or the network
     * failed, when a row could not be read by `decode` ([[UnreadableAnswer]]), and when the server refused the statement
     * (then with the server's exception code, for example 62 for a syntax error: that is the adapter's fault, reported
     * the same way). Each of these ends the unit: it will not commit. What `decode` throws of its own is passed on. */
@@ -577,9 +580,12 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
     record.whole("n1"), record.whole("n2"), record.whole("t1"), record.texts("a1"), record.texts("a2")))
 
   def select[A](query: SnapshotQuery, own: String => Vector[Change])(decode: Record => A): Vector[A] = {
-    // A bound of its own ends a statement earlier than the engine ends every statement, never later: the client waits
-    // for this statement as for any other, and would give up one that the server let run longer.
-    query.within.foreach(bound => require(bound <= client.bound, s"a statement's own bound is at most the engine's bound for a statement, ${client.bound.toSeconds} s"))
+    // A bound of its own ends a statement earlier than the engine ends every statement, never later; and the client,
+    // which waits for this statement as for any other, must still wait when the server's end of it arrives.
+    query.within.foreach { bound =>
+      val most = client.bound
+      require(bound <= most, s"a statement's own bound is at most the engine's bound for a statement, ${if (most.toMillis % 1000 == 0) s"${most.toSeconds} s" else s"${most.toMillis} ms"}")
+    }
     rows(Statements.select(at, query, own), bounded = query.within.nonEmpty)(record => try decode(record) finally record.close())
   }
   def point(kind: String, key: String): Option[Row] =
