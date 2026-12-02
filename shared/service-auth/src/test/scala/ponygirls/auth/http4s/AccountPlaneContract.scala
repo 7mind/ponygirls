@@ -824,6 +824,122 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     assertEquals((refused.status, code(body), inside, issued.diff(before)), (Status.Unauthorized, Some("unauthorized"), true, Vector.empty[String]))
   }}
 
+  // ---- the master switch published off when a unit of work begins (owner decision Q280, A) ----
+  //
+  // The switch suspends the imperative accounts, it revokes nothing. A request whose session stood at the route's check
+  // and whose unit of work begins under a configuration without the switch is refused by that unit, and a refused
+  // request has written nothing: the rows are as they were once the switch is on again.
+
+  private val IssuePath = "/api/account/v1/tokens"
+  private def issuing(name: String): Option[String] = Some(s"""{"name":"$name","scopes":["api"]}""")
+  /** The issued tokens of `owner` as the store holds them, by name: `tokens` takes no configuration, so it reads the
+    * rows of a suspended account too. The rows that are not revoked are the ones that count against the owner's limit
+    * of active tokens. */
+  private def tokenRows(w: World, owner: String): Vector[(String, String)] =
+    w.store.read(_.tokens(owner)).unsafeRunSync().map(row => row.name -> (if (row.revoked) "revoked" else "active")).sorted
+  /** The names of the tokens the account read lists for the session `cookie`, when it is served. */
+  private def listedTokens(w: World, cookie: String): (Status, Vector[String]) = {
+    val (response, body) = w.run(Method.GET, "/api/account/v1", None, (read :+ session(cookie))*)
+    (response.status, body.hcursor.downField("tokens").focus.flatMap(_.asArray).getOrElse(Vector.empty).flatMap(_.hcursor.get[String]("name").toOption).sorted)
+  }
+  private val RefusedInside = (Status.Unauthorized, Some("unauthorized"), true, true)
+
+  test("a session that stood at the route's check, whose account the master switch suspended when the token's transaction began, issues no " +
+      "token: the reply is the refusal, and once the switch is on again no row of it is listed or counts against the limit") { world() { w =>
+    w.snapshot.set(selfService)
+    val cookie = cookieOf(signUp(w, "carol", requireTotp = false)).getOrElse(fail("session cookie expected"))
+    val owner = json :+ session(cookie) :+ actor("carol")
+    // The control: with the switch on throughout, the request is served and its row is kept.
+    assertEquals(w.run(Method.POST, IssuePath, issuing("control"), owner*)._1.status, Status.Ok)
+    // The route's lookup of the session, which stands, is a unit of work that only reads; the transaction is the issue's.
+    val (refused, body, inside) = judgedInside(w, IO(w.snapshot.set(switchedOff)))(w.run(Method.POST, IssuePath, issuing("raced"), owner*))
+    assertEquals((refused.status, code(body), body.hcursor.downField("secret").failed && setCookie(refused).isEmpty, inside), RefusedInside,
+      "the reply to the issue whose transaction began with the switch off: status, code, no secret and no cookie, the switch published inside the request")
+    val suspended = tokenRows(w, "carol")
+    w.snapshot.set(selfService)
+    // The switch is on again: the account read lists the tokens of her session, and the rows not revoked count against her limit.
+    assertEquals((suspended, listedTokens(w, cookie), tokenRows(w, "carol").count(_._2 == "active")),
+      (Vector("control" -> "active"), (Status.Ok, Vector("control")), 1),
+      "a refused issue left a token row: carol's rows while the switch was off, the tokens her account read lists once it is on again, and her active tokens")
+  }}
+  test("a session that stood at the route's check, whose account the master switch suspended when the revocation's transaction began, revokes " +
+      "no token: the reply is the refusal, and once the switch is on again the token is listed as it was and authenticates") { world() { w =>
+    w.snapshot.set(selfService)
+    val cookie = cookieOf(signUp(w, "carol", requireTotp = false)).getOrElse(fail("session cookie expected"))
+    val owner = json :+ session(cookie) :+ actor("carol")
+    def issued(name: String): (String, String) = {
+      val (response, body) = w.run(Method.POST, IssuePath, issuing(name), owner*)
+      assertEquals(response.status, Status.Ok, name)
+      (body.hcursor.downField("token").get[String]("id").getOrElse(fail("a token id expected")), body.hcursor.get[String]("secret").getOrElse(fail("a secret expected")))
+    }
+    def revoking(id: String): (Response[IO], Json) = w.run(Method.POST, s"$IssuePath/$id/revoke", Some("{}"), owner*)
+    def authenticates(secret: String): Boolean = w.service.resolve(_ => Presented(secret, false, true)).attempt.unsafeRunSync().exists(_.authority.userId == "carol")
+    val ((control, _), (raced, racedSecret)) = (issued("control"), issued("raced"))
+    // The control: with the switch on throughout, the revocation is served and kept.
+    assertEquals((revoking(control)._1.status, tokenRows(w, "carol")), (Status.Ok, Vector("control" -> "revoked", "raced" -> "active")))
+    val (refused, body, inside) = judgedInside(w, IO(w.snapshot.set(switchedOff)))(revoking(raced))
+    assertEquals((refused.status, code(body), setCookie(refused).isEmpty, inside), RefusedInside,
+      "the reply to the revocation whose transaction began with the switch off: status, code, no cookie, the switch published inside the request")
+    val suspended = tokenRows(w, "carol")
+    w.snapshot.set(selfService)
+    assertEquals((suspended, tokenRows(w, "carol"), authenticates(racedSecret)),
+      (Vector("control" -> "revoked", "raced" -> "active"), Vector("control" -> "revoked", "raced" -> "active"), true),
+      "a refused revocation revoked the token: carol's rows while the switch was off and once it is on again, and whether the token's secret authenticates then")
+  }}
+  /** `request` with the master switch published off when its unit of work number `unit` begins, counted from the
+    * request's first, those that only read included (a step of the observed store): for an operation that derives, the
+    * unit after its derivation, which decides. The reply, and whether the switch was published inside the request. */
+  private def suspendedAt(w: World, unit: Int)(request: => (Response[IO], Json)): (Response[IO], Json, Boolean) = {
+    val made = new AtomicBoolean(false)
+    w.store.pauses.put(w.store.transactions.get + unit, IO { w.snapshot.set(switchedOff); made.set(true) })
+    val (response, body) = request
+    (response, body, made.get)
+  }
+  test("the other operations that write judge the master switch in the unit of work that decides: published off when that unit begins, a sign-in " +
+      "establishes no session, a sign-up creates no account, a recovery replaces no password, a change of e-mail and an indexing choice are " +
+      "not stored; a sign-out is answered as its unit left the session") { world() { w =>
+    w.snapshot.set(selfService)
+    val cookie = cookieOf(signUp(w, "carol", requireTotp = false)).getOrElse(fail("session cookie expected"))
+    val carol = json :+ session(cookie) :+ actor("carol")
+    def accounts: Int = w.store.read(_.activeImperativeUsers()).unsafeRunSync()
+    /** `operation` with the switch published off when its unit number `unit` begins, and the switch on again afterwards:
+      * the reply (status, code, no cookie, the switch published inside the request) and the writes of imperative user
+      * rows the operation made. */
+    def raced(unit: Int)(operation: => (Response[IO], Json)): ((Status, Option[String], Boolean, Boolean), Long) = {
+      val writes = w.rowWrites()
+      val (response, body, inside) = suspendedAt(w, unit)(operation)
+      w.snapshot.set(selfService)
+      ((response.status, code(body), setCookie(response).isEmpty, inside), w.rowWrites() - writes)
+    }
+    val notFound = (Status.NotFound, Some("not-found"), true, true)
+    // A sign-in, a sign-up and a recovery are two units of work each: the first ends for want of the derivation, and the
+    // second, which would establish the session, insert the account or store the new hash, finds the switch off.
+    assertEquals(raced(2)(signingIn(w, "192.0.2.1", "carol", ImperativePassword)), (RefusedInside, 0L), "a sign-in")
+    val before = accounts
+    assertEquals((raced(2)(signingUp(w, "dave", requireTotp = false)), accounts), ((notFound, 0L), before), "a sign-up, and the active imperative accounts after it")
+    val recovery = raced(2)(w.run(Method.POST, "/api/account/v1/recover", fields("username" -> text("carol"), "totp" -> text(totpCode(PlaneTotpSecret, 1)),
+      "password" -> text("synthetic recovered plane password")), json*))
+    assertEquals((recovery, signingIn(w, "192.0.2.2", "carol", ImperativePassword)._1.status), ((notFound, 0L), Status.Ok),
+      "a recovery, and the sign-in with the password it would have replaced")
+    // An authenticated operation of the imperative core: the first unit reads the presented session, the second is the
+    // transaction.
+    assertEquals(raced(2)(w.run(Method.POST, "/api/account/v1/profile/email", fields("email" -> text("carol@elsewhere.example.test")), carol*)),
+      (notFound, 0L), "a change of e-mail")
+    // An indexing choice, likewise two units: its transaction finds that the configuration is not the one the request
+    // was admitted under.
+    def preference: Json = w.run(Method.GET, "/api/account/v1/indexing", None, (read :+ session(cookie))*)._2
+    val stored = preference
+    assertEquals((raced(2)(w.run(Method.POST, "/api/account/v1/indexing", Some("""{"choice":"disabled"}"""), carol*)), preference),
+      (((Status.Conflict, Some("conflict"), true, true), 0L), stored), "an indexing choice, and the preference read after it")
+    // A sign-out is not renewed by the route, so its reply is its unit's: whichever way the unit decided, the reply and
+    // the session agree once the switch is on again.
+    val (signedOut, _, inside) = judgedInside(w, IO(w.snapshot.set(switchedOff)))(w.run(Method.POST, "/api/account/v1/logout", Some("{}"), carol*))
+    w.snapshot.set(selfService)
+    val standing = presenting(w, cookie)
+    assert(inside && (signedOut.status == Status.Ok) != (standing == Status.Ok) && Set(Status.Ok, Status.Unauthorized)(signedOut.status),
+      s"a sign-out answered ${signedOut.status} left a session that is answered $standing once the switch is on again (the switch published inside the request: $inside)")
+  }}
+
   // ---- password derivations outside the units of work (owner decision Q266) ----
 
   /** `operation` with PBKDF2 itself observed (`Pbkdf2Probe`): the units of work of the world's store that were open at
