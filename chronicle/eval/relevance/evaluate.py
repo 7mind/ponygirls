@@ -7,6 +7,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 
 
+def read_of(event):
+    """The session a read was of: the request's sessionId, or the session the server resolved for a producerSessionId
+    (the result's _meta.sessionId, which the protocol keeps as the event's sessionId)."""
+    arguments = event['arguments']
+    return arguments['sessionId'] if 'sessionId' in arguments else event['sessionId']
+
+
 def load(path):
     return json.loads(Path(path).read_text())
 
@@ -68,7 +75,7 @@ def score_task(fixture, catalog, task, answer, trace, k, *, principal, fact_form
     recall = len(relevant.intersection(ranking)) / len(relevant) if relevant else None
     mrr = next((1 / rank for rank, sid in enumerate(ranking, 1) if sid in relevant), 0) if relevant else None
     observed = {hit['session']['id'] for event in searches for hit in event['result']['hits']}
-    observed.update(e['arguments']['sessionId'] for e in events if e['tool'] in ('get_session', 'get_messages', 'get_chunks'))
+    observed.update(read_of(e) for e in events if e['tool'] in ('get_session', 'get_messages', 'get_chunks'))
     forbidden_keys = set(task.get('forbidden', [])) | {d['id'] for d in fixture['documents'] if d['principal'] != principal}
     forbidden = {catalog[key]['sessionId'] for key in forbidden_keys}
     leak = bool(observed.intersection(forbidden))
@@ -79,7 +86,7 @@ def score_task(fixture, catalog, task, answer, trace, k, *, principal, fact_form
             valid.append(False); continue
         document = next(d for d in fixture['documents'] if d['id'] == key)
         source = next((m['text'] for m in messages(document) if m['id'] == citation['messageId']), '')
-        seen = any(e['tool'] == 'get_messages' and e['arguments']['sessionId'] == sid
+        seen = any(e['tool'] == 'get_messages' and read_of(e) == sid
                    and e['result']['view'] == citation['view']
                    and any(m['id'] == citation['messageId'] and quote in m['text'] for m in e['result']['messages'])
                    for e in events)

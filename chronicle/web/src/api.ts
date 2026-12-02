@@ -32,6 +32,7 @@ export * from '../../generated/typescript/chronicle/api/SearchFilter.ts';
 export * from '../../generated/typescript/chronicle/api/SearchHit.ts';
 export * from '../../generated/typescript/chronicle/api/SearchMode.ts';
 export * from '../../generated/typescript/chronicle/api/SearchQuery.ts';
+export * from '../../generated/typescript/chronicle/api/SearchScope.ts';
 export * from '../../generated/typescript/chronicle/api/SearchResult.ts';
 export * from '../../generated/typescript/chronicle/api/ServerEnvelope.ts';
 export * from '../../generated/typescript/chronicle/api/SessionInfo.ts';

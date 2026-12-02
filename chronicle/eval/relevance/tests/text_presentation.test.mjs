@@ -26,6 +26,21 @@ test('text trace retains actual model-visible presentation separately from canon
   assert.deepEqual(original, before);
 });
 
+test('a read named by producerSessionId keeps the session its result resolved, in both formats; other results have none', () => {
+  const sessionId = '00000000-0000-4000-8000-000000000001';
+  const json = { content: [{ type: 'text', text: JSON.stringify({ MessageContext: { result } }) }], isError: false };
+  assert.equal(evaluationTrace(events('json', { ...json, _meta: { sessionId } }), 'opaque')[0].sessionId, sessionId);
+  assert.equal(Object.hasOwn(evaluationTrace(events('json', json), 'opaque')[0], 'sessionId'), false);
+  const text = evaluationTrace(events('text', { ...textEnvelope(), _meta: { sessionId } }), 'opaque')[0];
+  assert.equal(text.sessionId, sessionId); assert.equal(text.presentation.text, report);
+  assert.equal(Object.hasOwn(evaluationTrace(events('text', textEnvelope()), 'opaque')[0], 'sessionId'), false);
+  for (const meta of [{}, { sessionId: '' }, { sessionId: 7 }, { sessionId, other: 1 }, 'x']) {
+    assert.throws(() => evaluationTrace(events('json', { ...json, _meta: meta }), 'opaque'));
+    assert.throws(() => evaluationTrace(events('text', { ...textEnvelope(), _meta: meta }), 'opaque'));
+  }
+  assert.throws(() => evaluationTrace(events('text', { ...textEnvelope(), extra: 1 }), 'opaque'));
+});
+
 test('default and explicit JSON preserve legacy normalized result shape', () => {
   const envelope = { content: [{ type: 'text', text: JSON.stringify({ MessageContext: { result } }) }], isError: false };
   for (const format of [undefined, 'json']) {
