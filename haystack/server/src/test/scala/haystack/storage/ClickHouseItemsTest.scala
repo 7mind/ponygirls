@@ -189,6 +189,28 @@ final class ClickHouseItemsTest extends ContractSuite {
     }
   }
 
+  test("a store of layout 2, whose index has no layout row, is taken to layout 3 by migrate, which lays the index out in the same unit; made again it writes nothing") {
+    one { (store, wire) =>
+      val storage = store.open(Policy, None, IndexingPolicy.defaults)
+      val index = base64(HaystackStorage.IndexNamespace)
+      for {
+        _ <- storage.migrate(Activity)
+        // As a binary of layout 2 left the store: its number, and nothing that says how the index is laid out.
+        _ <- store.engine.write { view =>
+          view.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, HaystackKinds.PreviousLayout.toString, Columns.empty))
+          view.delete(LayoutRows, index)
+        }
+        before <- IO(wire.counts(2))
+        _ <- storage.migrate(Activity)
+        raised <- store.engine.read(view => (view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).map(_.body), view.get(LayoutRows, index).map(_.body)))
+        once <- IO(wire.counts(2))
+        _ <- storage.migrate(Activity)
+        again <- IO(wire.counts(2))
+        _ = assertEquals((raised, once - before, again - once), ((Some(HaystackKinds.LayoutVersion.toString), Some("2")), 1, 0))
+      } yield ()
+    }
+  }
+
   test("of two processes that migrate an empty store at once, one takes effect and the other fails conflict-with-writer; made again it finds the work done and writes nothing") {
     two { case ((first, _), (second, wire)) =>
       for {
@@ -325,6 +347,7 @@ final class ClickHouseItemsTest extends ContractSuite {
   private val SourceRows = "retrieval.source"
   private val PublicationRows = "retrieval.publication"
   private val JobRows = "retrieval.job"
+  private val LayoutRows = "retrieval.layout"
   /** The key of the index's rows of an item. */
   private def sourceKey(item: String): String = base64(HaystackStorage.IndexNamespace) + "/" + base64(item)
   /** `count` items that no index holds, as a server without an index wrote them: item `i` has `word<i>` in its title. */
@@ -577,7 +600,8 @@ final class ClickHouseItemsTest extends ContractSuite {
         ended <- (starting.migrate(Activity) *> starting.initializeProjection).attempt
         _ = assertEquals(ended.left.map(Engines.storeCode), Left(Some("store-unavailable")))
         left <- (heads(db), written(db, at)).tupled
-        _ = assertEquals((left._1.keySet, left._2), ((1 to 32).map(ordered).toSet, (1 to 32).toVector.map(i => SourceRows -> sourceKey(ordered(i))).sorted))
+        // Beside the page's sources, the row by which `migrate` records the layout of the index, which an import leaves without one.
+        _ = assertEquals((left._1.keySet, left._2), ((1 to 32).map(ordered).toSet, (LayoutRows -> base64(HaystackStorage.IndexNamespace)) +: (1 to 32).toVector.map(i => SourceRows -> sourceKey(ordered(i))).sorted))
         // Another process: the next start.
         _ <- storage.migrate(Activity)
         counted <- IO((wire.counts, wire.sent.size))

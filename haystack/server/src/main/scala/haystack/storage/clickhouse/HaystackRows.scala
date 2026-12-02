@@ -47,12 +47,19 @@ object HaystackKinds {
   val ImportKey = "import"
   /** Every kind of Haystack's own. */
   val All: Vector[String] = Vector(Store, Item, Weight, Revision, Document, Write, Identity)
-  /** The layout of these kinds that this code reads and writes. In layout 2 every item's row has its weight row
-    * beside it ([[Weight]]), and every read of many items goes by the weights. Layout 1 was these kinds without the
-    * weight rows: the storage wrote it before any server could select it, so no store of it has to be carried on, and
-    * this code refuses one as it refuses any layout it does not know (`migrate`), instead of failing each of its
-    * reads afterwards. */
-  val LayoutVersion = 2
+  /** The layout of the store that this code reads and writes: of these kinds, and of the kinds of the index the
+    * storage composes. In layout 3 the index's rows are of its layout 2 (`ClickHouseRetrieval.Layout`): every job
+    * that can be claimed has a row of the index's queue, and a claim reads the queue alone. Layout 2
+    * ([[PreviousLayout]]) had the index's jobs without that queue; `migrate` takes a store of it to layout 3, and a
+    * binary of layout 2 refuses a store of layout 3, whose jobs it would write without their rows of the queue. In
+    * layout 2 and 3 every item's row has its weight row beside it ([[Weight]]), and every read of many items goes by
+    * the weights. Layout 1 was these kinds without the weight rows: the storage wrote it before any server could
+    * select it, so no store of it has to be carried on, and this code refuses one as it refuses any layout it does
+    * not know (`migrate`), instead of failing each of its reads afterwards. */
+  val LayoutVersion = 3
+  /** The layout before this one, which `migrate` brings to this one: its number is raised in the unit that lays out
+    * the first of the index's jobs, and the index's own layout row says when all of them are. */
+  val PreviousLayout = 2
   /** What the layout's row holds from the first unit of an import to its last, in place of the number: no binary
     * reads the store as laid out, neither this one (`migrate` and `initializeProjection` say that a migration is
     * unfinished) nor one that does not know imports (to which it is a layout it does not know). The last unit of the
