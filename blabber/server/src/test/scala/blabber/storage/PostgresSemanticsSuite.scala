@@ -198,11 +198,11 @@ final class PostgresSemanticsSuite extends ChatSuite {
       kind.cast(Proxy.newProxyInstance(kind.getClassLoader, Array[Class[?]](kind), handler))
     }
     def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction { connection =>
-      work(PostgresChatStore.on(forwarding(classOf[Connection], connection) {
+      work(PostgresAdapter.on(database, forwarding(classOf[Connection], connection) {
         case ("prepareStatement", statement: PreparedStatement) => forwarding(classOf[PreparedStatement], statement) {
           case ("executeQuery" | "executeUpdate" | "execute", result) => after(result)
         }
-      }, PostgresAdapter.index, NoAccounts))
+      }, PostgresAdapter.index))
     }
     def read[A](work: ChatReads => A): IO[A] = transaction(work)
     /** As the store runs it: the rule in one transaction, here on the watched connection. */

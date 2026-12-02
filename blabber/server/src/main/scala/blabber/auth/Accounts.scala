@@ -2,14 +2,12 @@ package blabber.auth
 
 import blabber.domain.{AccountType, Caller, CallerCheck, CallerStanding, CredentialKind, Fault, FaultReason}
 import blabber.http.{Admission, Admitted, Callers, LiveSessions, Served}
-import blabber.storage.ConnectionStanding
 import cats.effect.IO
 import cats.syntax.all.*
 import io.circe.Json
-import java.sql.Connection
 import org.http4s.{Header, Request, Response, Status}
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountFailure, AccountLifecycle, AccountSql, AccountUser, Authority, Captured, ImperativeAccountSql, AccountRefusal, AccountRefused, AccountStorage, BearerSecretPasswords, CallerReads,
+import ponygirls.auth.{AccountFailure, AccountLifecycle, AccountReads, AccountUser, Authority, Captured, AccountRefusal, AccountRefused, AccountStorage, BearerSecretPasswords, CallerReads,
   CallerRefusal, CallerRefused, ClientAddress, DeclarativeAccountService, DeclaredInstallation, Identified, ImperativeRuntime,
   IndexingPolicy, IndexingService}
 import ponygirls.auth.boundary.{BoundaryRefused, ConfigRefused, CookieValue, CredentialAccept, Refusal, SecureAttribute, SessionCookies}
@@ -152,14 +150,21 @@ object AccountCallers {
     }))
 }
 
-/** [[ConnectionStanding]] on the chat transaction's connection to the shared tables, under the published configuration:
-  * the decision of `DeclarativeAccountService.identify` (a configured token first, then the merged directory's issued
-  * tokens or browser sessions, the administrator flag of a browser session by `ImperativeAccountSql.administrator`)
-  * from the module's connection-level reads. The module offers that decision only in a transaction of its own
-  * (`identify`, `standing`), which cannot be the chat store's: this is the one place Blabber composes it. `current`: the
-  * published configuration ([[PublishedAuth]]). */
-final class SqlStanding(current: () => BlabberAuth) extends ConnectionStanding {
-  def standing(c: Connection, captured: Captured): Option[Identified] = {
+/** The caller's standing as a unit of work of the chat store reads it ([[blabber.storage.ChatReads.standing]]): the
+  * rule, written once for every store. `current`: the published configuration ([[PublishedAuth]]), read anew by every
+  * judgement, so that the one published when a judgement is asked decides it, and a refused reload refuses it.
+  *
+  * The decision is that of `DeclarativeAccountService.identify`: a configured token first, decided from the
+  * configuration alone; then the merged directory's issued tokens or browser sessions; the administrator flag of a
+  * browser session only, and never of a bearer token. The module offers that decision only in a unit of work of its
+  * own (`identify`, `standing`), which cannot be the chat store's: this is the one place Blabber composes it, from the
+  * account reads of the unit that asks. */
+final class Standing(current: () => BlabberAuth) {
+  /** The standing judged from `reads`, the account reads of the unit of work that asks: empty once the credential no
+    * longer authenticates the same account and credential, otherwise with the display name and the effective role
+    * now. A store gives the reads of its own unit, so that the judgement and the unit's work are one unit of work:
+    * nothing is read through a second unit, and nothing is kept from an earlier judgement. */
+  def in(reads: AccountReads): CallerStanding = captured => {
     val s = current()
     val presented = captured.presented
     def displayName(users: Vector[AccountUser], id: String): Option[String] = users.find(user => user.id == id && user.enabled).map(_.displayName)
@@ -168,10 +173,10 @@ final class SqlStanding(current: () => BlabberAuth) extends ConnectionStanding {
       case Some(token) => displayName(s.users, token.userId).map(name =>
         Identified(Captured(Authority(token.userId, token.userType, token.tokenId), presented), name, administrator = false))
       case None =>
-        val users = ImperativeAccountSql.directory(c, s.imperative, s.declared)
-        val credential = if (presented.cookie) AccountSql.browser(c, users, presented.secret) else AccountSql.bearer(c, users, presented.secret)
+        val users = reads.directory(s.imperative, s.declared)
+        val credential = if (presented.cookie) reads.browser(users, presented.secret) else reads.bearer(users, presented.secret)
         credential.flatMap(found => displayName(users, found.userId).map(name => Identified(Captured(Authority(found.userId, found.userType, found.tokenId),
-          presented), name, presented.cookie && ImperativeAccountSql.administrator(c, s.imperative, s.declared, found.userId))))
+          presented), name, presented.cookie && reads.administrator(s.imperative, s.declared, found.userId))))
     }
     found.filter(_.captured.authority == captured.authority)
   }

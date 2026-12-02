@@ -1,7 +1,7 @@
 package blabber
 
 import blabber.application.{ChatService, PostLimiter, RoomSignals, SearchService, Sweeper, TimeSource}
-import blabber.auth.{AccountLayer, BlabberAuth, DeclaredIds, PublishedAuth, SqlStanding}
+import blabber.auth.{AccountLayer, BlabberAuth, DeclaredIds, PublishedAuth, Standing}
 import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
 import blabber.retrieval.{EmbeddingClients, MessageIndexer, SearchIndex}
@@ -36,9 +36,10 @@ object Main extends IOApp {
             // What every caller is judged against, from the start on: the storage's chat transactions judge under it,
             // and the account layer publishes every reload into it.
             val published = new PublishedAuth(auth)
-            // The shared tables are in the chat database: a chat transaction judges its caller on its own connection.
+            // A chat unit of work judges its caller from the account reads of its own unit: here the shared tables are
+            // in the chat database, on the chat transaction's connection.
             val storage = PostgresBlabberStorage(database, config.retrieval.policy, config.retrieval.embedding.map(_.space), config.indexing,
-              new SqlStanding(() => published.current))
+              new Standing(() => published.current))
             stage("migrate", storage.migrate) *> address.fold(IO.unit)(serve(config, Path.of(path), auth, published, pages, storage, _))
           }
         }

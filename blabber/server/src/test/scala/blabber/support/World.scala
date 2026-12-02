@@ -4,13 +4,14 @@ import blabber.application.*
 import blabber.domain.*
 import blabber.http.LiveCommits
 import blabber.retrieval.{MessageIndexer, ProjectionPolicy}
-import blabber.storage.{ChatStore, ConnectionStanding, MemoryBlabberStorage, PostgresBlabberStorage, RoomSummary}
+import blabber.auth.Standing
+import blabber.storage.{ChatReads, ChatStore, ChatTransaction, MemoryBlabberStorage, PostgresBlabberStorage, PostgresChatStore, RoomSummary}
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
 import java.nio.file.Path
 import java.time.{Duration, Instant}
 import java.util.concurrent.atomic.AtomicLong
-import ponygirls.auth.{Captured, Identified, IndexingPolicy, MemoryAccountStorage}
+import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.{CandidatePolicy, EmbeddingClient, RetrievalMode, RetrievalStore}
 import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions}
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
@@ -149,18 +150,15 @@ trait StoreAdapter {
     * around another, `inside` goes under it, so that what it does meets the units the outer store makes. */
   def around[S <: ChatStore](inside: ChatStore => S): Resource[IO, (ChatStore, S)] = store.map { plain => val made = inside(plain); (made, made) }
 }
-/** In place of the account system for a store of a test without one, whose callers are read as they were admitted
+/** In place of the account system for a storage of a test without one, whose callers are read as they were admitted
   * ([[CallerCheck.Admitted]]) and never judged: a judgement asked of such a store is a fault of the test's wiring. */
-object NoAccounts extends CallerStanding with ConnectionStanding {
-  private def unwired: Nothing = throw new IllegalStateException("test wiring: a caller's standing was asked of a chat store without an account system")
-  def of(captured: Captured): Option[Identified] = unwired
-  def standing(connection: java.sql.Connection, captured: Captured): Option[Identified] = unwired
-}
+val NoAccounts: Standing = new Standing(() =>
+  throw new IllegalStateException("test wiring: a caller's standing was asked of a chat store without an account system"))
 object MemoryAdapter extends StoreAdapter {
   val label = "memory"
   /** The in-memory composition of a test without an account system: its chat store judges nobody. */
   def storage(indexing: IndexingPolicy): MemoryBlabberStorage =
-    new MemoryBlabberStorage(new MemoryAccountStorage(java.time.Clock.systemUTC()), _ => indexing.defaultEnabled, NoAccounts)
+    new MemoryBlabberStorage(java.time.Clock.systemUTC(), _ => indexing.defaultEnabled, NoAccounts)
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = Resource.eval(IO(storage(indexing).chat))
 }
 /** The production adapter on an owned synthetic database. Without the environment of `blabber/scripts/test-postgres.sh`
@@ -179,6 +177,10 @@ object PostgresAdapter extends StoreAdapter {
   def chatStore(database: JdbcDatabase): ChatStore = storage(database).chat
   /** The same over another index (one with an embedding profile, or another indexing policy). */
   def chatStore(database: JdbcDatabase, index: PostgresRetrieval): ChatStore = storage(database, index).chat
+  /** The primitives on `connection`, whose transaction the case owns, for a store of its own around the statements. */
+  def on(database: JdbcDatabase, connection: java.sql.Connection, index: PostgresRetrieval = index): ChatTransaction =
+    PostgresChatStore.on(connection, index, NoAccounts, storage(database, index).accounts)
+  def reads(database: JdbcDatabase, connection: java.sql.Connection): ChatReads = PostgresChatStore.reads(connection, index, NoAccounts, storage(database).accounts)
   /** Registers `index`'s profile on a migrated database: the library's own initialisation, in one transaction, as the
     * storage's `migrate` ends. */
   def registered(index: PostgresRetrieval)(database: JdbcDatabase): IO[Unit] = database.transaction(index.initialize)
