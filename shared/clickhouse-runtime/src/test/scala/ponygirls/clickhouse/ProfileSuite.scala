@@ -198,6 +198,25 @@ final class ProfileSuite extends ServerSuite {
     })
   }
 
+  // Real time: the unit's duration, given short through the engine's configuration, is what an engine that left the
+  // setting to the profile would wait before it told its caller of a block that the server refuses at every attempt.
+  store.test("input_format_json_max_object_size in a session of the server, below a row of the unit: the unit's block lands, and its own rows beside a range read and an adapter's statement are read, by the limit the engine sends with them") { db =>
+    val wire = new RecordingWire(session(db, "input_format_json_max_object_size" -> "1000"))
+    val long = "x" * 2000
+    run(Engines.over(db, Engines.Units.copy(duration = 2.seconds), wire, Pace.system).use { engine =>
+      for {
+        written <- Engines.code(engine.write(_.put(row("item", "a", long)))).timeoutTo(10.seconds, IO.pure(Left("the writer did not end the unit")))
+        own <- Engines.code(engine.write { unit =>
+          unit.put(row("item", "b", long))
+          assertEquals((unit.range(all("item")).map(_.body.length), unit.select(Listing)(_.text("key"))), (Vector(2000, 2000), Vector("a", "b")))
+        }).timeoutTo(10.seconds, IO.pure(Left("the writer did not end the unit")))
+      } yield {
+        assertEquals((written, own, wire.commits.size), (Right(()), Right(()), 2), "a block was refused by the session's limit and sent again")
+        assertEquals(slots(db), Vector((1L, 1L, 2L, 1L), (2L, 1L, 2L, 1L)))
+      }
+    })
+  }
+
   store.test("deduplicate_insert = 'disable' in a session of the server: a slot still takes one block, and of two writers at one head one commits") { db =>
     val wires = List.fill(2)(session(db, "deduplicate_insert" -> "'disable'"))
     run((Engines.over(db, Engines.Units, wires(0), Pace.system), Engines.over(db, Engines.Units, wires(1), Pace.system)).tupled.use { (first, second) =>
