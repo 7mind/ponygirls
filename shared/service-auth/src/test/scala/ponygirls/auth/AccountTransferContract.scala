@@ -298,6 +298,33 @@ final class MemoryToMemoryAccountTransferSuite extends AccountTransferContract {
     } finally { other.end(); () }
   }
 
+  // The refusal of a unit of the storage inside an open one, for an import (from the review of slice B2): one thread
+  // and no latch, the import asked by the work of the transaction that is open. Under the storage's lock alone the
+  // import would run inside that transaction, on its thread, and its rows would be kept with the transaction's.
+  test("an import asked inside an open transaction of the in-memory storage is refused there, and no row of its piece is kept: the transaction goes on and keeps what it wrote itself, and the same piece is taken once it has ended") {
+    val giving = new MemoryAccountStorage(Clock.systemUTC())
+    preference(giving, "bot")
+    val records = rows(giving)
+    assertEquals(records.map(_.kind), Vector(AccountRecord.Preferences))
+    val storage = new MemoryAccountStorage(Clock.systemUTC())
+    // No assertion inside the transaction's work: what the import did there is taken out of it and judged afterwards.
+    val asked = storage.transaction { store =>
+      store.indexing(IndexingService.Haystack, Policy).setChoice("alice", IndexingChoice.Disable)
+      try { storage.imported(records); Right(()) } catch { case failure: Throwable => Left(failure) }
+    }.unsafeRunSync()
+    asked match {
+      case Left(failure: IllegalStateException) => assertEquals(failure.getMessage, "nested transaction")
+      case other => fail(s"an import inside an open transaction of the storage was not refused as a unit inside a unit: $other")
+    }
+    // The transaction has ended: it kept its own row, and the storage holds no row of the piece.
+    val held = rows(storage)
+    assertEquals(held.size, 1)
+    assertEquals(held.filter(records.contains), Vector.empty)
+    assertEquals(storage.transaction(store => Vector("alice", "bot").map(store.indexing(IndexingService.Haystack, Policy).get)).unsafeRunSync(),
+      Vector(IndexingPreference(IndexingChoice.Disable, IndexingChoice.Inherit, 1L), IndexingPreference.inherited))
+    storage.imported(records)
+    assertEquals(rows(storage).toSet, (held ++ records).toSet)
+  }
 }
 
 /** The shared PostgreSQL tables as the store that gives: `SharedAccountStorage` over a connection for each unit of
