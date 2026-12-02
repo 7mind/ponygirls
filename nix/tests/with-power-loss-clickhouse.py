@@ -14,8 +14,9 @@ completed is on it.
 
 PONYGIRLS_POWER_LOSS_TOOLS names the directory of nix/tests/power-loss/tools.nix (the pinned shell sets it). The host
 needs /dev/fuse and a setuid fusermount3; the image is kept in memory (/dev/shm) when that exists. The file system
-process and the server end with this process, however it ends, and the mount goes with the file system process
-(auto_unmount); the directory of a run that was killed is removed by the next run, once its owner is gone.
+process and the server end with this process, however it ends; what a run that was killed left, its mount and its
+directory, is removed by the next run, once its owner is gone. (Not auto_unmount: its helper outlives the file system
+process and took the next mount of the same place away, once in 112 cuts.)
 
 The command gets what with-owned-clickhouse.py gives (CLICKHOUSE_TEST_URL, CLICKHOUSE_TEST_USER,
 CLICKHOUSE_TEST_CONTROL, PONYGIRLS_OWNED_CLICKHOUSE_ROOT) and
@@ -71,13 +72,14 @@ def with_parent():
 
 
 def sweep(directory):
-    """Removes what a killed run left: a directory of this fixture and this user whose owner's process is gone and
-    under which nothing is mounted. A directory of a run that lives, or of anybody else, is not touched."""
-    mounts=Path('/proc/self/mounts').read_text()
+    """Removes what a killed run left: a directory of this fixture and this user whose owner's process is gone, after
+    its mount, whose file system process ended with the owner. A directory of a run that lives, or of anybody else,
+    is not touched."""
     for left in directory.glob(PREFIX+'*'):
         with contextlib.suppress(OSError,ValueError):
-            if left.stat().st_uid!=os.getuid() or str(left)+'/' in mounts: continue
-            if Path(f'/proc/{int((left/OWNER).read_text())}').exists(): continue
+            if left.stat().st_uid!=os.getuid() or Path(f'/proc/{int((left/OWNER).read_text())}').exists(): continue
+            if any(line.split()[1]==str(left/'disk') for line in Path('/proc/self/mounts').read_text().splitlines()):
+                subprocess.run([fusermount(),'-u',left/'disk'],stdin=subprocess.DEVNULL,capture_output=True)
             shutil.rmtree(left)
 
 
@@ -126,7 +128,7 @@ class Disk:
         started=time.monotonic()
         with open(self.output,'wb') as output:
             self.process=subprocess.Popen([self.tools/'bin/lklfuse',self.image,self.mount_point,'-f','-o',
-                f'type=ext4,mb={KERNEL_MEGABYTES},uid={os.getuid()},gid={os.getgid()},auto_unmount'],env=environment,stdin=subprocess.DEVNULL,stdout=output,
+                f'type=ext4,mb={KERNEL_MEGABYTES},uid={os.getuid()},gid={os.getgid()}'],env=environment,stdin=subprocess.DEVNULL,stdout=output,
                 stderr=subprocess.STDOUT,start_new_session=True,preexec_fn=with_parent)
         while not self.mounted():
             if not self.alive() or time.monotonic()-started>MOUNT_SECONDS:
@@ -156,8 +158,7 @@ class Disk:
             self.process.wait()
 
     def unmount(self):
-        """After the file system process ended: the mount goes by itself (auto_unmount) or is taken away here. The mount
-        point stays busy while the server's processes are being reaped."""
+        """After the file system process ended. The mount point stays busy while the server's processes are being reaped."""
         deadline=time.monotonic()+UNMOUNT_SECONDS
         while self.mounted():
             done=subprocess.run([self.fusermount,'-u',self.mount_point],stdin=subprocess.DEVNULL,capture_output=True,text=True)
