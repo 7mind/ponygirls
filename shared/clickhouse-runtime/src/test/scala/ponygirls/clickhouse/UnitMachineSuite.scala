@@ -875,4 +875,35 @@ final class UnitMachineSuite extends munit.FunSuite {
     assert(text.contains("WHERE kind = {snapshot_kind_0:String} AND (startsWith(key, {snapshot_prefix_0:String}) OR startsWith(key, {snapshot_prefix_0_1:String})) AND seq <= {snapshot_head:UInt64}"), text)
     assert(text.contains("WHERE kind = {snapshot_kind_1:String} AND startsWith(key, {snapshot_prefix_1:String}) AND seq <= {snapshot_head:UInt64}"), text)
   }
+
+  test("a statement's own time bound above the engine's bound for a statement is refused where the unit runs it: nothing is sent and the unit goes on; at the engine's bound it travels") {
+    val counted = SnapshotQuery("SELECT count() AS n FROM items", List(SnapshotTable("items", "item", "")), Nil)
+    // The bench's engine lets a statement run 20 s and its client waits 25 s, as production's.
+    val b = bench()
+    begin(b, 0).step { case Sent.Other(_) => rows("""{"n":"2"}""") }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit { unit =>
+      val refused = List(20001.millis, 25.seconds, 26.seconds, 1.hour).map(bound => intercept[IllegalArgumentException](unit.select(counted.copy(within = Some(bound)))(_.whole("n"))).getMessage)
+      val atTheBound = unit.select(counted.copy(within = Some(20.seconds)))(_.whole("n"))
+      unit.put(row("item", "a", "written after the refusals"))
+      (refused.distinct, atTheBound)
+    }, Right((List("requirement failed: a statement's own bound is at most the engine's bound for a statement, 20 s"), Vector(2L))))
+    ended(b)
+    assertEquals(b.script.requests.size, 5, "a registration, the opening read, the one statement at the bound, the block and its read-back")
+    assertEquals(b.script.requests(2).query.filter(_._1 == "max_execution_time"), List("max_execution_time" -> "20.000"))
+    // The bound is the configured one: an engine whose statements may run 3 s refuses 4 s and takes 3 s; and one whose
+    // client waits 5 s for an answer, less than its server lets a statement run, refuses 6 s and takes 5 s.
+    List(StatementLimits(3, 25.seconds) -> 3, StatementLimits(20, 5.seconds) -> 5).foreach { (limits, most) =>
+      val script = new Script
+      script.step { case Sent.Open => opened(0, Stamp0) }.step { case Sent.Other(_) => rows("""{"n":"0"}""") }
+      var asked = 0
+      val client = new ClickHouseClient(script, "db", limits, () => { asked += 1; s"query-$asked" })
+      val reader = new Reader(client, Limits, new ManualPace, new Staging(client, () => "stage"), new FaultLatch)
+      assertEquals(reader.run { unit =>
+        val refused = intercept[IllegalArgumentException](unit.select(counted.copy(within = Some((most + 1).seconds)))(_.whole("n"))).getMessage
+        refused -> unit.select(counted.copy(within = Some(most.seconds)))(_.whole("n"))
+      }, s"requirement failed: a statement's own bound is at most the engine's bound for a statement, $most s" -> Vector(0L))
+      assert(script.finished, script.problems)
+      assertEquals(script.requests.last.query.filter(_._1 == "max_execution_time"), List("max_execution_time" -> s"$most.000"))
+    }
+  }
 }

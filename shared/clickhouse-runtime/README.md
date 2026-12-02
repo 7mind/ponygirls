@@ -167,12 +167,17 @@ parameters (`snapshot_…`) beside the adapter's.
 - A table of several prefixes (`SnapshotTable.under(name, kind, prefixes)`; the Chronicle design's M9) is one table:
   the rows of the kind under any of its prefixes, a key once, read in one pass with a term on the primary key for
   each prefix, where a table for each prefix is a read each. At most 128 prefixes.
-- A time bound of its own (`SnapshotQuery(…, within = Some(bound))`, whole milliseconds, an hour at the most): the
-  statement travels with that bound as its `max_execution_time` in place of every statement's 20 s, the server ends it
-  once it ran that long, and the read then fails `unit-too-long`, which ends the unit as a read after the snapshot's
-  deadline does (observed on 26.10.4.207: HTTP 408 with code 159, after 1.00 s and 0.50 s for bounds of 1 s and
-  0.5 s). It is the server's bound: the client waits for the answer as for any statement. A statement without a
-  bound of its own that the server ends at 20 s fails `store-unavailable`, as before.
+- A time bound of its own (`SnapshotQuery(…, within = Some(bound))`, whole milliseconds): the statement travels with
+  that bound as its `max_execution_time` in place of every statement's 20 s, the server ends it once it ran that
+  long, and the read then fails `unit-too-long`, which ends the unit as a read after the snapshot's deadline does
+  (observed on 26.10.4.207: HTTP 408 with code 159, after 1.00 s and 0.50 s for bounds of 1 s and 0.5 s). It is at
+  most the engine's bound for every statement (`StatementLimits.serverSeconds`, 20 s in production): it ends a
+  statement earlier and never lets one run longer. A larger one is refused with an `IllegalArgumentException` where
+  the unit runs the statement, before anything is sent, and the unit goes on. The client waits for the answer as for
+  any statement (25 s in production, above the engine's bound and not far): a statement that the server let run
+  longer would be given up by the client first, as `store-unavailable`, and would run on at the server; so the bound
+  is also no longer than that wait, in an engine whose client waits less than its server lets a statement run. A
+  statement without a bound of its own that the server ends at 20 s fails `store-unavailable`, as before.
 - Fails `unit-too-long` after the deadline and `store-unavailable` otherwise, with the server's exception code when the
   server refused the text (62 for a syntax error). Either ends the unit: it will not commit.
 - Is answered as it is written, as the engine's own statements are ("Settings it relies on"): no profile and no session

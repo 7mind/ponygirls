@@ -84,10 +84,19 @@ object SnapshotTable {
   * through `tables`, by their names, and takes its values through `parameters` (`{name:Type}` in the text; names that
   * start with `snapshot_` are the engine's). See [[ReadView.select]] for what it may assume and must not do.
   *
-  * `within` is a bound of its own for this statement, in whole milliseconds and at most an hour: the server ends the
-  * statement once it has run that long, and the read then fails `unit-too-long`, as a read after the snapshot's
-  * deadline does (it ends the unit). Without it the statement has the bound of every statement of the engine, after
-  * which it fails `store-unavailable`. */
+  * `within` is a bound of its own for this statement, in whole milliseconds: the server ends the statement once it has
+  * run that long, and the read then fails `unit-too-long`, as a read after the snapshot's deadline does (it ends the
+  * unit). Without it the statement has the bound of every statement of the engine, after which it fails
+  * `store-unavailable`.
+  *
+  * It is at most the engine's bound for every statement (`StatementLimits.serverSeconds`, 20 s in production): a bound
+  * of its own ends a statement earlier, it never lets one run longer. A larger one is refused with an
+  * `IllegalArgumentException` where the unit runs the statement ([[ReadView.select]]), before anything is sent, and the
+  * unit goes on. The reason is the client's wait, which is every statement's (`StatementLimits.deadline`, 25 s in
+  * production, above the engine's bound and not far): a statement that the server let run longer would be given up by
+  * the client first, as `store-unavailable` and not as the `unit-too-long` promised here, and would run on at the
+  * server. For the same reason it is no longer than that wait, in an engine whose client waits less than its server
+  * lets a statement run. */
 final case class SnapshotQuery(text: String, tables: List[SnapshotTable], parameters: List[(String, Parameter)], within: Option[FiniteDuration] = None) {
   private[clickhouse] def validate(): Unit = {
     within.foreach(bound => require(bound >= 1.milli && bound <= 1.hour && bound.toMicros % 1000 == 0, "invalid statement bound"))
@@ -178,7 +187,8 @@ trait ReadView {
     * and not afterwards.
     *
     * Failures. `unit-too-long` after the snapshot's deadline, and when the statement ran for the bound it was given
-    * ([[SnapshotQuery.within]]). `store-unavailable` when the server or the network
+    * ([[SnapshotQuery.within]]; a bound above the engine's bound for every statement is refused here with an
+    * `IllegalArgumentException`, before anything is sent). `store-unavailable` when the server or the network
     * failed, when a row could not be read by `decode` ([[UnreadableAnswer]]), and when the server refused the statement
     * (then with the server's exception code, for example 62 for a syntax error: that is the adapter's fault, reported
     * the same way). Each of these ends the unit: it will not commit. What `decode` throws of its own is passed on. */
@@ -524,8 +534,12 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
   private def row(kind: String, record: Record): Row = Row(kind, record.text("key"), record.text("body"), Columns(record.text("s1"), record.text("s2"),
     record.whole("n1"), record.whole("n2"), record.whole("t1"), record.texts("a1"), record.texts("a2")))
 
-  def select[A](query: SnapshotQuery, own: String => Vector[Change])(decode: Record => A): Vector[A] =
+  def select[A](query: SnapshotQuery, own: String => Vector[Change])(decode: Record => A): Vector[A] = {
+    // A bound of its own ends a statement earlier than the engine ends every statement, never later: the client waits
+    // for this statement as for any other, and would give up one that the server let run longer.
+    query.within.foreach(bound => require(bound <= client.bound, s"a statement's own bound is at most the engine's bound for a statement, ${client.bound.toSeconds} s"))
     rows(Statements.select(at, query, own), bounded = query.within.nonEmpty)(record => try decode(record) finally record.close())
+  }
   def point(kind: String, key: String): Option[Row] =
     rows(Statements.point(at, kind, key))(record => (record.whole("deleted"), row(kind, record))).headOption.collect { case (0, found) => found }
   def range(range: KeyRange, own: Vector[Change]): Vector[Row] = rows(Statements.range(at, range, own))(row(range.kind, _))
