@@ -834,4 +834,77 @@ final class EngineSuite extends ServerSuite {
       }
     })
   }
+
+  store.test("the refusal of rows that measure too much for one answer has a type of its own, with the measure and the bound: an adapter that matches it reads the same keys and ranges one by one, and what a caller got wrong is not of that type") { db =>
+    // An answer bound of 64 KiB: the rows of one call measure 10 837 bytes at the most, and a row here 1 541.
+    val config = Engines.config(db, Engines.Units).copy(maxAnswerBytes = 64 * 1024)
+    val asked = (1 to 8).map(index => "item" -> index.toString).toVector
+    val ranges = Vector(all("item"), all("item").copy(limit = 3, reverse = true))
+    /** What an adapter does with several reads: one statement, and the same reads one by one when their rows are too
+      * many for one answer; whether it fell back. Any other refusal is passed on. */
+    def read(unit: ReadView, keys: Vector[(String, String)], ranges: Vector[KeyRange]): (Found, Boolean) =
+      try unit.getAll(keys, ranges) -> false catch { case _: AnswerTooLarge => oneByOne(unit, keys, ranges) -> true }
+    run((ClickHouseEngine.resource(config), Engines.engine(db, Engines.Units)).tupled.use { (engine, writer) =>
+      for {
+        _ <- writer.write(unit => (1 to 8).foreach(index => unit.put(row("item", index.toString, "x" * 1024))))
+        own <- engine.write { unit =>
+          val within = read(unit, asked.take(7), Vector.empty)
+          val beyond = read(unit, asked, ranges)
+          val refusal = intercept[AnswerTooLarge](unit.getAll(asked, Vector.empty))
+          val wrong = List(() => unit.getAll((1 to 1025).map(index => "item" -> index.toString), Nil), () => unit.getAll(Nil, List.fill(129)(all("item"))),
+            () => unit.getAll(List("commit" -> "a"), Nil)).map(call => intercept[IllegalArgumentException](call()))
+          // What the caller got wrong is passed on by the adapter's read, which catches the one type only.
+          val passedOn = intercept[IllegalArgumentException](read(unit, (1 to 1025).map(index => "item" -> index.toString).toVector, Vector.empty))
+          unit.put(row("item", "9", "written after the fall-back"))
+          (within, beyond, (refusal.measured, refusal.most, refusal.getMessage), (wrong :+ passedOn).map(_.isInstanceOf[AnswerTooLarge]))
+        }
+        after <- writer.read(unit => oneByOne(unit, asked, ranges) -> unit.get("item", "9").map(_.body))
+      } yield {
+        val (within, beyond, refusal, wrong) = own
+        val rows = (1 to 8).map(index => row("item", index.toString, "x" * 1024)).toVector
+        assertEquals(within, Found(rows.take(7).map(Some(_)), Vector.empty) -> false)
+        assertEquals(beyond, Found(rows.map(Some(_)), Vector(rows, rows.reverse.take(3))) -> true)
+        assertEquals(refusal, (8 * 1541L, 10837L, "getAll: the rows found measure 12328 bytes, more than 10837"))
+        assertEquals(wrong, List(false, false, false, false))
+        assertEquals(after, Found(rows.map(Some(_)), Vector(rows :+ row("item", "9", "written after the fall-back"), Vector(row("item", "9", "written after the fall-back"), rows(7), rows(6)))) -> Some("written after the fall-back"))
+      }
+    })
+  }
+
+  store.test("a call at the bounds of what one call may ask, 256 keys and 64 ranges, is answered by the server in one statement as the same reads one by one are, in its largest form: every key of a kind of its own and every range beyond a key") { db =>
+    val wire = new RecordingWire(db.wire())
+    // 256 keys, each of a kind of its own, of which every second one is there; 64 prefixes of three rows each and a
+    // range of each, from either end, beyond a key, of one to three rows.
+    val keys = (0 until ReadLimits.MaxKeys).map(index => f"k$index%03d" -> "a").toVector
+    val prefixes = (0 until ReadLimits.MaxRanges).map(index => f"p$index%02d/").toVector
+    val ranges = prefixes.zipWithIndex.map { (prefix, index) =>
+      val reverse = index % 2 == 1
+      KeyRange("item", prefix, Some(prefix + (if (reverse) "2" else "0")), 1 + index % 3, reverse)
+    }
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      for {
+        _ <- engine.write { unit =>
+          keys.zipWithIndex.foreach { case ((kind, key), index) => if (index % 2 == 0) unit.put(Row(kind, key, s"body of $kind", Columns(kind, "", index, 0, 0, Vector(kind), Vector.empty))) }
+          for (prefix <- prefixes; place <- 0 until 3) unit.put(row("item", s"$prefix$place", s"body of $prefix$place"))
+        }
+        all <- engine.read { unit =>
+          val sent = wire.requests.size
+          val found = unit.getAll(keys, ranges)
+          (found, wire.requests.drop(sent))
+        }
+        // The same reads one by one, in eight units at once: nothing commits meanwhile, so all of them read one state.
+        single <- keys.grouped(32).toList.zip(ranges.grouped(8).toList).parTraverse((someKeys, someRanges) => engine.read(unit => oneByOne(unit, someKeys, someRanges)))
+      } yield {
+        val (found, requests) = all
+        assertEquals((keys.size, ranges.size, requests.size), (256, 64, 1))
+        assertEquals(found, Found(single.flatMap(_.rows).toVector, single.flatMap(_.ranges).toVector))
+        assertEquals((found.rows.count(_.nonEmpty), found.ranges.map(_.size).sum, found.ranges.count(_.nonEmpty)), (128, 106, 64))
+        // The server takes a request of 1 000 fields: the statement's parameters are a kind and a key for each key, four
+        // for each range, and the bound, the head and the deadline; the rest is what the engine sends with every statement.
+        val fields = requests.head.query
+        assertEquals(fields.count(_._1.startsWith("param_")), 256 + 256 + 4 * 64 + 3)
+        assert(fields.size <= 1000, s"the largest call travels in ${fields.size} fields, more than the server takes")
+      }
+    })
+  }
 }
