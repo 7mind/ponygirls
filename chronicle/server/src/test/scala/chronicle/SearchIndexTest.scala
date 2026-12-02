@@ -62,6 +62,27 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
   private def viewBytes(session: SessionInfo): Long = JsonUtf8Size(Json.obj("revision"->Json.fromInt(session.revision),"published"->session.view.generationId.fold(Json.Null)(id => Json.fromString(id.toString)),"indexed"->session.indexedRevision.fold(Json.Null)(Json.fromInt)))
   private def recording(charges: ListBuffer[Long]): ReadBudget = ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { charges+=bytes; () } })
   private def limited(bytes: Long): ReadBudget = ReadBudget.admitted(ReadAdmission.limited(bytes).unsafeRunSync())
+  /** Texts that `java.time.Instant.parse` reads and the time rule does not place (SearchPolicy): the year 0000, a year
+    * with a sign, an offset of 16 hours or more in both directions, a second 60 with a fraction, and the last instant
+    * the JVM has, whose microseconds no Long holds. Releases before the start's domain stored such starts
+    * (ContractStore.ingestLegacy); none is a bound of a filter. */
+  private val unplaced: List[(String,String)]=List(
+    "the year 0000" -> "0000-01-01T00:00:00Z","a year with a plus sign" -> "+10000-01-01T00:00:00Z","a year with a minus sign" -> "-0001-01-01T00:00:00Z",
+    "an offset of 17 hours" -> "2026-01-01T00:00:00+17:00","an offset of 16 hours behind" -> "2026-01-01T00:00:00-16:00",
+    "a second 60 with a fraction" -> "2026-02-03T23:59:60.5Z","the last instant of the JVM" -> "+1000000000-12-31T23:59:59.999999999Z")
+  /** A read's refusal or failure, in words: a store's own failure by its class and state, not by its text. */
+  private def failed(error: Throwable): String = error match {
+    case refused: DomainError => s"is refused `${refused.code}` (${refused.detail})"
+    case storage: StorageFailure => s"fails with a storage failure of class ${storage.failureClass}, state ${storage.state.getOrElse("none")}"
+    case other => s"fails with $other"
+  }
+  /** Every read of the port under a filter, by its name: search in each mode for the empty text (hits and count),
+    * the facets and the first page of the tag catalog. */
+  private def reads(s: ContractStore,reader: String,filter: SearchFilter): List[(String,() => Any)] =
+    SearchMode.all.map(mode => s"search $mode" -> (() => { val result=s.search.search(reader,SearchQuery("",mode,filter,100,0),Option.when(mode!=SearchMode.Lexical)(east)); (ids(result).toSet,result.total) }))++
+      List[(String,() => Any)]("facets" -> (() => s.search.facets(reader,filter)),"tags" -> (() => s.search.tags(reader,TagSearchQuery("",filter,None,100))))
+  private def shown(filter: SearchFilter): String =
+    List(filter.project.map("project "+_),filter.after.map("after "+_),filter.before.map("before "+_),Option.when(filter.tags.nonEmpty)(filter.tags.mkString("tags ",",",""))).flatten match { case Nil => "no filter"; case parts => parts.mkString(", ") }
 
   test("the corpus is what is published of the sessions a reader may read: an unpublished head, a newer head's metadata, a replaced generation and another owner's session contribute no hit, count, facet or tag") { withStore { s =>
     val (first,firstPieces)=published(s,"a",List("alpha one","alpha two"),List(east,east),_.copy(project=Some("kept"),tags=List("source-kept")),List("generated-kept"))
@@ -180,7 +201,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     }
   }}
 
-  test("a time filter places a start and a bound where SearchPolicy.microsecond does: half a microsecond is not rounded as a decimal, a second 60 is the next minute's start, and a bound outside the rule's domain fails the read") { withStore { s =>
+  test("a time filter places a start and a bound where SearchPolicy.microsecond does: half a microsecond is not rounded as a decimal, a second 60 is the next minute's start, and a bound outside the rule's domain is `invalid`") { withStore { s =>
     val labels=scala.collection.mutable.Map.empty[UUID,String]
     def started(label: String,text: String): UUID = { val id=published(s,"a",List("timed"),List(east),_.copy(startedAt=Some(text),tags=List(label)))._1; labels(id)=label; id }
     val exact126=started("exact126","2026-02-03T00:00:00.000126Z"); val exact127=started("exact127","2026-02-03T00:00:00.000127Z")
@@ -208,8 +229,8 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     // The second 60 is the start of the next minute, here of the next day; so is 24:00:00; an offset is taken off.
     List("2026-02-04T00:00:00Z","2026-02-03T23:59:60Z","2026-02-03T24:00:00Z","2026-02-04T01:00:00+01:00","2026-02-03T08:00:01-15:59:59").foreach(text => assertEquals(at(text),Set(leap),text))
     assertEquals(found(None,Some("2026-02-03T23:59:59.999999Z")),Set(down,exact126,exact127,up),"the JVM reads a second 60 as the second 59")
-    // A bound that is an instant and outside the rule's domain cannot be compared: every read fails, with the refusal
-    // `invalid` or with a storage failure, for a reader with an empty corpus too.
+    // A bound that is an instant and outside the rule's domain is compared with nothing: every read refuses it
+    // `invalid`, for a reader with an empty corpus too.
     val outside=List("0000-01-01T00:00:00Z","+10000-01-01T00:00:00Z","-0001-01-01T00:00:00Z","2026-02-03T00:00:00+16:00","2026-02-03T00:00:00-18:00","2026-02-03T23:59:60.5Z","2026-02-03T23:59:60.000000501Z")
     assertEquals(s.search.search("c",lexical(""),None).total,0)
     for(bound <- outside; filter <- List(none.copy(after=Some(bound)),none.copy(before=Some(bound)),none.copy(project=Some("absent"),after=Some(bound))); reader <- List("a","c")) {
@@ -217,14 +238,137 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
         List("facets" -> (() => s.search.facets(reader,filter)),"tags" -> (() => s.search.tags(reader,TagSearchQuery("",filter,None,10))))
       reads.foreach { (name,read) =>
         scala.util.Try(read()) match {
-          case scala.util.Failure(DomainError("invalid",_)) | scala.util.Failure(_: StorageFailure) => ()
-          case other => fail(s"$name by $reader with $filter: $other, where the read fails `invalid` or with a storage failure")
+          case scala.util.Failure(DomainError("invalid",_)) => ()
+          case other => fail(s"$name by $reader with $filter: $other, where the read is refused `invalid`")
         }
       }
     }
     // The bounds next to the domain's ends are compared.
     assertEquals(found(Some("0001-01-01T00:00:00Z"),Some("9999-12-31T23:59:59.999999999Z")),Set(down,exact126,exact127,up,leap))
     assertEquals(found(Some("2026-02-03T23:59:60.0000005Z"),Some("2026-02-04T15:59:59+15:59:59")),Set(leap),"a second 60 with a fraction of no microsecond, and an offset under 16 hours")
+  }}
+
+  for((kind,text) <- unplaced)
+    test(s"a stored start that the time rule does not place fails no read and is no start to a filter: its session passes no time bound and every filter without one, for a reader of another corpus, for its owner and for a reader it is shared with ($kind, $text)") { withStore { s =>
+      /** A session as the port has a filter read it: one with such a start has none. */
+      final case class Kept(id: UUID,owner: String,project: String,tag: String,start: Option[java.time.Instant])
+      def at(instant: String): java.time.Instant = java.time.Instant.parse(instant)
+      def request(started: Option[String],project: String,tag: String): IngestRequest = { val base=Fixtures.snapshot(); base.copy(metadata=base.metadata.copy(startedAt=started,project=Some(project),tags=List(tag))) }
+      /** Publishes the owner's one queued job, the revision of `receipt`, as one piece. */
+      def publish(owner: String,receipt: IngestReceipt): UUID = {
+        val taken=claim(s,owner); assertEquals(taken.sessionId,receipt.sessionId)
+        assert(s.archive.publish(taken,List(IndexedChunk(Fragments.split(taken.messages.decoded).head.copy(sessionId=receipt.sessionId,summary="synthetic summary"),east))))
+        receipt.sessionId
+      }
+      /** A published session under a tag of its own, with a start the rule places or none. */
+      def session(owner: String,started: Option[String],project: String,tag: String): Kept = Kept(publish(owner,s.archive.ingest(owner,request(started,project,tag))),owner,project,tag,started.map(at))
+      val differing=ListBuffer.empty[String]; var compared=0
+      /** Every read of the readers under the filters against what the port says of the published sessions `kept`;
+        * `shared`: c reads a's sessions. */
+      def check(stage: String,kept: List[Kept],shared: Boolean,filters: List[SearchFilter]): Unit = for(reader <- List("b","c","a"); filter <- filters) {
+        val wanted=kept.filter { session =>
+          (session.owner==reader || (shared && reader=="c" && session.owner=="a")) && filter.project.forall(_==session.project) && filter.tags.forall(_==session.tag) &&
+            filter.after.forall(bound => session.start.exists(!_.isBefore(at(bound)))) && filter.before.forall(bound => session.start.exists(!_.isAfter(at(bound))))
+        }
+        def counted(values: List[String]): List[Facet] = values.groupMapReduce(identity)(_ => 1)(_+_).toList.map(Facet.apply).sorted(using SearchPolicy.facetOrder)
+        val tags=wanted.map(_.tag).sorted.map(Facet(_,1))
+        val answers: Map[String,Any]=SearchMode.all.map(mode => s"search $mode" -> ((wanted.map(_.id).toSet,wanted.size): Any)).toMap++
+          Map[String,Any]("facets" -> FacetsResult(counted(wanted.map(_.project)),counted(wanted.map(_ => "main")),tags),"tags" -> tags)
+        reads(s,reader,filter).foreach { (name,read) =>
+          compared+=1
+          scala.util.Try(read()) match {
+            case scala.util.Success(answer) => if(answer!=answers(name)) differing+=s"$stage: $name by $reader under ${shown(filter)} answers $answer, where the port has ${answers(name)}"
+            case scala.util.Failure(error) => differing+=s"$stage: $name by $reader under ${shown(filter)} ${failed(error)}, where the port has the answer ${answers(name)}"
+          }
+        }
+      }
+      val after=Some("2026-01-01T00:00:00Z"); val before=Some("2026-12-31T00:00:00Z"); val first=Some("0001-01-01T00:00:00Z"); val last=Some("9999-12-31T23:59:59Z")
+      val bounded=List(none,none.copy(after=after),none.copy(before=before),none.copy(after=after,before=before),none.copy(project=Some("r"),after=after),none.copy(project=Some("q"),after=after))
+      // Another reader's corpus: b has three published sessions; a stores a session with such a start, which b may not
+      // read and of which nothing is published; c has no session.
+      val theirs=List(session("b",Some("2026-02-03T00:00:00Z"),"r","first"),session("b",Some("2026-03-01T00:00:00Z"),"r","second"),session("b",Some("2026-04-01T00:00:00Z"),"r","third"))
+      val stored=s.ingestLegacy("a",request(Some(text),"q","legacy"))
+      assertEquals(intercept[DomainError](s.archive.session("b",stored.sessionId)).code,"not-found")
+      check("an unpublished head of a",theirs,false,bounded)
+      // Published, it is of its owner's corpus and of no other's.
+      val legacy=Kept(publish("a",stored),"a","q","legacy",None)
+      check("published by a",theirs:+legacy,false,bounded)
+      // Beside a placed and an untimed session of its corpus, which c reads as well; unpublished heads with such a
+      // start, a's and b's, are of no corpus.
+      val own=List(session("a",Some("2026-02-03T00:00:00Z"),"p","placed"),legacy,session("a",None,"q","untimed"))
+      List("a","b").foreach(owner => s.ingestLegacy(owner,request(Some(text),"q","unpublished")))
+      s.share("a","c")
+      check("shared with c",theirs++own,true,bounded++List(
+        // The first and the last second of the years the rule places: a start that passes neither bound is at no instant.
+        none.copy(after=first),none.copy(before=last),none.copy(after=first,before=last),
+        none.copy(project=Some("q")),none.copy(project=Some("q"),before=before),none.copy(project=Some("p"),after=after),none.copy(tags=List("legacy")),none.copy(tags=List("legacy"),before=before),
+        none.copy(after=Some("2026-02-03T00:00:00Z"),before=Some("2026-02-03T00:00:00Z")),none.copy(after=Some("2026-04-01T00:00:01Z")),none.copy(before=Some("2026-02-02T23:59:59Z"))))
+      assertEquals(differing.toList,Nil,s"${differing.size} of $compared reads are not what the port says")
+      // The start is returned as it is stored, to those who may read the session.
+      List("a","c").foreach(reader => assertEquals(s.archive.session(reader,legacy.id).metadata.startedAt,Some(text),reader))
+      assertEquals(intercept[DomainError](s.archive.session("b",legacy.id)).code,"not-found")
+    }}
+
+  test("a stored start that the time rule does not place and that is of no session of the reader's corpus changes no read: the reader's own unpublished head, a head newer than her publication, a revision her publication replaced, a purged session, another owner's unpublished head and a shared session whose owner's indexing is off; while that owner's indexing is on, her session is of the corpus and passes no time bound") { withStore { s =>
+    val placed="2026-02-03T00:00:00Z"; val texts=unplaced.map(_._2).toVector
+    /** A revision with that start: of a new session, or the next one of the session `of` (the session and its head). */
+    def ingest(owner: String,started: String,of: Option[(UUID,Int)]=None): IngestReceipt = {
+      val base=Fixtures.snapshot()
+      val request=base.copy(source=of.fold(base.source)((id,_) => s.headSnapshot(owner,id).source),expectedRevision=of.fold(0)(_._2),metadata=base.metadata.copy(startedAt=Some(started),tags=List("t")))
+      if(started==placed) s.archive.ingest(owner,request) else s.ingestLegacy(owner,request)
+    }
+    /** Publishes the owner's one queued job, the revision of `receipt`. */
+    def publish(owner: String,receipt: IngestReceipt): Unit = {
+      val taken=claim(s,owner)
+      assertEquals((taken.sessionId,taken.revision),(receipt.sessionId,receipt.revision))
+      assert(s.archive.publish(taken,List(IndexedChunk(Fragments.split(taken.messages.decoded).head.copy(sessionId=receipt.sessionId),east))))
+    }
+    def published(owner: String,started: String,of: Option[(UUID,Int)]=None): UUID = { val receipt=ingest(owner,started,of); publish(owner,receipt); receipt.sessionId }
+    val own=published("a",placed)
+    val newerHead=published("a",placed)
+    val replaced=published("a",texts(0)); published("a",placed,Some((replaced,1)))
+    val purged=published("a",texts(1)); s.purge(purged)
+    val shared=published("b",texts(2)); ingest("b",texts(3))
+    // Both ways on both stores: PostgreSQL shares through a group of the two.
+    s.share("b","a"); s.share("a","b")
+    val timed=List(none.copy(after=Some("2026-01-01T00:00:00Z")),none.copy(before=Some("2026-12-31T00:00:00Z")),none.copy(after=Some("2026-01-01T00:00:00Z"),before=Some("2026-12-31T00:00:00Z")))
+    def answers(reader: String,filter: SearchFilter,sessions: Set[UUID]): Unit = {
+      SearchMode.all.foreach { mode =>
+        val result=s.search.search(reader,SearchQuery("",mode,filter,10,0),Option.when(mode!=SearchMode.Lexical)(east))
+        assertEquals((ids(result).toSet,result.total),(sessions,sessions.size),s"$mode by $reader under ${shown(filter)}")
+      }
+      val tags=if(sessions.isEmpty) Nil else List(Facet("t",sessions.size))
+      assertEquals(s.search.facets(reader,filter).tags,tags,s"$reader under ${shown(filter)}"); assertEquals(s.search.tags(reader,TagSearchQuery("",filter,None,10)),tags,s"$reader under ${shown(filter)}")
+    }
+    // While b's indexing is on, her published session is of both corpora: without a start that a bound could pass.
+    for(reader <- List("a","b")) { answers(reader,none,Set(own,newerHead,replaced,shared)); timed.foreach(answers(reader,_,Set(own,newerHead,replaced))) }
+    s.chooseIndexing("b",false)
+    ingest("a",texts(4),Some((newerHead,1))); ingest("a",texts(5)); ingest("b",texts(6))
+    // Each such start is stored, and none is of a session of the corpus: every read answers with what the corpus holds.
+    assertEquals(s.headSnapshot("a",newerHead).metadata.startedAt,Some(texts(4))); assertEquals(s.archive.session("a",shared).indexedRevision,None)
+    for(reader <- List("a","b"); filter <- none::timed) answers(reader,filter,Set(own,newerHead,replaced))
+    // c, who reads no session, is answered too.
+    for(filter <- none::timed) answers("c",filter,Set.empty)
+  }}
+
+  test("a time bound that the time rule does not place is `invalid` in every read, whatever the reader's corpus; a lexical search, the facets and the tag catalog charge nothing for it") { withStore { s =>
+    published(s,"a",List("timed"),List(east),_.copy(startedAt=Some("2026-02-03T00:00:00Z")))
+    val bounds=unplaced.map(_._2)++List("0000-12-31T24:00:00Z","+09999-12-31T00:00:00Z","-0016-01-01T00:00:00Z","2026-02-03T00:00:00+16:00","2026-02-03T00:00:00-18:00","2026-02-03T23:59:60.000000501Z")
+    val differing=ListBuffer.empty[String]; val charges=ListBuffer.empty[Long]
+    for(bound <- bounds; filter <- List(none.copy(after=Some(bound)),none.copy(before=Some(bound)),none.copy(after=Some("2026-01-01T00:00:00Z"),before=Some(bound)),none.copy(project=Some("absent"),after=Some(bound))); reader <- List("a","c")) {
+      // A semantic or hybrid search may charge what its backend selects to admit the leg before it reads the filter (SearchIndex.search).
+      val budgeted: List[(String,() => Any)]=SearchMode.all.map(mode => s"search $mode" -> (() => s.search.search(reader,SearchQuery("",mode,filter,10,0),Option.when(mode!=SearchMode.Lexical)(east),if(mode==SearchMode.Lexical) recording(charges) else ReadBudget.unrestricted)))++
+        List[(String,() => Any)]("facets" -> (() => s.search.facets(reader,filter,recording(charges))),"tags" -> (() => s.search.tags(reader,TagSearchQuery("",filter,None,10),recording(charges))))
+      budgeted.foreach { (name,read) =>
+        scala.util.Try(read()) match {
+          case scala.util.Failure(DomainError("invalid",_)) => ()
+          case scala.util.Failure(error) => differing+=s"$name by $reader under ${shown(filter)} ${failed(error)}, where the port has it refused `invalid`"
+          case scala.util.Success(answer) => differing+=s"$name by $reader under ${shown(filter)} answers $answer, where the port has it refused `invalid`"
+        }
+      }
+    }
+    assertEquals(differing.toList,Nil,s"${differing.size} reads are not refused `invalid`")
+    assertEquals(charges.toList,Nil)
   }}
 
   test("a lexical search counts exactly and pages in the port's order without repeating or skipping; the hits of a text are hits of the empty text") { withStore { s =>

@@ -298,6 +298,24 @@ final class UploadProtocolTest extends munit.FunSuite {
         "the commit of an attempt staged past the record maximum" -> ("content-mismatch",UploadPhase.Failed,List(1L,1L,1L))))
   }}
 
+  test("an open refuses a declared start that the time rule of search does not place as `invalid` and starts no attempt; a start at the ends of the rule's domain opens, and its revision keeps it as it is written") { database { (config,db,archive) =>
+    val uploads=new Uploads(db,config,UploadPolicy.production)
+    val content=header(3)
+    def declared(text: String): UploadOpen = { val open=declaration(source(),0,content,None); open.copy(metadata=open.metadata.copy(startedAt=Some(text))) }
+    val outside=List("0000-01-01T00:00:00Z","0000-12-31T24:00:00Z","+10000-01-01T00:00:00Z","+09999-12-31T00:00:00Z","-0001-01-01T00:00:00Z","+1000000000-12-31T23:59:59.999999999Z",
+      "2026-01-01T00:00:00+16:00","2026-01-01T00:00:00+17:00","2026-01-01T00:00:00-16:00","2026-01-01T00:00:00-18:00","2026-02-03T23:59:60.5Z","2026-02-03T23:59:60.000000501Z")
+    val admitted=outside.filter(text => verdict(uploads.open("a",declared(text)))!="invalid")
+    assertEquals(admitted,Nil,"declared starts outside the domain that an open did not refuse `invalid`")
+    assertEquals(db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_uploads")(_.getInt(1)).get),0)
+    val inside=List("0001-01-01T00:00:00Z","9999-12-31T23:59:59.999999999Z","9999-12-31T24:00:00Z","2026-01-01T00:00:00+15:59:59","2026-01-01T00:00:00-15:59","2026-02-03T23:59:60Z","2026-02-03T23:59:60.0000005Z","2026-02-03t00:00:00.z")
+    inside.foreach { text =>
+      val opened=uploads.open("a",declared(text)).uploadId
+      send(uploads,"a",opened,part(0,content))
+      val receipt=uploads.commit("a",opened)
+      assertEquals(archive.headSnapshot("a",receipt.sessionId).metadata.startedAt,Some(text))
+    }
+  }}
+
   test("records are the lines linesIterator splits, also at a bare CR: a CRLF record of exactly maxRecordBytes is accepted, two records on one LF line do not make a large part") { database { (_,db,archive) =>
     val cap=5*mebibyte
     val config=Fixtures.config().copy(maxRecordBytes=cap.toLong,maxFileBytes=64*mebibyte)
