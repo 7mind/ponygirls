@@ -21,6 +21,8 @@ export const CHILD_CONTROL_TOOLS = ["send_message", "wait_agent", "list_agents",
 /** Control tools a child holds only when it may delegate. */
 export const DELEGATION_TOOLS = ["spawn_agent", "interrupt_agent", "close_agent"] as const;
 
+export const CHILD_TOOL_NAMES: ReadonlySet<string> = new Set([...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL, ...CHILD_CONTROL_TOOLS, ...DELEGATION_TOOLS, GATE_DECISION_TOOL]);
+
 /** Characters of a settled generation's final text kept as its result unless the agent was spawned with a larger result_limit. */
 export const RESULT_TEXT_MAX = 8000;
 /**
