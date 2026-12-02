@@ -22,6 +22,8 @@ object ClickHouseMeasurements {
   private val Shape = StoreShape.production(64L * 1024 * 1024, Limits.MaxBodyBytes)
   private val Runs = 30
   private def load: String = scala.util.Using.resource(scala.io.Source.fromFile("/proc/loadavg"))(_.mkString.split(' ').head)
+  /** The host is shared: a figure is taken once the 1-minute load is below 64, and names the load it was taken at. */
+  private def quiet: IO[Unit] = IO.blocking { while (load.toDouble >= 64) Thread.sleep(5000) }
   private def millis(nanos: Long): String = f"${nanos / 1e6}%.0f"
   private def spread(samples: Vector[Long]): String = {
     val sorted = samples.sorted
@@ -51,6 +53,8 @@ object ClickHouseMeasurements {
               }
             }
           }
+          _ <- quiet
+          before <- IO(load)
           attachShape <- sent(world.attach(Alice, "pi:a1", "api"))
           postShape <- sent(world.post(Alice, "pi:a1", "a message of the measurement"))
           pullShape <- sent(world.pull(Bob, "pi:b1", after = 0))
@@ -61,7 +65,7 @@ object ClickHouseMeasurements {
           waiting <- (1 to Runs).toVector.traverse(_ => timed(world.pull(Bob, "pi:b1", after = Runs + 1)))
           rosters <- (1 to Runs).toVector.traverse(_ => timed(world.service.roster(Root, MainRoom)))
           _ <- IO(println(
-            s"""room of $active active and $left left participants (load $load):
+            s"""room of $active active and $left left participants (load $before before, $load after):
                |  attach of a session that is attached: ${spread(attaches)}; statements: ${shape(attachShape)}
                |  post to the room: ${spread(posts)}; statements: ${shape(postShape)}
                |  pull that delivers one message: ${spread(pulls)}; statements: ${shape(pullShape)}
@@ -88,6 +92,8 @@ object ClickHouseMeasurements {
             group.foreach(n => unit.insertParticipant(NewParticipant(room.id, s"owner$n", s"nick$n", ParticipantKind.Agent, "", Some(agentOf(s"pi:s$n")), Some(s"pi:s$n"), "", Accept.Room, 0, Some(Start), Start)))
           }
         }
+        _ <- quiet
+        before <- IO(load)
         large <- timed(world.post(Alice, "pi:a1", "x" * Limits.MaxBodyBytes))
         largeBlock <- IO(lastBlock)
         post <- timed(world.time.advance(4.seconds) *> world.post(Alice, "pi:a1", "a post to a room of 1 024 active participants"))
@@ -96,7 +102,7 @@ object ClickHouseMeasurements {
         left <- storage.chat.read(_.participants(MainRoom).count(!_.active))
         history <- timed(storage.chat.read(_.history(MainRoom, Reader("root", anyRoom = true, othersDirect = true), HistoryPage.Newest, 100)))
         _ <- IO(println(
-          s"""the heaviest units of a request (load $load), against a block of 1 048 448 rows and 268 402 943 bytes and a unit of 60 s:
+          s"""the heaviest units of a request (load $before before, $load after), against a block of 1 048 448 rows and 268 402 943 bytes and a unit of 60 s:
              |  a post of a body of 1 MiB: ${millis(large)} ms; its block: ${largeBlock._1} row versions, ${largeBlock._2} bytes of text
              |  a post to a room of 1 024 active participants: ${millis(post)} ms
              |  the archive of that room, which ends its $left participants: ${millis(archive)} ms; its block: ${archiveBlock._1} row versions, ${archiveBlock._2} bytes of text
