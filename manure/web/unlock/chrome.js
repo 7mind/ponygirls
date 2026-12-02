@@ -88,6 +88,7 @@ function themeMenu() {
     close(true);
   });
   closeOnOutside(() => !menu.hidden, close, control);
+  document.addEventListener('focusin', event => { if (!menu.hidden && !control.contains(event.target)) close(false); });
   new MutationObserver(sync).observe(root, { attributes: true, attributeFilter: ['data-theme', 'data-theme-choice'] });
   sync();
 }
