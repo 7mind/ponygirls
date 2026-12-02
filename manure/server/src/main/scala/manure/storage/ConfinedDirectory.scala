@@ -167,21 +167,23 @@ private[storage] final class SharedRootLease(
   override def close(): Unit =
     if ownsDirectory() then
       throw new IllegalStateException("close refused: called with the directory's monitor held")
-    inside.synchronized {
-      if inside.containsKey(Thread.currentThread()) then
-        throw new IllegalStateException("close refused: called from inside a body of this lease")
-      closing = true
-      var interrupted = false
-      while !inside.isEmpty do
-        try inside.wait()
-        catch case _: InterruptedException => interrupted = true
-      if interrupted then Thread.currentThread().interrupt()
-    }
-    closers.synchronized {
-      if !closed then
-        closed = true
-        released()
-    }
+    var interrupted = false
+    try
+      inside.synchronized {
+        if inside.containsKey(Thread.currentThread()) then
+          throw new IllegalStateException("close refused: called from inside a body of this lease")
+        closing = true
+        while !inside.isEmpty do
+          try inside.wait()
+          catch case _: InterruptedException => interrupted = true
+      }
+      closers.synchronized {
+        if !closed then
+          closed = true
+          released()
+      }
+    // `Thread.interrupt` is the caller's to override: called last, with no monitor of this lease held.
+    finally if interrupted then Thread.currentThread().interrupt()
 
 final case class TreeEntry(name: RelativeName, directory: Boolean)
 final case class RawInventoryEntry(pathHex: String, directory: Boolean, size: Long, sha256: String)
