@@ -696,8 +696,18 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
     (`<prefix>-haystack-migrate-store.service`, on NixOS
     `haystack-migrate-store.service`): deploy both sections with PostgreSQL
     still selected, stop the server, start that unit and read its result,
-    then deploy `storage = "clickhouse"`. The server's guide has the
-    procedure, what each step's failure leaves and the way back
+    then deploy `storage = "clickhouse"`. A run that verified its copy
+    writes one row into PostgreSQL's ledger of schema migrations, which
+    retires that store: a generation that selects PostgreSQL does not start
+    on it any more (its set-up unit fails with a line that names the
+    ClickHouse store, and the server is not started). The way back is the
+    command `revert-store`, for which the option gives two more units
+    (`…-haystack-revert-store.service`, and
+    `…-haystack-revert-store-target-unreachable.service` for a ClickHouse
+    server that is gone): stop the server, start the unit, then deploy
+    `storage = "postgresql"`. PostgreSQL starts again as it was when it was
+    migrated; what was written on ClickHouse since is not carried back. The
+    server's guide has the procedure and what each step's failure leaves
     (`haystack/server/README.md`, "Through the Nix modules").
   - `maxHeapMb` bounds the native server's heap (`-Xmx<n>m`); without it the
     executable takes up to 80 % of the memory it sees. On ClickHouse the heap
