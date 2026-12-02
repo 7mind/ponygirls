@@ -151,13 +151,22 @@ status, output = host.execute('systemctl start ' + MIGRATION + ' 2>&1')
 asked = [line for line in host.succeed('journalctl -b --no-pager -o cat _SYSTEMD_UNIT=' + MIGRATION).splitlines() if 'refused' in line]
 assert status != 0 and asked == ["migrate-store refused: haystack.service is active, and the migration runs only while the server's unit is stopped (inactive or failed)"], (status, output, asked)
 assert lines() == [] and ended()['ActiveState'] == 'failed' and snapshot([HAYSTACK])[HAYSTACK]['MainPID'] == server['MainPID'] and in_clickhouse('EXISTS TABLE control') == '0'
+# The mark is brought back as systemd makes it: the server is restarted.
+host.succeed('systemctl restart ' + HAYSTACK)
+serving(POSTGRESQL + CLICKHOUSE + [SETUP, HAYSTACK])
 milestone('the-migration-is-refused-while-the-server-runs')
 
 # (b) The server is stopped and the migration's unit started. While it runs, a start of the server is refused. The run
 # is stopped in the middle (every statement to a store is slowed for it): the command is told, ends before its next
 # unit with exit status 1, and the unit is failed, its lines in the journal.
+# The stop is made over the mark as systemd keeps it for a dynamic user: a link to a directory under /run/private. It
+# takes the directory away and leaves the link, which leads nowhere: the migration's assertion finds nothing there,
+# and the server's later start makes the directory under the same link again.
+assert host.succeed('readlink /run/haystack-serving').strip() == 'private/haystack-serving' and host.execute('test -d /run/private/haystack-serving')[0] == 0
 host.succeed('systemctl stop ' + HAYSTACK)
-assert host.execute('test -e /run/haystack-serving')[0] != 0
+left = {name: host.execute(test)[0] == 0 for name, test in (('directory', 'test -e /run/private/haystack-serving'), ('link', 'test -L /run/haystack-serving'), ('resolves', 'test -e /run/haystack-serving'))}
+observed('what-a-stop-leaves-of-the-servers-mark', **left)
+assert left == {'directory': False, 'link': True, 'resolves': False}, left
 host.succeed('tc qdisc add dev lo root netem delay ' + DELAY)
 host.succeed('systemctl start --no-block ' + MIGRATION)
 until(lambda: show(MIGRATION, 'ActiveState') == 'activating', 'the migration did not start')
@@ -219,6 +228,7 @@ host.succeed('systemctl start ' + HAYSTACK)
 serving(CLICKHOUSE + [SETUP, HAYSTACK])
 observed('the-start-of-the-server-on-clickhouse', seconds=round(time.monotonic() - started))
 assert ' -Xmx256m migrate-store ' in show(MIGRATION, 'ExecStart')
+assert host.succeed('readlink /run/haystack-serving').strip() == 'private/haystack-serving' and host.execute('test -d /run/private/haystack-serving')[0] == 0
 rendered = configuration()
 assert rendered['storage'] == 'clickhouse' and 'database' in rendered, sorted(rendered)
 assert loaded(HAYSTACK) == ['clickhouse-password', 'haystack-hash-e2e-vm', 'haystack-password-alice'] == loaded(SETUP), loaded(HAYSTACK)

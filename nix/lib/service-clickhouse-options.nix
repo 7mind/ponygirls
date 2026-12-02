@@ -161,11 +161,13 @@ rec {
         stores' passwords: everything primary of the PostgreSQL store (`database`) is carried into the ClickHouse
         database (`clickhouse`), which must hold nothing. Both options must be given; `storage` may select either.
         Only an operator starts the unit: no target wants it, an activation neither starts nor restarts it, and the
-        option changes neither `storage` nor the store ${server} serves on. A start of ${unit} is refused while
-        ${server} runs, is being started or waits for an automatic restart, and ${server} is not started while ${unit}
-        runs, by hand, by an activation or by an automatic restart (each unit has a runtime directory that the other
-        tests, the server's kept over its restarts; ${unit} also asks the service manager for the server's state
-        before its command). The unit ends with the command's exit status and its lines are in the journal; started again after
+        option changes neither `storage` nor the store ${server} serves on. The two never run at once. A start of
+        ${unit} is refused while ${server} runs or waits for an automatic restart, and ${server} is not started
+        while ${unit} runs: a start by hand or by an activation is refused, an automatic restart is skipped. Of two
+        starts asked for together one is refused or skipped, whichever the service manager takes up second; a
+        server whose start was skipped stays down until it is started. (Each unit has a runtime directory that the
+        other tests, the server's kept over its restarts; ${unit} also asks the service manager for the server's
+        state before its command.) The unit ends with the command's exit status and its lines are in the journal; started again after
         a failure it goes on where the run stopped, and on a completed target it ends `target-complete`.
 
         The procedure is the operator's: (a) deploy this option with both sections, `storage` still "postgresql";
