@@ -5,12 +5,19 @@
 -- A later release moves the browser sessions (`ch_sessions`) and then the tokens (`ch_tokens`) into the tables of the
 -- shared account library, and from the first of them on a start applies that library's rule to the declared users.
 -- This script counts beforehand what those releases will find. Nothing is changed: one read-only transaction of one
--- snapshot, with a statement timeout and a lock timeout. Run it before each of the two upgrades, and compare the
--- counts of users with the configuration.
+-- snapshot, with a statement timeout and a lock timeout. What each run is for:
+--   before the release that moves the sessions: every count. That release needs `users.id_empty`, `users.id_over_128`,
+--     `users.login_empty` and `users.outside_library_rule` compared with the configuration (it refuses a start for a
+--     declared user among them), and `sessions.not_carried` says how many sessions end with it.
+--   after it, before the release that moves the tokens: `ch_sessions` is then the view which that move leaves under the
+--     name, and the one line `sessions.moved|1` stands for the seven session counts; everything else is counted as
+--     before. That release needs `tokens.not_carriable` to be 0, and its refusal of a start names `mode=list` of this run.
+--   after both moves nothing is left to count: `ch_tokens` is no table then, and the run is refused.
 -- The default run prints counts only: no id, login, owner, name, hash or digest. It prints `CSC.<key>|<count>` lines
 -- and, as the last line, `CSC.result|complete` (exit 0). It refuses (exit 3, nothing counted) a database in which its
--- tables or their columns do not resolve (`CSC.result|refused-missing-objects`; a database whose sessions or tokens have
--- moved is one), and a `mode` that is neither `count` (the default) nor `list` (`CSC.result|refused-unknown-mode`).
+-- tables or their columns do not resolve (`CSC.result|refused-missing-objects`: `ch_sessions` is neither the table nor
+-- the view that the session move leaves, or another table is none, as `ch_tokens` after the token move), and a `mode`
+-- that is neither `count` (the default) nor `list` (`CSC.result|refused-unknown-mode`).
 --   -v mode=list: beside the same counts, one line `CSC.list.token|<id>` for each token row that cannot be carried:
 --     exactly the rows that `tokens.not_carriable` counts, in the order of their ids, after the counts. The id is the
 --     row's `ch_tokens.id`, a `uuid` column (a table whose `id` is of another type is refused), in its canonical text;
@@ -23,6 +30,10 @@
 --   sessions.not_carried: the sessions the move does not carry, each counted once: those of the next three lines.
 --   sessions.past_their_end, sessions.of_disabled_owners: a start deletes these today.
 --   sessions.hash_not_sha256: a hash that is not 64 lower-case hexadecimal digits; no cookie can match such a row.
+--   sessions.moved: printed, as `sessions.moved|1`, in place of the seven lines above when the sessions have moved.
+--     The seven count the rows of `ch_sessions` and what a move would do with them; after the move there is no such
+--     row and nothing to carry, and the sessions that the shared tables hold are other rows under other rules, which
+--     `shared.sessions` counts. So the seven are left out, not printed as 0, which would read as "no session".
 -- Tokens (the move carries every row, or refuses the start while one cannot be carried):
 --   tokens.total, tokens.issued_active, tokens.issued_revoked, tokens.configured: all, and by kind; a configured token
 --     is counted as configured whatever its row says of revocation.
@@ -56,7 +67,8 @@
 --   shared.tables_present: how many of its three tables exist (0 on a database that only earlier releases started).
 --   shared.users, shared.sessions, shared.tokens: their rows, printed when all three exist; 0 before the moves.
 -- Tested by chronicle/server/src/test/scala/chronicle/SharedCredentialsCheckTest.scala: a started database without
--- credentials, one with planted rows of every kind counted, in both modes, and databases whose tables do not resolve.
+-- credentials, one with planted rows of every kind counted, in both modes, one whose sessions have moved, and
+-- databases whose tables do not resolve.
 \set ON_ERROR_STOP on
 \pset pager off
 \pset format unaligned
@@ -74,6 +86,9 @@ DO $$ BEGIN RAISE EXCEPTION 'shared credentials check refused: mode is count (th
 -- Resolve every table in the service's schema whatever the session's search_path (the operator runs this as postgres),
 -- and refuse instead of counting when an expected table, or a column of it with its type, does not resolve there.
 SET search_path = pg_catalog, public;
+-- The sessions have moved when `ch_sessions` is the view that the move leaves under the name: its column is `moved`.
+SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'moved' AND a.attnum > 0 AND NOT a.attisdropped
+  WHERE c.oid = to_regclass(format('%I.%I', 'public', 'ch_sessions')) AND c.relkind = 'v' AND format_type(a.atttypid, NULL) = 'text') AS csc_sessions_moved \gset
 WITH expected(tbl, col, typ) AS (VALUES
   ('ch_sessions', 'hash', 'text'), ('ch_sessions', 'owner', 'text'), ('ch_sessions', 'expires', 'timestamp with time zone'),
   ('ch_tokens', 'id', 'uuid'), ('ch_tokens', 'owner', 'text'), ('ch_tokens', 'hash', 'text'), ('ch_tokens', 'info', 'jsonb'),
@@ -86,13 +101,14 @@ WITH expected(tbl, col, typ) AS (VALUES
   FROM expected e
   LEFT JOIN pg_class c ON c.oid = to_regclass(format('%I.%I', 'public', e.tbl)) AND c.relkind IN ('r', 'p')
   LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = e.col AND a.attnum > 0 AND NOT a.attisdropped
+  WHERE NOT (:'csc_sessions_moved'::boolean AND e.tbl = 'ch_sessions')
 )
 SELECT coalesce(string_agg(DISTINCT missing, ',' ORDER BY missing), '') AS csc_missing, count(missing) > 0 AS csc_has_missing FROM resolved \gset
 \if :csc_has_missing
 \echo CSC.missing|:csc_missing
 \echo CSC.result|refused-missing-objects
 SELECT set_config('csc.missing', :'csc_missing', false) \gset csc_ignored_
-DO $$ BEGIN RAISE EXCEPTION 'shared credentials check refused: expected tables or columns do not resolve (%), so nothing is counted: wrong database, schema or role, or a database whose credentials have moved', current_setting('csc.missing'); END $$;
+DO $$ BEGIN RAISE EXCEPTION 'shared credentials check refused: expected tables or columns do not resolve (%), so nothing is counted: wrong database, schema or role, or a database whose tokens have moved', current_setting('csc.missing'); END $$;
 \endif
 SET default_transaction_read_only = on;
 SET statement_timeout = '30s';
@@ -102,7 +118,9 @@ SELECT 'CSC.database', current_database();
 -- A control character is what the shared library's rule calls one: U+0001 to U+001F and U+007F to U+009F (a text of
 -- PostgreSQL holds no U+0000), written as a range of code points, which no locale changes. The length the rule
 -- measures is in UTF-16 code units: the characters, and one more for each character beyond U+FFFF.
--- Sessions. `carried` is the condition of the move's copy, with one reading of the clock.
+-- Sessions, unless they have moved. `carried` is the condition of the move's copy, with one reading of the clock.
+\if :csc_sessions_moved
+\else
 WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS at)
 SELECT count(*) AS s_total, count(DISTINCT s.owner) AS s_owners,
   count(*) FILTER (WHERE s.expires IS NOT NULL) AS s_end,
@@ -111,6 +129,7 @@ SELECT count(*) AS s_total, count(DISTINCT s.owner) AS s_owners,
   count(*) FILTER (WHERE u.enabled IS NOT TRUE) AS s_disabled,
   count(*) FILTER (WHERE s.hash !~ '^[0-9a-f]{64}$') AS s_hash
 FROM clock, ch_sessions s LEFT JOIN ch_users u ON u.id = s.owner \gset csc_
+\endif
 -- Tokens. One statement judges every row once (`judged`): the count of the rows that cannot be carried and the list
 -- of their ids are of the same rows. Nested CASE: SQL does not fix the order in which AND evaluates, CASE does (no
 -- element is taken from what is not an array, no time is read from what has not its form).
@@ -177,6 +196,9 @@ SELECT (SELECT count(*) FROM public.ponygirls_account_users) AS shared_users, (S
   (SELECT count(*) FROM public.ponygirls_account_tokens) AS shared_tokens \gset csc_
 \endif
 COMMIT;
+\if :csc_sessions_moved
+\echo CSC.sessions.moved|1
+\else
 \echo CSC.sessions.total|:csc_s_total
 \echo CSC.sessions.owners|:csc_s_owners
 \echo CSC.sessions.with_an_end|:csc_s_end
@@ -184,6 +206,7 @@ COMMIT;
 \echo CSC.sessions.past_their_end|:csc_s_past
 \echo CSC.sessions.of_disabled_owners|:csc_s_disabled
 \echo CSC.sessions.hash_not_sha256|:csc_s_hash
+\endif
 \echo CSC.tokens.total|:csc_t_total
 \echo CSC.tokens.issued_active|:csc_t_active
 \echo CSC.tokens.issued_revoked|:csc_t_revoked
