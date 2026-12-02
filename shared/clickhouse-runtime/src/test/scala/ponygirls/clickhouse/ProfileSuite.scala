@@ -88,6 +88,46 @@ final class ProfileSuite extends ServerSuite {
     }
   }
 
+  // The same reads where they find nothing, which is where the design's experiment 21 found the two settings of an
+  // aggregate over nothing, and where the scan of these reads was extended (slice X2b): keys that are not there and
+  // ranges that match nothing, alone and in one call; rows found that measure more than a call may be answered, whose
+  // answer is the weight and no row; a declared table of several prefixes over no row, and one that the unit's own
+  // deletes leave without a row, with aggregates over each.
+  private val Absent = Vector("item" -> "none", "none" -> "x", "item" -> "b/")
+  private val Empty = Vector(KeyRange("item", "none/", None, 10, reverse = false), all("none"), KeyRange("item", "", Some("b"), 10, reverse = false), KeyRange("item", "", Some("a"), 10, reverse = true))
+  private val OverNoRow = SnapshotTable.under("items", "item", List("none/", "void/"))
+  private val Emptied = SnapshotTable.under("items", "item", List("a", "none/"))
+  private def listed(unit: ReadView, table: SnapshotTable): Vector[String] = unit.select(SnapshotQuery("SELECT key FROM items ORDER BY key", List(table), Nil))(_.text("key"))
+  private def summed(unit: ReadView, table: SnapshotTable): Vector[(Long, Long, String, Vector[String])] =
+    unit.select(SnapshotQuery("SELECT count() AS items, sum(n1) AS total, max(body) AS last, groupArray(key) AS keys FROM items", List(table), Nil))(found => (found.whole("items"), found.whole("total"), found.text("last"), found.texts("keys")))
+  private type Unfound = ((Found, Found, Found), (Vector[String], Vector[(Long, Long, String, Vector[String])]), (Long, Long, Found), (Found, Vector[String], Vector[(Long, Long, String, Vector[String])]))
+  /** `brief` is an engine over the same wire whose calls are answered 597 bytes of rows at the most: the two rows of
+    * the log measure 1 038. */
+  private def unfound(engine: ClickHouseEngine, brief: ClickHouseEngine): IO[Unfound] = for {
+    _ <- engine.write(unit => List("a", "b").foreach(key => unit.put(Row("item", key, key + "1", Columns.empty.copy(n1 = 7)))))
+    read <- engine.read(unit => (unit.getAll(Absent, Vector.empty), unit.getAll(Vector.empty, Empty), unit.getAll(Absent, Empty)) -> (listed(unit, OverNoRow), summed(unit, OverNoRow)))
+    large <- brief.read { unit =>
+      val refused = try { unit.getAll(Vector("item" -> "a", "item" -> "b"), Vector.empty); (0L, 0L) } catch { case large: AnswerTooLarge => (large.measured, large.most) }
+      (refused._1, refused._2, unit.getAll(Absent, Empty))
+    }
+    own <- engine.write { unit => unit.delete("item", "a"); (unit.getAll(Absent, Empty), listed(unit, Emptied), summed(unit, Emptied)) }
+  } yield (read._1, read._2, large, own)
+  private val NothingFound: Unfound = {
+    val (keys, ranges) = (Found(Absent.map(_ => None), Vector.empty), Found(Vector.empty, Empty.map(_ => Vector.empty)))
+    val both = Found(keys.rows, ranges.ranges)
+    val overNothing = Vector((0L, 0L, "", Vector.empty[String]))
+    ((keys, ranges, both), (Vector.empty, overNothing), (1038L, 597L, both), (both, Vector.empty, overNothing))
+  }
+
+  (ProfileSuite.Otherwise.map(List(_)) ++ ProfileSuite.Delivery).foreach { settings =>
+    val named = settings.map((setting, value) => s"$setting = $value").mkString(", ")
+    store.test(s"$named in a session of the server: several reads that find nothing, and a declared table of several prefixes over no row, are answered as without it") { db =>
+      val wire = session(db, settings*)
+      run((Engines.over(db, Engines.Units, wire, Pace.system), ClickHouseEngine.over(wire, Engines.config(db, Engines.Units).copy(maxAnswerBytes = 4096), Pace.system)).tupled
+        .use(unfound).map(seen => assertEquals(seen, NothingFound)))
+    }
+  }
+
   // What the settings scan of these reads found to change how their answer is spelled and not what it says (the scan of
   // the design's experiment 21, run against them in the follow-up of slice X2): the order in which the rows of the keys
   // come back, whether a slash has its backslash, whether a 64-bit number has quotes. The engine sends none of these
