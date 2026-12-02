@@ -1372,10 +1372,39 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   /** The gate with production's bound for callers without a session and this one for callers with one. */
   private def signedInBound(concurrency: Int, queueLength: Int): Resource[IO, CredentialGate] =
     CredentialGate.resource(CredentialGate.Concurrency, CredentialGate.QueueLength, concurrency, queueLength)
-  /** Completes once the gate of signed-in callers has `occupancy` derivations running or waiting, `waiting` of them in
-    * its queue. A state of the gate, not a time: nothing here sleeps. */
-  private def gateAt(w: World, occupancy: Int, waiting: Int): IO[Unit] =
-    (w.runtime.gate.signedInOccupancy, w.runtime.gate.signedInWaiting).tupled.flatMap(found => if (found == (occupancy, waiting)) IO.unit else IO.cede *> gateAt(w, occupancy, waiting))
+  private type Sent = cats.effect.FiberIO[(Response[IO], Json)]
+  /** Where a request that was sent into the gate of signed-in callers has come to rest. */
+  private enum Rest { case Answered(status: Int, code: Option[String]); case Deriving; case Turn; case Place }
+  /** Completes when `request`, a request of `account`, has come to rest: it was answered; its derivation is being made
+    * (`hold`, where the case holds it); it waits for its account's turn; or it waits for a place of the bound, beyond
+    * the `places` requests that waited for one before it. Whichever comes: a state of the gate or the request's own
+    * end, never a time. A case says where it expects the request, so a gate that puts it elsewhere fails the case
+    * with that place instead of keeping the case waiting for a state that never comes. */
+  private def rest(w: World, account: String, request: Sent, places: Int = 0, hold: Option[Paced#Hold] = None): IO[Rest] = {
+    val gate = w.runtime.gate
+    def waits: IO[Rest] = (gate.signedInShare(account), gate.signedInWaiting).tupled.flatMap {
+      case _ if hold.exists(_.derived.getCount == 0L) => IO.pure(Rest.Deriving)
+      case ((_, turns), _) if turns > 0 => IO.pure(Rest.Turn)
+      case (_, waiting) if waiting > places => IO.pure(Rest.Place)
+      case _ => IO.cede *> waits
+    }
+    IO.race(request.joinWithNever, waits).map(_.fold(reply => Rest.Answered(reply._1.status.code, code(reply._2)), identity))
+  }
+  private def rests(w: World, account: String, request: Sent, expected: Rest, places: Int = 0, hold: Option[Paced#Hold] = None): IO[Unit] =
+    rest(w, account, request, places, hold).flatMap(found => IO.raiseUnless(found == expected)(new AssertionError(
+      s"the request of $account was expected to come to rest in the gate of signed-in callers as $expected: it came to rest as $found")))
+  /** The request's derivation, which `hold` holds, is being made: it waited for nothing. */
+  private def derivesAtOnce(w: World, account: String, request: Sent, hold: Paced#Hold): IO[Unit] = rests(w, account, request, Rest.Deriving, hold = Some(hold))
+  /** The request waits for a place of the bound, which then counts `occupancy` requests, `waiting` of them for a place. */
+  private def gateAt(w: World, occupancy: Int, waiting: Int, account: String, request: Sent, hold: Option[Paced#Hold] = None): IO[Unit] =
+    rests(w, account, request, Rest.Place, places = waiting - 1, hold) *> (w.runtime.gate.signedInOccupancy, w.runtime.gate.signedInWaiting).tupled.flatMap(found =>
+      IO.raiseUnless(found == (occupancy, waiting))(new AssertionError(s"with the request of $account waiting for a place, the bound of signed-in callers " +
+        s"counted $found (requests, of them waiting for a place), expected ${(occupancy, waiting)}")))
+  /** The request waits for its account's turn, the account then having `requests` requests in the gate, `waiting` of them for the turn. */
+  private def shareAt(w: World, account: String, requests: Int, waiting: Int, request: Sent, hold: Option[Paced#Hold] = None): IO[Unit] =
+    rests(w, account, request, Rest.Turn, hold = hold) *> w.runtime.gate.signedInShare(account).flatMap(found =>
+      IO.raiseUnless(found == (requests, waiting))(new AssertionError(s"with a request of $account waiting for its account's turn, the account's share " +
+        s"was $found (requests, of them waiting for the turn), expected ${(requests, waiting)}")))
   private def signedUp(w: World, user: String): Vector[(String, String)] =
     json :+ session(cookieOf(signUp(w, user, requireTotp = false)).getOrElse(fail("session cookie expected"))) :+ actor(user)
 
@@ -1403,7 +1432,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       def counts: IO[(Int, Int, Long)] = IO((paced.checked.size + paced.hashed.size, w.store.transactions.get, w.rowWrites()))
       val (third, cost, refused, costOfOthers, held) = (for {
         running <- Vector(carol -> proofs(0), dave -> proofs(1)).traverse((owner, proof) => changing(w, owner, proof).start)
-        _ <- IO.interruptible(holds.take(2).foreach(_.derived.await()))
+        _ <- derivesAtOnce(w, "carol", running(0), holds(0)) *> derivesAtOnce(w, "dave", running(1), holds(1))
         before <- counts
         racing <- changing(w, erin, proofs(2)).start
         // Exactly one of the two happens: the third change is answered, or its proof is derived beside the two that are held.
@@ -1439,11 +1468,11 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       val holds = proofs.take(3).map(paced.hold(_, 1))
       val (waited, beyond, next, replies) = (for {
         first <- changing(w, owners(0), proofs(0)).start
-        _ <- IO.interruptible(holds(0).derived.await())
+        _ <- derivesAtOnce(w, "carol", first, holds(0))
         second <- changing(w, owners(1), proofs(1)).start
-        _ <- gateAt(w, occupancy = 2, waiting = 1)
+        _ <- gateAt(w, occupancy = 2, waiting = 1, "dave", second, Some(holds(1)))
         third <- changing(w, owners(2), proofs(2)).start
-        _ <- gateAt(w, occupancy = 3, waiting = 2)
+        _ <- gateAt(w, occupancy = 3, waiting = 2, "erin", third, Some(holds(2)))
         // One derives and two wait: the derivations being made, and the units of work open, at this moment.
         waited <- IO((paced.inside.get, w.store.open.get))
         beyond <- changing(w, owners(3), proofs(3))
@@ -1512,9 +1541,9 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       val hold = paced.hold(proofs(1), 1)
       val cancelled = (for {
         deriving <- changing(w, carol, proofs(1)).start
-        _ <- IO.interruptible(hold.derived.await())
+        _ <- derivesAtOnce(w, "carol", deriving, hold)
         waiting <- changing(w, dave, proofs(2)).start
-        _ <- gateAt(w, occupancy = 2, waiting = 1)
+        _ <- gateAt(w, occupancy = 2, waiting = 1, "dave", waiting)
         _ <- waiting.cancel
         afterWaiting <- taken
         cancelling <- deriving.cancel.start
@@ -1559,8 +1588,9 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       def settled: IO[Unit] = w.runtime.gate.signedInOccupancy.flatMap(inGate => if (inGate + answered.get == flood) IO.unit else IO.cede *> settled)
       val (other, replies) = (for {
         first <- sent(proofs(0)).start
-        _ <- IO.interruptible(held.derived.await())
+        _ <- derivesAtOnce(w, "carol", first, held)
         rest <- Vector.fill(flood - 1)(sent(proofs(1)).start).sequence
+        // The wait counts the answers itself: a request that is answered instead of entering the gate ends it too.
         _ <- settled
         other <- changing(w, dave, proofs(2))
         _ <- IO(paced.releaseAll())
@@ -1574,9 +1604,6 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       assertEquals(paced.peak.get, 2, "the most derivations made at once: carol's one and dave's")
     }
   }
-  /** Completes once `account` has `requests` requests in the gate of signed-in callers, `waiting` of them for its turn. */
-  private def shareAt(w: World, account: String, requests: Int, waiting: Int): IO[Unit] =
-    w.runtime.gate.signedInShare(account).flatMap(found => if (found == (requests, waiting)) IO.unit else IO.cede *> shareAt(w, account, requests, waiting))
   test("one account's second derivation waits for its first, although the gate of signed-in callers has a place free, and its third request is " +
       "answered 503 at once and takes no place; a password change, which derives twice, takes and gives back its share for each") {
     val paced = new Paced
@@ -1588,9 +1615,9 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       val gate = w.runtime.gate
       val (waited, third, cost, replies) = (for {
         first <- changing(w, carol, proofs(0)).start
-        _ <- IO.interruptible(holds(0).derived.await())
+        _ <- derivesAtOnce(w, "carol", first, holds(0))
         second <- changing(w, carol, proofs(1)).start
-        _ <- shareAt(w, "carol", requests = 2, waiting = 1)
+        _ <- shareAt(w, "carol", requests = 2, waiting = 1, second, Some(holds(1)))
         // The second is counted among the bound's and waits for no place of it: for its account's turn.
         waited <- (IO(paced.inside.get), gate.signedInOccupancy, gate.signedInWaiting).tupled
         before <- IO((paced.checked.size, w.store.transactions.get))
@@ -1613,6 +1640,37 @@ abstract class AccountPlaneContract extends munit.FunSuite {
         "a change with the right password, its derivations, and the accounts with an entry after it")
     }
   }
+  test("two sessions of one account are one share of the gate of signed-in callers: with a proof held through the first, a change through the " +
+      "second waits for the account's turn while a place of the bound is free, and a third through either session is answered 503 at no derivation") {
+    val paced = new Paced
+    world(paced = Some(paced), service = FastPasswordHasher) { w =>
+      w.snapshot.set(selfService)
+      val first = signedUp(w, "carol")
+      // Carol signs in a second time without presenting her cookie: another session, another credential, the same account.
+      val second = json :+ session(cookieOf(signingIn(w, "192.0.2.77", "carol", ImperativePassword)._1).getOrElse(fail("session cookie expected"))) :+ actor("carol")
+      val proofs = wrongProofs(4)
+      val holds = proofs.take(2).map(paced.hold(_, 1))
+      val gate = w.runtime.gate
+      val (counted, thirds, derived, replies) = (for {
+        held <- changing(w, first, proofs(0)).start
+        _ <- derivesAtOnce(w, "carol", held, holds(0))
+        waiting <- changing(w, second, proofs(1)).start
+        _ <- shareAt(w, "carol", requests = 2, waiting = 1, waiting, Some(holds(1)))
+        // One derivation is being made, the bound counts both requests, and none waits for a place: one is free.
+        counted <- (IO(paced.inside.get), gate.signedInOccupancy, gate.signedInWaiting).tupled
+        before <- IO(paced.checked.size)
+        thirds <- Vector(first -> proofs(2), second -> proofs(3)).traverse((owner, proof) => changing(w, owner, proof))
+        derived <- IO(paced.checked.size - before)
+        _ <- IO(paced.releaseAll())
+        replies <- Vector(held, waiting).traverse(_.joinWithNever)
+      } yield (counted, thirds, derived, replies)).unsafeRunSync()
+      assertEquals(counted, (1, 2, 0), "while the change through the second session waited: the derivations being made, the requests the bound counted, " +
+        "and those waiting for a place")
+      assertEquals((thirds.map(turnedAway), derived), (Vector(TurnedAway, TurnedAway), 0), "a third change through each session, and the derivations they made")
+      assertEquals((replies.map(refusal), paced.peak.get, gate.signedInAccounts.unsafeRunSync()), (Vector.fill(2)(ProofRejected), 1, 0),
+        "the two changes that were admitted, the most derivations made at once, and the accounts with an entry afterwards")
+    }
+  }
   test("with one account holding its place and its waiter, the other accounts fill the bound of signed-in callers as before and are served in the " +
       "order they came; the account's second derivation is made when its first has ended and its turn in that order has come") {
     val paced = new Paced
@@ -1626,13 +1684,13 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       val checked = paced.checked.size
       val (beyond, replies) = (for {
         first <- changing(w, owners(0), proofs(0)).start
-        _ <- IO.interruptible(hold.derived.await())
+        _ <- derivesAtOnce(w, "carol", first, hold)
         second <- changing(w, owners(0), proofs(1)).start
-        _ <- shareAt(w, "carol", requests = 2, waiting = 1)
+        _ <- shareAt(w, "carol", requests = 2, waiting = 1, second)
         dave <- changing(w, owners(1), proofs(2)).start
-        _ <- gateAt(w, occupancy = 3, waiting = 1)
+        _ <- gateAt(w, occupancy = 3, waiting = 1, "dave", dave)
         erin <- changing(w, owners(2), proofs(3)).start
-        _ <- gateAt(w, occupancy = 4, waiting = 2)
+        _ <- gateAt(w, occupancy = 4, waiting = 2, "erin", erin)
         beyond <- changing(w, owners(3), proofs(4))
         _ <- IO(paced.releaseAll())
         replies <- Vector(first, second, dave, erin).traverse(_.joinWithNever)
@@ -1655,16 +1713,18 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       val hold = paced.hold(Password, 1)
       val (target, share, third, replies) = (for {
         reset <- post("/admin/users/dave/reset", "currentPassword" -> text(Password)).start
-        _ <- IO.interruptible(hold.derived.await())
-        target <- changing(w, dave, wrongProofs(1).head)
+        _ <- derivesAtOnce(w, "alice", reset, hold)
+        own <- changing(w, dave, wrongProofs(1).head).start
+        target <- rest(w, "dave", own)
         flag <- post("/admin/users/erin/admin", "admin" -> Json.True, "currentPassword" -> text(Password)).start
-        _ <- shareAt(w, "alice", requests = 2, waiting = 1)
+        _ <- shareAt(w, "alice", requests = 2, waiting = 1, flag)
         share <- w.runtime.gate.signedInShare("dave")
         third <- post("/admin/indexing", "userId" -> text("frank"), "override" -> text("disabled"), "currentPassword" -> text(Password))
         _ <- IO(paced.releaseAll())
         replies <- Vector(reset, flag).traverse(_.joinWithNever)
+        _ <- own.joinWithNever
       } yield (target, share, third, replies)).unsafeRunSync()
-      assertEquals((refusal(target), share), (ProofRejected, (0, 0)), "dave's own change while the administrator's proof for his reset was being made, and dave's share then")
+      assertEquals((target, share), (Rest.Answered(Status.Forbidden.code, Some("proof-rejected")), (0, 0)), "dave's own change while the administrator's proof for his reset was being made, and dave's share then")
       assertEquals((turnedAway(third), replies.map(_._1.status)), (TurnedAway, Vector(Status.Ok, Status.Ok)), "the administrator's third operation, and her first two")
     }
   }
