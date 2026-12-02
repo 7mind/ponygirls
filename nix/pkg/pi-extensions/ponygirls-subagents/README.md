@@ -370,6 +370,16 @@ pane restores the default. Tools and retained history are unchanged.
   conversation as its native pi session records it (tasks, thinking, tool
   calls with their results, delivered notes and replies), streamed live
   while it runs. `↑↓`, `PgUp`/`PgDn`, and the mouse wheel scroll.
+- `v` opens **Tools** for the selected agent. Each row says Enabled or
+  Disabled for that agent, with a reason where applicable. The list includes
+  built-in child tools, tools registered in the governing session (including
+  inactive ones), and the agent's retained external grants. `↑↓`,
+  `PgUp`/`PgDn`, and the mouse wheel scroll; `esc` returns to the list.
+  A resident worker is shown with its initialized tool list and current
+  delegation restrictions. Without an initialized worker the list shows
+  configured access instead; a closed agent has no enabled tools. This is
+  read-only: it does not change policy or guarantee that a particular tool
+  call will succeed.
 - The transcript's **chat line** messages that agent: it answers the
   agent's open question, steers a running task, or otherwise starts a new
   task run. Messages are recorded as from the governing session.

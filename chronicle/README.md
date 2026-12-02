@@ -168,13 +168,14 @@ The common login/settings boundary is `/api/account/v1` ([contract](CONTRACT.md#
 
 `chronicle.storage.clickhouse` (main sources of the server) is the beginning of Chronicle's storage on one ClickHouse
 server, on the shared engine (`shared/clickhouse-runtime`; owner decisions Q252, Q261). Its design is
-`docs/drafts/20261201-1717-chronicle-clickhouse-design.md`; this is that design's slice A0, the skeleton. **No
-configuration selects it and `Main` does not name it**: PostgreSQL is the only store a deployment can run on until
-the design's slice A7. Its code names no PostgreSQL class, `java.sql` type or SQL of PostgreSQL.
+`docs/drafts/20261201-1717-chronicle-clickhouse-design.md`; this is that design's slices A0, the skeleton, and A1,
+ingest and the reads of a session. **No configuration selects it and `Main` does not name it**: PostgreSQL is the
+only store a deployment can run on until the design's slice A7. Its code names no PostgreSQL class, `java.sql` type
+or SQL of PostgreSQL.
 
 ```scala
 ClickHouseEngine.resource(EngineConfig.production(Endpoint(uri, database, user, passwordFile)))   // one for a process and a database
-new ClickHouseStorage(engine, runtime): ArchiveLifecycle & AccessEpochs                         // the ports it has so far
+new ClickHouseStorage(engine, config, catalog, runtime, limits)   // ArchiveLifecycle & AccessEpochs & SessionArchive & SessionReads, as far as built
 ```
 
 **What exists.**
@@ -186,11 +187,17 @@ new ClickHouseStorage(engine, runtime): ArchiveLifecycle & AccessEpochs         
   component holds one: a text with `%` as `%25` and `/` as `%2F` (the empty text as `%`), a UUID in its canonical
   form, a number zero-padded (10 digits for an `Int`, 19 for a `Long`) so that keys order as the numbers do. So a key
   has one reading, and `kind.prefix(components…)` selects exactly the rows of those leading components, whatever a
-  user's id or a tag holds. `ChronicleKinds.LayoutVersion` is 1.
+  user's id or a tag holds. A caller's text in a key (a user's id, a login, a profile's name) is at most
+  `Keys.MaxText`, 14 000 characters as written, which leaves the rest of its key within the 14 563 characters that
+  the engine takes whatever they are: a start refuses a user or a profile beyond it (`config`), and a port asked
+  for a longer id answers as for an id that names nothing. The other values of a request are in no key: a source's
+  id, a request id and a job's id are UUIDs; a message's id (256 characters at the most) and a raw file's path (not
+  bounded) are staged values and a field of a body. `ChronicleKinds.LayoutVersion` is 2.
 - `ChronicleTables`: the staged tables of the design's 2.3 (`ch_messages`, `ch_raw`, `ch_records`, `ch_fragments`,
   `ch_passages`, `ch_spans`, `ch_context`, `ch_pieces`, `ch_values`, and `ch_vectors_<d>` for each dimension of a
-  declared embedding space). A start creates them; nothing stages a row yet.
-- The rows this slice writes, with their codecs (`ChronicleRows`):
+  declared embedding space). A start creates them; an ingest stages rows of the first four; each table's Scaladoc
+  says which column of which kind names its stages.
+- The rows these slices write, with their codecs (`ChronicleRows`):
 
   | Kind | Key | Body | Typed columns |
   |---|---|---|---|
@@ -201,10 +208,19 @@ new ClickHouseStorage(engine, runtime): ArchiveLifecycle & AccessEpochs         
   | `ch.target` | `<owner>` | profile, epoch | `s1` profile, `n1` epoch |
   | `ch.profile` | `<name>` | embedding space, policy, descriptor | |
   | `ch.space` | `<name>` | the descriptor as it was registered | |
+  | `ch.source` | `<owner>/<digest of the source key>` | the key of the source's row | |
+  | `ch.src` | `<source>` | owner, source key's digest, head revision, the head's epoch, published generation, tombstone | `s1` owner, `n1` head |
+  | `ch.rev` | `<source>/<revision>` | binding, epoch and how many of its segments the revision holds, counts, raw files (path, digest, bytes), message chain, raw digest state, latest message time, the envelope (the request without messages and files) | `s1` epoch, `n1` messages, `n2` what its description costs a read |
+  | `ch.seg` | `<source>/<epoch>/<n>` | the byte range of each raw file, first record, records, fragments | `n1` first position, `n2` messages, `a1` the stages of its messages, raw rows, records and fragments |
+  | `ch.srcby` | `<owner>/<source>` | head revision, its messages, its latest time | `s1` the stage of the fragments of the head's metadata values, `n1` head |
+  | `ch.receipt` | `<source>/<request id>` | the digest of the request's payload, the receipt | |
+  | `ch.job`, `ch.jobby`, `ch.jobsrc` | `<job>`; `<owner>/<job>`; `<source>/<job>` | the job: source, owner, revision, profile, state, fence, run, attempts, end of lease or hold, error, stage, window counts, indexing and target epoch, since when it waits and its class | `ch.job`: `s1` owner, `s2` source, `t1` end of lease or hold; the other two `n1` state; `ch.jobby` `n2` what its row costs a status page |
+  | `ch.jobkey` | `<source>/<revision>/<profile>` | the key of the job's row | |
+  | `ch.jobq` | `<job>`, while the job is Queued or Running | none | `s1` owner, `s2` profile, `n1` state, `n2` revision, `t1` due, `a1` class and since when it waits (A2 settles them with the claim's statement) |
 
   A stored row that cannot be read is a `StorageFailure` of the class `Fault` (state `stored-row`), never a default.
 - `ClickHouseStorage`, the one object over one engine that is to implement every storage port, as the in-memory
-  archive does. It has two:
+  archive does. So far:
   - **`AccessEpochs`.** `security()` and `indexing()` are each a unit that only reads, at one head; it waits for no
     unit that writes, of this process or another. A counter advances in the block of the change it counts: there is
     no trigger, the unit that changes a user puts the counter's next value beside the user's row. On tables that no
@@ -222,43 +238,144 @@ new ClickHouseStorage(engine, runtime): ArchiveLifecycle & AccessEpochs         
     the security epoch advances by one for each user whose login, credential or `enabled` differs in the end; a new
     user advances nothing. A start whose declaration the store already holds puts nothing, sends no block and
     advances nothing. A refused start sends no block. There is no later phase: no earlier release wrote this store.
+  - **`SessionArchive.ingest`** (`Ingest`, `Content`). Three steps. A unit that only reads decides the request
+    against the head that is there: a request that is refused or repeated stages nothing. The new revision's rows
+    are staged for that head, outside the writers' queue: its messages (each with the fold of its text, what its
+    row costs a read and the bytes of its stored value), its raw files in rows of whole lines of at most 1 MiB, the
+    keys of its raw records, and the lexical projection (the fragments of the messages' folds, and those of the
+    metadata values under a stage of their own, which a head whose metadata values are its predecessor's keeps).
+    Then one unit decides again at its own head and writes one block: the revision, the segment that names the
+    stages, the source with its new head (and the row of its source key with a first revision), the head's
+    description, the receipt, the new revision's job with its index rows, and every unfinished job of an older
+    revision ended superseded, but a Running one whose lease has not ended (`Jobs.switched`, `Jobs.successorOrder`).
+    Nothing is half there: a revision without its head, a staged row under a name, a job of a revision that is
+    not. A revision that extends its head (the PostgreSQL writer's rule: one raw file that ends with a line break,
+    under the head's path, the head's messages first, the head's raw as whole lines at the start) stages what it
+    adds, as a further *segment* of the head's *epoch*, and holds the head's segments with it; any other revision
+    begins an epoch and is staged whole, also one of several files or without a last line break, which PostgreSQL
+    stores as one snapshot row. Refused as the port states, in PostgreSQL's order, and then nothing is put:
+    `unauthorized` an owner that is no enabled user; under a request id the source holds a receipt for, that
+    receipt (the answer of every repeat, whatever the head has become), or `conflict` when it was given for another
+    payload; `unavailable` a target profile this deployment does not execute, while the owner's indexing is on;
+    `gone` a purged source; `conflict` a head that is not the expected revision; `too-large` a source at revision
+    2 147 483 647. A request the port admits is then held to the store's own bounds ("Bounds" below), with the class
+    `UnitTooLarge`. Neither epoch of `AccessEpochs` moves.
+  - **`SessionReads`**: `session`, `readSession`, `messages`, `pageChunks`, `locateMessage` and `statuses`
+    (`Reads`, `Content`), for the views this store has: a revision of a source without a generation. Each is one
+    unit that only reads: whether the reader may read the source, the view and every value are of one head, whatever
+    commits meanwhile. A reader reads a source while the reader is its owner and an enabled user and the source is
+    not purged; any other id is `not-found`, "session not found", and nothing is charged for it. The default view
+    is the head revision; a view that names a generation is `not-found`, "content view not found", since this
+    store has published none, and so has no chunks: `pageChunks` answers the empty page. An admitted read charges
+    before it fetches, by the costs stored at the ingest: a message page takes the costs and sizes of its
+    positions by one statement that fetches no value, is cut and charged by them, and fetches the values
+    afterwards (in statements of at most 24 MiB of values, a larger value alone and in windows); a description is
+    charged by the cost in the revision's typed column before its row is fetched; a status page takes its jobs'
+    costs first. Each statement of the storage's own in an admitted read (the costs, the values, a description's
+    cost, a status page) is ended by the server after 5 seconds, and the read then fails as `DeadlineExceeded`
+    (`ReadBudget`; `StorageLimits.admittedStatement`); the engine's own statements of the same read (a unit's
+    opening read, a key, several keys in one statement) have the engine's bound of a statement, 20 s, after which the
+    read fails `Unavailable`, and so has every statement of a read without a budget. A read that can return indexed
+    content ends with the port's last step: the indexing epoch is read
+    again in a second unit (its opening read alone where the head did not move), and the read is `unavailable`,
+    "indexing policy changed during read; retry the request", when it changed.
+  - **`ClaimedMessages`** (`StagedMessages`): what a claim reads of its revision's messages, each read a unit of its
+    own, with `StoredMessages`' batches and bounds; `stale-claim` once the revision's segments are gone. No claim
+    hands it out yet.
 
-**What an operation costs** (statements on the engine's wire, `ClickHouseStartTest`; a unit that only reads is its
-opening read and its reads, a unit that writes adds its block and the block's read-back when it put a row):
+  The members of the two ports that later slices build raise `NotBuilt` (`UnbuiltPorts`).
 
-| Operation | Units | Statements |
-|---|---|---|
-| `security()`, `indexing()` | 1, reading | 2: the opening read, the counter's key (3 where the counter is not there: the layout's key) |
-| `start`, empty store | 1, writing | 12 `CREATE TABLE IF NOT EXISTS` (the engine's two, nine staged tables, one of vectors for each dimension), then 4: the opening read, one statement for the layout, both counters, the profiles and spaces and the first page of users, logins and targets, the block, its read-back |
-| `start`, laid out, the declaration as the store holds it | 1, writing nothing | the 12, then 2: the opening read, the reads; no block |
-| `start`, laid out, a user changed | 1, writing | the 12, then 4 |
-| a user enabled or disabled (the building block of the account plane's projection; a test hook today) | 1, writing | 4: the opening read, the user and the counter in one statement, the block, its read-back; 2 when the user is as asked |
+**What an operation costs** (statements on the engine's wire, held by `ClickHouseStartTest`, `ClickHouseIngestTest`
+and `ClickHouseSessionReadsTest`; a unit that only reads is its opening read and its reads, a unit that writes adds
+its block and the block's read-back when it put a row). The times are of one run each on the suites' owned server,
+on a shared host whose 1-minute load was 33 to 37: they show the order and no more.
+
+| Operation | Units | Statements | Time |
+|---|---|---|---|
+| `security()`, `indexing()` | 1, reading | 2: the opening read, the counter's key (3 where the counter is not there: the layout's key) | |
+| `start`, empty store | 1, writing | 12 `CREATE TABLE IF NOT EXISTS` (the engine's two, nine staged tables, one of vectors for each dimension), then 4: the opening read, one statement for the layout, both counters, the profiles and spaces and the first page of users, logins and targets, the block, its read-back | |
+| `start`, laid out, the declaration as the store holds it | 1, writing nothing | the 12, then 2: the opening read, the reads; no block | |
+| `start`, laid out, a user changed | 1, writing | the 12, then 4 | |
+| a user enabled or disabled (the building block of the account plane's projection; a test hook today) | 1, writing | 4: the opening read, the user and the counter in one statement, the block, its read-back; 2 when the user is as asked | |
+| `ingest`, a source's first revision (one message) | 1 reading, 1 writing | 11: 2 (the opening read; the owner, its target and the source key in one statement); 5 staged `INSERT`s (messages, raw, records, fragments, metadata fragments); 4 (the opening read, one statement for the owner, the source, the receipt, the head's description and the source's jobs, the block of 11 rows, its read-back) | 117 ms |
+| `ingest`, a revision that extends its head | 1 reading, 1 writing | 11: 3 (a second statement for the source's rows), 4 staged `INSERT`s (the metadata fragments are the head's), 4; the block is 14 rows where it ends the head's Queued job | 122 ms |
+| `ingest`, a revision that replaces its head, with other metadata | 1 reading, 1 writing | 12: 3, 5, 4 | 181 ms |
+| `ingest`, 10 000 messages and 4 MiB of raw in a request of 8 MiB (the example configuration's bounds) | 1 reading, 1 writing | 12: 2, 6 staged `INSERT`s (the messages in two), 4 | 791 ms |
+| `ingest`, a repeat of a request | 1, reading | 3 | 31 ms |
+| `session`; `readSession` of the default view | 2, reading | 4: the opening read, the source, the reader and the indexing epoch in one statement, the revision's key; the last step's opening read (2 where the head moved meanwhile) | 40 ms; 31 ms |
+| `readSession` of a pinned view; of the default view, admitted | 2, reading | 3 (the revision with the source); 5 (the cost of the description before the revision) | 24 ms; 40 ms |
+| `messages`, a page of 100 (112 KiB) of the default view; of a pinned view | 2; 1, reading | 6: the opening read, the source, the revision's key, the costs, the values, the last step; 4 for a view without a generation, which has no last step | 65 ms; 47 ms |
+| `locateMessage` | 1, reading | 3: the opening read, the source with the revision, one statement over the revision's message ids | 27 ms |
+| `statuses`; admitted | 2, reading | 4: the opening read, the reader and the indexing epoch, the count and the page in one statement, the last step; 5 (the costs first, then the jobs) | 32 ms; 43 ms |
 
 The first unit of an engine that may write also registers its writer (one statement) and, on a log that holds
 units, checks the chain of headers (a statement for each 10 000). Beyond 1 000 users a start reads a page more of
-users, of logins and of targets for each 1 000. Times were not measured: the statements are the engine's, whose
-README has them.
+users, of logins and of targets for each 1 000. The unit of an ingest reads its source's jobs with the source's
+rows while they are fewer than 64; for a source of more it asks for the unfinished ones by their state, one
+statement more, so that a head switch does not read the source's history. A staged `INSERT` holds at most 4 million
+characters of values or 20 000 rows; a larger row is a statement of its own. A read of a pinned view whose
+revision's row is too large to come with the source's rows is two statements more.
+
+**Bounds.** A revision's messages, raw files and fragments are staged rows; the block of an ingest holds the
+revision's row, with the envelope (the request without messages and files) and the files' paths, and a dozen small
+rows. The storage keeps no row that a read of its engine could not return (`StorageLimits`, which the wiring gives
+the engine's answer bound):
+
+- **A revision's row** measures at most a sixth of the engine's answer bound, by the engine's measure of a row (512
+  bytes and its text in UTF-8): 11 184 725 bytes in production, where an answer is 64 MiB. That is what the engine
+  answers in one read whatever the row's characters. A request whose row would measure more, taken at its longest
+  before anything is staged, is refused with a `StorageFailure` of the class `UnitTooLarge` (state `revision-row`;
+  a route answers 413 `too-large`), and nothing of it exists. PostgreSQL has no such bound: there an envelope is
+  bounded by `maxBodyBytes` alone. The stored envelope is JSON as circe writes it, in which a control character,
+  U+007F to U+009F among them, is six bytes; so under the example configuration (8 MiB of request) an envelope of
+  ordinary text is far below the bound, and one of some 1.8 MiB of such characters is beyond it. Measured at the
+  bound (`ClickHouseIngestTest`, production's bound, load 94): the ingest 1.0 s; the pinned description of that
+  revision 193 ms, the row read by itself because it is too large to come with the source's rows in one statement
+  (the engine's `AnswerTooLarge`, after which the storage reads each key by a statement of its own); the next
+  revision, a stale expectation's `conflict` and a repeat's first receipt as with any revision; a byte more refused.
+- **A staged row** travels as one JSON object, of which the server takes 512 MiB at the most. A message (its value
+  and its fold travel in one row, up to thirteen bytes for a character of its text, sixteen for a NUL the display
+  projection wrote out) or a raw row that would travel in more is refused before any row is staged, with the class
+  `UnitTooLarge` (state `staged-row`). Held with the bound lowered; a row of that size was not sent.
+- **The block** is then far below the engine's bounds of a unit (1 048 448 rows, 256 MiB): an ingest cannot reach
+  them in production. With the bound of a block lowered, the engine's own `unit-too-large` leaves nothing either.
+- **Time.** The unit of an ingest is four statements, or five for a source of more than 64 jobs; the 60 s of a unit
+  do not bound the staging, which is outside it, each `INSERT` under the engine's bound of a statement (20 s). A
+  request of the example configuration's bounds (10 000 messages, 4 MiB of raw, 8 MiB) took 0.8 to 1.7 s.
 
 **Two processes.** An engine is a writer; a second process is a second engine. Nothing waits between them: of two
-starts that read the same head, the one that commits second fails with the engine's `conflict-with-writer`
-(`ponygirls.storage.StorageFailure`), nothing of it exists, and made again it reads what the other wrote
-(`ArchiveLifecycle`: "a store that cannot make the later of two wait fails it with the store's
-`conflict-with-writer`"). A start that has nothing to put cannot fail so.
+units that read the same head, the one that commits second fails with the engine's `conflict-with-writer`
+(`ponygirls.storage.StorageFailure`, Chronicle's class `ConflictWithWriter`), nothing of it exists, and made again
+it reads what the other wrote (`ArchiveLifecycle`: "a store that cannot make the later of two wait fails it with the
+store's `conflict-with-writer`"). So a start, and so an ingest: one that loses leaves no source, no revision, no job, no
+moved epoch, and its staged rows under stages that no row names; made again it stages anew. A unit that has nothing
+to put cannot fail so, and a read never does: it answers of its snapshot, a page read across an ingest of its source
+is of one revision.
 
 **Failures of the store** reach a caller as `chronicle.StorageFailure` with the engine's code as its state:
 `store-unavailable` and the admission's two as `Unavailable`, `outcome-unknown` as `OutcomeUnknown`,
 `unit-too-long` as `DeadlineExceeded`, `runtime-closed` as `Closed`. `conflict-with-writer` and `unit-too-large` are
-passed on as the engine raised them, because Chronicle's classes have none for them yet, and so is `store-fault`,
-after which a service stops.
+passed on as the engine raised them, the stores' common type, which every caller takes for Chronicle's classes
+`ConflictWithWriter` and `UnitTooLarge` (`StorageFailure.classOf`): a route makes a refused ingest again inside the
+request, a bounded number of times (`StoreUnits`), and answers a unit too large 413 `too-large`. `store-fault` is
+passed on too, and a service stops after it. An ingest whose commit was in doubt at its unit's deadline is `OutcomeUnknown`: the
+revision is whole or absent, and the request made again answers the first receipt or stores it. One whose server
+died after its rows were staged and before its block is `Unavailable`, and nothing of it exists.
 
-**What is not built.** Everything else of the design's section 7: sources, revisions and the session reads (A1);
-jobs, with the start's supersession of older jobs, its fill of claim-order values and `reseedClaimOrder` (A2);
-publications and the maintenance (A3); search, Activity and collectors (A4a, A4b); the credential store (sessions,
-tokens, groups, imperative accounts and the two counts of them, an owner's indexing choice) and the owner's
-mutations (A5); uploads and raw files (A6); the configuration that selects the store, the wiring and the native
-image (A7); collection of what is replaced (the engine's). `reseedClaimOrder` and the two counts raise `NotBuilt`.
-A start therefore fills no job, keeps no token, deletes no session and enables no imperative account, and the
-indexing epoch never advances: nothing switches an owner's indexing here yet.
+**What is not built.** Find within a session and the context of a message (`searchSessionMessages`,
+`readMessageContext`: A4a, though they are members of `SessionReads`). Jobs beyond what an ingest writes of them: claims, renewals, progress, checkpoints, the
+ledger, failure records and holds, the start's supersession of older jobs, its fill of claim-order values and
+`reseedClaimOrder` (A2), so no job is ever Running here and a status page shows a job as it is kept; publications,
+generations, the chunks and passages of a session and the maintenance (A3); hints, Activity and collectors (A4a),
+the archive index and search (A4b: the head's description, `ch.srcby`,
+holds no sort key yet); the credential store (sessions, tokens, groups, imperative accounts and the two counts of
+them, an owner's indexing choice), sharing and the owner's mutations (A5), so a source is read by its owner alone,
+every owner's indexing is the configuration's default and nothing purges a source; uploads and raw files (A6), so no
+ingest is refused `upload-busy` and a revision's raw is read by the suites' fixture alone; the configuration that
+selects the store, the wiring and the native image (A7); collection of what is replaced or unnamed (the engine's:
+the stages of a failed ingest stay in their tables). A start therefore fills no job, keeps no token, deletes no
+session and enables no imperative account, and the indexing epoch never advances: nothing switches an owner's
+indexing here yet.
 
 **Tests.** `nix develop .#chronicle --command chronicle/scripts/test-clickhouse.sh` (the part `clickhouse` of
 `scripts/test.sh`; the check `chronicle-clickhouse-jvm`, a member of `verify-chronicle`) owns a ClickHouse server
@@ -266,12 +383,22 @@ indexing epoch never advances: nothing switches an owner's indexing here yet.
 `ClickHouseSuites`); they are in no other lane, and a case fails without the runner's server. The contract suites
 take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
 parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
-accounts) and is a case of the backends that have them; this store has none of the four yet, so its legs run one
-case of `AccessEpochsContract` (a user disabled and enabled) and one of `ArchiveLifecycleContract` (a start
-advances the security epoch with each user it changes), with the assertions of the other two legs.
-`ClickHouseKindsTest` holds the declaration and the codecs without a server; `ClickHouseStartTest` what only this
-store has: the layout written and refused, the costs above, refused starts, the readings on a store no start
-prepared, and two engines over one database.
+accounts, Find, the context of a message) and is a case of the backends that have them; this store has the content, so its legs run, with the
+assertions of the other two legs: 1 of the 8 cases of `AccessEpochsContract` and 1 of the 9 of
+`ArchiveLifecycleContract`, 5 of the 10 of `ArchiveContract` (those of an ingest alone), 3 of the 34 of
+`SessionReadsContract`, both of `SessionReadsBoundaryContract` and 2 of the 19 of `StoreFailureContract` (a start
+that its store fails; the bound of the repeats); the others arrange a claim, a publication, a share or a search.
+`StoreFailureHttpContract` has no leg here: its routes are built on PostgreSQL's `Auth` (until the credential
+store, A5), and six of its seven routes are the uploads' and the collectors' (A6, A4a); what the route's repeat does
+with an ingest that lost to another writer is held at the port (`ClickHouseIngestTest`, by `StoreUnits`). What only this store has: `ClickHouseKindsTest` (the declaration and the codecs, without a
+server), `ClickHouseStartTest` (the layout written and refused, refused starts, the readings on a store no start
+prepared, two engines), `ClickHouseIngestTest` (the block and the staged rows, epochs, the refusals and the repeat,
+the jobs of a head switch and of a long history, a second writer of another source and of the same one, an answer
+lost at the commit and the server killed before the block, the bounds of a revision's row, of a staged row and of a
+block), `ClickHouseSessionReadsTest` (the port's sentences for views without a generation, the charges and that a
+read charges before it fetches, the 5 seconds of an admitted read's statement, pages across segments, the last
+step, a read beside a writer, the messages a claim reads) and `ReadBudgetClickHouseTest` (the stored costs against the port's measure). Three of
+them hold the statements of the table above.
 
 ## Durability and authorization
 
