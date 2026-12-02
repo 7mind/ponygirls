@@ -198,11 +198,11 @@ final class PostgresSemanticsSuite extends ChatSuite {
       kind.cast(Proxy.newProxyInstance(kind.getClassLoader, Array[Class[?]](kind), handler))
     }
     def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction { connection =>
-      work(PostgresChatStore.on(forwarding(classOf[Connection], connection) {
+      work(PostgresAdapter.on(database, forwarding(classOf[Connection], connection) {
         case ("prepareStatement", statement: PreparedStatement) => forwarding(classOf[PreparedStatement], statement) {
           case ("executeQuery" | "executeUpdate" | "execute", result) => after(result)
         }
-      }, PostgresAdapter.index, NoAccounts))
+      }, PostgresAdapter.index))
     }
     def read[A](work: ChatReads => A): IO[A] = transaction(work)
     /** As the store runs it: the rule in one transaction, here on the watched connection. */
@@ -554,9 +554,9 @@ final class PostgresSemanticsSuite extends ChatSuite {
   check("the migration is recorded once and a second start changes nothing") { (world, database) =>
     session.use { raw => for {
       _ <- world.attach(Alice, "pi:a1", "api")
-      _ <- Migrations.initialize(database)
-      _ <- Migrations.initialize(database)
-      recorded <- number(raw, s"SELECT count(*) FROM ponygirls_runtime_migrations WHERE namespace = '${Migrations.Namespace}' AND name = '0001-initial'")
+      _ <- PostgresBlabberStorage.schema(database)
+      _ <- PostgresBlabberStorage.schema(database)
+      recorded <- number(raw, s"SELECT count(*) FROM ponygirls_runtime_migrations WHERE namespace = '${PostgresBlabberStorage.Namespace}' AND name = '0001-initial'")
       rooms <- world.service.rooms(Root)
       _ = assertEquals((recorded, rooms.map(_.room.id)), (1L, Vector(MainRoom)))
     } yield () }

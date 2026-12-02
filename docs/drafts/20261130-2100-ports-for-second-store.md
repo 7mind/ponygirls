@@ -814,6 +814,107 @@ racing cases.
 **Counts.** Blabber's runner: 38 suites, 967 cases (37 and 958 before the follow-up): `BatchingRoutesSuite` (1 case), one
 case more in `ChatPullContract` on each of its three stores, and `BatchingPullSuite` with 11 cases in place of 6.
 
+### 9.10 The storage composition and Blabber's remaining PostgreSQL pieces (slice B2, 2026-12-02)
+
+Branch `agent/blabber-storage-composition`, from `dfd5d4f5`. The specification is section 1 of Blabber's design on the
+engine (`20261202-0055-blabber-clickhouse-design.md`). Changed: `blabber/` and two additions of `shared/service-auth`.
+No configuration key and no statement of PostgreSQL changes. Evidence:
+`.local/storage-ports/evidence/blabber-storage-composition/` (index `verification.txt`).
+
+**The composition.** `blabber.storage.BlabberStorage`, built once by `Main`: `chat`, `background`, `accounts`,
+`declared(check)`, `declaredIds`, `index`, `migrate`. Its sentence beyond its members': what must change together is
+one unit of work of the store. `PostgresBlabberStorage` (with `PostgresChatStore`, the only PostgreSQL classes) and
+`MemoryBlabberStorage` (main code). `blabber.auth`, `blabber.retrieval` and `blabber.application` name no `java.sql`,
+`Jdbc` or `Postgres` type (`boundary-grep.txt`). Where it differs from the design's 1.2, and why:
+
+- A storage is built with the rule of a caller's standing, which reads the published configuration, and the account
+  layer is built on the storage's accounts: the published configuration is a value of its own (`PublishedAuth`) that
+  exists before both.
+- `declared` takes the rule's check, `(DeclaredIdRecords, BlabberAuth) => Unit`, and not the rule's object: a case can
+  then give it a step that writes the record and refuses afterwards, which the product's rule never does (it refuses
+  before it writes, and the shared check precedes it), so that the sentence "a refused installation writes nothing"
+  is shown on each store by a case that fails when it is broken.
+- `declaredIds` is new: the record read in a unit that only reads, for the contract and for an export.
+- `MemoryAccountStorage` takes the composition's lock as `MemoryMonitor` (a `unit` to run in, and whether the caller
+  holds it), not as a bare object: the record of declared ids is a map of the composition that must be replaced when
+  the installing unit ends and never when it throws, which only the code that brackets the unit can do in one step.
+- `SharedAccountStorage.reads(connection)` is a member of the storage, beside its private class, so the PostgreSQL
+  chat store is built with the rule and the account storage.
+
+**Piece by piece.**
+
+| Piece | Port | Sentence | Contract (memory and PostgreSQL) |
+|---|---|---|---|
+| 1, declared ids | `DeclaredIdRecords` (`recorded`, `install`, `reinstate`, `remove`, `ownsChatData`), asked by `DeclaredIds.check`; `BlabberStorage.declared`, `declaredIds` | the rule's reads, its refusal and its writes are one unit of work with the shared check and the reconciliation; of two installations one reads the record the other left, or fails `conflict-with-writer` | `DeclaredIdsContract`, 6 cases a leg: the three of `PostgresDeclaredIdsSuite` (moved, assertions unchanged); a refused installation, by the rule and by the shared check; a refused step of the record; two installations at once, 25 rounds |
+| 2, retained identities | none new: the function behind the account storages' `history` is the backend's | true exactly while a room (creator, archiver), a participant, a message or a recipient names the id, read in the unit that asks | `ChatIdentitiesContract`, 3 cases a leg: each of the five places against a sign-up (`username-unavailable`); **what retention removed is retained no longer** (the one case owner decision Q294 would restate); a room's creator and archiver stay |
+| 3, the standing | `blabber.auth.Standing(current).in(reads: AccountReads): CallerStanding`, given the account reads of its own unit by each chat store | `ChatReads.standing`, unchanged | `StandingContract`, 8 cases a leg: a configured token, an issued token, a browser session, each ended and of a disabled account; the administrator's role on a session only; another authority under one secret; a reload between two judgements (between units, and inside one: a reload that cannot be loaded is published without a unit of the store); a unit that judges where no second unit can begin (PostgreSQL: a pool of one connection); sign-ups beside chat requests |
+| 4, 5 | `BlabberStorage.index`, `migrate` | the members' own | the existing suites |
+
+`AccountsContract`'s cases on callers that stood at the route's last check run on the product's rule on every leg: the
+test class `MemoryStanding` is gone. The in-memory legs of the route suites install with the rule on declared ids, as
+`Main` does (they installed `Reconciled` before).
+
+**One lock.** `MemoryBlabberStorage` owns the lock under which every unit of its chat store and of its account storage
+runs. Inside a chat unit the standing reads the account rows through `MemoryAccountStorage.held`; inside an account
+unit the identities read the chat state through `MemoryChatStore.owns`; both refuse a caller that does not hold the
+lock, and neither opens a unit. The case: twelve sign-ups (alternately a name chat data holds and a fresh one) beside
+pulls and history reads of an issued token until the sign-ups end, with the answers asserted; if the two do not end
+within 30 s it fails saying that a unit of the accounts and a unit of the chat wait for each other, and releases its
+routes behind itself.
+
+**PostgreSQL's statements**, by the method of 9.5 (two runs of `dfd5d4f5`, two of `d26b208e`, twelve suites, about
+172,000 statements and 45,000 units a run): eleven suites have the same unit shapes in every pairing; counts differ
+only where they differ between two runs of one tree. `PostgresDeclaredIdsSuite` has three more cases; its three moved
+cases alone, on a fresh fixture for each tree: 114 units against 114, 21 shapes with equal counts, and one unit of the
+fixture replaced (the suite's own `INSERT INTO rooms` by the port's `lockOrCreateRoom`).
+
+**Mutations** (`mutations/`, 17, each applied alone and reverted): the standing through a transaction of its own
+(PostgreSQL: the pool-of-one case fails) and kept from an earlier unit (memory: six cases, and `AccountsContract`'s
+case on both in-memory legs); each of the five places dropped, on each store (the five-places case fails ten times);
+the rule in a transaction or unit of its own before the installation (both stores), and the in-memory record written
+in place; two locks with direct reads (every case fails at once, refused by the guards) and two locks with a unit of
+the other store for each read (the concurrent case fails after 30 s with its message; the other seven pass).
+
+**Found, not changed.**
+
+- `blabber.http.Standing` (a live session's role) and `blabber.auth.Standing` (the design's name) are two types.
+- The in-memory index still takes `indexed: String => Boolean` from its builder and does not read the accounts'
+  indexing preferences, which the PostgreSQL index does in its statements: the preference's cases stay PostgreSQL-only.
+- `MemoryAccountStorage`'s refusal of a unit inside a unit of its own cannot be reached through its `IO` entries: a
+  unit started inside another runs on another thread and waits for the lock. No case holds it.
+- Two reloads at once through one `AccountLayer` are installed one after the other and published in an order of their
+  own; production runs one reload loop.
+- On a store of one lock or one queue no unit of the accounts can end while a chat unit is open, so "a reload inside
+  a unit" exists as a case only in the form that needs no unit (a reload that cannot be loaded); PostgreSQL's lock
+  waits stay in `PostgresAccountRacesSuite`.
+
+### 9.11 B2 on the integration branch, with its review's three advisories (2026-12-02)
+
+Merged `agent/storage-ports-2` at `455be7d1` (S2-M's account transfer, G4, the engine's request limits). Evidence:
+`.local/storage-ports/evidence/blabber-storage-composition/merge/`.
+
+- **A1, the lock of the in-memory snapshot and import.** S2-M added `exported`, `imported` and `holdsNothing` to
+  `MemoryAccountStorage` under the object's own monitor; B2 had moved every unit of the class to the monitor it is given
+  (`MemoryMonitor`). The one hand-resolved file of the merge: `exported` and `holdsNothing` read under `monitor.unit`,
+  `imported` is the private unit (the monitor and the refusal of a unit inside a unit). Kept as they came, the three
+  compile and take another lock than the units do, in a composition none of its lock at all. Two cases of the
+  in-memory side of the account transfer (`MemoryToMemoryAccountTransferSuite`) hold a unit open by latches and ask
+  from other threads: each call waits for the thread of the open unit (a transaction of the storage; a unit of a
+  composition's lock that is none of the storage's), and what it then answers is of the rows as that unit left them.
+  Under the textual resolution both fail; the contract's three cases of one thread pass.
+- **A2, `background` and `index` as the product builds them.** No suite read either member. `BlabberStorageContract`
+  builds the service over `storage.chat` and `storage.background` and a worker over `storage.index`: on both
+  compositions retention through `background` deletes what a request stored; in memory `index` is empty and `migrate`
+  keeps what the store holds; on PostgreSQL, through the companion's constructor that `Main` calls and the storage's own
+  `migrate`, `index` is there exactly with an embedding profile (a worker over it embeds a post), and with one request
+  connection and no queue, held by an open unit of `chat`, the worker through `index` and retention through
+  `background` go on while a further request is refused `admission-full`. Five mutations (the condition inverted, the
+  index on the request admission, `background` the request store, in memory another store and a present index) each
+  fail the case that guards the member.
+- **A3.** `shared/service-auth/README.md` shows Blabber's wiring through `BlabberStorage.accounts` and `declared`, and
+  has rows for `MemoryMonitor`, `checked`, `held` and `SharedAccountStorage.reads(connection)`, each with its sentence
+  and its user.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
