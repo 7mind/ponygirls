@@ -5,7 +5,7 @@ import test, { type TestContext } from "node:test";
 import { VStack, visibleWidth } from "@earendil-works/pi-tui";
 import { PLAIN_THEME, type UiTheme } from "@ponygirls/pi-ui";
 import { formatSize, informativeReason, shortTaskId, shownReason } from "../src/present.ts";
-import type { CompletionDetails, SessionId, TaskId, TaskRecord } from "../src/protocol.ts";
+import { MAX_LIST_ITEMS, type CompletionDetails, type SessionId, type TaskId, type TaskRecord } from "../src/protocol.ts";
 import { OneLine, collapsedCall, collapsedResult, completionLine, expandedCall, resultText, statusLine, type TranscriptTheme } from "../src/transcript.ts";
 import { runBgTask, type ToolHost } from "../src/tool.ts";
 import { BgInspector, renderCompletion, type ViewerDeps } from "../src/ui.ts";
@@ -58,7 +58,13 @@ async function inspector(t: TestContext, backend: MemoryTaskBackend | ViewerDeps
   return view;
 }
 
-/** An inspector showing the detail view of the selected (newest) task. */
+async function withHistory(t: TestContext, backend: MemoryTaskBackend, theme: UiTheme): Promise<BgInspector> {
+  const view = await inspector(t, backend, theme);
+  await press(view, "f");
+  return view;
+}
+
+/** An inspector showing the detail view of the selected (newest) unfinished task. */
 async function opened(t: TestContext, backend: MemoryTaskBackend, theme: UiTheme): Promise<BgInspector> {
   const view = await inspector(t, backend, theme);
   await press(view, ENTER);
@@ -96,11 +102,58 @@ function assertFits(lines: readonly string[], width: number, what: string): void
   for (const line of lines) assert.ok(visibleWidth(line) <= width, `${what} at ${width}: ${visibleWidth(line)} columns: ${line}`);
 }
 
+test("list: finished tasks are hidden on open and can be revealed without losing the selection", async (t) => {
+  const backend = new MemoryTaskBackend("ui-render" as SessionId);
+  const older = await backend.spawn({ label: "older-job", command: "running", cwd: "/", notify: false });
+  await finishedTask(backend, "archived-fixture", "echo fail; exit 3");
+  const newer = await backend.spawn({ label: "newer-job", command: "running", cwd: "/", notify: false });
+  const view = await inspector(t, backend, PLAIN_THEME);
+  const screen = () => view.render(WIDTH).join("\n");
+  assert.doesNotMatch(screen(), /archived-fixture/);
+  assert.match(screen(), /Background tasks · 2 ─+ 2 running/);
+  assert.match(screen(), /f show finished/);
+
+  await press(view, DOWN, "f");
+  assert.match(screen(), /archived-fixture .*failed/);
+  assert.match(screen(), /^▌ .*older-job/m);
+  assert.match(screen(), /f hide finished/);
+  await press(view, "f");
+  assert.doesNotMatch(screen(), /archived-fixture/);
+  assert.match(screen(), /^▌ .*older-job/m);
+
+  backend.finish(older.id, 0);
+  await view.idle();
+  assert.doesNotMatch(screen(), /older-job/);
+  assert.match(screen(), /^▌ .*newer-job/m);
+  backend.finish(newer.id, 0);
+  await view.idle();
+  assert.match(screen(), /No active background tasks\./);
+  assert.deepEqual(hints(view), ["f show finished  esc close"]);
+  await press(view, DOWN, "f");
+  assert.match(screen(), /^▌ .*newer-job .*completed/m);
+});
+
+test("list: an older running task is visible even behind a whole page of finished tasks", async (t) => {
+  const backend = new MemoryTaskBackend("ui-render" as SessionId);
+  await backend.spawn({ label: "old-running-job", command: "running", cwd: "/", notify: false });
+  for (let i = 0; i < MAX_LIST_ITEMS; i++) {
+    const task = await backend.spawn({ label: `archived-${i}`, command: "running", cwd: "/", notify: false });
+    backend.finish(task.id, 0);
+  }
+  const view = await inspector(t, backend, PLAIN_THEME);
+  const screen = () => view.render(WIDTH).join("\n");
+  assert.match(screen(), /^▌ .*old-running-job .*running/m);
+  assert.doesNotMatch(screen(), /archived-|more history below/);
+  await press(view, "f");
+  assert.match(screen(), /archived-0 .*completed/);
+  assert.match(screen(), /^▌ .*old-running-job .*running/m, "revealing history keeps the selected task beyond the first page");
+});
+
 test("D5: the list does not repeat the exit evidence as a reason", async (t) => {
   const backend = new MemoryTaskBackend("ui-render" as SessionId);
   await finishedTask(backend, "job", "echo ok; exit 0");
   await finishedTask(backend, "job", "echo bad; exit 3");
-  const view = await inspector(t, backend, PLAIN_THEME);
+  const view = await withHistory(t, backend, PLAIN_THEME);
   const screen = view.render(WIDTH).join("\n");
   assert.match(screen, /completed/);
   assert.match(screen, /failed/);
@@ -111,7 +164,7 @@ test("D5: the list does not repeat the exit evidence as a reason", async (t) => 
 test("D6: the detail view of a finished task does not claim to follow live output", async (t) => {
   const backend = new MemoryTaskBackend("ui-render" as SessionId);
   await finishedTask(backend, "job", "echo done; exit 0");
-  const view = await inspector(t, backend, PLAIN_THEME);
+  const view = await withHistory(t, backend, PLAIN_THEME);
   await press(view, ENTER);
   const screen = view.render(WIDTH).join("\n");
   assert.match(screen, /done/);
@@ -124,7 +177,7 @@ test("list: frame title, dim column header, aligned cells, hints, exact widths",
   await finishedTask(backend, "lint", "echo lint ok; exit 0");
   await finishedTask(backend, "tests", "echo FAIL; exit 3");
   await backend.spawn({ label: "a much longer build label", command: "sleep 30", cwd: "/", notify: true });
-  const view = await inspector(t, backend, PLAIN_THEME);
+  const view = await withHistory(t, backend, PLAIN_THEME);
   const lines = view.render(WIDTH);
   for (const line of lines) assert.ok(visibleWidth(line) <= WIDTH, `line wider than ${WIDTH}: ${line}`);
   assert.match(lines[0]!, /^── Background tasks · 3 ─+ 1 running · ● live ──$/);
@@ -142,7 +195,7 @@ test("list: frame title, dim column header, aligned cells, hints, exact widths",
     for (const row of rows) assert.notEqual(row[column], " ", `${name} cell is aligned in: ${row}`);
   }
   assert.equal(lines[5], "─".repeat(WIDTH));
-  assert.equal(lines[6], "↑↓ select  ⏎ open  t terminate  s signal  m mute notice  esc close");
+  assert.equal(lines[6], "↑↓ select  ⏎ open  t terminate  s signal  m mute notice  f hide finished  esc close");
   assert.equal(lines.length, 7);
 });
 
@@ -150,7 +203,7 @@ test("list: state glyph colours, non-zero exit in error, full-width selection wi
   const backend = new MemoryTaskBackend("ui-render" as SessionId);
   await finishedTask(backend, "lint", "echo ok; exit 0");
   await finishedTask(backend, "tests", "echo FAIL; exit 3");
-  const view = await inspector(t, backend, TAG);
+  const view = await withHistory(t, backend, TAG);
   const [title, header, selected, other] = view.render(WIDTH).map(tags);
   assert.match(title!, /<success>●<\/><dim> live<\/> <border>──<\/>$/);
   assert.match(header!, /^<dim> {2}TASK/);
@@ -161,7 +214,7 @@ test("list: state glyph colours, non-zero exit in error, full-width selection wi
   assert.match(other!, /^ {2}<dim>mem0…<\/>/, "the id is dim outside the selection");
   assert.match(other!, /<success>✓ completed<\/>/);
   assert.match(other!, /<muted>0<\/>/);
-  const plain = await inspector(t, backend, PLAIN_THEME);
+  const plain = await withHistory(t, backend, PLAIN_THEME);
   assert.equal(visibleWidth(plain.render(WIDTH)[2]!), WIDTH, "the selection spans the full width");
   await press(view, DOWN);
   assert.match(tags(view.render(WIDTH)[3]!), /^\[selectedBg <accent>▌<\/> \*.*lint/);
@@ -172,7 +225,7 @@ test("list: informative reasons stay, the message line stays, more history is ma
   await backend.spawn({ label: "victim", command: "sleep 30", cwd: "/", notify: false });
   // A reason the shown state does not already say (a terminated task's reason is its state).
   await backend.shutdown("quit");
-  const view = await inspector(t, backend, PLAIN_THEME);
+  const view = await withHistory(t, backend, PLAIN_THEME);
   await press(view, "m");
   const lines = view.render(WIDTH);
   assert.match(lines[2]!, /✖ failed +\d+s +\? session_shutdown/);
@@ -189,14 +242,14 @@ test("a task ended with terminate reads terminated and settled; other failures s
   backend.kill(killed.id, "SIGKILL");
   const stopped = await backend.spawn({ label: "sleeper", command: "sleep 30", cwd: "/", notify: false });
   await backend.terminate(stopped.id);
-  const view = await inspector(t, backend, PLAIN_THEME);
+  const view = await withHistory(t, backend, PLAIN_THEME);
   const lines = view.render(WIDTH);
   assert.match(lines[2]!, /^▌ mem0… +sleeper +■ terminated +\d+s +SIGTERM +off +0 B *$/, "EXIT stays factual");
   assert.match(lines[3]!, /^ {2}mem0… +oom +✖ failed +\d+s +SIGKILL +off +0 B$/, "a signal nobody here sent is a failure");
   assert.match(lines[4]!, /^ {2}mem0… +tests +✖ failed +\d+s +3 +off +6 B$/);
   assert.doesNotMatch(lines.join("\n"), /SIGTERM terminated/);
 
-  const tagged = await inspector(t, backend, TAG);
+  const tagged = await withHistory(t, backend, TAG);
   const [, , terminatedRow, killedRow] = tagged.render(WIDTH).map(tags);
   assert.match(terminatedRow!, /<muted>■ terminated<\/>/);
   assert.match(terminatedRow!, /<muted>SIGTERM<\/>/, "the expected signal of a requested stop is not an error");
@@ -206,7 +259,8 @@ test("a task ended with terminate reads terminated and settled; other failures s
   await press(view, ENTER);
   const title = view.render(WIDTH)[0]!;
   assert.match(title, /· sleeper · killed by SIGTERM · notice off · 0 B ─+ ■ terminated · finished ──$/);
-  assert.match(tags((await opened(t, backend, TAG)).render(WIDTH)[0]!), /<muted>■ terminated<\/><dim> · <\/><muted>finished<\/>/);
+  await press(tagged, ENTER);
+  assert.match(tags(tagged.render(WIDTH)[0]!), /<muted>■ terminated<\/><dim> · <\/><muted>finished<\/>/);
 });
 
 test("terminating from the pane reports and lists the task as terminated", async (t) => {
@@ -215,16 +269,17 @@ test("terminating from the pane reports and lists the task as terminated", async
   const view = await inspector(t, backend, PLAIN_THEME);
   assert.match(view.render(WIDTH)[2]!, /● running/);
   await press(view, "t");
-  const lines = view.render(WIDTH);
-  assert.match(lines[2]!, /■ terminated +\d+s +SIGTERM/);
-  assert.equal(lines.at(-1), "bgt-mem0001: terminated, killed by SIGTERM");
+  assert.match(view.render(WIDTH)[1]!, /No active background tasks/);
+  assert.equal(view.render(WIDTH).at(-1), "bgt-mem0001: terminated, killed by SIGTERM");
+  await press(view, "f");
+  assert.match(view.render(WIDTH)[2]!, /■ terminated +\d+s +SIGTERM/);
 });
 
 test("list: the title counts tasks, and running ones only when there are any", async (t) => {
   const backend = new MemoryTaskBackend("ui-render" as SessionId);
   await finishedTask(backend, "lint", "echo ok; exit 0");
   await finishedTask(backend, "tests", "echo FAIL; exit 3");
-  const view = await inspector(t, backend, TAG);
+  const view = await withHistory(t, backend, TAG);
   assert.match(view.render(WIDTH).map(tags)[0]!, /\*<text>Background tasks<\/>\*<dim> · 2<\/><border> ─+<\/> <success>●<\/><dim> live<\/> <border>──<\/>$/);
   await backend.spawn({ label: "build", command: "sleep 30", cwd: "/", notify: true });
   await backend.spawn({ label: "serve", command: "sleep 30", cwd: "/", notify: true });
@@ -237,11 +292,11 @@ test("list hints follow the selected task; keys no longer advertised stay bound"
   const lint = await finishedTask(backend, "lint", "echo ok; exit 0");
   const build = await backend.spawn({ label: "build", command: "sleep 30", cwd: "/", notify: true });
   const view = await inspector(t, backend, PLAIN_THEME);
-  assert.deepEqual(hints(view), ["↑↓ select  ⏎ open  t terminate  s signal  m mute notice  esc close"]);
+  assert.deepEqual(hints(view), ["↑↓ select  ⏎ open  t terminate  s signal  m mute notice  f show finished  esc close"]);
   await press(view, "m");
-  assert.deepEqual(hints(view), ["↑↓ select  ⏎ open  t terminate  s signal  m unmute notice  esc close"]);
-  await press(view, DOWN);
-  assert.deepEqual(hints(view), ["↑↓ select  ⏎ open  c clear  esc close"], "a finished task can only be cleared");
+  assert.deepEqual(hints(view), ["↑↓ select  ⏎ open  t terminate  s signal  m unmute notice  f show finished  esc close"]);
+  await press(view, "f", DOWN);
+  assert.deepEqual(hints(view), ["↑↓ select  ⏎ open  c clear  f hide finished  esc close"], "a finished task can only be cleared");
   // `m` on a finished task and `r` are not advertised, and still work.
   assert.equal((await backend.get(lint.id)).notify, false);
   await press(view, "m");
@@ -279,7 +334,7 @@ async function mixedBackend(): Promise<MemoryTaskBackend> {
 }
 
 test("list: every line fits 60 to 170 columns; columns are hidden whole and named, never clipped", async (t) => {
-  const view = await inspector(t, await mixedBackend(), PLAIN_THEME);
+  const view = await withHistory(t, await mixedBackend(), PLAIN_THEME);
   for (const width of WIDTHS) {
     const lines = view.render(width);
     assertFits(lines, width, "list");
@@ -289,7 +344,7 @@ test("list: every line fits 60 to 170 columns; columns are hidden whole and name
     assert.match(rows[0]!, /^▌ mem0… +a much longer build label +● running/, `identity and state at ${width}`);
     assert.match(rows[1]!, /^ {2}mem0… +sleeper +■ terminated/, `identity and state at ${width}`);
     for (const row of rows) assert.doesNotMatch(row, /…\s*$/, `no cell is cut at the row end at ${width}: ${row}`);
-    assert.equal(hints(view, width).join("  "), "↑↓ select  ⏎ open  t terminate  s signal  m mute notice  esc close", `hints wrap, never cut, at ${width}`);
+    assert.equal(hints(view, width).join("  "), "↑↓ select  ⏎ open  t terminate  s signal  m mute notice  f hide finished  esc close", `hints wrap, never cut, at ${width}`);
   }
   const narrow = view.render(60);
   assert.match(narrow[1]!, /^ {2}TASK +LABEL +STATE +EXIT$/);
@@ -309,7 +364,7 @@ test("list: wide terminals distinguish long labels, and resize keeps the selecte
   const linux = "Build release candidate · Linux arm64 · 結果 package step";
   const selected = await finishedTask(backend, mac, "echo mac-build");
   await finishedTask(backend, linux, "echo linux-build");
-  const view = await inspector(t, backend, TAG);
+  const view = await withHistory(t, backend, TAG);
   await press(view, DOWN);
 
   for (const [width, narrow] of [[180, false], [60, true], [180, false]] as const) {
@@ -341,7 +396,7 @@ test("list: a long label yields cells to keep exit evidence visible at 60 column
   const backend = new MemoryTaskBackend("ui-render" as SessionId);
   const task = await backend.spawn({ label: "Build release candidate · macOS arm64 · package step", command: "sleep 30", cwd: "/", notify: false });
   await backend.terminate(task.id);
-  const view = await inspector(t, backend, PLAIN_THEME);
+  const view = await withHistory(t, backend, PLAIN_THEME);
   const lines = view.render(60);
   assertFits(lines, 60, "terminated task");
   assert.match(lines[1]!, /^ {2}TASK +LABEL +STATE +EXIT$/);
@@ -350,7 +405,7 @@ test("list: a long label yields cells to keep exit evidence visible at 60 column
 });
 
 test("list: when even task, label and state do not fit, the label gives way and the state stays whole", async (t) => {
-  const view = await inspector(t, await mixedBackend(), PLAIN_THEME);
+  const view = await withHistory(t, await mixedBackend(), PLAIN_THEME);
   const lines = view.render(40);
   assertFits(lines, 40, "list");
   assert.match(lines[1]!, /^ {2}TASK +LABEL +STATE$/);
@@ -396,7 +451,8 @@ test("detail: the title keeps whole facts only; the label is the last to give wa
   const backend = new MemoryTaskBackend("ui-render" as SessionId);
   const stopped = await backend.spawn({ label: "sleeper", command: "sleep 30", cwd: "/", notify: false });
   await backend.terminate(stopped.id);
-  const view = await opened(t, backend, PLAIN_THEME);
+  const view = await withHistory(t, backend, PLAIN_THEME);
+  await press(view, ENTER);
   const title = (width: number): string => view.render(width)[0]!.replace(SGR, "");
   assert.match(title(100), /^── bgt-mem0001 · sleeper · killed by SIGTERM · notice off · 0 B ─+ ■ terminated · finished ──$/);
   assert.match(title(90), /^── bgt-mem0001 · sleeper · killed by SIGTERM · notice off ─+ ■ terminated · finished ──$/);
@@ -404,7 +460,8 @@ test("detail: the title keeps whole facts only; the label is the last to give wa
   assert.match(title(60), /^── bgt-mem0001 · sleeper ─+ ■ terminated · finished ──$/);
   assert.match(title(50), /^── bgt-mem0001 · s\w*… ─+ ■ terminated · finished ──$/, "only the label is ever shortened");
   for (const width of [50, ...WIDTHS]) assert.equal(visibleWidth(view.render(width)[0]!), width);
-  const tagged = await opened(t, backend, TAG);
+  const tagged = await withHistory(t, backend, TAG);
+  await press(tagged, ENTER);
   assert.match(tags(tagged.render(80)[0]!), /<dim> · sleeper · killed by SIGTERM<\/><border> ─+<\/> <muted>■ terminated<\/>/);
 });
 
@@ -609,6 +666,7 @@ test("allocated background-task layout retains action hints", async (t) => {
   const pane = await inspector(t, backend, PLAIN_THEME, 24);
   const frame = renderLayoutFrame(pane, 100, 18, () => {});
   assert.match(frame.lines.join("\n"), /t terminate {2}s signal/);
+  assert.match(frame.lines.join("\n"), /f show finished/);
 });
 
 test("background-task pagination regrows under an auto-basis editor", async (t) => {
@@ -649,6 +707,7 @@ test("fullscreen page keys target the wrapped log in detail and return to the tr
   tui.start();
   try {
     assert.ok(screen().includes("Chat row 45"));
+    await send("f");
     const tail = output(await send(ENTER));
     assert.ok(tail.length > 1 && tail.length * 2 <= rows.length, tail.join("\n"));
     assert.deepEqual(tail, rows.slice(-tail.length));
