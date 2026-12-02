@@ -423,8 +423,10 @@ PostgreSQL never answers `true`, so its units stay the ones it has:
 - **`revokeCredential`.** The unit that ends the credential (the session deleted, the token marked revoked) commits
   with the first part. From then on no grant of that credential is honoured, removed or not, because every use of
   a grant a credential made asks the credential again (`authorized`, `redeem`) `[R Artifacts.scala:299, 317-319]`.
-  The caller then asks again, in units of their own, until `false`. Nothing new is relied on: a configured token
-  whose hash file is removed has its grants left in the store today, and none is honoured `[R Auth.scala:53-55]`.
+  The caller then asks again, in units of their own, until `false`; if one of those fails, the credential is ended
+  all the same, and what is left leaves with the grants' sweep when it expires. Nothing new is relied on: a
+  configured token whose hash file is removed has its grants left in the store today, and none is honoured
+  `[R Auth.scala:53-55]`.
   A configured token's own logout ends no credential `[R Http.scala:369-371]`: its grants are removed part by part
   and the request answers when none is left; after a failure in between the rest is as it was, and the logout is
   made again.
@@ -434,7 +436,8 @@ PostgreSQL never answers `true`, so its units stay the ones it has:
   earlier visibility outlives the change.
 - **`revokeArtifact` in `rotate`.** The call follows the new password `[R Artifacts.scala:109-111]`, and the unit
   commits whatever it answers: a grant that is left carries the earlier password's hash and is honoured under no
-  other `[R Artifacts.scala:320]`. The caller asks again until `false`.
+  other `[R Artifacts.scala:320]`. The caller asks again until `false`; if a later part fails, the rotation stands
+  and what is left leaves with the grants' sweep.
 - **`delete`**, the sweep's deletions included: asked again inside the gate until `false`; the files are removed
   after that, as today.
 - **`sweepGrants`**: asked again until `false`.
@@ -681,7 +684,7 @@ read-back; a unit that changes nothing sends no block and takes no slot `[R shar
 | A query | 2 reads | section 4 | |
 | The worker | the shared worker's units | the retrieval adapter's | |
 | `sweepGrants` | 1 write a part | one statement over each of `manure.onetime` and `manure.content` (`n1 <= now`, a `LIMIT`) | three tombstones a grant |
-| `cleanupOrphans` | 1 write that writes nothing | `ids`: the keys of every head by one statement of the adapter (a statement over a kind of 400 000 row versions took 265 to 332 ms `[O 02 B]`); the unit's pages are answered from it | none: no slot |
+| `cleanupOrphans` | 1 write that writes nothing | `ids`: the keys of the heads by a statement of the adapter with its own limit, one for each few hundred thousand keys (a statement over a kind of 400 000 row versions took 265 to 332 ms `[O 02 B]`); the unit's pages are answered from it | none: no slot |
 | `observe` | `laidOut`, then 1 read | binding, receipt, destination, whether a head exists (a range of one row) | |
 | `migrate` | `createTables`, then 1 write | layout, identity | layout and identity when absent; the account layout |
 | `initialize` | 1 write | the binding | the binding when the store has none; always the mark of this start (3.5) |
