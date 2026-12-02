@@ -21,6 +21,7 @@ engine.faulted: IO[Unit]                                           // ends once 
 view.head; view.stamp                                              // the snapshot: the head and the server's clock
 view.get(kind, key): Option[Row]; view.range(KeyRange(kind, prefix, beyond, limit, reverse)): Vector[Row]
 view.getAll(keys: Seq[(kind, key)], ranges: Seq[KeyRange]): Found(rows: Vector[Option[Row]], ranges: Vector[Vector[Row]])
+AnswerTooLarge(measured, most)                                     // getAll's refusal of rows too many for one answer
 view.staged(table, namespace, source, stage, from, limit): Vector[StagedRow]
 view.select(SnapshotQuery(text, tables: List[SnapshotTable(name, kind, prefix)], parameters))(decode: Record => A): Vector[A]
 SnapshotTable.under(name, kind, prefixes); SnapshotQuery(text, tables, parameters, within = Some(5.seconds))
@@ -210,10 +211,13 @@ then four statements whatever it compares: the opening read, the reads, the bloc
   262 144 bytes (its text, and the kinds, keys, prefixes and bounds as the request line holds them: the server's
   default `max_query_size`, a quarter of its default bound for a request line); and the rows its statement returns
   measure at most a sixth of the engine's answer bound (`EngineConfig.maxAnswerBytes`; the measure is a block's, 512
-  bytes a row and its text in UTF-8; a sixth, because JSON may write a byte as six: 10.6 MiB in production). Beyond a
-  bound the call is refused with an `IllegalArgumentException` that names it, the first three before anything is
-  sent; the fourth is told by the answer itself, whose row then holds the weight and no rows. A refusal is no failed
-  read: the unit goes on and reads in smaller calls.
+  bytes a row and its text in UTF-8; a sixth, because JSON may write a byte as six: 10.6 MiB in production). Beyond
+  one of the first three the call is refused with an `IllegalArgumentException` that names it, before anything is
+  sent: the caller asked too much. The fourth depends on what the store holds, which a caller cannot know beforehand,
+  so its refusal has a type of its own, `AnswerTooLarge(measured, most)`: it is told by the answer itself, whose row
+  then holds the weight and no rows, and an adapter that matches the type reads the same keys and ranges by `get` and
+  `range`, or in smaller calls. (The type is an `IllegalArgumentException` too, as the refusal was before it had one:
+  match it first.) Neither refusal is a failed read: the unit goes on.
 - **Fails** as `get` and `range` do: `unit-too-long` after the snapshot's deadline, `store-unavailable` otherwise.
 
 What it costs against the same reads one by one, through the engine, in reading units (a temporary suite of slice

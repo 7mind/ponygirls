@@ -30,8 +30,25 @@ final case class KeyRange(kind: String, prefix: String, beyond: Option[String], 
   * of each range asked, its rows in the range's order. */
 final case class Found(rows: Vector[Option[Row]], ranges: Vector[Vector[Row]])
 
-/** What one [[ReadView.getAll]] may ask and be answered. Beyond any of them the call is refused with an
-  * `IllegalArgumentException` that names the bound; nothing is wrong with the unit, which may read otherwise.
+/** One [[ReadView.getAll]] found rows that measure more than one call may be answered ([[ReadLimits.answerBytes]]).
+  *
+  * Of the bounds of a call it is the one a caller cannot keep by itself: it depends on what the store holds, not on
+  * what was asked. So it has this type of its own, which an adapter matches to read the same keys and ranges by
+  * [[ReadView.get]] and [[ReadView.range]], or in smaller calls; nothing is wrong with the unit, whose snapshot the
+  * call did not leave. What a caller got wrong (too many keys or ranges, a statement too long, malformed text) is
+  * refused with an `IllegalArgumentException` that is not of this type. This type is itself an
+  * `IllegalArgumentException`, as the refusal was before it had a type: match it first.
+  *
+  * @param measured what the rows found measure, by the engine's measure of a block (512 bytes a row and its text)
+  * @param most the most that the rows of one call may measure
+  */
+final class AnswerTooLarge private[clickhouse] (val measured: Long, val most: Long)
+  extends IllegalArgumentException(s"getAll: the rows found measure $measured bytes, more than $most")
+
+/** What one [[ReadView.getAll]] may ask and be answered. Beyond one of the three bounds of what is asked the call is
+  * refused with an `IllegalArgumentException` that names the bound, before anything is sent: the caller asked too
+  * much. Beyond the fourth, which depends on the rows the store holds, it is refused with [[AnswerTooLarge]]. Either
+  * way nothing is wrong with the unit, which may read otherwise.
   *
   * @param keys the keys of one call
   * @param ranges the ranges of one call
@@ -153,9 +170,11 @@ trait ReadView {
     * Bounds ([[ReadLimits]]). A call asks at most 1 024 keys and 128 ranges, its statement travels in at most
     * 262 144 bytes, and the rows its statement returns measure at most a sixth of the engine's answer bound (512 bytes
     * a row and its text): the rows of the keys the unit did not write itself and, of each range, its first rows, as
-    * many as its limit and the unit's own writes inside it. A call beyond one of them is refused with an
-    * `IllegalArgumentException` that names it, the first three before anything is sent. Such a refusal is no failed
-    * read: the unit may go on and read in smaller calls.
+    * many as its limit and the unit's own writes inside it. A call beyond one of the first three is refused with an
+    * `IllegalArgumentException` that names it, before anything is sent: the caller asked too much. A call whose rows
+    * measure too much is refused with [[AnswerTooLarge]], a type of its own, because it depends on what the store
+    * holds and a caller cannot know it beforehand: an adapter matches that type and reads the same keys and ranges by
+    * [[get]] and [[range]]. Neither refusal is a failed read: the unit goes on.
     *
     * Failures. Those of [[get]] and [[range]]: `unit-too-long` after the snapshot's deadline, `store-unavailable`
     * otherwise; each ends the unit. */
@@ -504,8 +523,8 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
     * one of `ranges`), a key with one value however often it is held, and that measure what the row says they
     * measure. Anything else is no answer ([[Answer.Unreadable]]), in particular no row at all: absence is told by the
     * one row, never by its lack.
-    * @throws IllegalArgumentException when the statement or the rows found are beyond the bounds of one call; the read
-    *   has not failed then */
+    * @throws IllegalArgumentException when the statement is beyond the bound of one call, and as [[AnswerTooLarge]]
+    *   when the rows found are; the read has not failed then */
   def all(keys: Vector[(String, String)], ranges: Vector[(KeyRange, Long)]): Map[(String, String), Row] = {
     val statement = Statements.all(at, keys, ranges, limits.answerBytes)
     require(Statements.travelled(statement) <= limits.statementBytes, s"getAll: the statement is longer than ${limits.statementBytes} bytes")
@@ -524,8 +543,7 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
       weight -> byKey
     }
     answers match {
-      case Vector((weight, _)) if weight > limits.answerBytes =>
-        throw new IllegalArgumentException(s"getAll: the rows found measure $weight bytes, more than ${limits.answerBytes}")
+      case Vector((weight, _)) if weight > limits.answerBytes => throw new AnswerTooLarge(weight, limits.answerBytes)
       case Vector((_, found)) => found
       // One row is the answer, also when nothing was found: none, or several, is no answer.
       case _ => failed(Answer.Unreadable)
