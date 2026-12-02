@@ -80,8 +80,8 @@ let
     // indexingPolicy.render cfg.indexing));
   # The selected store's readiness unit.
   readiness = store.readiness cfg;
-  # The executable with its heap bound, if one is set, before the command.
-  server = command: lib.concatStringsSep " " ([ "${cfg.package}/bin/haystack-server" ] ++ heap.arguments cfg.maxHeapMb ++ [ command "${serverConfig}" ]);
+  # The executable with its heap bound, if one is set, before the command, and what the command takes after the file.
+  server = command: options: lib.concatStringsSep " " ([ "${cfg.package}/bin/haystack-server" ] ++ heap.arguments cfg.maxHeapMb ++ [ command "${serverConfig}" ] ++ options);
   # The migration between the stores (migrateStore.enable). It and the server never run beside each other: each unit
   # has a runtime directory, which systemd makes when the unit starts and removes when it has stopped, and each asserts
   # that the other's is absent. So a start of either is refused while the other runs, and neither is stopped by a start
@@ -92,11 +92,46 @@ let
   # the migration is admitted, and the restart then starts the server beside it: systemd tests no assertion for a unit
   # that is already activating). The server's unit tests the migration's directory with a condition of its own
   # (ExecCondition), which runs at every start, automatic ones included, and skips the start without failing the unit.
-  # And the migration's unit asks the manager for the server's state before its command (store.serverStoppedCheck).
+  # And the migration's unit asks the manager for the server's state before its command (store.transferCheck).
+  # The way back (`revert-store`, and the same with `--target-unreachable`) has units of its own, which stand in that
+  # interlock as the migration's unit does and share its mark: the server's unit is the same with them as without
+  # them. Since the mark is shared, no two of the three run beside each other (store.transferCheck says how).
   serving = "haystack-serving";
   migrating = "haystack-migrating";
-  # What a server loads, and the password of the store that is not selected: migrate-store reads both sections.
+  # What a server loads, and the password of the store that is not selected: migrate-store and revert-store read
+  # both sections.
   migrationCredentials = credentials ++ storeCredentials.${if onClickhouse then store.postgresql else store.clickhouse};
+  transferUnit = name: "haystack-${name}.service";
+  # A unit of store.transfers, for an operator to start: no target wants it and an activation leaves it as it is,
+  # running or not. After both stores' readiness units, which a start of it brings up if they are down (Wants, not
+  # Requires: a restart of a store's unit must not start a run again by itself, and a readiness unit that fails does
+  # not keep the run from starting); the unit named for an unreachable target after PostgreSQL's alone
+  # (store.transferReadiness). A oneshot: the run has no bound of time (a migration grows with the store), the unit
+  # ends with the command's exit status, and the command's lines are in the journal.
+  transfer = name: let its = store.transfers.${name}; in lib.mkIf cfg.migrateStore.enable {
+    description = "Haystack ${its.summary} (an operator starts it; refused while haystack.service runs)";
+    after = store.transferReadiness name cfg;
+    wants = store.transferReadiness name cfg;
+    restartIfChanged = false;
+    # Not beside the server, and not beside another of these units, whose mark is the same.
+    unitConfig.AssertPathExists = [ "!/run/${serving}" "!/run/${migrating}" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStartPre = "${store.transferCheck { inherit pkgs name; systemctl = "${config.systemd.package}/bin/systemctl"; server = "haystack.service"; unit = transferUnit; }} /run/${migrating}";
+      ExecStart = server its.command its.options;
+      User = "haystack";
+      DynamicUser = true;
+      TimeoutStartSec = "infinity";
+      UMask = "0077";
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+      CapabilityBoundingSet = "";
+      LoadCredential = migrationCredentials;
+      RuntimeDirectory = migrating;
+    };
+  };
   # The store sections of the other services' modules, where a host has them: no key of theirs is Haystack's.
   otherStores = lib.genAttrs [ "chronicle" "manure" ] (name:
     let service = config.smind.services.${name} or null;
@@ -191,9 +226,9 @@ in
     };
     database = import ../lib/service-database-options.nix { inherit lib; name = "haystack"; optional = true; };
     inherit (store.options) storage clickhouse;
-    migrateStore = store.migrateStoreOptions { unit = "haystack-migrate-store.service"; server = "haystack.service"; };
+    migrateStore = store.migrateStoreOptions { unit = transferUnit; server = "haystack.service"; };
     maxHeapMb = heap.option {
-      units = "haystack.service (`serve`) and haystack-migrate-store.service (`migrate-store`); haystack-setup.service runs `check-config` and `migrate` without it, which do not grow with the store";
+      units = "haystack.service (`serve`), haystack-migrate-store.service (`migrate-store`) and the two units of going back (`revert-store`); haystack-setup.service runs `check-config` and `migrate` without it, which do not grow with the store";
       sizing = "On ClickHouse the heap follows the corpus (haystack/server/README.md, \"Heap\"): size it for eight searches at once, each four times the bytes of the current items; the migration needs less than a server of the same store. On PostgreSQL the process stayed below 100 MB at 3 000 items.";
     };
     indexing = indexingPolicy.options;
@@ -319,7 +354,7 @@ in
         after = [ "network.target" "haystack-setup.service" ];
         requires = [ "haystack-setup.service" ];
         serviceConfig = {
-          ExecStart = server "serve";
+          ExecStart = server "serve" [ ];
           User = "haystack";
           DynamicUser = true;
           Restart = "on-failure";
@@ -341,34 +376,10 @@ in
         unitConfig.AssertPathExists = "!/run/${migrating}";
       };
 
-      # `migrate-store` on the same file, for an operator to start: no target wants it and an activation leaves it as
-      # it is, running or not. After both stores' readiness units, which a start of it brings up if they are down
-      # (Wants, not Requires: a restart of a store's unit must not start a run again by itself). A oneshot: the run
-      # has no bound of time (it grows with the store), the unit ends with the command's exit status, and the
-      # command's lines are in the journal.
-      systemd.services.haystack-migrate-store = lib.mkIf cfg.migrateStore.enable {
-        description = "Haystack store migration from PostgreSQL to ClickHouse (an operator starts it; refused while haystack.service runs)";
-        after = store.bothReadiness cfg;
-        wants = store.bothReadiness cfg;
-        restartIfChanged = false;
-        unitConfig.AssertPathExists = "!/run/${serving}";
-        serviceConfig = {
-          Type = "oneshot";
-          ExecStartPre = store.serverStoppedCheck { inherit pkgs; systemctl = "${config.systemd.package}/bin/systemctl"; server = "haystack.service"; };
-          ExecStart = server "migrate-store";
-          User = "haystack";
-          DynamicUser = true;
-          TimeoutStartSec = "infinity";
-          UMask = "0077";
-          NoNewPrivileges = true;
-          ProtectSystem = "strict";
-          ProtectHome = true;
-          PrivateTmp = true;
-          CapabilityBoundingSet = "";
-          LoadCredential = migrationCredentials;
-          RuntimeDirectory = migrating;
-        };
-      };
+      # `migrate-store` and `revert-store` on the same file (migrateStore.enable).
+      systemd.services.haystack-migrate-store = transfer "migrate-store";
+      systemd.services.haystack-revert-store = transfer "revert-store";
+      systemd.services.haystack-revert-store-target-unreachable = transfer "revert-store-target-unreachable";
 
       # PostgreSQL's dump: only while PostgreSQL is the store.
       systemd.services.haystack-backup = lib.mkIf (cfg.backup.enable && !onClickhouse && cfg.database != null) {

@@ -34,11 +34,13 @@ let
   haystackOnPostgresql = stores.haystack.enable && !(store.selected cfg.haystack);
   haystackReadiness = store.readiness cfg.haystack;
   heap = import ../lib/native-heap-options.nix { inherit lib; };
-  # The executable with its heap bound, if one is set, before the command.
-  haystackServer = command: lib.concatStringsSep " " ([ "${cfg.haystack.package}/bin/haystack-server" ] ++ heap.arguments cfg.haystack.maxHeapMb ++ [ command "${haystackConfig}" ]);
-  # The migration between the stores (haystack.migrateStore.enable). It and the server never run beside each other:
-  # each unit has a runtime directory, which systemd makes when the unit starts and removes when it has stopped, and
-  # each asserts that the other's is absent (nix/nixos/haystack.nix says why not `Conflicts=`).
+  # The executable with its heap bound, if one is set, before the command, and what the command takes after the file.
+  haystackServer = command: options: lib.concatStringsSep " " ([ "${cfg.haystack.package}/bin/haystack-server" ] ++ heap.arguments cfg.haystack.maxHeapMb ++ [ command "${haystackConfig}" ] ++ options);
+  # The migration between the stores and the way back (haystack.migrateStore.enable; store.transfers). Their units
+  # and the server never run beside each other: the server's unit has a runtime directory and they have one between
+  # them, which systemd makes when a unit starts and removes when it has stopped, and each side asserts that the
+  # other's is absent (nix/nixos/haystack.nix says why not `Conflicts=`). No two of them run beside each other
+  # either (store.transferCheck says how).
   haystackMigration = stores.haystack.enable && cfg.haystack.migrateStore.enable;
   haystackServing = "${cfg.unitPrefix}-haystack-serving";
   haystackMigrating = "${cfg.unitPrefix}-haystack-migrating";
@@ -556,7 +558,7 @@ in
         Install.WantedBy = [ "default.target" ];
       };
       "${cfg.unitPrefix}-haystack" =
-        let base = unit "Agentic services native Haystack" (setupDeps ++ [ "${cfg.unitPrefix}-haystack-migrate.service" ]) (haystackServer "serve");
+        let base = unit "Agentic services native Haystack" (setupDeps ++ [ "${cfg.unitPrefix}-haystack-migrate.service" ]) (haystackServer "serve" [ ]);
         in base // {
           Unit = { Description = "Agentic services native Haystack"; After = setupDeps ++ [ "${cfg.unitPrefix}-haystack-migrate.service" ]; Wants = setupDeps; Requires = [ "${cfg.unitPrefix}-haystack-migrate.service" ]; }
             # Not while the migration runs: what a server writes to PostgreSQL then is not carried.
@@ -570,31 +572,32 @@ in
           };
         };
     }
-    # `migrate-store` on the same file, for an operator to start: it has no Install section, and a switch leaves it as
-    # it is, running or not. After both stores' readiness units, which a start of it brings up if they are down (Wants,
-    # not Requires: a restart of a store's unit must not start a run again by itself). A oneshot: the run has no bound
-    # of time (it grows with the store), the unit ends with the command's exit status, and the command's lines are in
-    # the journal. The password files are named by the configuration, as for the server.
-    // lib.optionalAttrs haystackMigration {
-      "${cfg.unitPrefix}-haystack-migrate-store" = {
-        Unit = {
-          Description = "Haystack store migration from PostgreSQL to ClickHouse (an operator starts it; refused while ${cfg.unitPrefix}-haystack.service runs)";
-          After = setupDeps ++ store.bothReadiness cfg.haystack;
-          Wants = setupDeps ++ store.bothReadiness cfg.haystack;
-          AssertPathExists = "!%t/${haystackServing}";
-          X-SwitchMethod = "keep-old";
-        };
-        Service = {
-          Type = "oneshot";
-          ExecStartPre = "${store.serverStoppedCheck { inherit pkgs; systemctl = "${pkgs.systemd}/bin/systemctl --user"; server = "${cfg.unitPrefix}-haystack.service"; }}";
-          ExecStart = haystackServer "migrate-store";
-          RuntimeDirectory = haystackMigrating;
-          UMask = "0077";
-          NoNewPrivileges = true;
-          TimeoutStartSec = "infinity";
-        };
+    # `migrate-store` and `revert-store` on the same file, each a unit for an operator to start: it has no Install
+    # section, and a switch leaves it as it is, running or not. After both stores' readiness units, which a start of
+    # it brings up if they are down (Wants, not Requires: a restart of a store's unit must not start a run again by
+    # itself, and a readiness unit that fails does not keep the run from starting); the unit named for an unreachable
+    # target after PostgreSQL's alone (store.transferReadiness). A oneshot: the run has no bound of time (a migration
+    # grows with the store), the unit ends with the command's exit status, and the command's lines are in the
+    # journal. The password files are named by the configuration, as for the server.
+    // lib.optionalAttrs haystackMigration (lib.mapAttrs' (name: its: lib.nameValuePair "${cfg.unitPrefix}-haystack-${name}" {
+      Unit = {
+        Description = "Haystack ${its.summary} (an operator starts it; refused while ${cfg.unitPrefix}-haystack.service runs)";
+        After = setupDeps ++ store.transferReadiness name cfg.haystack;
+        Wants = setupDeps ++ store.transferReadiness name cfg.haystack;
+        # Not beside the server, and not beside another of these units, whose mark is the same.
+        AssertPathExists = [ "!%t/${haystackServing}" "!%t/${haystackMigrating}" ];
+        X-SwitchMethod = "keep-old";
       };
-    }
+      Service = {
+        Type = "oneshot";
+        ExecStartPre = "${store.transferCheck { inherit pkgs name; systemctl = "${pkgs.systemd}/bin/systemctl --user"; server = "${cfg.unitPrefix}-haystack.service"; unit = other: "${cfg.unitPrefix}-haystack-${other}.service"; }} %t/${haystackMigrating}";
+        ExecStart = haystackServer its.command its.options;
+        RuntimeDirectory = haystackMigrating;
+        UMask = "0077";
+        NoNewPrivileges = true;
+        TimeoutStartSec = "infinity";
+      };
+    }) store.transfers)
     # PostgreSQL's dump: only while PostgreSQL is Haystack's store.
     // lib.optionalAttrs haystackOnPostgresql {
       "${cfg.unitPrefix}-haystack-backup" = {
