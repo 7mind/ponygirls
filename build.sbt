@@ -167,12 +167,18 @@ lazy val ClickHouseSuites = config("clickHouseSuites").extend(Test)
 // haystackServer/ProvisionedSuites/testFull). They cannot create a database, so they are in neither of the two configurations above.
 lazy val ProvisionedSuites = config("provisionedSuites").extend(Test)
 def onProvisioned(suite: String): Boolean = suite.contains("Provisioned")
-def onClickHouse(suite: String): Boolean = suite.contains("ClickHouse") && !onProvisioned(suite)
-// The ClickHouse storage composes the engine and the two shared adapters; its suites take the engine's owned-server fixtures by a test-to-test dependency.
-lazy val haystackServer = project.in(file("haystack/server")).dependsOn(haystackContracts, serviceRuntime, serviceAuth, losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse).configs(ClickHouseSuites, ProvisionedSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(ProvisionedSuites)(Defaults.testTasks)).settings(
-  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite) && !onProvisioned(suite)),
+// The suites of the migration from PostgreSQL to ClickHouse: the classes whose names hold "BothStores" need an owned PostgreSQL cluster and an owned ClickHouse
+// server in one run (haystack/scripts/test-both-stores.sh: haystackServer/BothStoresSuites/testFull), so they are in none of the configurations above.
+lazy val BothStoresSuites = config("bothStoresSuites").extend(Test)
+def onBothStores(suite: String): Boolean = suite.contains("BothStores")
+def onClickHouse(suite: String): Boolean = suite.contains("ClickHouse") && !onProvisioned(suite) && !onBothStores(suite)
+// The ClickHouse storage composes the engine and the two shared adapters; its suites take the engine's owned-server fixtures by a test-to-test dependency,
+// and the corpus of account rows that the migration's suites carry from the account library's test sources (AccountTransferSupport) the same way.
+lazy val haystackServer = project.in(file("haystack/server")).dependsOn(haystackContracts, serviceRuntime, serviceAuth % "compile->compile;test->test", losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse).configs(ClickHouseSuites, ProvisionedSuites, BothStoresSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(ProvisionedSuites)(Defaults.testTasks) ++ inConfig(BothStoresSuites)(Defaults.testTasks)).settings(
+  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite) && !onProvisioned(suite) && !onBothStores(suite)),
   ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
   ProvisionedSuites / testOptions := Seq(Tests.Filter(onProvisioned)),
+  BothStoresSuites / testOptions := Seq(Tests.Filter(onBothStores)),
   name := "haystack-server",
   Compile / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "migrations",
   Compile / mainClass := Some("haystack.Main"),

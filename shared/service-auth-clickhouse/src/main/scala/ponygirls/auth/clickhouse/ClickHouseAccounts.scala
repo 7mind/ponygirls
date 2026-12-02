@@ -1,7 +1,7 @@
 package ponygirls.auth.clickhouse
 
 import java.time.Clock
-import ponygirls.auth.{AccountFailure, AccountReads, AccountStore, IdentityHistory, IndexingPreference, IndexingService, RepositoryAccountReads,
+import ponygirls.auth.{AccountExport, AccountFailure, AccountReads, AccountRecord, AccountStore, IdentityHistory, IndexingPreference, IndexingService, RepositoryAccountReads,
   RepositoryAccountStore}
 import ponygirls.clickhouse.{ReadView, WriteView}
 
@@ -63,4 +63,16 @@ object ClickHouseAccounts {
     * by [[IndexingPreferenceLayout]]. */
   def preference(view: ReadView, service: IndexingService, owner: String): IndexingPreference =
     PreferenceRows.read(new UnitRows(view, None), PreferenceRows.key(service, owner))
+
+  /** Whether the state of the caller's unit holds the layout of the account kinds this code reads: a store that holds
+    * none, or another, gives no export. Nothing is written. */
+  def current(view: ReadView): Boolean = view.get(AccountKinds.Layout, VersionKey).exists(_.body == LayoutVersion.toString)
+  /** The account rows of the state of the caller's unit for a migration, with the indexing preferences of `service`:
+    * each piece a bounded read of that unit ([[AccountTransferRows.exported]]). A caller whose pieces are units of
+    * their own keeps them at one state itself. */
+  def exported(view: ReadView, service: IndexingService): AccountExport = AccountTransferRows.exported(view, service)
+  /** One piece of an account import in the caller's unit, which holds the records with whatever else the caller
+    * commits with them: every record through the calls the row stores have for a new row, or an
+    * `AccountImportRefused`, after which the unit must not commit ([[AccountTransferRows.imported]]). */
+  def imported(view: WriteView, records: Vector[AccountRecord]): Unit = AccountTransferRows.imported(view, records)
 }

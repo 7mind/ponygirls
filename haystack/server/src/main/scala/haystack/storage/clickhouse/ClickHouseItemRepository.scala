@@ -4,7 +4,7 @@ import cats.effect.IO
 import haystack.domain.*
 import haystack.query.{Search, SearchInput, SearchResult}
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
-import haystack.storage.{CommitSuccess, ItemRepository, Mutation}
+import haystack.storage.{CommitSuccess, ImportRules, ItemRepository, Mutation, RecordedWrite, RevisionSnapshot, StoreImport, TransferRefusal, TransferRefused}
 import java.time.Instant
 import ponygirls.auth.{IndexingPolicy, IndexingService}
 import ponygirls.auth.clickhouse.ClickHouseAccounts
@@ -106,13 +106,21 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     }
   }.flatMap(IO.fromEither)
 
-  private def write(view: WriteView, item: String, stored: StoredItem, token: String): Unit = {
-    val at = Keys.revision(item, stored.revision)
+  /** The item's own row and its weight: what a read of the current items goes by. */
+  private def head(view: WriteView, stored: StoredItem): Unit = {
     val row = ItemRow.row(stored)
     view.put(row)
     view.put(WeightRow.row(row))
+  }
+  /** The revision's row and its text: what `history` and `revision` read. */
+  private def revisionRows(view: WriteView, item: String, stored: StoredItem, token: String): Unit = {
+    val at = Keys.revision(item, stored.revision)
     view.put(RevisionRow(stored.metadata, token).row(at))
     view.put(Row(HaystackKinds.Document, at, stored.documentCanonical, Columns.empty))
+  }
+  private def write(view: WriteView, item: String, stored: StoredItem, token: String): Unit = {
+    head(view, stored)
+    revisionRows(view, item, stored, token)
     // In the unit that writes the item: a projection the index refuses leaves neither the revision nor its recorded outcome.
     projection.foreach(shared => shared.index.on(view).put(shared.policy.project(stored)))
   }
@@ -122,6 +130,50 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     val key = Keys.identity(Keys.folded(identity))
     if (view.get(HaystackKinds.Identity, key).isEmpty) view.put(Row(HaystackKinds.Identity, key, "", Columns.empty))
   }
+
+  /** The revisions of one piece of an import, in the caller's unit ([[haystack.storage.StoreImport]]), by the rows a
+    * commit writes: every revision's row and text, the item's own row and its weight with its current revision, and
+    * the identities the revision names. No projection: the index is start-up's. `opened` and `reached` are what the
+    * import's marker held before the piece; the answer is what it holds after it.
+    *
+    * An item arrives once, and the store's rows show it without a read of them for most items: the store was empty
+    * when the import began and every item since came through here, in units that kept the greatest key of an item
+    * (`reached`), so a key beyond it is the key of no item. A key at or before it is looked up, by the item's weight,
+    * which every item has from the unit that took its current revision (and no item is begun before the one before it
+    * has that). */
+  private[clickhouse] def restore(view: WriteView, records: Vector[RevisionSnapshot], opened: Option[ImportRules.OpenItem], reached: String): (Option[ImportRules.OpenItem], String) = unreadable {
+    var open = opened
+    var high = reached
+    val retained = scala.collection.mutable.Set.empty[String]
+    records.foreach { record =>
+      val begins = open.isEmpty
+      val (next, stored) = ImportRules.next(open, record)
+      val item = stored.key.qualified
+      if (begins) {
+        if (item.compareTo(high) > 0) high = item
+        else if (view.get(HaystackKinds.Weight, item).nonEmpty) throw TransferRefused(TransferRefusal.Duplicate)
+      }
+      revisionRows(view, item, stored, record.tokenId)
+      if (record.current) head(view, stored)
+      Vector(stored.metadata.createdBy, stored.metadata.modifiedBy).foreach(name => if (retained.add(name)) retain(view, name))
+      open = next
+    }
+    (open, high)
+  }
+  /** The recorded writes of one piece of an import, in the caller's unit, by the row a commit records: one for an
+    * identity, which is looked up first, and the identity it names. */
+  private[clickhouse] def restoreWrites(view: WriteView, records: Vector[RecordedWrite]): Unit = unreadable {
+    val retained = scala.collection.mutable.Set.empty[String]
+    records.foreach { record =>
+      ImportRules.write(record)
+      val identity = Keys.write(Principal(record.userId, "", record.tokenId), record.requestId)
+      if (view.get(HaystackKinds.Write, identity).nonEmpty) throw TransferRefused(TransferRefusal.Duplicate)
+      view.put(WriteRow(record.userId, record.tokenId, record.requestId, record.digest.format, record.digest.hex, record.outcome, record.at).row(identity))
+      if (retained.add(record.userId)) retain(view, record.userId)
+    }
+  }
+  /** A text the engine does not keep (one that UTF-8 cannot encode) is a record the store's readers do not read. */
+  private def unreadable[A](body: => A): A = try body catch { case _: IllegalArgumentException => throw TransferRefused(TransferRefusal.InvalidRecord) }
 
   /** Start-up, where the repository projects: every current item in key order, page by page, each page in one unit
     * of the engine, which reads the page's items and decides at that one state what is left to do for them.
@@ -161,6 +213,8 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     /** One unit: the page of at most `rows` items after `after`. Where the next page begins and how many items it
       * may hold; none when no item follows. */
     def page(after: String, rows: Int): IO[Option[(String, Int)]] = engine.write { view =>
+      // A store in the middle of an import is not a server's to project: its first unit says so.
+      if (after.isEmpty && view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).exists(_.body == HaystackKinds.ImportingLayout)) throw Fault("config", StoreImport.UnfinishedText)
       val read = ItemRow.page(view, after, rows, pageBytes)
       val index = shared.index.on(view)
       val projected = read.items.map(shared.policy.project)
