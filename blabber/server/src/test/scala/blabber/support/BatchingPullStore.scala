@@ -24,9 +24,9 @@ import ponygirls.auth.IndexingPolicy
   * What a step tells the rule of a pull's participant between its answer and the step ([[PullRule.Since]]) is one of
   * two modes.
   *
-  * '''Comparing''' ([[BatchingPullStore.over]]; the legs named `Batching…`). The store knows nothing
-  * ([[PullRule.Since.Unknown]]): the rule decides the pull again when its participant or the head of its room is no
-  * longer what the answer's state had.
+  * '''Comparing''' ([[BatchingPullStore.over]]; the legs named `Batching…` but those named `BatchingByMark…`). The
+  * store knows nothing ([[PullRule.Since.Unknown]]): the rule decides the pull again when its participant or the head
+  * of its room is no longer what the answer's state had.
   *
   * '''By its own mark''' ([[BatchingPullStore.marking]]), as an adapter does that keeps with a participant's row a
   * count of the writes of it that are no acknowledgement. The store keeps such a count for each participant, raised
@@ -35,16 +35,22 @@ import ponygirls.auth.IndexingPolicy
   * `expire` changed or deleted, found by reading the room's participants before and after the call. A pull's mark is
   * the count of its participant; a step says [[PullRule.Since.OnlyAcknowledgements]] for a pull whose participant
   * still has the count of its mark, so that its answer stands although a message was stored meanwhile, and
-  * [[PullRule.Since.Written]] otherwise. Two orders keep the mark sound, and neither has a case (a held case places
-  * nothing inside the end of a unit of work):
+  * [[PullRule.Since.Written]] otherwise. Two orders keep the mark sound, and no held case places anything where
+  * they matter, inside the end of a unit of work or between a pull's mark and its read:
   *
   *  - The counts of a unit are applied as the last thing its work does, inside the inner store's unit and so under
   *    the in-memory store's lock: no step runs between a unit's end and its counts. A unit that the inner store
   *    fails after its work has counted for nothing, and the pulls of the participants it named are decided again
-  *    without need.
+  *    without need. What holds this order is a race, the port's contract of a pull on this mode
+  *    (`BatchingByMarkChatPullSuite`, a pull and an attach of its session at the same time): with the counts applied
+  *    after the unit it failed in each of the seven runs made.
   *  - A pull's mark is taken before its answer is read: a write of the participant that falls between the two can
   *    only make the pull be decided again. Taken after the read, the mark would hold a write that the answer's state
-  *    does not, and the answer would stand across it.
+  *    does not, and the answer would stand across it. No case holds this order: with the mark taken after the read
+  *    every case passed in seven runs.
+  *
+  * What an `expire` deleted is counted although no case can tell: a participant that retention deletes has left
+  * before, by a `leave` or an `absent` that was counted.
   *
   * In this mode the inner store must run its units of work one at a time, as the in-memory store does, and every
   * unit that writes a participant must come through this store: a write made on the inner store behind it is not
