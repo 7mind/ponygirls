@@ -625,8 +625,17 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   }}
   test("with imperative accounts on the window is consulted once per attempt: the eleventh wrong password is refused, not the sixth") { world() { w =>
     w.snapshot.set(switchedOn)
-    (1 to AttemptLimiter.RequestsPerAddress).foreach(n => assertEquals(attempt(w, "192.0.2.1", WrongLogin)._1.status, Status.Unauthorized, s"attempt $n"))
-    assertEquals(attempt(w, "192.0.2.1", WrongLogin)._1.status, Status.TooManyRequests)
+    /** The units of work `request` entered. */
+    def units(request: => Status): (Status, Int) = {
+      val before = w.store.transactions.get
+      (request, w.store.transactions.get - before)
+    }
+    val admitted = (1 to AttemptLimiter.RequestsPerAddress).toVector.map(_ => units(attempt(w, "192.0.2.1", WrongLogin)._1.status))
+    // An admitted attempt is the declared sign-in's two units of work: the one that ends for want of the password's
+    // verification and the one that decides. The dispatcher hands a declared login on without a unit of its own.
+    assertEquals(admitted.distinct, Vector((Status.Unauthorized, 2)), "the admitted attempts, each with the units of work it entered")
+    // The eleventh is refused by the window before anything of the store: it verifies nothing and enters no unit of work.
+    assertEquals(units(attempt(w, "192.0.2.1", WrongLogin)._1.status), (Status.TooManyRequests, 0))
     assertEquals(w.store.verifications.get, AttemptLimiter.RequestsPerAddress)
   }}
   test("a second factor still needed and an approval still needed keep their slots") { world() { w =>
@@ -646,13 +655,15 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       w.store.pause.set(entered.complete(()) *> release.get)
       val holder = (w.send(streamed("192.0.2.9", bytes("""{"login":"nobody","password":"synthetic-wrong-password"}"""))).start <* entered.get).unsafeRunSync()
       w.snapshot.set(switchedOff)
+      // The holder waits before its first unit of work begins: whatever is entered now is the turned-away attempt's.
+      val units = w.store.transactions.get
       val (turnedAway, body) = attempt(w, "192.0.2.1", RightLogin)
-      val verified = w.store.verifications.get
+      val (verified, unitsEntered) = (w.store.verifications.get, w.store.transactions.get - units)
       release.complete(()).unsafeRunSync()
       holder.joinWithNever.unsafeRunSync()
       assertEquals((turnedAway.status, code(body), retryAfter(turnedAway), setCookie(turnedAway).isEmpty),
         (Status.ServiceUnavailable, Some("unavailable"), Some(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString), true))
-      assertEquals(verified, 0)
+      assertEquals((verified, unitsEntered), (0, 0), "the verifications made so far, and the units of work the turned-away attempt entered")
       ninthWrongThenRefused(w, "192.0.2.1")
     }
   }
@@ -710,12 +721,13 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     val (first, verified, again) = w.service.admitting("192.0.2.1") { attempt =>
       for {
         first <- w.service.login(attempt, "alice", "synthetic-wrong-password", None).attempt
-        verified <- IO(w.store.verifications.get)
+        verified <- IO((w.store.verifications.get, w.store.transactions.get))
         again <- w.service.login(attempt, "alice", Password, None).attempt
       } yield (first, verified, again)
     }(_ => false).unsafeRunSync().fold(_ => fail("the window refused the first attempt"), identity)
     assert(first.isLeft, "a wrong password signed in")
-    assertEquals((again.left.toOption.map(_.getClass.getSimpleName), w.store.verifications.get), (Some("IllegalStateException"), verified))
+    // The second use verifies nothing and enters no unit of work: both counts are as the first use left them.
+    assertEquals((again.left.toOption.map(_.getClass.getSimpleName), (w.store.verifications.get, w.store.transactions.get)), (Some("IllegalStateException"), verified))
   }}
 
   // ---- standing that ends when a unit of work begins ----
