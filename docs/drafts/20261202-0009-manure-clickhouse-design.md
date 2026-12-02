@@ -419,7 +419,7 @@ section 3.2 (three rows a grant, one a receipt).
 | Operation | What it removes | Why no limit bounds it |
 |---|---|---|
 | `sweepGrants` | three tombstones for each grant that expired since the last pass | every grant made in a sweep's interval |
-| `revokeCredential`: a sign-out, the revocation of an issued token, a sign-in that replaces a session, a configured token's logout `[R Auth.scala:196, 218, 222]` `[R Artifacts.scala:311]` | three for each grant the credential made | A credential's content grants are bounded for each artifact only (`max_grants_per_artifact`, 10 000), and it makes them for every internal artifact, 600 a minute through each of two routes (`createGrant` and then `redeem`, which has no limit of its own) `[R Http.scala:106, 363, 758, 904-907]`. The engine's bound is 349 483 grants: 35 artifacts and under ten hours at the defaults, inside the grants' 24 h |
+| `revokeCredential`: a sign-out, the revocation of an issued token, a sign-in that replaces a session, a bearer token's logout `[R Auth.scala:196, 218, 222]` `[R Artifacts.scala:311]` | three for each grant the credential made | A credential's content grants are bounded for each artifact only (`max_grants_per_artifact`, 10 000), and it makes them for every internal artifact, 600 a minute through each of two routes (`createGrant` and then `redeem`, which has no limit of its own) `[R Http.scala:106, 363, 758, 904-907]`. The engine's bound is 349 483 grants: 35 artifacts and under ten hours at the defaults, inside the grants' 24 h |
 | `revokeArtifact` (a patch that changes the visibility, a rotation) and `delete` | three for each content grant of the artifact (`max_grants_per_artifact` at the most) and for each of its one-time grants | one-time grants have no bound an artifact; they leave with the sweep |
 | `delete` | one for each snapshot of the artifact | a snapshot is kept for each version that was ever projected and lives as long as its artifact `[R Search.scala:62-64]`: one more with each patch of a ready artifact's name, visibility or expiry, 600 a minute |
 
@@ -435,9 +435,9 @@ PostgreSQL never answers `true`, so its units stay the ones it has:
   all the same, and what is left leaves with the grants' sweep when it expires. Nothing new is relied on: a
   configured token whose hash file is removed has its grants left in the store today, and none is honoured
   `[R Auth.scala:53-55]`.
-  A configured token's own logout ends no credential `[R Http.scala:369-371]`: its grants are removed part by part
-  and the request answers when none is left; after a failure in between the rest is as it was, and the logout is
-  made again.
+  A bearer token's own logout ends no credential, it removes the grants the token made `[R Http.scala:369-371]`:
+  they are removed part by part and the request answers when none is left; after a failure in between the rest is
+  as it was, and the logout is made again.
 - **`revokeArtifact` in `patch`.** The call precedes the change in its unit today `[R Artifacts.scala:96-97]`.
   While it answers `true` the unit ends there, with grants removed and the artifact as it was, and the operation
   runs again inside the gate; the visibility changes in the unit in which the call answers `false`. No grant of the
