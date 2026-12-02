@@ -367,6 +367,25 @@ object ClaimOrderSetting {
 }
 /** The archive of sources and the queue of their indexing jobs.
   *
+  * '''Units of work, and the store's failures.''' Every operation of this port that writes is one atomic unit of work,
+  * or a sequence of them that its paragraph states (a claim's two; a publication's start, parts and switch): a unit
+  * takes effect whole or not at all, and no reader finds a part of it. Where two units are said to take effect one
+  * after the other, or one is said not to take effect inside another (a claim's take and a revision switch of its
+  * source; a failure record and a renewal of its job; a switch and a purge of its source), the sentence states the
+  * effect, not how a store brings it about. A store may make the later unit wait for the earlier (PostgreSQL, by the
+  * rows each holds); a store that cannot make it wait decides the later one against what the earlier left or refuses
+  * it, [[StorageFailureClass.ConflictWithWriter]], and nothing of the refused unit exists: its caller makes it again.
+  * Such a store may order more units than the port asks for (all that write, whatever they name), and so refuse a
+  * unit for one that touched nothing of its own; it never orders fewer. A store may also bound a unit: in how long it
+  * lasts ([[StorageFailureClass.DeadlineExceeded]], the common `unit-too-long`: on PostgreSQL the time limit of a
+  * statement, on a store that bounds the unit itself its time from the unit's first read to its commit) and in how
+  * much it changes ([[StorageFailureClass.UnitTooLarge]], `unit-too-large`; PostgreSQL has no such bound). After either
+  * nothing of the unit exists. The units of this port are short and do not grow with the archive, with these
+  * exceptions, which a store that bounds a unit has to keep within its bounds by what it puts into the unit: an
+  * ingest (the revision's content), a claim (the jobs it ends on its way), and a publication's start and switch (what
+  * the job's other runs staged; the generation's tags, the rebuild's retirements). A failure of the store itself is a
+  * [[StorageFailure]], whose class says what its caller may assume ([[StorageFailureClass]]).
+  *
   * '''Claims and the store's clock.''' A claim gives its caller one attempt of a job until the end of its lease, and
   * charges that attempt to the job's attempts; only a claim that replaces a Running attempt made in another indexing
   * epoch than its owner's current one charges none (it takes that attempt's place, and its charge). Leases and holds
@@ -421,20 +440,30 @@ object ClaimOrderSetting {
   *    are not all written and writes from there, that step's rows again (so a step's rows must be the same each time; a
   *    store keeps a row as first written, and a passage's final values when it closes). A last phase, which keeps no
   *    steps, makes the staged pieces searchable (still invisible) and is written anew by every repeat, the part named by
-  *    the attempt's resume hint first ([[ClaimAttempt]]). Then the switch, once: after it the job is Complete and no claim
+  *    the attempt's resume hint first ([[ClaimAttempt]]). A store that makes a piece searchable as it stages it, and
+  *    visible only through the published generation that holds it, has no last phase, and its resume hint names
+  *    nothing. Then the switch, once: after it the job is Complete and no claim
   *    of it is current. A publication of another run of the job (a Complete job's retry, a rebuild), over another parent
   *    or under another horizon continues nothing: what the job had staged before is abandoned at its start. Embedding
   *    parts of the run that are discarded (`discardCheckpoints`) make its staged pieces be written again from the first
-  *    step. Two attempts of one job never write staged parts at once: a publication that finds an earlier
-  *    attempt of its job still writing fails with a [[StorageFailure]] of class LeftoverStaging and has written nothing.
+  *    step. Two attempts of one job never add parts to the job's staged generation at once, and nothing that an
+  *    attempt writes after its successor began its own staging becomes part of a generation. A store on which a part
+  *    in flight can still complete when its attempt has lost the job (PostgreSQL, below) keeps this by making the
+  *    successor wait for that part, within a bound: a publication that then still finds an earlier attempt of its job
+  *    writing fails with a [[StorageFailure]] of class LeftoverStaging and has written nothing. A store that records a
+  *    part only under a current claim keeps it by that record: what an attempt that lost its job still writes is
+  *    never recorded, so it is no part of any generation, cannot become visible, and is removed by the store; such a
+  *    store never raises LeftoverStaging.
   *  - ''A claim that is no longer current publishes nothing.'' The start and the switch need a current claim that its
   *    owner's indexing admits (indexing on, in the claim's indexing epoch). A part between them is begun only while
   *    the owner's indexing admits the claim, the claim's job is Running under the claim's fence and run with its lease
-  *    not ended, and the run owns the staged generation, which it then owns until the part ends. Nothing fences the
-  *    part's own write: a part in flight when the lease ends or the job is claimed again may still complete. It writes
-  *    rows of its run, which a later claim of that run would write alike, and a later attempt begins its own staging
-  *    only after it has ended (or fails LeftoverStaging, as above). So an attempt that lost its job stops at its next
-  *    part, and the switch decides again. A publication of a claim that the owner's indexing no longer admits stages
+  *    not ended, and the run owns the staged generation, which it then owns until the part ends. A store need not
+  *    fence the part's own write. On one that does not (PostgreSQL), a part in flight when the lease ends or the job
+  *    is claimed again may still complete: it writes rows of its run, which a later claim of that run would write
+  *    alike, and a later attempt begins its own staging only after it has ended (or fails LeftoverStaging, as above).
+  *    A store may fence it: there a part in flight when the lease ends is not written, nothing of it is part of the
+  *    generation, and the next attempt writes it. Either way an attempt that lost its job stops at its next part at
+  *    the latest, and the switch decides again. A publication of a claim that the owner's indexing no longer admits stages
   *    and switches nothing from then on, wherever it stands (at its start, at a part, at the switch): it answers false
   *    and leaves the job as it is, and the record of the attempt then parks the job (`fail`). What a publication staged
   *    stays staged and invisible for the job's run, a later claim of which continues it. A staged generation that no
@@ -478,6 +507,19 @@ trait SessionArchive extends IndexCheckpoints with JobClaims {
   /** Returns a claimed job to the queue without counting the attempt, recording its window count. A job whose source has
     * a newer revision ends superseded instead and false is returned. */
   def defer(claim: Claim, totalWindows: Int): Boolean
+  /** Renews the lease of a claim that is current: its end becomes `leaseSeconds` after the store's clock at the
+    * renewal, and true is answered; false, and nothing is written, for a claim that is no longer current. A renewal by
+    * an attempt that committed progress returns the job's count of consecutive failures to 0 (''Holds''). A renewal is
+    * one short unit. Where a store can, it keeps what lasts long out of a renewal's way, so that a lease is not lost
+    * to the store's own work; the port does not promise it of every store and every configuration. PostgreSQL, with
+    * a pool of more than one connection, keeps capacity for renewals that no other work takes (they wait for a
+    * connection behind no publication's statements, failure records or other units), and a renewal waits there only
+    * for a unit that holds a row its claim is checked against; with a pool of one connection it has one admission for
+    * everything, and a statement that lasts long, a publication's among them, delays renewals too. A store that
+    * orders its units of work lets a renewal wait for the units in front of it, each short (what lasts long, a
+    * publication's parts and a revision's content, is written outside units), and may refuse it for another process's
+    * commit ([[StorageFailureClass.ConflictWithWriter]]), after which the lease is as it was and the caller renews
+    * again. A worker renews long before the lease's end (Worker.Leases) for all of these. */
   def renew(claim: Claim, leaseSeconds: Int): Boolean
   /** Final authorization after model request admission. This transaction ends before dispatch. */
   def authorizeModelDispatch(claim: Claim): Unit
@@ -490,7 +532,9 @@ trait SessionArchive extends IndexCheckpoints with JobClaims {
     * False as well when an earlier call of the claim already switched (the claim is no longer current then): the answer
     * does not tell these apart. `invalid` when the claim's profile publishes no passages or a piece's vector is not of
     * the configured dimensions. A failure of the store inside a part is a [[StorageFailure]]; whatever its class, the
-    * parts written before it stay staged. */
+    * parts written before it stay staged. So a publication that the store refused because another writer committed
+    * first ([[StorageFailureClass.ConflictWithWriter]]) is made again by its caller as a repeat is: it continues
+    * after the parts that are written. */
   def publishProblems(claim: Claim, rows: ProblemRows): Boolean
   /** The published generation that the claim's publication may continue as the next version of its lineage (ingest-limits
     * spec §5.6.2, eligibility), None for a full publication (a root). Some only when all of this holds: incremental

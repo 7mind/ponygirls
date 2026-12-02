@@ -658,6 +658,8 @@ viewers on purpose; raw bytes are still served) to the mounted configuration. `c
 directories, so only a started `serve` shows the problem. A complete image configuration is in
 [backend/README.md](backend/README.md#oci-image-configuration-and-upgrade-requirement).
 
+**Upgrade to the release whose account tables gain three columns** (`shared/service-auth/README.md`, "A first start of this release on a database"): make the first start of this release with no other process of the service serving on the database (the previous release, a stand-by, a second host): beside one, a single request of that process or the start itself may fail once with a deadlock that PostgreSQL ends (`40P01`), and is made again; the previous release keeps starting and serving on the database afterwards.
+
 ## Tests (what runs where — and what does not count)
 
 - Full verification, the evidence for a finished change: `scripts/verify manure`
