@@ -281,7 +281,7 @@ that ends the unit.
 
 | Limit (`RequestLimits`) | The server takes | Beyond it the server answers | Its setting, and where the server reads it | What can reach it |
 |---|---|---|---|---|
-| the fields of a request's line | 1 000 | HTTP 500, code 1000, "Too many form fields" | `http_max_fields`, of its configuration | an adapter's own statement, by its parameters and its tables' kinds and prefixes (eight tables of 128 prefixes are 1 071 fields). Several reads in one statement stay below it by their own bounds (808); every other statement of the engine has a number that no caller changes (47 for a commit) |
+| the fields of a request's line | 1 000 | HTTP 500, code 1000, "Too many form fields" | `http_max_fields`, of its configuration | an adapter's own statement, by its parameters and its tables' kinds and prefixes (eight tables of 128 prefixes are 1 071 fields). Several reads in one statement stay below it by their own bounds (808); every other statement of the engine has a number that no caller changes (48 for a commit: the statement and its id, 4 of every statement, 11 overflow modes, 20 settings sent as written and 11 of the commit's own) |
 | a field's name as the line holds it | 4 096 bytes | HTTP 500, code 1000, "Field name too long" | `http_max_field_name_size`, of its configuration | nothing the engine sends: its names, and those of an adapter's parameters, are 70 bytes at the most |
 | a field's value as the line holds it | 131 072 bytes | HTTP 500, code 1000, "Field value too long" | `http_max_field_value_size`, of its configuration | a kind, a key, a prefix or a bound of a read; a parameter of an adapter's statement; the namespace, the source and the stage of a staged read; and an adapter's statement itself in a writing unit with rows of its own under a declared table, where the statement is a field of the line |
 | the line of a request (its target: `/?` and the fields) | 1 048 576 bytes | HTTP 400 without a code, "HTTP request URI invalid or too long" | `http_max_uri_size`, of its configuration | several reads in one statement and an adapter's statement, by their keys, prefixes and parameters together |
@@ -351,8 +351,9 @@ characters is a line beyond 4 096.
 
 The engine sends the server's limit with every statement that carries a unit's rows, the block (a void header too)
 and a range read or an adapter's statement beside which the unit's own rows travel, at its bound and 64 bytes
-(`UnitLimits.RowJsonRoom`: the twenty digits a slot may have, and the two bytes by which the server was seen to
-measure a row of two megabytes beyond its own; in production that is the server's default). By the engine's rule
+(`UnitLimits.RowJsonRoom`: the twenty digits a slot may have, with spare; the server measured a block's row at
+exactly its bytes, and the two bytes an earlier probe reported were its own slot gaining a digit between two
+sends; in production that is the server's default). By the engine's rule
 a setting travels when it shapes an answer or a write, and this one does more than fail a statement: lowered in a
 profile below a row that the engine admits, it turns a unit that would commit into one that is in doubt for good,
 with no writing unit after it (`ProfileSuite`, a session with the setting at 1 000 and a row of 2 000 bytes: without
