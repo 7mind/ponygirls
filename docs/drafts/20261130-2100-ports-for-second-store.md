@@ -1313,6 +1313,38 @@ leg: `HttpContract(store)` is `HttpContract(store, leg = MemoryLeg)`, and its tw
 in-memory backend take the leg's backend (the same construction on the two legs of today). No case, arrangement or
 assertion changed otherwise; `eventually`'s 30 s and every bound inside a case are as they were.
 
+**One case has a bound of its own on one leg** (owner decision Q327, taken on 2026-12-02 after this slice had
+begun, on the measurements above): "This one case gets a declared bound of 15 minutes on the ClickHouse leg, stated
+beside it with this table; every other case of the leg keeps Q297's 5 minutes. The README says it is to be measured
+again after S2-B4 and the bound brought back if the case then fits." Built by the suite's own means:
+
+- *The value.* `ClickHouseAccountsWorld.RouteTableBound`, 15 minutes, with the owner's sentence and the table in its
+  Scaladoc; the leg declares it under the contract's name of the case (`AccountsWorld.bounds`, empty on every other
+  leg; `AccountsContract.RouteTable` is that name, which the case's declaration now takes from there, its text as
+  it was).
+- *How it is applied.* `ChatSuite` already bounded a case where its body runs: `run` cuts the case's program, because
+  a body blocks its thread and munit's own timer cannot interrupt it. `run` now takes the bound of *the case that is
+  running*: a transform of every test of a `ChatSuite` (`munitTestTransforms`, the outermost) sets the test's name on
+  entering its body and clears it on leaving, and `ChatSuite.boundOf(name)` is the leg's bound unless the suite's
+  contract finds the name declared (`AccountsContract`: the test whose name is exactly the declared case's with the
+  leg's label). munit's timer (`munitTimeout`, the bound and 30 s) follows the same value: munit 1.3.6 reads it
+  inside the test's body each time the body is called (`BaseFunSuite.waitForCompletion`, read in the class file), so
+  behind the transform.
+- *Why it is sound.* Initialisation: the transform, `boundOf` and the value that holds now are methods that read
+  fields only while a test runs, after every constructor has ended; the name's field belongs to `ChatSuite`, which
+  is constructed before any subclass registers a test; the leg's `bounds` is a value of an object, declared after
+  the value it names. A failure leaves the leg's bound: no name set, a name that no leg declared, or a declared
+  name that no longer equals the case's, all give `bound`, five minutes on this leg. It cannot reach another case
+  or leg: the declaration is a member of the one leg's object and matches a test's whole name, label included; each
+  test sets its own name before anything else of its body and clears it in a `finally`; the cases of a suite run
+  one after another.
+- *Shown, and reverted* (`q327/`: a change of `AccountsContract.check` that makes one case wait six minutes before
+  it begins, applied, run and taken back each time). The route table on the ClickHouse leg: not cut at five
+  minutes, nor by munit at five and a half; it passed in 584 s. The same case with the same wait on the in-memory
+  leg: cut at 60 s ("the test did not end within 60 seconds", 60.5 s). Another case of the ClickHouse leg ("two
+  credentials pass the transport rule first") with the same wait: cut at five minutes ("the test did not end within
+  5 minutes", 300.6 s).
+
 **Where the design and the code or the build differed.**
 
 - *The retained identities* (2.2, Q-B3): the port's code said "exactly while"; changed as above by Q294.
@@ -1348,9 +1380,9 @@ account rows before and after: about 50 statements a request) took 240 s at a lo
 check `blabber-clickhouse-jvm`. Twenty-two of those statements were this slice's own fixture reading the account
 rows a kind a statement; read in one statement, the case is 200 s at a load of 42 to 56. What is left is the
 contract's own reading of the chat around each request and the request's units: at a moderate load the case takes
-two thirds of the declared bound, and under a heavy one it can fail by it. Whether the bound of this case stays is
-put to the owner (Q327). "unread counts stop at 1000" is 116 to 141 s (the design: 75 to 95 s); no other case is
-above 91 s. The table that 6.6 lacks:
+two thirds of the leg's bound, and under a heavy one it fails by it. The owner then gave this one case a bound of
+its own on this leg (Q327, below). "unread counts stop at 1000" is 116 to 141 s (the design: 75 to 95 s); no other
+case is above 91 s. The table that 6.6 lacks:
 
 | The accounts' route table, where run | Load of the host | Seconds | The bound |
 |---|---|---|---|
@@ -1358,6 +1390,7 @@ above 91 s. The table that 6.6 lacks:
 | the same lane (`61f75e1ea`) | 58 at its start, 70 to 140 during | 289 | 300 |
 | the check `blabber-clickhouse-jvm` in the sandbox, its first build (`61f75e1ea`) | 46 at its start, 100 to 230 during | 301: beyond the bound, the check failed | 300 |
 | the suite alone on the host, the fixture reading the account rows in one statement | 42 to 56 | 200 | 300 |
+| the check in the sandbox, its second build (`e6284bc5f`), the fixture reading them in one statement: passed | 62 at its start, up to 284 during | 204 | 300 |
 | on PostgreSQL, the whole suite of 17 cases | 26 to 80 | 41 to 51 | 60 a case |
 
 **`ClickHouseStorageSuite`** (15 cases): what PostgreSQL's unique keys refuse; the layout; two processes creating one
@@ -1416,7 +1449,8 @@ the unit that serves it (seen in the statements of a `say`); on every store.
 **Proposed amendments of the design**: a bucket's digits follow the bucket's size (2.1); `blabber.due` has `s2` and
 `n2` (2.2); `blabber.identity` is written for a recipient's owner too (2.2); `lockOrCreateRoom` reads the creator's
 identity (2.3); 13.6's second option was taken, with its cost; 6.5's "half an hour" is 13 to 17 minutes; 6.6's table gains the
-accounts' route table, the heaviest case of the Scala leg, with its 200 to 290 s against the declared five minutes; 1.3's table gains
+accounts' route table, the heaviest case of the Scala leg, with its 200 to 290 s and the 15 minutes that Q327 gave
+it on this leg until it is measured again after S2-B4; 1.3's table gains
 the three contracts of B2 and `BlabberStorageContract` on the ClickHouse leg, and the sentence on what `exclusive`
 is there.
 
