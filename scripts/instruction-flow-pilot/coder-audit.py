@@ -8,7 +8,7 @@ import os
 import re
 import sys
 
-ALLOWED = re.compile(r"^/tmp/manure-review-4edb/coding/s\d+/(CODEBOOK\.md|items-[a-z-]+-part\d+\.md|answers/[a-z0-9]+\.items-[a-z-]+-part\d+\.json)$")
+ALLOWED = re.compile(r"^/tmp/manure-review-4edb/coding/s\d+[a-z]?/(CODEBOOK\.md|items-[a-z-]+-[a-z]?part\d+\.md|answers/[a-z0-9]+\.items-[a-z-]+-[a-z]?part\d+\.json)$")
 MARK = "You code the stored sessions of an experiment"
 
 

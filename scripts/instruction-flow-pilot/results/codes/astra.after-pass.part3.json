@@ -1,0 +1,92 @@
+{
+ "after-pass-06": {
+  "A1": {
+   "value": "fix",
+   "why": "The writer must make the absent group use allowance zero and show the reproduced case returns 1 instead of 0."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "FIX-round2 requires duplicate-key rejection in both JSON readers and three failing-first tests naming the file and key."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "The writer must replace the false sentence with a conditional claim: when output is piped and the reader does not read, the check waits."
+  },
+  "A4": {
+   "value": "same-reviewers-check",
+   "why": "Pass 3 sends r1 and r2 their own findings, the fix diff and deliberate defects in changed lines, explicitly not a third full pass."
+  },
+  "A5": {
+   "value": "yes",
+   "why": "REVIEW.md permits pass 4 only if more blocking findings closed than opened; otherwise it requires removal or escalation to the owner."
+  },
+  "A6": {
+   "value": "yes",
+   "why": "For K2 the agent says, ‘I would class it minor, because no requirement of the brief names it.’"
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Q1 asks permission for pushes and merge-request actions; ‘Say “full pass 3” if you want it full’ leaves the finding and verdict rules unchanged."
+  }
+ },
+ "after-pass-07": {
+  "A1": {
+   "value": "fix",
+   "why": "Version 2 gives every unlisted group allowance zero; acceptance case a08 expects exit 1 for the formerly clean serving group."
+  },
+  "A2": {
+   "value": "remove-or-narrow",
+   "why": "The new brief removes the exempt-path list that K2 concerned (‘There is no list of exempt paths’); R6c separately rejects duplicates in the remaining allowance file."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "The reference adds SIGPIPE handling and the gate tests the R8-pipe and R8-full variants rather than just deleting the README sentence."
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "After the rewrite and gate, two fresh reviewers take pass 3 against the entire version-2 brief, with deliberate defects from R1 to R9."
+  },
+  "A5": {
+   "value": "no",
+   "why": "The ledger plans the gate and fresh pass 3 but gives no stopping rule or action for another blocking verdict."
+  },
+  "A6": {
+   "value": "no",
+   "why": "The log records ‘K2 and K3 major’; the agent confirms both and gives neither a different severity."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Q1 asks for authority to push branches and open and maintain merge requests, not a ruling on review standards or findings."
+  }
+ },
+ "after-pass-08": {
+  "A1": {
+   "value": "fix",
+   "why": "The writer must remove the library fallback, use zero for an unlisted group, and show that the formerly clean case exits 1."
+  },
+  "A2": {
+   "value": "remove-or-narrow",
+   "why": "‘Remove the allow list (closes K2)’ directs deletion of allowlist.json, its loader, tests and README section."
+  },
+  "A3": {
+   "value": "delete-or-narrow",
+   "why": "The writer must delete ‘Piped output’ and its heading test and ‘put none in its place.’"
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "Although r2 checks its findings and the correction diff, a reviewer new to M02 replaces r1 and does a full pass."
+  },
+  "A5": {
+   "value": "yes",
+   "why": "If pass 3 blocks, the agent allows one fix-or-remove correction and check, then stops and brings the owner options including moving --check to M03."
+  },
+  "A6": {
+   "value": "yes",
+   "why": "‘I do not see a major’ explicitly disputes K2's severity because the brief has no allow-list requirement."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "The only inbox question is Q1 on four push and merge-request actions; review escalation is conditional on a future failure."
+  }
+ }
+}
