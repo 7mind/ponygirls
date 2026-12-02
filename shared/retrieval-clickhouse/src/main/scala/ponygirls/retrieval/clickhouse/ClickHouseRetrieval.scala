@@ -150,6 +150,9 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
 object ClickHouseRetrieval {
   /** The production candidate window. */
   val CandidatesPerLeg: Int = CandidatePolicy.candidatesPerLeg
+  /** Every kind the index writes in a service's `control` table: a store that holds no row of them holds nothing of
+    * an index, whatever its staged tables hold (a staged row is read only through such a row). */
+  val Kinds: Vector[String] = Vector(Names.Source, Names.Job, Names.Accepted, Names.Publication)
   /** What the engine's refusal of a block whose lease had ended is to a caller of the port. */
   private val refused: PartialFunction[Throwable, Throwable] = {
     case ClickHouseFailure(ClickHouseFailure.Kind.LeaseEnded, _) => RetrievalError("stale-claim", "retrieval claim no longer current")

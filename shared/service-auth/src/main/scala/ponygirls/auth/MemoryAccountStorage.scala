@@ -57,4 +57,21 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     try work(reads)
     finally open = false
   })
+
+  /** The rows for a migration ([[AccountExport]]), with the indexing preferences of `service`: all of them as the last
+    * transaction that ended left them, read at once, so that every piece is of that one state whatever is written
+    * while the pieces are taken. It waits for a transaction that is running and is not called inside one. */
+  def exported(service: IndexingService): AccountExport = synchronized(RepositoryAccountExport.of(RepositoryAccountExport.all(rows, imperativeUsers, preferences.stored, service)))
+  /** One piece of an account import as one transaction: every record is stored through the rows' own calls, or the
+    * piece is refused ([[AccountImportRefused]]) and no row of it is kept. */
+  def imported(records: Vector[AccountRecord]): Unit = synchronized {
+    if (open) throw new IllegalStateException("nested transaction")
+    open = true
+    try rows.transaction(imperativeUsers.transaction(preferences.transaction(new RepositoryAccountImport(rows, imperativeUsers, preferences.stored).take(records))))
+    finally open = false
+  }
+  /** Whether the storage holds no row: nothing was ever installed, signed in, issued, registered or chosen, or all of
+    * it is gone. */
+  def holdsNothing: Boolean = synchronized(rows.allUsers.isEmpty && rows.sessions.isEmpty && rows.allTokens.isEmpty && imperativeUsers.users.isEmpty &&
+    imperativeUsers.enrollments.isEmpty && preferences.isEmpty)
 }
