@@ -268,6 +268,45 @@ abstract class StoreImportContract(adapter: StorageAdapter) extends ContractSuit
     } yield () })
     importing { (_, target) => refused(target.beginImport(Activity, ImportSource("another", "content"), "start"), TransferRefusal.TargetOccupied) *> progress(target, 0L, "start") }
   }
+
+  test("an import, ended or not, is left for its source by one unit: from then on no server starts on the store, as a configuration fault that names the source says, and the store takes neither a piece nor the import's last unit nor another import and says that it was left; the same again changes nothing; a store that holds no import of that source is refused and stays as it is [" + adapter.label + "]") {
+    val left = Left(Fault("config", StoreImport.retiredText(source.origin)))
+    // In the middle of its import.
+    importing { (store, target) => for {
+      _ <- target.importRevisions(1L, Vector(revision("p:a", 1L, true)), "after one")
+      _ <- refused(target.retireImport(ImportSource("another", source.content)), TransferRefusal.NotOfSource)
+      _ <- refused(target.retireImport(ImportSource(source.origin, "other content")), TransferRefusal.NotOfSource)
+      _ <- progress(target, 1L, "after one")
+      _ <- target.retireImport(source)
+      _ <- target.importState.map(assertEquals(_, ImportState.Retired(source)))
+      server = store.open(policy, profile, indexing)
+      start <- (server.migrate(Activity).attempt, server.initializeProjection.attempt).tupled; _ = assertEquals(start, (left, left))
+      _ <- refused(target.importRevisions(2L, Vector(revision("q:b", 1L, true)), "after two"), TransferRefusal.NotImporting)
+      _ <- refused(target.completeImport(1L), TransferRefusal.NotImporting)
+      _ <- refused(target.beginImport(Activity, source, "start"), TransferRefusal.TargetOccupied)
+      _ <- target.retireImport(source)
+      _ <- target.importState.map(assertEquals(_, ImportState.Retired(source)))
+    } yield () }
+    // Ended: a store as any other, until it is left.
+    importing { (store, target) => for {
+      _ <- target.importRevisions(1L, Vector(revision("p:a", 1L, true)), "after one") *> target.completeImport(1L)
+      server = store.open(policy, profile, indexing)
+      _ <- server.migrate(Activity) *> server.initializeProjection
+      _ <- target.retireImport(source)
+      _ <- target.importState.map(assertEquals(_, ImportState.Retired(source)))
+      again = store.open(policy, profile, indexing)
+      start <- (again.migrate(Activity).attempt, again.initializeProjection.attempt).tupled; _ = assertEquals(start, (left, left))
+    } yield () }
+    // A store a server laid out and one that holds nothing hold no import: nothing is left, and the server goes on.
+    run((adapter.store, adapter.store).tupled.use { (laidOut, empty) => for {
+      server <- IO(laidOut.open(policy, profile, indexing))
+      _ <- server.migrate(Activity)
+      _ <- refused(laidOut.target(policy, profile, indexing).retireImport(source), TransferRefusal.NotOfSource)
+      _ <- server.migrate(Activity) *> server.initializeProjection *> server.items.commit(op(), Alice, Now)
+      _ <- refused(empty.target(policy, profile, indexing).retireImport(source), TransferRefusal.NotOfSource)
+      _ <- empty.target(policy, profile, indexing).importState.map(assertEquals(_, ImportState.Empty))
+    } yield () })
+  }
 }
 class MemoryStoreImportTest extends StoreImportContract(MemoryStorageAdapter)
 class ClickHouseStoreImportTest extends StoreImportContract(ClickHouseStorageAdapter)
@@ -441,9 +480,9 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
       lines = new ConcurrentLinkedQueue[String]
       occupied <- migration(source, second.target(policy, profile, indexing), small, lines).run.attempt
       _ = assertEquals(refusal(occupied), Some("TargetOccupied"))
-      other <- new StoreMigration(source, second.target(policy, profile, indexing), "another-project", small, _ => IO.unit, _ => IO.unit, IO.pure(false)).run.attempt
+      other <- new StoreMigration(retirable(source), second.target(policy, profile, indexing), Successor, "another-project", small, _ => IO.unit, _ => IO.unit, IO.pure(false)).run.attempt
       _ = assertEquals(refusal(other), Some("OtherProject"))
-      stopped <- new StoreMigration(source, second.target(policy, profile, indexing), Activity, small, _ => IO.unit, _ => IO.unit, IO.pure(true)).run.attempt
+      stopped <- new StoreMigration(retirable(source), second.target(policy, profile, indexing), Successor, Activity, small, _ => IO.unit, _ => IO.unit, IO.pure(true)).run.attempt
       _ = assertEquals(refusal(stopped), Some("Interrupted"))
       // None of the refusals wrote to the target: the server on it goes on.
       _ <- server.initializeProjection *> server.items.commit(op(), Alice, Now)
@@ -458,3 +497,142 @@ class ClickHouseToClickHouseTransferTest extends StoreTransferContract(ClickHous
 /** PostgreSQL to ClickHouse, the pair a deployment migrates: it needs both owned stores, so it runs in the
   * configuration of its own (`BothStoresSuites`, `haystack/scripts/test-both-stores.sh`). */
 class BothStoresTransferTest extends StoreTransferContract(PostgresStorageAdapter, ClickHouseStorageAdapter)
+
+/** A migration retires its source, and going back takes it back ([[StoreMigration]], [[StoreReturn]], over the ports
+  * alone): on the pairs whose source keeps a retirement (a store on the engine is the source of no tool). */
+abstract class StoreRetirementContract(from: StorageAdapter, to: StorageAdapter) extends ContractSuite {
+  override val munitTimeout = scala.concurrent.duration.Duration(180, "s")
+  private val label = from.label + " to " + to.label
+  private val bounds = PieceBounds(50, 1L << 20)
+  private val Elsewhere = "memory://127.0.0.1:1/another_store"
+  private type Source = HaystackStorage & StoreExport & StoreRetirement
+  private val lines = new ConcurrentLinkedQueue[String]
+  /** Two stores of the pair, the first started and filled with the items' corpus. */
+  private def pair(body: (StoreUnderTest, Source, StoreUnderTest, HaystackStorage & StoreImport & StoreExport) => IO[Unit]): Unit =
+    run((from.store, to.store).tupled.use { (first, second) => for {
+      source <- IO(retirable(first.source(policy, profile, indexing)))
+      _ <- source.migrate(Activity) *> source.initializeProjection
+      _ <- corpus(source.items)
+      _ <- body(first, source, second, second.target(policy, profile, indexing))
+    } yield () })
+  private def refusal(result: Either[Throwable, Any]): Option[String] = result.left.toOption.map(ponygirls.runtime.StartFailure.unstage(_)._3).collect {
+    case StoreMigrationRefused(refusal) => refusal.toString
+    case TransferRefused(refusal) => refusal.toString
+  }
+  private val dies = new IllegalStateException("the run of the case dies here")
+  private def stopAt(step: StoreMigration.Step): StoreMigration.Step => IO[Unit] = reached => IO.raiseWhen(reached == step)(dies)
+  private def retirement(source: Source): IO[Option[Retirement]] = source.exporting(bounds)(view => IO.pure(view.retirement))
+  /** What a start is told on a store, by a storage opened anew: nothing, or the code and the text of its refusal. */
+  private def start(store: StoreUnderTest): IO[Either[String, Unit]] = store.open(policy, profile, indexing).migrate(Activity).attempt.map(_.left.map {
+    case fault: Fault => fault.code + ": " + fault.message
+    case other => throw other
+  })
+  private def back(source: Source, target: Option[StoreImport], after: StoreReturn.Step => IO[Unit] = _ => IO.unit, successor: String = Successor): IO[Either[Throwable, Unit]] =
+    new StoreReturn(source, cats.effect.Resource.pure(target), successor, line => IO { lines.add(line); () }, after).run.attempt
+  private def last(count: Int): Vector[String] = lines.asScala.toVector.takeRight(count)
+
+  test("a migration retires its source when the target is verified and before the target's last unit: a run that dies at the verification leaves the source a store that starts; one that dies between the two leaves both stores refused, the source by a configuration fault that names the target; the next run copies nothing and completes, and then the target starts and the source does not; a run after it finds the target complete [" + label + "]") {
+    pair { (first, source, second, target) => for {
+      early <- migration(source, target, bounds, lines, stopAt(StoreMigration.Step.Verified)).run.attempt; _ = assert(early.isLeft)
+      _ <- retirement(source).map(assertEquals(_, None))
+      _ <- start(first).map(assertEquals(_, Right(())))
+      died <- migration(source, target, bounds, lines, stopAt(StoreMigration.Step.Retired)).run.attempt; _ = assert(died.isLeft)
+      held <- retirement(source); _ = assertEquals(held.map(_.successor), Some(Successor))
+      refused <- start(first); _ = assert(refused.left.exists(text => text.startsWith("config: ") && text.contains(Successor)), refused)
+      _ <- start(second).map(assertEquals(_, Left("config: " + StoreImport.UnfinishedText)))
+      // The same target under another name is another store to the source: the run that would complete it is refused.
+      state <- target.importState
+      elsewhere <- migration(source, target, bounds, lines, successor = Elsewhere).run.attempt; _ = assertEquals(refusal(elsewhere), Some(s"SourceRetired($Successor)"))
+      _ <- target.importState.map(assertEquals(_, state))
+      before = lines.asScala.count(_.startsWith("copy "))
+      _ <- migration(source, target, bounds, lines).run
+      _ = assertEquals(lines.asScala.count(_.startsWith("copy ")), before)
+      _ = assertEquals(last(2).head, "retire source")
+      _ <- retirement(source).map(assertEquals(_, held))
+      _ <- start(second).map(assertEquals(_, Right(())))
+      _ <- start(first).map(assertEquals(_, refused))
+      again <- migration(source, target, bounds, lines).run.attempt; _ = assertEquals(refusal(again), Some("TargetComplete"))
+    } yield () }
+  }
+
+  test("a source that is retired for another store, or for this one with other content than it holds, is refused before the target is written to; a store keeps one retirement, takes no other and gives back exactly the one it holds [" + label + "]") {
+    pair { (first, source, _, target) => for {
+      other <- IO.pure(Retirement.of(Elsewhere, "content"))
+      _ <- source.retire(other) *> source.retire(other)
+      refused <- migration(source, target, bounds, lines).run.attempt; _ = assertEquals(refusal(refused), Some(s"SourceRetired($Elsewhere)"))
+      _ <- target.importState.map(assertEquals(_, ImportState.Empty))
+      stale = Retirement.of(Successor, "what the source does not hold")
+      _ <- source.retire(stale).attempt.map(result => assertEquals(refusal(result), Some("SourceRetired")))
+      _ <- source.restore(stale).attempt.map(result => assertEquals(refusal(result), Some("SourceRetired")))
+      _ <- retirement(source).map(assertEquals(_, Some(other)))
+      _ <- source.restore(other) *> source.restore(other)
+      _ <- retirement(source).map(assertEquals(_, None))
+      _ <- start(first).map(assertEquals(_, Right(())))
+      _ <- source.retire(stale)
+      again <- migration(source, target, bounds, lines).run.attempt; _ = assertEquals(refusal(again), Some(s"SourceRetired($Successor)"))
+      _ <- target.importState.map(assertEquals(_, ImportState.Empty))
+      _ <- retirement(source).map(assertEquals(_, Some(stale)))
+    } yield () }
+  }
+
+  test("going back leaves the target for the source and then takes the source back: a run that dies between the two leaves both stores refused, the target by a configuration fault that names the source, and the next run completes; the source then starts again with what it held, the target takes neither a server nor a migration, and there is nothing more to go back from [" + label + "]") {
+    pair { (first, source, second, target) => for {
+      _ <- migration(source, target, bounds, lines).run
+      origin <- source.exporting(bounds)(view => IO.pure(view.origin))
+      items <- source.items.allCurrent().map(_.map(item => item.key -> item.revision))
+      // For another store than the one the source was retired for, nothing is done.
+      other <- back(source, Some(target), successor = Elsewhere); _ = assertEquals(refusal(other), Some(s"RetiredForAnother($Successor)"))
+      _ <- start(second).map(assertEquals(_, Right(())))
+      died <- back(source, Some(target), _ => IO.raiseError(dies)); _ = assert(died.isLeft && refusal(died).isEmpty, died)
+      left = Left("config: " + StoreImport.retiredText(origin))
+      _ <- start(second).map(assertEquals(_, left))
+      // The target that was left takes no migration, also while the source is still retired for it: the run says so.
+      early <- migration(source, target, bounds, lines).run.attempt; _ = assertEquals(refusal(early), Some("TargetRetired"))
+      _ <- source.standing.map(found => assertEquals(found.origin -> found.retirement.map(_.successor), origin -> Some(Successor)))
+      refused <- start(first); _ = assert(refused.left.exists(_.contains(Successor)), refused)
+      _ <- target.importState.map(state => assert(state.isInstanceOf[ImportState.Retired], state))
+      done <- back(source, Some(target)); _ = assertEquals(done, Right(()))
+      _ = assertEquals(last(3), Vector("source retired", "target retired already", StoreReturn.Restored))
+      _ <- start(first).map(assertEquals(_, Right(())))
+      _ <- retirement(source).map(assertEquals(_, None))
+      after <- first.open(policy, profile, indexing).items.allCurrent().map(_.map(item => item.key -> item.revision)); _ = assertEquals(after, items)
+      _ <- start(second).map(assertEquals(_, left))
+      onward <- migration(source, target, bounds, lines).run.attempt; _ = assertEquals(refusal(onward), Some("TargetRetired"))
+      _ <- retirement(source).map(assertEquals(_, None))
+      nothing <- back(source, Some(target)); _ = assertEquals(refusal(nothing), Some("SourceNotRetired"))
+    } yield () }
+  }
+
+  test("going back from a target that is not the source's migration, or without the target: a target that holds another source's import, or what a server wrote, is refused, and the source stays retired; one that holds nothing has nothing to leave; without the target the run says that it is not retired, takes the source back, and the target starts as before [" + label + "]") {
+    pair { (first, source, second, target) => for {
+      _ <- migration(source, target, bounds, lines).run
+      done <- back(source, None); _ = assertEquals(done, Right(()))
+      _ = assertEquals(last(3), Vector("source retired", StoreReturn.NotRetired, StoreReturn.Restored))
+      _ <- start(first).map(assertEquals(_, Right(())))
+      _ <- start(second).map(assertEquals(_, Right(())))
+    } yield () }
+    run((from.store, to.store, to.store, to.store).tupled.use { (first, foreign, served, empty) => for {
+      source <- IO(retirable(first.source(policy, profile, indexing)))
+      _ <- source.migrate(Activity) *> source.initializeProjection *> source.items.commit(op(), Alice, Now)
+      held = Retirement.of(Successor, "content")
+      _ <- source.retire(held)
+      other = foreign.target(policy, profile, indexing)
+      _ <- other.beginImport(Activity, ImportSource("another store", "content"), "start")
+      another <- back(source, Some(other)); _ = assertEquals(refusal(another), Some("TargetNotOfSource"))
+      _ <- other.importState.map(state => assert(state.isInstanceOf[ImportState.Unfinished], state))
+      server = served.open(policy, profile, indexing)
+      _ <- server.migrate(Activity)
+      written <- back(source, Some(served.target(policy, profile, indexing))); _ = assertEquals(refusal(written), Some("TargetNotOfSource"))
+      _ <- server.migrate(Activity)
+      _ <- retirement(source).map(assertEquals(_, Some(held)))
+      done <- back(source, Some(empty.target(policy, profile, indexing))); _ = assertEquals(done, Right(()))
+      _ = assertEquals(last(3), Vector("source retired", "target empty", StoreReturn.Restored))
+      _ <- retirement(source).map(assertEquals(_, None))
+    } yield () })
+  }
+}
+class MemoryToMemoryRetirementTest extends StoreRetirementContract(MemoryStorageAdapter, MemoryStorageAdapter)
+class PostgresToMemoryRetirementTest extends StoreRetirementContract(PostgresStorageAdapter, MemoryStorageAdapter)
+class MemoryToClickHouseRetirementTest extends StoreRetirementContract(MemoryStorageAdapter, ClickHouseStorageAdapter)
+/** PostgreSQL to ClickHouse, the pair a deployment migrates and goes back on (`BothStoresSuites`). */
+class BothStoresRetirementTest extends StoreRetirementContract(PostgresStorageAdapter, ClickHouseStorageAdapter)

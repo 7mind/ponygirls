@@ -60,7 +60,7 @@ let
     loginModelWorkaround = cfg.pi.providers.claude-code.enable && cfg.pi.providers.claude-code.loginModelWorkaround;
   };
   piCatalogLib = import ../lib/pi-catalog.nix;
-  latestCodexSolModel = piCatalogLib.latestCodexSolModel piBase;
+  latestCodexSolModel = piCatalogLib.latestCodexSolModel;
   piClaudeCode = pkgs.callPackage ../pkg/pi-claude-code/package.nix { pi-coding-agent = piBase; };
   piClaudeCodeSubagents = pkgs.callPackage ../pkg/pi-claude-code-subagents/package.nix {
     pi-coding-agent = piBase;
