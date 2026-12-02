@@ -208,7 +208,9 @@ private[clickhouse] object DueRow {
   * reader once found, at the state of some head, to be the least key of the queue stays below every row that is put
   * afterwards: the rows before it are deleted for good. An index keeps that bound in memory
   * ([[ClickHouseRetrieval.floor]]) and declares the queue from it on, so a claim does not read the rows of the jobs
-  * that were finished before, which stay in the table until the engine collects.
+  * that were finished before the oldest row that is left, which stay in the table until the engine collects. What
+  * was put after that row it reads at each claim, with every version: a job that stays unfinished keeps the bound
+  * at its row.
   *
   * The digits order nothing a caller sees: a claim takes the first source by id among the rows it reads. */
 private[clickhouse] object Queue {
