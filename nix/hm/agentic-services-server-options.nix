@@ -215,9 +215,9 @@ in
       agentTokenFile = runtimePath "Absolute runtime 43-character agent token file. Existing token mismatches fail closed without rotation.";
       database = import ../lib/service-database-options.nix { inherit lib; name = "haystack"; optional = true; };
       inherit (store.options) storage clickhouse;
-      migrateStore = store.migrateStoreOptions { unit = "<unitPrefix>-haystack-migrate-store.service"; server = "<unitPrefix>-haystack.service"; };
+      migrateStore = store.migrateStoreOptions { unit = name: "<unitPrefix>-haystack-${name}.service"; server = "<unitPrefix>-haystack.service"; };
       maxHeapMb = heap.option {
-        units = "<unitPrefix>-haystack.service (`serve`) and <unitPrefix>-haystack-migrate-store.service (`migrate-store`); <unitPrefix>-haystack-migrate.service runs `check-config` and `migrate` without it, which do not grow with the store";
+        units = "<unitPrefix>-haystack.service (`serve`), <unitPrefix>-haystack-migrate-store.service (`migrate-store`) and the two units of going back (`revert-store`); <unitPrefix>-haystack-migrate.service runs `check-config` and `migrate` without it, which do not grow with the store";
         sizing = "On ClickHouse the heap follows the corpus (haystack/server/README.md, \"Heap\"): size it for eight searches at once, each four times the bytes of the current items; the migration needs less than a server of the same store. On PostgreSQL the process stayed below 100 MB at 3 000 items.";
       };
       indexing = indexingPolicy.options;

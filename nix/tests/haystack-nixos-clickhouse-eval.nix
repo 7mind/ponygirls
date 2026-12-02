@@ -62,12 +62,19 @@ let
   };
   bounded = host { storage = "postgresql"; database = postgresql; maxHeapMb = 256; };
   migration = config: (units config).haystack-migrate-store;
-  migrationUnit = "haystack-migrate-store.service";
+  # The units of the migration and of the way back (migrate-store; revert-store, plain and with --target-unreachable),
+  # by what follows the service's name in theirs, with what stands after the file on their command lines.
+  transfers = { migrate-store = "migrate-store"; revert-store = "revert-store"; revert-store-target-unreachable = "revert-store"; };
+  transferOptions = name: lib.optionalString (name == "revert-store-target-unreachable") " --target-unreachable";
+  transferNames = builtins.attrNames transfers;
+  transferOf = name: config: (units config)."haystack-${name}";
+  everyTransfer = holds: lib.all holds transferNames;
+  migrating = [ migratingOnPostgresql migratingOnClickhouse migratingBounded migratingExternal ];
   package = "${pkgs.hello}/bin/haystack-server";
-  # Every unit and target of a host that names the migration's unit in a dependency that would start it.
-  starters = config: lib.filter (name: let unit = config.systemd.units.${name}.text; in name != migrationUnit && lib.any (line:
-    lib.any (key: lib.hasPrefix "${key}=" line) [ "Wants" "Requires" "Requisite" "BindsTo" "Upholds" "OnFailure" "OnSuccess" ] && lib.hasInfix migrationUnit line) (lib.splitString "\n" unit))
-    (builtins.attrNames config.systemd.units);
+  # Every unit and target of a host that names one of those units in a dependency that would start it.
+  starters = config: lib.concatMap (transfer: let named = "haystack-${transfer}.service"; in lib.filter (name: let unit = config.systemd.units.${name}.text; in name != named && lib.any (line:
+    lib.any (key: lib.hasPrefix "${key}=" line) [ "Wants" "Requires" "Requisite" "BindsTo" "Upholds" "OnFailure" "OnSuccess" ] && lib.hasInfix named line) (lib.splitString "\n" unit))
+    (builtins.attrNames config.systemd.units)) transferNames;
   units = config: config.systemd.services;
   # A unit's file, and its lines without the ones named.
   text = config: name: config.systemd.units.${name}.text;
@@ -197,12 +204,12 @@ let
       && lib.all (change: typeRefused (section (selecting change))) [ { startWaitMs = "30000"; } { jdbcUrl = "jdbc:postgresql://127.0.0.1/haystack"; } { password = "synthetic-secret"; } ]
       && typeRefused (stubbed { storage = "sqlite"; }).smind.services.haystack.storage
       && typeRefused (section (stubbed { clickhouse = { url = "http://127.0.0.1:18123"; database = "haystack"; }; }));
-    # The migration's unit exists only where it is asked for, and without the option the server's unit has neither a
-    # runtime directory nor an assertion: both sections alone render the units they rendered.
-    migration-unit-only-when-asked-for = lib.all (config: !(units config ? haystack-migrate-store) && !((units config).haystack.serviceConfig ? RuntimeDirectory)
+    # The units of the migration and of the way back exist only where they are asked for, and without the option the
+    # server's unit has neither a runtime directory nor an assertion: both sections alone render the units they rendered.
+    migration-unit-only-when-asked-for = lib.all (config: everyTransfer (name: !(units config ? "haystack-${name}")) && !((units config).haystack.serviceConfig ? RuntimeDirectory)
         && !((units config).haystack.serviceConfig ? RuntimeDirectoryPreserve) && !((units config).haystack.serviceConfig ? ExecCondition)
         && !((units config).haystack.unitConfig ? AssertPathExists) && starters config == [ ]) [ onClickhouse withDatabase onPostgresql alone external everything ]
-      && lib.all (config: units config ? haystack-migrate-store) [ migratingOnPostgresql migratingOnClickhouse migratingBounded migratingExternal ];
+      && lib.all (config: everyTransfer (name: units config ? "haystack-${name}")) migrating;
     # What it runs: migrate-store on the file the server serves from, as the service's user, a oneshot without a bound
     # of time that does not stay active.
     migration-unit-command = (migration migratingOnPostgresql).serviceConfig.ExecStart == "${package} migrate-store ${rendered migratingOnPostgresql}"
@@ -210,9 +217,22 @@ let
       && rendered migratingOnPostgresql == rendered onPostgresql
       && (let service = (migration migratingOnPostgresql).serviceConfig; in service.Type == "oneshot" && service.User == "haystack" && service.DynamicUser
         && service.TimeoutStartSec == "infinity" && !(service ? RemainAfterExit) && !(service ? Restart)
-        # Before the command, the question to the manager about the server's unit.
-        && lib.hasSuffix "-migrate-store-while-the-server-is-stopped" service.ExecStartPre
+        # Before the command, the question to the manager about the server's unit and the other two, and the mark's place.
+        && lib.hasSuffix "-migrate-store-while-the-server-is-stopped /run/haystack-migrating" service.ExecStartPre
         && service.User == (units migratingOnPostgresql).haystack.serviceConfig.User);
+    # The way back: revert-store on the same file, with --target-unreachable after the file in the one unit that is
+    # named for it and in no other; otherwise each is the migration's unit, command for command and line for line.
+    revert-units-command = (transferOf "revert-store" migratingOnPostgresql).serviceConfig.ExecStart == "${package} revert-store ${rendered migratingOnPostgresql}"
+      && (transferOf "revert-store-target-unreachable" migratingOnPostgresql).serviceConfig.ExecStart == "${package} revert-store ${rendered migratingOnPostgresql} --target-unreachable"
+      && lib.all ({ config, heap ? "" }: everyTransfer (name: let unit = transferOf name config; in
+          unit.serviceConfig.ExecStart == "${package}${heap} ${transfers.${name}} ${rendered config}${transferOptions name}"
+          && lib.hasSuffix "-${name}-while-the-server-is-stopped /run/haystack-migrating" unit.serviceConfig.ExecStartPre
+          && builtins.removeAttrs unit.serviceConfig [ "ExecStart" "ExecStartPre" ] == builtins.removeAttrs (migration config).serviceConfig [ "ExecStart" "ExecStartPre" ]
+          # (What each is ordered after: migration-unit-after-both-stores.)
+          && builtins.removeAttrs unit.unitConfig [ "Description" "After" "Wants" ] == builtins.removeAttrs (migration config).unitConfig [ "Description" "After" "Wants" ]
+          && lib.hasPrefix "Haystack " unit.description && lib.hasSuffix " (an operator starts it; refused while haystack.service runs)" unit.description))
+        [ { config = migratingOnPostgresql; } { config = migratingOnClickhouse; } { config = migratingBounded; heap = " -Xmx256m"; } { config = migratingExternal; } ]
+      && lib.unique (map (name: (transferOf name migratingOnPostgresql).description) transferNames) == map (name: (transferOf name migratingOnPostgresql).description) transferNames;
     # What it loads: everything the server loads and the password of the store that is not selected, whichever store
     # is; the units that set up and serve still load the selected store's alone.
     migration-unit-credentials = lib.all (case: (migration case.config).serviceConfig.LoadCredential
@@ -225,33 +245,40 @@ let
       && text migratingOnPostgresql "haystack-setup.service" == text onPostgresql "haystack-setup.service"
       && text migratingOnClickhouse "haystack-setup.service" == text withDatabase "haystack-setup.service";
     # What starts it: nothing. No target or unit wants or requires it, and an activation leaves it as it is.
-    migration-unit-wanted-by-nothing = lib.all (config: (migration config).wantedBy == [ ] && (migration config).requiredBy == [ ] && starters config == [ ]
-        && !(migration config).restartIfChanged && !(lib.hasInfix "[Install]" config.systemd.units.${migrationUnit}.text))
-      [ migratingOnPostgresql migratingOnClickhouse migratingBounded migratingExternal ];
+    migration-unit-wanted-by-nothing = lib.all (config: starters config == [ ] && everyTransfer (name: let unit = transferOf name config; in unit.wantedBy == [ ] && unit.requiredBy == [ ]
+        && !unit.restartIfChanged && !(lib.hasInfix "[Install]" config.systemd.units."haystack-${name}.service".text))) migrating;
     # What it is ordered after: both stores' readiness units, which a start brings up (Wants) and whose restart does
     # not start a run again (no Requires, BindsTo or PartOf); nothing where the host provisions neither store.
-    migration-unit-after-both-stores = lib.all (config: (migration config).after == [ postgresql.readinessUnit keyUnit ] && (migration config).wants == [ postgresql.readinessUnit keyUnit ])
+    migration-unit-after-both-stores = lib.all (config: (migration config).after == [ postgresql.readinessUnit keyUnit ] && (migration config).wants == [ postgresql.readinessUnit keyUnit ]
+          && (transferOf "revert-store" config).after == (migration config).after && (transferOf "revert-store" config).wants == (migration config).wants
+          # The unit named for an unreachable target: PostgreSQL's alone. Nothing of it names a unit of the ClickHouse
+          # side, which a start of it therefore neither brings up nor waits for.
+          && (transferOf "revert-store-target-unreachable" config).after == [ postgresql.readinessUnit ] && (transferOf "revert-store-target-unreachable" config).wants == [ postgresql.readinessUnit ]
+          && !(lib.hasInfix "ponygirls-clickhouse" config.systemd.units."haystack-revert-store-target-unreachable.service".text))
         [ migratingOnPostgresql migratingOnClickhouse migratingBounded ]
-      && (migration migratingExternal).after == [ ] && (migration migratingExternal).wants == [ ]
-      && lib.all (config: let unit = migration config; in unit.requires == [ ] && unit.requisite == [ ] && unit.bindsTo == [ ] && unit.partOf == [ ] && unit.before == [ ])
-        [ migratingOnPostgresql migratingOnClickhouse migratingBounded migratingExternal ];
-    # Never beside the server: each unit has a runtime directory and asserts that the other's is absent. No Conflicts:
-    # a start of one stops nothing.
+      && everyTransfer (name: (transferOf name migratingExternal).after == [ ] && (transferOf name migratingExternal).wants == [ ])
+      && lib.all (config: everyTransfer (name: let unit = transferOf name config; in unit.requires == [ ] && unit.requisite == [ ] && unit.bindsTo == [ ] && unit.partOf == [ ] && unit.before == [ ])) migrating;
+    # Never beside the server: the server's unit has a runtime directory and the three have one between them, and
+    # each side asserts that the other's is absent. No Conflicts: a start of one stops nothing. Nor beside each other:
+    # each of the three asserts that their own directory is absent too. The server's unit is the same with the units
+    # of the way back as it was without them.
     migration-unit-never-beside-the-server = lib.all (config:
-        (migration config).unitConfig.AssertPathExists == "!/run/haystack-serving" && (migration config).serviceConfig.RuntimeDirectory == "haystack-migrating"
+        everyTransfer (name: (transferOf name config).unitConfig.AssertPathExists == [ "!/run/haystack-serving" "!/run/haystack-migrating" ]
+          && (transferOf name config).serviceConfig.RuntimeDirectory == "haystack-migrating" && (transferOf name config).conflicts == [ ]
+          && !((transferOf name config).serviceConfig ? RuntimeDirectoryPreserve))
         && (units config).haystack.unitConfig.AssertPathExists == "!/run/haystack-migrating" && (units config).haystack.serviceConfig.RuntimeDirectory == "haystack-serving"
         # The server's mark outlives its automatic restarts, and its own condition is tested at each of them.
         && (units config).haystack.serviceConfig.RuntimeDirectoryPreserve == "restart"
         && (units config).haystack.serviceConfig.ExecCondition == "${pkgs.coreutils}/bin/test ! -e /run/haystack-migrating"
-        && !((migration config).serviceConfig ? RuntimeDirectoryPreserve)
-        && (migration config).conflicts == [ ] && (units config).haystack.conflicts == [ ])
-      [ migratingOnPostgresql migratingOnClickhouse migratingBounded migratingExternal ]
+        && (units config).haystack.conflicts == [ ])
+      migrating
       # The server's unit is otherwise the unit it is without the option.
       && without [ "AssertPathExists=!/run/haystack-migrating" "RuntimeDirectory=haystack-serving" "RuntimeDirectoryPreserve=restart"
           "ExecCondition=${pkgs.coreutils}/bin/test ! -e /run/haystack-migrating" ] migratingOnPostgresql "haystack.service" == without [ ] onPostgresql "haystack.service"
       && text migratingOnPostgresql "haystack.service" != text onPostgresql "haystack.service";
-    # The heap bound: no argument without the option; with it `-Xmx<n>m` before serve and before migrate-store, and
-    # not before check-config and migrate; the configuration file does not hold it.
+    # The heap bound: no argument without the option; with it `-Xmx<n>m` before serve and before migrate-store (and
+    # before revert-store: revert-units-command), and not before check-config and migrate; the configuration file
+    # does not hold it.
     heap-unbounded-by-default = lib.all (config: (units config).haystack.serviceConfig.ExecStart == "${package} serve ${rendered config}")
       [ onClickhouse withDatabase onPostgresql alone external everything migratingOnPostgresql migratingOnClickhouse ];
     heap-bound = (units bounded).haystack.serviceConfig.ExecStart == "${package} -Xmx256m serve ${rendered bounded}"
