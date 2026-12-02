@@ -313,4 +313,133 @@ final class AccountRaceSuite extends munit.FunSuite {
       }
     } finally executor.shutdownNow()
   }
+
+  test("an installation that waits behind another one of the same directory finds every fingerprint current when it holds the directory: it tells the service that it installs, once, and removes nothing") {
+    reset(Vector(declared("alice")))
+    val session = Using.resource(connection()) { c =>
+      val made = AccountSql.login(c, Vector(declared("alice")), "alice", "synthetic-race-password", raceVerified)
+      c.commit()
+      made
+    }
+    val both = Vector(declared("alice"), declared("bob"))
+    val told = new java.util.concurrent.ConcurrentLinkedQueue[String]
+    val effects = new AccountEffects {
+      def installing(): Unit = { told.add("installing"); () }
+      def sessionEnded(owner: String, sessionId: String): Unit = { told.add(s"sessionEnded:$owner:$sessionId"); () }
+    }
+    val executor = Executors.newSingleThreadExecutor()
+    try Using.resource(connection()) { holder =>
+      val pid = scalar(holder, "SELECT pg_backend_pid()")
+      AccountSql.reconcile(holder, both)
+      val waiting = executor.submit(committed(c => AccountSql.under(AccountRules.standard, effects).reconcile(c, both)))
+      awaitBlockedBy(pid, 1)
+      assertEquals(told.size, 0, "nothing is told before the directory is held")
+      holder.commit()
+      assertEquals(waiting.get(10, TimeUnit.SECONDS).left.map(_.toString), Right(()))
+      assertEquals(told.toArray.toVector.map(_.toString), Vector("installing"))
+      Using.resource(connection())(observer => assertEquals(AccountSql.browser(observer, both, session.secret), Some(session.credential)))
+    } finally executor.shutdownNow()
+  }
+
+  // ---- pin and endSession (design `20261201-1843`, 2.9; 7.3 case 9): the credential's own exclusion is a lock on its
+  // row, for which every removal of a session and every revocation of a token waits. ----
+
+  private val pair = Vector(declared("alice"), declared("bob"))
+  private def signedIn(login: String): AccountSession = Using.resource(connection()) { c =>
+    val session = AccountSql.login(c, pair, login, "synthetic-race-password", raceVerified)
+    c.commit()
+    session
+  }
+  private def stored(digest: String): Int = Using.resource(connection())(scalar(_, s"SELECT count(*) FROM ponygirls_account_sessions WHERE digest='$digest'"))
+
+  Vector[(String, (Connection, AccountSession) => Unit)](
+    "a sign-out by the credential" -> ((c, session) => AccountSql.endSession(c, pair, session.credential)),
+    "a sign-out by the secret" -> ((c, session) => AccountSql.logout(c, pair, session.secret)),
+    "a revocation of its owner's sessions" -> ((c, session) => AccountSql.revokeSessions(c, session.credential.userId, None)),
+    "a sign-in that replaces it" -> ((c, session) => { AccountSql.loginReplacing(c, pair, "bob", "synthetic-race-password", raceVerified, Some(session.secret)); () }),
+    "an installation that removes its owner" -> ((c, session) => AccountSql.reconcile(c, pair.filterNot(_.id == session.credential.userId)))).foreach { (what, end) =>
+    test(s"pin: $what waits for the unit that pinned the session and takes effect after it") {
+      reset(pair)
+      val session = signedIn("alice")
+      val executor = Executors.newSingleThreadExecutor()
+      try Using.resource(connection()) { holder =>
+        val pid = scalar(holder, "SELECT pg_backend_pid()")
+        assert(AccountSql.pin(holder, pair, session.credential))
+        val ending = executor.submit(committed(c => end(c, session)))
+        awaitBlockedBy(pid, 1)
+        // While the pin is held the session is there for every reader, and live for the unit that pinned it.
+        assertEquals(stored(session.credential.digest), 1)
+        assert(AccountSql.live(holder, pair, session.credential))
+        holder.commit()
+        assertEquals(ending.get(10, TimeUnit.SECONDS).left.map(_.toString), Right(()))
+        assertEquals(stored(session.credential.digest), 0)
+      } finally executor.shutdownNow()
+    }
+  }
+
+  test("pin: a unit that pins a session behind the unit that ends it waits, and then answers that the session is not live; behind an end that is undone it answers that it is") {
+    reset(pair)
+    val (ended, kept) = (signedIn("alice"), signedIn("alice"))
+    val executor = Executors.newSingleThreadExecutor()
+    try Vector(ended -> false, kept -> true).foreach { (session, undone) =>
+      Using.resource(connection()) { holder =>
+        val pid = scalar(holder, "SELECT pg_backend_pid()")
+        AccountSql.endSession(holder, pair, session.credential)
+        val pinning = executor.submit(committed(c => AccountSql.pin(c, pair, session.credential)))
+        awaitBlockedBy(pid, 1)
+        if (undone) holder.rollback() else holder.commit()
+        assertEquals(pinning.get(10, TimeUnit.SECONDS).left.map(_.toString), Right(undone))
+      }
+    } finally executor.shutdownNow()
+  }
+
+  test("pin excludes no other credential and no other unit of its owner, and endSession neither takes the owner's exclusion nor waits for a unit that holds it: beside a unit that holds the owner's exclusion and has pinned one of the owner's sessions, another of them is pinned and ended by its credential") {
+    reset(pair)
+    val (pinned, other) = (signedIn("alice"), signedIn("alice"))
+    val executor = Executors.newSingleThreadExecutor()
+    try Using.resource(connection()) { holder =>
+      AccountSql.lockOwners(holder, Vector("alice"), Vector.empty)
+      assert(AccountSql.pin(holder, pair, pinned.credential))
+      val beside = executor.submit(committed { c =>
+        val live = AccountSql.pin(c, pair, other.credential)
+        AccountSql.endSession(c, pair, other.credential)
+        live
+      })
+      // It ends while the holder still holds the owner's exclusion and the other session's row.
+      assertEquals(beside.get(10, TimeUnit.SECONDS).left.map(_.toString), Right(true))
+      assertEquals((stored(other.credential.digest), stored(pinned.credential.digest)), (0, 1))
+      assert(AccountSql.live(holder, pair, pinned.credential))
+      holder.commit()
+    } finally executor.shutdownNow()
+  }
+
+  test("pin of a token is shared: two units pin one token at once and neither waits; a revocation of it waits for both, whichever ends first, and takes effect after them") {
+    Vector(true, false).foreach { firstEndsFirst =>
+      reset(pair)
+      val session = signedIn("alice")
+      val (token, bearer) = Using.resource(connection()) { c =>
+        val issued = AccountSql.issue(c, pair, session.credential, "Pinned client")
+        c.commit()
+        (issued, AccountSql.bearer(c, pair, issued.secret).getOrElse(fail("the token does not authenticate")))
+      }
+      val executor = Executors.newSingleThreadExecutor()
+      try Using.resource(connection()) { first =>
+        Using.resource(connection()) { second =>
+          assert(AccountSql.pin(first, pair, bearer))
+          assert(AccountSql.pin(second, pair, bearer))
+          val (early, late) = if (firstEndsFirst) (first, second) else (second, first)
+          val revoking = executor.submit(committed(c => AccountSql.revoke(c, pair, session.credential, token.token.id)))
+          // PostgreSQL waits for the holders of one row one at a time: the waiter is behind one of the two now, and
+          // behind the one that is left once the other has ended.
+          awaitWaiting(1)
+          early.commit()
+          awaitBlockedBy(scalar(late, "SELECT pg_backend_pid()"), 1)
+          assert(AccountSql.live(late, pair, bearer), "the token is live for the unit that still holds it")
+          late.commit()
+          assertEquals(revoking.get(10, TimeUnit.SECONDS).left.map(_.toString), Right(()))
+          Using.resource(connection())(observer => assertEquals(AccountSql.grant(observer, pair, token.secret), None))
+        }
+      } finally executor.shutdownNow()
+    }
+  }
 }
