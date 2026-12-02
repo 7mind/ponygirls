@@ -9,9 +9,10 @@
 
 import { Type, type TSchema } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { defineTool } from "@earendil-works/pi-coding-agent";
+import { defineTool, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { BORDER_ORDER, CustomViewToggle, borderBadge, borderBadgeCompact } from "@ponygirls/pi-ui";
 import { FileRunStore } from "./src/store.ts";
+import { ADMISSION_PROVIDER_CHANNEL, INVENTORY_CHANNEL, type AdmissionProvider, type AdmissionRegistration, type BridgeRequest, type InventoryRow, type RootBinding } from "../context-rules/bridge.ts";
 import { HISTORY_CHANNEL, type HistoryRequest } from "./src/history.ts";
 import { CUSTOM_NOTICE, NoticeDelivery, type NoticeSink } from "./src/notice-delivery.ts";
 import { renderNotice, renderSpawnCall, renderSpawnResult } from "./src/render.ts";
@@ -25,7 +26,7 @@ import { GoverningModels } from "./src/parent-models.ts";
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
 import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
-import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
+import type { InstructionSet, Isolation, ResolvedModel, ResourceSelection } from "./src/types.ts";
 import { AgentsScreen, agentPaneRows, agentsBadge, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
 import { randomUUID } from "node:crypto";
@@ -118,6 +119,7 @@ interface SessionBinding {
   /** Binding active until session shutdown (revokes external dispatch). */
   governingActive: boolean;
   historyAbort: AbortController;
+  admission: AdmissionProvider;
   /** Parent-provider registry remains usable during a bounded reload handoff. */
   providerActive: boolean;
   model: ResolvedModel | null;
@@ -138,6 +140,14 @@ interface SessionBinding {
   finishHandoff: (() => void) | null;
   policyFingerprint: string;
   retiring: Promise<void> | null;
+}
+
+interface AdmissionSlot extends RootBinding {
+  provider?: { provide: AdmissionProvider };
+}
+
+function sameRoot(a: RootBinding, b: RootBinding): boolean {
+  return a.rootSessionId === b.rootSessionId && a.cwd === b.cwd;
 }
 
 interface ProcessRuntimeState {
@@ -195,6 +205,28 @@ export default function (pi: ExtensionAPI): void {
   const bindings = new Map<string, SessionBinding>();
   const durableBindings = processRuntime().bindings;
   let currentBinding: SessionBinding | null = null;
+  let attachment: AdmissionSlot | null = null;
+  let closed = false;
+  const waitingSlots = new Set<AdmissionSlot>();
+  const stopAdmissionHost = pi.events.on(ADMISSION_PROVIDER_CHANNEL, value => {
+    const request = value as Partial<AdmissionRegistration> | null;
+    if (closed || !request || typeof request.rootSessionId !== "string" || !request.rootSessionId ||
+        typeof request.cwd !== "string" || !request.cwd || typeof request.provide !== "function" || typeof request.respond !== "function") return;
+    const scope: AdmissionSlot = { rootSessionId: request.rootSessionId, cwd: request.cwd };
+    if (attachment && !sameRoot(attachment, scope)) return;
+    const slot = attachment ?? [...waitingSlots].find(candidate => sameRoot(candidate, scope)) ?? scope;
+    if (!attachment) waitingSlots.add(slot);
+    const provider = { provide: request.provide };
+    slot.provider = provider;
+    request.respond(() => { if (slot.provider === provider) delete slot.provider; });
+  });
+  const stopInventory = pi.events.on(INVENTORY_CHANNEL, value => {
+    const request = value as Partial<BridgeRequest<InventoryRow[]>> | null;
+    const binding = currentBinding;
+    if (!request || !binding?.governingActive || binding.currentCtx?.sessionManager.getSessionId() !== binding.sessionId ||
+        request.rootSessionId !== binding.sessionId || request.cwd !== binding.currentCtx.cwd || typeof request.respond !== "function") return;
+    if (typeof binding.supervisor.instructionInventory === "function") request.respond(binding.supervisor.instructionInventory());
+  });
   pi.events.on(HISTORY_CHANNEL, (value) => {
     const request = value as Partial<HistoryRequest> | null;
     const binding = currentBinding;
@@ -226,6 +258,7 @@ export default function (pi: ExtensionAPI): void {
   }
 
   function attach(binding: SessionBinding, ctx: ExtensionContext): SessionBinding {
+    if (closed) throw new Error("STALE_GENERATION: subagent extension runtime has closed");
     if (!(binding.historyAbort instanceof AbortController) || typeof binding.supervisor.historyFeed !== "function") {
       throw new Error("UPGRADE_RESTART_REQUIRED: retained subagent runtime predates the history bridge; restart Pi before using the upgraded extension");
     }
@@ -246,6 +279,17 @@ export default function (pi: ExtensionAPI): void {
     currentBinding = binding;
     binding.governingActive = true;
     binding.providerActive = true;
+    const scope: AdmissionSlot = { rootSessionId: binding.sessionId, cwd: ctx.cwd };
+    const slot = attachment && sameRoot(attachment, scope) ? attachment : [...waitingSlots].find(candidate => sameRoot(candidate, scope)) ?? scope;
+    attachment = slot;
+    waitingSlots.clear();
+    binding.admission = () => {
+      const provider = slot.provider;
+      if (!provider || attachment !== slot || binding !== currentBinding || !binding.governingActive ||
+          binding.currentCtx?.sessionManager.getSessionId() !== slot.rootSessionId || binding.currentCtx.cwd !== slot.cwd) return undefined;
+      const admission = provider.provide();
+      return attachment === slot && currentBinding === binding && slot.provider === provider ? admission : undefined;
+    };
     binding.prepareDelegatedCall = (call) => prepareThroughEventBus(pi.events, call);
     finishHandoff?.();
     binding.onSupervisorChange = () => {
@@ -269,8 +313,8 @@ export default function (pi: ExtensionAPI): void {
     finish?.();
   }
 
-  function retireDetachedBinding(binding: SessionBinding): void {
-    if (binding.retiring) return;
+  function retireDetachedBinding(binding: SessionBinding): Promise<void> {
+    if (binding.retiring) return binding.retiring;
     binding.historyAbort.abort();
     binding.providerActive = false;
     binding.prepareDelegatedCall = async () => { throw new Error("STALE_GENERATION: extension runtime did not reattach"); };
@@ -284,17 +328,19 @@ export default function (pi: ExtensionAPI): void {
     }, (error) => {
       console.error(`subagents: failed to retire detached root ${binding.sessionId}:`, error);
     });
+    return retirement;
   }
 
   function beginReloadHandoff(binding: SessionBinding): void {
     const ready = new Promise<void>((resolve) => { binding.finishHandoff = resolve; });
+    binding.admission = () => undefined;
     binding.prepareDelegatedCall = (call) => ready.then(async () => {
       const prepared = binding.prepareDelegatedCall(call);
       return prepared === null ? call.args : await prepared;
     });
     binding.handoffTimer = setTimeout(() => {
       if (binding.governingActive) return;
-      retireDetachedBinding(binding);
+      void retireDetachedBinding(binding);
     }, RELOAD_HANDOFF_TIMEOUT_MS);
     binding.handoffTimer.unref?.();
   }
@@ -320,7 +366,7 @@ export default function (pi: ExtensionAPI): void {
       ui: ctx.ui, statusTimer: null, currentCtx: ctx, pane: new CustomViewToggle(), governingBaseCtx: null, governingActive: true, providerActive: true,
       prepareDelegatedCall: (call) => prepareThroughEventBus(pi.events, call),
       onSupervisorChange: () => {}, handoffTimer: null, finishHandoff: null,
-      policyFingerprint: "", retiring: null, historyAbort: new AbortController(),
+      admission: () => undefined, policyFingerprint: "", retiring: null, historyAbort: new AbortController(),
       // Start at the journal end: history from an earlier attachment is not redelivered.
       notices: new NoticeDelivery(
         { noticesSince: (cursor, limit) => binding.supervisor.noticesSince(cursor, limit) },
@@ -375,6 +421,8 @@ export default function (pi: ExtensionAPI): void {
       sdkRoot,
       deterministic: false,
       hostAgentDir: agentBaseDir(),
+      instructionAgentDir: getAgentDir(),
+      discovery: () => binding.admission(),
       onChange: () => binding.onSupervisorChange(),
     });
     durableBindings.set(rootDir, binding);
@@ -409,6 +457,30 @@ export default function (pi: ExtensionAPI): void {
     return binding;
   }
 
+  function needsDiscoveryUpgrade(binding: SessionBinding, selection: ResourceSelection | null): boolean {
+    if (typeof binding.supervisor.instructionInventory === "function") return false;
+    const admission = binding.admission();
+    return admission !== undefined && (Object.values(admission.grants).some(Boolean) ||
+      admission.mainFiles.some(file => selection === "all" || selection?.includes(file.path)));
+  }
+
+  async function upgradeForDiscovery(binding: SessionBinding, ctx: ExtensionContext, signal: AbortSignal | undefined): Promise<SessionBinding> {
+    const { created, reserved, resident, runnable, queued } = binding.supervisor.capacity();
+    if (created !== 0 || reserved !== 0 || resident !== 0 || runnable !== 0 || queued !== 0 || binding.supervisor.needsRecovery) {
+      throw new Error("UPGRADE_RESTART_REQUIRED: this retained subagent runtime cannot admit Archeologist instructions; restart Pi to use discovery for new children");
+    }
+    signal?.throwIfAborted();
+    const slot = attachment;
+    const instructions = binding.instructions;
+    detach(binding);
+    await retireDetachedBinding(binding);
+    signal?.throwIfAborted();
+    if (closed || slot !== attachment) throw new Error("STALE_GENERATION: subagent extension runtime changed during upgrade");
+    const replacement = governing(ctx);
+    replacement.instructions = instructions;
+    return replacement;
+  }
+
   const caller: CallerId = "governor";
 
   pi.registerMessageRenderer(CUSTOM_NOTICE, renderNotice);
@@ -437,7 +509,11 @@ export default function (pi: ExtensionAPI): void {
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
           const p = params as { task_name: string; message: string; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
-          return ok(await governing(ctx).supervisor.spawn(caller, {
+          const binding = governing(ctx);
+          const skills = parseSelection(params as Record<string, unknown>, "skills");
+          const contextFiles = parseSelection(params as Record<string, unknown>, "context_files");
+          const target = needsDiscoveryUpgrade(binding, contextFiles) ? await upgradeForDiscovery(binding, ctx, _signal) : binding;
+          return ok(await target.supervisor.spawn(caller, {
             taskName: p.task_name,
             message: p.message,
             profile: p.profile,
@@ -447,12 +523,12 @@ export default function (pi: ExtensionAPI): void {
             baseCommit: p.base_commit ?? null,
             workspacePath: p.workspace_path ?? null,
             resultLimit: p.result_limit ?? null,
-            skills: parseSelection(params as Record<string, unknown>, "skills"),
-            contextFiles: parseSelection(params as Record<string, unknown>, "context_files"),
+            skills,
+            contextFiles,
             model: p.model ?? null,
             gate: p.gate ?? null,
             review: p.review ?? null,
-          }, `tool:${toolCallId}`));
+          }, `tool:${toolCallId}`, _signal));
         } catch (e) {
           return failed(e);
         }
@@ -814,16 +890,13 @@ export default function (pi: ExtensionAPI): void {
     binding.supervisor.cancelCallerWaits(caller);
   });
 
-  pi.on("session_shutdown", async (event, ctx) => {
-    stopBackendHost();
-    const sessionId = ctx.sessionManager.getSessionId();
-    const binding = bindings.get(sessionId);
-    if (!binding) return;
+  function detach(binding: SessionBinding): void {
     binding.pane.dispose();
-    bindings.delete(sessionId);
+    bindings.delete(binding.sessionId);
     binding.historyAbort.abort();
     if (currentBinding === binding) currentBinding = null;
     binding.governingActive = false;
+    binding.admission = () => undefined;
     binding.governingBaseCtx = null;
     binding.currentCtx = null;
     binding.onSupervisorChange = () => {};
@@ -832,6 +905,21 @@ export default function (pi: ExtensionAPI): void {
     binding.statusTimer = null;
     publishBadge(binding.ui, null, () => {});
     binding.ui = null;
+  }
+
+  pi.on("session_shutdown", async (event, ctx) => {
+    closed = true;
+    stopAdmissionHost();
+    if (attachment) delete attachment.provider;
+    attachment = null;
+    for (const slot of waitingSlots) delete slot.provider;
+    waitingSlots.clear();
+    stopInventory();
+    stopBackendHost();
+    const sessionId = ctx.sessionManager.getSessionId();
+    const binding = bindings.get(sessionId);
+    if (!binding) return;
+    detach(binding);
     let preserve = event.reason === "reload";
     if (preserve) {
       try {

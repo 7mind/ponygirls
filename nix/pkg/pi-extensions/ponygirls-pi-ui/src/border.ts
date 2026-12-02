@@ -14,4 +14,5 @@ export const BORDER_ORDER = {
   historian: 60,
   archive: 70,
   codegraph: 80,
+  archeologist: 90,
 } as const;

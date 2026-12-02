@@ -128,25 +128,86 @@ directory; if you remove it, the agent's later tasks fail with
 
 ## Skills and context files
 
-A child's pi session discovers nothing from its working directory. It
-lists exactly the skills and context files (`AGENTS.md` and the like) its
-owner passes, snapshotted at spawn and kept across reloads:
+By default the child receives only explicitly selected skills and context
+files, snapshotted at spawn and kept across reloads:
 
 ```text
 spawn_agent(task_name="review", profile="reader", message="...", all_skills=true, context_files=["/home/user/src/myrepo/AGENTS.md"])
 ```
 
-`skills` lists skill names and `context_files` lists paths as shown in the
-owner's project context; `all_skills` / `all_context_files` pass
-everything; omitted passes nothing.
-The governing session offers what pi loaded for its current run; a child
-can pass on only what it holds. Extensions are never loaded in children.
+`skills` lists owner-held skill names. `context_files` lists owner-held paths;
+`all_skills` and `all_context_files` pass everything the direct owner holds in
+that category. They never enumerate a child workspace. Explicit selections
+work even when all discovery is off.
+
+With [Archeologist](../ponygirls-archeologist) loaded, `/archeologist` controls four independent AGENTS.md sources for **new**
+ordinary children. The Archeologist master switch is off by default, and these four choices default to on when it is enabled:
+
+| Setting | What the child receives |
+| --- | --- |
+| Auto-discover nested | On a successful direct model call to `read`, `write`, `edit`, `grep`, `find` or `ls` with a path below its working directory, the child receives newly encountered rules along that path in its tool response. No recursive scan, shell parsing, inspection of an external tool’s internal reads or inference about paths mentioned in tool output. |
+| Child worktree AGENTS.md | Startup rules from the child's allocated checkout root through its working directory, least to most specific. Outside a checkout this uses the working directory only. `context_files` may then also name an existing rule inside that working directory, relative or absolute. No `..` components or links outside that directory. |
+| Parent project AGENTS.md | The direct parent's already-loaded project rules, not the conversation, agent-directory rules or a fresh read of the parent tree. |
+| Global user AGENTS.md | The user rule in Pi's agent directory. A grandchild can receive only the snapshot its direct parent holds. |
+
+Each directory contributes the first readable regular file in Pi's order:
+`AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD`.
+An explicit name can select a non-winning file. Project reads use the child's
+actual filesystem view and cannot use links outside the permitted root. No
+additional skills, extensions or other project resources are discovered.
+Before asynchronous startup discovery, the supervisor journals its temporary
+directory and, for an extension-created writer worktree, its Git and directory
+identities. A discovery-staged writer checkout carries a Git worktree lock
+until its spawn is published or rolled back. While that claim is unresolved, another Pi session cannot reuse that checkout
+or its subdirectories as a working directory, prepared workspace, sandbox read root,
+or source for another writer worktree. Reopening the
+session after a crash releases only verified, unpublished allocations. A prepared checkout is never a cleanup target.
+
+**Upgrading with staged worktrees:** Before an updated Pi session reuses a
+workspace from another session, let any pending spawns in the old owner
+finish or roll back, then close that owner. If it crashed, reopen its own
+Subagents root to recover the pending allocations first. Same-root recovery
+still handles the older allocation and staging journal records. Updated
+sessions cannot rely on recognizing pending claims from older processes;
+same-process `/reload` support does not make overlapping versions safe.
+
+Startup ordering is global, inherited project, explicit owner selection, then
+child checkout and named child-local files. At the same path, explicit owner
+text wins over child-local text, and child-local text wins over automatic
+inherited text. The combined skills and rules have a 128 KiB serialized limit;
+an on-access addition must also fit half a 24,000-character tool result. A
+lookup or size failure after a successful tool does not undo the operation;
+the tool response reports the discovery error. Snapshots and discovery grants
+stay with the admitted child across follow-ups and reloads. Turning off nested
+discovery or the Archeologist master switch, or unloading Archeologist, pauses new on-access discovery for
+existing children without removing snapshots they already received. Turning it
+back on resumes discovery only for children admitted with nested discovery.
+A descendant's automatic discovery cannot exceed either the current settings
+or its direct parent's admitted switches. Gate and one-shot review bundles
+retain their separate, explicit review context and do not run discovery.
+
+The operator pane lists paths confirmed installed by ordinary workers,
+including explicit selections and closed agents when delivery was verified.
+Workers admitted with discovery record startup delivery evidence. Ordinary
+spawns without discovery do not add that record, so those rows may be
+incomplete even when an explicit selection was delivered. No path inventory
+is sent to model tools.
+Without Archeologist, new admissions remain explicit-only; switching it off
+does not revoke snapshots already admitted.
 
 ## Configure
 
 `~/.pi/agent/subagents-policy.json` is optional; it registers repositories
 for `sandbox` children and sets nesting, model, gate, and capacity limits
-(an invalid file is an error, not a fallback to defaults):
+(an invalid file is an error, not a fallback to defaults).
+An absolute `PI_CODING_AGENT_DIR` makes the Subagents policy, journal, and
+worker credential source unambiguous. For compatibility, Subagents interprets
+relative, empty, and literal `~` values as it did before Archeologist: relative
+paths (including `~`) are literal, and an empty value uses the process working
+directory for policy and journals. An empty value gives workers no approved
+credential store; a literal `~` does not use Pi's resolved store and may leave
+worker models unavailable. Archeologist's global instruction lookup uses Pi's
+resolved agent directory instead.
 
 ```json
 {
@@ -344,6 +405,10 @@ and models are never silently substituted. An unattached reload handoff expires
 after 30 seconds, and a changed/invalid policy intentionally replaces the live
 supervisor so new authority and limits take effect. Session switching, quit, and
 process exit remain terminal for live workers (durable recovery still applies).
+Reloading from a runtime that predates Archeologist keeps ordinary Subagents
+operations available. A new spawn that needs discovery can replace an empty,
+idle legacy runtime; if the legacy runtime holds children or unsettled work,
+that spawn asks you to restart Pi instead. Reload does not stop those workers.
 Generation-scoped governing external tools reject calls made during the detach
 gap; native child tools and provider requests continue independently.
 

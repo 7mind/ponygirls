@@ -9,12 +9,14 @@ import { createServer } from "node:http";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAssistantMessageEventStream, type TextContent, type ToolCall } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, type TextContent, type ToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import {
   createAgentSession, DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, SettingsManager,
-  type AgentSession,
+  type AgentSession, type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import subagents from "../index.ts";
+import { requestInventory } from "../../context-rules/bridge.ts";
+import type { Supervisor } from "../src/supervisor.ts";
 
 const CHILD_PROVIDER = "reload-child";
 const CHILD_MODEL = "scripted";
@@ -121,10 +123,11 @@ test("a subagent session survives reload and continues with a rotated provider a
   const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
   modelRuntime.registerProvider(CHILD_PROVIDER, { ...childProvider, apiKey: OLD_KEY });
   let governorRequests = 0;
+  let afterList: TranscriptContext["messages"] | undefined;
   modelRuntime.registerProvider("reload-governor", {
     api: "openai-completions", baseUrl: "http://governor.invalid/v1", apiKey: "fixture-governor",
     models: [{ id: "scripted", name: "Governor", reasoning: false, input: ["text" as const], contextWindow: 100_000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
-    streamSimple(model) {
+    streamSimple(model, ctx) {
       governorRequests++;
       if (governorRequests === 1) return assistant(model, [{
         type: "toolCall", id: "spawn-child", name: "spawn_agent", arguments: {
@@ -132,7 +135,11 @@ test("a subagent session survives reload and continues with a rotated provider a
           model: { provider: CHILD_PROVIDER, id: CHILD_MODEL },
         },
       }], "toolUse");
-      if (governorRequests === 3) governorResumed.resolve();
+      if (governorRequests === 3) {
+        governorResumed.resolve();
+        return assistant(model, [{ type: "toolCall", id: "list-after-reload", name: "list_agents", arguments: {} }], "toolUse");
+      }
+      if (governorRequests === 4) afterList = ctx.messages;
       return assistant(model, [{ type: "text", text: "governor idle" }], "stop");
     },
   });
@@ -147,7 +154,7 @@ test("a subagent session survives reload and continues with a rotated provider a
   const model = modelRuntime.getModel("reload-governor", "scripted");
   assert.ok(model);
   ({ session } = await createAgentSession({
-    cwd: dir, agentDir: dir, modelRuntime, model, settingsManager, resourceLoader, thinkingLevel: "off", tools: ["spawn_agent"],
+    cwd: dir, agentDir: dir, modelRuntime, model, settingsManager, resourceLoader, thinkingLevel: "off", tools: ["spawn_agent", "list_agents"],
     sessionManager: SessionManager.create(dir, join(dir, "sessions")),
   }));
   await session.bindExtensions({ mode: "rpc", onError: (error) => errors.push(error) });
@@ -175,10 +182,103 @@ test("a subagent session survives reload and continues with a rotated provider a
     { authorization: `Bearer ${OLD_KEY}`, hasToolResult: false },
     { authorization: `Bearer ${NEW_KEY}`, hasToolResult: true },
   ]);
-  assert.equal(governorRequests, 3, "the surviving child completion must resume the reloaded governor once");
+  assert.equal(governorRequests, 4, "the surviving child completion must resume the reloaded governor once and list workers");
+  const list = afterList?.findLast(message => message.role === "toolResult" && message.toolCallId === "list-after-reload");
+  assert.ok(list && list.role === "toolResult" && list.content[0]?.type === "text");
+  assert.equal(list.isError, false, list.content[0].text);
+  assert.equal(JSON.parse(list.content[0].text).agents[0].path, "/root/reload-child");
   const journal = readFileSync(join(dir, "subagents", session.sessionManager.getSessionId(), "journal.log"), "utf8");
   const spawned = journal.split("\n").filter(Boolean).map((line) => JSON.parse(line.slice(line.indexOf(" ", line.indexOf(" ") + 1) + 1)) as { kind: string; body: unknown }).filter((record) => record.kind === "agent.spawned");
   assert.equal(spawned.length, 1, `reload must not replace the child identity: ${JSON.stringify(spawned)}`);
   assert.match(journal, /\"kind\":\"task.terminal\".*\"outcome\":\"succeeded\"/);
+  assert.deepEqual(errors, []);
+});
+
+test("ordinary listing and history survive reload from a retained runtime without instruction inventory", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sa-legacy-capability-"));
+  const existing = process.env["PI_CODING_AGENT_DIR"];
+  process.env["PI_CODING_AGENT_DIR"] = dir;
+  const runtimeKey = Symbol.for("ponygirls.subagents.process-runtime.v1");
+  type Retained = { supervisor: Pick<Supervisor, "refreshBackendAuthority" | "storageFailure" | "list" | "listWithCapacity" | "historyFeed" | "shutdown" | "noticesSince" | "cancelCallerWaits">; handoffTimer: ReturnType<typeof setTimeout> | null };
+  const retained = () => (globalThis as Record<symbol, { bindings: Map<string, Retained> } | undefined>)[runtimeKey]?.bindings;
+  let session: AgentSession | undefined;
+  let legacyBinding: Retained | undefined;
+  let root: string | undefined;
+  const reports: Array<{ content: string; error: boolean }> = [];
+  const errors: unknown[] = [];
+  const inspected: unknown[] = [];
+  t.after(async () => {
+    try {
+      if (session) {
+        try { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
+        finally { session.dispose(); }
+      }
+      if (root && retained()?.get(root) === legacyBinding && legacyBinding) {
+        if (legacyBinding.handoffTimer) clearTimeout(legacyBinding.handoffTimer);
+        await legacyBinding.supervisor.shutdown();
+        retained()?.delete(root);
+      }
+    } finally {
+      if (existing === undefined) delete process.env["PI_CODING_AGENT_DIR"];
+      else process.env["PI_CODING_AGENT_DIR"] = existing;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  initTheme("dark", false);
+  writeFileSync(join(dir, "subagents-policy.json"), JSON.stringify({ maxOpenAgents: 1, maxResidentWorkers: 1, maxRunnable: 1 }));
+  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+  const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
+  let request = 0;
+  modelRuntime.registerProvider("legacy-governor", {
+    api: "openai-completions", baseUrl: "http://127.0.0.1:1/v1", apiKey: "fixture",
+    models: [{ id: "scripted", name: "Governor", reasoning: false, input: ["text"], contextWindow: 100_000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+    streamSimple(model, ctx) {
+      if (++request % 2 === 1) return assistant(model, [{ type: "toolCall", id: `list-${request}`, name: "list_agents", arguments: {} }], "toolUse");
+      const result = ctx.messages.at(-1);
+      assert.ok(result?.role === "toolResult" && result.content[0]?.type === "text");
+      reports.push({ content: result.content[0].text, error: result.isError });
+      return assistant(model, [{ type: "text", text: "listed" }], "stop");
+    },
+  });
+  const legacyCapability = (pi: ExtensionAPI) => {
+    pi.on("session_shutdown", (event, ctx) => {
+      if (event.reason !== "reload") return;
+      root = join(dir, "subagents", ctx.sessionManager.getSessionId());
+      legacyBinding = retained()?.get(root);
+      assert.ok(legacyBinding);
+      const sup = legacyBinding.supervisor;
+      legacyBinding.supervisor = {
+        refreshBackendAuthority: () => sup.refreshBackendAuthority(),
+        get storageFailure() { return sup.storageFailure; },
+        list: caller => sup.list(caller), listWithCapacity: caller => sup.listWithCapacity(caller),
+        historyFeed: (caller, signal) => sup.historyFeed(caller, signal), shutdown: () => sup.shutdown(),
+        noticesSince: (cursor, limit) => sup.noticesSince(cursor, limit), cancelCallerWaits: caller => sup.cancelCallerWaits(caller),
+      };
+    });
+    pi.on("session_start", (event, ctx) => {
+      if (event.reason !== "reload") return;
+      const rootSessionId = ctx.sessionManager.getSessionId();
+      inspected.push(requestInventory(pi.events, { rootSessionId, cwd: ctx.cwd }));
+      pi.events.emit("ponygirls-subagents:history-v1", { rootSessionId, respond: (feed: ReturnType<Supervisor["historyFeed"]>) => inspected.push(feed.sources()) });
+    });
+  };
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: dir, agentDir: dir, settingsManager, noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
+    extensionFactories: [subagents, legacyCapability],
+  });
+  await resourceLoader.reload();
+  const model = modelRuntime.getModel("legacy-governor", "scripted");
+  assert.ok(model);
+  ({ session } = await createAgentSession({ cwd: dir, agentDir: dir, modelRuntime, model, settingsManager, resourceLoader,
+    thinkingLevel: "off", tools: ["list_agents"], sessionManager: SessionManager.create(dir, join(dir, "sessions")) }));
+  await session.bindExtensions({ mode: "rpc", onError: error => errors.push(error) });
+  await session.prompt("list before reload");
+  await session.reload();
+  await session.prompt("list after reload");
+  assert.equal(reports.length, 2);
+  assert.equal(reports[1]!.error, false, reports[1]!.content);
+  assert.deepEqual(reports[1], reports[0]);
+  assert.deepEqual(JSON.parse(reports[1]!.content).capacity.limits, { maxRunnable: 1, maxResidentWorkers: 1, maxOpenAgents: 1 });
+  assert.deepEqual(inspected, [undefined, []]);
   assert.deepEqual(errors, []);
 });
