@@ -477,9 +477,11 @@ commit, reads with and without rows and a refused unit under the two settings of
 leaves to the profile (progress headers, `http_wait_end_of_query`): each answer is read as the server's.
 `run_query_in_background` is not among them (no session can set it; experiment 21 sets it in a user's profile).
 `RandomisedSuite` is experiment 11 of the design: two writers that share only the table, a reader, five kills; bounded
-by counts of committed units and of kills. In one unit of three a writer first makes a transfer inside a scope that is
-dropped, and half of the transfers are made inside a scope that is kept: the audit finds no row and no delete of a
-dropped scope in the log.
+by counts of committed units and of kills. That case is the protocol's own and has nothing of the later extensions in
+it. A second kill case is the same run with them in its generator: in one unit of three a writer first makes a
+transfer inside a scope that is dropped, half of the transfers are made inside a scope that is kept, and the writers
+and the reader read their accounts by several reads in one statement beside the same reads one by one; its audit is
+the first case's and finds besides no row and no delete of a dropped scope in the log.
 
 Several reads in one statement: `UnitMachineSuite` holds the statement's text and parameters, what a unit's own writes
 change of them, every way an answer can fail to be the one row, and the bounds; `EngineSuite` holds the reads equal to
@@ -487,9 +489,9 @@ the same reads one by one, with and without a unit's own writes, the snapshot an
 with text that JSON writes six times as long; `FaultSuite` forges the answer through the proxy (an empty 200, a 200
 without the query id, a body cut short, rows of another statement); `ProfileSuite` reads so under each setting the
 engine pins and each it leaves to the profile; `RandomisedSuite` makes the reads of its writers and its reader both
-ways under the kills, and has a second case without kills: 40 units of puts and deletes over keys whose bytes, code
-units and prefixes order differently, some inside scopes kept or dropped, with random keys and ranges read both ways
-before, inside and after each unit's writes and by a reader at each head, and the log held equal to a model.
+ways in its second kill case, and has a third case without kills: 40 units of puts and deletes over keys whose bytes,
+code units and prefixes order differently, some inside scopes kept or dropped, with random keys and ranges read both
+ways before, inside and after each unit's writes and by a reader at each head, and the log held equal to a model.
 
 A scope inside a unit: `UnitMachineSuite` holds the statements of a unit with a dropped scope equal, byte for byte, to
 those of the same unit without it, and the order of a kept scope's rows; `EngineSuite` the rows the log holds
