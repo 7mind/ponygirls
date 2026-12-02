@@ -128,6 +128,112 @@ final class MemoryTransferStore extends AccountTransferStore {
 }
 final class MemoryToMemoryAccountTransferSuite extends AccountTransferContract {
   protected def withStores(body: (AccountTransferStore, AccountTransferStore) => Unit): Unit = body(new MemoryTransferStore, new MemoryTransferStore)
+
+  /** A call on a thread of its own, and what it answered when it ended. */
+  private final class Call[A](name: String, work: => A) {
+    private val result = new java.util.concurrent.atomic.AtomicReference(Option.empty[Either[Throwable, A]])
+    private val thread = new Thread(() => result.set(Some(try Right(work) catch { case failure: Throwable => Left(failure) })), name)
+    thread.setDaemon(true)
+    thread.start()
+    /** Whether the call waits for a lock that `owner` holds. */
+    def waitsFor(owner: Thread): Boolean = {
+      val info = java.lang.management.ManagementFactory.getThreadMXBean.getThreadInfo(thread.threadId())
+      info != null && info.getThreadState == Thread.State.BLOCKED && info.getLockOwnerId == owner.threadId()
+    }
+    def ended: Boolean = result.get.nonEmpty
+    def answer: Either[Throwable, A] = { thread.join(); result.get.get }
+  }
+  /** A unit of work held open where a case wants it: `open` runs `work` in the unit (a transaction of the storage, or a
+    * unit of a lock), which stays open until [[end]]; `thread` is the unit's. */
+  private final class Held[A](open: (=> Unit) => A) {
+    private val entered = new java.util.concurrent.CountDownLatch(1)
+    private val release = new java.util.concurrent.CountDownLatch(1)
+    private val owner = new java.util.concurrent.atomic.AtomicReference[Thread]
+    private val unit = new Call("held unit", open { owner.set(Thread.currentThread()); entered.countDown(); release.await() })
+    entered.await()
+    def thread: Thread = owner.get
+    /** Lets the unit end; what it answered. A case calls it again on its way out, so that a failed case leaves no unit
+      * open. */
+    def end(): Either[Throwable, A] = { release.countDown(); unit.answer }
+    /** Until each call waits for a lock the unit's thread holds, or has ended: a state each reaches by itself. Which of
+      * the two it is, the case asserts. */
+    def settled(calls: Call[?]*): Unit = {
+      val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60)
+      while (!calls.forall(call => call.waitsFor(thread) || call.ended)) {
+        if (System.nanoTime() > deadline) { release.countDown(); fail("a call neither waited for the open unit nor ended") }
+        Thread.sleep(1)
+      }
+    }
+  }
+  private def preference(storage: MemoryAccountStorage, owner: String): Unit =
+    storage.transaction(store => { store.indexing(IndexingService.Haystack, Policy).setChoice(owner, IndexingChoice.Disable); () }).unsafeRunSync()
+  private def rows(storage: MemoryAccountStorage): Vector[AccountRecord] = storage.exported(IndexingService.Haystack).records(None, 100).records
+
+  // The storage's snapshot and its import run under the lock of its units of work, whichever lock that is. Each case
+  // holds a unit open by latches and asks from other threads: a call that took another lock would not wait, and would
+  // read the rows of the open unit, or write beside it.
+  test("the in-memory storage's export, its emptiness and an import wait for a transaction that is open: the export and the emptiness are then of the rows as it left them, none when it was refused, and the import is one transaction after it") {
+    val giving = new MemoryAccountStorage(Clock.systemUTC())
+    preference(giving, "bot")
+    val records = rows(giving)
+    assertEquals(records.map(_.kind), Vector(AccountRecord.Preferences))
+
+    // A transaction that wrote a row and is refused in the end: nothing of it is kept.
+    val storage = new MemoryAccountStorage(Clock.systemUTC())
+    val refused = new IllegalStateException("the open transaction is refused")
+    val open = new Held[Unit](hold => storage.transaction[Unit] { store =>
+      store.indexing(IndexingService.Haystack, Policy).setChoice("alice", IndexingChoice.Disable)
+      hold
+      throw refused
+    }.unsafeRunSync())
+    try {
+      val exporting = new Call("export", rows(storage))
+      val empty = new Call("emptiness", storage.holdsNothing)
+      open.settled(exporting, empty)
+      assertEquals((exporting.waitsFor(open.thread), empty.waitsFor(open.thread)), (true, true), "the export and the emptiness wait for the open transaction")
+      assertEquals(open.end(), Left(refused))
+      assertEquals((exporting.answer, empty.answer), (Right(Vector.empty), Right(true)))
+    } finally { open.end(); () }
+
+    // A transaction that is kept, and an import of a row under the key it wrote: the import waits, and is then refused
+    // as a second row under a stored key, which it could not be before the transaction ended.
+    val kept = new Held[Unit](hold => storage.transaction[Unit] { store =>
+      store.indexing(IndexingService.Haystack, Policy).setChoice("bot", IndexingChoice.Disable)
+      hold
+    }.unsafeRunSync())
+    try {
+      val importing = new Call("import", storage.imported(records))
+      kept.settled(importing)
+      assertEquals(importing.waitsFor(kept.thread), true, "the import waits for the open transaction")
+      assertEquals(kept.end(), Right(()))
+      assertEquals(importing.answer, Left(AccountImportRefused(AccountImportRefusal.Duplicate)))
+      assertEquals(rows(storage), records)
+    } finally { kept.end(); () }
+  }
+
+  test("under a composition's lock the in-memory storage's export, its emptiness and an import wait for a unit of the composition that is none of the storage's, and the import then writes as one transaction") {
+    val giving = new MemoryAccountStorage(Clock.systemUTC())
+    preference(giving, "bot")
+    val records = rows(giving)
+    val monitor = MemoryMonitor.alone()
+    val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, monitor)
+    // A unit of another store of the composition, as a chat unit is one: it holds the lock and opens no unit here.
+    val other = new Held[Boolean](hold => monitor.unit { hold; storage.held.activeImperativeUsers() == 0 })
+    try {
+      val exporting = new Call("export", rows(storage))
+      val empty = new Call("emptiness", storage.holdsNothing)
+      val importing = new Call("import", storage.imported(records))
+      other.settled(exporting, empty, importing)
+      assertEquals(Vector(exporting, empty, importing).map(_.waitsFor(other.thread)), Vector(true, true, true), "each waits for the composition's unit")
+      assertEquals(other.end(), Right(true))
+      assertEquals(importing.answer, Right(()))
+      // The export and the emptiness ran before the import or after it, in the lock's order, each of one state: all of
+      // the piece or none of it.
+      assert(exporting.answer == Right(Vector.empty) || exporting.answer == Right(records), "the export is of the rows before the import or after it")
+      assert(empty.answer.isRight, "the emptiness was answered")
+      assertEquals((rows(storage), storage.holdsNothing), (records, false))
+    } finally { other.end(); () }
+  }
 }
 
 /** The shared PostgreSQL tables as the store that gives: `SharedAccountStorage` over a connection for each unit of

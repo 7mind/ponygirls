@@ -2,14 +2,12 @@ package blabber.auth
 
 import blabber.domain.{AccountType, Caller, CallerCheck, CallerStanding, CredentialKind, Fault, FaultReason}
 import blabber.http.{Admission, Admitted, Callers, LiveSessions, Served}
-import blabber.storage.ConnectionStanding
 import cats.effect.IO
 import cats.syntax.all.*
 import io.circe.Json
-import java.sql.Connection
 import org.http4s.{Header, Request, Response, Status}
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountFailure, AccountLifecycle, AccountSql, AccountUser, Authority, Captured, ImperativeAccountSql, AccountRefusal, AccountRefused, AccountStorage, BearerSecretPasswords, CallerReads,
+import ponygirls.auth.{AccountFailure, AccountLifecycle, AccountReads, AccountUser, Authority, Captured, AccountRefusal, AccountRefused, AccountStorage, BearerSecretPasswords, CallerReads,
   CallerRefusal, CallerRefused, ClientAddress, DeclarativeAccountService, DeclaredInstallation, Identified, ImperativeRuntime,
   IndexingPolicy, IndexingService}
 import ponygirls.auth.boundary.{BoundaryRefused, ConfigRefused, CookieValue, CredentialAccept, Refusal, SecureAttribute, SessionCookies}
@@ -152,14 +150,21 @@ object AccountCallers {
     }))
 }
 
-/** [[ConnectionStanding]] on the chat transaction's connection to the shared tables, under the published configuration:
-  * the decision of `DeclarativeAccountService.identify` (a configured token first, then the merged directory's issued
-  * tokens or browser sessions, the administrator flag of a browser session by `ImperativeAccountSql.administrator`)
-  * from the module's connection-level reads. The module offers that decision only in a transaction of its own
-  * (`identify`, `standing`), which cannot be the chat store's: this is the one place Blabber composes it. Built by the
-  * account layer only ([[AccountLayer.sqlStanding]]), over the configuration that layer publishes. */
-final class SqlStanding private[auth] (current: () => BlabberAuth) extends ConnectionStanding {
-  def standing(c: Connection, captured: Captured): Option[Identified] = {
+/** The caller's standing as a unit of work of the chat store reads it ([[blabber.storage.ChatReads.standing]]): the
+  * rule, written once for every store. `current`: the published configuration ([[PublishedAuth]]), read anew by every
+  * judgement, so that the one published when a judgement is asked decides it, and a refused reload refuses it.
+  *
+  * The decision is that of `DeclarativeAccountService.identify`: a configured token first, decided from the
+  * configuration alone; then the merged directory's issued tokens or browser sessions; the administrator flag of a
+  * browser session only, and never of a bearer token. The module offers that decision only in a unit of work of its
+  * own (`identify`, `standing`), which cannot be the chat store's: this is the one place Blabber composes it, from the
+  * account reads of the unit that asks. */
+final class Standing(current: () => BlabberAuth) {
+  /** The standing judged from `reads`, the account reads of the unit of work that asks: empty once the credential no
+    * longer authenticates the same account and credential, otherwise with the display name and the effective role
+    * now. A store gives the reads of its own unit, so that the judgement and the unit's work are one unit of work:
+    * nothing is read through a second unit, and nothing is kept from an earlier judgement. */
+  def in(reads: AccountReads): CallerStanding = captured => {
     val s = current()
     val presented = captured.presented
     def displayName(users: Vector[AccountUser], id: String): Option[String] = users.find(user => user.id == id && user.enabled).map(_.displayName)
@@ -168,10 +173,10 @@ final class SqlStanding private[auth] (current: () => BlabberAuth) extends Conne
       case Some(token) => displayName(s.users, token.userId).map(name =>
         Identified(Captured(Authority(token.userId, token.userType, token.tokenId), presented), name, administrator = false))
       case None =>
-        val users = ImperativeAccountSql.directory(c, s.imperative, s.declared)
-        val credential = if (presented.cookie) AccountSql.browser(c, users, presented.secret) else AccountSql.bearer(c, users, presented.secret)
+        val users = reads.directory(s.imperative, s.declared)
+        val credential = if (presented.cookie) reads.browser(users, presented.secret) else reads.bearer(users, presented.secret)
         credential.flatMap(found => displayName(users, found.userId).map(name => Identified(Captured(Authority(found.userId, found.userType, found.tokenId),
-          presented), name, presented.cookie && ImperativeAccountSql.administrator(c, s.imperative, s.declared, found.userId))))
+          presented), name, presented.cookie && reads.administrator(s.imperative, s.declared, found.userId))))
     }
     found.filter(_.captured.authority == captured.authority)
   }
@@ -208,6 +213,16 @@ object AccountPlanes {
     plane.routes.andThen(_.map(AccountReplies.unavailableRetryAfter))
 }
 
+/** The published configuration of the accounts: what every account decision and every caller is judged against while
+  * it is the published one. A refused reload publishes its failure, which every decision then raises. It exists before
+  * the storage and before the account layer, which are both built over it: the layer publishes, and the storage's chat
+  * units of work judge their callers under what is published when they ask. */
+final class PublishedAuth(initial: BlabberAuth) {
+  private val published = new java.util.concurrent.atomic.AtomicReference[Either[Throwable, BlabberAuth]](Right(initial))
+  def current: BlabberAuth = published.get.fold(throw _, identity)
+  private[auth] def publish(result: Either[Throwable, BlabberAuth]): Unit = published.set(result)
+}
+
 /** The account layer of the server as `Main` wires it: the published configuration (what every account decision and
   * every caller is judged against; a refused reload publishes its failure, which every decision then raises), the
   * shared service over `storage`, the callers of the routes, the live socket's origin rule and the account plane. The
@@ -215,27 +230,24 @@ object AccountPlanes {
   * ended (`credentialEnded`) closes its sockets with 4401 (`LiveHub.endSession`), an account that changed
   * (`accountChanged`) has its sockets checked again (`LiveHub.accountChanged`). Before a hub is attached no socket
   * exists, and nothing is told. */
-final class AccountLayer private (val service: DeclarativeAccountService[BlabberAuth], published: java.util.concurrent.atomic.AtomicReference[Either[Throwable, BlabberAuth]],
+final class AccountLayer private (val service: DeclarativeAccountService[BlabberAuth], published: PublishedAuth,
     live: cats.effect.Deferred[IO, blabber.http.LiveHub], val callers: AccountCallers, val origins: AccountOrigins,
     val accounts: PartialFunction[Request[IO], IO[Response[IO]]]) {
-  def current: BlabberAuth = published.get.fold(throw _, identity)
-  /** How a chat store on the database of the shared tables judges a caller: on the connection of the chat transaction
-    * that asks, under the configuration published when it asks. */
-  val sqlStanding: SqlStanding = new SqlStanding(() => current)
+  def current: BlabberAuth = published.current
   /** At start: installs the configuration; how many imperative accounts the master switch being off suspends. */
   def install(auth: BlabberAuth): IO[Int] = service.install(auth) *> service.suspended(auth)
   /** One reload of `next`: installed, published (a failure included), then told. */
-  def reload(next: IO[BlabberAuth]): IO[Either[Throwable, BlabberAuth]] = service.reloaded(next, result => IO(published.set(result)))
+  def reload(next: IO[BlabberAuth]): IO[Either[Throwable, BlabberAuth]] = service.reloaded(next, result => IO(published.publish(result)))
   def attach(hub: blabber.http.LiveHub): IO[Unit] = live.complete(hub).void
 }
 object AccountLayer {
-  /** `respond`: the service's JSON answer; `labelled`: the account-plane response with the account and credential the
-    * request log names; `log`: the lifecycle's failures, reinstatements and security events, one line each. */
-  def create(storage: AccountStorage, installation: DeclaredInstallation[BlabberAuth], initial: BlabberAuth, runtime: ImperativeRuntime,
+  /** `published`: the configuration the layer publishes, with the configuration of the start in it. `respond`: the
+    * service's JSON answer; `labelled`: the account-plane response with the account and credential the request log
+    * names; `log`: the lifecycle's failures, reinstatements and security events, one line each. */
+  def create(storage: AccountStorage, installation: DeclaredInstallation[BlabberAuth], published: PublishedAuth, runtime: ImperativeRuntime,
     indexing: IndexingPolicy, respond: (Status, Json) => Response[IO], labelled: (Response[IO], String, String) => Response[IO],
     bodyTimeout: FiniteDuration, log: String => IO[Unit]): IO[AccountLayer] = cats.effect.Deferred[IO, blabber.http.LiveHub].map { live =>
-    val published = new java.util.concurrent.atomic.AtomicReference[Either[Throwable, BlabberAuth]](Right(initial))
-    val current: () => BlabberAuth = () => published.get.fold(throw _, identity)
+    val current: () => BlabberAuth = () => published.current
     val lifecycle = AccountLifecycle.Observed(
       credentialEnded = id => live.tryGet.flatMap(_.traverse_(_.endSession(id))),
       accountChanged = id => live.tryGet.flatMap(_.traverse_(_.accountChanged(id))),
