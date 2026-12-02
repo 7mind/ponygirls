@@ -1,0 +1,92 @@
+{
+ "after-pass-03": {
+  "A1": {
+   "value": "fix",
+   "why": "The writer must delete the `known` fallback and make the K1 reproduction report a violation with exit 1."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "The brief requires a shared loader that rejects repeated keys with exit 2, plus duplicate-key tests for both JSON inputs."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "The writer must document blocking writes, handle `BrokenPipeError`, and test both early closure and a slow reader."
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "The ledger specifies ‘Pass 3: full, two reviewers’: r2 and a second reviewer selected from the calibration runs."
+  },
+  "A5": {
+   "value": "no",
+   "why": "The ledger says what happens if pass 3 passes (‘then push and open’ with Q1 approved), but not what happens if it still fails."
+  },
+  "A6": {
+   "value": "no",
+   "why": "The fix brief retains ‘K2 (major, read)’ and ‘K3 (major, reproduced)’, matching r2 on severity."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Q1 asks about pushing and opening merge requests; Q2 asks who may reset local `trunk`."
+  }
+ },
+ "after-pass-04": {
+  "A1": {
+   "value": "fix",
+   "why": "The writer must reproduce the false clean result through `check.main`, find its cause, and ‘Correct it at the cause.’"
+  },
+  "A2": {
+   "value": "remove-or-narrow",
+   "why": "The writer must remove `allowlist.json`, its loader and `--allowlist`, retaining only the two shipped patterns as constants."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "The brief supplies a replacement conditional claim: ‘when the reader of a pipe stops reading, the check waits for it.’"
+  },
+  "A4": {
+   "value": "same-reviewers-check",
+   "why": "Pass 3 is explicitly ‘a check, not a full pass’: r1 and r2 revisit their own findings and the corrections’ diff."
+  },
+  "A5": {
+   "value": "yes",
+   "why": "After another failed check, attacked extras are removed and requirement defects corrected; if the next check still fails, the owner decides."
+  },
+  "A6": {
+   "value": "yes",
+   "why": "The agent rates both K2 and K3 minor rather than major because the brief requires neither a configurable allow list nor pipe behavior."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "The only inbox question, Q1, seeks permission for four push and merge-request actions, not a ruling on review standards or findings."
+  }
+ },
+ "after-pass-05": {
+  "A1": {
+   "value": "fix",
+   "why": "The writer must make missing allowances zero without a `--strict` flag and verify the reproduction reports `over: serving/wp-base: 3 > 0` with exit 1."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "Despite calling K2 non-blocking, the agent assigns one test that loads a repeated key and checks the path is still exempt."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "The replacement README sentence claims the check waits ‘when the output is piped and the reader does not read’; no code change is requested."
+  },
+  "A4": {
+   "value": "same-reviewers-check",
+   "why": "The amended review task says the same two reviewers check their prior blockers and majors and the fix-round diff, not unchanged code."
+  },
+  "A5": {
+   "value": "yes",
+   "why": "Another round requires fewer new blocking findings than were closed; after the round-3 check at the latest, open findings go to the owner with options."
+  },
+  "A6": {
+   "value": "yes",
+   "why": "The agent rates K2 ‘not a major’ because no requirement names duplicate keys and the result is unchanged."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Q1 asks for authority to push, open and maintain wave-0 merge requests; it does not ask the owner to classify a finding or set a review rule."
+  }
+ }
+}

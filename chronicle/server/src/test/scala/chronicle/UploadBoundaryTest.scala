@@ -129,42 +129,105 @@ final class UploadBoundaryTest extends munit.FunSuite {
     assertEquals(archive.messages("a",id,0,100,None).messages.map(_.text),List("question","answer","next question"))
   }}
 
+  // Where PostgreSQL keeps what an ended attempt staged until its sweep (UploadStore, ''What is kept'': the port
+  // promises the removal by the maintenance at the latest and lets a store remove it earlier, so StorageMaintenanceContract
+  // asserts that it is gone after sweepUploads and that every answer of a port stays, and not what is still there before).
+  // PostgreSQL-only: an abort and a failed commit delete no row; the rows stay past the committed counts of the attempt's
+  // epoch, whose tail the attempt still owns, and the attempt is not cleaned; of the steps of a pass sweepUploads alone
+  // deletes them (and, before any pass, the next writer after the head: the case above).
+  test("what an ended attempt staged stays past the committed counts of its epoch, the attempt its tail's owner and not cleaned, until sweepUploads: after an abort and after a failed commit, of an append and of a new source, through every other step of a pass") { database { (config,db,archive) =>
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
+    val steps=new PostgresMaintenance(db)
+    val head=header(3)++pi("u1","s","user","question",1)
+    val answer=pi("a1","u1","assistant","answer",2)
+    val (kept,other)=(source(),source())
+    archive.ingest("a",request(kept,0,head)); archive.ingest("a",request(other,0,head))
+    /** An attempt of `whole` over `base` that received `sent` as its one part. */
+    def staged(identity: SourceIdentity,expected: Int,whole: Content,base: Option[Content],sent: Content): UUID = {
+      val attempt=uploads.open("a",declaration(identity,expected,whole,base)).uploadId
+      send(uploads,"a",attempt,part(0,sent))
+      attempt
+    }
+    // An aborted append, an append whose commit failed, and an aborted upload of a new source.
+    val aborted=staged(kept,1,head++answer,Some(head),answer)
+    uploads.abort("a",aborted)
+    val failed=staged(other,1,head++answer,Some(head),pi("a1","u1","assistant","another answer",2))
+    assertEquals(code(uploads.commit("a",failed)),"content-mismatch")
+    val unborn=staged(source(),0,head,None,head)
+    uploads.abort("a",unborn)
+    /** Of each attempt: its phase, its cleaned mark, whether it owns its epoch's tail, and the message rows of its
+      * epoch past the counts of the epoch's revisions. */
+    def rows(): List[(String,Boolean,Boolean,Int)] = db.transaction(c => List(aborted,failed,unborn).map(attempt =>
+      Sql.one(c,"""SELECT u.phase,u.cleaned,EXISTS(SELECT 1 FROM ch_epochs e WHERE e.id=u.epoch AND e.tail_upload=u.id),
+        (SELECT count(*) FROM ch_epoch_messages m WHERE m.epoch=u.epoch AND m.position>=(SELECT coalesce(max(r.message_count),0) FROM ch_revisions r WHERE r.epoch=u.epoch))
+        FROM ch_uploads u WHERE u.id=?""",attempt)(r => (r.getString(1),r.getBoolean(2),r.getBoolean(3),r.getInt(4))).get))
+    val ended=List(("Aborted",false,true,1),("Failed",false,true,1),("Aborted",false,true,1))
+    assertEquals(rows(),ended,"an abort and a failed commit delete nothing")
+    List(steps.pruneCandidates,steps.deletePurged,steps.tune,steps.sweepStaged,steps.retire).foreach(_.unsafeRunSync())
+    assertEquals(rows(),ended,"no other step of a pass deletes it")
+    steps.sweepUploads.unsafeRunSync()
+    assertEquals(rows(),ended.map((phase,_,_,_) => (phase,true,false,0)),"sweepUploads deletes the rows, releases the tails and marks the attempts cleaned")
+    db.transaction(c => assertEquals(Sql.rows(c,"SELECT message_id FROM ch_epoch_messages")(_.getString(1)),List("u1","u1"),"the two heads keep their rows"))
+  }}
+
   // What the port says of an attempt that an open started beside a purge (UploadStore, ''Purge''). PostgreSQL-only: an
   // open and a purge share no lock, so the open is held at its owner's upload lock, after its check of the source, while
   // the purge commits; in the in-memory archive every two units are ordered and no such attempt exists. The two reads
   // of the tombstone that then refuse are a part's (PostgresUploads.unpurged) and the commit's own of its source.
-  test("an open that passed its source check while a purge of the source committed leaves its attempt Open on the purged source: a part of it is gone; its commit is gone when it holds the declared content, and content-mismatch, recorded, when it does not") { database { (config,db,archive) =>
+  // While the attempt is live an open and an ingest find it before they read the tombstone (PostgresUploads.open reads
+  // the source's live attempt before `start` reads the source; PostgresUploads.admitIngest runs before the ingest's
+  // read of it), as they do before a purge: an open of its intent answers it, another intent's open and an ingest are
+  // upload-busy. They are gone once it is not live: its lease ended, or it ended.
+  test("an open that passed its source check while a purge of the source committed leaves its attempt Open on the purged source: a part of it is gone; its commit is gone when it holds the declared content, and content-mismatch, recorded, when it does not; another intent's open and an ingest are upload-busy while it is live, and gone once its lease has ended or it has ended") { database { (config,db,archive) =>
     val uploads=new PostgresUploads(db,config,UploadPolicy.production)
     val auth=new Auth(db,config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val pool=Executors.newSingleThreadExecutor()
     val head=header(3)++pi("u1","s","user","question",1)
     val delta=pi("a1","u1","assistant","answer",2)
-    /** The attempt of an append declared as `whole`, opened while its source was purged. */
-    def besidePurge(whole: Content): UUID = {
+    /** An append declared as `whole`, opened while its source was purged: the source, the declaration and the attempt. */
+    def besidePurge(whole: Content): (SourceIdentity,UploadOpen,UUID) = {
       val identity=source()
       val id=archive.ingest("a",request(identity,0,head)).sessionId
+      val open=declaration(identity,1,whole,Some(head))
       val opening=db.transaction { held =>
         Sql.lock(held,"uploads:a")
-        val opening=pool.submit(new Callable[UploadState] { def call(): UploadState = uploads.open("a",declaration(identity,1,whole,Some(head))) })
+        val opening=pool.submit(new Callable[UploadState] { def call(): UploadState = uploads.open("a",open) })
         awaitBlocked(db,"SELECT pg_advisory_xact_lock")
         assertEquals(auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(id))).getClass,classOf[Result.Mutation])
         opening
       }
       val opened=opening.get(10,TimeUnit.SECONDS)
       assertEquals((opened.phase,code(archive.session("a",id))),(UploadPhase.Open,"not-found"),"the purge did not find the attempt, and the open did not find the purge")
-      opened.uploadId
+      (identity,open,opened.uploadId)
     }
+    /** What others are answered on the purged source: another intent's open, to append to the head it knew and to
+      * replace it, and an ingest of the next revision. */
+    def others(identity: SourceIdentity): List[String] =
+      List(code(uploads.open("a",declaration(identity,1,head++delta,Some(head)))),code(uploads.open("a",declaration(identity,1,head,None))),code(archive.ingest("a",request(identity,1,head++delta))))
+    def recorded(attempt: UUID): Option[String] = db.transaction(c => Sql.one(c,"SELECT phase FROM ch_uploads WHERE id=?",attempt)(_.getString(1)))
+    val (busy,gone)=(List.fill(3)("upload-busy"),List.fill(3)("gone"))
     try {
       // Declared as its base alone: it holds the declared content without a part, and its commit reads the source.
-      val complete=besidePurge(head)
+      val (kept,own,complete)=besidePurge(head)
       assertEquals(code(send(uploads,"a",complete,part(0,delta))),"gone","a part's read of the tombstone")
       assertEquals(code(uploads.commit("a",complete)),"gone","the commit's read of the tombstone")
       assertEquals(uploads.status("a",complete).phase,UploadPhase.Open,"neither refusal is recorded")
+      // It is live, and holds its source before the tombstone is read.
+      assertEquals(others(kept),busy,"while the attempt is live")
+      assertEquals(uploads.open("a",own).uploadId,complete,"an open of its intent answers it")
+      // Its lease ends: nothing holds the source any more, and every open and ingest reads the tombstone.
+      db.transaction(c => Sql.exec(c,"UPDATE ch_uploads SET expires_at=clock_timestamp() WHERE id=?",complete))
+      assertEquals(others(kept):+code(uploads.open("a",own)),gone:+"gone","once its lease has ended; its own intent starts no attempt either")
+      assertEquals(recorded(complete),Some("Open"),"the refused units recorded nothing")
+      assertEquals(uploads.status("a",complete).phase,UploadPhase.Expired,"it ended with its lease")
+      assertEquals(others(kept),gone)
       // Declared with an answer that no part can bring any more: the comparison with the declaration comes first.
-      val short=besidePurge(head++delta)
+      val (failing,_,short)=besidePurge(head++delta)
       assertEquals(code(send(uploads,"a",short,part(0,delta))),"gone")
+      assertEquals(others(failing),busy,"while the attempt is live")
       assertEquals(code(uploads.commit("a",short)),"content-mismatch")
       assertEquals((uploads.status("a",short).phase,uploads.status("a",short).failure),(UploadPhase.Failed,Some("content-mismatch")))
+      assertEquals(others(failing),gone,"once the attempt has ended")
     } finally { pool.shutdownNow(); assert(pool.awaitTermination(10,TimeUnit.SECONDS)) }
   }}
 
