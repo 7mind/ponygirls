@@ -547,7 +547,22 @@ endpoint (design section 8; rulings R37 to R48 in the model's comments; `applica
   worker reuses accepted vectors only for a batch range accepted entirely).
 - **At start**, after the migrations, every retained Chat message is projected again under the current policy, profile
   and answers, room by room under the room's lock: a changed `maxChunkBytes` or embedding profile rebuilds the index (the
-  worker embeds again); the preferences need nothing (they are read at query time). Before it, a retained message that the
+  worker embeds again); the preferences need nothing (they are read at query time). A room is projected in units of
+  work of at most 256 messages, and a unit gives the store the projections of its messages in one call, in their
+  order (`ChatTransaction.indexSources`): what the index holds afterwards is what a call for each message would
+  leave, and a store may first ask its index which of them it already holds as projected. PostgreSQL does not ask:
+  it runs the index's statements for each message, as before the port had that call. The call is made once a batch,
+  or once for each part of a batch that is heavier than a bound: a batch whose bodies weigh more than 1 MiB
+  together (`MessageIndexer.PartBodyBytes`, the largest body `limits.bodyBytes` permits), or whose projections have
+  more than 100,000 chunks together (`MessageIndexer.PartChunks`, the most one source may have), is handed over in
+  parts within both bounds, or of one message, in the batch's one unit of work and in the order of the messages,
+  each part's projections built, passed and released before the next part's are built. The two bounds are a pair
+  the indexer is built with (`PartBounds`); `Main` gives the server's indexer `PartBounds.Production`, these two
+  values, whatever the configuration. So one call is given the
+  projections of at most as much text and as many chunks as one projection could be, and not those of 256 large
+  bodies at once; a batch of ordinary messages at ordinary chunk sizes is one call. The bounds concern the
+  projections of one call only: the unit still reads and holds the bodies of its whole batch, up to 256, as before,
+  and nothing here bounds a start's heap. Before it, a retained message that the
   library could not accept under the configured `maxChunkBytes` (more than 100000 chunks; possible after a lower
   `bodyBytes` and `maxChunkBytes`) refuses the start (F10): `blabber failure stage=projection code=config ...
   message="retrieval.maxChunkBytes: a retained message needs N chunks, at most 100000"`, without text or ids.
@@ -640,7 +655,14 @@ replica), like the pull signals.
   ids). `PostgresBlabberStorage` is one database for all of it (with `PostgresChatStore`, the only classes that name
   JDBC outside `Main` and `Config`); `MemoryBlabberStorage`, in main code and for tests and experiments only, runs
   every unit of its chat store and of its account storage under one lock, as a store with one writer does, so that a
-  chat unit reads the account rows and an account unit the chat state without a unit of the other store.
+  chat unit reads the account rows and an account unit the chat state without a unit of the other store. What the
+  schema refuses of a room, a participant or a message by the row alone (a room out of shape, columns that do not
+  match the kind, a time of leaving that does not match the state, an acknowledged sequence below zero, a request id
+  on a System message, a recipient named twice), the in-memory store refuses through `storage.RowChecks`, one object
+  for every store that has no schema of its own; what takes other rows to decide (uniqueness, the head) each store
+  keeps itself. The object is not the whole schema: it does not refuse text that holds U+0000, which PostgreSQL's
+  text cannot keep and the service refuses before the store, and a store that uses it adds what its own layout can
+  break.
 - **The store behind a port.** The service, the routes and the live hub know the chat store as `ChatStore` only
   (`server/src/main/scala/blabber/storage/ChatStore.scala`), whose sentences name guarantees and no mechanism: a unit of
   work that may write (`transaction`), one that only reads (`read`, over a view without a write: history, the roster,
@@ -652,7 +674,16 @@ replica), like the pull signals.
   caller before anything is decided, what is acknowledged, what is delivered) is written once (`PullRule`,
   `Acknowledgement`) and every store calls it. The port lets a store read the answer in one state and write the
   acknowledgement in a later one, together with those of other pulls; a pull answers only when its acknowledgement is
-  recorded, so every later unit reads it. PostgreSQL and the in-memory store run a pull as one unit of work.
+  recorded, so every later unit reads it. Such a store writes what the answer's state decided, the smaller of the
+  cursor and the answer's head, and never the cursor: a message stored between the two states is neither returned
+  nor passed, and is not acknowledged either. A pull and a unit that writes its participant otherwise than by an
+  acknowledgement (an attach of its session, also one that changes nothing; a detach, an archive, the absence sweep,
+  retention's deletion) take effect one after the other: where such a unit can have fallen between the two states,
+  the store decides the pull again where it writes, its caller judged again (`PullRule.Decided.written`, which is
+  told what the store knows of the participant since the answer, `PullRule.Since`). A unit that only names a
+  participant and writes nothing of it is ordered with a pull by PostgreSQL's row lock, and the port does not ask it
+  of a store that orders its units where it writes; no unit of the service relies on it.
+  PostgreSQL and the in-memory store run a pull as one unit of work.
   PostgreSQL keeps each sentence by the transactions, row locks and statements of "Order" above, unchanged. A store's
   own failures have four classes
   (`ponygirls.storage.StorageFailureClass`), none of which PostgreSQL raises:
@@ -724,8 +755,8 @@ replica), like the pull signals.
   write a sight of the person (at most once per third of the presence window and room).
 - `pilot-server.sh run` identifies the PostgreSQL it started by process id.
 - Search: the semantic leg's exact scan costs time linear in the published chunks of a caller's scope ("Search"). The
-  projection at start rewrites every retained message (about ten statements each), so a start takes longer with more
-  retained messages. A source written under the earlier `<room>/<seq>` form of the id (before F5) is not rewritten: no
+  projection at start rewrites every retained message (about ten statements each on PostgreSQL, whose index is not
+  asked what it holds; "Search", "At start"), so a start takes longer with more retained messages. A source written under the earlier `<room>/<seq>` form of the id (before F5) is not rewritten: no
   deployment holds one.
 
 ## Accounts
@@ -877,7 +908,11 @@ a second implementation of the library's guarantees without an embedding profile
 kind of caller against every kind of message, direct messages in an archived room included, with the service's
 `othersDirect` setting on and off, `total` and `pending` included), the comparison of every answer a non-party gets with
 and without a direct message between others, the order of the refusals (R38), the scope limit, paging, expiry and
-retention, a rolled-back post, the configured answer off, blankness and NUL (R37), and equal scores across a digit
+retention, a rolled-back post, the configured answer off, blankness and NUL (R37), the units of work of a start and the one call
+of the index each makes for its messages (and the calls of a batch heavier than a bound, a part each: the worlds of
+those two cases give their indexer small bounds, `PartBounds(1024, 10)`, which a few short messages cross; that a
+server's indexer has `PartBounds.Production` is `ConfigSuite`'s, and what holds at those values, 1 MiB and 100,000
+chunks, is `retrieval.MessageIndexerPartSuite`'s, without a store), and equal scores across a digit
 boundary with and without a hidden message before them (F5); `storage.PostgresSearchSuite` holds the same table (both settings) and
 comparison for Semantic and Hybrid with a scripted endpoint (before and after the worker), hidden sources nearer to the
 query than every visible one and more than a small ranking window, the statements of a semantic query (no count of the
@@ -891,7 +926,9 @@ drives the worker starts at the time of the run (the library judges a claim's ex
 behavioural contract (`server/src/test/scala/blabber/application/*Contract.scala`) runs against the hand-written
 in-memory store and against PostgreSQL, with callers of both credential kinds; `PostgresSemanticsSuite` holds what only
 PostgreSQL can show (row locks, commit order, races of posts, says, topics, archives and read marks, schema refusals, the
-two admissions); the HTTP suites run the real routes with the account layer as `Main` wires it (`auth.AccountLayer`),
+two admissions); the refusal of a row that breaks an invariant by itself is asked of every store through the port
+(`ChatStoreContract`: every such departure that a primitive can ask for, each refused and nothing of its unit kept) and of the shared checks
+clause by clause (`storage.RowChecksSuite`); the HTTP suites run the real routes with the account layer as `Main` wires it (`auth.AccountLayer`),
 its people signed in with their invented passwords on the account plane, on the in-memory store and the shared
 module's in-memory account store, once behind an Ember listener built as `Main` builds it. `AccountsContract` (both
 stores, `MemoryAccountsSuite` and `PostgresAccountsSuite`, the PostgreSQL one with the shared tables and Blabber's
@@ -932,7 +969,16 @@ run on it unchanged. What those legs show is that every case holds when each pul
 unit of work after the one that read its answer; they place nothing between the two. `BatchingPullSuite` does: it
 holds the steps back and puts a post, a detach, an archive, a returning session, the end of a credential or a
 cancellation between a pull's answer and its acknowledgement, through the port and through the service, and
-`BatchingRoutesSuite` fails one step under two requests. `EmberSuite` has no such leg: a client that disconnects cancels a pull where it waits outside the
+`BatchingRoutesSuite` fails one step under two requests. The test store has two modes, for the two things a store can
+tell the rule when it writes. In the first (the legs named `Batching…`, `BatchingPullSuite`) it knows nothing of what
+was written since a pull's answer: the rule compares the participant and the head, and decides the pull again for
+every message stored in between. In the second (`BatchingPullByMarkSuite`, and `BatchingByMarkChatPullSuite` for the
+port's contract) it keeps a count of the writes of each participant that are no acknowledgement, as an adapter keeps
+one with the participant's row: a pull whose participant has the count it had before the answer was read stands
+beside a message stored meanwhile, and any other is decided again. The held cases run in both modes; where the modes
+differ each has its own case (a message in the gap: decided again, or standing with the acknowledgement of the
+answer's state; a cursor beyond the head, where the roster and a returning session's cursor are the answer's `next`;
+an attach of the session as it is with no message stored, which only the count tells). `EmberSuite` has no such leg: a client that disconnects cancels a pull where it waits outside the
 store, between two reads, on every store alike; a cancellation that meets a pull inside the store is the held case.
 The script gates the JUnit XML with `scripts/junit-gate.py` and prints the counts of the whole run, of the suites on
 PostgreSQL (class names containing `Postgres`) and of the others. Without the script's database environment the

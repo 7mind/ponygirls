@@ -14,17 +14,19 @@
 
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { VStack, Input, Key, matchesKey, sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { HINT, KEY, MARKER_WIDTH, PLAIN_THEME, PanelLayout, type PanelParts, columnCells, columnHeader, formatCompact, formatCount, frameRule, frameTitle, keyHints, listRow, stateColor, type BorderBadge, type Column, type KeyHint, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
+import { VStack, Input, Key, matchesKey, sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { HINT, KEY, MARKER_WIDTH, PLAIN_THEME, PanelLayout, type BodyPagerHost, type PanelParts, columnCells, columnHeader, formatCompact, formatCount, frameRule, frameTitle, keyHints, listRow, stateColor, type BorderBadge, type Column, type KeyHint, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
 import { thinkingColor } from "../../ponygirls-model-picker-view.ts";
 import { AGENT_GLYPH, OUTCOME_GLYPH, PHASE_GLYPH, PLAIN_STYLE, homeRelative, outcomeTone, sanitizeDisplay, type AgentPhase, type UiStyle } from "./display.ts";
-import type { AgentView, TranscriptSource } from "./supervisor.ts";
+import type { AgentToolsView, AgentView, TranscriptSource } from "./supervisor.ts";
+import { AgentToolsPane } from "./tool-access-view.ts";
 import { parseTranscript, renderConversation, type ReviewBlock, type TranscriptItem } from "./transcript.ts";
 
 export { sanitizeDisplay } from "./display.ts";
 
 export type InspectorAction =
   | { kind: "transcript"; agentId: string }
+  | { kind: "tools"; agentId: string }
   | { kind: "message"; agentId: string }
   | { kind: "task"; agentId: string }
   | { kind: "interrupt"; agentId: string }
@@ -137,6 +139,7 @@ const CONTEXT_FILL_ERROR = 90;
 const CONTEXT_FILL_WARN = 70;
 const ELLIPSIS = "…";
 const TITLE = "Subagents";
+const TOOLS_KEY = "v";
 /** A table cell without a value (conventions: zeros stay quiet). */
 const NO_VALUE = "·";
 
@@ -463,7 +466,7 @@ export class AgentInspector extends PanelLayout {
     const toggle: KeyHint = { key: "f", action: this.showClosed ? "hide closed" : "show closed" };
     if (!current) return this.allViews.length > 0 ? [toggle, HINT.close] : [HINT.close];
     const open = current.desiredLifecycle !== "closed";
-    const hints: KeyHint[] = [HINT.select, { key: KEY.enter, action: "transcript" }];
+    const hints: KeyHint[] = [HINT.select, { key: KEY.enter, action: "transcript" }, { key: TOOLS_KEY, action: "tools" }];
     if (current.openQuestion !== null) hints.push({ key: "a", action: "answer" });
     if (open && phaseOf(current) !== "settled") hints.push({ key: "i", action: "interrupt" });
     if (acceptsMessages(current)) hints.push({ key: "t", action: "new task" }, { key: "m", action: "note" });
@@ -498,6 +501,7 @@ export class AgentInspector extends PanelLayout {
     const current = this.views[this.selected];
     if (!current) return;
     if (matchesKey(data, Key.enter)) this.deps.onAction({ kind: "transcript", agentId: current.id });
+    else if (data === TOOLS_KEY) this.deps.onAction({ kind: "tools", agentId: current.id });
     else if (data === "m") this.deps.onAction({ kind: "message", agentId: current.id });
     else if (data === "t") this.deps.onAction({ kind: "task", agentId: current.id });
     else if (data === "i") this.deps.onAction({ kind: "interrupt", agentId: current.id });
@@ -866,23 +870,43 @@ export class TranscriptView extends PanelLayout implements Component, Focusable 
   }
 }
 
+interface AgentPaneHost {
+  mode: TUI["mode"];
+  terminal: Pick<TUI["terminal"], "rows" | "columns">;
+  children: readonly Component[];
+}
+
+/** A regular editor without border support renders the inline view flat, before the widgets and footer. */
+export function agentPaneRows(host: AgentPaneHost, pane: Component): number {
+  const { rows, columns } = host.terminal;
+  if (host.mode !== "regular") return rows;
+  const slot = host.children.findIndex((component) =>
+    "children" in component && Array.isArray(component.children) && component.children.includes(pane));
+  if (slot < 0) return rows;
+  const trailing = host.children.slice(slot + 1).reduce((sum, component) => sum + component.render(columns).length, 0);
+  return Math.max(0, rows - trailing);
+}
+
 export interface AgentsScreenDeps {
   list(): AgentView[];
   describe(agentId: string): AgentDetails;
+  keys: BodyPagerHost["keys"];
+  /** Null when /reload has retained a runtime from before tool inspection. */
+  inspectTools: ((agentId: string) => AgentToolsView) | null;
   transcript(agentId: string, back: () => void): TranscriptDeps;
-  /** Every action except opening a transcript. */
-  onAction(action: InspectorAction): void;
+  onAction(action: Exclude<InspectorAction, { kind: "transcript" | "tools" }>): void;
   onClose(): void;
   requestRender(): void;
   rows(): number;
   theme: UiTheme;
 }
 
-/** The /agents screen: the agent list, or one agent's transcript. */
+/** The /agents screen: the agent list, or one agent's transcript or tool access. */
 export class AgentsScreen extends VStack implements Component, Focusable {
   private deps: AgentsScreenDeps;
   readonly inspector: AgentInspector;
   private transcriptView: TranscriptView | null = null;
+  private toolsView: AgentToolsPane | null = null;
   private _focused = false;
   /** Read once where the views are composed; they take it as a dependency. */
   private readonly home = homedir();
@@ -897,7 +921,11 @@ export class AgentsScreen extends VStack implements Component, Focusable {
       theme: deps.theme,
       home: this.home,
       onClose: deps.onClose,
-      onAction: (action) => (action.kind === "transcript" ? this.openTranscript(action.agentId) : deps.onAction(action)),
+      onAction: (action) => {
+        if (action.kind === "transcript") this.openTranscript(action.agentId);
+        else if (action.kind === "tools") this.openTools(action.agentId);
+        else deps.onAction(action);
+      },
     });
     this.addChild(this.inspector, { grow: 1, minSize: 0 });
   }
@@ -912,7 +940,11 @@ export class AgentsScreen extends VStack implements Component, Focusable {
   }
 
   get capturesViewportInput(): boolean {
-    return this.transcriptView !== null;
+    return this.activeView !== this.inspector;
+  }
+
+  private get activeView(): AgentInspector | TranscriptView | AgentToolsPane {
+    return this.toolsView ?? this.transcriptView ?? this.inspector;
   }
 
   get transcript(): TranscriptView | null {
@@ -921,41 +953,62 @@ export class AgentsScreen extends VStack implements Component, Focusable {
 
   openTranscript(agentId: string): void {
     // The transcript takes the list's place: the height the list was laid out with is the pane's.
-    this.transcriptView = new TranscriptView(this.deps.transcript(agentId, () => this.closeTranscript()), { home: this.home, paneRows: () => this.inspector.height(this.deps.rows()) });
+    this.transcriptView = new TranscriptView(this.deps.transcript(agentId, () => this.backToList()), { home: this.home, paneRows: () => this.inspector.height(this.deps.rows()) });
     this.transcriptView.focused = this._focused;
-    this.clear();
-    this.addChild(this.transcriptView, { grow: 1, minSize: 0 });
+    this.mountActiveView();
   }
 
-  private closeTranscript(): void {
+  private openTools(agentId: string): void {
+    const inspect = this.deps.inspectTools;
+    if (inspect === null) {
+      this.inspector.notice("Restart Pi to load tool inspection in the updated extension.");
+      return;
+    }
+    this.toolsView = new AgentToolsPane({
+      inspect: () => inspect(agentId),
+      theme: this.deps.theme,
+      keys: this.deps.keys,
+      rows: this.deps.rows,
+      requestRender: this.deps.requestRender,
+      close: () => this.backToList(),
+    });
+    this.mountActiveView();
+  }
+
+  private mountActiveView(): void {
+    this.clear();
+    this.addChild(this.activeView, { grow: 1, minSize: 0 });
+  }
+
+  private backToList(): void {
     if (this.transcriptView) this.transcriptView.focused = false;
     this.transcriptView = null;
-    this.clear();
-    this.addChild(this.inspector, { grow: 1, minSize: 0 });
+    this.toolsView = null;
+    this.mountActiveView();
     this.inspector.refreshViews(this.deps.list());
   }
 
-  /** Poll: refresh the list and an open transcript. */
+  /** Poll: refresh the list and any open detail view. */
   refresh(): void {
     this.inspector.refreshViews(this.deps.list());
     this.transcriptView?.refresh();
+    this.toolsView?.refresh();
   }
 
   invalidate(): void {
-    this.transcriptView?.invalidate();
+    this.activeView.invalidate();
   }
 
   render(width: number): string[] {
-    return this.transcriptView ? this.transcriptView.render(width) : this.inspector.render(width);
+    return this.activeView.render(width);
   }
 
   handleMouse(event: TuiMouseEvent): ReturnType<VStack["handleMouse"]> {
-    return this.transcriptView ? this.transcriptView.handleMouse(event) : this.inspector.handleMouse(event);
+    return this.activeView.handleMouse(event);
   }
 
   handleInput(data: string): void {
-    if (this.transcriptView) this.transcriptView.handleInput(data);
-    else this.inspector.handleInput(data);
+    this.activeView.handleInput(data);
     this.deps.requestRender();
   }
 }

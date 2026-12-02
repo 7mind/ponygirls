@@ -67,6 +67,16 @@ object MessageProjection {
   /** The body's chunks, each naming its UTF-16 offsets in the body. */
   def chunks(body: String, maxChunkBytes: Int): List[InputChunk] =
     bounds(body, maxChunkBytes).toList.map((start, end) => InputChunk(start.toString, body.substring(start, end), ChunkProvenance(BodyField, None, Some(start), Some(end))))
+  /** The body's UTF-8 bytes, counted without a copy of the body. */
+  def bodyBytes(body: String): Int = {
+    var at = 0; var bytes = 0
+    while (at < body.length) {
+      val point = body.codePointAt(at)
+      bytes += (if (point < 0x80) 1 else if (point < 0x800) 2 else if (point < 0x10000) 3 else 4)
+      at += Character.charCount(point)
+    }
+    bytes
+  }
   /** How many chunks the body is cut into. */
   def chunkCount(body: String, maxChunkBytes: Int): Int = bounds(body, maxChunkBytes).size
 
