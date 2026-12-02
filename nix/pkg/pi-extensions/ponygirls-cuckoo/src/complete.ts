@@ -11,7 +11,8 @@ export function completeCuckooArguments(prefix: string): CompletionItem[] | null
     if (previous.length === 0) return [...toggles, choice('inquire', 'Request a checkpoint now', true),
       choice('inherit', 'Inherit enablement', false), choice('default', 'Change global defaults', true),
       choice('project', 'Change trusted project overrides', true), choice('feature', 'Configure a feature switch', true),
-      choice('questions', 'List, add or remove standing questions asked at every checkpoint', true),
+      choice('questions', 'Standing questions: the pane, or list, add, remove, switch', true),
+      choice('session', 'Change this session\'s standing questions', true),
       choice('transfer', 'Manage operator-approved historical packets', true),
       choice('vectors', 'Approve, revoke or inspect task encoder consent', true),
       choice('critic', 'Approve, revoke, inspect or reconcile the task critic', true),
@@ -21,11 +22,15 @@ export function completeCuckooArguments(prefix: string): CompletionItem[] | null
     if (previous.length === 1 && (previous[0] === 'vectors' || previous[0] === 'critic')) return [
       ...['approve', 'revoke', 'status'].map(token => choice(token, 'Operator task disclosure workflow', false)),
       ...(previous[0] === 'critic' ? [choice('reconcile', 'Explicitly reconcile one uncertain admission', false)] : [])];
-    const questionWords = previous[0] === 'default' || previous[0] === 'project' ? previous.slice(1) : previous;
+    const questionWords = previous[0] === 'default' || previous[0] === 'project' || previous[0] === 'session' ? previous.slice(1) : previous;
     if (questionWords[0] === 'questions') return questionWords.length !== 1 ? null : [
-      choice('list', 'Show standing questions and their stores', false),
+      choice('list', 'Show standing questions with their layer and state, and the stores', false),
       choice('add', 'Add a standing question; enter TEXT next', true),
-      choice('remove', 'Remove a standing question; enter its ID next', true)];
+      choice('remove', 'Remove a standing question; enter its ID next', true),
+      choice('on', 'Switch a standing question on in this scope; enter its ID next', true),
+      choice('off', 'Switch a standing question off in this scope; enter its ID next', true),
+      choice('inherit', 'Remove this scope\'s switch of a standing question; enter its ID next', true)];
+    if (previous.length === 1 && previous[0] === 'session') return [choice('questions', 'Manage this session\'s standing questions', true)];
     if (previous.length === 1 && previous[0] === 'inquire') return [choice('now', 'Request a checkpoint now, even when automatic mode is off', false)];
     if (previous.length === 1 && previous[0]!.toLowerCase() === 'default') return [...toggles,
       ...(previous[0] === 'default' ? [choice('policy', 'Set global growth policy', true), choice('threshold', 'Set global relative growth percentage', true), choice('feature', 'Configure a global feature default', true), choice('questions', 'Manage global standing questions', true)] : [])];
