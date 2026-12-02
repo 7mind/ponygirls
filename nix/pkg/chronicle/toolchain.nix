@@ -51,8 +51,8 @@ let
     };
   };
   launcher = fetchurl {
-    url = "https://repo.maven.apache.org/maven2/org/scala-sbt/sbt-launch/2.1.1/sbt-launch-2.1.1.jar";
-    hash = "sha256-aBDKsTtJZMDVvhGlZPdggkSJtP6+lXZowheOc84LgU0=";
+    url = "https://repo.maven.apache.org/maven2/org/scala-sbt/sbt-launch/2.1.2/sbt-launch-2.1.2.jar";
+    hash = "sha256-CQDWQU5gjfyijRhcy8nw9q3SG+V2fR6uC5FccFF0ttA=";
   };
   repositories = writeText "chronicle-sbt-repositories" ''
     [repositories]
