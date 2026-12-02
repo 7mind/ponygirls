@@ -6,7 +6,6 @@ import cats.effect.std.Queue
 import cats.effect.unsafe.implicits.global
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
-import ponygirls.runtime.StartFailure
 import ponygirls.storage.{StorageFailure as CommonFailure,StorageFailureClass as CommonClass}
 import scala.concurrent.duration.*
 
@@ -224,6 +223,84 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     val (slow,second)=holding("a",repeats.limit+2)
     assertEquals((f.job(second).copy(until=None),slow.failures.asked(HoldTransient),slow.failures.pending),(held,repeats.limit+3,0))
     assertEquals(repeated(slow,second,HoldTransient).map(_.replaceAll("^.* repeat=(\\d+) .*$","$1")),((1 to repeats.limit).toList:+1).map(_.toString))
+  }}
+
+  // Every class a second store raises, as it raises it, and the classes it shares with PostgreSQL as an adapter classifies them.
+  private val classes: List[(String,() => Throwable)] = List(
+    "conflict-with-writer" -> conflict(RaisedAs.Common),"unit-too-large" -> tooLarge(RaisedAs.Common),
+    "unit-too-long" -> (() => CommonFailure(CommonClass.UnitTooLong,None)),"outcome-unknown" -> (() => CommonFailure(CommonClass.OutcomeUnknown,None)),
+    "conflict-with-writer, classified" -> conflict(RaisedAs.Classified),"unit-too-large, classified" -> tooLarge(RaisedAs.Classified))
+
+  test("a maintenance pass whose step the store refuses, whatever the class, ends at that step with one line and leaves the steps after it undone; the next pass runs every step again and does the rest") { withStore { f =>
+    val interval=7.seconds
+    classes.foreach { (name,failure) =>
+      val purged=f.archive.ingest("a",Fixtures.snapshot()).sessionId
+      f.purge(purged)
+      assert(f.leftBehind(purged)>0,"a purge leaves content for the maintenance")
+      val maintenance=new FailingMaintenance(f.maintenance); val log=new WorkerLog
+      def asked: List[Int] = FailingMaintenance.steps.map(maintenance.failures.asked)
+      // The second step, which removes what the purge left, is refused once.
+      maintenance.failures.refuse(DeletePurged,failure,1)
+      (for {
+        sleeps <- Queue.unbounded[IO,Deferred[IO,Unit]]
+        _ <- EpochMaintenance.resource(maintenance,log.logger,interval,_ => Deferred[IO,Unit].flatMap(gate => sleeps.offer(gate) *> gate.get)).use { _ =>
+          for {
+            first <- sleeps.take.timeout(10.seconds)
+            _ <- first.complete(())
+            // The loop asks for its next interval once the pass ended.
+            second <- sleeps.take.timeout(60.seconds)
+            _ <- IO {
+              assertEquals((asked,f.leftBehind(purged)>0),(List(1,1,0,0,0,0),true),s"$name: the pass ended at the refused step")
+              assertEquals(log.lines.count(_.startsWith(s"epoch maintenance pass failed, next pass in $interval: ")),1,s"$name: ${log.lines}")
+            }
+            _ <- second.complete(())
+            _ <- sleeps.take.timeout(60.seconds)
+            _ <- IO(assertEquals((asked,f.leftBehind(purged),log.lines.size),(List(2,2,1,1,1,1),0,1),s"$name: the next pass ran every step"))
+          } yield ()
+        }
+      } yield ()).unsafeRunSync()
+    }
+  }}
+
+  test("a start that the store refuses for another writer is made again and reports its lines once; one it goes on refusing ends with the line of its stage and the class's code, and the next start does the rest") { withStore { f =>
+    val lifecycle=new FailingLifecycle(f.lifecycle); val declaration=f.declaration(f.config)
+    def started(): (Either[Throwable,Unit],List[String]) = {
+      val lines=new java.util.concurrent.ConcurrentLinkedQueue[String]()
+      (Main.start(lifecycle,declaration,line => { lines.add(line); () },repeats).attempt.unsafeRunSync(),lines.toArray(Array.empty[String]).toList)
+    }
+    List(1,2).foreach { times =>
+      val asked=lifecycle.failures.asked(Start)
+      lifecycle.failures.refuse(Start,conflict(RaisedAs.Common),times)
+      assertEquals((started(),lifecycle.failures.asked(Start)-asked),((Right(()),List(ArchiveLifecycle.startFillLine(0))),times+1))
+    }
+    RaisedAs.values.foreach { as =>
+      val asked=lifecycle.failures.asked(Start)
+      lifecycle.failures.refuse(Start,conflict(as),repeats.limit+1)
+      val (outcome,lines)=started()
+      assertEquals((outcome.left.map(Main.failureLine),lines,lifecycle.failures.asked(Start)-asked,lifecycle.failures.pending),
+        (Left(s"""chronicle failure stage=migrate code=conflict-with-writer error=StorageFailure message="conflict-with-writer""""),Nil,repeats.limit+1,0),as.toString)
+    }
+    assertEquals(started(),(Right(()),List(ArchiveLifecycle.startFillLine(0))))
+    // The operator's renewal of the claim order is one unit, made again alike.
+    lifecycle.failures.refuse(ReseedClaimOrder,conflict(RaisedAs.Classified),2)
+    assertEquals((Main.reseed(lifecycle,repeats).unsafeRunSync(),lifecycle.failures.asked(ReseedClaimOrder)),(ClaimOrderReseed(0,0),3))
+  }}
+
+  test("a start that the store fails as too large, as too long or with an unknown outcome is not made again: the process ends with the line of its stage and the class's code, PostgreSQL's own failures named as before") { withStore { f =>
+    val lifecycle=new FailingLifecycle(f.lifecycle); val declaration=f.declaration(f.config)
+    val timeout=PostgresFailures.failure(ponygirls.runtime.JdbcFailure("database-unavailable",Some("57014")))
+    val expected=List[(() => Throwable,String)](
+      tooLarge(RaisedAs.Common) -> """code=unit-too-large error=StorageFailure message="unit-too-large"""",
+      tooLarge(RaisedAs.Classified) -> """code=unit-too-large error=StorageFailure message="unit-too-large"""",
+      (() => CommonFailure(CommonClass.UnitTooLong,None)) -> """code=unit-too-long error=StorageFailure message="unit-too-long"""",
+      (() => CommonFailure(CommonClass.OutcomeUnknown,None)) -> """code=outcome-unknown error=StorageFailure message="outcome-unknown"""",
+      (() => timeout) -> """code=jdbc-57014 error=JdbcFailure message="database-unavailable"""")
+    expected.foreach { (failure,named) =>
+      val asked=lifecycle.failures.asked(Start)
+      lifecycle.failures.refuse(Start,failure,1)
+      val outcome=Main.start(lifecycle,declaration,_ => fail("a failed start reports no line"),repeats).attempt.unsafeRunSync()
+      assertEquals((outcome.left.map(Main.failureLine),lifecycle.failures.asked(Start)-asked),(Left(s"chronicle failure stage=migrate $named"),1))
+    }
   }}
 
   test("the production bound of the repeats: a refused unit is made again after 50 ms, at most 20 times") {
