@@ -28,6 +28,13 @@ object AccountTransferSupport {
       operation(storage)((store, derived) => store.loginReplacing(users, login, password, derived, None).session)
     def imperative[A](storage: AccountStorage, settings: ImperativeSettings, declared: DeclaredDirectory, clock: Clock)(work: ImperativeAccounts => A): A =
       operation(storage)((store, derived) => work(store.imperative(Some(settings), declared, () => store.directory(Some(settings), declared), derived, clock, new LifecycleRecord)))
+    /** The imperative core over sessions of the caller's own, which `front` puts in front of the library's own of the
+      * unit (`AccountStore.sessions`, `AccountStore.imperativeOver`); the history is the library's. */
+    def over[A](storage: AccountStorage, settings: ImperativeSettings, declared: DeclaredDirectory, clock: Clock, front: AccountSessions => AccountSessions)(
+        work: ImperativeAccounts => A): A = operation(storage) { (store, derived) =>
+      val library = store.sessions(() => store.directory(Some(settings), declared))
+      work(store.imperativeOver(Some(settings), declared, front(library), library, derived, clock))
+    }
     def browser(reads: AccountReads, users: Vector[AccountUser], secret: String): Option[AccountCredential] = reads.browser(users, secret)
     def bearer(reads: AccountReads, users: Vector[AccountUser], secret: String): Option[AccountCredential] = reads.bearer(users, secret)
     def code(secret: String, at: Instant): String = Totp.code(Totp.decodeSecret(secret).get, Totp.stepAt(at))

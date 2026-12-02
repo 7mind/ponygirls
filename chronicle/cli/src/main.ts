@@ -159,6 +159,7 @@ async function runOnce(args: Arguments, env: Environment, notify: (line: string)
     const arguments_: import('./json.js').JsonObject = { query: subcommand!, limit: integer(args, 'limit', 20, 1, 100) };
     for (const [key, field] of [['cursor', 'afterTag'], ['project', 'project'], ['branch', 'gitBranch'], ['after', 'after'], ['before', 'before']]) { const value = option(args, key!); if (value !== null) arguments_[field!] = value; }
     const tags = args.options.get('tag'); if (tags !== undefined) arguments_['tags'] = [...tags];
+    for (const [key, field] of [['session', 'sessionIds'], ['producer-session', 'producerSessionIds']]) { const ids = args.options.get(key!); if (ids !== undefined) arguments_[field!] = [...ids]; }
     const token = bearer(env, option(args, 'token-file')); await current(http); return { value: encodeWire('Result', await mcp(http, token, { name: 'search_tags', arguments: arguments_ })), text: false };
   }
   if (operation === null) throw new CliError('usage', 'Unknown command or subcommand. Run chronicle --help.');

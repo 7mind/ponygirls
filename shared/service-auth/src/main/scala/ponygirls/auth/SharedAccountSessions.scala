@@ -8,13 +8,20 @@ import java.sql.Connection
   * same connection; it is read again on every call, because an operation changes it within its transaction.
   * Owner locks keep their existing keys, so imperative and declarative operations of one owner serialise. `rules` are
   * the service's choices about its tokens ([[AccountRules]]), the same as its other account operations on the
-  * connection run under; without them the standard ones.
+  * connection run under; without them the standard ones. `effects` is what the service changes with the account rows
+  * in the unit of this connection ([[AccountEffects]]): it is told of every session these sessions remove (the one a
+  * sign-in replaces, those a revocation ends), with the owner's key; without it none.
+  *
+  * It is the library's own sessions as an object to pass calls on to: a service that puts sessions of its own between
+  * the imperative core and these (`ImperativeAccountSql.accounts` over the service's) builds one for the unit and
+  * adds its part to each call (design `20261201-1843`, 2.8).
   */
-final class SharedAccountSessions(c: Connection, ownerKey: String => String, directory: () => Vector[AccountUser], rules: AccountRules)
+final class SharedAccountSessions(c: Connection, ownerKey: String => String, directory: () => Vector[AccountUser], rules: AccountRules, effects: AccountEffects)
   extends AccountSessions with IdentityHistory {
+  def this(c: Connection, ownerKey: String => String, directory: () => Vector[AccountUser], rules: AccountRules) = this(c, ownerKey, directory, rules, AccountEffects.none)
   def this(c: Connection, ownerKey: String => String, directory: () => Vector[AccountUser]) = this(c, ownerKey, directory, AccountRules.standard)
   import ImperativeStatements.{query, text}
-  private val sql = AccountSql.under(rules)
+  private val sql = AccountSql.under(rules, effects)
 
   private def keyed(users: Vector[AccountUser]): Vector[AccountUser] = users.map(user => user.copy(id = ownerKey(user.id)))
   private def keyed(credential: AccountCredential): AccountCredential = credential.copy(userId = ownerKey(credential.userId))
@@ -57,15 +64,16 @@ final class LifecycleRecord private[auth] () {
   private[auth] def accounts: Vector[String] = synchronized(changedIds.result().distinct)
 }
 
-/** The imperative core's sessions over the shared tables, recording for the lifecycle what they end and change: the
-  * session a sign-in replaced (carried out of `establishing`), and the account whose sessions or tokens are revoked,
-  * that becomes active, whose password, enabled state or administrator flag changed. */
-private[auth] final class RecordingSessions(shared: SharedAccountSessions, record: LifecycleRecord) extends AccountSessions {
+/** The imperative core's sessions over the library's own of a store (`shared`, with its `establishing`, which also
+  * answers the session a sign-in replaced), recording for the lifecycle what they end and change: the session a
+  * sign-in replaced, and the account whose sessions or tokens are revoked, that becomes active, whose password,
+  * enabled state or administrator flag changed. */
+private[auth] final class RecordingSessions(shared: AccountSessions, establishing: (AccountUser, Option[String]) => AccountLogin, record: LifecycleRecord) extends AccountSessions {
   def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = shared.lockOwners(declarative, imperative)
   def sessionOwner(secret: String): Option[String] = shared.sessionOwner(secret)
   def live(session: AccountCredential): Boolean = shared.live(session)
   def establish(user: AccountUser, replaced: Option[String]): AccountSession = {
-    val login = shared.establishing(user, replaced)
+    val login = establishing(user, replaced)
     login.replaced.foreach(previous => record.ended(previous.tokenId))
     login.session
   }
