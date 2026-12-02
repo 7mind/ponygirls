@@ -160,6 +160,30 @@ class McpSearchGuidanceTest extends munit.FunSuite {
     val text=f.mcp.handle(f.identity,Json.obj("jsonrpc"->string("2.0"),"id"->Json.fromInt(1),"method"->string("tools/call"),"params"->Json.obj("name"->string("get_messages"),
       "arguments"->Json.obj("producerSessionId"->string("pi-other"),"responseFormat"->string("text"))))).unsafeRunSync().get.hcursor.downField("result")
     assertEquals(text.get[Boolean]("isError").toOption,Some(false)); assert(text.downField("content").downN(0).get[String]("text").toOption.get.contains(other.toString))
+    // The MCP tester's path (LiveMcpRunTools.invoke, then the projection a model is given): a read named by the
+    // producer's id carries the id of the session it read, and its projection is that of the read by Chronicle's id.
+    List("get_session"->Json.obj(),"get_chunks"->Json.obj("limit"->Json.fromInt(5)),"get_messages"->Json.obj("limit"->Json.fromInt(5))).foreach { (name,paging) =>
+      List("text","json").foreach { format =>
+        def projected(arguments: Json): (Json,String) = {
+          val response=f.tools.invoke(f.access,name,arguments,ReadAdmission.limited(64L*1024).unsafeRunSync()).unsafeRunSync()
+          (response,McpPresentation.modelContent(arguments,response))
+        }
+        val (named,namedText)=projected(paging.deepMerge(Json.obj("producerSessionId"->string("pi-other"),"responseFormat"->string(format))))
+        val (plain,plainText)=projected(paging.deepMerge(Json.obj("sessionId"->string(other.toString),"responseFormat"->string(format))))
+        assertEquals(named.hcursor.get[Boolean]("isError").toOption,Some(false),s"$name $format")
+        assertEquals(named.hcursor.downField("_meta").focus,Some(Json.obj("sessionId"->string(other.toString))),s"$name $format")
+        assertEquals(plain.hcursor.downField("_meta").focus,None,"a read by sessionId is the result it was")
+        assertEquals(named.mapObject(_.remove("_meta")),plain,s"$name $format")
+        if(format=="text") assertEquals(namedText,plainText,s"$name: the text a model is given") else assertEquals(namedText,named.noSpaces)
+        if(format=="text" && name=="get_messages") {
+          assert(namedText.contains(other.toString))
+          // A result that names another session than the one its text was rendered of is not projected.
+          val foreign=named.mapObject(_.add("_meta",Json.obj("sessionId"->string(main.toString))))
+          assertEquals(intercept[DomainError](McpPresentation.modelContent(Json.obj("producerSessionId"->string("pi-other"),"responseFormat"->string("text")),foreign)).code,"mcp-result-limit")
+          assertEquals(intercept[DomainError](McpPresentation.modelContent(Json.obj("producerSessionId"->string("pi-other"),"responseFormat"->string("text")),named.mapObject(_.add("_meta",Json.obj("other"->string("x")))))).code,"mcp-result-limit")
+        }
+      }
+    }
   }}
 
   // Specified (CH-M1, R6): the operations an existing client sends are decoded and answered as before; the scope travels

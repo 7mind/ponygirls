@@ -112,7 +112,11 @@ the traces: whether a positive is answered from its session and not from the `fo
 confined a search (`sessionIds`) or read the named session after finding it. The bridge gives a document the
 producer's id `<runId>-<document id>` and no task states it, so naming a session by `producerSessionIds` is not
 exercised by this fixture: that needs the runner to put a task's producer id into its question (a runner change, with
-its acceptance leg).
+its acceptance leg). The catalogue nevertheless invites a model to read a hit's session by `producerSessionId`, and
+the trace assessment admits `get_session`, `get_chunks` and `get_messages` by `sessionId` only
+(`source_observations_v3.legacy_read_view`, `text_presentation_v1.expected_blocks`, `evaluate.py`): such a call is
+answered by the server and makes its cell an integrity failure with its evidence dropped. Before the live leg is
+read the assessment has to admit the argument, taking the session from the result's `_meta.sessionId`.
 
 ## Portable real-provider workflow (Linux)
 
