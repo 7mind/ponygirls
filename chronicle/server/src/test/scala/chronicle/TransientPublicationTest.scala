@@ -227,12 +227,15 @@ final class TransientPublicationTest extends munit.FunSuite {
             awaitServer(db,writing("wait_event='PgSleep'")+">=1","range A waits before its commit")
             assertEquals(written,Some(0))
             control(db,"first",1)
-            // A committed, then two writers wait in ranges B and C at once; the switch waits for both.
+            // A committed, then two writers wait in ranges B and C at once; the switch waits for both. A writer in the
+            // trigger's loop shows PgSleep only while it sleeps, not between two sleeps: the assertion is of the sample that
+            // ended the wait, not of another one.
             val deadline=Deadline.now+10.seconds
             def waiting: Boolean = db.transaction(c => Sql.one(c,"SELECT "+writing("wait_event='PgSleep'")+"=2")(_.getBoolean(1)).get)
-            while(!waiting && outcome.get==null && deadline.hasTimeLeft()) Thread.sleep(10)
+            var seen=waiting
+            while(!seen && outcome.get==null && deadline.hasTimeLeft()) { Thread.sleep(10); seen=waiting }
             ended("before two writers waited in ranges B and C")
-            assert(waiting,"two writers wait in ranges B and C at once")
+            assert(seen,"two writers wait in ranges B and C at once")
             assertEquals(written,Some(size))
             assertEquals(publisher.session("a",receipt.sessionId).indexedRevision,None)
           } finally { control(db,"first",1); control(db,"release",1) }
