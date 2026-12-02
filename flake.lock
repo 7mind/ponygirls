@@ -24,11 +24,11 @@
     "codegraph": {
       "flake": false,
       "locked": {
-        "lastModified": 1795762115,
-        "narHash": "sha256-uJ0r/Tqy5fYK3tIxZacs9D9lfI8FKfMnTCzHt8L8M4g=",
+        "lastModified": 1796204723,
+        "narHash": "sha256-Qfx1klHq72BojmnnoEw+U9W0eFMpRRiJvPyOEpDgAOo=",
         "owner": "colbymchenry",
         "repo": "codegraph",
-        "rev": "3c230869878559f3f96bf5580b2d2c66dcf138e7",
+        "rev": "0ae1ecd9ac240c8fc4ba32a2c6e24a0742f2f74f",
         "type": "github"
       },
       "original": {
