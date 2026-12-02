@@ -1,0 +1,26 @@
+server 26.10.4.207 load ['36.02', '33.57', '35.19']
+
+A. the page statement against a model of CataloguePolicy.select
+  576 walks (9 sorts, 2 directions, 16 filters, limits 7 and 200) over 420 artifacts at head 2, 5526 statements: 0 differ from the model
+  admission sums in one statement: {'reserved': 2152720621883097411, 'open': 287, 'mine': 52} against the model (2152720621883097411, 287, 52): equal
+  a creator 'owner\x00馬' owns an artifact: statement True, model True
+  a creator 'owner' owns an artifact: statement False, model False
+  a creator '𐀀' owns an artifact: statement True, model True
+  a creator 'nobody' owns an artifact: statement False, model False
+
+B. cost of the statements by the number of artifacts and of versions of each head; load ['47.49', '36.24', '35.93']
+  1000 artifacts x 1 versions (1001 rows, 1 parts, 0.1 MiB): first page by name 14 ms (max 20, 201 rows), a page from the middle 12 ms (201 rows), newest unexpired 11 ms, a literal query 10 ms (1 rows), two tags and a visibility 10 ms (6 rows), admission sums 10 ms (open 20), creator check 9 ms, the engine's range read of 1000 heads 17 ms; load 47.49
+  1000 artifacts x 4 versions (4004 rows, 4 parts, 0.4 MiB): first page by name 15 ms (max 17, 201 rows), a page from the middle 15 ms (201 rows), newest unexpired 15 ms, a literal query 15 ms (1 rows), two tags and a visibility 15 ms (6 rows), admission sums 15 ms (open 20), creator check 13 ms, the engine's range read of 1000 heads 22 ms; load 47.49
+  10000 artifacts x 1 versions (10001 rows, 1 parts, 0.8 MiB): first page by name 50 ms (max 79, 201 rows), a page from the middle 47 ms (201 rows), newest unexpired 44 ms, a literal query 42 ms (1 rows), two tags and a visibility 45 ms (60 rows), admission sums 43 ms (open 200), creator check 40 ms, the engine's range read of 1000 heads 21 ms; load 45.36
+  10000 artifacts x 4 versions (40004 rows, 4 parts, 3.1 MiB): first page by name 70 ms (max 81, 201 rows), a page from the middle 64 ms (201 rows), newest unexpired 61 ms, a literal query 53 ms (1 rows), two tags and a visibility 58 ms (60 rows), admission sums 48 ms (open 200), creator check 53 ms, the engine's range read of 1000 heads 68 ms; load 42.77
+  100000 artifacts x 1 versions (100002 rows, 2 parts, 7.8 MiB): first page by name 248 ms (max 273, 201 rows), a page from the middle 221 ms (201 rows), newest unexpired 225 ms, a literal query 196 ms (1 rows), two tags and a visibility 229 ms (201 rows), admission sums 210 ms (open 2000), creator check 194 ms, the engine's range read of 1000 heads 56 ms; load 39.83
+  100000 artifacts x 4 versions (400008 rows, 3 parts, 19.4 MiB): first page by name 332 ms (max 400, 201 rows), a page from the middle 283 ms (201 rows), newest unexpired 293 ms, a literal query 272 ms (1 rows), two tags and a visibility 283 ms (201 rows), admission sums 285 ms (open 2000), creator check 265 ms, the engine's range read of 1000 heads 216 ms; load 30.15
+
+C. blocks of many small row versions, and the receipts of one artifact; load ['30.15', '33.33', '34.96']
+  the commit INSERT of 12 000 receipts of one artifact: 58 ms, the body 6.5 MiB
+  the receipts of one file (range read): 8 ms, 12 rows; of the whole artifact: 73 ms, 12000 rows; their keys alone by a statement: 51 ms, 12000 rows
+  the commit INSERT of their 12 000 tombstones (the unit that marks it ready): 48 ms, the body 4.8 MiB
+  the commit INSERT of 45 000 tombstones (a delete at the default limits): 141 ms, the body 18.3 MiB
+
+load at the end ['30.15', '33.33', '34.96']
+exit 0

@@ -1,0 +1,26 @@
+server 26.10.4.207 load ['22.29', '33.88', '40.46']
+10000 artifacts (head, manifest of 2 KiB, one grant each), 64 uploads of 12 receipts, head 3; load 22.29
+
+A. reading units beside each other (a file request: the opening read, head, manifest, grant)
+  1 readers, monitor:   29.3 units/s, a unit   32.6 ms at the median,   41.2 at the 90th,    56.7 the longest; load 24.14
+  1 readers, shared :   29.8 units/s, a unit   31.6 ms at the median,   42.1 at the 90th,    68.8 the longest; load 25.17
+  2 readers, monitor:   36.5 units/s, a unit   53.7 ms at the median,   60.9 at the 90th,    80.3 the longest; load 24.67
+  2 readers, shared :   57.7 units/s, a unit   33.5 ms at the median,   42.5 at the 90th,    54.9 the longest; load 24.30
+  4 readers, monitor:   35.1 units/s, a unit  110.9 ms at the median,  129.5 at the 90th,   154.5 the longest; load 26.20
+  4 readers, shared :  121.2 units/s, a unit   31.0 ms at the median,   39.6 at the 90th,   117.7 the longest; load 25.76
+  8 readers, monitor:   32.2 units/s, a unit  245.7 ms at the median,  271.1 at the 90th,   313.9 the longest; load 26.58
+  8 readers, shared :  233.3 units/s, a unit   32.6 ms at the median,   41.5 at the 90th,    66.7 the longest; load 26.13
+
+B. the unit of a chunk (8 statements, one writer), alone and beside 8 readers
+  alone           :   14.5 units/s, a unit   66.5 ms at the median,   81.3 at the 90th,   100.9 the longest; load 25.40
+  beside 8, monitor: the writer    3.2 units/s, a unit  305.3 ms at the median,  347.0 at the 90th,   362.8 the longest
+                     the readers   26.5 units/s, a unit  299.3 ms at the median,  328.7 at the 90th,   364.9 the longest; load 25.04
+  beside 8, shared : the writer   12.3 units/s, a unit   80.5 ms at the median,   98.0 at the 90th,   127.1 the longest
+                     the readers  215.8 units/s, a unit   35.6 ms at the median,   45.9 at the 90th,    76.1 the longest; load 25.04
+
+C. a long read (the opening read and 400 point reads) beside the writer and 4 readers
+  monitor: the long read took  3480.7 ms; the writer: 1 units ended during it, the longest that met it  3505.9 ms; the readers: 4 units ended during it, the longest that met it  3483.2 ms; load 24.23
+  shared : the long read took  3436.8 ms; the writer: 44 units ended during it, the longest that met it   123.6 ms; the readers: 385 units ended during it, the longest that met it    66.9 ms; load 23.59
+
+load at the end ['23.59', '31.80', '39.17']
+exit 0
