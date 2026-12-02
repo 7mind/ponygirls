@@ -556,7 +556,9 @@ endpoint (design section 8; rulings R37 to R48 in the model's comments; `applica
   together (`MessageIndexer.PartBodyBytes`, the largest body `limits.bodyBytes` permits), or whose projections have
   more than 100,000 chunks together (`MessageIndexer.PartChunks`, the most one source may have), is handed over in
   parts within both bounds, or of one message, in the batch's one unit of work and in the order of the messages,
-  each part's projections built, passed and released before the next part's are built. So one call is given the
+  each part's projections built, passed and released before the next part's are built. The two bounds are a pair
+  the indexer is built with (`PartBounds`); `Main` gives the server's indexer `PartBounds.Production`, these two
+  values, whatever the configuration. So one call is given the
   projections of at most as much text and as many chunks as one projection could be, and not those of 256 large
   bodies at once; a batch of ordinary messages at ordinary chunk sizes is one call. The bounds concern the
   projections of one call only: the unit still reads and holds the bodies of its whole batch, up to 256, as before,
@@ -907,7 +909,10 @@ kind of caller against every kind of message, direct messages in an archived roo
 `othersDirect` setting on and off, `total` and `pending` included), the comparison of every answer a non-party gets with
 and without a direct message between others, the order of the refusals (R38), the scope limit, paging, expiry and
 retention, a rolled-back post, the configured answer off, blankness and NUL (R37), the units of work of a start and the one call
-of the index each makes for its messages (and the calls of a batch heavier than the bound, a part each), and equal scores across a digit
+of the index each makes for its messages (and the calls of a batch heavier than a bound, a part each: the worlds of
+those two cases give their indexer small bounds, `PartBounds(1024, 10)`, which a few short messages cross; that a
+server's indexer has `PartBounds.Production` is `ConfigSuite`'s, and what holds at those values, 1 MiB and 100,000
+chunks, is `retrieval.MessageIndexerPartSuite`'s, without a store), and equal scores across a digit
 boundary with and without a hidden message before them (F5); `storage.PostgresSearchSuite` holds the same table (both settings) and
 comparison for Semantic and Hybrid with a scripted endpoint (before and after the worker), hidden sources nearer to the
 query than every visible one and more than a small ranking window, the statements of a semantic query (no count of the
