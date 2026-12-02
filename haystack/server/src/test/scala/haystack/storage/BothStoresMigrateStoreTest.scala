@@ -74,7 +74,31 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     val counts = s"revisions=$revisions writes=$writes " + ponygirls.auth.AccountRecord.Kinds.zip(accounts).map((kind, count) => s"$kind=$count").mkString(" ")
     val pieces = (Vector(s"kind=revisions piece=1 records=$revisions", s"kind=writes piece=2 records=$writes") ++ accounts.zipWithIndex.map((count, index) => s"kind=accounts piece=${index + 3} records=$count")).drop(resumed.getOrElse(0))
     (Vector("source " + counts, resumed.fold("target begun")(piece => s"target resumed after piece=$piece")) ++ pieces.map("copy " + _) ++
-      Vector("verify content " + counts, s"verify answers items=$items revisions=$revisions", "verify source unchanged", s"complete pieces=${accounts.size + 2}")).map("haystack migrate-store " + _).toList
+      Vector("verify content " + counts, s"verify answers items=$items revisions=$revisions", "verify source unchanged", "retire source", s"complete pieces=${accounts.size + 2}")).map("haystack migrate-store " + _).toList
+  }
+  /** The name the command gives a ClickHouse database on the owned server, reached at `uri`: what it retires the
+    * PostgreSQL store for. */
+  private def name(database: TestDatabase, uri: Option[URI] = None): String = { val at = uri.getOrElse(database.server.uri); s"${at.getScheme}://${at.getHost}:${at.getPort}/${database.name}" }
+  /** The rows of PostgreSQL's ledger that are no migration, each with its time as a start tells it: the row that
+    * retires the store, if it is retired. */
+  private def retirements(at: Stores): Vector[(String, String)] = at.database.transaction(c =>
+    Sql.rows(c, "SELECT version,applied_at FROM schema_migrations WHERE version !~ '^[0-9]{4}-' ORDER BY version")(r => r.getString(1) -> r.getTimestamp(2).toInstant.truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString)).unsafeRunSync()
+  /** The one line of a start on the PostgreSQL store that a run retired for `target`: the stage, the code and the
+    * exit of a refused schema, and which store it was migrated to and when. */
+  private def retired(at: Stores, target: String): String = retirements(at) match {
+    case Vector((row, time)) =>
+      assert(row.matches(s"migrated-to=${java.util.regex.Pattern.quote(target)} content=[0-9a-f]{64}"), row)
+      failure("migrate", "config", "Fault", s"the store was migrated to $target at $time and retired: start the server on that store, or go back with revert-store")
+    case other => fail(s"the ledger holds ${other.size} rows that are no migration")
+  }
+  private val Reverted = List("source retired", "target retired", StoreReturn.Restored).map("haystack revert-store " + _)
+  /** The layout's row of a ClickHouse database, as its last block has it. */
+  private def layout(database: TestDatabase): String =
+    database.rows(s"SELECT argMax(body, seq) AS body FROM control WHERE kind = '${HaystackKinds.Store}' AND key = '${HaystackKinds.LayoutKey}'").head.text("body")
+  /** The line of a start on a ClickHouse store that was left for the PostgreSQL store of the case. */
+  private def left(at: Stores): String = {
+    val origin = PostgresStorage(at.database, TransferSupport.policy, None, TransferSupport.indexing).exporting(PieceBounds.production)(view => IO.pure(view.origin)).unsafeRunSync()
+    failure("migrate", "config", "Fault", StoreImport.retiredText(origin))
   }
   /** One request of the account plane from a browser at the server's own origin: the status, the body and the cookie
     * the answer set, if it set one. */
@@ -162,60 +186,82 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     status -> (if (status == 200) Wire.decode(api.RetrieveResult.codecJson, body).sources.map(_.key).sorted else Nil)
   }
 
-  stores.test("the command carries a store a server filled through HTTP: one line for each step, exit 0, nothing of PostgreSQL changed; a server on each store then answers every request alike, a retried write among them, and the index of the migrated store is rebuilt by its first start; a second run does nothing") { at =>
+  /** What a server answers of the corpus, to requests that change nothing: every read, each write of the corpus again
+    * under its request id, the account of the session's cookie, who each token is, and what a lexical query finds. */
+  private final case class Answers(reads: Vector[(Int, Json)], replays: Vector[(Int, Json)], signedIn: (Int, String), who: Vector[(Int, String)], found: Vector[(Int, List[String])])
+  private val Words = Vector("alpha", "witness", "restored", "zed")
+  private def answers(port: Int, cookie: String, issued: String): Answers = Answers(
+    reads.map((path, body) => post(port, path, body)), writes.map((body, token) => post(port, "/api/v1/put", body, token)),
+    { val shown = account(port, "GET", "/api/account/v1", None, Some(cookie)); shown._1 -> shown._2 },
+    Vector(AliceToken, BotToken, issued).map { token =>
+      val who = client.send(HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/whoami")).header("Authorization", "Bearer " + token).GET().build(), HttpResponse.BodyHandlers.ofString())
+      who.statusCode -> who.body
+    }, Words.map(retrieved(port, _)))
+  /** A server on PostgreSQL takes the corpus through HTTP, a sign-in and an issued token, answers [[answers]] and is
+    * stopped: what the writes were answered, the session's cookie, the issued token's secret, and those answers. */
+  private def filled(at: Stores, onPostgres: String, port: Int): (Vector[(Int, Json)], String, String, Answers) = serving(at, onPostgres) {
+    val answered = writes.map((body, token) => post(port, "/api/v1/put", body, token))
+    // A human signs in and issues a token for an agent: a browser session and an issued token of the store.
+    val login = account(port, "POST", "/api/account/v1/login", Some(s"""{"login":"alice","password":"$AlicePassword"}"""))
+    assertEquals(login._1, 200, login._2)
+    val cookie = login._3.getOrElse(fail("the sign-in set no cookie"))
+    val token = account(port, "POST", "/api/account/v1/tokens", Some("""{"name":"agent","scopes":["api"]}"""), Some(cookie), Some("alice"))
+    assertEquals(token._1, 200, token._2)
+    val issued = io.circe.parser.parse(token._2).toOption.flatMap(_.hcursor.get[String]("secret").toOption).getOrElse(fail("no secret of the issued token"))
+    (answered, cookie, issued, answers(port, cookie, issued))
+  }
+  /** The row versions after a run that retired the store: every one that was there, and one row more in the ledger. */
+  private def onlyRetired(before: Vector[(String, Long, String)], after: Vector[(String, Long, String)]): Unit = before.zip(after).foreach {
+    case (("schema_migrations", rows, versions), (_, now, held)) => assertEquals(now, rows + 1); assert(held.startsWith(versions + ","), held)
+    case (was, is) => assertEquals(is, was)
+  }
+
+  stores.test("the command carries a store a server filled through HTTP: one line for each step, exit 0, and of PostgreSQL nothing changed but its ledger, which holds one row more: the store is retired, and serve and migrate on it end as a refused schema ends, with a line that names the ClickHouse store and the time, while check-config judges the file alone; the server on ClickHouse answers every request as the server on PostgreSQL answered it before the run, a retried write among them, and the index of the migrated store is rebuilt by its first start; a second run does nothing") { at =>
     val (first, second) = (freePort(), freePort())
     val onPostgres = configuration(at, "postgresql", None, first)
     val onClickHouse = configuration(at, "clickhouse", Some("clickhouse"), second)
-    val (answered, cookie, issued) = serving(at, onPostgres) {
-      val answered = writes.map((body, token) => post(first, "/api/v1/put", body, token))
-      // A human signs in and issues a token for an agent: a browser session and an issued token of the store.
-      val login = account(first, "POST", "/api/account/v1/login", Some(s"""{"login":"alice","password":"$AlicePassword"}"""))
-      assertEquals(login._1, 200, login._2)
-      val cookie = login._3.getOrElse(fail("the sign-in set no cookie"))
-      val token = account(first, "POST", "/api/account/v1/tokens", Some("""{"name":"agent","scopes":["api"]}"""), Some(cookie), Some("alice"))
-      assertEquals(token._1, 200, token._2)
-      (answered, cookie, io.circe.parser.parse(token._2).toOption.flatMap(_.hcursor.get[String]("secret").toOption).getOrElse(fail("no secret of the issued token")))
-    }
+    val (answered, cookie, issued, source) = filled(at, onPostgres, first)
     assertEquals(answered.map(_._1), Vector(200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 409, 404, 400))
     val before = physical(at)
     assertEquals(before.map(_._2), Vector(6L, 10L, 13L, 1L, 7L, 2L, 1L, 1L, 0L, 0L, 0L))
     // The server is stopped; the file selects PostgreSQL still, and the command reads both sections whatever it selects.
     // The account rows: the fingerprints of the two declared users, the session, the issued token.
     assertEquals(command(at, "migrate-store", onPostgres), (0, lines(10, 13, 6, Vector(2, 1, 1, 0, 0, 0)), ""))
-    // Nothing was written to PostgreSQL: every row version of what is carried is the one that was there.
-    assertEquals(physical(at), before)
+    // One thing was written to PostgreSQL, the row of its ledger that retires it: every row version of what is carried is the one that was there.
+    val after = physical(at)
+    onlyRetired(before, after)
     assertEquals(command(at, "migrate-store", onClickHouse), (1, List(failure("target", "target-complete", "StoreMigrationRefused", "the target holds a completed migration: nothing was done")), ""))
-    serving(at, onPostgres) { serving(at, onClickHouse) {
-      reads.foreach { (path, body) => assertEquals(post(second, path, body), post(first, path, body), path + " " + body.noSpaces) }
+    // No server starts on PostgreSQL any more, whatever its file selects it by: the line says where the store went and when.
+    val refused = retired(at, name(at.clickhouse))
+    assertEquals(command(at, "migrate", onPostgres), (1, List(refused), ""))
+    assertEquals(command(at, "serve", onPostgres), (1, List(refused), ""))
+    // check-config reaches no store: it judges the file, which is a valid one.
+    assertEquals(command(at, "check-config", onPostgres), (0, Nil, ""))
+    assertEquals(physical(at), after)
+    serving(at, onClickHouse) {
+      val target = answers(second, cookie, issued)
+      reads.zip(source.reads).zip(target.reads).foreach { case (((path, body), was), is) => assertEquals(is, was, path + " " + body.noSpaces) }
       // Each write of the corpus again, under its request id: what it was answered, as a replay where it had committed.
-      writes.zip(answered).foreach { case ((body, token), original) =>
-        val (source, target) = (post(first, "/api/v1/put", body, token), post(second, "/api/v1/put", body, token))
-        assertEquals(target, source, body.noSpaces)
-        assertEquals(target._1, original._1)
-        if (original._1 == 200) assertEquals(Wire.decode(api.PutResult.codecJson, target._2), Wire.decode(api.PutResult.codecJson, original._2).copy(replayed = true))
-        else assertEquals(target._2, original._2)
+      writes.zip(answered).zip(source.replays.zip(target.replays)).foreach { case (((body, _), original), (was, is)) =>
+        assertEquals(is, was, body.noSpaces)
+        assertEquals(is._1, original._1)
+        if (original._1 == 200) assertEquals(Wire.decode(api.PutResult.codecJson, is._2), Wire.decode(api.PutResult.codecJson, original._2).copy(replayed = true))
+        else assertEquals(is._2, original._2)
       }
-      // The human is still signed in: the cookie of the session made on PostgreSQL shows the account, with its token, on both.
-      val signedIn = Vector(first, second).map(port => account(port, "GET", "/api/account/v1", None, Some(cookie)))
-      assertEquals(signedIn.map(_._1), Vector(200, 200), signedIn.map(_._2))
-      assertEquals(signedIn(1)._2, signedIn(0)._2)
-      assert(signedIn(1)._2.contains("\"name\":\"agent\""), "the issued token is listed")
+      // The human is still signed in: the cookie of the session made on PostgreSQL shows the account, with its token.
+      assertEquals(target.signedIn, source.signedIn)
+      assertEquals(target.signedIn._1, 200)
+      assert(target.signedIn._2.contains("\"name\":\"agent\""), "the issued token is listed")
       // A token issued on the migrated store works there, and the session signs out of it.
       assertEquals(account(second, "POST", "/api/account/v1/tokens", Some("""{"name":"another","scopes":["api"]}"""), Some(cookie), Some("alice"))._1, 200)
-      Vector(AliceToken, BotToken, issued).foreach { token =>
-        val who = Vector(first, second).map(port => client.send(HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/whoami")).header("Authorization", "Bearer " + token).GET().build(), HttpResponse.BodyHandlers.ofString()))
-        assertEquals(who.map(_.statusCode), Vector(200, 200))
-        assertEquals(who(1).body, who(0).body)
-      }
+      assertEquals(target.who, source.who)
+      assertEquals(target.who.map(_._1), Vector(200, 200, 200))
       // The index was not carried: the start of the server on ClickHouse projected every current item.
-      Vector("alpha", "witness", "restored", "zed").foreach { words =>
-        val found = retrieved(second, words)
-        assertEquals(found, retrieved(first, words), words)
-        assert(found._2.nonEmpty, words)
-      }
+      assertEquals(target.found, source.found)
+      target.found.zip(Words).foreach((found, words) => assert(found._2.nonEmpty, words))
       // The migrated store goes on: the next revision of a carried item.
       assertEquals(post(second, "/api/v1/put", put("p:a", 3, document("Alpha on ClickHouse")))._1, 200)
-    } }
+    }
   }
 
   stores.test("the command refuses, each with one line and exit 1, and writes nothing: a file without one of the two sections; a source no server laid out, one of a later layout and one of another project; a target a server laid out") { at =>
@@ -242,7 +288,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(command(at, "migrate-store", both), (1, List(occupied), ""))
   }
 
-  stores.test("a target in the middle of a migration: no server starts on it, migrate and serve end as a configuration fault that says what to do; the command goes on from it and completes; a target that holds another source's migration is refused") { at =>
+  stores.test("a target in the middle of a migration: no server starts on it, migrate and serve end as a configuration fault that says what to do; the command goes on from it and completes; a target that holds another source's migration is refused, and once a run has completed, a run toward another target is refused as one on a source retired for another store") { at =>
     val port = freePort()
     val onPostgres = configuration(at, "postgresql", None, port)
     val onClickHouse = configuration(at, "clickhouse", Some("clickhouse"), port)
@@ -252,7 +298,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     ClickHouseEngine.resource(Engines.config(at.clickhouse, UnitLimits.production)).use { engine =>
       val target = ClickHouseStorage(engine, TransferSupport.policy, None, TransferSupport.indexing)
       // A run of the command's own migration that dies after its first piece: the revisions are there, the recorded writes are not.
-      new StoreMigration(source, target, "agent-activity", PieceBounds.production, _ => IO.unit,
+      new StoreMigration(source, target, name(at.clickhouse), "agent-activity", PieceBounds.production, _ => IO.unit,
         step => IO.raiseWhen(step == StoreMigration.Step.Piece(1L))(new IllegalStateException("the run of the case dies here")), IO.pure(false)).run.attempt.map(died => assert(died.isLeft))
     }.unsafeRunSync()
     assertEquals(at.clickhouse.rows(s"SELECT argMax(body, seq) AS body FROM control WHERE kind = '${HaystackKinds.Store}' AND key = '${HaystackKinds.LayoutKey}'").head.text("body"), HaystackKinds.ImportingLayout)
@@ -260,8 +306,6 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(command(at, "serve", onClickHouse), (1, List(Unfinished), ""))
     val revisions = written.count(_.answer.isRight)
     val none = Vector(0, 0, 0, 0, 0, 0)
-    assertEquals(command(at, "migrate-store", onPostgres), (0, lines(revisions, written.size, written.filter(_.answer.isRight).map(_.operation.key).distinct.size, none, resumed = Some(1)), ""))
-    assertEquals(command(at, "migrate", onClickHouse), (0, Nil, ""))
     // A database of its own with a migration of something else in progress.
     val elsewhere = new TestDatabase(OwnedServer.required)
     try {
@@ -272,6 +316,15 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
       val foreign = configuration(at, "foreign", None, port, set(_, "clickhouse/database", Json.fromString(elsewhere.name)))
       assertEquals(command(at, "migrate-store", foreign), (1, List(lines(revisions, written.size, 0, none).head, failure("target", "target-other-source", "StoreMigrationRefused",
         "the target holds an unfinished migration of another source, or the source changed since it began: empty the target store and run again")), ""))
+      // No refused or unfinished run retired the source.
+      assertEquals(retirements(at), Vector.empty)
+      assertEquals(command(at, "migrate-store", onPostgres), (0, lines(revisions, written.size, written.filter(_.answer.isRight).map(_.operation.key).distinct.size, none, resumed = Some(1)), ""))
+      assertEquals(command(at, "migrate", onClickHouse), (0, Nil, ""))
+      // The completed run retired the source for its target: a run toward any other store is refused before that
+      // store is asked anything, with a line that says for which store the source was retired.
+      assertEquals(command(at, "migrate-store", foreign), (1, List(failure("source", "source-retired", "StoreMigrationRefused", s"the source was retired by a migration to ${name(at.clickhouse)}, " +
+        "which is not the configured target with what the source holds: nothing was done; give the command that store, or go back with revert-store first")), ""))
+      assertEquals(command(at, "migrate", onPostgres), (1, List(retired(at, name(at.clickhouse))), ""))
     } finally elsewhere.close()
   }
 
@@ -299,17 +352,6 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
       }
     val targets = Vector.fill(3)(new TestDatabase(OwnedServer.required))
     try {
-      // A signal while the target takes the import's first unit: told at once, and the run ends before its next unit.
-      val stopping = "haystack migrate-store stopping after the unit in progress"
-      val interrupted = disturbed(targets(0), "interrupted", FaultProxy.commit) { child =>
-        child.terminate()
-        eventually("the line of the signal")(Option.when(child.errors.contains(stopping))(()))
-      }
-      assertEquals(interrupted, (Some(1), List(whole.head, stopping, whole(1), failure("copy", "interrupted", "StoreMigrationRefused", "interrupted: run the command again to go on"))))
-      // The next run goes on from the target the interrupted one left, which holds no piece yet.
-      val onward = configuration(at, "onward", None, port, set(_, "clickhouse/database", Json.fromString(targets(0).name)))
-      assertEquals(command(at, "migrate-store", onward), (0, lines(revisions, written.size, items, none, resumed = Some(0)), ""))
-
       // A target that is changed when everything is copied, before the run reads it back: the first read of a unit
       // after the last piece's block waits while another writer puts another text under an earlier revision.
       val blocks = new java.util.concurrent.atomic.AtomicInteger
@@ -322,6 +364,8 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
         failure("verify", "verification-failed", "StoreMigrationRefused", "the target does not hold what the source holds: the migration is not completed; empty the target store and run again"))))
       val left = configuration(at, "left", Some("clickhouse"), port, set(_, "clickhouse/database", Json.fromString(targets(1).name)))
       assertEquals(command(at, "migrate", left), (1, List(Unfinished), ""))
+      // A run whose verification failed wrote nothing to its source: it is not retired.
+      assertEquals(retirements(at), Vector.empty)
 
       // A server that was not stopped: a commit on PostgreSQL while the target takes the import's first unit. The
       // run copies its snapshot, finds the target equal to it, and ends on the source it reads again.
@@ -330,6 +374,24 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
         "the source was written during the run: the migration is not completed; stop every server of the source, empty the target store and run again"))))
       val stale = configuration(at, "stale", None, port, set(_, "clickhouse/database", Json.fromString(targets(2).name)))
       assertEquals(command(at, "migrate-store", stale)._1, 1)
+      assertEquals(retirements(at), Vector.empty)
+      assertEquals(command(at, "migrate", configuration(at, "postgresql", None, port)), (0, Nil, ""))
+
+      // A signal while the target takes the import's first unit: told at once, and the run ends before its next unit.
+      val stopping = "haystack migrate-store stopping after the unit in progress"
+      val interrupted = disturbed(targets(0), "interrupted", FaultProxy.commit) { child =>
+        child.terminate()
+        eventually("the line of the signal")(Option.when(child.errors.contains(stopping))(()))
+      }
+      // The source holds one item more by now: the one that was written during the run before.
+      val grown = lines(revisions + 1, written.size + 1, items + 1, none)
+      assertEquals(interrupted, (Some(1), List(grown.head, stopping, grown(1), failure("copy", "interrupted", "StoreMigrationRefused", "interrupted: run the command again to go on"))))
+      assertEquals(retirements(at), Vector.empty)
+      // The next run goes on from the target the interrupted one left, which holds no piece yet; it is the one run
+      // of the case that passes its verification, and so the one that retires the source, for its target.
+      val onward = configuration(at, "onward", None, port, set(_, "clickhouse/database", Json.fromString(targets(0).name)))
+      assertEquals(command(at, "migrate-store", onward), (0, lines(revisions + 1, written.size + 1, items + 1, none, resumed = Some(0)), ""))
+      assertEquals(command(at, "migrate", onward), (1, List(retired(at, name(targets(0)))), ""))
     } finally targets.foreach(_.close())
   }
 
@@ -366,11 +428,122 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     }
     assertEquals(ended, (Some(1), lines(revisions, written.size, items, none).take(2 + pieces) ++ List(failure("verify", "target-changed", "StoreMigrationRefused",
       "the target was written while the run read it back: the migration is not completed; stop whatever else writes the target store and run the command again"))))
-    // Nothing was completed: no server starts on the target.
+    // Nothing was completed: no server starts on the target, and the source is not retired.
     val onClickHouse = configuration(at, "clickhouse", Some("clickhouse"), port)
     assertEquals(command(at, "migrate", onClickHouse), (1, List(Unfinished), ""))
+    assertEquals(retirements(at), Vector.empty)
     // The next run, alone on the target: it holds every piece, so nothing is copied; all of it is read back and compared.
     assertEquals(command(at, "migrate-store", onPostgres), (0, lines(revisions, written.size, items, none, resumed = Some(pieces)), ""))
     assertEquals(command(at, "migrate", onClickHouse), (0, Nil, ""))
+  }
+
+  /** The PostgreSQL store of the case laid out by `migrate` and filled with the migration's corpus through the ports:
+    * the storage over it, and how many revisions, recorded writes and items it holds. */
+  private def corpus(at: Stores, onPostgres: String): (PostgresStorage, Int, Int, Int) = {
+    assertEquals(command(at, "migrate", onPostgres), (0, Nil, ""))
+    val source = PostgresStorage(at.database, TransferSupport.policy, None, TransferSupport.indexing)
+    val written = (source.initializeProjection *> TransferSupport.corpus(source.items)).unsafeRunSync()
+    (source, written.count(_.answer.isRight), written.size, written.filter(_.answer.isRight).map(_.operation.key).distinct.size)
+  }
+  private val Dies = new IllegalStateException("the run of the case dies here")
+  private val NoAccounts = Vector(0, 0, 0, 0, 0, 0)
+  private val Complete = failure("target", "target-complete", "StoreMigrationRefused", "the target holds a completed migration: nothing was done")
+
+  stores.test("a run that dies when it has retired the source and has not completed the target leaves both stores refused, each by serve and by migrate with a line that says why; the next run copies nothing, verifies again, retires nothing anew and completes; then the target starts, the source does not, and a run after it says that the target is complete") { at =>
+    val port = freePort()
+    val onPostgres = configuration(at, "postgresql", None, port)
+    val onClickHouse = configuration(at, "clickhouse", Some("clickhouse"), port)
+    val (source, revisions, writes, items) = corpus(at, onPostgres)
+    ClickHouseEngine.resource(Engines.config(at.clickhouse, UnitLimits.production)).use { engine =>
+      val target = ClickHouseStorage(engine, TransferSupport.policy, None, TransferSupport.indexing)
+      // A run of the command's own migration that dies between its two last steps.
+      new StoreMigration(source, target, name(at.clickhouse), "agent-activity", PieceBounds.production, _ => IO.unit, step => IO.raiseWhen(step == StoreMigration.Step.Retired)(Dies), IO.pure(false)).run.attempt
+        .map(died => assert(died.isLeft))
+    }.unsafeRunSync()
+    val refused = retired(at, name(at.clickhouse))
+    assertEquals(layout(at.clickhouse), HaystackKinds.ImportingLayout)
+    Vector("migrate", "serve").foreach { start =>
+      assertEquals(command(at, start, onPostgres), (1, List(refused), ""))
+      assertEquals(command(at, start, onClickHouse), (1, List(Unfinished), ""))
+    }
+    // The target holds every piece: the next run copies none, reads all of it back and compares it, and completes.
+    assertEquals(command(at, "migrate-store", onPostgres), (0, lines(revisions, writes, items, NoAccounts, resumed = Some(2 + NoAccounts.size)), ""))
+    assertEquals(command(at, "migrate", onClickHouse), (0, Nil, ""))
+    // The row that retires the source is the one the run that died wrote: its line is the same, with its time.
+    assertEquals(command(at, "migrate", onPostgres), (1, List(refused), ""))
+    assertEquals(command(at, "migrate-store", onPostgres), (1, List(Complete), ""))
+  }
+
+  stores.test("going back: revert-store leaves the ClickHouse store for the PostgreSQL store and then takes the PostgreSQL store back, one line for each step and exit 0; no server starts on the ClickHouse store any more, serve and migrate end with a line that names the store it was left for, and a migration is refused it as a store that is not empty; the server on PostgreSQL answers every request as before the migration, with every row version it had and nothing of what ClickHouse was given since; a second run finds nothing to go back from") { at =>
+    val (first, second) = (freePort(), freePort())
+    val onPostgres = configuration(at, "postgresql", None, first)
+    val onClickHouse = configuration(at, "clickhouse", Some("clickhouse"), second)
+    val (_, cookie, issued, source) = filled(at, onPostgres, first)
+    val before = physical(at)
+    assertEquals(command(at, "migrate-store", onPostgres)._1, 0)
+    // The server on ClickHouse takes a write that PostgreSQL never held.
+    serving(at, onClickHouse)(assertEquals(post(second, "/api/v1/put", put("p:since", 0, document("Written since the cut-over")))._1, 200))
+    assertEquals(command(at, "revert-store", onClickHouse), (0, Reverted, ""))
+    assertEquals(layout(at.clickhouse), HaystackKinds.RetiredLayout)
+    val gone = left(at)
+    assertEquals(command(at, "migrate", onClickHouse), (1, List(gone), ""))
+    assertEquals(command(at, "serve", onClickHouse), (1, List(gone), ""))
+    // PostgreSQL holds the row versions it held before the migration, the ledger's among them: the row is gone.
+    assertEquals(physical(at), before)
+    serving(at, onPostgres) {
+      assertEquals(answers(first, cookie, issued), source)
+      assertEquals(post(first, "/api/v1/get", Wire.encode(api.GetRequest.codecJson, api.GetRequest("p:since", None)))._1, 404)
+    }
+    // A new migration needs an empty target, and the store that was left is not one.
+    assertEquals(command(at, "migrate-store", onPostgres), (1, List(failure("target", "target-not-empty", "StoreMigrationRefused", "the target holds rows that no migration of this source wrote: empty the target store and run again")), ""))
+    assertEquals(command(at, "revert-store", onPostgres), (1, List(failure("source", "source-not-retired", "StoreMigrationRefused", "the source is not retired: there is nothing to go back from, and nothing was done")), ""))
+    assertEquals(command(at, "migrate", onPostgres), (0, Nil, ""))
+  }
+
+  stores.test("a revert-store that dies when it has left the target and has not taken the source back leaves both stores refused; the next run finds the target left, says so, and takes the source back") { at =>
+    val port = freePort()
+    val onPostgres = configuration(at, "postgresql", None, port)
+    val onClickHouse = configuration(at, "clickhouse", Some("clickhouse"), port)
+    val (source, _, _, _) = corpus(at, onPostgres)
+    assertEquals(command(at, "migrate-store", onPostgres)._1, 0)
+    val refused = retired(at, name(at.clickhouse))
+    ClickHouseEngine.resource(Engines.config(at.clickhouse, UnitLimits.production)).use { engine =>
+      val target: StoreImport = ClickHouseStorage(engine, TransferSupport.policy, None, TransferSupport.indexing)
+      // A run of the command's own going back that dies between its two steps.
+      new StoreReturn(source, cats.effect.Resource.pure(Some(target)), name(at.clickhouse), PieceBounds.production, _ => IO.unit, _ => IO.raiseError(Dies)).run.attempt.map(died => assert(died.isLeft))
+    }.unsafeRunSync()
+    val gone = left(at)
+    Vector("migrate", "serve").foreach { start =>
+      assertEquals(command(at, start, onPostgres), (1, List(refused), ""))
+      assertEquals(command(at, start, onClickHouse), (1, List(gone), ""))
+    }
+    assertEquals(command(at, "revert-store", onPostgres), (0, List("source retired", "target retired already", StoreReturn.Restored).map("haystack revert-store " + _), ""))
+    assertEquals(command(at, "migrate", onPostgres), (0, Nil, ""))
+    assertEquals(command(at, "migrate", onClickHouse), (1, List(gone), ""))
+  }
+
+  stores.test("revert-store when the ClickHouse server is not reached: without --target-unreachable the run is refused with a line that says so, exit 1, and the source stays retired; with it the run says that the target is not retired and is to be emptied before it is ever started, and takes the source back; and a source that was retired for another store than the file names is refused with a line that names that store") { at =>
+    val port = freePort()
+    val onPostgres = configuration(at, "postgresql", None, port)
+    corpus(at, onPostgres)
+    // The migration reaches ClickHouse through a proxy, whose address is the store's name; then the proxy is gone.
+    val proxy = new FaultProxy(at.clickhouse.server.uri)
+    val through = try {
+      val path = configuration(at, "through", None, port, json => set(set(json, "clickhouse/url", Json.fromString(proxy.uri.toString)), "clickhouse/startWaitMs", Json.fromInt(1000)))
+      assertEquals(command(at, "migrate-store", path)._1, 0)
+      path
+    } finally proxy.close()
+    val target = name(at.clickhouse, Some(proxy.uri))
+    val refused = retired(at, target)
+    assertEquals(command(at, "revert-store", onPostgres), (1, List(failure("source", "source-retired", "StoreMigrationRefused", s"the source was retired by a migration to $target, " +
+      "which is not the configured target with what the source holds: nothing was done; give the command that store, or go back with revert-store first")), ""))
+    val away = List("haystack revert-store source retired", "haystack database-wait code=clickhouse-unreachable", "haystack revert-store target not reached code=clickhouse-unreachable")
+    assertEquals(command(at, "revert-store", through), (1, away :+ failure("target", "target-unreachable", "StoreMigrationRefused",
+      "the target was not reached, so it cannot be retired: nothing was done; run the command again when it can be reached, or with --target-unreachable, and then empty the target before it is ever started"), ""))
+    assertEquals(command(at, "migrate", through), (1, List(refused), ""))
+    assertEquals(command(at, "revert-store", through, "--target-unreachable"), (0, away ++ List(StoreReturn.NotRetired, StoreReturn.Restored).map("haystack revert-store " + _), ""))
+    assertEquals(command(at, "migrate", through), (0, Nil, ""))
+    // What the run said it left: the target, reached where it is, was not retired.
+    assertEquals(layout(at.clickhouse), HaystackKinds.LayoutVersion.toString)
   }
 }

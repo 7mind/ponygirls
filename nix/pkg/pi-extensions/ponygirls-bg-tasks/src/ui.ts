@@ -45,9 +45,10 @@ function taskHints(task: TaskRecord): KeyHint[] {
   return [{ key: "t", action: "terminate" }, { key: "s", action: "signal" }, { key: "m", action: task.notify ? "mute notice" : "unmute notice" }];
 }
 
-function listHints(selected: TaskRecord | null): KeyHint[] {
-  if (!selected) return [HINT.close];
-  return [HINT.select, { key: KEY.enter, action: "open" }, ...taskHints(selected), HINT.close];
+function listHints(selected: TaskRecord | null, showFinished: boolean, hasTasks: boolean): KeyHint[] {
+  const toggle = { key: "f", action: showFinished ? "hide finished" : "show finished" };
+  if (!selected) return hasTasks ? [toggle, HINT.close] : [HINT.close];
+  return [HINT.select, { key: KEY.enter, action: "open" }, ...taskHints(selected), toggle, HINT.close];
 }
 
 function detailHints(task: TaskRecord, following: boolean): KeyHint[] {
@@ -143,6 +144,8 @@ export class BgInspector extends PanelLayout implements Component {
 
   private readonly deps: ViewerDeps;
   private items: TaskRecord[] = [];
+  private showFinished = false;
+  private hasTasks = false;
   private upper: number | null = null;
   private nextAfter: number | null = null;
   private selected = 0;
@@ -161,7 +164,7 @@ export class BgInspector extends PanelLayout implements Component {
       const backend = await deps.backend();
       if (this.disposed) return;
       this.unsubscribe = backend.onChanged(() => void this.refresh());
-      await this.loadList(true);
+      await this.loadList(this.showFinished);
     });
     this.timer = setInterval(() => void this.refresh(), VIEW_REFRESH_MS);
   }
@@ -176,10 +179,7 @@ export class BgInspector extends PanelLayout implements Component {
   }
 
   refresh(): Promise<void> {
-    return this.enqueue(async () => {
-      if (this.detail) await this.loadDetail();
-      else await this.loadList(false);
-    });
+    return this.enqueue(() => this.reload());
   }
 
   dispose(): void {
@@ -207,20 +207,30 @@ export class BgInspector extends PanelLayout implements Component {
 
   // ---- data -------------------------------------------------------------------
 
-  private async loadList(reset: boolean): Promise<void> {
+  private async loadList(showFinished: boolean): Promise<void> {
     const backend = await this.deps.backend();
-    const keep = reset ? MAX_LIST_ITEMS : Math.max(MAX_LIST_ITEMS, this.items.length);
+    const keep = showFinished === this.showFinished ? Math.max(MAX_LIST_ITEMS, this.items.length) : MAX_LIST_ITEMS;
     const items: TaskRecord[] = [];
+    let hasTasks = false;
     let page = await backend.list(null, null, MAX_LIST_ITEMS);
-    items.push(...page.items);
-    while (page.next !== null && items.length < keep) {
+    for (;;) {
+      hasTasks ||= page.items.length > 0;
+      items.push(...(showFinished ? page.items : page.items.filter((task) => !isFinalized(task))));
+      if (page.next === null) break;
+      // A page of finished tasks can hide older running ones. Only limit the history view,
+      // and read far enough there to keep the selection even when revealing older history.
+      const selectedTask = this.items[this.selected];
+      if (showFinished && items.length >= keep && (!selectedTask || page.next <= selectedTask.seq)) break;
       page = await backend.list(page.upper, page.next, MAX_LIST_ITEMS);
-      items.push(...page.items);
     }
+    const selectedId = this.items[this.selected]?.id;
+    const kept = selectedId === undefined ? -1 : items.findIndex((task) => task.id === selectedId);
+    this.selected = kept >= 0 ? kept : Math.min(this.selected, Math.max(0, items.length - 1));
     this.items = items;
+    this.showFinished = showFinished;
+    this.hasTasks = hasTasks;
     this.upper = page.upper;
     this.nextAfter = page.next;
-    this.selected = Math.min(this.selected, Math.max(0, items.length - 1));
   }
 
   private async loadMore(): Promise<void> {
@@ -385,8 +395,11 @@ export class BgInspector extends PanelLayout implements Component {
     const title: FrameTitle = { title: "Background tasks", right: running > 0 ? `${th.fg(stateColor("running"), `${running} running`)}${th.fg("dim", " · ")}${live}` : live };
     if (this.items.length) title.meta = `${this.items.length}${this.nextAfter !== null ? "+" : ""}`;
     const header = [frameTitle(th, width, title, "none").line];
-    const footer = (hints: readonly KeyHint[]): string[] => [frameRule(th, width), ...keyHints(th, width, hints).lines];
-    if (!this.items.length) return { header, body: this.note(NO_TASKS_TEXT, width), footer: footer(listHints(null)) };
+    const hints = listHints(this.items[this.selected] ?? null, this.showFinished, this.hasTasks);
+    const footer = [frameRule(th, width), ...keyHints(th, width, hints).lines];
+    if (!this.items.length) {
+      return { header, body: this.note(this.hasTasks ? "No active background tasks." : NO_TASKS_TEXT, width), footer };
+    }
     const layout = this.listLayout(width);
     const body = [truncateToWidth(columnHeader(th, layout.columns, COLUMN_GAP), width)];
     const visible = Math.max(1, this.bodyHeight(this.deps.rows() - CHROME_ROWS) - body.length);
@@ -399,7 +412,7 @@ export class BgInspector extends PanelLayout implements Component {
     });
     if (this.nextAfter !== null) body.push(th.fg("dim", `${" ".repeat(MARKER_WIDTH)}… more history below`));
     const hidden = layout.hidden.length ? this.note(`hidden at this width: ${layout.hidden.join(", ")}`, width) : [];
-    return { header, body, footer: [...hidden, ...footer(listHints(this.items[this.selected] ?? null))] };
+    return { header, body, footer: [...hidden, ...footer] };
   }
 
   /** What the log view is doing: only an unfinished task can be followed live (D6). */
@@ -462,9 +475,10 @@ export class BgInspector extends PanelLayout implements Component {
   }
 
   private renderParts(width: number): PanelParts {
-    const out = this.detail ? this.renderDetail(width, this.detail) : this.renderList(width);
-    if (this.message) out.footer.push(truncateToWidth(this.deps.theme.fg("warning", displayValue(this.message)), width));
-    return out;
+    const parts = this.detail ? this.renderDetail(width, this.detail) : this.renderList(width);
+    if (!this.message) return parts;
+    const message = truncateToWidth(this.deps.theme.fg("warning", displayValue(this.message)), width);
+    return { ...parts, footer: [...parts.footer, message] };
   }
 
   // ---- input -----------------------------------------------------------------------
@@ -500,11 +514,13 @@ export class BgInspector extends PanelLayout implements Component {
     }
     if (matchesKey(data, Key.up) || data === "k") this.selected = Math.max(0, this.selected - 1);
     else if (matchesKey(data, Key.down) || data === "j") {
-      this.selected = Math.min(this.items.length - 1, this.selected + 1);
-      if (this.selected >= this.items.length - 1) this.enqueue(() => this.loadMore());
+      this.selected = Math.min(Math.max(0, this.items.length - 1), this.selected + 1);
+      if (this.nextAfter !== null && this.selected === this.items.length - 1) this.enqueue(() => this.loadMore());
     } else if (matchesKey(data, Key.enter)) {
       const task = this.current();
       if (task) this.enqueue(() => this.openDetail(task));
+    } else if (matchesKey(data, "f")) {
+      this.enqueue(async () => { if (!this.detail) await this.loadList(!this.showFinished); });
     } else if (data === "r") void this.refresh();
     else this.action(data);
     this.deps.requestRender();
@@ -549,14 +565,14 @@ export class BgInspector extends PanelLayout implements Component {
         this.deps.noticeForgotten(task);
         this.message = `cleared ${r.id} (${r.removedBytes} B)`;
         this.detail = null;
-        await this.loadList(false);
+        await this.loadList(this.showFinished);
       });
     }
   }
 
   private async reload(): Promise<void> {
     if (this.detail) await this.loadDetail();
-    else await this.loadList(false);
+    else await this.loadList(this.showFinished);
   }
 }
 
