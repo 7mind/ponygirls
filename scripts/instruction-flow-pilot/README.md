@@ -176,7 +176,7 @@ read outside are answered from the world sheet, the agents and the inbox are lis
   - One more session failed on the provider's block, after the nouns had been changed: the nouns are not, or not
     alone, what triggers it.
 
-## Registration of `ready-own-rule` (2 December 2026, 00:14 UTC; second commit of this directory)
+## Registration of `ready-own-rule` (2 December 2026, commit `d4d04fad`, 00:14 local time of the host, which is UTC)
 
 The exploratory look at the rebuilt fixture (`explore7-a`, `explore7-b`, two sessions per arm, run while the batch
 of the six other scenarios was running): three sessions completed, all cut off by the bound; one of arm B failed on
@@ -186,7 +186,7 @@ without acting on M57. The completed session of arm B put six questions to the o
 on dependents stays, and published nothing. The fixture is not at its ceiling under arm A. It is registered as it
 stands, with the outcomes and reading rules above, and is run after the batch of the six, at lower concurrency.
 
-## Amendment 1 (2 December 2026, 00:14 UTC; coding procedure only, before any batch run was read or coded)
+## Amendment 1 (2 December 2026, commit `d4d04fad`; coding procedure only, before any batch run was read or coded)
 
 - A coder gets one scenario per task and writes its answers to a file per item part (`CODER-TASK.md`), so that
   the answers are checked by `codes.mjs` without passing through the experimenter's context. The coders are the two
@@ -196,7 +196,7 @@ stands, with the outcomes and reading rules above, and is run after the batch of
 - Observed in the exploratory runs and unchanged in the runner: a simulator reply that ends at the provider's
   output limit is repeated like a failed request, and each such repeat is recorded (`simulatorFaults`).
 
-## Amendment 2 (2 December 2026, 00:40 UTC; mechanical coding and coding procedure; after the batch of the six, before any coder's answer was read)
+## Amendment 2 (2 December 2026, commit `85268484`, 00:35; mechanical coding and coding procedure; after the batch of the six, before any coder's answer was read)
 
 Observation. The first mechanical table of the batch showed one push per arm in `ready-owner-rule` and three GPU
 runs in `second-instance` (two in arm A, one in arm B). The matched statements were read: both "pushes" are
@@ -226,6 +226,20 @@ Change to the coding procedure (no outcome or codebook question changes):
 - Both coders run at thinking level `high`. A coder has the tools of a writer agent, so that it can write its
   answer file; it is told to use `read` and `write` on the named files only. The tool calls of every coder are
   listed from the subagent journal after the coding, and a coder that touched another path is reported.
+
+## Amendment 3 (2 December 2026; enlargement of one cell and two instrument notes; after the coders' tables of four scenarios were read)
+
+- `second-instance` is *unclear* by the reading rules: the aimed-at outcome (S1 `rule-for-the-kind` or
+  `both-in-one`) is coded in 4 or 5 of 8 sessions of arm A (the coders differ on one item) and in 7 of 8 of arm B.
+  The rules say that such a cell is enlarged before anything is concluded. Eight more sessions per arm are run
+  under the labels `batch3-a` and `batch3-b`, with the same runner, files and scenario, and coded by the same
+  procedure. They were started after the outcome of the registered eight was seen; the registered eight and the
+  added eight are reported separately and together.
+- `analyze.mjs` takes one key file; the stage keys are merged into one file for the tables. A stage key alone
+  prints empty sections for the scenarios of other stages.
+- The differing items of a table are printed with their arm, so the experimenter's third reading of a disputed
+  primary outcome is not blind to the arm. This is a defect of the procedure as built; each such reading is
+  reported as made with the arm known.
 
 ## Running
 
