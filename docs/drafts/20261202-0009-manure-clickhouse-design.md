@@ -781,8 +781,11 @@ the account adapter (`ClickHouseAccounts`) and the retrieval adapter (`ClickHous
 
 - **N1. A unit of work is a unit of the engine.** `transaction` and `exclusive` are `engine.write`; `read`,
   `snapshot` and `observe` are `engine.read`. `work` runs once, on the engine's thread, inside `root.run`, as it
-  runs inside the JDBC callback today `[R shared/clickhouse-runtime/README.md:33-34]` `[R plugins/ManurePlugin.scala:15]`.
-  Two things the storage adds so that this stays as on PostgreSQL:
+  runs inside the JDBC callback today `[R shared/clickhouse-runtime/README.md:33-34]` `[R plugins/ManurePlugin.scala:15]`,
+  with the lease of the *shared* kind (2.2, Q-M3): the root is validated when `work` begins and once more when it
+  has returned, before the block is sent, and no statement is made inside a monitor of the process. With the lease
+  as it is, every statement of a unit but its opening read, its block and its read-back would be (2.2 has what that
+  costs). Two things the storage adds so that the rest stays as on PostgreSQL:
   *a unit that runs holds its caller.* A transaction of PostgreSQL cannot be cancelled once it runs
   `[R shared/service-runtime/src/main/scala/ponygirls/runtime/JdbcDatabase.scala:17-18]`; the engine lets a cancelled
   caller go while its unit runs to its end
@@ -796,7 +799,11 @@ the account adapter (`ClickHouseAccounts`) and the retrieval adapter (`ClickHous
   amendment of the engine's contract, which says that `work` "must not block on anything but this view"
   `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:76-77]`: Manure's units
   write, hash and remove files inside `work`, as they do inside PostgreSQL's transaction, and the contract has to
-  admit an adapter's file work, counted in the unit's bound and holding the queue as the unit's statements do.
+  admit an adapter's file work, counted in the unit's bound and holding the queue as the unit's statements do. It
+  has to admit the entry of the root lease as well. Of the shared kind that entry waits for nothing but a `close`.
+  Of the exclusive kind it would be a monitor that the `work` of every other unit holds, so the engine's sentence
+  that a unit which only reads "does not wait for writing units and holds none back" `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:111]` would be true
+  of the engine and false of this service.
   *And no work runs twice*: under group commit the storage submits every unit of `Metadata` alone, and a unit that
   the engine gives back for a member's bounds is failed with its class, not submitted again (3.5).
 - **N2. Every read is of one state.** A unit that writes reads at the head it opened at and lands only in the next
@@ -932,7 +939,7 @@ Two things the adapter may do because the engine's reads cost a statement each, 
 - *The manifest is kept by the process.* A manifest never changes while its artifact exists and ids are 128 random
   bits `[R Auth.scala:14-15]`, so a manifest read once is the manifest of every later unit whose state holds the
   artifact's head; a deletion in this process drops it. A bounded cache (by bytes) then saves the manifest's read
-  in each chunk's unit and each file request. `[I]`
+  in each chunk's unit and each file request. With the lease shared, several units use it at once (2.2). `[I]`
 - *A chunk's unit asks the index nothing.* `put` of an artifact that is not ready hides its source
   (`index.remove`), a point read on this store. When the head the unit read was not ready either, the source is
   hidden already and the call can be left out. To be held by a case that counts a chunk's statements. `[I]`
@@ -1080,8 +1087,11 @@ and the snapshot's point read. Haystack measured a lexical query of 10 hits at 3
 on PostgreSQL, most of it the delivery check hit by hit `[R haystack/server/README.md:364-365]`
 `[R docs/drafts/20261130-1135-storage-ports-plan.md:1040-1041]`. Manure's has the same shape, and its page may hold
 `max_list_limit` hits, 200 by default: two statements a hit (`visible`, the snapshot) are some three seconds for
-such a page as the adapter is built. The credential, which a query checks again for each hit, is read once in the
-unit (N6). `[I]`
+such a page as the adapter is built (400 point reads in one unit took 3.5 s `[O 04 C]`). The credential, which a
+query checks again for each hit, is read once in the unit (N6). `[I]` Such a query is two units that only read.
+With the lease shared it holds one of the readers' eight places for those seconds and nothing else: beside it a
+writer and four readers went on as without it `[O 04 C]`. With the root monitor around `work` (Q-M3 b) it would hold
+every other unit of the process for as long as it lasts, each credential check and each chunk included.
 
 ## 5. The root binding and the root migration on ClickHouse
 
@@ -1181,6 +1191,17 @@ as it carries the UUID. Either keeps the sentence. `[I]`
   `[R docs/drafts/20261130-1135-storage-ports-plan.md:187]`.
 - Both are VM checks with deadlines inside the guest and need a quiet host
   `[R docs/drafts/20261130-1135-storage-ports-plan.md:73-76]`.
+- **For the lease's kind** (2.2). `manure-portable-root` guards root authority and the binding `[R AGENTS.md:28-30]`,
+  so the slice that changes `RootLease` (S2-ML) runs it and reports it, as it stands: its steps then show that the
+  exclusive kind is the lease that was there (the held root refused to a contender and across network namespaces, a
+  foreign volume, a tampered marker and a copied inode refused at a start, the restored root served again
+  `[R manure/tests/portable_root_probe.py:254-288]`). Its ClickHouse lane, when it exists, gains one step that no
+  lane has today: while the service runs, the root's path is made to name another inode, as the probe's copied-inode
+  step does before a start `[R manure/tests/portable_root_probe.py:276-288]`; a request that reads and one that
+  writes are then both refused, nothing was written to the store and no file of the copy was opened or created; with
+  the root put back both succeed. Today the validation under a running lease is held by the server module's scenario
+  alone `[R manure/server/src/test/scala/manure/storage/FilesystemBehavior.scala:280-302]`: no backend suite and no
+  step of the probe replaces the root under a started service (`RootReplaced` is named in `manure/server` only).
 
 ## 6. Write load and size
 
@@ -1207,7 +1228,7 @@ time too and was not measured.
 
 | Operation | Statements as the engine is built | Queue time `[I]` | With X2 |
 |---|---|---|---|
-| A chunk (`putChunk`): opening read; the fence's read (5.2); credential 1 to 4; head; manifest unless kept; the file's receipts; the index's source unless left out (3.4); block; read-back | 7 to 12 | 62 to 120 ms, and the write and sync of the chunk | 4 statements, about 46 ms |
+| A chunk (`putChunk`): opening read; the fence's read (5.2); credential 1 to 4; head; manifest unless kept; the file's receipts; the index's source unless left out (3.4); block; read-back | 7 to 12 | 62 to 120 ms, and the write and sync of the chunk. Observed for 8 statements, without the file work: 66 ms alone, 80 ms beside eight units that read `[O 04 B]` | 4 statements, about 46 ms |
 | `init` | 5 to 8 and the admission statement | 60 to 110 ms and the admission (10 to 50 ms, 6.3), and the staging | |
 | `ready` at 12 000 receipts | 9 to 12, a staged `INSERT` of the chunks, a block of 12 000 tombstones (48 ms `[O 02 C]`) | 0.15 to 0.25 s | |
 | `delete` at the default limits' worst | 9 to 13 in its last unit, with a block of up to 42 000 tombstones (the receipts and a last part of grants; 45 000 took 141 ms `[O 02 C]`); before it a unit for each further 10 000 grants | 0.3 to 0.4 s, and about 0.2 s for each part before it | |
@@ -1224,7 +1245,9 @@ counted in the chunk's row and adds that much to each of the others. With X2 it 
 statement.
 
 **The upload path is Manure's write load.** One unit a chunk, so 8 to 16 chunks a second for the whole service while
-nothing else is in the queue, the file work aside: 8 to 16 MiB/s at the default chunk of 1 MiB, four times that at the
+nothing else is in the queue, the file work aside (14.5 a second observed for a unit of eight statements, and 12.3
+beside eight units that read; with the root monitor around `work` 3.2 beside them, and one unit in the 3.5 s that
+a long read lasts `[O 04 B]` `[O 04 C]`): 8 to 16 MiB/s at the default chunk of 1 MiB, four times that at the
 largest chunk the configuration admits (4 MiB `[R Domain.scala:85]`). An artifact of 2 GiB is 2 048 chunks: two to four
 minutes of queue time. PostgreSQL was not measured here; Haystack's item commit, a unit of the same shape, takes 6.6 ms
 there against 84 ms on this store `[R haystack/server/README.md:364]`, so the same upload is of the order of 15 to 30 s
@@ -1248,17 +1271,27 @@ puts at most one artifact operation into it at a time, beside the account plane'
 
 | Read | Statements | Time `[I]` unless marked |
 |---|---|---|
-| A unit of a file request (`contentInfo`, `openContent`): opening read; head; manifest unless kept; for a private artifact the grant and the credential | 2 to 8 | 15 to 75 ms, eight such units at a time (the readers' admission `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:36-37]`) |
+| A unit of a file request (`contentInfo`, `openContent`): opening read; head; manifest unless kept; for a private artifact the grant and the credential | 2 to 8 | 15 to 75 ms; 33 ms observed for 4 statements. Eight such units at a time (the readers' admission `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:36-37]`) where the lease is shared: 233 a second, each still 33 ms `[O 04 A]`. With the root monitor around `work`: 32 a second however many read, 246 ms each with eight at it |
 | A file of a hosted artifact: two such units, `contentInfo` and then `openContent` `[R Http.scala:484, 499]` | 4 to 16 | 30 to 150 ms |
 | A management download: three units, the credential, `downloadable`, `openContent` `[R Http.scala:95, 416, 499]` | 8 to 19 | 60 to 180 ms |
 | A request's credential | 2 to 5 | 15 to 43 ms, beside the queue |
 | `status` of an upload of 10 000 files | 4 to 9 | 0.1 to 0.2 s: its receipts by ranges of the artifact's prefix, 73 ms for 12 000 `[O 02 C]` |
-| A query of 200 hits (section 4) | about 400 | some 3 s as the shared adapter is built |
+| A query of 200 hits (section 4) | about 400 | some 3 s as the shared adapter is built (3.5 s `[O 04 C]`): one reader's place for that long |
 | A statement over the listed rows (a catalogue page by any sort, a literal query, tags, the admission, the creator check): 1 000 artifacts | 1 | 9 to 15 ms `[O 02 B]` |
 | the same, 10 000 artifacts | 1 | 40 to 50 ms with one version of each row, 48 to 70 with four `[O 02 B]` |
 | the same, 100 000 artifacts | 1 | 194 to 248 ms, 265 to 332 with four versions `[O 02 B]` |
-| The page's artifacts read whole | 2 point reads an artifact as built; one statement a page with X2 | about 3.4 s for 201 artifacts as built; tens of ms with X2 |
+| The page's artifacts read whole | 2 point reads an artifact as built; one statement a page with X2 | about 3.4 s for 201 artifacts as built, one reader's place for that long; tens of ms with X2 |
 | A page of 1 000 heads (start-up, the sweep) | 1 range; for start-up also the manifests' ranges | 17 to 68 ms at 1 000 to 10 000 artifacts, 56 to 216 at 100 000 `[O 02 B]`; a start reads every manifest once, 16 ms a MiB `[R docs/drafts/20261201-1717-chronicle-clickhouse-design/results/05_large_rows.txt:11]` |
+
+**What a read waits for** (2.2). A read with the gate (a file request's units, `info`, `status`) waits there for
+the mutating operation in progress: a chunk's unit (66 ms and its write and sync), a publication with its three
+units and its file work, a deletion with its trees, the cleaner. A read without the gate (a request's credential,
+`catalogue`, `snapshot`, a query) waits for a reader's place and for nothing else, where the lease is shared. With
+the root monitor around `work` (Q-M3 b) every read also waits for each unit body in progress, and makes each wait:
+a catalogue page as built and a query of 200 hits would each stop every credential check, file request and chunk of
+the service for some three seconds, until X2 for the page and until the shared adapter confirms hits together for
+the query; a hosted page of 50 files, which is 100 such units, would take some 3 s however the browser asks
+`[I]`. On PostgreSQL every read waits for the one body in progress too, for under a millisecond `[O 05]`.
 
 Every statement over the listed rows reads the whole kind, whatever it selects. With one version of each row that
 is 4 to 5 ms for each 1 000 artifacts at 10 000 artifacts and 1.9 to 2.5 ms at 100 000; four versions of each row
@@ -1331,7 +1364,23 @@ headers and 45 000 row versions for its uploads: some tens of MiB of log, and a 
 - **The wiring** (`StorageWiring`, the one place that names a store `[R plugins/ManurePlugin.scala:26-42]`): the
   start's wait is `ClickHouseWait.await`; the process's one engine is
   `ClickHouseEngine.resource(EngineConfig.production(endpoint))`; the store of the root commands is an engine of
-  their own process; the gate's kind is *shared*; `failure` names the engine's failure types.
+  their own process; the gate's kind and the lease's are *shared* (2.2, Q-M3); `failure` names the engine's failure
+  types.
+- **A root is not adopted by a second store.** Once a configuration can select the store, a root could come to be
+  bound by both without the tool. A deployment that was started on PostgreSQL and holds no artifact has `storage`
+  switched to ClickHouse; the ClickHouse store's first start finds no binding in its store and no tree on the root,
+  and adopts it `[R Main.scala:130-135, 146-149]`. After uploads, a start on the PostgreSQL store (the previous
+  system generation) finds its own binding and no artifact, skips the check for unexpected trees because a binding
+  is stored `[R Main.scala:125-130]`, and its cleaner removes every tree `[R Artifacts.scala:242-253]`. The
+  retirement of 8.2 does not cover this: no tool ran. So a start whose selected store holds no binding does not
+  adopt while the configuration's other section names a store that holds one for this root: it observes that store,
+  read only, as a start observes its own, and ends `root-bound-elsewhere`; also when that store cannot be reached,
+  since an adoption is made once in a deployment's life and can wait. The way it names is `migrate-store`, which
+  carries the accounts such a deployment has even without artifacts and retires the source by the row every build
+  refuses (8.2). It is the one case in which a start reads the store that is not selected; a store that holds its
+  binding starts without a look at the other. Not covered: a configuration from which the other section was removed
+  before that first start, and a store restored from a backup. A mark on the root that names the store that owns
+  it would cover both, for the builds that know it and for no earlier one (Q-M4 c). Built in S2-M4. `[I]`
 - **A start** keeps its order and its stage names `[R Main.scala:80-155]`: the claim on the root first, then
   `database-wait`, `database`, the observation, `schema`, the unit of the binding, `auth`, `reconcile`,
   `projection`, `bind`, `serve`. The codes are this store's (`clickhouse-unreachable`, `store-unavailable`,
@@ -1494,6 +1543,9 @@ not retired and must be emptied before it is ever started.
   store (`migration-pending`) and damages nothing.
 - *A database restored from a backup taken before the cut-over*: it has no such row. That hazard exists on
   PostgreSQL alone today, for any backup older than the root's newest artifact (Q-M4 c).
+- *A switch made without the tool.* The retirement is the tool's. A deployment without artifacts whose `storage` is
+  switched by hand would be bound by both stores; a start refuses that first adoption while the configuration still
+  names the other store (7.1).
 
 **The first start on the target** observes the carried binding, verifies the root, completes nothing of the layout
 (the tool did), runs `reconcile` and the cleaner, and projects every ready artifact: a staged `INSERT` an artifact
