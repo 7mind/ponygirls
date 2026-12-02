@@ -85,10 +85,15 @@ path still names the inode it was opened with) before it runs its body. The leas
 The exclusive kind is the lease as it was before it had kinds. No caller asks for the shared one yet: it is for a
 store whose unit of work makes its statements inside the body, where the exclusive kind would run one unit at a
 time. Under either kind the validation is a check at an instant: a body that is inside when the root is replaced
-is refused at its next entry and at its next directory operation, not interrupted. Ask for `close` from outside
-every body: asked from inside a body of another lease it waits with that lease held, and it is then the caller
-that keeps the two leases in one order. The Scaladoc of `SharedRootLease` states each invariant of the root and
-what keeps it, the locks and their order, and that rule.
+is refused at its next entry and at its next directory operation, not interrupted. Ask for a shared lease's
+`close` from outside every body and with no monitor held: it waits for the bodies in progress holding whatever its
+caller holds, so it must not be asked with anything held that such a body needs. That is a rule for callers; the
+lease refuses only what it can see (its own body, its directory's monitor). It covers every monitor of the
+caller's, a `ConfinedFile`'s included (a closer that holds `file.synchronized` waits for ever for a body blocked in
+`file.write` on it), and a body of another lease, which the caller then has to keep in one order with this one.
+A close that was interrupted while it waited sets the interrupt again last, after it has given the count back and
+left the lease. The Scaladoc of `SharedRootLease` states each invariant of the root and what keeps it, the locks
+and their order, and that rule.
 
 ## Identical JVM/native behavior contracts
 

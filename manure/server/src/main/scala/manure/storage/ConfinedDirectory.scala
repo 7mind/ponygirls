@@ -88,7 +88,9 @@ private[storage] final class ExclusiveRootLease(
   * close. A thread that was counted in before the mark is a body in progress, also where its validation or its body
   * only begins after the mark, and the close waits for it. `close` returns only after every body in progress has
   * ended and after the directory's count of this lease was given back, which happens once. Its wait is not ended by
-  * an interrupt, as the wait for a monitor is not; the interrupt is kept for the caller.
+  * an interrupt, as the wait for a monitor is not; the interrupt is kept for the caller. It is set again last, after
+  * the count was given back and with no monitor of this lease held: `Thread.interrupt` is the caller's to override,
+  * and an override that waits for the directory, or throws, meets a lease that is closed and left.
   *
   * `close` waits with nothing of this lease held, but with whatever its caller holds. Two holds would close a cycle
   * through this module alone; with either the close is refused before it changes anything (`IllegalStateException`),
@@ -99,11 +101,15 @@ private[storage] final class ExclusiveRootLease(
   *    the same directory: a body in progress that then asked for a directory operation would wait for the closer
   *    that waits for it.
   *
-  * What this lease cannot see is the caller's to keep in order. A `close` asked from inside a body of another lease
-  * (a shared lease, or an exclusive lease of another directory), or with another directory's monitor held, puts
-  * that lease or directory before this lease: no body of this lease may then wait for it, which it would by closing
-  * that lease, by entering it where it is exclusive, or by an operation of that directory. Two exclusive leases are
-  * under the same rule. A `close` asked from outside every body keeps it.
+  * What this lease cannot see is the caller's to keep in order: a `close` must not be asked with anything held that
+  * a body in progress needs. It waits for those bodies holding what its caller holds, and this lease tracks none of
+  * it. That is every monitor of the caller's, a `ConfinedFile`'s included: a closer that holds `file.synchronized`
+  * waits for ever for a body that is blocked in `file.write` on that monitor. And it is another lease or directory: a
+  * `close` asked from inside a body of another lease (a shared lease, or an exclusive lease of another directory),
+  * or with another directory's monitor held, puts that lease or directory before this lease, and no body of this
+  * lease may then wait for it, which it would by closing that lease, by entering it where it is exclusive, or by an
+  * operation of that directory. Two exclusive leases are under the same rule. A `close` asked from outside every
+  * body, with no monitor held, keeps it.
   *
   * The invariants of the root, and what keeps each under this kind:
   *
@@ -129,9 +135,11 @@ private[storage] final class ExclusiveRootLease(
   *    body excludes every other body and every directory operation of another thread. Here a body does not: where the
   *    file work of two bodies must not interleave, their callers keep them apart.
   *
-  * Locks. The monitor of `inside` guards the counts and `closing`; nothing is called under it, and a closer's wait
-  * releases it. The monitor of `closers` orders the closers and is held while the count is given back, which takes
-  * the directory's monitor: lease, then directory, the order of the exclusive kind. No directory operation calls a
+  * Locks. The monitor of `inside` guards the counts and `closing`. Under it this lease reads and writes the map
+  * (by identity: no method of a thread's class runs) and `closing`, waits, notifies and makes its own two refusals;
+  * a closer's wait releases it. The monitor of `closers` orders the closers and is held while the count is given
+  * back, which takes the directory's monitor: lease, then directory, the order of the exclusive kind. Nothing of a
+  * caller's is called under either: no body, no validation, not `Thread.interrupt`. No directory operation calls a
   * lease, and a closer that holds the directory's monitor is refused, so nothing takes them in the other order.
   */
 private[storage] final class SharedRootLease(
