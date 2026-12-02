@@ -21,6 +21,15 @@ final case class AccountUser(id: String, userType: String, displayName: String,
 }
 final case class AccountCredential(userId: String, userType: String, tokenId: String, digest: String, browser: Boolean)
 final case class AccountToken(id: String, name: String, source: String, createdAt: Option[String], revoked: Boolean, scopes: Vector[String])
+/** A bearer's credential with what its token's row says of the right it acts by: the scopes the token was given, in
+  * their order, and whether configuration manages it. The library compares no scope and derives no right from one. */
+final case class AccountGrant(credential: AccountCredential, scopes: Vector[String], managed: Boolean)
+/** A token that configuration manages, as an installation is given it: the id and the owner the configuration names,
+  * the SHA-256 digest of its secret (`Secrets.digest`; the secret itself never reaches the store), its name as the
+  * configuration gives it and its scopes. */
+final case class ManagedToken(id: String, owner: String, digest: String, name: String, scopes: Vector[String]) {
+  override def toString: String = s"ManagedToken($id,$owner,<digest redacted>)"
+}
 final case class AccountIssued(token: AccountToken, secret: String) {
   override def toString: String = s"AccountIssued(${token.id},<redacted>)"
 }
