@@ -95,6 +95,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
 
   private final class World(backend: ImperativeBackend) {
     val clock = new MovableClock(start)
+    /** The test hasher, outside every transaction of the backend (owner decision Q266). */
+    private val derivations = new PasswordDerivations(FastPasswordHasher)
     private val declaredHash = FastPasswordHasher.hash(password.toCharArray)
     var settings: Option[ImperativeSettings] =
       Some(ImperativeSettings("contract", true, false, true, 100, Duration.ofHours(24), "Contract", Set("payroll"), primaryVault))
@@ -107,11 +109,15 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     var failActivation = false
     backend.transaction((_, rows) => new Accounts(rows, clock).reconcile(declared.users))
 
-    def scope[A](work: Scope => A): A = backend.transaction { (users, rows) =>
-      val shared = new Accounts(rows, clock)
-      lazy val core: ImperativeAccounts = new ImperativeAccounts(users, settings, declared, sessions, name => retained(name), FastPasswordHasher, clock)
-      lazy val sessions: AccountSessions = new SharedSessions(shared, rows, () => core.directory, this)
-      work(new Scope(core, shared, users, rows))
+    /** One operation: `work` in a transaction of the backend, and again in a new one for each password derivation it
+      * asks for, made between them; only the last commits. */
+    def scope[A](work: Scope => A): A = derivations.blocking { derived =>
+      backend.transaction { (users, rows) =>
+        val shared = new Accounts(rows, clock)
+        lazy val core: ImperativeAccounts = new ImperativeAccounts(users, settings, declared, sessions, name => retained(name), derived, clock)
+        lazy val sessions: AccountSessions = new SharedSessions(shared, rows, () => core.directory, this)
+        work(new Scope(core, shared, users, rows))
+      }
     }
     def apply[A](work: ImperativeAccounts => A): A = scope(inner => work(inner.core))
     def configure(change: ImperativeSettings => ImperativeSettings): Unit = settings = settings.map(change)

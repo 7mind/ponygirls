@@ -29,6 +29,15 @@ let
   # The shared test-only password hasher, which Manure's suites give their account plane on both stores (sbt test->test
   # dependency). The shared in-memory account stores are main sources and come with `shared`.
   manureSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/FastPasswordHasher.scala" ];
+  # The guard alone, which Blabber's suites run every case under (sbt test->test dependency): the guard and the probe of
+  # PBKDF2 it rests on.
+  accountGuardTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/UnitsOpen.scala"
+    "shared/service-auth/src/test/scala/ponygirls/auth/Pbkdf2Probe.scala" ];
+  # The account module's test sources, which Haystack's suites take whole (sbt test->test dependency): the guard of
+  # the password derivations (no derivation while a unit of work of the account storage is open), the account
+  # plane's contract, which they run on each of Haystack's stores, and the corpus of account rows that the suites of
+  # the migration carry (AccountTransferSupport).
+  serviceAuthTests = [ "shared/service-auth/src/test" ];
   # Web assets the JVM HTTP suites serve from MANURE_SOURCE_ROOT.
   manureServedAssets = [ "manure/web/dashboard/index.html" "manure/web/dashboard/favicon.svg" "manure/web/dashboard/current"
     "manure/web/unlock" "manure/web/viewer/index.html" "manure/web/viewer/styles.css" ];
@@ -50,8 +59,6 @@ let
     "shared/retrieval-core/src/test" "shared/retrieval-postgres/src/test" ];
   # The engine's suites need a ClickHouse server: they run in a check of their own, not in shared-jvm.
   clickhouseRuntimeTests = [ "shared/clickhouse-runtime/src/test" ];
-  # Haystack's suites of the migration take the corpus of account rows from the account library's test sources.
-  serviceAuthTests = [ "shared/service-auth/src/test" ];
   # The account storage on ClickHouse: its suites run in a check of their own, on a ClickHouse server.
   serviceAuthClickhouseTests = [ "shared/service-auth-clickhouse/src/test" ];
   # The retrieval index on ClickHouse: its suites run in a check of their own, on an owned ClickHouse server.
@@ -110,7 +117,7 @@ in {
     "manure/scripts/target-suite.py" "manure/scripts/run-owned-target.sh" "manure/scripts/acceptance-tools-x86_64-linux.json"
     "manure/pyproject.toml" "shared/account-web" "shared/ui-web" ]);
   # ConfigSuite reads the example configuration; the runner takes its database from the owned fixture only.
-  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ [ "blabber/generated/scala"
+  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ accountGuardTestFixtures ++ [ "blabber/generated/scala"
     "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json" "blabber/scripts/test-postgres.sh"
     "scripts/junit-gate.py" ]);
   # The native executable: the server's main sources, its generated contract code and the migrations it embeds.

@@ -10,7 +10,7 @@ import haystack.storage.clickhouse.ClickHouseStorage
 import java.net.URI
 import java.nio.file.{Files, Path}
 import java.util.UUID
-import ponygirls.auth.{AccountFailure, IndexingPolicy}
+import ponygirls.auth.{AccountFailure, DerivationsOutsideUnits, IndexingPolicy, UnitsOpen}
 import ponygirls.clickhouse.{Answer, ClickHouseClient, ClickHouseEngine, ClickHouseFailure, Columns, Endpoint, EngineConfig, Engines, HttpWire, KeyRange, Payload, Row, SnapshotQuery,
   ReadView, SnapshotTable, StagedColumn, StagedRow, StagedTable, StagedValue, Statement, StatementLimits}
 import ponygirls.retrieval.{AttributeKey, AttributeValue, ChunkProvenance, EmbeddingSpace, EpochSeconds, InputChunk, Principals, ProjectionAttribute, RetrievalMode,
@@ -51,8 +51,13 @@ object ProvisionedLane {
   * configuration. Every other ClickHouse suite runs as the server's administrator in databases it creates itself, so
   * none of them meets a missing privilege. The cases share the one database the key has and run in their order; nothing
   * here can create or remove a database. What the provider grants, and which statement fails without each privilege,
-  * is in `nix/clickhouse/README.md`. */
-final class ProvisionedClickHouseTest extends munit.FunSuite {
+  * is in `nix/clickhouse/README.md`.
+  *
+  * Every case runs under the guard of owner decision Q266 (`DerivationsOutsideUnits`), and the sign-ins of the storage's
+  * case state it themselves: each makes its one password derivation while no unit of work of the account storage is
+  * open. The account plane's contract is not run here: its cases each start from an empty store, and this lane has the
+  * one database of its key, which it can neither create nor empty. */
+final class ProvisionedClickHouseTest extends munit.FunSuite with DerivationsOutsideUnits {
   import TestSupport.*
   override val munitTimeout = 120.seconds
   private def run[A](program: IO[A]): A = program.unsafeRunSync()
@@ -129,7 +134,7 @@ final class ProvisionedClickHouseTest extends munit.FunSuite {
           _ <- storage.migrate(Activity)
           // A second start-up finds the layout and the binding it wrote.
           _ <- storage.migrate(Activity)
-          accounts = new AccountService(storage.accounts, () => auth, AuthFixtures.imperative)
+          accounts = new AccountService(UnitsOpen.counted(storage.accounts), () => auth, AuthFixtures.imperative)
           _ <- accounts.install(auth)
           _ <- storage.initializeProjection
           committed <- storage.items.commit(operation, Alice, Now)
@@ -137,8 +142,9 @@ final class ProvisionedClickHouseTest extends munit.FunSuite {
           current <- storage.items.current(operation.key)
           hits <- (found("searchable"), found("confidential")).tupled
           browsed <- storage.items.search(SearchInput("provisioned"))
-          signed <- AuthFixtures.signIn(accounts, "alice", AuthFixtures.AlicePassword, None).attempt
-          wrong <- AuthFixtures.signIn(accounts, "alice", "synthetic-wrong-password", None).attempt
+          // Each sign-in is two units of the engine with its one derivation between them, none open (owner decision Q266).
+          signed <- UnitsOpen.outsideIO("the declared user's sign-in", 1)(AuthFixtures.signIn(accounts, "alice", AuthFixtures.AlicePassword, None).attempt)
+          wrong <- UnitsOpen.outsideIO("a sign-in with a wrong password", 1)(AuthFixtures.signIn(accounts, "alice", "synthetic-wrong-password", None).attempt)
           // The index's own units, as the indexing worker makes them: the item's job is claimed, its vectors accepted
           // and its generation published; a source put directly is found by its words.
           claim <- storage.background.unit(_.claim(30, Later))

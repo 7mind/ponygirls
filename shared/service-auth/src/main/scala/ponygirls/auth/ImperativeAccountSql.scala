@@ -38,21 +38,23 @@ object ImperativeAccountSql {
     ImperativeStatements.update(c, "INSERT INTO ponygirls_imperative_schema(version) VALUES(?) ON CONFLICT DO NOTHING", SqlValue.Integer(SchemaVersion))
   }
 
-  /** The imperative core over this connection. `sessions` and `history` are the service's ports in the same transaction. */
+  /** The imperative core over this connection. `sessions` and `history` are the service's ports in the same transaction;
+    * `derived` holds the password derivations made before that transaction began (`Derived`): the core derives nothing
+    * on the connection. */
   def accounts(c: Connection, settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions,
-    history: IdentityHistory, hasher: PasswordHasher, clock: Clock): ImperativeAccounts =
-    new ImperativeAccounts(new PostgresImperativeUsers(c), settings, declared, sessions, history, hasher, clock)
+    history: IdentityHistory, derived: Derived, clock: Clock): ImperativeAccounts =
+    new ImperativeAccounts(new PostgresImperativeUsers(c), settings, declared, sessions, history, derived, clock)
 
   /** The declared users plus, while the master switch is on, the active imperative users; raises the collision
     * fault of design §4.1.3 with the switch on or off. One query, no lock.
     */
   def directory(c: Connection, settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser] =
-    accounts(c, settings, declared, DirectoryRead, DirectoryRead, DirectoryRead, Clock.systemUTC()).directory
+    accounts(c, settings, declared, DirectoryRead, DirectoryRead, Derived.none, Clock.systemUTC()).directory
 
   /** `ImperativeAccounts.administrator` on this connection: the account's effective admin flag, read in the caller's
     * transaction without locks. */
   def administrator(c: Connection, settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
-    accounts(c, settings, declared, DirectoryRead, DirectoryRead, DirectoryRead, Clock.systemUTC()).administrator(userId)
+    accounts(c, settings, declared, DirectoryRead, DirectoryRead, Derived.none, Clock.systemUTC()).administrator(userId)
 
   /** Startup and reload (design §4.8.5): under the directory lock, the imperative ids read after acquiring it are
     * checked against the declared ids and logins, then `reconcile` installs the declarative directory. A collision
@@ -65,7 +67,7 @@ object ImperativeAccountSql {
   }
 
   /** The ports a directory read never uses. */
-  private object DirectoryRead extends AccountSessions with IdentityHistory with PasswordHasher {
+  private object DirectoryRead extends AccountSessions with IdentityHistory {
     private def unused: Nothing = throw new IllegalStateException("a directory read used an imperative-account port")
     def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = unused
     def sessionOwner(secret: String): Option[String] = unused
@@ -76,8 +78,6 @@ object ImperativeAccountSql {
     def activated(user: AccountUser): Unit = unused
     def updated(user: AccountUser): Unit = unused
     def retained(username: String): Boolean = unused
-    def hash(chars: Array[Char]): String = unused
-    def verify(chars: Array[Char], encoded: String): Boolean = unused
   }
 }
 
