@@ -1284,7 +1284,7 @@ retention forgets an attempt in the pass that removed what it received. So `Uplo
 after a pass (three cases had asserted it right after the next writer), and PostgreSQL's removal by the next writer,
 which follows from where it keeps an attempt's rows, is held on PostgreSQL alone (`UploadBoundaryTest`, "the next
 writer after a head deletes what an ended attempt staged there and marks it cleaned, before any pass"). The
-in-memory archive still models that takeover; no case of the contract tells whether it does. (9) An attempt that an
+in-memory archive does not model that takeover: it removes at its sweep. (9) An attempt that an
 `open` started beside a purge has its case, on PostgreSQL alone (`UploadBoundaryTest`: the open held at its owner's
 upload lock while the purge commits): a part of it is `gone`; its commit is `content-mismatch`, recorded Failed,
 unless it holds the whole declared content, when it is `gone`. (10) The admission of an owner's target is stated as
