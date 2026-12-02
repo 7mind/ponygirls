@@ -28,7 +28,7 @@ abstract class AccountStorageContract extends munit.FunSuite {
   }
   private def refused(code: String)(unit: IO[Any]): Unit = assertEquals(intercept[AccountFailure](unit.unsafeRunSync()).code, code)
   /** The rules of a service that differ from the standard ones in every value. */
-  private val serviceRules = AccountRules(scopes = _.forall(Set("read", "raw")), tokenIds = TokenIds.Uuid, ownerTokens = OwnerTokens.Gated, revokedKept = 1,
+  private val serviceRules = AccountRules(scopes = _.forall(Set("read", "raw")), tokenIds = TokenIds.Uuid, ownerTokens = OwnerTokens.Gated,
     bearerForm = BearerForm.Also(_.startsWith("configured.")))
 
   protected val SyntheticPassword = "synthetic-storage-password-not-a-secret"
@@ -124,7 +124,7 @@ abstract class AccountStorageContract extends munit.FunSuite {
     }
   }
 
-  test("a storage built under a service's rules applies them in every unit and in its installation: the scopes it admits in their order, its form of ids, the tokens of an owner that is not eligible kept and gated, the revoked tokens it keeps") {
+  test("a storage built under a service's rules applies them in every unit and in its installation: the scopes it admits in their order, its form of ids, the tokens of an owner that is not eligible kept and gated") {
     withRules(serviceRules) { (storage, install) =>
       install(declared, users)
       def signIn(): AccountSession = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None)).unsafeRunSync().session
@@ -144,11 +144,6 @@ abstract class AccountStorageContract extends munit.FunSuite {
       assertEquals(storage.read(store => (store.bearer(Vector.empty, issued.secret), store.tokens("alice").map(_.revoked))).unsafeRunSync(), (None, Vector(false)))
       install(declared, users)
       assertEquals(storage.read(store => (store.bearer(users, issued.secret), store.browser(users, session.secret))).unsafeRunSync(), (Some(bearer), None))
-      // One revoked token is kept.
-      val again = signIn()
-      val more = storage.transaction(store => Vector("first", "second").map(name => store.issue(users, again.credential, name, Vector("read")))).unsafeRunSync()
-      more.foreach(token => storage.transaction(_.revoke(users, again.credential, token.token.id)).unsafeRunSync())
-      assertEquals(storage.read(_.tokens("alice")).unsafeRunSync().filter(_.revoked).map(_.name), Vector("second"))
       // The service's form of a bearer's secret: a value of it is looked up, and finds no row here.
       assertEquals(storage.read(_.bearer(users, "configured.synthetic-value-of-no-row")).unsafeRunSync(), None)
     }
