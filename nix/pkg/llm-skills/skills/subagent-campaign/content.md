@@ -1,9 +1,9 @@
 # Subagent campaign
 
 A campaign: one agent (the coordinator) directs many subagents over hours or
-days on one body of work that lands on one line. Marks say how far a rule
-rests: [one case], [one session], [one campaign]; unmarked rules recurred
-across sessions. Nothing here grants authority.
+days on one body of work that lands on one line. Marks such as [one case],
+[one session] or [one campaign] say how little a rule rests on; an unmarked
+rule is not thereby proven. Nothing here grants authority.
 
 ## 0. Already in force, not repeated here
 
@@ -39,9 +39,8 @@ A unit brief is a file at an absolute path; `test -s` it before spawning:
 - the contract it offers others, and facts measured elsewhere with their
   source ("use it; do not measure again");
 - "List every place where the contract or design leaves behaviour open, with
-  the options. Build the one you name as provisional; do not choose silently."
-  Your answer goes into the contract itself, in place, not into a side file of
-  rulings; [one session]
+  the options; do not choose silently." Your answer goes into the contract
+  itself, in place, not into a side file of rulings; [one session]
 - "Do not read or print process environments or credential files; if a step
   seems to need one, stop and ask"; [one case]
 - a commit per finished part;
@@ -62,16 +61,18 @@ In this harness:
   must run something is an ordinary writer agent, and you keep its rounds.
 - Each managed review is a fresh conversation. "The same reviewers check"
   needs an ordinary agent given a new task; a closed agent cannot resume.
-- A gate passes only when every reviewer approves, and "revise" goes straight
-  to the writer. To apply the bar yourself use `review` (advisory, no repair);
-  in a gate the bar must be in the rubric.
+- A gate passes only when every reviewer approves, and a "revise" with rounds
+  left starts the writer's repair without passing you. To apply the bar
+  yourself use `review` (advisory, no repair); in a gate the bar must be in
+  the rubric.
 - A gate check runs at most 600 s. Its output and the writer's final text
   reach the reviewer cut at 4,000 characters each: diffs and long outputs go
   as files named in the rubric; longer suites are yours to run (§7).
 - An approval that carries blockers ends the run as `gate_error`: put the
   verdict form first in the rubric; `manage_gate retry_review` re-reviews the
   frozen candidate.
-- Bypass is off by default; the round ceiling is 3 candidates.
+- A gate's rounds default to 3 candidates. Bypass and a higher ceiling are the
+  root policy's to allow.
 
 Checks, before spawning:
 
@@ -102,28 +103,25 @@ What reviewers get, as files:
 What a pass means:
 
 - The reviewer found no conflict with the specification among the rubric's
-  questions. Nobody checked the specification.
+  questions.
 - If you wrote the specification and the unit carries a safety property or
   edits a landed part, read its non-test code against it yourself; otherwise
   do not (§6). [one session]
 - A repair round's changes go into the specification file as a binding
   section. Pass: the production delta from the approved round (keep a copy)
   equals them.
-- An amendment of tests, comments or description only needs no further look;
-  say so. Product code: the same reviewer checks that diff.
 
 A second instance of a family already fixed once: stop instance fixes. Ask
 first whether what the findings attack can be removed, then whether the bad
-case can be made impossible by construction; a new mechanism is new review
-surface ("corrections subtract") and needs a stated reason for another full
-pass. New findings in lines the last correction changed, closed by tightening:
-finish. In what it added, or in input cases nobody had listed: take the exit.
+case can be made impossible by construction. New findings in lines the last
+correction changed, closed by tightening: finish. In what it added, or in
+input cases nobody had listed: take the exit.
 
-The last permitted round: ask per finding for the exact replacement text and
-its place, to be applied verbatim with no further round. The author applies it
-without rewording; you search the result for every replacement and mark the
-text "applied verbatim; not re-reviewed". Only for text whose wording is the
-fix; changed code needs the reviewer's check. [one unit, twice]
+An exit to agree beforehand, only for text whose wording is the fix: in the
+last check ask per finding for the exact replacement text and its place. The
+author applies it without rewording; you search the result for every
+replacement and mark the text "applied verbatim; not re-reviewed". Changed
+code needs the reviewer's check. [one unit, twice]
 
 Carrying out an exit:
 
@@ -182,8 +180,8 @@ Compute by script at every status report. [one campaign]
 
 - Time from the start to the first unit exposed to external review.
 - Finished units not yet exposed, and the age of the oldest.
-- Children running against capacity. Falling while units remain: the limit is
-  a rule or a human step, not workers.
+- Children running against capacity. Falling while units remain: workers are
+  not the limit.
 - Full passes failed of full passes run, per class. A class where none passes:
   question its rubric before the next pass.
 - Questions to the owner: count by kind, median and longest answer time.
@@ -194,9 +192,9 @@ Compute by script at every status report. [one campaign]
 
 [one campaign] About half of the coordinator's model time went to turns that
 only wrote briefs, descriptions, the log and the ledger; every request ran at
-the highest thinking level on a context of two thirds of the window, slowed as
-it grew and stalled near the compaction threshold; the rubric grew ninefold by
-appending.
+the highest thinking level; the median context was about two thirds of the
+window, requests slowed as it grew and stalled near the compaction threshold;
+the rubric grew ninefold by appending.
 
 - Clerical output is scripted or delegated: briefs from a template, status
   from the harness's records, descriptions and evidence tables by a child that
@@ -214,9 +212,9 @@ appending.
   place. At each wave remove rules that decided no finding.
 - A description is one page linking its evidence; an unsupported sentence is
   removed, not verified.
-- Watch children's `usage`: a writer near its window commits and is succeeded
-  from its report. Keep writers needed for a fix batch open; close the rest
-  (open identities are capped).
+- Watch `contextFill` in a child's status: a writer near its window commits
+  and is succeeded from its report. Keep writers needed for a fix batch open;
+  close the rest (open identities are capped).
 
 ## 7. Integration on one line
 

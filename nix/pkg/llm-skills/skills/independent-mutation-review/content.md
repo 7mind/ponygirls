@@ -19,7 +19,7 @@ defects of their own choice did not converge.
 
 ## 2. Fix the list before the run
 
-1. Write it from the specification, not from the tests or the code: one entry
+1. Write it from the specification, not from the tests: one entry
    per stated requirement, refusing sentences first ("refuse", "send nothing",
    "report not complete"). An entry: file, pattern, replacement, the narrowest
    test target.
@@ -63,7 +63,8 @@ Is there an input that only this check refuses?
 
 - No: the mutant is equivalent. Name the check that refuses the same inputs.
 - Yes, and no test uses such an input: a test is missing.
-- Yes, and a test for it exists and still passes. Three causes: (1) another
+- Yes, and a test for it exists and still passes. Three causes were seen, and
+  there are others: (1) another
   check produced the expected refusal, because the test's input is wrong in
   more than one way or two clauses share one message; (2) state cached between
   calls inside the test, so its edit is never read; (3) an injected fault was
@@ -88,5 +89,5 @@ sample of the stated requirements, not coverage.
 
 ## Boundaries
 
-- The recipe rests on one task with one build tool; the causes in §4 recurred
-  across sessions.
+- The recipe rests on one task with one build tool; the causes in §4 on two
+  cases in one session.
