@@ -41,7 +41,8 @@ The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence
   job's `accepted` rows. Nothing is copied, so a lease cannot end inside a publication.
 - **Scope before every limit, count and `pending`.** Scope (eligibility, archive, exact expiry, audience, filters,
   and in an account-controlled index the owners' preferences) is evaluated in the statement that ranks, over the
-  sources' rows at the unit's head.
+  sources' rows at the unit's head: those of the namespace, or those under the id prefixes a query gives ("A
+  query's id prefixes").
 - **Durable when the unit ends**, against a crash of the server process (the engine; power loss was not tested).
 
 ## What it owns
@@ -125,6 +126,43 @@ publications by ranges of keys with a limit, and the accepted rows by ranges of 
   only where a row of that kind lies between: never more statements than the purges one after another.
 - Only rows of the sources named are deleted. A range also returns the rows of sources that lie between them, and
   those are passed over. An id given twice is one source; no id is no statement.
+
+## A query's id prefixes
+
+A table of a unit's state costs a read of every version of its kind under its prefix, whatever the statement then
+filters (the engine), and without a hint the tables of a query are the namespace's: every source row for a query by
+words, every source row and every publication for a semantic or hybrid one. A query may say where its scope lies
+(`RetrievalQuery.under`, `IdPrefixes`: beginnings of source ids that hold every source it may see, as the rooms of a
+chat's member do where a source's id begins with its room). The port's sentences are in `RetrievalReads.search`; this
+is what the store does with them.
+
+- **What is read.** Each prefix gives a beginning of keys (`RetrievalStatements.under`): the namespace's beginning and
+  the characters of the prefix's base64url form that every longer id keeps. Where the prefix's UTF-8 bytes are a
+  multiple of three that is the whole form, and exactly the keys of the sources under the prefix begin so. Otherwise
+  the last character is left off, and the keys of the ids that differ from the prefix in the last two or four bits of
+  its last byte begin so too: more is read, never less. Beginnings that another one holds are left out, so no key
+  begins with two. The statement's tables are declared under the beginnings, 128 a table (the engine's bound for
+  one), several tables read as their union (`sources_0`, `sources_1`, ...): the sources' rows for a query by words,
+  the publications as well for a semantic or hybrid query. Scope is evaluated over those rows as before; the chunks
+  and the vectors are read through the stages that the rows in scope name, as before.
+- **It is a hint.** When the prefixes hold the query's scope, the page, the count and `pending` are those of the
+  query without them. When they do not, the sources whose keys begin with none of the beginnings are left out, and
+  the count and `pending` are of what was read. No source outside the scope is found under any prefixes.
+- **What fits a statement, and what happens otherwise.** A statement takes at most 512 terms on beginnings
+  (`RetrievalStatements.MaxPrefixTerms`) that travel in at most 131 072 bytes (`MaxPrefixBytes`, what the server
+  takes of one field of a request). So a query by words reads under as many prefixes as the port lets a query give
+  (512), and a semantic or hybrid query, which declares two kinds, under 256. A query whose prefixes do not fit
+  sends the statement of the query without them: it reads the namespace, which is always right and costs what the
+  namespace holds. Nothing is refused, and a hint never fails a query that would be answered without it.
+- **Statements and fields.** A query is one statement beside its unit's opening read, whatever the number of its
+  prefixes. Its request has the fields of the query without prefixes (today 51 for a query by one word in an index
+  without account control and 54 with it; 54 and 57 for a semantic query; 56 and 59 for a hybrid one of one word)
+  and, for each kind it reads under P prefixes in T tables, P + T - 2 more. The largest: 568 fields by words under
+  512 prefixes, 571 for a hybrid query under 256; in a unit that wrote rows of those kinds, where each table reads the
+  unit's rows beside it, 9 to 11 more, and 15 more for a text of the most words. That is at most about 600 of the
+  1 000 fields the server takes of a request, which the engine counts before it sends one.
+- **`visible` and `outstanding`.** `visible` reads the one source it is given by its key and takes no part in the
+  prefixes; `outstanding` takes no query.
 
 ## Search rules of this store
 
@@ -265,6 +303,61 @@ How much of a unit is `fsync`: the two heaviest contract cases with the owned se
 46.8 s and 29.8 s on disk, the same quiet host. So about a third of a unit that writes is the two syncs; the rest is
 its statements.
 
+### An index with a source for each message of a chat
+
+By `scripts/measure-scope.sh 100000 20 30` (`MeasureScope` in the test sources), 2026-12-02, the same server and
+host, through `index.units(engine)` with the engine's production bounds. The program waits while the host's
+1-minute load is 64 or more; the load was 22 to 64 when each block below began (94 for the member of 256 rooms),
+and a second run agrees with the first. One host at one time, not a benchmark.
+
+The corpus: 100 000 sources of one chunk of 20 words (a word of the 2 000 is in 1 % of them) in 1 024 rooms: four
+rooms of 10 000 sources, twenty of 1 000, a hundred of 200 and nine hundred of 22 or 23. A source's id is its room
+(eight bytes) and its number, its audience its room; an index without a profile and without account control, as a
+service without an embedding endpoint. Loading it took 36 and 43 minutes (21 to 26 ms a source: each new head is a
+synced staged `INSERT`). A member has three labels for each of its rooms, as Blabber gives them.
+
+A query by one word, 10 hits, in a unit that only reads; 30 queries with the prefixes of the asker's rooms and the
+same 30 without, in turn; median / 90th percentile, and the rows the server said it read for the unit's two
+statements:
+
+| The asker is a member of | Sources in its scope | Without id prefixes | With the prefixes of its rooms | Rows read: without / with |
+|---|---|---|---|---|
+| 3 rooms (of 1 000, 200 and 23 sources) | 1 223 | 161 / 171 ms | 76 / 90 ms | 161 105 / 85 481 |
+| 3 rooms, one of the largest | 11 200 | 261 / 386 ms | 196 / 215 ms | 186 134 / 130 848 |
+| 16 rooms | 711 | 173 / 227 ms | 92 / 168 ms | 197 446 / 134 672 |
+| 64 rooms | 3 644 | 211 / 259 ms | 144 / 188 ms | 200 610 / 154 721 |
+| 128 rooms | 7 911 | 262 / 292 ms | 215 / 245 ms | 204 205 / 167 483 |
+| 256 rooms | 25 000 | 781 / 860 ms | 779 / 851 ms | 220 589 / 204 205 |
+| 512 rooms (every second room of the namespace) | 50 000 | 2 008 / 2 141 ms | 2 115 / 2 269 ms | 256 958 / 281 534 |
+| the same, with 512 prefixes that hold every source of the namespace | 50 000 | | 2 172 / 2 410 ms | 281 534 |
+| the same, with one prefix that holds every source of the namespace | 50 000 | | 2 001 / 2 164 ms | 256 958 |
+
+- **What the prefixes buy.** They save the read of the source rows among which no room of the asker lies, in
+  granules of 8 192 rows: the namespace's 100 000 source rows are about twelve of them. A member of a few rooms is
+  answered in half the time; from about 256 rooms spread over the namespace on, nothing is saved, and every prefix
+  still costs a term on each row read. The worst case, 512 prefixes that hold everything, costs 5 to 10 % more than
+  no prefixes; one prefix that holds everything costs nothing. The rest of what a hinted query reads are the chunks
+  that hold its word, which the text index finds over the whole table. The gain grows with the namespace: what a
+  hinted query reads of the sources' rows does not.
+- **What they do not buy.** A query's cost grows with its scope, with or without prefixes: 0.26 s at 7 900 sources
+  in scope, 0.78 s at 25 000, 2.0 s at 50 000. That is the statement's own work over the rows in scope (the asker's
+  1 536 labels against each row's audience, arrays of every head in scope, the stages of 50 000 sources as a set),
+  not the read of the namespace. A search for members of hundreds of large rooms needs another statement, not a hint.
+- **The namespace's table costs less than was inferred.** The design of Blabber on the engine took a second for
+  each query at 100 000 sources from the 9 ms that a table of 1 030 keys cost here; the whole query of a member of
+  three rooms without prefixes is 0.16 s.
+
+`purgeAll` of 256 sources that are neighbours (the first 256 of a room of 1 000) against `purge` of each of 256
+such sources, each in one unit that writes, in turn on rooms of one size (eight turns; load 21 to 59 when a turn began):
+
+| | Statements of the unit | Time of the unit | Rows the server read |
+|---|---|---|---|
+| `purgeAll(ids)` | 7: the opening read, four ranges, the block, its read-back | 78 to 243 ms, median 92 ms | 0.11 to 0.22 million |
+| `purge` of each | 1 027: three keys and a range for each source | 8.6 to 13.3 s, median 9.6 s | 19 to 29 million |
+
+The unit of the purges one after another holds the writers' queue for ten seconds; a retention part of 256 messages
+through `purgeAll` holds it for a tenth of a second.
+
 ## Tests
 
 ```
@@ -272,7 +365,8 @@ shared/retrieval-clickhouse/scripts/test-clickhouse.sh            # in nix devel
 shared/retrieval-clickhouse/scripts/test-clickhouse.sh --docker   # the same against a container (development)
 shared/scripts/test.sh retrieval-clickhouse                       # the same runner as a part of the shared inner loop
 nix build .#checks.x86_64-linux.retrieval-clickhouse-jvm          # the check, a member of verify-haystack and verify-all
-shared/retrieval-clickhouse/scripts/measure.sh 768 1000 3 150 50  # the measurement above
+shared/retrieval-clickhouse/scripts/measure.sh 768 1000 3 150 50  # the first measurement above
+shared/retrieval-clickhouse/scripts/measure-scope.sh 100000 20 30 # the second: three quarters of an hour of loading
 ```
 
 The suites never start a server: the runner owns one (`nix/tests/with-owned-clickhouse.py`, the engine's fixture) and
@@ -311,6 +405,13 @@ they fail without its environment.
   block and its read-back; of five sources with four others between each two, five ranges of the sources' rows and
   five of the jobs (5, 4, 3, 2 and 1 rows), two of the publications and one of the accepted rows; `purge` of three
   sources is three keys and a range each; `purgeAll` of no id is the opening read alone.
+- **A query's id prefixes** (`ClickHouseScopeHintSuite`, three cases, beside the three of the contract's
+  `RetrievalContractTest`): the statement and the fields of queries under 2, 128, 129, 256, 257 and 512 prefixes in
+  each mode, read on the engine's wire, with the statement of the query without prefixes where they do not fit, and
+  the largest of them in a unit that wrote rows of the kinds it reads; prefixes of 999 bytes at the bound of what
+  travels (97 fit a query by words, 48 a query by vectors); which sources a query leaves out whose prefixes do not
+  hold its scope, for prefixes of four, five and six bytes. `RetrievalStatementsTest` holds, without a server, that
+  the key of every source under a prefix begins with the prefix's beginning of keys, whatever its bytes.
 - **The search rules** (`ClickHouseSearchSuite`): `words-v1` and the ranking of a corpus held against the in-memory
   index query by query (hits, totals, `pending`, scores); texts of 63 to 409 words, by words and in a hybrid query,
   held against it the same way; account control over preference rows of both shapes. `RetrievalStatementsTest` reads
@@ -344,6 +445,9 @@ leases on every store).
   (P16).
 - A profile registry (PostgreSQL's `pony_retrieval_profiles`): a publication records the ids of its profile and
   space, and an index reads only publications of its own profile.
+- A query whose cost does not grow with the sources in its scope: 2 s at 50 000 of them ("An index with a source
+  for each message of a chat"). A query's id prefixes narrow what is read of the sources' rows and of the
+  publications, not what the statement does with the rows in scope.
 - One vector scan for a hybrid query (it reads the candidates' vectors a second time), and a claim that does not read
   every job of the namespace.
 - One staged `INSERT` for the new heads of a unit. The engine stages under a stage of one source, so each new head
