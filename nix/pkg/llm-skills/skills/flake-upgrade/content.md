@@ -195,8 +195,9 @@ every entry either way.
 that differs from what the flake has now:
 
 - Table A — a newer version exists (bump `yes`, or `no (pinned
-  intentionally)`), or an external alternative covers the needs (retire
-  `yes`).
+  intentionally)`), an external alternative covers the needs (retire
+  `yes`), or one that covers them in part (`partial`) has reached the
+  vendored version or a newer one.
 - Table B — something moved for the patch: upstream or nixpkgs fixed all or
   part of what it does, a reason given for it no longer holds, or it no
   longer applies or needs a rebase, on the current version or on the one a
@@ -207,13 +208,15 @@ that differs from what the flake has now:
   renamed upstream, or a comment in the flake that the audit found outdated.
 
 Every other row is unchanged and stays out: already latest or at tip; in-tree
-code with no upstream channel; a current package whose alternative is `no` or
-`partial`; a patch that applies while upstream has fixed none of it; an input
-constrained by `follows`. A check that established nothing is not a finding:
-print a `maybe` only when a concrete sign backs it (a merged upstream change,
-a hunk that no longer applies, a base version that moved since the patch was
-written), not because removal was never tried. When a finding exists but you
-doubt that it counts, print the row.
+code with no upstream channel; a current package whose alternative is `no`,
+or `partial` and behind the vendored version; a package defined as an
+override of a nixpkgs package (its version is nixpkgs' own); a patch that
+applies while upstream has fixed none of it; an input constrained by
+`follows`. A check that established nothing is not a finding: print a `maybe`
+only when a concrete sign backs it (a merged upstream change, a hunk that no
+longer applies, a base version that moved since the patch was written), not
+because removal was never tried. When a finding exists but you doubt that it
+counts, print the row.
 
 Below each table, account for the rows left out in one line. Name the entries
 that have an upstream and were found current (already latest, at tip), so
