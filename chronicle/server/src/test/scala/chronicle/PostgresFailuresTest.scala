@@ -70,6 +70,16 @@ final class PostgresFailuresTest extends munit.FunSuite {
     assertEquals(failures.map(PostgresFailures.classify).toSet,StorageFailureClass.values.toSet--StorageFailureClass.beyondPostgres,"every class has a failure of the runtime, but the two that only a second store raises")
     assertEquals(StorageFailureClass.beyondPostgres,Set(ConflictWithWriter,UnitTooLarge))
   }
+  test("no line of the worker names a storage code for a failure of the runtime: the lines of every failure PostgreSQL raises are logged as they were, and only a second store's failures have the field") {
+    failures.foreach(error => assertEquals(Worker.storageCode(PostgresFailures.failure(error)),None,named(error)))
+    // What only a second store raises has one: the stores' common type, and the two classes PostgreSQL never raises as an adapter classifies them.
+    ponygirls.storage.StorageFailureClass.values.foreach(common => assertEquals(Worker.storageCode(ponygirls.storage.StorageFailure(common,None)),Some(common.code)))
+    StorageFailureClass.values.foreach { failureClass =>
+      val classified=StorageFailure(failureClass,None,new IllegalStateException("synthetic"))
+      assertEquals(Worker.storageCode(classified),Option.when(StorageFailureClass.beyondPostgres(failureClass))(failureClass.common.get.code),failureClass.toString)
+    }
+    assertEquals((Worker.storageCode(new IllegalStateException("synthetic")),Worker.storageCode(DomainError("model-timeout","synthetic"))),(None,None))
+  }
   test("a job's attempt is not charged for exactly the failures that were transient before the vocabulary") {
     assertEquals(Worker.transientClasses,Set(Unavailable,Overloaded,DeadlineExceeded,LeftoverStaging))
     failures.foreach(error => assertEquals(Worker.transientClasses(PostgresFailures.classify(error)),wasTransient(error),named(error)))

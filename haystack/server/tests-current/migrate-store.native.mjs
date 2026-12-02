@@ -141,8 +141,8 @@ test('migrate-store carries a store a server on PostgreSQL filled into an empty 
       // The revision that ClickHouse was given since the migration is not here: the next one is still the third.
       assert.equal((await call('postgresql','/api/v1/put',put('native:a','third on PostgreSQL',2),tokens.alice)).status,200);
     });
-    // A new migration needs an empty target, and the store that was left is not one.
+    // A new migration needs an empty target, and the store that was left is told as what it is.
     assert.deepEqual(await run('migrate-store',onPostgres),{code:1,stdout:'',
-      stderr:['haystack failure stage=target code=target-not-empty error=StoreMigrationRefused message="the target holds rows that no migration of this source wrote: empty the target store and run again"']});
+      stderr:['haystack failure stage=target code=target-retired error=StoreMigrationRefused message="the target was left for the store it was migrated from and takes no migration: if that store is still retired, finish going back with revert-store; empty the target store before a new migration"']});
   }finally{await rm(dir,{recursive:true,force:true});}
 });

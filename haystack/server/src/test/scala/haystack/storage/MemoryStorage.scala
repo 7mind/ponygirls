@@ -93,6 +93,10 @@ final class MemoryStorage(state: MemoryState, policy: ProjectionPolicy, profile:
       def accounts(after: Option[String]): IO[ExportPiece[AccountRecord]] = IO { val piece = accountRows.records(after, bounds.records); ExportPiece(piece.records, piece.next) }
     }
   }.flatMap(work)
+  def standing: IO[StoreStanding] = IO(state.synchronized {
+    if (state.bound.isEmpty) throw TransferRefused(TransferRefusal.SourceNotCurrent)
+    StoreStanding(state.origin, state.retirement)
+  })
   /** A state that was laid out and is not retired otherwise takes the retirement; the same one again changes nothing. */
   def retire(retirement: Retirement): IO[Unit] = IO(state.synchronized {
     require(retirement.valid, "invalid retirement")

@@ -50,6 +50,8 @@ private[auth] final class MemoryAccounts(clock: Clock) extends AccountRepository
   def sessions: Vector[StoredSession] = sessionRows.values.toVector
   def ownerSessions(owner: String): Vector[StoredSession] = { text(owner); sessionRows.values.filter(_.owner == owner).toVector }
   def session(digest: String): Option[StoredSession] = { text(digest); sessionRows.get(digest) }
+  /** Nothing to take: the owner of these rows runs one unit at a time. */
+  def pinSession(digest: String): Option[StoredSession] = session(digest)
   def insertSession(row: StoredSession): Unit = {
     RowChecks.session(row)
     if (sessionRows.contains(row.digest) || sessionRows.values.exists(_.id == row.id)) refuse("a session with this digest or id is stored")
@@ -58,6 +60,8 @@ private[auth] final class MemoryAccounts(clock: Clock) extends AccountRepository
   def deleteSession(digest: String): Unit = { text(digest); sessionRows = sessionRows.removed(digest) }
   def allTokens: Vector[StoredToken] = tokenRows.values.toVector
   def tokenByDigest(digest: String): Option[StoredToken] = { text(digest); tokenRows.values.find(_.digest == digest) }
+  /** Nothing to take: the owner of these rows runs one unit at a time. */
+  def pinToken(digest: String): Option[StoredToken] = tokenByDigest(digest)
   def token(id: String): Option[StoredToken] = { text(id); tokenRows.get(id) }
   def tokens(owner: String): Vector[StoredToken] = {
     text(owner)
@@ -71,4 +75,15 @@ private[auth] final class MemoryAccounts(clock: Clock) extends AccountRepository
   /** A token that is not stored stays absent, as the table's `UPDATE` changes no row. */
   def revokeToken(id: String): Unit = { text(id); tokenRows.get(id).foreach(row => tokenRows = tokenRows.updated(id, row.copy(revoked = true))) }
   def deleteToken(id: String): Unit = { text(id); tokenRows = tokenRows.removed(id) }
+  /** A token that is not stored stays absent, as the table's `UPDATE` changes no row; the owner, the creation time
+    * and whether configuration manages the row stay as stored, as the statement names none of them. */
+  def updateToken(id: String, digest: String, name: String, scopes: Vector[String]): Unit = {
+    text(id)
+    tokenRows.get(id).foreach { row =>
+      val next = row.copy(digest = digest, name = name, scopes = scopes, revoked = false)
+      RowChecks.token(next)
+      if (tokenRows.values.exists(other => other.id != id && other.digest == digest)) refuse("a token with this digest is stored")
+      tokenRows = tokenRows.updated(id, next)
+    }
+  }
 }

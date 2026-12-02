@@ -143,6 +143,7 @@ object TransferSupport {
     def background: ponygirls.retrieval.RetrievalStore = inner.background
     def initializeProjection: IO[Unit] = inner.initializeProjection
     def exporting[A](bounds: PieceBounds)(work: ExportView => IO[A]): IO[A] = inner.exporting(bounds)(work)
+    def standing: IO[StoreStanding] = inner.exporting(PieceBounds.production)(view => IO.pure(StoreStanding(view.origin, None)))
     def retire(retirement: Retirement): IO[Unit] = IO.unit
     def restore(retirement: Retirement): IO[Unit] = IO.unit
   }
