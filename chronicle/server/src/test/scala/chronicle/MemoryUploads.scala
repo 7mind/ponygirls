@@ -26,10 +26,12 @@ enum UploadPoint {
   * operation is one unit; a refused one changes nothing because each decides before it writes, but for the two
   * recorded refusals (an ended lease, a failed commit), which are written and then refused.
   *
-  * An attempt holds what its parts brought (`received`) until its commit makes it the revision's, or until the store
-  * removes it: the sweep, or a later writer that needs the place after the same head (PostgreSQL: the rows past the
-  * committed counts of an epoch, owned through `ch_epochs.tail_upload`). `owns` is that ownership and `cleaned` the mark
-  * that nothing of the attempt is left to remove, as PostgreSQL's column is. */
+  * An attempt holds what its parts brought (`received`) until its commit makes it the revision's, or until the sweep
+  * removes it. `owns` says that it still holds it and `cleaned` that nothing of the attempt is left to remove, as
+  * PostgreSQL's column does. PostgreSQL keeps those rows past the committed counts of an epoch
+  * (`ch_epochs.tail_upload`), where the next writer of the source writes, so there that writer removes them first;
+  * nothing a port answers tells when they went (UploadStore, ''What is kept''), and this archive leaves them to its
+  * sweep. */
 final class MemoryUploads(archive: MemoryUploads.Archive) {
   import MemoryUploads.*
   /** One accepted part: its stored messages and its raw lines. */
@@ -96,12 +98,6 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
     if(a.phase==UploadPhase.Open && ended(a)) expire(a)
     a
   }
-  /** What the ended owner of an epoch's place after its committed content received goes, once, and the owner is
-    * cleaned (PostgresUploads.releaseTail). */
-  private def release(epoch: UUID): Unit = attempts.valuesIterator.filter(a => a.owns && a.epoch==epoch).toList.foreach { a =>
-    if(a.phase==UploadPhase.Open) throw Uploads.sourceBusy
-    a.received=Vector.empty; a.owns=false; a.cleaned=true
-  }
 
   def open(config: Config,policy: UploadPolicy,owner: String,open: UploadOpen): UploadState = {
     Uploads.declared(open,config)
@@ -137,7 +133,6 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
             archive.at(UploadPoint.Open)
             // Nothing refuses the open from here on.
             standing.foreach(expire)
-            base.foreach((epoch,_) => release(epoch))
             val number=of(owner,key).filter(_.requestId==open.requestId).map(_.number).maxOption.getOrElse(0)+1
             val record=new Record(UUID.randomUUID(),owner,key,open.requestId,number,session,open,digest,base.fold(UUID.randomUUID())(_._1),
               base.map((_,head) => Base(head.messages,head.files.head.content,head.files.head.content.getBytes(UTF_8).length.toLong,UploadValidation.recordLines(head.files.head.content).size)),archive.now)
@@ -211,14 +206,9 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
   /** `ingest` on a source, before it decides anything else (PostgresUploads.admitIngest): refused while an attempt of
     * the source is live. */
   def refuseIngest(owner: String,key: String): Unit = if(of(owner,key).exists(live)) throw Uploads.ingestBusy
-  /** An `ingest` that stores a revision over the head stored in `epoch` (None: no head, or one not stored as lines):
-    * an attempt of the source whose lease has ended is recorded Expired, and what an ended attempt received after
-    * that head goes before the revision is written (the rest of PostgresUploads.admitIngest, which PostgreSQL keeps
-    * only when the ingest's transaction commits). */
-  def ingesting(owner: String,key: String,epoch: Option[UUID]): Unit = {
-    of(owner,key).filter(a => a.phase==UploadPhase.Open).toList.foreach(expire)
-    if(of(owner,key).exists(!_.cleaned)) epoch.foreach(release)
-  }
+  /** An `ingest` that stores a revision of the source: an attempt of the source whose lease has ended is recorded
+    * Expired (PostgresUploads.admitIngest records it in the ingest's transaction, so only when that commits). */
+  def ingesting(owner: String,key: String): Unit = of(owner,key).filter(a => a.phase==UploadPhase.Open).toList.foreach(expire)
   /** What a purge of the source calls first, in its unit (Auth, Operation.Purge): the source's Open attempt, whatever
     * its lease, ends Aborted with the failure Uploads.purged. */
   def purged(owner: String,key: String): Unit = of(owner,key).filter(_.phase==UploadPhase.Open).toList.foreach { a =>
