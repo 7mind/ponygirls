@@ -275,7 +275,11 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     indexing epoch: nothing of a revision), then charges the session's view. A revision's row holds the envelope,
     megabytes at the most ("Bounds"), which no page charges: `messages`, `pageChunks` and `locateMessage` read of
     the view's revision its extent alone (its epoch, how many of the epoch's segments it holds, its count of
-    messages), by one statement over the typed columns of its row that answers nothing of the body. The row is
+    messages), by one statement over the typed columns of its row that answers nothing of the body. (What is saved
+    is the answer and its parsing: the engine writes a declared table as the newest version of every column of a
+    key together, the body among them, so the server still reads the row for such a statement, 3 150 081 bytes
+    for an answer of 77 on a revision whose envelope is 3 MiB, as it does for a description's cost. A declared
+    table without the body would be the engine's to offer.) The row is
     fetched for a description alone (`session`, `readSession`), by its key, once the reader may read the source
     and, in an admitted read, once the description is charged. An admitted read charges
     before it fetches, by the costs stored at the ingest: a message page takes the costs and sizes of its
