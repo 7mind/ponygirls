@@ -33,10 +33,13 @@ private[clickhouse] object TestPreferences {
   * do. */
 private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engine: ClickHouseEngine) extends Backend {
   private var created = Set.empty[StagedTable]
+  private var opened = Set.empty[String]
+  /** The namespaces that indexes were opened over since the last call. */
+  def namespaces(): Set[String] = synchronized { val seen = opened; opened = Set.empty; seen }
   /** The adapter itself, with its tables in the database. */
   def adapter(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, policy: Option[IndexingPolicy]): ClickHouseRetrieval = {
     val index = new ClickHouseRetrieval(namespace, profile, candidatesPerLeg, policy.map(TestPreferences.rows))
-    val missing = synchronized(index.tables.filterNot(created))
+    val missing = synchronized { opened += namespace; index.tables.filterNot(created) }
     if (missing.nonEmpty) {
       engine.createTables(missing).unsafeRunSync()
       synchronized { created = created ++ missing }
@@ -46,12 +49,35 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   def index(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, policy: Option[IndexingPolicy]): RetrievalStore =
     adapter(namespace, profile, candidatesPerLeg, policy).units(engine)
   def choose(policy: IndexingPolicy, owner: String, choice: IndexingChoice): Unit = engine.write(TestPreferences.choose(_, policy, owner, choice)).unsafeRunSync()
-  /** A commit that sets the lease of every running job of the namespace into the past of the server's clock. */
+  /** A commit that sets the lease of every running job of the namespace into the past of the server's clock: the
+    * job's row and its row of the queue, as every writer of a job's row writes them. */
   def endLeases(namespace: String): Unit = engine.write { view =>
+    val writes = new RetrievalWrites(new ClickHouseRetrieval(namespace, None, 1, None), view)
     ClickHouseBackend.rows(view, Names.Job, namespace).map(row => row.key -> JobRow.of(row)).foreach { (key, job) =>
-      if (job.state == JobState.Running) view.put(job.copy(lease = Some(view.stamp - ClickHouseBackend.PastMillis)).row(key))
+      if (job.state == JobState.Running) writes.settle(key, job.copy(lease = Some(view.stamp - ClickHouseBackend.PastMillis)), view.get(Names.Source, key).map(SourceRow.of))
     }
   }.unsafeRunSync()
+
+  /** The queue of the namespace is what its jobs imply, at one state of the store: the row of every unfinished job
+    * says where its row of the queue is ([[JobRow.QueueField]]), a job has such a row exactly while it can be claimed
+    * ([[DueRow.of]]: it is unfinished, the job of its source's head, and the source eligible for the job's profile),
+    * under the key its own row names and with the values its own row and its source's row give; and the queue holds
+    * no other row. Returns the queue's rows in the order of their sources' ids. */
+  def queue(namespace: String): Vector[QueueRow] = read { view =>
+    val prefix = Names.base64(namespace) + "/"
+    val sources = ClickHouseBackend.all(view, Names.Source, prefix).map(row => row.key -> SourceRow.of(row)).toMap
+    val implied = ClickHouseBackend.all(view, Names.Job, prefix).flatMap { row =>
+      val job = JobRow.of(row)
+      munit.Assertions.assert(JobRow.settled(row) || !job.unfinished, s"the unfinished job under ${row.key} does not say where its row of the queue is")
+      val wanted = sources.get(row.key).flatMap(DueRow.of(job, _))
+      munit.Assertions.assertEquals(job.queue.nonEmpty, wanted.nonEmpty, s"the job under ${row.key} names a row of the queue exactly while it can be claimed")
+      wanted.map(due => due.row(prefix + job.profile + "/" + Queue.digits(job.queue.get) + "/" + row.key.substring(prefix.length)) ->
+        QueueRow(Names.text(row.key.substring(prefix.length)), job.profile, job.queue.get, due))
+    }
+    munit.Assertions.assertEquals(ClickHouseBackend.all(view, Names.Due, prefix), implied.map(_._1).sortBy(_.key), s"the queue of $namespace is what its jobs imply")
+    // The jobs were read in the order of their keys, which is that of their sources' ids.
+    implied.map(_._2)
+  }
 
   def read[A](work: ReadView => A): A = engine.read(work).unsafeRunSync()
   /** The sources of the namespace by their ids, in the order of their keys. */
@@ -65,9 +91,13 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   /** The live rows of the index's kinds that belong to the source: none after a purge. */
   def rowsOf(namespace: String, id: String): Vector[Row] = read { view =>
     val key = Names.base64(namespace) + "/" + Names.base64(id)
-    List(Names.Source, Names.Job, Names.Publication).flatMap(view.get(_, key)).toVector ++ view.range(KeyRange(Names.Accepted, key + "/", None, ClickHouseBackend.Page, reverse = false))
+    List(Names.Source, Names.Job, Names.Publication).flatMap(view.get(_, key)).toVector ++ view.range(KeyRange(Names.Accepted, key + "/", None, ClickHouseBackend.Page, reverse = false)) ++
+      ClickHouseBackend.all(view, Names.Due, Names.base64(namespace) + "/").filter(_.key.endsWith("/" + Names.base64(id)))
   }
 }
+/** A row of the queue as a case reads it: the source's id, the profile whose queue the row is in, the head the row
+  * was put under, and the row. */
+private[clickhouse] final case class QueueRow(source: String, profile: String, at: Long, due: DueRow)
 private[clickhouse] object ClickHouseBackend {
   private val Page = 10000
   private val PastMillis = 1000L
@@ -75,6 +105,19 @@ private[clickhouse] object ClickHouseBackend {
     val page = view.range(KeyRange(kind, Names.base64(namespace) + "/", None, Page, reverse = false))
     assert(page.size < Page, "a case holds fewer rows than one read returns")
     page
+  }
+  /** Every row of `kind` under `prefix`, in the order of the keys, read in pages. */
+  def all(view: ReadView, kind: String, prefix: String): Vector[Row] = {
+    val found = Vector.newBuilder[Row]
+    var beyond = Option.empty[String]
+    var more = true
+    while (more) {
+      val page = view.range(KeyRange(kind, prefix, beyond, Page, reverse = false))
+      found ++= page
+      beyond = page.lastOption.map(_.key)
+      more = page.size == Page
+    }
+    found.result()
   }
 }
 
@@ -93,6 +136,13 @@ private[clickhouse] trait OnClickHouse extends BackendSuite {
     }._1
   }
   protected def backend(): Backend = clickhouse
+  /** After every case, of every namespace it opened an index over: the queue is what the jobs imply
+    * ([[ClickHouseBackend.queue]]). A case fails here when a call left a job without its row of the queue, or a row
+    * of the queue without its job. */
+  override def afterEach(context: AfterEach): Unit = {
+    try synchronized(opened).foreach((backend, _) => backend.namespaces().foreach(backend.queue))
+    finally super.afterEach(context)
+  }
   override def afterAll(): Unit = {
     synchronized(opened).foreach { (backend, release) =>
       try release.unsafeRunSync() finally backend.db.close()

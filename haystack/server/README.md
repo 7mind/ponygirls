@@ -426,7 +426,7 @@ need no staged table, and of the typed columns only `n1` of the weight rows.
 
 | Kind | Key | Body | PostgreSQL |
 |---|---|---|---|
-| `haystack.store` | `layout` | the layout's number, `2`; `2/importing` from the first unit of an import to its last | `schema_migrations` |
+| `haystack.store` | `layout` | the layout's number, `3`; `3/importing` from the first unit of an import to its last | `schema_migrations` |
 | `haystack.store` | `activity-project` | the activity project | `store_metadata` |
 | `haystack.store` | `import` | JSON: the import that fills the store or filled it (whether it ended, where its records come from, the last piece taken and where to go on, the item it is in the middle of, the greatest key of an item it began). Only a store that `migrate-store` filled has it | none |
 | `haystack.item` | the qualified id | a line of JSON (revision, created and modified at and by), a line feed, the document's canonical text | `items` |
@@ -443,7 +443,15 @@ items that finds an item without its weight, or a weight without its item, answe
 no item. PostgreSQL's derived rows (`item_links`, `item_search`, `item_tag_values`) have no counterpart: the search
 reads the documents.
 
-**The layout's number is 2.** Layout 1 was these kinds without the weight rows. The storage wrote it before a page
+**The layout's number is 3**, and it is of the store: of these kinds and of the kinds of the index the storage
+composes. Layout 2 was the store whose index kept no queue of the jobs that can be claimed
+(`shared/retrieval-clickhouse/README.md`, "The queue of the jobs that can be claimed"; the index's own layout 1).
+`migrate`, which every start makes first, takes a store of layout 2 to layout 3: its one unit raises the number
+and gives the index's unfinished jobs their rows of the queue, the first thousand in that unit and the rest in
+units of a thousand; the index records its own number (`retrieval.layout`) in the last of them, and a start that
+was interrupted goes on from there. A binary of layout 2 refuses a store of layout 3 (`unknown database
+migration`): it would write jobs that no claim finds. A store of layout 3 costs a start one read more, of the
+index's row. Layout 1 was these kinds without the weight rows. The storage wrote it before a page
 became two ranges of keys, when no server could select the storage (`Main` constructed PostgreSQL only), so the
 only stores of it are those of test and measurement runs. Raising the number was chosen over declaring that layout 1 includes the weights: with the number
 kept, a store of the earlier code passes `migrate` and then answers every read of many items `unavailable`; with
@@ -451,10 +459,10 @@ it raised, `migrate` refuses such a store as it refuses any layout this binary d
 `unknown database migration`), before anything is served, and nothing has to be carried on to pay for that. There
 is no step from layout 1 to 2: such a store is made anew.
 
-**An import adds no kind and no number.** A store that `migrate-store` is filling has `2/importing` in its layout's
+**An import adds no kind and no number.** A store that `migrate-store` is filling has `3/importing` in its layout's
 row, which no binary reads as a layout it knows: this one says that a migration is unfinished, one that does not
 know imports refuses the store as it refuses layout 1 (`unknown database migration`). The import's last unit writes
-`2`. So a store written by the code before this (layout 2, no row `import`) is read as before, as a complete store:
+`3`. So a store written without an import (no row `import`) is read as before, as a complete store:
 the contract cases run on such stores, and an import refuses one as a store that holds something
 (`StoreImportContract`).
 
