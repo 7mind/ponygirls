@@ -46,7 +46,9 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
       case Operation.PreviewRetryFailed() => IO.blocking(Result.RetryFailedPreview(auth.previewRetryFailed(i)))
       case Operation.PreviewOwnerReindex() => IO.blocking(Result.OwnerReindexPreview(auth.previewOwnerReindex(i)))
       case Operation.GetReindexStatus(id) => IO.blocking(Result.ReindexStatus(auth.reindexStatus(i,id)))
-      case _ => IO.blocking(auth.mutate(i,e))
+      // An owner's mutation is one unit of work under its request id: a unit that the store refused because another
+      // writer committed first left nothing, and is made again inside the operation (StoreUnits).
+      case _ => StoreUnits.unrefused(StoreUnits.Repeats.production)(IO.blocking(auth.mutate(i,e)))
     }
   }
   def contextReadAccess(expected: Identity,fresh: IO[Identity]): IO[ReadAccess] =

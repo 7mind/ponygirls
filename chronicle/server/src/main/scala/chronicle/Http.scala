@@ -231,23 +231,23 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     case r @ POST -> Root / "api" / "logout" => handle { IO.blocking { noUrlSecrets(r); origin(r,true); Check(header(r,"Authorization").isEmpty,"forbidden","browser cookie transport only"); val i = auth.browser(cookie(r)); auth.logout(i); json(Status.Ok,io.circe.Json.obj()).addCookie(sessionCookie("",0)) } }
     case r @ POST -> Root / "api" / "ingest" => handle {
       // A snapshot can be hundreds of megabytes: even its text decoding stays off the compute pool.
-      IO.blocking { noUrlSecrets(r); origin(r,false); val i = bearer(r); i.requireScope(Scope.Ingest); i }.flatMap(i => snapshots.ingest(r.contentLength)(boundedBytes(r,config.maxBodyBytes).flatMap(bytes => IO.blocking(archive.ingest(i.user.id,Wire.decode(IngestRequest.codecJson,Wire.parse(new String(bytes,java.nio.charset.StandardCharsets.UTF_8)))))))).map(receipt => json(Status.Ok,Wire.encode(IngestReceipt.codecJson,receipt)))
+      IO.blocking { noUrlSecrets(r); origin(r,false); val i = bearer(r); i.requireScope(Scope.Ingest); i }.flatMap(i => snapshots.ingest(r.contentLength)(boundedBytes(r,config.maxBodyBytes).flatMap(bytes => IO.blocking(Wire.decode(IngestRequest.codecJson,Wire.parse(new String(bytes,java.nio.charset.StandardCharsets.UTF_8)))).flatMap(request => written(archive.ingest(i.user.id,request)))))).map(receipt => json(Status.Ok,Wire.encode(IngestReceipt.codecJson,receipt)))
     }
     case r @ GET -> Root / "api" / "ingest" / "uploads" => handle {
       // The capability probe: a server without the upload API answers this path 404 without a Failure body.
       ingestBearer(r).flatMap(_ => boundedBytes(r,0)).map(_ => json(Status.Ok,Wire.encode(UploadLimits.codecJson,uploads.limits)))
     }
     case r @ POST -> Root / "api" / "ingest" / "uploads" => handle {
-      ingestBearer(r).flatMap(i => boundedBody(r,math.min(config.maxBodyBytes,UploadPolicy.maxOpenBytes)).flatMap(raw => IO.blocking(uploads.open(i.user.id,Wire.decode(UploadOpen.codecJson,Wire.parse(raw))))))
+      ingestBearer(r).flatMap(i => boundedBody(r,math.min(config.maxBodyBytes,UploadPolicy.maxOpenBytes)).flatMap(raw => IO.blocking(Wire.decode(UploadOpen.codecJson,Wire.parse(raw))).flatMap(open => written(uploads.open(i.user.id,open)))))
         .map(state => json(Status.Ok,Wire.encode(UploadState.codecJson,state)))
     }
     case r @ GET -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) => handle {
-      ingestBearer(r).flatMap(i => boundedBytes(r,0).flatMap(_ => IO.blocking(uploads.status(i.user.id,id)))).map(state => json(Status.Ok,Wire.encode(UploadState.codecJson,state)))
+      ingestBearer(r).flatMap(i => boundedBytes(r,0).flatMap(_ => written(uploads.status(i.user.id,id)))).map(state => json(Status.Ok,Wire.encode(UploadState.codecJson,state)))
     }
     case r @ POST -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) / "parts" => handle {
       ingestBearer(r).flatMap { i =>
         def accept(maximum: Int): IO[UploadState] = boundedBytes(r,maximum).flatMap { bytes =>
-          IO.blocking(uploads.appendPart(i.user.id,id,Wire.decode(UploadPart.codecJson,Wire.parse(new String(bytes,java.nio.charset.StandardCharsets.UTF_8))),bytes.length.toLong))
+          IO.blocking(Wire.decode(UploadPart.codecJson,Wire.parse(new String(bytes,java.nio.charset.StandardCharsets.UTF_8)))).flatMap(part => written(uploads.appendPart(i.user.id,id,part,bytes.length.toLong)))
         }
         r.contentLength.filter(_>UploadPolicy.maxPartBytes) match {
           // A large part (one record) announces its length and is admitted like a large ingest before its body is read.
@@ -259,10 +259,10 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       }.map(state => json(Status.Ok,Wire.encode(UploadState.codecJson,state)))
     }
     case r @ POST -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) / "commit" => handle {
-      ingestBearer(r).flatMap(i => boundedBytes(r,0).flatMap(_ => IO.blocking(uploads.commit(i.user.id,id)))).map(receipt => json(Status.Ok,Wire.encode(IngestReceipt.codecJson,receipt)))
+      ingestBearer(r).flatMap(i => boundedBytes(r,0).flatMap(_ => written(uploads.commit(i.user.id,id)))).map(receipt => json(Status.Ok,Wire.encode(IngestReceipt.codecJson,receipt)))
     }
     case r @ POST -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) / "abort" => handle {
-      ingestBearer(r).flatMap(i => boundedBytes(r,0).flatMap(_ => IO.blocking(uploads.abort(i.user.id,id)))).map(state => json(Status.Ok,Wire.encode(UploadState.codecJson,state)))
+      ingestBearer(r).flatMap(i => boundedBytes(r,0).flatMap(_ => written(uploads.abort(i.user.id,id)))).map(state => json(Status.Ok,Wire.encode(UploadState.codecJson,state)))
     }
     // Every other request under the upload API is answered with a Failure body, so that clients never mistake it for a
     // server without the API.
@@ -283,7 +283,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     case r if r.uri.path.renderString=="/api/raw" || r.uri.path.renderString.startsWith("/api/raw/") => handle(IO.raiseError[Response[IO]](DomainError("not-found","no such raw endpoint")))
     case r @ POST -> Root / "api" / "collector" / "progress" => handle {
       IO.blocking { noUrlSecrets(r); origin(r,false); val i=bearer(r); i.requireScope(Scope.Ingest); i }.flatMap { i =>
-        boundedBody(r,math.min(config.maxBodyBytes,CollectorProgress.maxBodyBytes)).flatMap(raw => IO.blocking(app.collectorProgress(i,Wire.decode(CollectorProgressUpdate.codecJson,Wire.parse(raw)))))
+        boundedBody(r,math.min(config.maxBodyBytes,CollectorProgress.maxBodyBytes)).flatMap(raw => IO.blocking(Wire.decode(CollectorProgressUpdate.codecJson,Wire.parse(raw))).flatMap(report => written(app.collectorProgress(i,report))))
       }.map(ack => json(Status.Ok,Wire.encode(CollectorProgressAck.codecJson,ack)))
     }
     case r @ POST -> Root / "api" / "jobs" / "v1" => handle(jobOperation(r))
@@ -325,7 +325,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
           val operation=JobOperations.admitted(e.operation)
           val result=operation match {
             case Some(read @ (JobOperation.ActivityJobs | JobOperation.PreviewRetryFailed)) => IO.blocking(jobs.charge(i.user.id,read)) *> app.operation(i,e)
-            case Some(mutation @ (JobOperation.RetryJob | JobOperation.ApplyRetryFailed)) => IO.blocking(auth.operateJob(i,e)).flatTap(receipted => IO(jobLog(mutation,i,e,receipted))).map(_.result)
+            case Some(mutation @ (JobOperation.RetryJob | JobOperation.ApplyRetryFailed)) => written(auth.operateJob(i,e)).flatTap(receipted => IO(jobLog(mutation,i,e,receipted))).map(_.result)
             case None => IO.raiseError(DomainError("forbidden","browser session required"))
           }
           result.map { value =>
@@ -366,10 +366,32 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   })
   private def rawAnswer(response: IO[Response[IO]]): IO[Response[IO]] =
     response.map(answer => if(answer.status==Status.ServiceUnavailable) retryAfter(answer,RawStream.retryAfterSeconds) else answer)
+  /** The answer to a store the request may find available again: 503 `unavailable` with Retry-After. */
+  private def unavailable: Response[IO] =
+    retryAfter(json(Status.ServiceUnavailable,Wire.encode(Failure.codecJson,Failure("unavailable","database unavailable"))),Http.unavailableRetryAfterSeconds)
+  /** A unit of work of a request that writes (an ingest; an upload's open, part, commit, abort and status, which
+    * records an ended lease; a collector's report; an owner's mutation by the job route), made again inside the request
+    * while the store refuses it because another writer committed first: nothing of a refused unit exists, and each of
+    * these is one unit, decided again from its first read (StoreUnits; at most StoreUnits.Repeats.production.limit
+    * times). The refusal that follows the last repeat is answered as a store that cannot take the request now
+    * (`handle`). PostgreSQL refuses no unit so: there the unit runs once, as before. */
+  private def written[A](unit: => A): IO[A] = StoreUnits.unrefused(StoreUnits.Repeats.production)(IO.blocking(unit))
+  /** What a request is answered when the store itself failed it, by the failure's class alone (StorageFailureClass):
+    *  - the store cannot take the request now, or this process's access to it is closing: 503 `unavailable` with
+    *    Retry-After;
+    *  - the store refused the request's unit because another writer committed first, after the repeats of a unit
+    *    that writes (`written`) or at any other unit: the same answer, since nothing of the unit exists and the same
+    *    request sent again is decided afresh;
+    *  - the unit changes more than the store takes in one unit: 413 `too-large`, the answer to a request beyond a size
+    *    bound of the service, which a client takes for final (the same request is as large again);
+    *  - anything else, a unit that ran too long (PostgreSQL's statement timeout) and an unknown outcome among them:
+    *    500 `unavailable`, as before.
+    * PostgreSQL raises neither of the two middle classes: its answers and lines are as they were. */
   private def handle(io: IO[Response[IO]]): IO[Response[IO]] = IO.defer(io).handleErrorWith {
     case d: DomainError => IO.pure(failure(d))
-    case error if Http.databaseUnavailable(error) => IO(logger.warn("request refused: database unavailable")) *>
-      IO.pure(retryAfter(json(Status.ServiceUnavailable,Wire.encode(Failure.codecJson,Failure("unavailable","database unavailable"))),Http.unavailableRetryAfterSeconds))
+    case error if Http.databaseUnavailable(error) => IO(logger.warn("request refused: database unavailable")) *> IO.pure(unavailable)
+    case error if StoreUnits.refused(error) => IO(logger.warn("request refused: the store was written by another writer first")) *> IO.pure(unavailable)
+    case error if Http.tooLarge(error) => IO(logger.warn("request refused: it changes more than the store takes in one unit of work")) *> IO.pure(failure(Http.tooLargeFailure))
     case _ => IO(logger.error("request failed")) *> IO.pure(json(Status.InternalServerError,Wire.encode(Failure.codecJson,Failure("unavailable","request failed"))))
   }
   private def static(r: Request[IO]): IO[Response[IO]] = webRoot.path match {
@@ -436,6 +458,8 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         (if(control) controls.run(action) else action).flatMap(reply => enqueue(Http.SocketOutput.Reply(reply)))
       }.handleErrorWith {
         case d: DomainError => error(envelope.requestId,d)
+        // A unit too large for the store fails again as it is: the operation's final answer, as over REST.
+        case failure if Http.tooLarge(failure) => error(envelope.requestId,Http.tooLargeFailure)
         case _ => error(envelope.requestId,DomainError("unavailable","operation failed"))
       })
     receive = (frame: WebSocketFrame) => closed.get.ifM(IO.unit,IO.defer {
@@ -547,6 +571,10 @@ object Http {
     * [[unavailableRetryAfterSeconds]]. */
   private[chronicle] val unavailableClasses: Set[StorageFailureClass] = Set(StorageFailureClass.Unavailable,StorageFailureClass.Closed)
   def databaseUnavailable(error: Throwable): Boolean = StorageFailure.classOf(error).exists(unavailableClasses)
+  /** The store refused the unit because it changes more than the store takes in one unit of work
+    * (StorageFailureClass.UnitTooLarge): the request is answered `too-large`, 413 over REST, and is not made again. */
+  def tooLarge(error: Throwable): Boolean = StorageFailure.classOf(error).contains(StorageFailureClass.UnitTooLarge)
+  private[chronicle] val tooLargeFailure: DomainError = DomainError("too-large","the request changes more than the store takes in one unit of work")
   val unavailableRetryAfterSeconds = 5L
   /** A sign-in attempt's response, and whether it established a session (its slot is then given back). */
   private final case class SignInAnswer(response: Response[IO],established: Boolean)
