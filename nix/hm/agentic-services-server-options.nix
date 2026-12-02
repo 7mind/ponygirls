@@ -12,6 +12,7 @@ let
   accounts = import ../lib/service-account-options.nix { inherit lib; };
   indexingPolicy = import ../lib/service-indexing-options.nix { inherit lib; };
   store = import ../lib/service-clickhouse-options.nix { inherit lib; };
+  heap = import ../lib/native-heap-options.nix { inherit lib; };
   str =
     default: description:
     mkOption {
@@ -214,6 +215,11 @@ in
       agentTokenFile = runtimePath "Absolute runtime 43-character agent token file. Existing token mismatches fail closed without rotation.";
       database = import ../lib/service-database-options.nix { inherit lib; name = "haystack"; optional = true; };
       inherit (store.options) storage clickhouse;
+      migrateStore = store.migrateStoreOptions { unit = "<unitPrefix>-haystack-migrate-store.service"; server = "<unitPrefix>-haystack.service"; };
+      maxHeapMb = heap.option {
+        units = "<unitPrefix>-haystack.service (`serve`) and <unitPrefix>-haystack-migrate-store.service (`migrate-store`); <unitPrefix>-haystack-migrate.service runs `check-config` and `migrate` without it, which do not grow with the store";
+        sizing = "On ClickHouse the heap follows the corpus (haystack/server/README.md, \"Heap\"): size it for eight searches at once, each four times the bytes of the current items; the migration needs less than a server of the same store. On PostgreSQL the process stayed below 100 MB at 3 000 items.";
+      };
       indexing = indexingPolicy.options;
       retrieval = {
         policy = str "operator-approved-metadata-v1" "Explicit metadata projection policy identity.";
