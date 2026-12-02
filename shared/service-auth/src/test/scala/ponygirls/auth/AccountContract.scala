@@ -4,7 +4,7 @@ import java.time.Instant
 import scala.collection.mutable
 import scala.util.Try
 
-abstract class AccountContract extends munit.FunSuite {
+abstract class AccountContract extends munit.FunSuite with AccountRulesContract {
   protected def withRepository(body: AccountRepository => Unit): Unit
   private lazy val passwordHash = Password.hash("synthetic-account-password".toCharArray)
   protected def users: Vector[AccountUser] = Vector(
@@ -260,8 +260,8 @@ abstract class AccountContract extends munit.FunSuite {
   test("BG specified: the store keeps a session unique by digest and id and a token by id and digest, and refuses what its tables refuse") {
     val digest = Secrets.digest("synthetic-row")
     val other = Secrets.digest("synthetic-other-row")
-    val session = StoredSession("session-synthetic", "alice", digest, Secrets.digest(passwordHash))
-    val token = StoredToken("issued-synthetic", "alice", digest, "Synthetic client", Instant.parse("2026-01-01T00:00:00Z"), false)
+    val session = StoredSession("session-synthetic", "alice", digest, Secrets.digest(passwordHash), None)
+    val token = StoredToken("issued-synthetic", "alice", digest, "Synthetic client", Instant.parse("2026-01-01T00:00:00Z"), false, AccountScopes.Api, false)
     withRepository { repository =>
       // What is not stored stays absent, and nothing else changes.
       repository.revokeToken(token.id)
@@ -308,6 +308,7 @@ private final class RecordingAccounts(underlying: AccountRepository) extends Acc
   private def record[A](name: String)(value: => A): A = { calls += name; value }
   def lockDirectory(): Unit = record("lockDirectory")(underlying.lockDirectory())
   def lockOwner(owner: String): Unit = record("lockOwner")(underlying.lockOwner(owner))
+  def now: Instant = record("now")(underlying.now)
   def allUsers: Vector[StoredUser] = record("allUsers")(underlying.allUsers)
   def user(owner: String): Option[StoredUser] = record("user")(underlying.user(owner))
   def putUser(row: StoredUser): Unit = record("putUser")(underlying.putUser(row))

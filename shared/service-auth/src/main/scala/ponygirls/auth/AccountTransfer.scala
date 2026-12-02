@@ -194,10 +194,9 @@ object AccountExportSql {
     def counter(r: java.sql.ResultSet, path: FailurePath): FailureCounter = FailureCounter(r.getInt(s"${path.text}_failures"), instant(r, s"${path.text}_failed_at"))
     val found: Vector[(String, AccountRecord)] = AccountRecord.Kinds(kind) match {
       case AccountRecord.Fingerprints => range("ponygirls_account_users", "id")(r => new AccountRecord.Fingerprint(StoredUser(r.getString("id"), r.getString("identity"), r.getBoolean("enabled"))))
-      case AccountRecord.Sessions => range("ponygirls_account_sessions", "digest")(r =>
-        new AccountRecord.Session(StoredSession(r.getString("id"), r.getString("owner"), r.getString("digest"), r.getString("password_identity"))))
-      case AccountRecord.Tokens => range("ponygirls_account_tokens", "id")(r =>
-        new AccountRecord.Token(StoredToken(r.getString("id"), r.getString("owner"), r.getString("digest"), r.getString("name"), r.getTimestamp("created_at").toInstant, r.getBoolean("revoked"))))
+      // A session and a token by the reader of the row store itself: every column, as `PostgresAccounts` reads it.
+      case AccountRecord.Sessions => range("ponygirls_account_sessions", "digest")(r => new AccountRecord.Session(PostgresAccounts.session(r)))
+      case AccountRecord.Tokens => range("ponygirls_account_tokens", "id")(r => new AccountRecord.Token(PostgresAccounts.token(r)))
       case AccountRecord.ImperativeUsers => range("ponygirls_imperative_users", "id")(r => new AccountRecord.Imperative(StoredImperativeUser(r.getString("id"),
         decoded(AccountStatus.values, _.text, r.getString("status")), r.getString("email"), r.getString("password_hash"),
         SealedTotp(r.getString("totp_key_id"), r.getBytes("totp_nonce"), r.getBytes("totp_secret")), r.getLong("totp_last_step"), r.getBoolean("totp_required"), r.getBoolean("admin"),

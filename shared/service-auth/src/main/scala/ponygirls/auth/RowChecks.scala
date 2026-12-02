@@ -22,8 +22,11 @@ private[auth] object RowChecks {
     hex64(row.digest)
     hex64(row.passwordIdentity)
   }
+  /** A scope is a text of the table's `text[]`: it holds no U+0000. The table refuses nothing else of a token's
+    * scopes, and nothing of whether configuration manages it or of a session's end. */
   def token(row: StoredToken): Unit = {
     text(row.id, row.owner, row.name)
+    text(row.scopes*)
     hex64(row.digest)
   }
   /** The text columns of an imperative user's row. */

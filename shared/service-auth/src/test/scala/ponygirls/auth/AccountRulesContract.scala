@@ -1,0 +1,191 @@
+package ponygirls.auth
+
+import java.time.{Clock, Instant, ZoneOffset}
+import scala.util.Try
+
+/** The rows and the rules that the account library gained for a service that keeps typed tokens, managed tokens and
+  * sessions with an end in it (design `docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md`, slice L1),
+  * as cases of [[AccountContract]]: stated once, over the rows of one unit of work, and run on every store the contract
+  * runs on. The rows here; the rules a service states about its tokens follow, each with its cases. */
+trait AccountRulesContract extends munit.FunSuite {
+  protected def withRepository(body: AccountRepository => Unit): Unit
+  protected def users: Vector[AccountUser]
+
+  private val Secret = "synthetic-account-password"
+  /** The hash of the contract's users, derived, and the check of the password made, before any case's unit of work
+    * (owner decision Q266). */
+  private lazy val hash: String = users.flatMap(_.passwordHash).head
+  private lazy val verified: Derived = DerivedBefore.signIn(Secret, hash)
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    verified
+    ()
+  }
+  private def rejected(code: String)(body: => Any): Unit = assertEquals(intercept[AccountFailure](body).code, code)
+  private def fault(what: String)(body: => Any): Unit = {
+    val failure = Try(body).failed.toOption.getOrElse(fail(s"the store accepted $what"))
+    assert(!failure.isInstanceOf[AccountFailure], s"$what is a fault of the store, not a refusal of the account logic")
+  }
+  private def signIn(accounts: Accounts, login: String): AccountSession = accounts.login(users, login, Secret, verified)
+  /** A session of alice's with a secret of its own, stored as given: no operation of the port gives a session an end. */
+  private def storedSession(repository: AccountRepository, name: String, end: Option[Instant]): (String, AccountCredential) = {
+    val secret = Secrets.generate()
+    val row = StoredSession(s"session-$name", "alice", Secrets.digest(secret), Secrets.digest(hash), end)
+    repository.insertSession(row)
+    secret -> AccountCredential("alice", "human", row.id, row.digest, true)
+  }
+  private val At = Instant.parse("2026-01-01T00:00:00Z")
+  /** A token that configuration manages, stored as given: the installation that writes such rows is slice L2's. */
+  private def managedToken(repository: AccountRepository, owner: String, id: String, secret: String, scopes: Vector[String], at: Instant = At, revoked: Boolean = false): StoredToken = {
+    val row = StoredToken(id, owner, Secrets.digest(secret), s"Managed $id", at, revoked, scopes, managed = true)
+    repository.insertToken(row)
+    row
+  }
+
+  test("rows: a session is kept with its end, a token with its scopes in their order and whether configuration manages it, by every read and through a change of the row; the store refuses U+0000 in a scope") {
+    val (digest, other, third) = (Secrets.digest("synthetic-row"), Secrets.digest("synthetic-other-row"), Secrets.digest("synthetic-third-row"))
+    val ending = StoredSession("session-ending", "alice", digest, Secrets.digest(hash), Some(Instant.parse("2031-02-03T04:05:06.789012Z")))
+    val endless = StoredSession("session-endless", "alice", other, Secrets.digest(hash), None)
+    // Not in an order of their own, one with what an array's text form quotes.
+    val scoped = StoredToken("issued-scoped", "alice", digest, "Scoped", At, false, Vector("write", "read", "a b,c\"{}\\", "Raw", "NULL"), false)
+    val managed = StoredToken("managed-row", "alice", other, "Managed", At.plusSeconds(1), false, Vector("read"), true)
+    val revokedManaged = StoredToken("managed-revoked", "bob", third, "Managed and revoked", At, true, AccountScopes.Api, true)
+    // The table takes a list without a scope: what a list of scopes is, is the account logic's to refuse.
+    val without = StoredToken("issued-without", "bob", Secrets.digest("synthetic-fourth-row"), "Without", At, false, Vector.empty, false)
+    withRepository { repository =>
+      Vector(ending, endless).foreach(repository.insertSession)
+      Vector(scoped, managed, revokedManaged, without).foreach(repository.insertToken)
+      assertEquals((repository.session(digest), repository.session(other)), (Some(ending), Some(endless)))
+      assertEquals(repository.sessions.toSet, Set(ending, endless))
+      assertEquals(repository.ownerSessions("alice").toSet, Set(ending, endless))
+      assertEquals((repository.token(scoped.id), repository.tokenByDigest(scoped.digest), repository.token(managed.id), repository.tokenByDigest(third)),
+        (Some(scoped), Some(scoped), Some(managed), Some(revokedManaged)))
+      assertEquals(repository.allTokens.toSet, Set(scoped, managed, revokedManaged, without))
+      assertEquals(repository.tokens("alice"), Vector(scoped, managed))
+      assertEquals(repository.tokens("bob"), Vector(without, revokedManaged))
+      repository.revokeToken(scoped.id)
+      assertEquals(repository.token(scoped.id), Some(scoped.copy(revoked = true)))
+      repository.deleteToken(managed.id)
+      repository.deleteSession(digest)
+      assertEquals((repository.allTokens.toSet, repository.sessions), (Set(scoped.copy(revoked = true), revokedManaged, without), Vector(endless)))
+    }
+    Vector[(String, AccountRepository => Unit)](
+      "U+0000 in a scope" -> (_.insertToken(scoped.copy(scopes = Vector("read", "wri\u0000te")))),
+      "a second managed token under a stored id" -> (repository => { repository.insertToken(managed); repository.insertToken(managed.copy(digest = third)) }),
+      "a second managed token under a stored digest" -> (repository => { repository.insertToken(managed); repository.insertToken(managed.copy(id = "managed-other")) })
+    ).foreach((refusal, write) => withRepository(repository => fault(refusal)(write(repository))))
+  }
+
+  test("a session's end: a session is live only before its end, by the store's clock and by no other, at every use; one without an end never asks the store's clock; no operation gives a session an end") {
+    withRepository { repository =>
+      val now = repository.now
+      val (ahead, aheadSession) = storedSession(repository, "ahead", Some(now.plusSeconds(3600)))
+      val (behind, behindSession) = storedSession(repository, "behind", Some(now.minusSeconds(3600)))
+      val (endless, endlessSession) = storedSession(repository, "endless", None)
+      // The clock of the account logic, far from the store's in either direction, judges nothing.
+      Vector("1999-01-01T00:00:00Z", "2999-01-01T00:00:00Z").map(Instant.parse).foreach { elsewhere =>
+        val accounts = new Accounts(repository, Clock.fixed(elsewhere, ZoneOffset.UTC))
+        assertEquals((accounts.browser(users, ahead), accounts.browser(users, behind), accounts.browser(users, endless)), (Some(aheadSession), None, Some(endlessSession)))
+        assertEquals(Vector(aheadSession, behindSession, endlessSession).map(session => accounts.live(users, "alice", session.tokenId, session.digest)), Vector(true, false, true))
+      }
+      val accounts = new Accounts(repository)
+      // Past its end a session is none: it signs out nothing, issues and revokes nothing, and a sign-in that presents
+      // it replaces nothing.
+      rejected("unauthorized")(accounts.logout(users, behind))
+      rejected("unauthorized")(accounts.issue(users, behindSession, "Past the end"))
+      val issued = accounts.issue(users, aheadSession, "Before the end")
+      rejected("unauthorized")(accounts.revoke(users, behindSession, issued.token.id))
+      assertEquals(accounts.loginReplacing(users, "bob", Secret, verified, Some(behind)).replaced, None)
+      assert(repository.session(behindSession.digest).nonEmpty)
+      // The store's clock is asked once for a session that has an end, and not for one that has none.
+      val recording = new RecordingAccounts(repository)
+      val counted = new Accounts(recording)
+      assertEquals(counted.browser(users, endless), Some(endlessSession))
+      assert(counted.live(users, "alice", endlessSession.tokenId, endlessSession.digest))
+      assertEquals(recording.calls.count(_ == "now"), 0)
+      assertEquals(counted.browser(users, ahead), Some(aheadSession))
+      assertEquals(recording.calls.count(_ == "now"), 1)
+      // A sign-in, a replacing one and the core's establish make sessions without an end.
+      val made = Vector(signIn(accounts, "alice"), accounts.loginReplacing(users, "bob", Secret, verified, None).session, accounts.establish(users, "alice", None).session)
+      assertEquals(made.map(session => repository.session(session.credential.digest).map(_.expiresAt)), Vector.fill(3)(Some(None)))
+      // An installation that changes its scope removes the session past its end with those that are not live.
+      accounts.reconcile(users.filterNot(_.id == "bob"))
+      assertEquals(Vector(behindSession, aheadSession, endlessSession).map(session => repository.session(session.digest).nonEmpty), Vector(false, true, true))
+    }
+  }
+
+  test("a token that configuration manages: listed as configured with its scopes and its creation time, authenticated as an issued one is, not revoked by its owner (forbidden), by an installation or by the core, and not removed with the revoked ones") {
+    withRepository { repository =>
+      val accounts = new Accounts(repository)
+      val (session, bob) = (signIn(accounts, "alice"), signIn(accounts, "bob"))
+      val secret = Secrets.generate()
+      val managed = managedToken(repository, "alice", "managed-read", secret, Vector("read", "raw"))
+      assertEquals(accounts.tokens("alice"), Vector(AccountToken("managed-read", "Managed managed-read", "configured", Some("2026-01-01T00:00:00Z"), false, Vector("read", "raw"))))
+      val bearer = accounts.bearer(users, secret).getOrElse(fail("the managed token does not authenticate"))
+      assertEquals(bearer, AccountCredential("alice", "human", "managed-read", managed.digest, false))
+      assert(accounts.live(users, "alice", "managed-read", managed.digest))
+      assertEquals(accounts.browser(users, secret), None)
+      // It mints nothing, and nobody revokes it: its owner is refused, and another owner does not learn that it exists.
+      rejected("forbidden")(accounts.issue(users, bearer, "Escalation"))
+      rejected("forbidden")(accounts.revoke(users, session.credential, "managed-read"))
+      rejected("not-found")(accounts.revoke(users, bob.credential, "managed-read"))
+      assertEquals(repository.token("managed-read"), Some(managed))
+      // The owner is disabled: its issued token is revoked; the managed one is refused while the owner is not eligible
+      // and authenticates again. The core's revocation of the owner's tokens leaves it too.
+      val issued = accounts.issue(users, session.credential, "Issued beside it")
+      val disabled = users.map(user => if (user.id == "alice") user.copy(enabled = false) else user)
+      accounts.reconcile(disabled)
+      assertEquals((accounts.bearer(disabled, secret), repository.token("managed-read"), repository.token(issued.token.id).map(_.revoked)), (None, Some(managed), Some(true)))
+      accounts.reconcile(users)
+      assertEquals((accounts.bearer(users, secret), accounts.bearer(users, issued.secret)), (Some(bearer), None))
+      accounts.revokeTokens("alice")
+      assertEquals(repository.token("managed-read"), Some(managed))
+    }
+  }
+
+  test("the limit over both kinds: an owner holds at most 100 tokens that are not revoked, issued and managed together; a revoked row and another owner's do not count") {
+    withRepository { repository =>
+      val accounts = new Accounts(repository)
+      val session = signIn(accounts, "alice")
+      val managed = 37
+      (1 to managed).foreach(n => managedToken(repository, "alice", s"managed-$n", Secrets.generate(), AccountScopes.Api))
+      managedToken(repository, "alice", "managed-revoked", Secrets.generate(), AccountScopes.Api, revoked = true)
+      managedToken(repository, "bob", "managed-of-bob", Secrets.generate(), AccountScopes.Api)
+      val issued = (1 to Accounts.maximumActiveTokens - managed).map(n => accounts.issue(users, session.credential, s"Client $n"))
+      rejected("invalid")(accounts.issue(users, session.credential, "Overflow"))
+      assertEquals(repository.tokens("alice").count(!_.revoked), Accounts.maximumActiveTokens)
+      accounts.revoke(users, session.credential, issued.head.token.id)
+      accounts.issue(users, session.credential, "Replacement")
+      rejected("invalid")(accounts.issue(users, session.credential, "Overflow again"))
+      assertEquals(accounts.tokens("alice").count(token => !token.revoked && token.source == "configured"), managed)
+    }
+  }
+
+}
+
+/** In memory the store's clock is the rows' own, which a case moves: the exact end. */
+final class MemoryAccountClockSuite extends munit.FunSuite {
+  test("in memory a session with an end is live until the rows' clock reaches the end, and not at it or after, whatever the clock of the account logic says") {
+    val hash = Password.hash("synthetic-account-password".toCharArray)
+    val users = Vector(AccountUser("alice", "human", "Alice", Some("alice"), Some(hash), true, AccountOrigin.Declarative))
+    val rowsClock = new AccountTransferSupport.MovableClock(Instant.parse("2026-01-01T00:00:00Z"))
+    val repository = new MemoryAccounts(rowsClock)
+    // The account logic's clock stands still, an hour past the end.
+    val accounts = new Accounts(repository, Clock.fixed(Instant.parse("2026-01-01T02:00:00Z"), ZoneOffset.UTC))
+    accounts.reconcile(users)
+    val secret = Secrets.generate()
+    val end = Instant.parse("2026-01-01T01:00:00Z")
+    repository.insertSession(StoredSession("session-ending", "alice", Secrets.digest(secret), Secrets.digest(hash), Some(end)))
+    assertEquals(repository.now, rowsClock.now)
+    assert(accounts.browser(users, secret).nonEmpty)
+    rowsClock.advance(3599)
+    assert(accounts.browser(users, secret).nonEmpty, "a second before its end")
+    rowsClock.advance(1)
+    assertEquals(accounts.browser(users, secret), None, "at its end")
+    rowsClock.advance(1)
+    assertEquals(accounts.browser(users, secret), None, "after its end")
+    // The rows' clock set back to just before the end: the row was not removed, and the session is live.
+    rowsClock.now = end.minusNanos(1)
+    assert(accounts.browser(users, secret).nonEmpty)
+  }
+}
