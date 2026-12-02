@@ -35,6 +35,8 @@ engine's statements over HTTP, as its own design's experiments do.
 4. The payload coupling carries over unchanged (section 3.5): the protocol's order (files first, then the block;
    delete the row first, then the files) and its cleaner (`cleanupOrphans`) rely on three things the engine gives:
    a block is whole or absent, a unit that writes is ordered after every commit in doubt, and `work` runs once.
+   One window is new, a block of a process that died landing after the next start's cleaner, and a start closes
+   it by committing one row before it recovers.
 5. The dominant cost is the upload path: one writing unit for each chunk, 6 to 11 statements as the engine is
    built, so 9 to 18 chunks a second for the whole service, two to four minutes of queue time for an artifact of
    2 GiB where PostgreSQL's transactions take some tens of seconds `[I]` (section 6). The catalogue becomes one
@@ -555,7 +557,7 @@ read-back; a unit that changes nothing sends no block and takes no slot `[R shar
 | `cleanupOrphans` | 1 write that writes nothing | the keys of every head, by ranges | none: no slot |
 | `observe` | `laidOut`, then 1 read | binding, receipt, destination, whether a head exists (a range of one row) | |
 | `migrate` | `createTables`, then 1 write | layout, identity | layout and identity when absent; the account layout |
-| `initialize` | 1 write | the binding | the binding when the store has none |
+| `initialize` | 1 write | the binding | the binding when the store has none; always the mark of this start (3.5) |
 | `snapshot`, `read` of the root commands | 1 read | identity, binding, destination, receipt | |
 | `exclusive` | 1 write | the same | `begin`: the receipt. `finish`: binding and receipt |
 | `reproject` | the adapter's own steps (section 4) | | listed rows that differ; the index's rows |
@@ -589,7 +591,7 @@ removal no `init` may commit, and none that was sent before may still land. Post
 lock, which the cleaner's transaction holds and which a transaction whose `COMMIT` is in doubt holds until the
 server has decided it. In a process the gate gives it too.
 
-**On the engine the same order holds, by three properties and one residue.**
+**On the engine the same order holds, by three properties, and one window that a start closes.**
 
 1. *A block is whole or absent* (I1): a row and everything that goes with it (the receipt with the activity, the
    state with the dropped receipts) exist together or not at all, for every reader and after a crash of either
@@ -607,18 +609,22 @@ server has decided it. In a process the gate gives it too.
    nothing (2.2), reads its ids at a head taken after every earlier unit of the process was decided, and no unit
    of the process commits while it removes trees. A unit of `read` would not do: it reads at once, beside a commit
    in doubt.
-4. *The residue: another process.* A second live process cannot hold the same root on the same kernel (the claim,
-   1.3). What remains is a process that died with a block in flight: the server finishes an `INSERT` its client
-   gave up `[D 2.8]`, so within the bound of 60 s after that unit's opening read a block of the dead process can
-   still land, after the next process's cleaner has read its ids. PostgreSQL has no such window: the dying
-   session keeps the advisory lock until its transaction is decided. What it can leave, case by case:
-   an `init`'s row without its staging tree (nobody was given the id; a chunk's unit makes the directories it
-   needs again, `repair` stages again, the idle sweep removes it `[R Payloads.scala:80-87]` `[R Artifacts.scala:166]`);
-   a deletion's rows gone after start-up recovered the artifact (its trees are removed by the next sweep's
-   cleaner); a `ready` that lands beside start-up's own `ready` for the same artifact (one of the two is refused
-   `conflict-with-writer`, the start ends in the stage `reconcile`, and the next start finds the artifact ready).
-   None serves wrong bytes or loses acknowledged ones: an acknowledged chunk's bytes were synced before its block
-   was sent, and a ready artifact's tree is never a child the cleaner removes while its head exists. `[I]`
+4. *The window: a process that died with a block in flight.* A second live process cannot hold the same root on
+   the same kernel (the claim, 1.3). But the server finishes an `INSERT` its client gave up `[D 2.8]`, so within
+   60 s of that unit's opening read a block of the dead process can still land, after the next process's cleaner
+   has read its ids. PostgreSQL has no such window: the dying session keeps the advisory lock until its transaction
+   is decided. Left open, it could leave an `init`'s row without its staging tree (nobody was given the id; a
+   chunk's unit makes the directories it needs again and `repair` stages again `[R Payloads.scala:80-87]`
+   `[R Artifacts.scala:166]`), or a deletion's rows gone after start-up recovered the artifact (the next sweep's
+   cleaner removes its trees): nothing that serves wrong bytes or loses acknowledged ones. `[I]`
+   **A start closes it by committing first.** A block in flight was sent for the slot after the head its unit read,
+   and it can land only while that slot is free (I2, I6) `[R shared/clickhouse-runtime/README.md:44-46]`. So the
+   storage's unit of the binding (`initialize`) always writes one row, the mark of this start, where on PostgreSQL
+   it writes nothing when the binding is stored. That unit takes the next slot: either it lands, and every block
+   an earlier process sent can no longer land, or such a block landed first, the unit is refused
+   `conflict-with-writer`, the start ends, and the next start reads what landed. Recovery and the cleaner run after
+   it. No port changes: what `initialize` prepares beside the binding is the store's own
+   `[R RootBindingStore.scala:41-44]`. `[I]`
 
 After a restart of the ClickHouse server the first writing unit of the process fails `store-unavailable` and
 nothing of it exists `[R shared/service-auth-clickhouse/README.md:142-144]`: for Manure one request answered `503`,
@@ -1035,7 +1041,7 @@ earlier ones were. "Three stores" means memory, PostgreSQL and ClickHouse legs o
 | S2-PM | The ports for a second store | Section 2: the failure sentences and the pinned paths; `read` on `Metadata` and `SearchStore`, `AuthReads.reconciled`, the callers moved; the gate's two sides and its two kinds; the sentences of 2.3 and 2.7; `sweepGrants` in parts; the limits check | the eleven contracts on both stores with the cases of 2.8; the statement trace of 2.8 | M | G3+ (`reconciled` is the library's) | PostgreSQL, as before |
 | S2-MT | A fixture for three stores | The suites take a store leg in place of `postgres: Boolean`; `BackendFixture` and `DeploymentStore` without PostgreSQL's handles in the store-neutral cases (what asserts SQL moves to the PostgreSQL-only suites); the ports and their PostgreSQL adapters in files of their own (1.5, item 1). No ClickHouse | the same suites and case counts on two stores | S to M | after S2-PM (the same files) | PostgreSQL, as before |
 | S2-M1 | Skeleton and the root ports | `manure.storage.clickhouse`: kinds and codec (3.2), `engine.laidOut` (2.7, M-5), the layout and the store's identity, `RootBindingStore`, `RootMigrationStore` with the guard of section 5 (after Q-M1); the ClickHouse leg of the fixture on `with-owned-clickhouse.py`; the runner's part and the check `manure-clickhouse-jvm` | `RootBindingContract`, `RootBindingPolicyContract`, `RootMigrationContract` (its two trigger cases stay PostgreSQL's `[R manure/backend/src/test/scala/manure/RootMigrationContract.scala:432, 445]`) and the store-neutral cases of `RuntimeContract` on three stores; ClickHouse only: two engines adopt at once; a process whose binding changed is refused its next unit and ends | M | S2-PM, S2-MT; Q-M1 | PostgreSQL |
-| S2-M2 | Metadata | Artifacts, manifests, listed rows, receipts, grants, passwords, the three statements of 3.3, the accounts through G3+'s facade over `ClickHouseAccounts`, the manifest kept by the process, the *shared* gate | `ArtifactsContract`, `CatalogueContract`, `AccountsContract` on three stores; ClickHouse only: the server killed between a chunk's file write and its block, and after the block (the rule of the acknowledgement); an `init` of unknown outcome, then the cleaner (3.5); two engines at the quota (one admitted, one `conflict-with-writer`); experiment 02 A as a suite; a chunk's statements counted | L | S2-M1, G3+; X2 for the catalogue's page (without it correct and slow: two point reads an artifact) | PostgreSQL |
+| S2-M2 | Metadata | Artifacts, manifests, listed rows, receipts, grants, passwords, the three statements of 3.3, the accounts through G3+'s facade over `ClickHouseAccounts`, the manifest kept by the process, the *shared* gate | `ArtifactsContract`, `CatalogueContract`, `AccountsContract` on three stores; ClickHouse only: the server killed between a chunk's file write and its block, and after the block (the rule of the acknowledgement); an `init` of unknown outcome, then the cleaner (3.5); a block of an earlier engine held back by the fault proxy until a new start: it does not land after that start's unit of the binding; two engines at the quota (one admitted, one `conflict-with-writer`); experiment 02 A as a suite; a chunk's statements counted | L | S2-M1, G3+; X2 for the catalogue's page (without it correct and slow: two point reads an artifact) | PostgreSQL |
 | S2-M3 | Search and the routes | `SearchStore` on the retrieval adapter, the snapshots, `reproject` by `outstanding` and `putAll` (section 4) | `SearchContract`, `IndexingPreferenceSearchContract`, `HttpContract`, `AccountHttpContract` on three stores (the cases their PostgreSQL suites add stay PostgreSQL's) | M | S2-M2 | PostgreSQL |
 | S2-M4 | Selection | Section 7.1 and 7.2: `storage` and `clickhouse` in `Config`, `database` optional when another store is selected, the wiring's choice, the start's wait and stages, the service's end on `store-fault` and on a changed binding, `check-config`; the native executable with the ClickHouse path; the target suite's ClickHouse lane | `CheckConfigSuite` and `WiringDiagnosticSuite` with ClickHouse cases; `manure/tests` (the target suite) against the JVM artifact and the native executable on an owned ClickHouse; the measurements of section 11 against the bounds | M to L | S2-M3 | **ClickHouse by a hand-written configuration**; PostgreSQL the default |
 | S2-M5 | Modules and checks | Section 7.3 and 7.4: the options in both module families, the checks' ClickHouse renderings and lanes, the verify set | the checks themselves; on demand `manure-vm` and `manure-portable-root` with their ClickHouse lanes | M | S2-M4 | **ClickHouse through the modules** |
@@ -1085,9 +1091,9 @@ storage and not ClickHouse's UUID (5.3).
 - **File work inside units was not measured** on any storage: the staging of a manifest of 10 000 entries, the hash
   of 2 GiB, a repair. The 70 MiB/s of 2.6 is arithmetic.
 - **The payload coupling under faults on ClickHouse** (3.5) is reasoned from the engine's stated properties: a kill
-  between a chunk's file write and its block, an `init` of unknown outcome followed by the cleaner, and a dead
-  process's block that lands after the next start's cleaner were not run. The engine's own fault suites cover the
-  block's side `[R shared/clickhouse-runtime/README.md:377-382]`.
+  between a chunk's file write and its block, an `init` of unknown outcome followed by the cleaner, a dead process's
+  block held back until the next start, and the start's own commit that closes that window, were not run. The
+  engine's own fault suites cover the block's side `[R shared/clickhouse-runtime/README.md:377-382]`.
 - **X2 and X3** as Chronicle's design describes them, not as built: `getAll`, a member's bounds, a member given
   back to be submitted alone.
 - **The shared adapters at Manure's shapes**: a staged `INSERT` of a source of 10 000 chunks, `outstanding` and
