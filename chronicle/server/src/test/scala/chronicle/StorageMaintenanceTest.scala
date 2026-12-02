@@ -4,6 +4,7 @@ import cats.effect.{Deferred,IO}
 import cats.effect.std.Queue
 import cats.effect.unsafe.implicits.global
 import chronicle.api.*
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import scala.concurrent.duration.*
 
@@ -59,13 +60,18 @@ object ArchiveStateFixtures {
   * generations it removed (AccessEpochs); a second pass changes nothing at all; what a purge left is removed and the
   * source stays purged; a staged generation without a run goes and one with a run stays; a retirement that nothing
   * ran is completed. In memory two steps find nothing to do (no literal-search aids, nothing to tune): there the cases
-  * hold that they change nothing. Part uploads (UploadStore; slice F6): what an ended attempt received is removed by
-  * `sweepUploads` alone while its head reads as before and takes its next append, also when another attempt took the
-  * place after the head; an attempt whose lease ended is recorded Expired at the pass and not before; an ended
-  * attempt that did not commit is forgotten after the retention and not before, and a committed one is kept. Not
-  * here: how a step is bounded and how it passes a writer by (rows per statement, skipped rows, the try of a source's
-  * lock), which stay in the PostgreSQL-only suites that read the tables (EpochIngestTest, UploadBoundaryTest,
-  * StagedGenerationTest). */
+  * hold that they change nothing. Part uploads (UploadStore; slice F6): once `sweepUploads` has run nothing is left
+  * of what an ended attempt received, while the attempt's state answers as before, its head reads as before and
+  * takes its next append, also when another attempt took the place after the head, and no other step changes any of
+  * these answers; an attempt whose lease ended is recorded Expired at the pass and not before; an ended attempt that
+  * did not commit is forgotten after the retention and not before, and a committed one is kept. Not here: whether
+  * what an ended attempt received is still there before the sweep. The port promises its removal by the maintenance
+  * at the latest and lets a store remove it at any earlier moment (UploadStore, ''What is kept''), and nothing that
+  * a port answers tells which. That PostgreSQL keeps it until `sweepUploads`, or until the next writer after the
+  * head, is UploadBoundaryTest's; that the in-memory archive keeps it until its sweep is that archive's own way,
+  * which nothing asserts. Nor here: how a step is bounded and how it passes a writer by (rows per statement, skipped
+  * rows, the try of a source's lock), which stay in the PostgreSQL-only suites that read the tables
+  * (EpochIngestTest, UploadBoundaryTest, StagedGenerationTest). */
 abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ArchiveStateFixtures.*
   override val munitTimeout=2.minutes
@@ -242,41 +248,53 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
   }}
 
   // Part uploads (UploadStore). What an attempt received and no revision holds is read through the store's hooks
-  // (ContractStore.stagedMessages, uploadRecord): no port reads it, which is what the cases hold beside them.
+  // (ContractStore.stagedMessages, uploadRecord): no port reads it, which is what the cases hold beside them. Of an
+  // attempt that has ended the cases read it once a sweep has run, when the port says what is left (nothing, and the
+  // attempt cleaned), and not before, when it says nothing.
   private val answer=UploadFixtures.pi("a1","u1","assistant","answer",2)
   private def attempt(uploads: UploadStore,owner: String,identity: SourceIdentity,expected: Int,whole: UploadFixtures.Content,base: Option[UploadFixtures.Content],sent: UploadFixtures.Content): UUID = {
     val id=uploads.open(owner,UploadFixtures.declaration(identity,expected,whole,base)).uploadId
     UploadFixtures.send(uploads,owner,id,UploadFixtures.part(0,sent))
     id
   }
-  test("what ended upload attempts received is removed by sweepUploads alone, after a head and of a source that never was, while the heads read as before and take their next append; no epoch moves, and a second pass changes nothing") { store { s =>
+  test("what ended upload attempts received is gone once sweepUploads has run, after a head and of a source that never was; no step changes what a port answers of them or of their heads, which take their next append; no epoch moves, and a second pass changes nothing") { store { s =>
     val archive=s.archive; val uploads=s.uploads(s.config,UploadPolicy.production)
     val (kept,other)=(source(),source())
     val first=archive.ingest("a",revision(kept,0,question)).sessionId
     val second=archive.ingest("a",revision(other,0,question)).sessionId
     // An aborted append, an append whose commit failed, and an aborted upload of a new source.
+    val another=UploadFixtures.pi("a1","u1","assistant","another answer",2)
     val aborted=attempt(uploads,"a",kept,1,answered,Some(question),answer)
     uploads.abort("a",aborted)
-    val failed=attempt(uploads,"a",other,1,answered,Some(question),UploadFixtures.pi("a1","u1","assistant","another answer",2))
+    val failed=attempt(uploads,"a",other,1,answered,Some(question),another)
     assertEquals(code(uploads.commit("a",failed)),"content-mismatch")
     val unborn=attempt(uploads,"a",source(),0,question,None,question)
     uploads.abort("a",unborn)
     val attempts=List(aborted,failed,unborn)
-    def left(): (List[Int],List[Option[UploadRecord]]) = (attempts.map(s.stagedMessages),attempts.map(s.uploadRecord))
-    val ended=List(UploadPhase.Aborted,UploadPhase.Failed,UploadPhase.Aborted)
-    assertEquals(left(),(List(1,1,1),ended.map(phase => Option(UploadRecord(1,phase,false)))))
+    // What the port answers of an ended attempt, whatever its store has done with what it received: how it ended,
+    // and what its parts brought, by their counts and the last one's digest.
+    def states(): List[UploadState] = attempts.map(uploads.status("a",_))
+    assertEquals(states().map(state => (state.phase,state.failure,state.receivedParts,state.receivedMessages,state.receivedRawBytes,state.lastPartSha256)),
+      List((UploadPhase.Aborted,None,answer),(UploadPhase.Failed,Some("content-mismatch"),another),(UploadPhase.Aborted,None,question)).map { (phase,failure,sent) =>
+        (phase,failure,1,sent.messages.size,sent.raw.getBytes(UTF_8).length.toLong,Some(UploadFixtures.part(0,sent).sha256))
+      })
     val views=List(ContentView(1,None),ContentView(2,None))
     def answers(): List[String] = reads(s,"a",first,views)++reads(s,"a",second,views)
-    val before=(answers(),s.epochs.security(),s.epochs.indexing())
+    /** Everything a port answers here: the attempts' states, the reads of the two heads, the epochs. */
+    def told()=(states(),answers(),s.epochs.security(),s.epochs.indexing())
+    val before=told()
     val steps=s.maintenance
+    // Whether a step, or the attempt's own end, has removed what the attempts received no port tells before the sweep
+    // (UploadStore, ''What is kept''): the case asserts what is answered, and after the sweep what is left.
     List(steps.pruneCandidates,steps.deletePurged,steps.tune,steps.sweepStaged,steps.retire).foreach(_.unsafeRunSync())
-    assertEquals(left()._1,List(1,1,1),"no other step removes it")
+    assertEquals(told(),before,"no other step changes what a port answers of an ended attempt")
     steps.sweepUploads.unsafeRunSync()
-    val swept=(List(0,0,0),ended.map(phase => Option(UploadRecord(1,phase,true))))
-    assertEquals(left(),swept)
-    assertEquals((answers(),s.epochs.security(),s.epochs.indexing()),before)
+    def left(): (List[Int],List[Option[UploadRecord]]) = (attempts.map(s.stagedMessages),attempts.map(s.uploadRecord))
+    val swept=(List(0,0,0),List(UploadPhase.Aborted,UploadPhase.Failed,UploadPhase.Aborted).map(phase => Option(UploadRecord(1,phase,true))))
+    assertEquals(left(),swept,"after sweepUploads nothing is left of what an ended attempt received, and the attempt is kept")
+    assertEquals(told(),before,"and it answers as before")
     pass(s)
-    assertEquals((left(),answers(),s.epochs.security(),s.epochs.indexing()),(swept,before._1,before._2,before._3),"a second pass")
+    assertEquals((left(),told()),(swept,before),"a second pass")
     // The heads take their next append, by upload and by ingest, where the ended attempts had received theirs.
     val next=attempt(uploads,"a",kept,1,answered,Some(question),answer)
     assertEquals(uploads.commit("a",next).revision,2)
