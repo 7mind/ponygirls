@@ -6,7 +6,7 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.Files
 import munit.FunSuite
-import ponygirls.auth.{AccountFailure,AccountRequest,CredentialGate,FastPasswordHasher,LoginAttempt,Password,Secrets,Totp}
+import ponygirls.auth.{AccountFailure,AccountRequest,CredentialGate,DerivationRequired,Derived,FastPasswordHasher,LoginAttempt,Password,Secrets,Totp}
 
 /** Specified-origin behavioral blackbox contract; same cases against the
   * handwritten metadata dummy and production PostgreSQL/root/FS adapter.
@@ -325,6 +325,28 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
         }
       yield ()
     }
+  }}
+
+  test("a metadata transaction whose account work lacks a password derivation fails with the account storage's DerivationRequired itself and keeps none of its changes") { run { f =>
+    val accounts = new Accounts(f.metadata,f.auth)
+    val endedInside = new java.util.concurrent.atomic.AtomicBoolean(false)
+    for
+      (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+      // The transaction ends the session, then asks for a sign-in whose password nobody verified before it began.
+      outcome <- f.metadata.transaction { tx =>
+        val users = f.auth.current(tx.accounts)
+        tx.accounts.logout(users,session.secret)
+        endedInside.set(tx.accounts.browser(users,session.secret).isEmpty)
+        tx.accounts.loginReplacing(users,"owner","fixture-password",Derived.none,None)
+      }.attempt
+      after <- accounts.browser(session.secret)
+      _ <- IO {
+        assert(endedInside.get,"the transaction did not end the session before it asked for the derivation")
+        // What `PasswordDerivations` waits for: neither the root lease nor the store makes another failure of it.
+        assert(outcome.left.exists(_.isInstanceOf[DerivationRequired]),"the transaction did not fail with DerivationRequired")
+        assertEquals(after.map(_.userId),Some(f.identity.userId),"the session the transaction ended")
+      }
+    yield ()
   }}
 
 final class AccountsMemorySuite extends AccountsContract(false)

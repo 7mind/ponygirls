@@ -137,14 +137,16 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     }
   }.map(AccountReplies.unavailableRetryAfter)
   /** The legacy `POST /api/login`, in both modes, after its boundary checks: in its slot the body, then the verification in
-    * the account plane's gate, then the response. Its request cannot carry a TOTP code. */
+    * the account plane's gate, then the response. Its request cannot carry a TOTP code. A sign-in that used up its
+    * password derivations (`Auth.DerivationsUsedUp`) is answered as a full gate is: nothing of it was written, and the
+    * client may send it again. */
   private def legacyLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = {
     val address=clientAddress(r)
     def rejected(code: String,detail: String): Response[IO] = failure(DomainError(code,detail))
     signIn(address,plane,rejected("rate-limited","too many login attempts")) { attempt =>
       boundedBody(r,math.min(config.maxBodyBytes,Http.loginBodyBytes)).flatMap { raw =>
         val request=Wire.decode(LoginRequest.codecJson,Wire.parse(raw))
-        plane.gate.run(IO.blocking(auth.legacyLogin(attempt,request,presentedSession(r)))).flatMap {
+        plane.gate.run(IO.blocking(auth.legacyLogin(attempt,request,presentedSession(r)))).recover { case _: Auth.DerivationsUsedUp => None }.flatMap {
           case None => IO.pure(Http.SignInAnswer(retryAfter(rejected("unavailable","login capacity exhausted"),ImperativeAccountApi.UnavailableRetryAfterSeconds),false))
           case Some(LoginOutcome.Established((response,secret))) =>
             IO.pure(Http.SignInAnswer(json(Status.Ok,Wire.encode(LoginResponse.codecJson,response)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds)),true))

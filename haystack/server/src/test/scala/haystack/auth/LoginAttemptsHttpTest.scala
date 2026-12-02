@@ -46,7 +46,7 @@ abstract class LoginAttemptsHttpContract(adapter:StorageAdapter) extends Contrac
   private def retryAfter(response:Response[IO]):Option[String]=response.headers.get(CIString("Retry-After")).map(_.head.value)
   private val WrongPassword="synthetic-wrong-password"
 
-  test("with accounts from the configuration only, a client's ten wrong passwords in a minute each run one sign-in transaction that rolls back; "+
+  test("with accounts from the configuration only, a client's ten wrong passwords in a minute each run two sign-in transactions that roll back; "+
       "the eleventh, with a stale session cookie, is 429 with Retry-After and makes no call of the store, its request log line included, "+
       "also under a percent-encoded spelling of the path; another client behind the same proxy is admitted, and its later failed "+
       "sign-in with its session is logged with its account; the first client again after the window ["+adapter.label+"]") { directory { dir=>
@@ -59,7 +59,9 @@ abstract class LoginAttemptsHttpContract(adapter:StorageAdapter) extends Contrac
         send=(request:Request[IO])=>http.routes(ws).orNotFound(request).flatMap(response=>response.bodyText.compile.string.as(response))
         wrong<-(1 to 10).toVector.traverse(_=>counted.flatMap(before=>
           send(signIn("198.51.100.7",WrongPassword)).flatMap(response=>counted.map(after=>(response.status.code,after.zip(before).map(_-_).takeRight(3))))))
-        _=assertEquals(wrong.distinct,Vector((401,Vector(1,0,1))))
+        // A sign-in is two transactions (owner decision Q266: no password is verified while one is open): the one that
+        // ends for want of the password's verification, and the one that finds it made and refuses. Neither commits.
+        _=assertEquals(wrong.distinct,Vector((401,Vector(2,0,2))))
         _=clock.advance(Duration.ofSeconds(20))
         before<-counted
         refused<-send(withStaleSession(signIn("198.51.100.7",WrongPassword)))

@@ -29,9 +29,13 @@ object AccountSql {
   }
   private def accounts(c: Connection): Accounts = new Accounts(new PostgresAccounts(c), Clock.systemUTC())
   def reconcile(c: Connection, users: Vector[AccountUser]): Unit = accounts(c).reconcile(users)
-  def login(c: Connection, users: Vector[AccountUser], login: String, password: String): AccountSession = accounts(c).login(users, login, password)
-  def loginReplacing(c: Connection, users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin =
-    accounts(c).loginReplacing(users, login, password, previous)
+  /** The declared sign-in on the caller's connection. `derived` holds the password derivations made before the caller's
+    * transaction began: nothing is derived on the connection, and a transaction that was not given the derivation its
+    * rows ask for ends `DerivationRequired` before any lock and any write (`PasswordDerivations` runs it again). */
+  def login(c: Connection, users: Vector[AccountUser], login: String, password: String, derived: Derived): AccountSession =
+    accounts(c).login(users, login, password, derived)
+  def loginReplacing(c: Connection, users: Vector[AccountUser], login: String, password: String, derived: Derived, previous: Option[String]): AccountLogin =
+    accounts(c).loginReplacing(users, login, password, derived, previous)
   def establish(c: Connection, users: Vector[AccountUser], userId: String, previous: Option[String]): AccountLogin =
     accounts(c).establish(users, userId, previous)
   def lockOwners(c: Connection, declarative: Vector[String], imperative: Vector[String]): Unit = accounts(c).lockOwners(declarative, imperative)
