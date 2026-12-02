@@ -2,8 +2,8 @@ import { execFileSync } from "node:child_process";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
-import { CONFIG_DIR_NAME, ProjectTrustStore, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { ScopedSettingsController, applyScopedSettingsChanges, readJsonPreferences, resolveScopedSettingsValues, scopedBooleanField, writeJsonPreferences, type ScopedSettingChange, type ScopedSettingsScope, type ScopedSettingsSnapshot } from "@ponygirls/pi-settings";
+import { CONFIG_DIR_NAME, ProjectTrustStore, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { ScopedSettingsController, applyScopedSettingsChanges, readJsonPreferences, scopedBooleanField, writeJsonPreferences, type ScopedSettingChange, type ScopedSettingsScope, type ScopedSettingsSnapshot } from "@ponygirls/pi-settings";
 import { DISCOVERY_KEYS, DISCOVERY_OFF, type Discovery } from "../context-rules/rules.ts";
 
 const KEYS = ["enabled", "mainNested", ...DISCOVERY_KEYS] as const;
@@ -11,6 +11,7 @@ type Preferences = Discovery & { enabled: boolean; mainNested: boolean };
 const ALL_OFF: Readonly<Preferences> = Object.freeze({ enabled: false, mainNested: false, ...DISCOVERY_OFF });
 const DEFAULTS: Readonly<Preferences> = Object.freeze({ enabled: false, mainNested: true, nested: true, worktree: true, parent: true, global: true });
 const FILE = "archeologist.json";
+const EMPTY = Object.freeze({ version: 1 });
 const ENTRY = "archeologist.preferences";
 export const discoveryFields = {
   enabled: scopedBooleanField("Archeologist enabled", "Run automatic instruction discovery and show the editor badge."),
@@ -26,18 +27,38 @@ export function isMainSetting(key: string): boolean {
 }
 
 type Context = Pick<ExtensionContext, "cwd" | "sessionManager" | "isProjectTrusted">;
-function decode(raw: unknown): Partial<Preferences> {
+function document(raw: unknown): Record<string, unknown> {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw) || !("version" in raw) || raw.version !== 1) throw new Error("Invalid Archeologist preferences version");
+  return raw as Record<string, unknown>;
+}
+function enabled(raw: unknown): boolean | undefined {
+  const own = document(raw);
+  if (!Object.hasOwn(own, "enabled")) return undefined;
+  const value = own.enabled;
+  if (typeof value !== "boolean") throw new Error("Invalid Archeologist preference: enabled");
+  return value;
+}
+function decode(raw: unknown): Partial<Preferences> {
   const values: Partial<Preferences> = {};
-  for (const [key, value] of Object.entries(raw)) {
+  for (const [key, value] of Object.entries(document(raw))) {
     if (key === "version") continue;
     if (!KEYS.some(k => k === key) || typeof value !== "boolean") throw new Error(`Invalid Archeologist preference: ${key}`);
     values[key as keyof Preferences] = value;
   }
   return values;
 }
-function read(path: string): Partial<Preferences> {
-  return readJsonPreferences(path, () => ({}), decode, "Archeologist preferences");
+function read<T>(path: string, decode: (raw: unknown) => T): T {
+  return readJsonPreferences(path, () => decode(EMPTY), decode, "Archeologist preferences");
+}
+function sessionDocument(sessionId: string, entries: readonly SessionEntry[]): unknown {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.type !== "custom" || entry.customType !== ENTRY) continue;
+    const data = entry.data as { sessionId?: unknown; values?: unknown } | null;
+    if (!data || typeof data.sessionId !== "string") throw new Error("Invalid Archeologist session preference");
+    if (data.sessionId === sessionId) return data.values;
+  }
+  return EMPTY;
 }
 function projectScope(cwd: string, agentDir: string) {
   const dir = join(realpathSync(cwd), CONFIG_DIR_NAME), path = join(dir, FILE);
@@ -53,13 +74,13 @@ function projectScope(cwd: string, agentDir: string) {
   return { dir, path, project, file };
 }
 
-function projectOverrides(cwd: string, agentDir: string): Partial<Preferences> {
-  const target = projectScope(cwd, agentDir);
-  if (!target?.file) return {};
+function readProject<T>(cwd: string, agentDir: string, target: NonNullable<ReturnType<typeof projectScope>>, decode: (raw: unknown) => T): T {
+  if (!target.file) return decode(EMPTY);
   const fd = openSync(target.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const current = fstatSync(fd, { bigint: true });
-    if (current.dev !== target.file.dev || current.ino !== target.file.ino || current.nlink !== 1n || !projectScope(cwd, agentDir)) return {};
+    const named = projectScope(cwd, agentDir)?.file;
+    if (!named || current.dev !== target.file.dev || current.ino !== target.file.ino || current.nlink !== 1n || current.dev !== named.dev || current.ino !== named.ino) return decode(EMPTY);
     try { return decode(JSON.parse(readFileSync(fd, "utf8"))); }
     catch (cause) { throw new Error(`Invalid Archeologist preferences in ${target.path}`, { cause }); }
   } finally { closeSync(fd); }
@@ -72,19 +93,46 @@ export class InstructionPreferences {
   snapshot(ctx: Context): ScopedSettingsSnapshot<Preferences> {
     const targets = { global: join(this.agentDir, FILE), project: join(ctx.cwd, CONFIG_DIR_NAME, FILE), session: ctx.sessionManager.getSessionId() };
     const projectTrusted = ctx.isProjectTrusted() === true && new ProjectTrustStore(this.agentDir).get(ctx.cwd) === true;
-    let session: Partial<Preferences> = {};
-    for (const entry of ctx.sessionManager.getEntries()) {
-      if (entry.type !== "custom" || entry.customType !== ENTRY) continue;
-      const data = entry.data as { sessionId?: unknown; values?: unknown } | null;
-      if (!data || typeof data.sessionId !== "string") throw new Error("Invalid Archeologist session preference");
-      if (data.sessionId === targets.session) session = decode(data.values);
-    }
-    return { targets, defaults: DEFAULTS, managed: read(join(this.agentDir, "archeologist-defaults.json")), global: read(targets.global), project: projectTrusted ? projectOverrides(ctx.cwd, this.agentDir) : {}, projectTrusted, session };
+    const session = decode(sessionDocument(targets.session, ctx.sessionManager.getEntries()));
+    const target = projectTrusted ? projectScope(ctx.cwd, this.agentDir) : null;
+    return { targets, defaults: DEFAULTS, managed: read(join(this.agentDir, "archeologist-defaults.json"), decode), global: read(targets.global, decode),
+      project: target ? readProject(ctx.cwd, this.agentDir, target, decode) : {}, projectTrusted, session };
   }
 
-  effective(ctx: Context): Preferences {
-    const configured = resolveScopedSettingsValues(discoveryFields, KEYS, this.snapshot(ctx), "session");
-    return configured.enabled ? configured : { ...ALL_OFF };
+  effective(ctx: Context, entries?: readonly SessionEntry[]): Preferences {
+    const layers = [
+      () => sessionDocument(ctx.sessionManager.getSessionId(), entries ?? ctx.sessionManager.getEntries()),
+      () => this.automaticProject(ctx),
+      () => read(join(this.agentDir, FILE), document),
+      () => read(join(this.agentDir, "archeologist-defaults.json"), document),
+    ];
+    const reached: unknown[] = [];
+    let active: boolean | undefined;
+    for (const layer of layers) {
+      const raw = layer();
+      reached.push(raw);
+      active = enabled(raw);
+      if (active !== undefined) break;
+    }
+    if (!active) return { ...ALL_OFF };
+    const [session, project, global, managed] = layers.map((layer, i) => decode(i < reached.length ? reached[i] : layer()));
+    return { ...DEFAULTS, ...managed, ...global, ...project, ...session };
+  }
+
+  private automaticProject(ctx: Context): unknown {
+    if (!ctx.isProjectTrusted()) return EMPTY;
+    const hasSavedGrant = () => new ProjectTrustStore(this.agentDir).getReadOnly(ctx.cwd) === true;
+    let target: ReturnType<typeof projectScope>;
+    try {
+      const dir = join(ctx.cwd, CONFIG_DIR_NAME);
+      if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() || !lstatSync(join(dir, FILE), { throwIfNoEntry: false })) return EMPTY;
+      target = projectScope(ctx.cwd, this.agentDir);
+    } catch (error) {
+      if (hasSavedGrant()) throw error;
+      return EMPTY;
+    }
+    if (!target?.file || !hasSavedGrant()) return EMPTY;
+    return readProject(ctx.cwd, this.agentDir, target, document);
   }
 
   controller(pi: Pick<ExtensionAPI, "appendEntry">, ctx: Context, available: () => boolean, applied: () => void): ScopedSettingsController<Preferences> {

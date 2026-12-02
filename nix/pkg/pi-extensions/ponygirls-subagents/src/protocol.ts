@@ -247,6 +247,7 @@ export interface InitializePayload {
   taskText: string | null;
   profile: "reader" | "writer";
   instructionHash: string;
+  verifyInstalledInstructions?: boolean;
   /** Skills and context files the child's session lists (its loader discovers none). */
   instructions: InstructionSet;
   model: { provider: string; id: string; thinkingLevel: string };
@@ -360,6 +361,9 @@ export function validateInitializePayload(raw: unknown): { ok: true; value: Init
   }
   if (!Number.isInteger(p["executionGeneration"])) {
     return { ok: false, error: err("INVALID", "initialize.executionGeneration required") };
+  }
+  if (p["verifyInstalledInstructions"] !== undefined && typeof p["verifyInstalledInstructions"] !== "boolean") {
+    return { ok: false, error: err("INVALID", "initialize.verifyInstalledInstructions must be boolean") };
   }
   const resultLimit = p["resultLimit"];
   if (resultLimit !== undefined && (!Number.isInteger(resultLimit) || (resultLimit as number) < RESULT_TEXT_MAX || (resultLimit as number) > RESULT_TEXT_HARD_MAX)) {

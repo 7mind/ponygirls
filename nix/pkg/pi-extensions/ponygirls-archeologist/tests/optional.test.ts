@@ -8,8 +8,8 @@ import { createAgentSession, createEventBus, DefaultResourceLoader, SessionManag
 import { KeybindingsManager, TUI_KEYBINDINGS, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { renderLayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";
 import { BORDER_ORDER, PLAIN_THEME } from "@ponygirls/pi-ui";
-import { requestAdmission, requestInventory } from "../../context-rules/bridge.ts";
-import { DISCOVERY_OFF } from "../../context-rules/rules.ts";
+import { ADMISSION_PROVIDER_CHANNEL, requestInventory } from "../../context-rules/bridge.ts";
+import { observeAdmissions } from "./admission-fixture.ts";
 
 const main = fileURLToPath(new URL("..", import.meta.url));
 const sub = fileURLToPath(new URL("../../ponygirls-subagents", import.meta.url));
@@ -21,6 +21,8 @@ test("reloading either optional extension revokes the previous session's command
   process.env.PI_CODING_AGENT_DIR = agentDir;
   t.after(() => { if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous; });
   const eventBus = createEventBus();
+  let publications = 0;
+  eventBus.on(ADMISSION_PROVIDER_CHANNEL, () => { publications++; });
   const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, eventBus });
   await resourceLoader.reload();
   const sessionManager = SessionManager.inMemory(cwd);
@@ -32,9 +34,8 @@ test("reloading either optional extension revokes the previous session's command
     await session.reload();
     const commands = session.extensionRunner.getRegisteredCommands().map(c => c.name);
     assert.deepEqual(commands.filter(name => name === "agents" || name === "archeologist").sort(), extensions.map(p => p === main ? "archeologist" : "agents").sort());
-    assert.deepEqual(requestAdmission(eventBus, binding), extensions.includes(main) ? { mainFiles: [], grants: DISCOVERY_OFF } : undefined);
+    assert.equal(publications, 0);
     assert.deepEqual(requestInventory(eventBus, binding), extensions.includes(sub) ? [] : undefined);
-    assert.equal(requestAdmission(eventBus, { ...binding, rootSessionId: "another-session" }), undefined);
     assert.equal(requestInventory(eventBus, { ...binding, cwd: root }), undefined);
   }
 });
@@ -49,7 +50,7 @@ test("Pi dispatches the branch badge to the existing pane without a model reques
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
     rmSync(root, { recursive: true, force: true });
   });
-  const eventBus = createEventBus();
+  const eventBus = createEventBus(), bridge = observeAdmissions(eventBus);
   const resourceLoader = new DefaultResourceLoader({
     cwd, agentDir, eventBus, additionalExtensionPaths: [main],
     agentsFilesOverride: ({ agentsFiles }) => ({ agentsFiles: agentsFiles.filter(file => file.path === native) }),
@@ -99,7 +100,10 @@ test("Pi dispatches the branch badge to the existing pane without a model reques
   };
   const assertDisabled = () => {
     assert.equal(widgets.has("archeologist"), false);
-    assert.deepEqual(requestAdmission(eventBus, binding), { mainFiles: [], grants: DISCOVERY_OFF });
+    assert.notEqual(bridge.read(binding)?.grants.nested, true);
+    assert.notEqual(bridge.read(binding)?.grants.worktree, true);
+    assert.notEqual(bridge.read(binding)?.grants.parent, true);
+    assert.notEqual(bridge.read(binding)?.grants.global, true);
   };
   assertDisabled();
   await session.prompt("/archeologist");
@@ -107,7 +111,7 @@ test("Pi dispatches the branch badge to the existing pane without a model reques
   save = true;
   await session.prompt("/archeologist");
   assert.equal(badge().render(80)[0].trim(), "🏺");
-  assert.deepEqual(requestAdmission(eventBus, binding), { mainFiles: [], grants: { nested: true, worktree: true, parent: true, global: true } });
+  assert.deepEqual(bridge.read(binding), { mainFiles: [], grants: { nested: true, worktree: true, parent: true, global: true } });
   await session.prompt("/archeologist off");
   assertDisabled();
   const entries = [...sessionManager.getEntries()];

@@ -69,8 +69,8 @@ import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { Tool as AiTool, ToolCall as AiToolCall } from "@earendil-works/pi-ai";
 import type { InitializeResponse, IpcEnvelope, ProviderAdmissionPayload, ProviderAdmissionResponse, WorkerEvent } from "./protocol.ts";
 import { MAX_PAYLOAD_BYTES } from "./protocol.ts";
-import { allocationIntent, releaseAllocationIntent, type AllocationIntent, pendingWorkspace, publicationCheck, releasePendingWorkspace, unlockPublishedWorkspace, type PendingWorkspace } from "./pending-workspace.ts";
-import { worktreeClaim, GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
+import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, releaseAllocationIntent, type AllocationIntent, pendingWorkspace, publicationCheck, releasePendingWorkspace, unlockPublishedWorkspace, type PendingWorkspace } from "./pending-workspace.ts";
+import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 
 export type CallerId = AgentId | "governor" | "user";
 
@@ -390,6 +390,7 @@ export interface SupervisorOptions {
   deterministic?: boolean;
   /** Host agent dir whose credential store workers open live (no copies). */
   hostAgentDir?: string;
+  instructionAgentDir?: string;
   discovery?: () => Admission | undefined;
   /** Live governing-session tool registry (revoked on reload/replacement/disposal). */
   governingRegistry?: () => GoverningRegistry | null;
@@ -1590,8 +1591,20 @@ export class Supervisor implements GateHost {
     for (const outcome of cancelled) if (outcome.status === "rejected") throw outcome.reason;
   }
 
+  private replaySpawn(requestId: string, digest: string): SpawnResult | null {
+    const prior = this.store.loadCommand(requestId);
+    if (!prior) return null;
+    const b = prior.body as { agentId?: string; path?: string; taskRunId?: string; profile?: string; digest?: string };
+    const rt = typeof b.agentId === "string" ? this.agents.get(b.agentId) : undefined;
+    if (prior.kind !== "agent.spawned" || b.digest !== digest || !rt) throw err("DUPLICATE_REQUEST", `conflicting reuse of requestId ${requestId}`);
+    const prev = rt.record;
+    return { agentId: prev.id, path: b.path ?? "", taskRunId: b.taskRunId ?? "", generation: 1, profile: b.profile ?? "", isolation: prev.grants.isolation, workdir: prev.allocation.workdir, status: prev.observed, ...modelView(rt) };
+  }
+
   async spawn(caller: CallerId, params: SpawnParams, requestId: string, signal?: AbortSignal): Promise<SpawnResult> {
     const digest = payloadDigest({ caller, params });
+    const committed = this.replaySpawn(requestId, digest);
+    if (committed) return committed;
     const inFlight = this.spawnCommands.get(requestId);
     if (inFlight) {
       if (digest !== inFlight.digest) throw err("DUPLICATE_REQUEST", `conflicting reuse of requestId ${requestId}`);
@@ -1599,16 +1612,8 @@ export class Supervisor implements GateHost {
     }
     const ownerRun = this.agents.get(caller)?.activeRun;
     const result = this.spawnTransition(async () => {
-      const prior = this.store.loadCommand(requestId);
-      if (prior) {
-        const b = prior.body as { agentId?: string; path?: string; taskRunId?: string; profile?: string; digest?: string };
-        if (prior.kind === "agent.spawned" && b.digest === digest && typeof b.agentId === "string" && this.agents.has(b.agentId)) {
-          const rt = this.agents.get(b.agentId)!;
-          const prev = rt.record;
-          return { result: { agentId: b.agentId, path: b.path ?? "", taskRunId: b.taskRunId ?? "", generation: 1, profile: b.profile ?? "", isolation: prev.grants.isolation, workdir: prev.allocation.workdir, status: prev.observed, ...modelView(rt) } };
-        }
-        throw err("DUPLICATE_REQUEST", `conflicting reuse of requestId ${requestId}`);
-      }
+      const committed = this.replaySpawn(requestId, digest);
+      if (committed) return { result: committed };
       // Admission hold: no new agents while held (billing uncommitted,
       // retained faults, or suspend/dispose) — before capacity or records.
       const spawnHold = this.admissionHoldError();
@@ -1683,7 +1688,7 @@ export class Supervisor implements GateHost {
       const ownerNames = localNames.length && Array.isArray(selection) ? selection.filter(name => !localNames.includes(name)) : selection;
       let instructions = selectInstructions(available, params.skills ?? null, localNames.length && !ownerNames?.length ? null : ownerNames);
       const sources: Record<string, InstructionSource> = {};
-      const classify = (path: string) => parentRt ? parentRt.record.discovery?.sources[path] : mainFiles.some(f => f.path === path) ? "project" : ownerSource(path, governor!.cwd, this.opts.hostAgentDir, PROJECT_CONTEXT_FILE_NAMES);
+      const classify = (path: string) => parentRt ? parentRt.record.discovery?.sources[path] : mainFiles.some(f => f.path === path) ? "project" : ownerSource(path, governor!.cwd, this.opts.instructionAgentDir, PROJECT_CONTEXT_FILE_NAMES);
       const automatic: ContextFile[] = [];
       for (const source of ["global", "project"] as const) {
         if (!discovery[source === "project" ? "parent" : source]) continue;
@@ -1724,17 +1729,19 @@ export class Supervisor implements GateHost {
         throw err(charged.code, `${charged.message}. ${recovery} close_agent releases open-agent capacity after subtree cleanup; the governor may close any descendant, including nested agents. Closed identities cannot resume; history, worktrees, and cumulative usage remain. Closing does not resolve uncertain or background-owned effects.`, { capacity: "open_agents", ...this.scheduler.snapshot(), reusableAgentIds: gateSpec ? [] : reusable.map((rt) => rt.record.id), modelSwitchAgentIds: gateSpec ? [] : switchable.map((rt) => rt.record.id) });
       }
       const agentId = randomUUID();
+      const tmpDir = join(this.rootDir, "tmp", agentId);
+      let ownsTmp = false;
       let resident: LeaseTicket | null = null;
       let allocated: WorkspaceAllocation | null = null;
       let staged: PendingWorkspace | null = null;
       let intent: AllocationIntent | null = null;
       const beforeAdd: BeforeWorktreeAdd = destination => {
-        const tmp = join(this.rootDir, "tmp", agentId);
-        mkdirSync(dirname(tmp), { recursive: true });
-        mkdirSync(tmp);
-        try { intent = allocationIntent(tmp, destination); }
-        catch (error) { rmdirSync(tmp); throw error; }
+        intent = allocationIntent(tmpDir, destination, agentId);
         this.store.append("workspace.allocating", { agentId, intent });
+        installAllocationClaim(intent, agentId, identified => {
+          this.store.append("workspace.allocating", { agentId, intent: identified });
+          intent = identified;
+        });
       };
       let publishing = false;
       const ownedWorktree = (allocation: WorkspaceAllocation): WorktreeAllocation | null => {
@@ -1757,14 +1764,13 @@ export class Supervisor implements GateHost {
           }
           return;
         }
-        if (!allocated) return;
         if (staged) {
           releasePendingWorkspace(this.workspace, staged, this.rootDir, agentId);
           this.store.append("workspace.released", { agentId });
           return;
         }
-        const wt = ownedWorktree(allocated), cleanup = wt ? this.releaseQuietly(wt) : "";
-        rmSync(allocated.tmpDir, { force: true, recursive: true });
+        const wt = allocated && ownedWorktree(allocated), cleanup = wt ? this.releaseQuietly(wt) : "";
+        if (ownsTmp) rmdirSync(tmpDir);
         if (cleanup) throw err("WORKSPACE_UNAVAILABLE", cleanup);
       };
       try {
@@ -1773,12 +1779,18 @@ export class Supervisor implements GateHost {
         if (!resident) {
           throw err("CAPACITY_EXCEEDED", `${this.residentSaturation()} (not open-agent exhaustion); wait for running workers/checkpoints to settle so idle workers can be evicted automatically; closing an agent also releases its capacity but does not resolve uncertain or background-owned effects`, { capacity: "resident_workers", ...this.scheduler.snapshot() });
         }
-        const allocation = this.bindWorkspace(agentId, params.profile, isolation, { ownerWorkdir, sourceWorkdir, checkout, prepared, reg: reg ?? null, baseCommit: params.baseCommit ?? null, instructions, stagingId: discovery.worktree ? agentId : undefined, beforeAdd: discovery.worktree ? beforeAdd : undefined });
+        try { mkdirSync(tmpDir); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          mkdirSync(dirname(tmpDir), { recursive: true });
+          mkdirSync(tmpDir);
+        }
+        ownsTmp = true;
+        const allocation = this.bindWorkspace(tmpDir, params.profile, isolation, { ownerWorkdir, sourceWorkdir, checkout, prepared, reg: reg ?? null, baseCommit: params.baseCommit ?? null, instructions, stagingId: discovery.worktree ? agentId : undefined, beforeAdd: discovery.worktree ? beforeAdd : undefined });
         allocated = allocation;
         const reused = new Set(allocation.readRoots);
         if (!ownedWorktree(allocation) && allocation.workdir !== allocation.tmpDir) reused.add(allocation.workdir);
         this.assertReusableDirectories(reused);
-        mkdirSync(allocation.tmpDir, { recursive: true });
         const publishSpawn = async (local: ContextFile[]): Promise<SpawnResult> => {
           if (admitted) {
             for (const file of local) sources[file.path] = "project";
@@ -1843,6 +1855,7 @@ export class Supervisor implements GateHost {
           this.agents.set(agentId, rt);
           if (parentRt) parentRt.record.activeDescendants++;
           this.store.recordCommand(requestId, spawnedRecord);
+          clear();
           record.lastEventSeq = spawnedRecord.seq;
           if (gateSpec) {
             // Every panel identity exists before the main agent is dispatched.
@@ -1869,7 +1882,7 @@ export class Supervisor implements GateHost {
         const sandbox = this.sandboxOf({ grants: granted.grants, allocation }, allocation.readRoots);
         const controller = new AbortController();
         const lifetime = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-        const workspace = pendingWorkspace(allocation.tmpDir, ownedWorktree(allocation));
+        const workspace = pendingWorkspace(allocation.tmpDir, ownedWorktree(allocation), intent);
         this.store.append("workspace.staged", { agentId, workspace });
         staged = workspace;
         const checkWorkspace = publicationCheck(workspace, allocation.workdir, agentId);
@@ -1901,7 +1914,7 @@ export class Supervisor implements GateHost {
         return { result: lookup.then(files => finish({ files }), error => finish({ error })) };
       } catch (error) { release(); throw error; }
     });
-    const clear = () => { this.spawnCommands.delete(requestId); };
+    const clear = () => { if (this.spawnCommands.get(requestId)?.result === result) this.spawnCommands.delete(requestId); };
     void result.then(clear, clear);
     this.spawnCommands.set(requestId, { digest, result });
     return result;
@@ -1930,8 +1943,8 @@ export class Supervisor implements GateHost {
   }
 
   private requireInstructionDirectory(): string {
-    if (!this.opts.hostAgentDir) throw err("INVALID", "Agent directory unavailable for instruction discovery");
-    return this.opts.hostAgentDir;
+    if (!this.opts.instructionAgentDir) throw err("INVALID", "Agent directory unavailable for instruction discovery");
+    return this.opts.instructionAgentDir;
   }
 
   private heldInstructions(record: AgentRecord): InstructionSet {
@@ -2050,9 +2063,7 @@ export class Supervisor implements GateHost {
       }
       for (let dir = resolved; !checked.has(dir); dir = dirname(dir)) {
         checked.add(dir);
-        if (!existsSync(join(dir, ".git"))) continue;
-        const checkout = this.workspace.describeCheckout(dir);
-        if (checkout && worktreeClaim(checkout.gitDir)) throw err("CONFLICT", `cannot reuse a staged workspace before its spawn is published: ${resolved}`);
+        if (directoryHasPendingClaim(dir)) throw err("CONFLICT", `cannot reuse a staged workspace before its spawn is published: ${resolved}`);
       }
     }
   }
@@ -2071,12 +2082,11 @@ export class Supervisor implements GateHost {
    *   writers; selected skills' directories are readable in the view.
    */
   private bindWorkspace(
-    agentId: AgentId,
+    tmpDir: string,
     profile: "reader" | "writer",
     isolation: Isolation,
     from: { ownerWorkdir: string; sourceWorkdir: string; checkout: CheckoutInfo | null; prepared: PreparedWorkspace | null; reg: RegisteredRepo | null; baseCommit: string | null; instructions: InstructionSet; stagingId?: string; beforeAdd?: BeforeWorktreeAdd },
   ): WorkspaceAllocation {
-    const tmpDir = join(this.rootDir, "tmp", agentId);
     // The pool namespace new worktree allocations land under, carried from
     // the allocator wrapper (present for pooled allocations only, keeping
     // default records byte-identical).
@@ -2105,7 +2115,7 @@ export class Supervisor implements GateHost {
     const wt = this.allocateWorktree(basename(checkout.workTree), checkout.workTree, from.baseCommit, ", or use isolation none to edit the checkout in place", from.stagingId, from.beforeAdd);
     const workdir = join(wt.worktreePath, relative(checkout.workTree, from.sourceWorkdir));
     if (!existsSync(workdir)) {
-      this.workspace.releaseAllocation(wt, { prune: true });
+      this.workspace.releaseAllocation(wt, { prune: true, exact: true });
       throw err("CONFLICT", `working directory ${relative(checkout.workTree, from.sourceWorkdir)} does not exist at the worktree's base commit`);
     }
     return { kind: "writer", workdir, readRoots: [], writableRoot: wt.worktreePath, git: { workTree: wt.worktreePath, gitDir: wt.gitDir, baseCommit: wt.baseCommit }, repoId: null, tmpDir, external: false, ...birthPool(wt) };
@@ -2134,7 +2144,7 @@ export class Supervisor implements GateHost {
     const wt = this.workspace.allocateWriter(label, checkoutPath, baseCommit ?? "HEAD", this.worktreesDir(), stagingId, beforeAdd);
     if (wt.baseDirty && !baseCommit) {
       // Actionable precondition: an agreed committed base is required.
-      this.workspace.releaseAllocation(wt, { prune: true });
+      this.workspace.releaseAllocation(wt, { prune: true, exact: true });
       throw err("CONFLICT", `checkout has uncommitted changes; supply an explicit base_commit, commit first${alternative}`);
     }
     // Pin the allocation-time physical namespace: the fresh worktree
@@ -2166,7 +2176,7 @@ export class Supervisor implements GateHost {
    */
   private releaseQuietly(allocation: WorktreeAllocation): string {
     try {
-      this.workspace.releaseAllocation(allocation, { prune: true });
+      this.workspace.releaseAllocation(allocation, { prune: true, exact: true });
     } catch (cleanupError) {
       return `; workspace cleanup also failed: ${(cleanupError as Error).message}`;
     }
@@ -2724,7 +2734,7 @@ export class Supervisor implements GateHost {
     if (g.baseCommit === "HEAD") {
       if (!this.birthCommitResolves(adminReal, "HEAD")) throw fail("commit unresolvable");
     } else {
-      const infix = /-([0-9a-f]{12})-\d+$/.exec(leaf)?.[1] ?? "";
+      const infix = stagedWorktreeLeaf(basename(leaf))?.base ?? /-([0-9a-f]{12})-\d+$/.exec(leaf)?.[1] ?? "";
       if (infix === "" || g.baseCommit.slice(0, 12) !== infix) throw fail("commit mismatch");
       if (!this.birthCommitResolves(adminReal, g.baseCommit)) throw fail("commit unresolvable");
     }
@@ -2743,7 +2753,10 @@ export class Supervisor implements GateHost {
    * current-form leaf. Anything else is unprovable, never guessed.
    */
   private provenRetainedLeaf(record: AgentRecord, w: string, wtReal: string, fail: (why: string) => Error): string {
-    const repoId = record.allocation.repoId;
+    const repoId = record.allocation.repoId, base = basename(wtReal);
+    const staged = stagedWorktreeLeaf(base);
+    if (staged && record.discovery?.grants.worktree && staged.agentId === record.id && base === basename(w) &&
+        (!repoId || encodeWorktreeLeaf(repoId, staged.base, staged.agentId) === base)) return `${sep}${base}`;
     if (typeof repoId === "string" && repoId.length > 0) {
       // Historical and unpinned forms share the shape; only the commit
       // infix differs (12-hex hash, or HEAD for allocations recorded
@@ -2758,14 +2771,12 @@ export class Supervisor implements GateHost {
       // returned above): the basename must round-trip through the
       // supported encoder for the exact recorded ID — hash, commit
       // infix, and counter alike. Anything else is unprovable.
-      const base = basename(wtReal);
       const current = /^wt-h-([0-9a-f]{32})-([0-9a-f]{12})-(\d+)$/.exec(base);
       if (current !== null && base === basename(w) && encodeWorktreeLeaf(repoId, current[2]!, current[3]!) === base) {
         return `${sep}${base}`;
       }
       throw fail("leaf mismatch");
     }
-    const base = basename(wtReal);
     if (!/^wt-(?:(?!\.{1,2}-)[A-Za-z0-9._-]{1,64}|h-[0-9a-f]{32})-(?:[0-9a-f]{12}|HEAD)-\d+$/.test(base) || base !== basename(w)) {
       throw fail("leaf mismatch");
     }
@@ -2952,6 +2963,7 @@ export class Supervisor implements GateHost {
       taskText,
       profile: rt.record.profile,
       instructionHash: rt.record.instructionHash,
+      ...(rt.record.discovery ? { verifyInstalledInstructions: true } : {}),
       instructions: rt.record.instructions,
       model: rt.record.model,
       ...(rt.parentModel !== null ? { providerModel: rt.parentModel } : {}),
@@ -3018,7 +3030,7 @@ export class Supervisor implements GateHost {
       const res = await this.initializeWorker(worker, init, { taskRunId: record.currentTaskRunId ?? undefined, generation: record.executionGeneration });
       if (!res || res.ok !== true) throw err("INVALID", `worker initialize rejected: ${res?.message ?? "unknown"}`);
       rt.thinkingLevel = observedThinkingLevel(res.thinkingLevel);
-      this.registerHistory(rt, res.sessionId, res.sessionFile, "agent", null, undefined, undefined, res.installedInstructionHash);
+      this.registerHistory(rt, res.sessionId, res.sessionFile, "agent", null, undefined, undefined, record.discovery ? res.installedInstructionHash : undefined);
       record.nativeSessionPath = typeof res.sessionFile === "string" ? res.sessionFile : record.nativeSessionPath;
     } catch (e) {
       rt.activeRun = null;
@@ -5089,7 +5101,7 @@ export class Supervisor implements GateHost {
         // Exclude their final, verified prefix before dispatching new inference.
         const reconstructedPrefix = await reconstructedHistoryPrefix(this.rootDir, source);
         if (reconstructedPrefix < initializedPrefix) throw err("RECOVERY_CORRUPT", "restored history shrank during mailbox replay");
-        this.registerHistory(rt, res.sessionId, res.sessionFile, "agent", null, checkpoint.ref.historySourceId ?? null, reconstructedPrefix, res.installedInstructionHash);
+        this.registerHistory(rt, res.sessionId, res.sessionFile, "agent", null, checkpoint.ref.historySourceId ?? null, reconstructedPrefix, rt.record.discovery ? res.installedInstructionHash : undefined);
       } else {
         const reconstructed = await this.reconcileMailbox(rt, worker);
         let prefix = 0;
@@ -5101,7 +5113,7 @@ export class Supervisor implements GateHost {
             throw err("RECOVERY_OWNER_UNCONFIRMED", `mailbox reconstruction has no verified materialized history boundary: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
-        this.registerHistory(rt, res.sessionId, res.sessionFile, "agent", null, undefined, prefix, res.installedInstructionHash);
+        this.registerHistory(rt, res.sessionId, res.sessionFile, "agent", null, undefined, prefix, rt.record.discovery ? res.installedInstructionHash : undefined);
       }
       rt.record.nativeSessionPath = typeof res.sessionFile === "string" ? res.sessionFile : rt.record.nativeSessionPath;
     } catch (e) {

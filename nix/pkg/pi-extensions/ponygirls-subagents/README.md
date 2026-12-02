@@ -163,6 +163,14 @@ or its subdirectories as a working directory, prepared workspace, sandbox read r
 or source for another writer worktree. Reopening the
 session after a crash releases only verified, unpublished allocations. A prepared checkout is never a cleanup target.
 
+**Upgrading with staged worktrees:** Before an updated Pi session reuses a
+workspace from another session, let any pending spawns in the old owner
+finish or roll back, then close that owner. If it crashed, reopen its own
+Subagents root to recover the pending allocations first. Same-root recovery
+still handles the older allocation and staging journal records. Updated
+sessions cannot rely on recognizing pending claims from older processes;
+same-process `/reload` support does not make overlapping versions safe.
+
 Startup ordering is global, inherited project, explicit owner selection, then
 child checkout and named child-local files. At the same path, explicit owner
 text wins over child-local text, and child-local text wins over automatic
@@ -178,9 +186,12 @@ A descendant's automatic discovery cannot exceed either the current settings
 or its direct parent's admitted switches. Gate and one-shot review bundles
 retain their separate, explicit review context and do not run discovery.
 
-The operator pane lists paths confirmed installed by each ordinary worker,
-including explicit selections and closed agents. Missing or legacy delivery
-records leave coverage incomplete. No path inventory is sent to model tools.
+The operator pane lists paths confirmed installed by ordinary workers,
+including explicit selections and closed agents when delivery was verified.
+Workers admitted with discovery record startup delivery evidence. Ordinary
+spawns without discovery do not add that record, so those rows may be
+incomplete even when an explicit selection was delivered. No path inventory
+is sent to model tools.
 Without Archeologist, new admissions remain explicit-only; switching it off
 does not revoke snapshots already admitted.
 
@@ -188,7 +199,15 @@ does not revoke snapshots already admitted.
 
 `~/.pi/agent/subagents-policy.json` is optional; it registers repositories
 for `sandbox` children and sets nesting, model, gate, and capacity limits
-(an invalid file is an error, not a fallback to defaults):
+(an invalid file is an error, not a fallback to defaults).
+An absolute `PI_CODING_AGENT_DIR` makes the Subagents policy, journal, and
+worker credential source unambiguous. For compatibility, Subagents interprets
+relative, empty, and literal `~` values as it did before Archeologist: relative
+paths (including `~`) are literal, and an empty value uses the process working
+directory for policy and journals. An empty value gives workers no approved
+credential store; a literal `~` does not use Pi's resolved store and may leave
+worker models unavailable. Archeologist's global instruction lookup uses Pi's
+resolved agent directory instead.
 
 ```json
 {
@@ -386,6 +405,10 @@ and models are never silently substituted. An unattached reload handoff expires
 after 30 seconds, and a changed/invalid policy intentionally replaces the live
 supervisor so new authority and limits take effect. Session switching, quit, and
 process exit remain terminal for live workers (durable recovery still applies).
+Reloading from a runtime that predates Archeologist keeps ordinary Subagents
+operations available. A new spawn that needs discovery can replace an empty,
+idle legacy runtime; if the legacy runtime holds children or unsettled work,
+that spawn asks you to restart Pi instead. Reload does not stop those workers.
 Generation-scoped governing external tools reject calls made during the detach
 gap; native child tools and provider requests continue independently.
 

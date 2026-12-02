@@ -192,7 +192,7 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
       return { description: "Read status, a result, all reviewer feedback (view=reviews after task settlement), or bounded events. Status includes model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed). Result/review text is paged with offset and nextOffset.", parameters: readParameters(T) };
     case "spawn_agent":
       return {
-        description: "Delegate a task to a new child agent in your subtree. Returns immediately with its id, task-run id, model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed); use wait_agent to join it. You must wait for (or close) your children before finishing. The default 48-agent cap counts open identities, including nested agents and reviewers; close_agent releases slots. A child is never less isolated than you; the parent conversation is not passed. Skills and owner context files require explicit selection; enabled AGENTS.md discovery may add rules independently.",
+        description: "Delegate a task to a new child agent in your subtree. Returns immediately with its id, task-run id, model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed); use wait_agent to join it. You must wait for (or close) your children before finishing. The default 48-agent cap counts open identities, including nested agents and reviewers; close_agent releases slots. A child is never less isolated than you; it can receive only skills and context files you have.",
         parameters: spawnParameters(T, {}),
       };
     case "interrupt_agent":
@@ -218,8 +218,8 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>):
     result_limit: T.Optional(T.Integer({ description: `Characters of the child's final text kept as each task run's result (default ${RESULT_TEXT_MAX}, at most ${RESULT_TEXT_HARD_MAX}; outside that range is refused); read a long result page by page with read_agent offset` })),
     skills: T.Optional(T.Array(T.String(), { description: "Names of your skills to pass to the child (omitted: none)" })),
     all_skills: T.Optional(T.Boolean({ description: "Pass every skill you have (instead of listing skills)" })),
-    context_files: T.Optional(T.Array(T.String(), { description: "Owner-held context file paths to pass. With child worktree discovery enabled, you can also name AGENTS.md or CLAUDE.md files inside the child working directory." })),
-    all_context_files: T.Optional(T.Boolean({ description: "Pass every context file you already hold (instead of listing context_files); does not enumerate the child workspace." })),
+    context_files: T.Optional(T.Array(T.String(), { description: "Paths of your context files (AGENTS.md and the like, as shown in your project context) to pass to the child (omitted: none)" })),
+    all_context_files: T.Optional(T.Boolean({ description: "Pass every context file you have (instead of listing context_files)" })),
     ...extra,
   });
 }

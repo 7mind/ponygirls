@@ -104,7 +104,7 @@ async function fixture(t: TestContext, mode: "text" | "tool" | "compact" | "disc
     ...(flow === "delegated" ? { governingRegistry: () => ({ isActive: () => true, listHandles: () => [parser], getHandle: () => parser, baseCtx: () => ({}) }) } : {}),
     rootId: "parent-model", rootDir: join(root, "root"), store, policy,
     governor: () => ({ model: { provider: PROVIDER, id: MODEL, thinkingLevel: "off" }, cwd: workdir, instructions: mode === "discovery" ? owner : EMPTY_INSTRUCTIONS }),
-    ...(mode === "discovery" ? { discovery: () => ({ grants: discovery, mainFiles: [] }) } : {}),
+    ...(mode === "discovery" ? { instructionAgentDir: hostAgentDir, discovery: () => ({ grants: discovery, mainFiles: [] }) } : {}),
     parentModels: source,
     sdkRoot, hostAgentDir,
     workerFactory: (options) => {
@@ -585,14 +585,14 @@ test("worker inventory survives closure; replay distinguishes accepted snapshots
   writeFileSync(join(f.workdir, "nested/probe.txt"), "probe");
   const child = await f.sup.spawn("governor", { profile: "reader", taskName: "explicit", message: "Read the probe.", contextFiles: [base] }, "explicit");
   await terminal(f.sup, child.agentId, child.taskRunId, 1);
-  const row = { agentId: child.agentId, parentId: null, label: "explicit", state: "settled", paths: [base], complete: true };
+  const row = { agentId: child.agentId, parentId: null, label: "explicit", state: "settled", paths: [], complete: false };
   assert.deepEqual(f.sup.instructionInventory(), [row]);
   assert.ok(JSON.stringify(f.messages[0]).includes("PARENT_SNAPSHOT_ONLY"));
   f.discovery.nested = true;
   const receiver = await f.sup.spawn("governor", { profile: "reader", taskName: "receiver", message: "Read the probe.", contextFiles: [base] }, "receiver");
   await terminal(f.sup, receiver.agentId, receiver.taskRunId, 1);
   await f.sup.close("governor", receiver.agentId, "close-receiver");
-  const received = { ...row, agentId: receiver.agentId, label: "receiver", state: "closed", paths: [base, nested] };
+  const received = { ...row, agentId: receiver.agentId, label: "receiver", state: "closed", paths: [base, nested], complete: true };
   assert.deepEqual(f.sup.instructionInventory(), [row, received]);
   for (const view of [f.sup.list("governor"), f.sup.read("governor", receiver.agentId, "events", 0, 100, null)]) {
     assert.ok(!JSON.stringify(view).includes(nested)); assert.ok(!JSON.stringify(view).includes("ONLY_THE_RECIPIENT_KNOWS"));

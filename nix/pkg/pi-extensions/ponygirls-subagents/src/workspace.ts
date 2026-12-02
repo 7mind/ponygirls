@@ -106,6 +106,13 @@ export function encodeWorktreeLeaf(repoId: string, commitShort: string, unique: 
   return `wt-h-${digest}-${commitShort}-${unique}`;
 }
 
+export const STAGED_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+
+export function stagedWorktreeLeaf(leaf: string): { base: string; agentId: string } | null {
+  const m = /^wt-(.{1,64})-([a-f0-9]{12})-([a-f0-9-]{36})$/.exec(leaf);
+  return m && SAFE_LEAF_ID.test(m[1]!) && STAGED_ID.test(m[3]!) ? { base: m[2]!, agentId: m[3]! } : null;
+}
+
 /** Host environment without inherited GIT_* overrides. */
 function gitEnv(): Record<string, string> {
   const env: Record<string, string> = {};
@@ -174,7 +181,7 @@ export class GitWorkspaceManager implements WorkspaceManager {
     const status = git(checkoutPath, ["status", "--porcelain"]);
     const baseDirty = status.ok && status.out.length > 0;
     mkdirSync(destDir, { recursive: true });
-    const worktreePath = join(destDir, encodeWorktreeLeaf(repoId, resolved.slice(0, 12), Date.now()));
+    const worktreePath = join(destDir, encodeWorktreeLeaf(repoId, resolved.slice(0, 12), stagingId ?? Date.now()));
     const commonDir = git(checkoutPath, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
     if (!commonDir.ok) throw err("WORKSPACE_UNAVAILABLE", commonDir.message);
     beforeAdd?.({ checkoutPath, commonDir: commonDir.out, worktreePath, baseCommit: resolved });

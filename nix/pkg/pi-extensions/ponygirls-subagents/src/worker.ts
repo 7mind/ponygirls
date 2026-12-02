@@ -120,7 +120,7 @@ interface SdkModules {
 /** pi's ResourceLoader contract (opaque results). */
 interface ResourceLoaderLike {
   getExtensions(): unknown;
-  getSkills(): unknown;
+  getSkills(): { skills: unknown[] };
   getPrompts(): unknown;
   getThemes(): unknown;
   getAgentsFiles(): { agentsFiles: ContextFile[] };
@@ -1623,7 +1623,7 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
   setRequestIdentityEnv(init.taskRunId, init.executionGeneration);
 
   let session: WorkerSession;
-  let installedInstructionHash: string;
+  let installedInstructionHash: string | undefined;
   let parentProvider: ParentModelProvider | null = null;
   try {
     const sdk = await loadSdk();
@@ -1724,7 +1724,9 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
       tools: init.tools,
       customTools,
     })) as { session: WorkerSession });
-    installedInstructionHash = instructionHash({ contextFiles: resourceLoader.getAgentsFiles().agentsFiles, skills: init.instructions.skills });
+    if (init.verifyInstalledInstructions === true) {
+      installedInstructionHash = instructionHash(parseInstructionSet({ contextFiles: resourceLoader.getAgentsFiles().agentsFiles, skills: resourceLoader.getSkills().skills }));
+    }
     if (session.model.provider !== model["provider"] || session.model.id !== model["id"]) {
       throw new Error("MODEL_UNAVAILABLE: restored worker did not select the admitted model");
     }
@@ -1763,7 +1765,7 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
   await decorateProviderGuard(session, { provider: init.model.provider, id: init.model.id, thinkingLevel: init.model.thinkingLevel }, parentProvider);
   ack(env.requestId, {
     sessionId: session.sessionId,
-    installedInstructionHash,
+    ...(installedInstructionHash !== undefined ? { installedInstructionHash } : {}),
     sessionFile: session.sessionManager.getSessionFile() ?? null,
     thinkingLevel: session.thinkingLevel,
     ...(state.collector !== null ? { collector: { name: state.collector.name, ready: state.collector.ready } } : {}),
