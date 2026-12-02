@@ -26,11 +26,28 @@ object McpPresentation {
     s"${instead.tool} result exceeds the ${McpRunLimits.maximumResultBytes}-byte limit of responseFormat text (readable text plus structuredContent). Instead use: "+
       (jsonAlternative::instead.alternatives).mkString("; ")+"."
 
-  def result(value: Result,selected: McpResponseFormat,sessionId: Option[String],instead: McpTextAlternatives): Json = {
+  /** The member of a result's `_meta` that holds the id of the session a read resolved from a producer's session id. */
+  val namedSession = "sessionId"
+  /** `value` with the session its read resolved (`named`), for a read that named its session by the producer's id. */
+  private def resolved(value: Json,named: Option[String]): Json =
+    named.fold(value)(id => value.mapObject(_.add("_meta",Json.obj(namedSession->Json.fromString(id)))))
+  /** The session a result presents: the one its read resolved from a producer's session id, which the result carries in
+    * `_meta` (the one place that id is kept: the read writes it, the text and its projection for a model read it),
+    * else the `sessionId` of the request. */
+  private def presentedSession(arguments: Json,value: Json): Option[String] = value.hcursor.downField("_meta").focus match {
+    case None => arguments.hcursor.get[String]("sessionId").toOption
+    case Some(meta) =>
+      Check(meta.asObject.exists(_.keys.toSet==Set(namedSession)),"mcp-result-limit","invalid result metadata")
+      Some(meta.hcursor.get[String](namedSession).fold(_ => throw DomainError("mcp-result-limit","invalid result metadata"),identity))
+  }
+  def result(value: Result,selected: McpResponseFormat,sessionId: Option[String],instead: McpTextAlternatives): Json = result(value,selected,sessionId,None,instead)
+  /** `named`: the id of the session that was read, when the request named it by the producer's id. The result then
+    * carries it as `_meta.sessionId`, in both formats, and its text is rendered of that session. */
+  def result(value: Result,selected: McpResponseFormat,sessionId: Option[String],named: Option[String],instead: McpTextAlternatives): Json = {
     val canonical=Wire.encode(Result.codecJson,value)
     selected match {
-      case McpResponseFormat.Json => content(canonical.noSpaces,false)
-      case McpResponseFormat.Text => bounded(content(McpText.render(value,sessionId),false).mapObject(_.add("structuredContent",canonical)),textLimitDetail(instead))
+      case McpResponseFormat.Json => resolved(content(canonical.noSpaces,false),named)
+      case McpResponseFormat.Text => bounded(resolved(content(McpText.render(value,named.orElse(sessionId)),false).mapObject(_.add("structuredContent",canonical)),named),textLimitDetail(instead))
     }
   }
   def failure(value: Failure,selected: McpResponseFormat): Json = selected match {
@@ -46,7 +63,7 @@ object McpPresentation {
   def modelContent(arguments: Json,value: Json): String = format(arguments) match {
     case McpResponseFormat.Json => value.noSpaces
     case McpResponseFormat.Text =>
-      Check(value.asObject.exists(_.keys.toSet==Set("content","isError","structuredContent")),"mcp-result-limit","invalid text result envelope")
+      Check(value.asObject.exists(members => (members.keys.toSet-"_meta")==Set("content","isError","structuredContent")),"mcp-result-limit","invalid text result envelope")
       val c=value.hcursor
       val blocks=c.get[List[Json]]("content").fold(_ => throw DomainError("mcp-result-limit","invalid text content"),identity)
       Check(blocks.size==1 && blocks.head.asObject.exists(_.keys.toSet==Set("type","text")) && blocks.head.hcursor.get[String]("type").toOption.contains("text"),"mcp-result-limit","one text block required")
@@ -54,7 +71,7 @@ object McpPresentation {
       val error=c.get[Boolean]("isError").fold(_ => throw DomainError("mcp-result-limit","isError required"),identity)
       val canonical=c.downField("structuredContent").focus.get
       val expected=if(error) McpText.failure(Wire.decode(Failure.codecJson,canonical))
-        else McpText.render(Wire.decode(Result.codecJson,canonical),arguments.hcursor.get[String]("sessionId").toOption)
+        else McpText.render(Wire.decode(Result.codecJson,canonical),presentedSession(arguments,value))
       Check(text==expected,"mcp-result-limit","text does not match the canonical presentation")
       text
   }
