@@ -51,13 +51,14 @@ Three levels, each with one command from the repository root:
 - **Full verification** — `scripts/verify chronicle`. It builds `verify-chronicle`, a set of exact-input Nix
   checks: the package, the complete backend suite on owned PostgreSQL clusters (`chronicle-backend-full`), the
   dashboard Chromium suite (`chronicle-browser`), the dashboard, collector, CLI and protocol checks, the
-  relevance-evaluation unit tests (`chronicle-eval`), the NixOS/Home Manager module checks and the shared JVM
-  modules. A check whose inputs did not change is reused from the store; that is the same proof, obtained
+  relevance-evaluation unit tests (`chronicle-eval`), the NixOS/Home Manager module checks, the shared JVM
+  modules, and the suites of the ClickHouse storage with those of the engine under it, each on an owned ClickHouse
+  server (`chronicle-clickhouse-jvm`, `clickhouse-runtime-jvm`; "Storage on ClickHouse" below). A check whose inputs did not change is reused from the store; that is the same proof, obtained
   earlier. The script lists the built and reused checks and the case counts of the built ones. This is the
   evidence for a finished task (repository-root [`AGENTS.md`](../AGENTS.md)).
 - **Inner loop** — `nix develop .#chronicle --command chronicle/scripts/test.sh [part...]`, parts `backend`,
-  `fast`, `web`, `browser`, `collector`, `cli`, `codecs`, `eval` (default: all but `fast`, which `backend`
-  contains). It runs the same runners outside the sandbox, the parts concurrently, and prints one line per part
+  `clickhouse`, `fast`, `web`, `browser`, `collector`, `cli`, `codecs`, `eval` (default: all but `fast`, which
+  `backend` contains; `clickhouse` is the runner of `chronicle-clickhouse-jvm`, `scripts/test-clickhouse.sh`). It runs the same runners outside the sandbox, the parts concurrently, and prints one line per part
   with its log under `chronicle/target/test-runs/`. For one runner: `bash chronicle/scripts/test-postgres.sh`
   (complete backend suite in parallel groups, one owned cluster each; `CHRONICLE_TEST_GROUPS=1` runs it
   serially), `scripts/sbt.sh 'testOnly chronicle.SuiteName'` from `chronicle/` for one suite (without
@@ -162,6 +163,115 @@ Users are stable IDs/logins in config; runtime registration exists only as the o
 The common login/settings boundary is `/api/account/v1` ([contract](CONTRACT.md#account-http-v1-independent-of-baboon-domain-version)). Settings lists immutable configured tokens and lets the owner issue/revoke runtime tokens using Chronicle's `Ingest`, `Read`, `Raw` scopes; Raw requires Read. Browser sessions never authenticate as bearer tokens, and bearer tokens cannot access settings. Both HTTP and existing WS token mutations share the owner mutation lock and enforce current session/user authority. Account mutations also bind the displayed user’s `actor` to the cookie owner through `X-Account-Actor`, preventing a different-tab account switch from redirecting an action. Issued secrets are returned once, never recovered from list/receipt responses. Do not automatically retry HTTP mint after a lost acknowledgement: refresh the list, revoke the uncertain token, and deliberately issue a replacement. WS request-ID receipt/replay semantics remain unchanged. Password sign-in, on both login routes and with imperative accounts on or off, is limited per client (10 attempts a minute that do not end signed in; an IPv6 /64 is one client) and its verification bounded (two at a time, sixteen waiting, then 503 with `Retry-After`) ([sign-in limits](CONTRACT.md#account-http-v1-independent-of-baboon-domain-version)); a connection from a loopback address is taken to be the local reverse proxy, so its `X-Forwarded-For` is believed (the right-most element is the client): an edge that forwards to the loopback listener must overwrite any forwarding header a client sent (the Nix modules' proxies do), and the backend port must not be reachable by untrusted local users, who could otherwise choose their bucket. The proxy must preserve the external Host header matching `allowedOrigin` for account routes.
 
 **Imperative accounts (off by default).** `accounts.enabled` in the server configuration ([keys](CONTRACT.md#server-json-config), [routes and semantics](CONTRACT.md#imperative-accounts-self-signup-admin-enrollment)) is the explicit master switch for accounts created at runtime: self-signup (`accounts.signup.enabled`; with `requireApproval`, the default, an application has no access until an administrator approves it), administrator invitations (`accounts.enrollment.enabled`), TOTP-based password recovery, optional TOTP at login, and administration by users with `users[].admin` or an imperative admin flag. Configured users are unchanged: their credentials stay in configuration and they cannot be edited through the API. An imperative user is a regular Chronicle user — own archive, tokens, group invitations by its username — so enabling signup without approval admits everyone who can reach the origin; an administrator should confirm an applicant's identity out of band, because username and e-mail are self-asserted and never verified. Usernames are permanent and never reused, including ids and logins of users removed from configuration; a configured id/login that collides with an existing imperative account fails startup. **Master off suspends**: imperative users cannot sign in, their sessions are deleted at the next start and their tokens are refused but kept; switching it on again restores them. Setting only `signup.enabled`/`enrollment.enabled` to false stops new accounts and invitations and leaves existing accounts working. To destroy an account's access rather than suspend it, disable it in user management. The CLI `login` cannot supply a TOTP code, so an account that requires TOTP at login uses API tokens for the CLI. Operational notes: the key file (`accounts.keyFile`; the Home Manager module provisions `credentials/accounts.key`, the NixOS module loads `accounts.keyFile` as a systemd credential) is a runtime secret like the password-hash files; the reverse proxy must set `X-Forwarded-For` for per-address limits (the Nix modules do); rolling back to a server older than this feature disables imperative users until the newer server starts again.
+
+## Storage on ClickHouse
+
+`chronicle.storage.clickhouse` (main sources of the server) is the beginning of Chronicle's storage on one ClickHouse
+server, on the shared engine (`shared/clickhouse-runtime`; owner decisions Q252, Q261). Its design is
+`docs/drafts/20261201-1717-chronicle-clickhouse-design.md`; this is that design's slice A0, the skeleton. **No
+configuration selects it and `Main` does not name it**: PostgreSQL is the only store a deployment can run on until
+the design's slice A7. Its code names no PostgreSQL class, `java.sql` type or SQL of PostgreSQL.
+
+```scala
+ClickHouseEngine.resource(EngineConfig.production(Endpoint(uri, database, user, passwordFile)))   // one for a process and a database
+new ClickHouseStorage(engine, runtime): ArchiveLifecycle & AccessEpochs                         // the ports it has so far
+```
+
+**What exists.**
+
+- `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (49, the design's
+  section 2.2), each with its key's components, what its body and its typed columns hold, what it replaces in
+  PostgreSQL and which slice fills it. All begin with `ch.`; the shared account adapter's `account.` and the
+  retrieval adapter's `retrieval.` are not Chronicle's. A key's components are joined by `/` and written so that no
+  component holds one: a text with `%` as `%25` and `/` as `%2F` (the empty text as `%`), a UUID in its canonical
+  form, a number zero-padded (10 digits for an `Int`, 19 for a `Long`) so that keys order as the numbers do. So a key
+  has one reading, and `kind.prefix(components…)` selects exactly the rows of those leading components, whatever a
+  user's id or a tag holds. `ChronicleKinds.LayoutVersion` is 1.
+- `ChronicleTables`: the staged tables of the design's 2.3 (`ch_messages`, `ch_raw`, `ch_records`, `ch_fragments`,
+  `ch_passages`, `ch_spans`, `ch_context`, `ch_pieces`, `ch_values`, and `ch_vectors_<d>` for each dimension of a
+  declared embedding space). A start creates them; nothing stages a row yet.
+- The rows this slice writes, with their codecs (`ChronicleRows`):
+
+  | Kind | Key | Body | Typed columns |
+  |---|---|---|---|
+  | `ch.layout` | `chronicle` | the layout's number, in digits | `n1` the number |
+  | `ch.epoch` | `security`, `indexing` | none | `n1` the counter |
+  | `ch.user` | `<user id>` | login, enabled, admin, credential hash | `s1` login |
+  | `ch.login` | `<login>` | the key of the user's row | |
+  | `ch.target` | `<owner>` | profile, epoch | `s1` profile, `n1` epoch |
+  | `ch.profile` | `<name>` | embedding space, policy, descriptor | |
+  | `ch.space` | `<name>` | the descriptor as it was registered | |
+
+  A stored row that cannot be read is a `StorageFailure` of the class `Fault` (state `stored-row`), never a default.
+- `ClickHouseStorage`, the one object over one engine that is to implement every storage port, as the in-memory
+  archive does. It has two:
+  - **`AccessEpochs`.** `security()` and `indexing()` are each a unit that only reads, at one head; it waits for no
+    unit that writes, of this process or another. A counter advances in the block of the change it counts: there is
+    no trigger, the unit that changes a user puts the counter's next value beside the user's row. On tables that no
+    start laid out a reading is a `StorageFailure` of the class `Fault` (state `unprepared`), on a database without
+    the tables one of the class `Unavailable` (the engine's `store-unavailable`), and `security-state` on a laid-out
+    store without the counter.
+  - **`ArchiveLifecycle.start`, its first phase.** The tables by repeatable statements, then one unit. A store
+    without the layout's row is laid out (the row, both counters at 0); a store of another layout number is refused,
+    `migration-required`, before any other row is read. Then, in the port's order: the declaration's profiles and
+    spaces are registered or compared (`config` when one is described otherwise); every user the store knows is
+    disabled and each declared user written, in the declaration's order (a login another user holds at that point is
+    the store's own refusal, a `StorageFailure` of the class `Fault`); the switch of the imperative accounts and the
+    configured tokens are read, so that a declaration that cannot give them refuses the start; every user without a
+    target gets the preferred profile at epoch 0. The unit puts only the rows that differ from what it read, and
+    the security epoch advances by one for each user whose login, credential or `enabled` differs in the end; a new
+    user advances nothing. A start whose declaration the store already holds puts nothing, sends no block and
+    advances nothing. A refused start sends no block. There is no later phase: no earlier release wrote this store.
+
+**What an operation costs** (statements on the engine's wire, `ClickHouseStartTest`; a unit that only reads is its
+opening read and its reads, a unit that writes adds its block and the block's read-back when it put a row):
+
+| Operation | Units | Statements |
+|---|---|---|
+| `security()`, `indexing()` | 1, reading | 2: the opening read, the counter's key (3 where the counter is not there: the layout's key) |
+| `start`, empty store | 1, writing | 12 `CREATE TABLE IF NOT EXISTS` (the engine's two, nine staged tables, one of vectors for each dimension), then 4: the opening read, one statement for the layout, both counters, the profiles and spaces and the first page of users, logins and targets, the block, its read-back |
+| `start`, laid out, the declaration as the store holds it | 1, writing nothing | the 12, then 2: the opening read, the reads; no block |
+| `start`, laid out, a user changed | 1, writing | the 12, then 4 |
+| a user enabled or disabled (the building block of the account plane's projection; a test hook today) | 1, writing | 4: the opening read, the user and the counter in one statement, the block, its read-back; 2 when the user is as asked |
+
+The first unit of an engine that may write also registers its writer (one statement) and, on a log that holds
+units, checks the chain of headers (a statement for each 10 000). Beyond 1 000 users a start reads a page more of
+users, of logins and of targets for each 1 000. Times were not measured: the statements are the engine's, whose
+README has them.
+
+**Two processes.** An engine is a writer; a second process is a second engine. Nothing waits between them: of two
+starts that read the same head, the one that commits second fails with the engine's `conflict-with-writer`
+(`ponygirls.storage.StorageFailure`), nothing of it exists, and made again it reads what the other wrote
+(`ArchiveLifecycle`: "a store that cannot make the later of two wait fails it with the store's
+`conflict-with-writer`"). A start that has nothing to put cannot fail so.
+
+**Failures of the store** reach a caller as `chronicle.StorageFailure` with the engine's code as its state:
+`store-unavailable` and the admission's two as `Unavailable`, `outcome-unknown` as `OutcomeUnknown`,
+`unit-too-long` as `DeadlineExceeded`, `runtime-closed` as `Closed`. `conflict-with-writer` and `unit-too-large` are
+passed on as the engine raised them, because Chronicle's classes have none for them yet, and so is `store-fault`,
+after which a service stops.
+
+**What is not built.** Everything else of the design's section 7: sources, revisions and the session reads (A1);
+jobs, with the start's supersession of older jobs, its fill of claim-order values and `reseedClaimOrder` (A2);
+publications and the maintenance (A3); search, Activity and collectors (A4a, A4b); the credential store (sessions,
+tokens, groups, imperative accounts and the two counts of them, an owner's indexing choice) and the owner's
+mutations (A5); uploads and raw files (A6); the configuration that selects the store, the wiring and the native
+image (A7); collection of what is replaced (the engine's). `reseedClaimOrder` and the two counts raise `NotBuilt`.
+A start therefore fills no job, keeps no token, deletes no session and enables no imperative account, and the
+indexing epoch never advances: nothing switches an owner's indexing here yet.
+
+**Tests.** `nix develop .#chronicle --command chronicle/scripts/test-clickhouse.sh` (the part `clickhouse` of
+`scripts/test.sh`; the check `chronicle-clickhouse-jvm`, a member of `verify-chronicle`) owns a ClickHouse server
+(`nix/tests/with-owned-clickhouse.py`) and runs the suites whose names hold `ClickHouse` (sbt configuration
+`ClickHouseSuites`); they are in no other lane, and a case fails without the runner's server. The contract suites
+take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
+parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
+accounts) and is a case of the backends that have them; this store has none of the four yet, so its legs run one
+case of `AccessEpochsContract` (a user disabled and enabled) and one of `ArchiveLifecycleContract` (a start
+advances the security epoch with each user it changes), with the assertions of the other two legs.
+`ClickHouseKindsTest` holds the declaration and the codecs without a server; `ClickHouseStartTest` what only this
+store has: the layout written and refused, the costs above, refused starts, the readings on a store no start
+prepared, and two engines over one database.
 
 ## Durability and authorization
 
