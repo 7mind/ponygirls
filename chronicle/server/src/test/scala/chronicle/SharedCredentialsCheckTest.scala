@@ -42,6 +42,14 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
   private def numbers(ran: Checked): Map[String,String] = ran.counters--List("CSC.database","CSC.result")
   /** The digest of a secret that nobody has. */
   private def digest(): String = Wire.hash(Wire.secret())
+  /** A token row of `a` written by hand, for the cases beside the planted one: its `info` as the server writes it but for
+    * the name and the scopes, each given as its JSON text. */
+  private def plant(c: Connection,scopes: String="[\"Read\"]",jobs: Boolean=false,name: String="\"planted\"",hash: String=digest()): UUID = {
+    val id=UUID.randomUUID()
+    Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info,operate_jobs) VALUES(?,'a',?,?::jsonb,?)",id,hash,
+      "{\"id\":\""+id+"\",\"name\":"+name+",\"scopes\":"+scopes+",\"createdAt\":\"2026-12-01T10:00:00Z\",\"revoked\":false}",jobs)
+    id
+  }
 
   test("a started database without credentials: every count of sessions, tokens and receipts is 0, the users are the three declared, the shared tables are there and empty; the last line is CSC.result|complete, exit 0; without the shared tables their rows are not printed") { started { (config,db) =>
     val ran=checked(config)
@@ -198,7 +206,40 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
     }
   }}
 
-  test("a database in which the tables do not resolve is refused, and nothing is counted: without the service's tables, with a view under a table's name, with a token id that is no uuid column; CSC.result|refused-missing-objects, exit 3") {
+  // The state between the two moves, planted as the design of the move specifies it (4.1 step 4, 4.2 step 3), since the
+  // migration itself does not exist yet: the sessions that its copy takes are in the shared table (without the end's
+  // column, which the shared table does not have yet), the table is dropped, the view with the design's text is under
+  // its name, and the ledger has the row. The slice that writes migration 034 is to run this case against the state
+  // that its migration leaves.
+  test("sessions moved, tokens not: the view that the session move leaves under ch_sessions is no refusal; CSC.sessions.moved|1 stands for the seven session counts, and the tokens, receipts, users and shared tables are counted, and the rows that cannot be carried listed, as before the move") { started { (config,db) =>
+    val (carried,refused)=db.transaction { c =>
+      List.fill(2)(Sql.exec(c,"INSERT INTO ch_sessions(hash,owner) VALUES(?,'a')",digest()))
+      Sql.exec(c,"INSERT INTO ch_sessions(hash,owner,expires) VALUES(?,'b',clock_timestamp()-interval '1 hour')",digest())
+      val tokens=(plant(c),List(plant(c,name="null"),plant(c,hash="not-a-digest")))
+      Sql.exec(c,"""INSERT INTO ponygirls_account_sessions(id,owner,digest,password_identity)
+        SELECT 'session-'||gen_random_uuid(),s.owner,s.hash,encode(sha256(convert_to(u.credential,'UTF8')),'hex') FROM ch_sessions s JOIN ch_users u ON u.id=s.owner
+        WHERE u.enabled AND s.hash ~ '^[0-9a-f]{64}$' AND (s.expires IS NULL OR s.expires>clock_timestamp()) ON CONFLICT (digest) DO NOTHING""")
+      Sql.exec(c,"DROP TABLE ch_sessions")
+      Sql.exec(c,"CREATE VIEW ch_sessions AS SELECT 'moved to ponygirls_account_sessions by migration 034; before an older ' || 'release starts, run chronicle/scripts/down-034-shared-sessions.sql'::text AS moved")
+      Sql.exec(c,"INSERT INTO ch_schema_migrations VALUES(34) ON CONFLICT DO NOTHING")
+      tokens
+    }
+    val ran=checked(config)
+    val tokenCounts=counts.filterNot(_.startsWith("CSC.sessions."))
+    assertEquals((ran.exit,ran.keys,ran.lines.last),(0,("CSC.database"::"CSC.sessions.moved"::tokenCounts)++shared:+"CSC.result","CSC.result|complete"),ran.err)
+    // Three tokens of a, all issued and active, each with the scope Read; two cannot be carried (a null name, a hash that
+    // is no digest). The two live sessions are the shared table's rows; the one past its end was not carried.
+    assertEquals(numbers(ran),(tokenCounts++shared).map(_ -> "0").toMap++Map("CSC.sessions.moved"->"1",
+      "CSC.tokens.total"->"3","CSC.tokens.issued_active"->"3","CSC.tokens.not_carriable"->"2","CSC.tokens.not_carriable.name"->"1","CSC.tokens.not_carriable.hash"->"1",
+      "CSC.tokens.most_active_of_one_owner"->"3","CSC.tokens.scope.Read"->"3","CSC.users.total"->"3","CSC.users.enabled"->"3",
+      "CSC.shared.tables_present"->"3","CSC.shared.sessions"->"2"))
+    assertEquals(uuid.r.findFirstIn(ran.lines.mkString("\n")),None)
+    val listed=checked(config,Some("list"))
+    assertEquals((listed.exit,listed.lines.filterNot(_.startsWith("CSC.list.")),listed.listed),(0,ran.lines,refused.map(_.toString).sorted),listed.err)
+    assert(!listed.listed.contains(carried.toString))
+  }}
+
+  test("a database in which the tables do not resolve is refused, and nothing is counted: without the service's tables, with a view under the sessions' name that is not the one their move leaves, with a token id that is no uuid column; CSC.result|refused-missing-objects, exit 3") {
     PostgresAdapter.required()
     def refusal(config: Config,missing: String): Unit = List(None,Some("list")).foreach { mode =>
       val ran=checked(config,mode)
@@ -208,11 +249,12 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
     val base=Fixtures.config()
     refusal(base.copy(jdbcUrl=base.jdbcUrl.take(base.jdbcUrl.lastIndexOf('/')+1)+"postgres"),"public.ch_mutations,public.ch_sessions,public.ch_tokens,public.ch_users")
     started { (config,db) =>
-      // What the move of the sessions leaves under the table's name is a view; and a token's id is a uuid column, so an
-      // id that is no UUID cannot be listed: a table of another layout is refused.
+      // Neither the sessions' table nor the view that their move leaves under its name (the case above), but another
+      // view; and a token's id is a uuid column, so an id that is no UUID cannot be listed: a table of another layout is
+      // refused.
       db.transaction { c =>
         Sql.exec(c,"DROP TABLE ch_sessions")
-        Sql.exec(c,"CREATE VIEW ch_sessions AS SELECT 'moved'::text AS moved")
+        Sql.exec(c,"CREATE VIEW ch_sessions AS SELECT 'moved'::text AS other")
         Sql.exec(c,"ALTER TABLE ch_tokens ALTER COLUMN id TYPE text"); ()
       }
       refusal(config,"public.ch_sessions,public.ch_tokens.id")
