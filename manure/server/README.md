@@ -137,6 +137,17 @@ bounded output for its exact marker instead of failing on JVM warning output. JV
 runs do **not** establish static-native acceptance, power-cut consistency or live
 deployment; the native leg is below.
 
+The orphan pass compared every entry of the directory with one kept name after another: a time square in the
+number of artifacts, spent inside the directory's monitor. It looks each entry up in a set of the kept names'
+bytes instead ("The orphan pass" above). `CleanupMeasurement`, in the test sources, times the pass through
+`ConfinedDirectory` and the bridge over a directory that it makes itself in the shape of `live/`. It is a
+measurement, not a test: no suite and no probe runs it, and it asserts no time; its Scaladoc has the command.
+On ext4, on the JVM, with every entry kept, the best of three passes (2026-12-02, 1-minute load 59 to 64 on 128
+processors): 10,000 entries 235 ms before and 13 ms after; 31,623 entries 2.75 s and 40 ms; 100,000 entries
+30.3 s and 162 ms, of which the enumeration alone is about 60 ms; 650,001 entries, the service's bound, 0.9 s
+after (not measured before). With half of 10,000 entries removed: 415 ms and 208 ms, about 39 µs for each removed
+tree of a directory and a file.
+
 ## Integrated native acceptance
 
 The `manure-posix-acceptance` check builds the glibc shared JNI library and musl static
