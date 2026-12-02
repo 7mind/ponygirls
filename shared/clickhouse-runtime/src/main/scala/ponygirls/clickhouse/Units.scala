@@ -58,10 +58,20 @@ final class AnswerTooLarge private[clickhouse] (val measured: Long, val most: Lo
   */
 final case class ReadLimits(keys: Int, ranges: Int, statementBytes: Int, answerBytes: Long)
 object ReadLimits {
-  /** A group of 64 units that each compare eight rows and read two ranges (the Chronicle design's 4.1 and 4.5) asks
-    * 512 keys and 128 ranges. */
-  val MaxKeys = 1024
-  val MaxRanges = 128
+  /** What the server takes of one call. A request of ClickHouse's HTTP interface has 1 000 fields at the most (its
+    * `http_max_fields`, at its default; observed on 26.10.4.207: a statement of 1 000 fields is answered, one of
+    * 1 001 is refused with HTTP 500, "Too many form fields", before any of it is read). A call's statement travels in
+    * the 37 fields of every such statement of the engine (its settings and its query id), three of the snapshot and
+    * the bound, and its parameters: one for each kind among the keys, one for each key, and three for each range, or
+    * four when it has a bound. 256 keys and 64 ranges are 808 fields at the most (every key of a kind of its own,
+    * every range beyond a key), which leaves room for what the engine may come to send with every statement.
+    *
+    * The first form of these bounds, 1 024 keys and 128 ranges, had not been sent to a server. Sent, that call is
+    * refused: it has 1 449 fields. A group of 32 units that each compare eight rows and read two ranges (the Chronicle
+    * design's 4.1 and 4.5) asks 256 keys and 64 ranges; a larger group reads in several calls, or needs keys that
+    * travel otherwise than as a parameter each. */
+  val MaxKeys = 256
+  val MaxRanges = 64
   /** ClickHouse's default `max_query_size`, the text the server's parser takes; a request line of that size is a
     * quarter of the server's default bound for one (`http_max_uri_size`). */
   val MaxStatementBytes = 262144
@@ -85,10 +95,13 @@ final case class SnapshotTable(name: String, kind: String, prefix: String, also:
     require(name.matches(Endpoint.Identifier) && !name.startsWith(SnapshotQuery.Reserved) && !SnapshotQuery.Tables.contains(name), "invalid snapshot table name")
     Rows.requireName(kind)
     prefixes.foreach(Rows.requireText)
-    require(prefixes.size <= ReadLimits.MaxRanges, s"more than ${ReadLimits.MaxRanges} prefixes")
+    require(prefixes.size <= SnapshotTable.MaxPrefixes, s"more than ${SnapshotTable.MaxPrefixes} prefixes")
   }
 }
 object SnapshotTable {
+  /** The prefixes of one table: each is a parameter of the statement, of which a request holds 1 000 at the most with
+    * everything else it carries ([[ReadLimits.MaxKeys]]). */
+  val MaxPrefixes = 128
   /** The table of the rows of `kind` whose keys start with one of `prefixes`, of which there is at least one. */
   def under(name: String, kind: String, prefixes: List[String]): SnapshotTable = {
     require(prefixes.nonEmpty, "a snapshot table has a prefix")
@@ -167,7 +180,7 @@ trait ReadView {
     * answer: the read fails `store-unavailable` and the unit with it, as for every read answered otherwise than by the
     * server's answer to its statement.
     *
-    * Bounds ([[ReadLimits]]). A call asks at most 1 024 keys and 128 ranges, its statement travels in at most
+    * Bounds ([[ReadLimits]]). A call asks at most 256 keys and 64 ranges, its statement travels in at most
     * 262 144 bytes, and the rows its statement returns measure at most a sixth of the engine's answer bound (512 bytes
     * a row and its text): the rows of the keys the unit did not write itself and, of each range, its first rows, as
     * many as its limit and the unit's own writes inside it. A call beyond one of the first three is refused with an

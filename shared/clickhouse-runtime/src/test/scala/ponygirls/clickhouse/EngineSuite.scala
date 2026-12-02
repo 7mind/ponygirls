@@ -870,4 +870,41 @@ final class EngineSuite extends ServerSuite {
       }
     })
   }
+
+  store.test("a call at the bounds of what one call may ask, 256 keys and 64 ranges, is answered by the server in one statement as the same reads one by one are, in its largest form: every key of a kind of its own and every range beyond a key") { db =>
+    val wire = new RecordingWire(db.wire())
+    // 256 keys, each of a kind of its own, of which every second one is there; 64 prefixes of three rows each and a
+    // range of each, from either end, beyond a key, of one to three rows.
+    val keys = (0 until ReadLimits.MaxKeys).map(index => f"k$index%03d" -> "a").toVector
+    val prefixes = (0 until ReadLimits.MaxRanges).map(index => f"p$index%02d/").toVector
+    val ranges = prefixes.zipWithIndex.map { (prefix, index) =>
+      val reverse = index % 2 == 1
+      KeyRange("item", prefix, Some(prefix + (if (reverse) "2" else "0")), 1 + index % 3, reverse)
+    }
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      for {
+        _ <- engine.write { unit =>
+          keys.zipWithIndex.foreach { case ((kind, key), index) => if (index % 2 == 0) unit.put(Row(kind, key, s"body of $kind", Columns(kind, "", index, 0, 0, Vector(kind), Vector.empty))) }
+          for (prefix <- prefixes; place <- 0 until 3) unit.put(row("item", s"$prefix$place", s"body of $prefix$place"))
+        }
+        all <- engine.read { unit =>
+          val sent = wire.requests.size
+          val found = unit.getAll(keys, ranges)
+          (found, wire.requests.drop(sent))
+        }
+        // The same reads one by one, in eight units at once: nothing commits meanwhile, so all of them read one state.
+        single <- keys.grouped(32).toList.zip(ranges.grouped(8).toList).parTraverse((someKeys, someRanges) => engine.read(unit => oneByOne(unit, someKeys, someRanges)))
+      } yield {
+        val (found, requests) = all
+        assertEquals((keys.size, ranges.size, requests.size), (256, 64, 1))
+        assertEquals(found, Found(single.flatMap(_.rows).toVector, single.flatMap(_.ranges).toVector))
+        assertEquals((found.rows.count(_.nonEmpty), found.ranges.map(_.size).sum, found.ranges.count(_.nonEmpty)), (128, 106, 64))
+        // The server takes a request of 1 000 fields: the statement's parameters are a kind and a key for each key, four
+        // for each range, and the bound, the head and the deadline; the rest is what the engine sends with every statement.
+        val fields = requests.head.query
+        assertEquals(fields.count(_._1.startsWith("param_")), 256 + 256 + 4 * 64 + 3)
+        assert(fields.size <= 1000, s"the largest call travels in ${fields.size} fields, more than the server takes")
+      }
+    })
+  }
 }

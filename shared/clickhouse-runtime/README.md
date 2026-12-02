@@ -207,7 +207,7 @@ then four statements whatever it compares: the opening read, the reads, the bloc
   one, a body cut short, a row of another statement, a key that was not asked for, one key with two values, and rows
   that do not measure what `weight` says are no answer: the read fails `store-unavailable`, and the unit with it.
   No tuple leaves the statement, so no setting of how a tuple is written shapes the answer.
-- **Bounds** (`ReadLimits`). One call asks at most 1 024 keys and 128 ranges; its statement travels in at most
+- **Bounds** (`ReadLimits`). One call asks at most 256 keys and 64 ranges; its statement travels in at most
   262 144 bytes (its text, and the kinds, keys, prefixes and bounds as the request line holds them: the server's
   default `max_query_size`, a quarter of its default bound for a request line); and the rows its statement returns
   measure at most a sixth of the engine's answer bound (`EngineConfig.maxAnswerBytes`; the measure is a block's, 512
@@ -218,6 +218,17 @@ then four statements whatever it compares: the opening read, the reads, the bloc
   then holds the weight and no rows, and an adapter that matches the type reads the same keys and ranges by `get` and
   `range`, or in smaller calls. (The type is an `IllegalArgumentException` too, as the refusal was before it had one:
   match it first.) Neither refusal is a failed read: the unit goes on.
+- **Why 256 keys and 64 ranges.** A request of ClickHouse's HTTP interface has 1 000 fields at the most
+  (`http_max_fields`, at its default; observed on 26.10.4.207: a statement of 1 000 fields is answered, one of 1 001
+  is refused with HTTP 500, "Too many form fields", before any of it is read, which the engine could only tell as
+  `store-unavailable`). A call's statement travels in the 37 fields of every such statement of the engine (its
+  settings and its query id), three of the snapshot and the bound, and its parameters: one for each kind among the
+  keys, one for each key, three for each range, four when it has a bound. The largest call, every key of a kind of
+  its own and every range beyond a key, is 808 fields, which leaves room for what the engine may come to send with
+  every statement; `EngineSuite` sends that call to the owned server and holds it equal to the same reads one by one.
+  The first form of the bound, 1 024 keys and 128 ranges, had not been sent to a server; sent, it is refused (1 449
+  fields). A larger read is several calls; more in one call needs keys that travel otherwise than as a parameter
+  each. An adapter's own statement meets the same limit with its parameters and its tables' prefixes.
 - **Fails** as `get` and `range` do: `unit-too-long` after the snapshot's deadline, `store-unavailable` otherwise.
 
 What it costs against the same reads one by one, through the engine, in reading units (a temporary suite of slice

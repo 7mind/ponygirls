@@ -820,8 +820,8 @@ final class UnitMachineSuite extends munit.FunSuite {
     assertEquals((twice.script.commits.size, twice.script.finished), (1, true))
   }
 
-  test("what one call of several reads may ask and be answered: 1 024 keys, 128 ranges, a statement of 262 144 bytes, rows that measure a sixth of the answer bound; beyond each it is refused and the unit goes on") {
-    assertEquals(ReadLimits.of(EngineConfig.ProductionAnswerBytes), ReadLimits(1024, 128, 262144, (64L * 1024 * 1024 - 512) / 6))
+  test("what one call of several reads may ask and be answered: 256 keys, 64 ranges, a statement of 262 144 bytes, rows that measure a sixth of the answer bound; beyond each it is refused and the unit goes on") {
+    assertEquals(ReadLimits.of(EngineConfig.ProductionAnswerBytes), ReadLimits(256, 64, 262144, (64L * 1024 * 1024 - 512) / 6))
     val b = bench()
     begin(b, 0)
       // The three bounds of what is asked are refused before a statement is sent: the first statement is the one at the bounds.
@@ -830,20 +830,20 @@ final class UnitMachineSuite extends munit.FunSuite {
       .step { case Sent.Other(_) => rows(frame(Nil, weight = Some(Most + 1))) }
       .step { case Sent.Other(_) => rows(frame(List(("item", "a", "1")))) }
       .step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
-    val keys = (1 to 1025).map(index => "item" -> s"k$index")
-    val ranges = (1 to 129).map(index => all("item", s"p$index/"))
+    val keys = (1 to 257).map(index => "item" -> s"k$index")
+    val ranges = (1 to 65).map(index => all("item", s"p$index/"))
     // A character of four bytes in UTF-8 travels in twelve: ten keys of 2 000 such characters are within the bound, eleven beyond it.
     val long = (1 to 11).map(index => "item" -> ("😀" * 2000 + index))
     assertEquals(b.unit { unit =>
       val refusals = List(() => unit.getAll(keys, Nil), () => unit.getAll(Nil, ranges), () => unit.getAll(long, Nil)).map(call => intercept[IllegalArgumentException](call()).getMessage)
-      unit.getAll(keys.take(1024), ranges.take(128))
+      unit.getAll(keys.take(256), ranges.take(64))
       unit.getAll(long.take(10), Nil)
       val large = intercept[IllegalArgumentException](unit.getAll(List("item" -> "a"), Nil)).getMessage
       // The unit goes on: it reads again and commits.
       val again = unit.getAll(List("item" -> "a"), Nil).rows.map(_.map(_.body))
       unit.put(row("item", "b", "written after the refusals"))
       (refusals, large, again)
-    }, Right((List("requirement failed: getAll: more than 1024 keys", "requirement failed: getAll: more than 128 ranges", "requirement failed: getAll: the statement is longer than 262144 bytes"),
+    }, Right((List("requirement failed: getAll: more than 256 keys", "requirement failed: getAll: more than 64 ranges", "requirement failed: getAll: the statement is longer than 262144 bytes"),
       s"getAll: the rows found measure ${Most + 1} bytes, more than $Most", Vector(Some("1")))))
     ended(b)
     // Malformed text and an unbounded range are refused as for a key and a range read; nothing is sent.
