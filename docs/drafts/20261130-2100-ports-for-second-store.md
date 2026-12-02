@@ -1111,15 +1111,47 @@ their store through the adapter (four lines and seven).
 
 **Found, not changed.**
 
-- The in-memory store accepts two writes that PostgreSQL's schema refuses and that a primitive of the port can ask
-  for: an agent session inserted with a negative acknowledged sequence (`participants_acked_seq_check`), and a System
-  message with a request id (`messages_check4`); a probe shows both
-  (`found-memory-accepts-what-the-schema-refuses.txt`). The service asks for neither. The shared object holds the
-  in-memory store's checks as they were, so the design's "what the schema refuses, the adapter refuses, by the rules
-  the in-memory store already has" lacks these two until S2-B1 decides whether the object gains them (the in-memory
-  store's refusals then change by two). Of `(state = 'left') = (left_at IS NOT NULL)` the object has one direction,
-  as the in-memory store had.
+- The in-memory store accepted two writes that PostgreSQL's schema refuses and that a primitive of the port can ask
+  for, an agent session inserted with a negative acknowledged sequence and a System message with a request id
+  (`found-memory-accepts-what-the-schema-refuses.txt`), and had one direction of
+  `(state = 'left') = (left_at IS NOT NULL)`. Closed in the follow-up below.
 - A write that PostgreSQL's schema refuses fails its unit with the JDBC runtime's `database-unavailable`, which
   carries no class: a caller takes it for an unknown outcome. As before the slice.
 - `ChatStoreContract`'s two cases over `FailingChatStore` still put it on top of the leg's store; they make no pull.
 - `Since.Unknown`'s one unit, (ii) above.
+
+**Follow-up of the review** (approved at `d466852b` with three advisories; evidence in `followup/`; merged with the
+integration branch at `25bbf6e7`).
+
+- **ADV-3, a start's memory.** The statements were unchanged, but `reproject` built every projection of a batch
+  before its one call, where one projection at a time was alive before the slice: a start over a full batch of the
+  largest permitted bodies held 256 projections at once. A probe counts what each call of the index is given at a
+  start over one room of 256 messages of 16,384 bytes: on `d5802c65` 256 calls of one projection and 16,384 bytes;
+  on `d466852b` one call of 256 projections and 4,194,304 bytes; now four calls of 64 projections and 1,048,576
+  bytes. `MessageIndexer.PartBodyBytes` is 1 MiB, the largest body `limits.bodyBytes` permits: a call is given the
+  projections of at most as much text as one projection could hold before the slice, whatever the configuration (at
+  the largest bodies a part is one message), and a batch of ordinary messages is one part (256 bodies of 4 KiB weigh
+  the bound). A batch heavier than the bound is handed over in parts within it, or of one message, each built,
+  passed and released before the next, in the batch's one unit and in the messages' order. The port's sentence of
+  `indexSources` and the README say *once a batch, or once for each part of a batch whose bodies are heavier together
+  than the caller's bound*. `SearchContract`, three legs: eight bodies of 2.8 MiB in one batch are four calls of 3,
+  3, 1 and 1 projections in one unit of work, none above the bound; the case of 259 ordinary messages is as it was.
+  With the bound removed the heavy case fails on the three legs. PostgreSQL's trace (`followup/trace/`): one run of
+  the fifteen suites on `aae262d9` against the delivered tree's: no shape lost, `PostgresSearchSuite` and
+  `PostgresStoreFailureSuite` identical in every count; `PostgresChatSuite` run without the heavy case is identical
+  to the delivered tree's in every shape and count (14,567 units, 110 shapes, the start of 259 messages among them);
+  the heavy case alone, in parts and with the bound removed, has the same transaction for its batch.
+- **ADV-1, the row checks.** `RowChecks` gained the three it lacked: an acknowledged sequence below zero, a request
+  id on a System message (`RowChecks.message` takes the request id), a time of leaving on a participant that has not
+  left. The in-memory store's refusals change by these three and nothing else. `ChatStoreContract`, three legs: the
+  two that a primitive can ask for are refused and nothing of their units is kept (PostgreSQL by its schema; in
+  memory the case failed first on the checks as they were); `RowChecksSuite`: the three clauses (the third cannot be
+  asked through the port). The object's Scaladoc and the README say that it is not the whole schema and name what
+  is outside it: text that holds U+0000, which PostgreSQL's text cannot keep and the in-memory store accepts (the
+  service refuses it before the store); what the head's rule and the model keep.
+- **ADV-2.** `Since.Unknown` and `Decided.written` say that `Unknown` is a comparison which cannot see a write that
+  preserves every value, that a store which passes it does not judge the caller again after such a write, and that
+  a production adapter must pass its own mark.
+- **Counts.** 48 suites and 1,055 cases: seven more (the heavy case and the contract's case of the two refusals on
+  three legs each, one case of `RowChecksSuite`); on PostgreSQL 290.
+
