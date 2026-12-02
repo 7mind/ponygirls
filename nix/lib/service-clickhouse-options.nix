@@ -55,6 +55,9 @@ let
       if reference != null then ipv6 (builtins.head reference) && portOf reference 3
       else named != null && builtins.match "(${ipv4}|${hostname})" (builtins.head named) != null && portOf named 2);
   runtimePath = path: lib.hasPrefix "/" path && path != builtins.storeDir && !(lib.hasPrefix "${builtins.storeDir}/" path);
+  managedKey = prefix: unit:
+    if unit == null || !(lib.hasPrefix prefix unit && lib.hasSuffix ".service" unit) then null
+    else lib.removeSuffix ".service" (lib.removePrefix prefix unit);
 in
 rec {
   inherit postgresql clickhouse;
@@ -116,6 +119,12 @@ rec {
   readiness = cfg:
     let section = if selected cfg then cfg.clickhouse else cfg.database;
     in lib.optional (section != null && section.readinessUnit != null) section.readinessUnit;
+  # Both stores' readiness units, PostgreSQL's first, for what reads both sections (the migration between the stores).
+  bothReadiness = cfg: lib.concatMap (section: lib.optional (section != null && section.readinessUnit != null) section.readinessUnit) [ cfg.database cfg.clickhouse ];
+  # The key of the managed provider that a readiness unit names (ponygirls.servicePostgres, ponygirls.serviceClickhouse),
+  # or null for a unit of another name.
+  postgresqlKey = unit: managedKey "ponygirls-database-" unit;
+  clickhouseKey = unit: managedKey "ponygirls-clickhouse-database-" unit;
   url = {
     admits = urlAdmitted;
     message = context: "${context}: clickhouse.url must be http://HOST[:PORT] or https://HOST[:PORT] (a host name or an address, a port from 1 to ${toString maxPort}) without user information, path, query or fragment: the password comes from clickhouse.passwordFile, never from the URL.";
@@ -140,6 +149,52 @@ rec {
       message = "${context}: clickhouse.passwordFile must be an absolute runtime path outside the Nix store, never a password.";
     }
   ];
+  # The migration between the stores as a unit of the service's module (Haystack: `haystack-server migrate-store`,
+  # haystack/server/README.md, "Migrating a PostgreSQL store to ClickHouse"). `unit` is that unit and `server` the
+  # service's own, as the module family names them.
+  migrateStoreOptions = { unit, server }: {
+    enable = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Create ${unit}, which runs `migrate-store` on the service's configuration file as the service's user, with both
+        stores' passwords: everything primary of the PostgreSQL store (`database`) is carried into the ClickHouse
+        database (`clickhouse`), which must hold nothing. Both options must be given; `storage` may select either.
+        Only an operator starts the unit: no target wants it, an activation neither starts nor restarts it, and the
+        option changes neither `storage` nor the store ${server} serves on. A start of ${unit} is refused while
+        ${server} runs, and a start of ${server} while ${unit} runs (each asserts that the other's runtime directory
+        is absent). The unit ends with the command's exit status and its lines are in the journal; started again after
+        a failure it goes on where the run stopped, and on a completed target it ends `target-complete`.
+
+        The procedure is the operator's: (a) deploy this option with both sections, `storage` still "postgresql";
+        (b) stop ${server}, start ${unit} and read its result; (c) deploy `storage = "clickhouse"`. From the end of the
+        run to (c) ${server} must stay stopped: what a server started in between writes to PostgreSQL is not in
+        the ClickHouse database, and nothing tells. haystack/server/README.md ("Through the Nix modules") says what
+        each step's failure leaves and how to go back.
+      '';
+    };
+  };
+  # `cfg` holds `migrateStore`, `database` and `clickhouse`.
+  migrateStoreAssertions = context: cfg: [
+    {
+      assertion = !cfg.migrateStore.enable || (cfg.database != null && cfg.clickhouse != null);
+      message = "${context}: migrateStore.enable requires both stores' options, database (the PostgreSQL store that is carried) and clickhouse (the ClickHouse database that takes it): migrate-store reads both sections of the configuration.";
+    }
+  ];
+  # A managed key is one service's, under both providers: a `clickhouse` section that names the key another service's
+  # own store section names would give this service, and its migration, a database provisioned for the other.
+  # `others`: a service's name to the readiness unit its store section names (null when it names none).
+  ownKeyAssertions = context: cfg: others:
+    let
+      key = if cfg.clickhouse == null then null else clickhouseKey cfg.clickhouse.readinessUnit;
+      keyOf = unit: let named = [ (postgresqlKey unit) (clickhouseKey unit) ]; in lib.findFirst (found: found != null) null named;
+      owners = builtins.attrNames (lib.filterAttrs (_: unit: key != null && keyOf unit == key) others);
+    in [
+      {
+        assertion = owners == [ ];
+        message = "${context}: clickhouse.readinessUnit names the managed ClickHouse key \"${toString key}\", the key of ${lib.concatStringsSep " and " owners} (whose store section names the same key): a key is one service's under both providers, and this service, and its migrate-store, would be given a database provisioned for another. Give it a key of its own (ponygirls.serviceClickhouse.databases.<key>).";
+      }
+    ];
   # The members a service's configuration gains, as haystack.Config reads them: `storage` and the section `clickhouse`
   # (the endpoint's members, the optional ones only when set, and no other: the server refuses a member it does not
   # know). Nothing while PostgreSQL is selected and no `clickhouse` is given, so that such a configuration is rendered
