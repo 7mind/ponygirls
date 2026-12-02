@@ -26,7 +26,7 @@ function fixture(t) {
   const manager = SessionManager.inMemory(); const handlers = new Map(); const commands = new Map(); const notifications = []; const views = []; const sent = []; const woken = [];
   let tokens = 20000; let idle = true; let trusted = false; let questions = []; let questionFault = null; const inputs = []; const selections = [];
   const preferences = { path: 'memory:cuckoo', read: () => ({ enabled: false, policy: { kind: 'relative', value: 15 } }), write() { assert.fail('preference write not expected'); } };
-  const questionStore = { path: 'memory:questions', read: () => { if (questionFault !== null) throw questionFault; return questions; }, write: value => { questions = [...value]; } };
+  const questionStore = { place: 'memory:questions', read: () => { if (questionFault !== null) throw questionFault; return { questions, enabled: {} }; }, write: value => { questions = [...value.questions]; } };
   const pi = {
     registerTool() {}, getActiveTools: () => [], setActiveTools() {}, registerShortcut() {},
     on: (name, fn) => handlers.set(name, fn), registerCommand: (name, command) => commands.set(name, command),
@@ -55,7 +55,7 @@ function fixture(t) {
         const view = { closed: false }; views.push(view);
         view.component = factory({ terminal: { rows: 40 }, requestRender() {} }, theme, { matches: (key, action) => key === ESCAPE && action === 'tui.select.cancel' }, () => { view.closed = true; resolve(); });
       }) } };
-  registerCuckoo(pi, preferences, questionStore, inertNetworkServices()); handlers.get('session_start')({}, ctx);
+  registerCuckoo(pi, preferences, questionStore, [], inertNetworkServices()); handlers.get('session_start')({}, ctx);
   const command = value => commands.get('cuckoo').handler(value, ctx);
   function boundary(message, overrides) {
     const messageEntryId = manager.appendMessage(message);
@@ -108,7 +108,7 @@ test('questions commands add, list and remove durable questions without touching
   await f.command('default questions add Which assumption is least tested?');
   assert.equal(f.questions().length, 2);
   await f.command('questions list');
-  assert.match(f.notifications.at(-1)[0], new RegExp(`${id} \\(global\\): What did you verify since the last checkpoint\\?`));
+  assert.match(f.notifications.at(-1)[0], new RegExp(`${id} \\(global, on · global\\): What did you verify since the last checkpoint\\?`));
   const status = f.command('status'); await tick();
   assert.equal(f.views.length, 1, 'status opens the report panel in a terminal');
   assert.match(f.views[0].component.render(120).join('\n'), /Standing questions: 2 asked at every checkpoint \(\/cuckoo questions\)/);
@@ -155,7 +155,7 @@ test('project questions live in the trusted project directory and are asked afte
   f.trust(true);
   await f.command('project questions add Project question?');
   const stored = JSON.parse(readFileSync(path, 'utf8'));
-  assert.equal(stored.version, 1); assert.deepEqual(stored.questions.map(item => item.question), ['Project question?']);
+  assert.equal(stored.version, 2); assert.deepEqual(stored.questions.map(item => item.question), ['Project question?']);
   f.boundary(assistant('work')); await f.command('inquire now');
   const pending = stateOnBranch(f.manager.getBranch()).pending.questions;
   assert.deepEqual(pending.map(item => [item.scope, item.question]), [['global', 'Global question?'], ['project', 'Project question?']]);
