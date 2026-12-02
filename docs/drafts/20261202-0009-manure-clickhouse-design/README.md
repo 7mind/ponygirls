@@ -11,7 +11,13 @@ Not production code. Each script runs against the ClickHouse server that `nix/te
     python3 nix/tests/with-owned-clickhouse.py --child-timeout-seconds=900 \
       python3 docs/drafts/20261202-0009-manure-clickhouse-design/03_sweep.py
     python3 nix/tests/with-owned-clickhouse.py --child-timeout-seconds=540 \
-      python3 docs/drafts/20261202-0009-manure-clickhouse-design/04_root_monitor.py
+      python3 docs/drafts/20261202-0009-manure-clickhouse-design/04_root_monitor.py ABC
+    python3 nix/tests/with-owned-clickhouse.py --child-timeout-seconds=360 \
+      python3 docs/drafts/20261202-0009-manure-clickhouse-design/04_root_monitor.py D
+
+Experiment 04's parts A to C are the first run (`results/04_root_monitor.txt`, made before part D existed, by the
+script without an argument); part D, the same units with the process gate around them, is a second run
+(`results/04_root_monitor_gate.txt`).
 
 These import `../20261201-1717-chronicle-clickhouse-design/lab.py` (the engine's statements, settings and tables over
 one kept connection), reused unchanged; experiment 04 gives each of its threads a connection of its own. The raw

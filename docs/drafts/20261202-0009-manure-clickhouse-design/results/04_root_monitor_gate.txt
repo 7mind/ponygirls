@@ -1,0 +1,13 @@
+server 26.10.4.207 load ['31.15', '32.26', '38.51']
+10000 artifacts (head, manifest of 2 KiB, one grant each), 64 uploads of 12 receipts, head 3; load 31.15
+
+D. with the process gate around every unit: one writer (a chunk) and 8 readers (a file request)
+  the writer alone                   :   14.4 units/s, a unit   67.8 ms at the median,   80.8 at the 90th,    99.7 the longest; load 29.54
+  the 8 readers alone                :  241.3 units/s, a unit   30.6 ms at the median,   41.7 at the 90th,    79.9 the longest; load 27.60
+  (a) two sides, no lock             : the writer    7.4 units/s, a unit  128.7 ms at the median,  161.9 at the 90th,   219.6 the longest
+                                       the readers   60.2 units/s, a unit  127.2 ms at the median,  169.0 at the 90th,   223.3 the longest; load 27.64
+  (b) one permit, the monitor inside : the writer    2.7 units/s, a unit  362.5 ms at the median,  443.4 at the 90th,   444.7 the longest
+                                       the readers   21.4 units/s, a unit  364.3 ms at the median,  417.7 at the 90th,   474.2 the longest; load 27.34
+
+load at the end ['27.34', '31.24', '38.00']
+exit 0
