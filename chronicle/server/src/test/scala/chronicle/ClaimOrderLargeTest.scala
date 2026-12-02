@@ -16,6 +16,8 @@ import scala.jdk.CollectionConverters.*
   * the archive's port and run the worker over either archive, so the lanes' handling of large jobs is held against the
   * PostgreSQL archive's statements and against the in-memory archive's use of the rule (ClaimRule) alike. */
 abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunSuite {
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   import ClaimOrderFixtures.*
   // Sources of up to 9,600 messages indexed through the worker, and queues of 702 sources.
   override val munitTimeout=5.minutes
@@ -26,7 +28,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   private def poll[A](value: IO[A])(done: A => Boolean): IO[A] = (IO.sleep(20.millis) *> value).iterateUntil(done).timeout(2.minutes)
   protected def admission(c: Config): ModelAdmission = ModelAdmission.make(c.indexing).unsafeRunSync()
 
-  test("T5 (D-d): lane 0 takes a younger sized job before an older unsized large one (the documented limit); once a class lane has sized the older one, it precedes every younger sized job, its age kept") { store(adapter) { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T5 (D-d): lane 0 takes a younger sized job before an older unsized large one (the documented limit); once a class lane has sized the older one, it precedes every younger sized job, its age kept") { store(adapter) { s =>
     val c=s.config; val a=s.archive
     val older=a.ingest("a",windows(large,"older")).jobId; order(s,older,1,false)
     val younger=job(s,"b",5,false,Some(150)); val youngest=job(s,"c",6,true,Some(150))
@@ -61,7 +63,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(after.count(_=="released"),1,s"released by the cancellation: $events")
   }
 
-  test("T5: a Running incremental job whose lease ended, total 113 windows of which it indexes 10 (the incident's 1,013 and 10 scaled down), is reclaimed by a class lane and runs there without a deferral; today's lanes without the permit pass it") { store(adapter) { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T5: a Running incremental job whose lease ended, total 113 windows of which it indexes 10 (the incident's 1,013 and 10 scaled down), is reclaimed by a class lane and runs there without a deferral; today's lanes without the permit pass it") { store(adapter) { s =>
     val c=s.config; val a=s.archive
     val request=windows(103,"live")
     val first=a.ingest("a",request)
@@ -79,7 +81,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(s.queueRow(second.jobId).state,JobState.Complete)
     assertEquals(a.session("a",second.sessionId).indexedRevision,Some(2))
   }}
-  test("T5 worker run: only lane 0 ever runs a job of more than 100 windows; lane 0 acquires the large-job permit once and holds it across its claims until the run is cancelled; cancelled mid-job the job keeps its lease, is reclaimed after it ends, and lane 0 of the restarted worker, again holding the permit throughout, runs it to completion") {
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T5 worker run: only lane 0 ever runs a job of more than 100 windows; lane 0 acquires the large-job permit once and holds it across its claims until the run is cancelled; cancelled mid-job the job keeps its lease, is reclaimed after it ends, and lane 0 of the restarted worker, again holding the permit throughout, runs it to completion") {
     val config=waiting(Fixtures.config(),lanes=3)
     store(adapter,config) { s =>
       val c=s.config; val a=s.archive
@@ -153,7 +155,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
     (small.jobId,big,lower.map(_.jobId).toList,younger)
   }
 
-  test("T11 (25 Nov restart), flag on: the small lease-ended head is taken at the bulk lane's next claim; the 150-window one is deferred by a class lane (lane 0 held back until the deferral commits), then taken by lane 0 before younger sized jobs; its age never changes") { store(adapter) { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T11 (25 Nov restart), flag on: the small lease-ended head is taken at the bulk lane's next claim; the 150-window one is deferred by a class lane (lane 0 held back until the deferral commits), then taken by lane 0 before younger sized jobs; its age never changes") { store(adapter) { s =>
     val c=s.config; val a=s.archive
     val (small,big,lower,younger)=restartQueue(s)
     val age=s.queueRow(big).waitingSince
@@ -172,7 +174,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(lower.map(s.queueRow(_).state).distinct,List(JobState.Queued))
   }}
 
-  test("T11 (25 Nov restart), flag off: today's claims take the 700 lower-id heads before either lease-ended head, with or without the permit") { store(adapter,Fixtures.config()) { s =>
+  on(StorePart.Content,StorePart.Jobs)("T11 (25 Nov restart), flag off: today's claims take the 700 lower-id heads before either lease-ended head, with or without the permit") { store(adapter,Fixtures.config()) { s =>
     val a=s.archive
     val (small,big,lower,_)=restartQueue(s)
     val claims=(0 until 700).map(i => a.claim(a.knownProfiles,ClaimScope.AllOwners,300,if(i%4==0) LargeJobs.Admitted else LargeJobs.Skipped).get.jobId)
@@ -185,3 +187,4 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
 final class ClaimOrderLargeDummyTest extends ClaimOrderLargeContract(MemoryAdapter)
 /** The PostgreSQL leg; without the owned database of scripts/test-postgres.sh every case fails, as before the contract. */
 final class ClaimOrderLargeTest extends ClaimOrderLargeContract(PostgresAdapter) with ClaimOrderRequiresPostgres
+final class ClaimOrderLargeClickHouseTest extends ClaimOrderLargeContract(chronicle.storage.clickhouse.ClickHouseAdapter)

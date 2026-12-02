@@ -6,7 +6,7 @@ import chronicle.api.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.{Clock, Instant}
 import java.util.UUID
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, FaultProxy, OwnedServer, ReadView, RecordingWire, SnapshotQuery, TestDatabase, UnitLimits, WireRequest}
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, FaultProxy, OwnedServer, ReadView, RecordingWire, SnapshotQuery, TestDatabase, UnitLimits, Wire, WireRequest}
 import scala.concurrent.duration.FiniteDuration
 
 /** A database of its own on the ClickHouse server the runner owns (`nix/tests/with-owned-clickhouse.py`, started by
@@ -29,12 +29,18 @@ final class ClickHouseFixture extends AutoCloseable {
     val wire = new RecordingWire(db.wire())
     opened(Engines.over(db, Engines.Units, wire)) -> wire
   }
+  /** An engine whose statements pass through `wrap` of the database's wire, a wire of the case's own (one that keeps the
+    * answers, or changes one); it makes the engine's two tables. */
+  def over(wrap: Wire => Wire, units: UnitLimits = Engines.Units): ClickHouseEngine = opened(Engines.over(db, units, wrap(db.wire())))
   /** An engine whose client accepts answers of `answerBytes` at the most, where production's accepts 64 MiB. */
   def answering(answerBytes: Long): ClickHouseEngine = opened(ClickHouseEngine.resource(Engines.config(db, Engines.Units).copy(maxAnswerBytes = answerBytes)))
   /** A storage over `engine`, as a server configured with `config` has it. */
   def storage(engine: ClickHouseEngine, config: Config): ClickHouseStorage = storage(engine, config, StorageLimits.production)
   /** The same with these limits in the place of production's. */
-  def storage(engine: ClickHouseEngine, config: Config, limits: StorageLimits): ClickHouseStorage = new ClickHouseStorage(engine, config, IndexProfileCatalog.current(config), global, limits)
+  def storage(engine: ClickHouseEngine, config: Config, limits: StorageLimits): ClickHouseStorage = storage(engine, config, limits, UnitSeam.none)
+  /** The same with a case's place around the units of a claimed job's operations. */
+  def storage(engine: ClickHouseEngine, config: Config, limits: StorageLimits, seam: UnitSeam): ClickHouseStorage =
+    new ClickHouseStorage(engine, config, IndexProfileCatalog.current(config), global, limits, seam)
   def storage(engine: ClickHouseEngine): ClickHouseStorage = storage(engine, ClickHouseFixture.config)
   /** A storage over an engine of its own. */
   def storage(): ClickHouseStorage = storage(engine())
@@ -69,6 +75,7 @@ object ClickHouseFixture {
     else if (parameters.contains("param_kind") && parameters.contains("param_limit")) s"range of ${parameters("param_kind")}"
     else if (count("param_k") + count("param_r") > 0) "several reads"
     else if (text.startsWith("INSERT INTO ch_")) "staged " + text.stripPrefix("INSERT INTO ").takeWhile(char => char.isLetterOrDigit || char == '_')
+    else if (text.startsWith("SELECT ordinal, ") && text.contains(" FROM ch_")) "stage of " + text.substring(text.indexOf(" FROM ch_") + 6).takeWhile(char => char.isLetterOrDigit || char == '_')
     else if (text.startsWith("WITH ")) statement(text)
     else text.take(60)
   }
@@ -76,11 +83,75 @@ object ClickHouseFixture {
   private def statement(text: String): String = {
     val select = text.indexOf(") SELECT ")
     val selected = if (select < 0) text else text.substring(select + 2)
-    val what = if (selected.startsWith("SELECT body FROM jobs WHERE n1 IN")) "unfinished jobs" else if (selected.contains("base64Encode(substring(value")) "a window of a value"
+    val what = if (selected.startsWith("SELECT body FROM jobs WHERE n1 IN")) "unfinished jobs" else if (selected.contains(" FROM q WHERE n1 = 1")) "candidates"
+      else if (selected.contains("base64Encode(substring(value")) "a window of a value"
       else if (selected.startsWith("SELECT ordinal, value ")) "values"
       else if (selected.contains("toUInt64(cost)")) "costs" else if (selected.contains("message_id = ")) "locate" else if (selected.contains("n2 AS described")) "cost of a description"
       else if (selected.contains("FROM jobs")) (if (selected.contains("key, body AS body")) "jobs" else "costs of jobs") else selected.take(40)
     s"statement: $what"
+  }
+}
+
+/** What the double of a failing store reports as the origin of a failure it raised. */
+final class ClickHouseStoreFault(operation: StoreOperation) extends RuntimeException(s"the ClickHouse store's double failed $operation")
+/** A view of a unit that counts what the unit writes: how a double tells whether an operation's unit took anything. */
+final class CountingView(inner: ponygirls.clickhouse.WriteView) extends ponygirls.clickhouse.WriteView {
+  var changes = 0
+  def head: Long = inner.head
+  def stamp: Long = inner.stamp
+  def get(kind: String, key: String): Option[ponygirls.clickhouse.Row] = inner.get(kind, key)
+  def range(range: ponygirls.clickhouse.KeyRange): Vector[ponygirls.clickhouse.Row] = inner.range(range)
+  def getAll(keys: Seq[(String, String)], ranges: Seq[ponygirls.clickhouse.KeyRange]): ponygirls.clickhouse.Found = inner.getAll(keys, ranges)
+  def staged(table: ponygirls.clickhouse.StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[ponygirls.clickhouse.StagedRow] =
+    inner.staged(table, namespace, source, stage, from, limit)
+  def select[A](query: SnapshotQuery)(decode: ponygirls.clickhouse.Record => A): Vector[A] = inner.select(query)(decode)
+  def put(row: ponygirls.clickhouse.Row): Unit = { changes += 1; inner.put(row) }
+  def delete(kind: String, key: String): Unit = { changes += 1; inner.delete(kind, key) }
+  def relyOnLease(until: Long): Unit = inner.relyOnLease(until)
+  def record(stage: ponygirls.clickhouse.Stage): String = inner.record(stage)
+  def staging: ponygirls.clickhouse.Staging = inner.staging
+  def attempt[A](work: => A): A = inner.attempt(work)
+}
+/** The faults a case asks of its ClickHouse store (ContractStore.failing): the double raises the class, as the
+  * in-memory store's does, around the storage's own unit of the operation ([[UnitSeam]]). The next `times` units of
+  * the operation that take something fail with a storage failure of the fault's class: a refused one inside the
+  * unit, before its block, so that nothing of it exists; a lost one once the unit has committed. A unit that writes
+  * nothing fails nothing, and a claim's unit only when it took a job, as in memory. The class is the case's: the
+  * engine's own failures and how the storage classifies them are ClickHouseJobsTest's and ClickHouseIngestTest's. */
+final class StoreFaults extends UnitSeam {
+  private var armed = Option.empty[StoreFault]
+  private var left = 0
+  /** The operations whose unit has committed and whose caller is still to be told that it failed. */
+  private val lost = new java.util.concurrent.ConcurrentLinkedQueue[(String, StoreFault)]
+  def arm(fault: StoreFault): Unit = synchronized { armed = Some(fault); left = fault.times }
+  private def name(operation: StoreOperation): Option[String] = operation match {
+    case StoreOperation.Claim => Some(Units.Claim)
+    case StoreOperation.Fail => Some(Units.Fail)
+    case StoreOperation.ReserveAnnotation => Some(Units.ReserveAnnotation)
+    case StoreOperation.RejectAnnotation => Some(Units.RejectAnnotation)
+    case StoreOperation.HoldTransient => Some(Units.HoldTransient)
+    case StoreOperation.HoldProvider => Some(Units.HoldProvider)
+    case _ => None
+  }
+  private def failure(fault: StoreFault): StorageFailure = StorageFailure(fault.failureClass, None, new ClickHouseStoreFault(fault.operation))
+  /** The armed fault of the operation `unit`, taken: one failure fewer is left. */
+  private def taken(unit: String): Option[StoreFault] = synchronized {
+    armed.filter(fault => left > 0 && name(fault.operation).contains(unit)).map { fault => left -= 1; fault }
+  }
+  def unit[A](unit: String, work: ponygirls.clickhouse.WriteView => A): ponygirls.clickhouse.WriteView => A = view => {
+    val counted = new CountingView(view)
+    val result = work(counted)
+    val took = result match { case claimed: Option[?] if unit == Units.Claim => claimed.nonEmpty; case _ => counted.changes > 0 }
+    if (took) taken(unit).foreach(fault => if (fault.effect == FaultEffect.Refused) throw failure(fault) else { lost.add(unit -> fault); () })
+    result
+  }
+  /** The unit runs on a thread of the engine and its operation answers on its caller's: the lost fault is kept
+    * between the two under the operation's name. */
+  def left(unit: String): Unit = {
+    val entries = lost.iterator
+    var found = Option.empty[(String, StoreFault)]
+    while (found.isEmpty && entries.hasNext) { val entry = entries.next(); if (entry._1 == unit && lost.remove(entry)) found = Some(entry) }
+    found.foreach(entry => throw failure(entry._2))
   }
 }
 
@@ -91,10 +162,15 @@ object ClickHouseFixture {
   * [[NotBuilt]]. */
 object ClickHouseAdapter extends StoreAdapter {
   /** Beside the start, the users and the epochs, which every store has (slice A0): sources and their revisions, with
-    * the reads of a session's description and messages and the status page (slice A1). */
-  override val parts: Set[StorePart] = Set(StorePart.Content)
+    * the reads of a session's description and messages and the status page (slice A1); jobs, with their claims in
+    * both orders, the operations of a claim, the failure records and holds, the annotation ledger and the accepted
+    * work of a run (slice A2). */
+  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs)
   def store(config: Config)(run: ContractStore => Unit): Unit = ClickHouseFixture { fixture =>
-    val store = new ClickHouseStore(config, fixture.storage(fixture.engine(), config), () => fixture.storage(fixture.engine(), config))
+    // The fault a case asks of its store is raised in every archive opened on it afterwards: one seam for all of them.
+    val faults = new StoreFaults
+    def opened(): ClickHouseStorage = fixture.storage(fixture.engine(), config, StorageLimits.production, faults)
+    val store = new ClickHouseStore(config, opened(), () => opened(), faults)
     store.lifecycle.start(store.declaration(config), _ => ())
     run(store)
   }
@@ -104,7 +180,7 @@ object ClickHouseAdapter extends StoreAdapter {
 
 /** One started store for one case. What a case arranges or observes beside the ports is read and written through the
   * storage's own units and building blocks, in this file and not in the suites. */
-final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, another: () => ClickHouseStorage) extends ContractStore {
+final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, another: () => ClickHouseStorage, faults: StoreFaults = new StoreFaults) extends ContractStore {
   private def later(what: String, slice: String): Nothing = throw new NotBuilt(what, slice)
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
   val epochs: AccessEpochs = storage
@@ -167,22 +243,72 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   def messagesWithin(reader: String, id: UUID, offset: Int, limit: Int, view: ContentView, pageBytes: Long): MessagesResult =
     storage.messages(reader, id, offset, limit, Some(view), ReadBudget.unrestricted, pageBytes)
   def leftBehind(source: UUID): Int = later("the owner's purge", "A5")
-  // Jobs (A2).
-  def queueRow(job: UUID): QueueRow = later("JobClaims", "A2")
-  def plant(job: UUID)(change: QueueRow => QueueRow): Unit = later("JobClaims", "A2")
-  def job(id: UUID): JobRecord = later("JobClaims", "A2")
-  def ledger(job: UUID, window: Int): List[LedgerRecord] = later("the annotation ledger", "A2")
-  def partials(job: UUID): List[PartialRecord] = later("the annotation ledger", "A2")
-  def chainMarkers(job: UUID): List[Option[UUID]] = later("the annotation ledger", "A2")
-  def written(job: UUID): List[String] = later("JobClaims", "A2")
-  def failureStage(job: UUID): Option[IndexingStage] = later("JobClaims", "A2")
-  def acceptedParts(job: UUID, stage: IndexingStage): Int = later("IndexCheckpoints", "A2")
-  def references(job: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = later("IndexCheckpoints", "A2")
-  def evidence(job: UUID): WorkerEvidence = later("JobClaims", "A2")
-  def advance(duration: FiniteDuration): Unit = later("the store's leases and holds", "A2")
-  def failing(fault: StoreFault): FaultNames = later("a failing store under the ports", "A2")
-  def targetEpoch(owner: String, epoch: Long): Unit = later("OwnerTargets", "A2")
-  def retarget(owner: String, profile: String): Unit = later("OwnerTargets", "A2")
+  // Jobs (slice A2): what a case reads and arranges of the queue, the ledger and the accepted work, through the
+  // storage's own rows.
+  private def instant(milliseconds: Long): Instant = Instant.ofEpochMilli(milliseconds)
+  private def stored(view: ReadView, job: UUID): StoredJob =
+    view.get(JobRows.kind.name, JobRows.kind.key(job)).map(row => JobRows.value(JobRows.kind, row.body)).getOrElse(throw new NoSuchElementException(s"no job $job"))
+  private def stage(job: StoredJob): Option[IndexingStage] = job.failureStage.map(IndexingStage.valueOf)
+  private def rowsOf(view: ReadView, kind: Kind, job: UUID): Vector[ponygirls.clickhouse.Row] = Users.rest(view, kind, view.range(kind.page(job)(None, Users.PageRows)))
+  def queueRow(job: UUID): QueueRow = storage.reading { view =>
+    val row = stored(view, job)
+    QueueRow(row.state, row.attempts, row.fence, row.until.map(instant), row.indexingEpoch, row.waitingSince.map(instant), row.bulk, row.total, row.completed, row.error, row.consecutive)
+  }
+  /** The job's rows written as `change` makes them, through the one place that writes a job: the queue's row follows. */
+  def plant(job: UUID)(change: QueueRow => QueueRow): Unit = {
+    val row = change(queueRow(job))
+    storage.writing { view =>
+      JobRows.put(view, stored(view, job).copy(state = row.state, attempts = row.attempts, fence = row.fence, until = row.until.map(_.toEpochMilli), indexingEpoch = row.indexingEpoch,
+        waitingSince = row.waitingSince.map(_.toEpochMilli), bulk = row.bulk, total = row.total, completed = row.completed, error = row.error, consecutive = row.consecutive))
+    }
+  }
+  def job(id: UUID): JobRecord = storage.reading { view => val row = stored(view, id); JobRecord(row.state, row.attempts, row.error, stage(row), row.consecutive, row.until.map(instant)) }
+  def failureStage(job: UUID): Option[IndexingStage] = storage.reading(view => stage(stored(view, job)))
+  private def ledgerOf(view: ReadView, job: UUID): Vector[StoredAttempt] = rowsOf(view, AttRow.kind, job).map(AttRow.value)
+  private def windowsOf(view: ReadView, job: UUID): Vector[StoredWindow] = rowsOf(view, PartialRow.kind, job).map(PartialRow.value)
+  private def checkpointsOf(view: ReadView, job: UUID): Vector[StoredCheckpoint] = rowsOf(view, CkptRow.kind, job).map(CkptRow.value)
+  def ledger(job: UUID, window: Int): List[LedgerRecord] = storage.reading { view =>
+    ledgerOf(view, job).filter(_.window == window).sortBy(row => (row.epoch, row.attempt)).map(row => LedgerRecord(row.reason, row.kept.nonEmpty, row.accepted)).toList
+  }
+  def partials(job: UUID): List[PartialRecord] = storage.reading { view =>
+    windowsOf(view, job).sortBy(row => (row.run.toString, row.epoch, row.window)).flatMap(row => row.partial.map { kept =>
+      PartialRecord(row.window, kept.covered, kept.continuations, kept.stops.toList, kept.chain, kept.attempt)
+    }).toList
+  }
+  def chainMarkers(job: UUID): List[Option[UUID]] = storage.reading(view => windowsOf(view, job).sortBy(_.window).map(_.active).toList)
+  /** The job as it is queued, then its ledger, its windows' rows and its accepted parts, each a line of the row's key
+    * and body: the same as long as none of it changed. */
+  def written(job: UUID): List[String] = storage.reading { view =>
+    val row = stored(view, job)
+    s"${row.state}|${row.attempts}|${row.fence}|${row.run}|${row.error}|${row.failureStage}|${row.consecutive}|${row.until}|${row.completed}|${row.total}" ::
+      List(AttRow.kind, PartialRow.kind, CkptRow.kind, CkRefRow.kind).flatMap(kind => rowsOf(view, kind, job).map(found => s"${kind.name}|${found.key}|${found.body}|${found.columns.s2}").sorted)
+  }
+  def acceptedParts(job: UUID, stage: IndexingStage): Int = storage.reading(view => checkpointsOf(view, job).count(_.stage == stage))
+  def references(job: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = storage.reading { view =>
+    val run = stored(view, job).run
+    rowsOf(view, CkRefRow.kind, job).map(CkRefRow.value).filter(_.run == run).map(row => (row.stage, row.window, row.part) -> (row.sourceJob, row.sourceWindow, row.sourcePart)).toMap
+  }
+  def evidence(job: UUID): WorkerEvidence = storage.reading { view =>
+    val rows = ledgerOf(view, job)
+    WorkerEvidence(stored(view, job).attempts, rows.size, rows.count(_.reason.nonEmpty))
+  }
+  /** The server's clock runs on by itself and cannot be moved: every stored end of a lease or a hold moves back by
+    * `duration` instead, as on PostgreSQL. A job's rows are written through the one place that writes them. */
+  def advance(duration: FiniteDuration): Unit = storage.writing { view =>
+    Users.rest(view, JobRows.kind, view.range(JobRows.kind.page()(None, Users.PageRows))).map(row => JobRows.value(JobRows.kind, row.body)).filter(_.until.nonEmpty)
+      .foreach(job => JobRows.put(view, job.copy(until = job.until.map(_ - duration.toMillis))))
+  }
+  /** The double raises the class (as the in-memory store's does), around the storage's own unit of the operation
+    * ([[StoreFaults]]). A part of a publication is none of this storage's yet (slice A3). */
+  def failing(fault: StoreFault): FaultNames = {
+    if (StoreOperation.staged(fault.operation)) later("publications", "A3")
+    faults.arm(fault)
+    FaultNames(classOf[ClickHouseStoreFault].getName, None)
+  }
+  private def target(view: ReadView, owner: String): OwnerTarget =
+    view.get(TargetRow.kind.name, TargetRow.kind.key(owner)).map(TargetRow.value(_)._2).getOrElse(throw new NoSuchElementException(s"no target of $owner"))
+  def targetEpoch(owner: String, epoch: Long): Unit = storage.writing(view => view.put(TargetRow.row(owner -> target(view, owner).copy(epoch = epoch))))
+  def retarget(owner: String, profile: String): Unit = storage.writing(view => view.put(TargetRow.row(owner -> OwnerTarget(profile, target(view, owner).epoch + 1))))
   // Publications (A3).
   def storePublication(claim: Claim, chunks: List[IndexedChunk]): Unit = later("publications", "A3")
   def maintenance: StorageMaintenance = later("StorageMaintenance", "A3")
