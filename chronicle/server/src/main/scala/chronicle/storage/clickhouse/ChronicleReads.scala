@@ -4,7 +4,7 @@ import chronicle.{Check, DomainError, JsonUtf8Size}
 import chronicle.api.{ContentView, SessionInfo}
 import io.circe.Json
 import java.util.UUID
-import ponygirls.clickhouse.{AnswerTooLarge, Found, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable}
+import ponygirls.clickhouse.{AnswerTooLarge, Found, KeyRange, Parameter, ReadView, Record, SnapshotQuery, SnapshotTable}
 import scala.concurrent.duration.FiniteDuration
 
 /** A job on a status page as the store's statement finds it: what its row costs the page and, where the statement
@@ -24,46 +24,53 @@ private[clickhouse] object Reads {
   private def noSession: Nothing = throw DomainError("not-found", "session not found")
   private def noView: Nothing = throw DomainError("not-found", "content view not found")
 
-  /** The source `id` if `reader` may read it, with the indexing epoch of the unit's state and the rows of `more`, all
-    * read in one statement; `not-found`, "session not found", for any other id and reader, which no read tells apart.
+  /** The source `id` if `reader` may read it, with the indexing epoch of the unit's state: the source's row, the
+    * reader's and the counter, three small rows in one statement, and nothing of any revision. `not-found`, "session
+    * not found", for any other id and reader, which no read tells apart. Every read of a session begins here: what a
+    * read asks of a revision (its extent, the cost of its description, its row) it asks afterwards.
     *
     * A reader may read a source while the reader is an enabled user, the source is not purged, and the reader is its
     * owner. A reader that shares a group with an enabled owner comes with groups (slice A5): until then nothing shares
     * a source, and its owner's row is the reader's. */
-  def source(view: ReadView, reader: String, id: UUID, more: Vector[(String, String)] = Vector.empty): (StoredSource, Long, Vector[Option[Row]]) = {
+  def source(view: ReadView, reader: String, id: UUID): (StoredSource, Long) = {
     if (!Keys.fits(reader)) noSession
-    val own = Vector(Src.name -> Src.key(id), User.name -> User.key(reader), Epoch.name -> IndexingKey)
-    // Where the rows of `more` are too large to come with the source's, they are read once the reader may read it.
-    val (found, rest) = try { val rows = view.getAll(own ++ more, Nil).rows; (rows.take(own.size), () => rows.drop(own.size)) }
-      catch { case _: AnswerTooLarge => (view.getAll(own, Nil).rows, () => more.map((kind, key) => view.get(kind, key))) }
+    val found = view.getAll(Vector(Src.name -> Src.key(id), User.name -> User.key(reader), Epoch.name -> IndexingKey), Nil).rows
     val readable = found(0).map(SrcRow.value).filter(source => !source.tombstone && source.owner == reader && found(1).map(UserRow.value).exists(_.enabled))
-    (readable.getOrElse(noSession), found(2).map(EpochRow.value).getOrElse(Epochs.indexing(view)), rest())
+    (readable.getOrElse(noSession), found(2).map(EpochRow.value).getOrElse(Epochs.indexing(view)))
   }
   /** What a read of a session charges first, the session's view: the head revision, and the published generation with
     * its revision, which this store does not have before a publication (slice A3). */
   def viewCharge(source: StoredSource): Long = JsonUtf8Size(Json.obj("revision" -> Json.fromInt(source.head), "published" -> Json.Null, "indexed" -> Json.Null))
   /** The view a read answers of: the given one, or the default one, the head revision without a generation while
     * nothing is published. Refused as the port orders it: a revision below 1; then a generation, which is no published
-    * generation of the session on a store that has published none. That the revision exists is [[revision]]'s. */
+    * generation of the session on a store that has published none. That the revision exists is [[extent]]'s and
+    * [[revision]]'s. */
   def selected(source: StoredSource, selector: Option[ContentView]): ContentView = {
     val view = selector.getOrElse(ContentView(source.head, None))
     Check(view.revision > 0, "invalid", "content revision must be positive")
     if (view.generationId.nonEmpty) noView
     view
   }
-  /** The key of the revision a selector pins, for a read that asks it with the source; none for the default view,
-    * whose revision the source tells, and for a selector the read refuses. */
-  def pinned(id: UUID, selector: Option[ContentView]): Vector[(String, String)] = selector.filter(view => view.revision > 0 && view.generationId.isEmpty).map(view => Rev.name -> RevRow.key(id, view.revision)).toVector
-  /** The revision of a view from its row; `not-found`, "content view not found", a revision the source does not have. */
-  def revision(row: Option[Row]): StoredRevision = row.map(RevRow.value).getOrElse(noView)
-  def revision(view: ReadView, id: UUID, revision: Int): StoredRevision = this.revision(view.get(Rev.name, RevRow.key(id, revision)))
-  /** What the stored members of a revision's description cost ([[RevRow.described]]), read without the revision's
-    * body: an admitted read charges the description before it fetches it. `bound`: the statement's own time bound. */
-  def described(view: ReadView, id: UUID, revision: Int, bound: Option[FiniteDuration]): Long = {
+  /** The revision of a view, its whole row, which holds the envelope: megabytes, at the most [[StorageLimits.rowBytes]].
+    * It is fetched for a description alone, by its key, once the reader may read the source ([[source]]) and, in an
+    * admitted read, once the description is charged ([[described]]). `not-found`, "content view not found", a revision
+    * the source does not have. */
+  def revision(view: ReadView, id: UUID, revision: Int): StoredRevision = view.get(Rev.name, RevRow.key(id, revision)).map(RevRow.value).getOrElse(noView)
+  /** One row of a revision's typed columns, by a statement that answers nothing of the row's body. */
+  private def columns[A](view: ReadView, id: UUID, revision: Int, selected: String, bound: Option[FiniteDuration])(decode: (String, Record) => A): A = {
     val key = RevRow.key(id, revision)
-    view.select(SnapshotQuery("SELECT n2 AS described FROM revs WHERE key = {of:String}", List(SnapshotTable("revs", Rev.name, key)), List("of" -> Parameter.Text(key)), bound))(_.whole("described"))
+    view.select(SnapshotQuery(s"SELECT $selected FROM revs WHERE key = {of:String}", List(SnapshotTable("revs", Rev.name, key)), List("of" -> Parameter.Text(key)), bound))(decode(key, _))
       .headOption.getOrElse(noView)
   }
+  /** What a page of a revision's content needs of the revision ([[RevisionExtent]]: its epoch, its segments and its
+    * count of messages), from the typed columns of its row and without the row's body: what `messages`, `pageChunks`
+    * and `locateMessage` read of a view's revision. `not-found`, "content view not found", a revision the source does
+    * not have. `bound`: the statement's own time bound. */
+  def extent(view: ReadView, id: UUID, revision: Int, bound: Option[FiniteDuration]): RevisionExtent =
+    columns(view, id, revision, "s1 AS epoch, s2 AS segments, n1 AS messages", bound)((key, record) => RevRow.extent(key, record.text("epoch"), record.text("segments"), record.whole("messages")))
+  /** What the stored members of a revision's description cost ([[RevRow.described]]), read without the revision's
+    * body: an admitted read charges the description before it fetches it. `bound`: the statement's own time bound. */
+  def described(view: ReadView, id: UUID, revision: Int, bound: Option[FiniteDuration]): Long = columns(view, id, revision, "n2 AS described", bound)((_, record) => record.whole("described"))
   def info(source: StoredSource, view: ContentView, revision: StoredRevision): SessionInfo = {
     val stored = revision.request
     SessionInfo(view, source.id, source.owner, source.head, None, stored.metadata, stored.source, stored.completion, stored.redacted)

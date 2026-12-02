@@ -224,8 +224,9 @@ private[clickhouse] object Content {
   }
 
   /** The content a revision holds, for the statements of a unit: the rows of `ch_messages` (and of the other tables of
-    * a segment) under the stages that the first `revision.segments` segments of its epoch name, in the unit's state. */
-  final case class Held(owner: String, revision: StoredRevision) {
+    * a segment) under the stages that the first `revision.segments` segments of its epoch name, in the unit's state.
+    * It takes the revision's extent, which a read has without the revision's row ([[Reads.extent]]). */
+  final case class Held(owner: String, revision: RevisionExtent) {
     val table: SnapshotTable = SnapshotTable("segs", ChronicleKinds.Seg.name, ChronicleKinds.Seg.prefix(revision.source, revision.epoch))
     /** Every key of a segment the revision holds is below this one, and no other key of the epoch's segments is. */
     private val below = ChronicleKinds.Seg.key(revision.source, revision.epoch, revision.segments)
@@ -234,6 +235,10 @@ private[clickhouse] object Content {
       * [[ChronicleTables.SegmentTables]], `also` narrowing the segments. */
     def rows(place: Int, also: String = ""): String =
       s"namespace = {owner:String} AND source = {source:String} AND stage IN (SELECT a1[$place] FROM segs WHERE key < {held:String}$also)"
+  }
+  object Held {
+    /** The content of a revision whose whole row a unit has read. */
+    def apply(owner: String, stored: StoredRevision): Held = Held(owner, stored.extent)
   }
   private val MessagesPlace = ChronicleTables.SegmentTables.indexOf(ChronicleTables.Messages) + 1
   private def between(from: Int, until: Int): List[(String, Parameter)] = List("from" -> Parameter.Whole(from.toLong), "until" -> Parameter.Whole(until.toLong))

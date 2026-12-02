@@ -221,45 +221,46 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   /** The time bound of a statement of the storage's own in a read under `budget`: an admitted read's statement is
     * ended after [[StorageLimits.admittedStatement]]; an unrestricted read's runs under the engine's bound. */
   private def bound(budget: ReadBudget): Option[FiniteDuration] = budget match { case ReadBudget.Unrestricted => None; case _ => Some(limits.admittedStatement) }
-  /** The source, the view and the view's revision of a read of a session that takes a selector, with the indexing epoch
-    * of the unit's state: the session's view charged once the reader may read the source and before the view is
-    * refused. Two statements for the default view, whose revision the source tells; one for a pinned view. */
-  private def viewed(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, StoredRevision, Long) = {
-    val pinned = Reads.pinned(id, selector)
-    val (source, epoch, more) = Reads.source(view, reader, id, pinned)
+  /** The source and the view of a read of a session that takes a selector, with the indexing epoch of the unit's
+    * state, in the port's order: whether the reader may read the source, by one statement that answers nothing of a
+    * revision; the session's view charged; the view refused. What the read then needs of the view's revision it asks
+    * afterwards: its extent ([[paged]]) or, for a description alone, its row ([[described]]). */
+  private def viewed(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, Long) = {
+    val (source, epoch) = Reads.source(view, reader, id)
     budget.admit(Reads.viewCharge(source))
-    val selected = Reads.selected(source, selector)
-    (source, selected, if (pinned.nonEmpty) Reads.revision(more.head) else Reads.revision(view, id, selected.revision), epoch)
+    (source, Reads.selected(source, selector), epoch)
   }
-  def session(reader: String, id: UUID): SessionInfo = answered(indexed = true) { view =>
-    val (source, selected, revision, epoch) = viewed(view, reader, id, None, ReadBudget.unrestricted)
-    Reads.info(source, selected, revision) -> epoch
+  /** [[viewed]], with the extent of the view's revision: what a page of its content needs of it, by one statement over
+    * the typed columns of the revision's row. The row itself, whose body holds the envelope, is megabytes that no
+    * page charges: a page never fetches it. */
+  private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, RevisionExtent, Long) = {
+    val (source, selected, epoch) = viewed(view, reader, id, selector, budget)
+    (source, selected, Reads.extent(view, id, selected.revision, bound(budget)), epoch)
   }
   /** The description of a view without a generation, which has no chunks: a generation is none of this store's until
-    * publications are built (slice A3). An admitted read charges the description by its stored cost (one statement
-    * that reads no body) and fetches the revision afterwards; a read without a budget fetches it with the source. */
+    * publications are built (slice A3). The revision's row, with the envelope, is fetched last: once the reader may
+    * read the source and, in an admitted read, once the description is charged by its stored cost (one statement that
+    * answers no body). */
+  private def described(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (SessionInfo, Long) = {
+    val (source, selected, epoch) = viewed(view, reader, id, selector, budget)
+    if (budget != ReadBudget.Unrestricted) budget.admit(RevRow.description(Reads.described(view, id, selected.revision, bound(budget)), source.owner, source.head, None))
+    Reads.info(source, selected, Reads.revision(view, id, selected.revision)) -> epoch
+  }
+  def session(reader: String, id: UUID): SessionInfo = answered(indexed = true)(described(_, reader, id, None, ReadBudget.unrestricted))
   def readSession(reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): SessionResult = answered(indexed = true) { view =>
-    budget match {
-      case ReadBudget.Unrestricted =>
-        val (source, selected, revision, epoch) = viewed(view, reader, id, selector, budget)
-        SessionResult(Reads.info(source, selected, revision), Nil) -> epoch
-      case _ =>
-        val (source, epoch, _) = Reads.source(view, reader, id)
-        budget.admit(Reads.viewCharge(source))
-        val selected = Reads.selected(source, selector)
-        budget.admit(RevRow.description(Reads.described(view, id, selected.revision, bound(budget)), source.owner, source.head, None))
-        SessionResult(Reads.info(source, selected, Reads.revision(view, id, selected.revision)), Nil) -> epoch
-    }
+    val (info, epoch) = described(view, reader, id, selector, budget)
+    SessionResult(info, Nil) -> epoch
   }
   def messages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget): MessagesResult =
     messages(reader, id, offset, limit, selector, budget, SessionReads.messagePageBytes)
-  /** `messages` with `pageBytes` in the place of the port's bound of a page. After the view: one statement gives the
-    * stored costs and sizes of the positions asked for and fetches no value; the page is cut by the costs and charged
-    * by them; then the values of the page are fetched, in statements bounded by their sizes ([[Content.values]]). */
+  /** `messages` with `pageBytes` in the place of the port's bound of a page. After the view and the extent of its
+    * revision: one statement gives the stored costs and sizes of the positions asked for and fetches no value; the
+    * page is cut by the costs and charged by them; then the values of the page are fetched, in statements bounded by
+    * their sizes ([[Content.values]]). */
   private[clickhouse] def messages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget, pageBytes: Long): MessagesResult = {
     Check.contentPage(offset, limit)
     answered(selector.forall(_.generationId.nonEmpty)) { view =>
-      val (source, selected, revision, epoch) = viewed(view, reader, id, selector, budget)
+      val (source, selected, revision, epoch) = paged(view, reader, id, selector, budget)
       val held = Content.Held(source.owner, revision)
       val asked = if (offset >= revision.messages) Vector.empty else Content.sizes(view, held, offset, math.min(revision.messages.toLong, offset.toLong + limit).toInt, bound(budget))
       // The longest run from the first whose rows cost at most the bound together, and never fewer than one.
@@ -273,7 +274,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   def pageChunks(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget): ChunksResult = {
     Check.contentPage(offset, limit)
     answered(selector.forall(_.generationId.nonEmpty)) { view =>
-      val (_, selected, _, epoch) = viewed(view, reader, id, selector, budget)
+      val (_, selected, _, epoch) = paged(view, reader, id, selector, budget)
       budget.admit(0L)
       ChunksResult(Nil, 0, offset, selected) -> epoch
     }
@@ -281,7 +282,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   def locateMessage(reader: String, id: UUID, selector: ContentView, messageId: String): MessageLocation = {
     Check.text(messageId, 256)
     answered(selector.generationId.nonEmpty) { view =>
-      val (source, selected, revision, epoch) = viewed(view, reader, id, Some(selector), ReadBudget.unrestricted)
+      val (source, selected, revision, epoch) = paged(view, reader, id, Some(selector), ReadBudget.unrestricted)
       val position = Content.locate(view, Content.Held(source.owner, revision), messageId).getOrElse(throw DomainError("not-found", "message not found"))
       MessageLocation(selected, position, revision.messages) -> epoch
     }

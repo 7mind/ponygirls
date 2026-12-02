@@ -497,7 +497,7 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     assertEquals(refused, (Measure.of(row) + Measure.of(SrcRow.row(source(storage, id))), limit), "the engine's measure of the rows is this storage's")
     val (statements, read) = timed(sent(wire) { assertEquals(storage.readSession("a", id, Some(pinned)).session.metadata.title.length, room); () })
     println(s"chronicle-clickhouse time: readSession, a pinned view of that revision: $read ms (one run; load $at)")
-    assertEquals(statements, List("opening read", "several reads", "several reads", "key of ch.rev", "opening read"))
+    assertEquals(statements, List("opening read", "several reads", "key of ch.rev", "opening read"))
     assertEquals(storage.session("a", id).metadata.title.length, room)
     assertEquals(storage.readSession("a", id, None, ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = () })).session.metadata, storage.session("a", id).metadata)
     assertEquals(storage.messages("a", id, 0, 100, Some(pinned)).messages, largest.messages)
