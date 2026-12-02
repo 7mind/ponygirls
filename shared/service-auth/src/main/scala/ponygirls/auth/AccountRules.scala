@@ -50,6 +50,29 @@ enum IssuedNames {
   })
 }
 
+/** Which presented values are looked up as the secret of a token at all. A lookup is by the SHA-256 digest of the
+  * value whatever its form, so a wider form admits nothing that has no row: it decides only whether the store is
+  * asked. A session's secret is always of the canonical form, which the library makes. */
+sealed trait BearerForm {
+  private[auth] def admits(secret: String): Boolean
+}
+object BearerForm {
+  /** The form of the secrets the library makes (`Secrets.canonical`: 43 characters of base64url that decode to 32
+    * bytes): the standard. */
+  case object Canonical extends BearerForm {
+    private[auth] def admits(secret: String): Boolean = Secrets.canonical(secret)
+  }
+  /** The canonical form, and besides it what `form` admits: for a service whose configuration manages tokens with
+    * secrets of another form. The canonical form is always admitted, so that an issued token is looked up whatever
+    * `form` says. `form` must admit the secret of every stored managed row (design amendment A7): it states the
+    * characters and the lengths of the configured secrets, and no rule that the configuration applies besides them
+    * when it reads a secret (a count of distinct characters, the place of the file), or a row stored under an earlier
+    * such rule is never looked up. It is called with whatever a caller presented and must not fail. */
+  final case class Also(form: String => Boolean) extends BearerForm {
+    private[auth] def admits(secret: String): Boolean = Secrets.canonical(secret) || form(secret)
+  }
+}
+
 /** The choices of one service about its tokens, given where the service builds its account storage (`AccountSql.under`,
   * `SharedAccountStorage`, `MemoryAccountStorage`, the ClickHouse storage). There is no default: a service states every
   * rule, or [[AccountRules.standard]], which the entry points without rules mean.
@@ -58,7 +81,7 @@ enum IssuedNames {
   *    in their order and answers them unchanged; it compares no scope and derives no right from one. Whatever the rule
   *    says, a list is one to sixteen distinct non-empty texts without control characters ([[AccountScopes.wellFormed]]).
   *    A list the rule refuses is `invalid`, before any lock and any write.
-  *  - `tokenIds`, `ownerTokens`, `issuedNames`: see each.
+  *  - `tokenIds`, `ownerTokens`, `issuedNames`, `bearerForm`: see each.
   *  - `revokedKept`: of the issued tokens of an owner that are revoked, the newest so many are kept (by creation time,
   *    then id); the others are removed when a token of the owner is revoked. 100 is the standard.
   *
@@ -66,7 +89,8 @@ enum IssuedNames {
   * (an issue beyond it is `invalid`); a token that configuration manages is not revoked (`forbidden`) and is neither
   * revoked for its owner's state nor removed with the revoked ones; a session is live only before its end, by the
   * store's clock, and no operation gives a session an end. */
-final case class AccountRules(scopes: Vector[String] => Boolean, tokenIds: TokenIds, ownerTokens: OwnerTokens, revokedKept: Int, issuedNames: IssuedNames) {
+final case class AccountRules(scopes: Vector[String] => Boolean, tokenIds: TokenIds, ownerTokens: OwnerTokens, revokedKept: Int, issuedNames: IssuedNames,
+    bearerForm: BearerForm) {
   require(revokedKept >= 0, "the number of revoked tokens kept is not negative")
 }
 object AccountRules {
@@ -74,5 +98,6 @@ object AccountRules {
     * `AccountScopes.Api` and no other list, ids are `issued-<uuid>`, an owner that is not eligible has its tokens
     * revoked, the 100 newest revoked tokens of an owner are kept, a name holds no control character, and only a
     * canonical secret is looked up. */
-  val standard: AccountRules = AccountRules(_ == AccountScopes.Api, TokenIds.Prefixed, OwnerTokens.Revoked, Accounts.maximumRetainedRevoked, IssuedNames.NoControl)
+  val standard: AccountRules = AccountRules(_ == AccountScopes.Api, TokenIds.Prefixed, OwnerTokens.Revoked, Accounts.maximumRetainedRevoked, IssuedNames.NoControl,
+    BearerForm.Canonical)
 }

@@ -356,6 +356,35 @@ trait AccountRulesContract extends munit.FunSuite {
     }
   }
 
+  test("the admitted form of a bearer's secret: under the standard rule a value outside the canonical form is not looked up; under a service's form it is, and authenticates exactly when a row holds its digest; the canonical form is admitted whatever the service's form says") {
+    withRepository { repository =>
+      // A configured secret of another form: longer than the library's, with characters outside base64url.
+      val configured = "synthetic.configured+secret/of=another-form_0123456789abcdefghij"
+      assert(!Secrets.canonical(configured))
+      val managed = managedToken(repository, "alice", "managed-wide", configured, Vector("read"))
+      val standard = new Accounts(repository)
+      val session = signIn(standard, "alice")
+      val issued = standard.issue(users, session.credential, "Canonical")
+      // Under the standard rule the store is not asked for it.
+      val recording = new RecordingAccounts(repository)
+      assertEquals(new Accounts(recording).bearer(users, configured), None)
+      assertEquals(recording.calls.toVector, Vector.empty)
+      def form(rows: AccountRepository, admit: String => Boolean): Accounts = ruled(rows, AccountRules.standard.copy(bearerForm = BearerForm.Also(admit)))
+      val service = form(repository, value => value.length >= 43 && value.length <= 1024 && value.matches("[A-Za-z0-9_+/.=-]+"))
+      assertEquals(service.bearer(users, configured), Some(AccountCredential("alice", "human", "managed-wide", managed.digest, false)))
+      // The wider form admits nothing that has no row, and a session's secret is no bearer under it either.
+      assertEquals((service.bearer(users, configured + "x"), service.bearer(users, session.secret)), (None, None))
+      // A value the service's form refuses is not looked up, unless it is canonical: an issued token always is.
+      val counted = new RecordingAccounts(repository)
+      assertEquals(form(counted, _ => false).bearer(users, configured), None)
+      assertEquals(counted.calls.toVector, Vector.empty)
+      val narrow = form(repository, _ => false)
+      assertEquals(Vector(standard, service, narrow).map(_.bearer(users, issued.secret).map(_.tokenId)), Vector.fill(3)(Some(issued.token.id)))
+      // The form decides the lookup of a bearer alone: a session is found by a canonical secret under every rule.
+      assertEquals(Vector(standard, service, narrow).map(_.browser(users, session.secret)), Vector.fill(3)(Some(session.credential)))
+      assertEquals(service.browser(users, configured), None)
+    }
+  }
 }
 
 /** In memory the store's clock is the rows' own, which a case moves: the exact end. */

@@ -228,10 +228,10 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock, 
     else repository.session(Secrets.digest(secret)).filter(sessionLive(_, all)).map(row => credential(all(row.owner), row.id, row.digest, true))
   }
   /** The token a presented value is the secret of, issued or managed by configuration, while it is not revoked and
-    * its owner's state lets it authenticate. A value outside the canonical form is not looked up. */
+    * its owner's state lets it authenticate. A value outside `AccountRules.bearerForm` is not looked up. */
   def bearer(users: Vector[AccountUser], secret: String): Option[AccountCredential] = {
     val all = directory(users)
-    if (!Secrets.canonical(secret)) None
+    if (!rules.bearerForm.admits(secret)) None
     else repository.tokenByDigest(Secrets.digest(secret)).filter(row => !row.revoked && tokenOwner(row.owner, all))
       .map(row => credential(all(row.owner), row.id, row.digest, false))
   }
