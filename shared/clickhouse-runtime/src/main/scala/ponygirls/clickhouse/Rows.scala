@@ -110,21 +110,43 @@ private[clickhouse] object Rows {
     "t1" -> Json.fromString(instant(columns.t1, Micros)),
     "a1" -> Json.fromValues(columns.a1.map(Json.fromString)), "a2" -> Json.fromValues(columns.a2.map(Json.fromString))) ++ common(header)).noSpaces
 
+  /** A row version as it travels, one JSON object on a line, is within the bound of a row ([[UnitLimits.rowJson]]):
+    * the bytes of the line, the digits of its slot apart (the slot is the engine's and can be another when the block is
+    * sent again, design 5.2: a row is within the bound in every slot or in none). Beyond it the unit is too large: the
+    * server takes no such object, in a block or beside a read, and a block so refused could never land.
+    * @throws ponygirls.storage.StorageFailure `unit-too-large` */
+  private def bounded(line: String, slot: Long, most: Int): String = {
+    // A character is at most three bytes of UTF-8: a line this short needs no count.
+    if (line.length > most / 3) {
+      var (bytes, index) = (0L, 0)
+      while (index < line.length) {
+        val char = line.charAt(index)
+        if (char < 0x80) bytes += 1 else if (char < 0x800) bytes += 2 else if (Character.isHighSurrogate(char)) { bytes += 4; index += 1 } else bytes += 3
+        index += 1
+      }
+      if (bytes - slot.toString.length > most) throw ClickHouseFailure.common(ponygirls.storage.StorageFailureClass.UnitTooLarge)
+    }
+    line
+  }
+
   /** The one block of a unit (invariant I1): its header and one row version per changed logical row, all with the
-    * header's `seq`, as `JSONEachRow`. A void header is a block of the header alone. */
-  def block(header: Header, changes: Iterable[Change]): Array[Byte] = {
+    * header's `seq`, as `JSONEachRow`. A void header is a block of the header alone.
+    * @param most the bound of a row's line ([[bounded]])
+    * @throws ponygirls.storage.StorageFailure `unit-too-large` when the line of a row is beyond `most` */
+  def block(header: Header, changes: Iterable[Change], most: Int = UnitLimits.MaxRowJson): Array[Byte] = {
     require(header.commitId.length <= MaxId && header.writer.length <= MaxId, "invalid id")
     require(!header.void || changes.isEmpty, "a void header changes no row")
     val lines = Iterator.single(line(header, HeaderKind, slotKey(header.slot), deleted = false, "", Columns.empty)) ++ changes.iterator.map {
-      case Change.Put(row) => line(header, row.kind, row.key, deleted = false, row.body, row.columns)
-      case Change.Delete(kind, key) => line(header, kind, key, deleted = true, "", Columns.empty)
+      case Change.Put(row) => bounded(line(header, row.kind, row.key, deleted = false, row.body, row.columns), header.slot, most)
+      case Change.Delete(kind, key) => bounded(line(header, kind, key, deleted = true, "", Columns.empty), header.slot, most)
     }
     lines.map(_ + "\n").mkString.getBytes(StandardCharsets.UTF_8)
   }
 
-  /** The unit's own row versions of one kind, as the table a set read takes beside `control` (design 5.5). */
+  /** The unit's own row versions of one kind, as the table a set read takes beside `control` (design 5.5).
+    * @throws ponygirls.storage.StorageFailure `unit-too-large` when the line of a row is beyond `most` ([[bounded]]) */
   val OverlayStructure = "seq UInt64, key String, deleted UInt8, body String, s1 String, s2 String, n1 Int64, n2 Int64, t1 Int64, a1 Array(String), a2 Array(String)"
-  def overlay(seq: Long, changes: Iterable[Change]): Array[Byte] = {
+  def overlay(seq: Long, changes: Iterable[Change], most: Int = UnitLimits.MaxRowJson): Array[Byte] = {
     def row(key: String, deleted: Boolean, body: String, columns: Columns): String = Json.fromFields(List(
       "seq" -> Json.fromLong(seq), "key" -> Json.fromString(key), "deleted" -> Json.fromInt(if (deleted) 1 else 0), "body" -> Json.fromString(body),
       "s1" -> Json.fromString(columns.s1), "s2" -> Json.fromString(columns.s2), "n1" -> Json.fromLong(columns.n1), "n2" -> Json.fromLong(columns.n2),
@@ -132,6 +154,6 @@ private[clickhouse] object Rows {
     changes.iterator.map {
       case Change.Put(value) => row(value.key, deleted = false, value.body, value.columns)
       case Change.Delete(_, key) => row(key, deleted = true, "", Columns.empty)
-    }.map(_ + "\n").mkString.getBytes(StandardCharsets.UTF_8)
+    }.map(line => bounded(line, seq, most) + "\n").mkString.getBytes(StandardCharsets.UTF_8)
   }
 }

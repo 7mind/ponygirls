@@ -256,8 +256,8 @@ trait ReadView {
   * commits only in the slot after the head it read, so nothing committed between its reads and its writes: they are one
   * serial step (I6). A unit that writes nothing commits nothing and takes no slot.
   *
-  * Limits. One block: the unit's row versions and their bytes are bounded (`unit-too-large`), and so is its duration
-  * from the opening read (`unit-too-long`).
+  * Limits. One block: the unit's row versions and their bytes are bounded, and so is the JSON form of each
+  * ([[UnitLimits.rowJson]]: `unit-too-large`), and the unit's duration from the opening read (`unit-too-long`).
   */
 trait WriteView extends ReadView {
   /** A new version of the row. A unit writes one version per kind and key: the last write wins. */
@@ -309,9 +309,22 @@ trait WriteView extends ReadView {
   * @param repeatPause the pause between two attempts while a commit is in doubt
   * @param chainPage headers read by one statement of the chain check; a writer further behind than this checks the
   *   chain before its unit opens
+  * @param rowJson the JSON form of one row version as it travels: its line in the unit's block, and in the unit's
+  *   own rows beside a read, in bytes, the digits of its slot apart. `bytes` measures a row's text; JSON writes a
+  *   quote or a backslash in two bytes and a control character in six, and the server takes a JSON object of
+  *   536 870 912 bytes and no longer one (`input_format_json_max_object_size`; observed on 26.10.4.207: HTTP 400
+  *   with exception code 117, for a block, a staged `INSERT` and rows beside a read alike). A unit with a row
+  *   beyond this bound fails `unit-too-large` where the row's line is built, before anything of it is sent: at its
+  *   commit, or at a read beside which its own rows would travel. Sent, a block with such a row is refused at every
+  *   attempt, which the protocol cannot tell from an attempt of unknown outcome (design 5.2 step 6). The engine sends
+  *   the server's limit with every statement that carries a unit's rows, at this bound and
+  *   [[UnitLimits.RowJsonRoom]], so that no profile of the server lowers it under the bound
   */
-final case class UnitLimits(duration: FiniteDuration, rows: Int, bytes: Long, repeatPause: FiniteDuration, chainPage: Int) {
+final case class UnitLimits(duration: FiniteDuration, rows: Int, bytes: Long, repeatPause: FiniteDuration, chainPage: Int, rowJson: Int = UnitLimits.MaxRowJson) {
+  /** The server's limit for one JSON object, as the engine sends it with a unit's rows. */
+  private[clickhouse] def jsonObject: (String, String) = "input_format_json_max_object_size" -> (rowJson.toLong + UnitLimits.RowJsonRoom).toString
   def validate(): Unit = {
+    require(rowJson >= 1024 && rowJson <= UnitLimits.MaxRowJson, "invalid row bound")
     require(duration >= 1.second && duration <= 1.hour && duration.toMillis % 1000 == 0, "invalid unit duration")
     require(rows >= 2 && rows <= UnitLimits.MaxRows, "invalid row bound")
     require(bytes >= 1 && bytes <= UnitLimits.MaxBytes, "invalid byte bound")
@@ -323,6 +336,13 @@ object UnitLimits {
   /** One HTTP `INSERT` is one block and one part below 1 048 449 rows and below 256 MiB (design 2.1, `[O E14 B]`). */
   val MaxRows = 1048448
   val MaxBytes = 268402943L
+  /** What the server's limit for a JSON object is above the engine's bound for a row's line: the digits of a slot,
+    * which the bound leaves out (twenty at the most), and what the server was seen to measure beyond a row's own
+    * bytes (two, for a row of two megabytes in a block; 26.10.4.207). */
+  val RowJsonRoom = 64
+  /** The server's default limit for a JSON object, 536 870 912 bytes, less [[RowJsonRoom]]: the engine sends the
+    * server its own default. */
+  val MaxRowJson = 536870912 - RowJsonRoom
   val production: UnitLimits = UnitLimits(ControlTable.StaleSeconds.seconds, MaxRows, MaxBytes, 250.millis, 10000)
 }
 
@@ -402,8 +422,8 @@ private[clickhouse] object Statements {
   private val OneThread = List("max_threads" -> "1", "max_insert_threads" -> "1")
 
   /** One block into `control` under the slot's token (design 5.2 step 3). */
-  def commit(slot: Long, block: Array[Byte]): Statement = Statement("INSERT INTO control FORMAT JSONEachRow", Nil,
-    ("insert_deduplication_token" -> Rows.token(slot)) :: Deduplicated ++ OneBlock ++ OneThread, Payload.Rows(block))
+  def commit(slot: Long, block: Array[Byte], limits: UnitLimits = UnitLimits.production): Statement = Statement("INSERT INTO control FORMAT JSONEachRow", Nil,
+    ("insert_deduplication_token" -> Rows.token(slot)) :: Deduplicated ++ OneBlock ++ OneThread ++ List(limits.jsonObject), Payload.Rows(block))
 
   /** The read-back (step 4): the commit ids of the headers in a slot. An aggregate, so that the answer is one row
     * whatever the slot holds: an empty slot is a row with no id, and a 200 without a row is no answer at all (what an
@@ -427,7 +447,7 @@ private[clickhouse] object Statements {
 
   /** The newest version per key of a range at the snapshot, over the committed versions and the unit's own of that
     * kind, which travel beside the statement as the table `overlay` (design 5.5). */
-  def range(at: Snapshot, range: KeyRange, own: Vector[Change]): Statement = {
+  def range(at: Snapshot, range: KeyRange, own: Vector[Change], limits: UnitLimits = UnitLimits.production): Statement = {
     val direction = if (range.reverse) "DESC" else "ASC"
     val keys = "startsWith(key, {prefix:String})" + range.beyond.fold("")(_ => if (range.reverse) " AND key < {beyond:String}" else " AND key > {beyond:String}")
     val committed = s"SELECT $Version FROM control WHERE kind = {kind:String} AND $keys AND seq <= {head:UInt64} AND $Alive"
@@ -436,7 +456,8 @@ private[clickhouse] object Statements {
       s"SELECT key, body, s1, s2, n1, n2, t1, a1, a2 FROM (SELECT * FROM ($versions) ORDER BY key $direction, seq DESC LIMIT 1 BY key) WHERE deleted = 0 ORDER BY key $direction LIMIT {limit:UInt64} FORMAT JSONEachRow",
       List("kind" -> Parameter.Text(range.kind), "prefix" -> Parameter.Text(range.prefix), "limit" -> Parameter.Whole(range.limit.toLong)) ++
         range.beyond.map(key => "beyond" -> Parameter.Text(key)) ++ snapshot(at),
-      Nil, if (own.isEmpty) Payload.Alone else Payload.Tables(List(ExternalTable("overlay", Rows.OverlayStructure, Rows.overlay(at.head + 1, own)))))
+      if (own.isEmpty) Nil else List(limits.jsonObject),
+      if (own.isEmpty) Payload.Alone else Payload.Tables(List(ExternalTable("overlay", Rows.OverlayStructure, Rows.overlay(at.head + 1, own, limits.rowJson)))))
   }
 
   /** The columns of an answer of [[all]], in the order of the tuple a row travels in inside the statement. */
@@ -483,7 +504,7 @@ private[clickhouse] object Statements {
     * key over the committed versions of its kind and the unit's own (which travel as `snapshot_own_<n>`), without the
     * deleted keys. The aggregation by key keeps a filter of the statement above it: it is evaluated on newest versions
     * only. The statement runs read-only (`readonly = 2` still takes settings and external data). */
-  def select(at: Snapshot, query: SnapshotQuery, own: String => Vector[Change]): Statement = {
+  def select(at: Snapshot, query: SnapshotQuery, own: String => Vector[Change], limits: UnitLimits = UnitLimits.production): Statement = {
     val tables = query.tables.zipWithIndex.map { (table, index) =>
       val mine = own(table.kind)
       // One term for each prefix of the table; the first has the name a table of one prefix always had.
@@ -495,12 +516,13 @@ private[clickhouse] object Statements {
       val state = "SELECT key, newest.1 AS body, newest.2 AS s1, newest.3 AS s2, newest.4 AS n1, newest.5 AS n2, newest.6 AS t1, newest.7 AS a1, newest.8 AS a2 " +
         s"FROM (SELECT key, argMax((body, s1, s2, n1, n2, t1, a1, a2, deleted), seq) AS newest FROM ($versions) GROUP BY key) WHERE newest.9 = 0"
       val parameters = (s"snapshot_kind_$index" -> Parameter.Text(table.kind)) :: prefixes.map((name, prefix) => name -> Parameter.Text(prefix))
-      (s"${table.name} AS ($state)", parameters, Option.when(mine.nonEmpty)(ExternalTable(s"snapshot_own_$index", Rows.OverlayStructure, Rows.overlay(at.head + 1, mine))))
+      (s"${table.name} AS ($state)", parameters, Option.when(mine.nonEmpty)(ExternalTable(s"snapshot_own_$index", Rows.OverlayStructure, Rows.overlay(at.head + 1, mine, limits.rowJson))))
     }
     val external = tables.flatMap(_._3)
     Statement(s"WITH ${tables.map(_._1).mkString(", ")} ${query.text.trim} FORMAT JSONEachRow",
       query.parameters ++ tables.flatMap(_._2) ++ List("snapshot_head" -> Parameter.Whole(at.head), "snapshot_deadline" -> Parameter.Whole(at.deadline)),
-      ("readonly" -> "2") :: query.within.map(bound => "max_execution_time" -> BigDecimal(bound.toMillis, 3).bigDecimal.toPlainString).toList,
+      ("readonly" -> "2") :: query.within.map(bound => "max_execution_time" -> BigDecimal(bound.toMillis, 3).bigDecimal.toPlainString).toList ++
+        (if (external.isEmpty) Nil else List(limits.jsonObject)),
       if (external.isEmpty) Payload.Alone else Payload.Tables(external))
   }
 
@@ -524,9 +546,13 @@ private[clickhouse] object Statements {
 }
 
 /** The reads of a unit at its snapshot. The first failure is kept: a unit whose read failed must not commit. */
-private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, limits: ReadLimits) {
+private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, limits: ReadLimits, units: UnitLimits = UnitLimits.production) {
   private var first: Option[RuntimeException] = None
   def failure: Option[RuntimeException] = first
+  /** A statement beside which the unit's own rows travel. A row of them beyond the bound of a row is the unit's
+    * failure, `unit-too-large`, here where its line is built: nothing is sent, and the unit does not commit. */
+  private def beside(statement: => Statement): Statement =
+    try statement catch { case large: ponygirls.storage.StorageFailure => if (first.isEmpty) first = Some(large); throw large }
 
   private def rows[A](statement: Statement, bounded: Boolean = false)(decode: Record => A): Vector[A] = client.rows(statement)(decode) match {
     case Answer.Done(rows) => rows
@@ -587,11 +613,11 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
       val most = client.bound
       require(bound <= most, s"a statement's own bound is at most the engine's bound for a statement, ${if (most.toMillis % 1000 == 0) s"${most.toSeconds} s" else s"${most.toMillis} ms"}")
     }
-    rows(Statements.select(at, query, own), bounded = query.within.nonEmpty)(record => try decode(record) finally record.close())
+    rows(beside(Statements.select(at, query, own, units)), bounded = query.within.nonEmpty)(record => try decode(record) finally record.close())
   }
   def point(kind: String, key: String): Option[Row] =
     rows(Statements.point(at, kind, key))(record => (record.whole("deleted"), row(kind, record))).headOption.collect { case (0, found) => found }
-  def range(range: KeyRange, own: Vector[Change]): Vector[Row] = rows(Statements.range(at, range, own))(row(range.kind, _))
+  def range(range: KeyRange, own: Vector[Change]): Vector[Row] = rows(beside(Statements.range(at, range, own, units)))(row(range.kind, _))
   def staged(table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[StagedRow] = {
     require(limit >= 1, "a staged read is bounded")
     rows(Statements.staged(at, table, namespace, source, stage, from, limit)) { record =>
@@ -742,7 +768,7 @@ private[clickhouse] final class Reader(client: ClickHouseClient, limits: UnitLim
   def run[A](work: ReadView => A): A = {
     fault.check()
     val at = Snapshot.open(client, limits, pace)
-    val reads = new Reads(client, at, readLimits)
+    val reads = new Reads(client, at, readLimits, limits)
     val view = new UnitView(reads, at, staging, writing = false, readLimits)
     val result = try work(view) finally view.close()
     reads.failure.foreach(throw _)
@@ -773,7 +799,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       fault.check()
       if (session.isEmpty) register()
       val at = open()
-      val reads = new Reads(client, at, readLimits)
+      val reads = new Reads(client, at, readLimits, limits)
       val view = new UnitView(reads, at, staging, writing = true, readLimits)
       val result = try work(view) finally view.close()
       reads.failure.foreach(throw _)
@@ -909,10 +935,10 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     private def attempts(): Unit = {
       var resolved = false
       while (!resolved) {
-        val block = Rows.block(header(commitId, void = false, at.stamp, validUntil), changes)
+        val block = Rows.block(header(commitId, void = false, at.stamp, validUntil), changes, limits.rowJson)
         val wait = within()
         sent = true
-        client.command(Statements.commit(slot, block), wait) match {
+        client.command(Statements.commit(slot, block, limits), wait) match {
           case Answer.Done(_) =>
             // Step 4. At most one of the attempts landed; the slot says whose block holds it.
             holder() match {
@@ -971,7 +997,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
           client.rows(Statements.stamp, within())(_.whole("stamp")) match {
             case Answer.Done(Vector(fresh)) =>
               val void = Rows.block(header(Rows.voidId(commitId), void = true, fresh, Rows.Forever), Nil)
-              client.command(Statements.commit(slot, void), within()) match {
+              client.command(Statements.commit(slot, void, limits), within()) match {
                 case Answer.Done(_) =>
                   holder() match {
                     case Some(id) if id == commitId => committed()

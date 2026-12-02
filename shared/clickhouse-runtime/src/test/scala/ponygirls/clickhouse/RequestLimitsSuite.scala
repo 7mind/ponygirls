@@ -1,6 +1,7 @@
 package ponygirls.clickhouse
 
 import cats.effect.IO
+import scala.concurrent.duration.*
 
 /** What the server takes of one request ([[RequestLimits]]), against the owned server: a statement at a limit is sent
   * and answered, and one beyond it is refused before anything is sent, as its caller's error and not as a failed
@@ -203,5 +204,90 @@ final class RequestLimitsSuite extends ServerSuite {
     assertEquals(wire.requests.size, 1)
     // The measure is the server's: the same rows under a value one byte below them it refuses.
     assertEquals(db.direct.rows(counted(111, 5))(_.whole("rows")), Answer.Failed(500, Some(290)))
+  }
+
+  // A row's JSON form. The server's limit for a JSON object is 512 MiB, which no case sends: the engine's bound for a
+  // row is given short through its configuration (production's is asserted by UnitMachineSuite), and the engine sends
+  // the server's limit with a unit's rows at that bound and its room, so the server refuses here what it refuses there.
+  // A unit lasts two seconds: what an engine without the bound would wait before it told its caller of a block in doubt.
+  private val Short: UnitLimits = Engines.Units.copy(rowJson = 4096, duration = 2.seconds)
+  private def utf8(text: String): Int = text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+  /** The lines of rows in a request's body that hold `mark`, each measured as the bound measures a row: its bytes, the digits of its slot apart. */
+  private def measured(request: WireRequest, mark: String): List[Int] = new String(request.body, java.nio.charset.StandardCharsets.UTF_8).linesIterator.filter(line => line.startsWith("{") && line.contains(mark)).toList
+    .map(line => utf8(line) - io.circe.parser.parse(line).toOption.flatMap(_.hcursor.get[Long]("seq").toOption).get.toString.length)
+  /** A writing unit, or the reason no writing unit ran within ten seconds: a writer that sends a block again and again runs none. */
+  private def within[A](unit: IO[A]): IO[Either[String, Unit]] = Engines.code(unit).timeoutTo(10.seconds, IO.pure(Left("no writing unit ran")))
+
+  store.test("a row whose JSON line is at the bound of a row commits and is read back; one byte more is refused unit-too-large before any block is sent, and so is a row of twice the bound, which the server refuses at every attempt; the next writing unit commits") { db =>
+    val wire = new RecordingWire(db.wire())
+    // A character of the body that JSON writes in six bytes, and the bytes of the body are a sixth of what travels.
+    def body(travelling: Int): String = "\u0001" * (travelling / 6) + "x" * (travelling % 6)
+    run(Engines.over(db, Short, wire, Pace.system).use { engine =>
+      for {
+        // The line of a row whose body travels in six bytes says how many the bound has room for.
+        _ <- engine.write(_.put(row("item", "probe", body(6))))
+        room = 4096 - measured(wire.commits.last, "probe").head + 6
+        atTheBound <- within(engine.write(_.put(row("item", "bound", body(room)))))
+        line = measured(wire.commits.last, "bound")
+        blocks = wire.commits.size
+        above <- within(engine.write(_.put(row("item", "above", body(room + 1)))))
+        twice <- within(engine.write { unit => unit.put(row("item", "small", "x")); unit.put(row("item", "twice", body(8192))) })
+        sent = wire.commits.size - blocks
+        next <- within(engine.write(_.put(row("item", "after", "x"))))
+        read <- engine.read(unit => (unit.get("item", "bound").map(_.body == body(room)), List("above", "small", "twice").flatMap(unit.get("item", _)), unit.get("item", "after").map(_.body)))
+      } yield {
+        assertEquals((atTheBound, line, room > 3000 && utf8(body(room)) < room / 5), (Right(()), List(4096), true))
+        assertEquals((above, twice, sent, next), (Left("unit-too-large"), Left("unit-too-large"), 0, Right(())), "a block with a row beyond the bound was sent, or no writing unit followed it")
+        assertEquals(read, (Some(true), Nil, Some("x")))
+      }
+    })
+  }
+
+  store.test("a unit's own row at the bound of a row travels beside a range read and beside an adapter's statement, which are answered; one byte more and the read fails unit-too-large with nothing sent, and the unit with it; the next writing unit commits") { db =>
+    val wire = new RecordingWire(db.wire())
+    def body(travelling: Int): String = "\"" * (travelling / 2) + "x" * (travelling % 2)
+    val listed = SnapshotQuery("SELECT key, length(body) AS bytes FROM items ORDER BY key", List(SnapshotTable("items", "item", "")), Nil)
+    def ranged(unit: ReadView): Vector[(String, Long)] = unit.range(KeyRange("item", "", None, 10, reverse = false)).map(found => found.key -> found.body.length.toLong)
+    def selected(unit: ReadView): Vector[(String, Long)] = unit.select(listed)(found => found.text("key") -> found.whole("bytes"))
+    /** A unit that puts a row whose line beside a read is one byte beyond the bound and reads by `read`: what the read threw, what went out for it, and what became of the unit, whose work goes on to write. */
+    def beyond(engine: ClickHouseEngine, room: Int, read: ReadView => Any): IO[(Option[String], Int, Either[String, Unit])] = {
+      var seen = (Option.empty[String], -1)
+      within(engine.write { unit =>
+        unit.put(row("item", "own", body(room + 1)))
+        val sent = wire.requests.size
+        val thrown = try { read(unit); None } catch { case scala.util.control.NonFatal(error) => Engines.storeCode(error) }
+        seen = (thrown, wire.requests.size - sent)
+        unit.put(row("item", "own", "small again"))
+      }).map(ended => (seen._1, seen._2, ended))
+    }
+    run(Engines.over(db, Short, wire, Pace.system).use { engine =>
+      for {
+        _ <- engine.write(_.put(row("item", "committed", "x")))
+        // The unit's own row beside a range read, with a body that travels in two bytes, says how many the bound has room for.
+        answered <- engine.write { unit =>
+          unit.put(row("item", "own", body(2)))
+          ranged(unit)
+          val room = 4096 - measured(wire.requests.last, "own").head + 2
+          unit.put(row("item", "own", body(room)))
+          val (range, lineBesideRange, statement) = (ranged(unit), measured(wire.requests.last, "own"), selected(unit))
+          val lineBesideStatement = measured(wire.requests.last, "own")
+          // The row's line in the block is longer than beside a read: the unit commits with a smaller row.
+          unit.put(row("item", "own", "small"))
+          (room, range, statement, lineBesideRange ++ lineBesideStatement)
+        }
+        (room, range, statement, lines) = answered
+        blocks = wire.commits.size
+        byRange <- beyond(engine, room, ranged)
+        byStatement <- beyond(engine, room, selected)
+        sent = wire.commits.size - blocks
+        next <- within(engine.write(_.put(row("item", "after", "x"))))
+        read <- engine.read(ranged)
+      } yield {
+        val own = "own" -> (room / 2 + room % 2).toLong
+        assertEquals((range, statement, lines), (Vector("committed" -> 1L, own), Vector("committed" -> 1L, own), List(4096, 4096)))
+        assertEquals((byRange, byStatement, sent, next), ((Some("unit-too-large"), 0, Left("unit-too-large")), (Some("unit-too-large"), 0, Left("unit-too-large")), 0, Right(())))
+        assertEquals(read, Vector("after" -> 1L, "committed" -> 1L, "own" -> 5L))
+      }
+    })
   }
 }
