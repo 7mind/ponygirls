@@ -65,6 +65,11 @@ object HaystackKinds {
     * unfinished) nor one that does not know imports (to which it is a layout it does not know). The last unit of the
     * import writes the number. */
   val ImportingLayout: String = LayoutVersion.toString + "/importing"
+  /** What the layout's row holds once a store that an import filled was left for the store it was filled from
+    * (`StoreImport.retireImport`), for good: no binary reads the store as laid out, neither this one (`migrate` and
+    * `initializeProjection` say that it was left, and for which store: the origin its import's row names) nor an
+    * earlier one (to which it is a layout it does not know). Nothing writes the number again: the store is emptied. */
+  val RetiredLayout: String = LayoutVersion.toString + "/retired"
 }
 
 private[clickhouse] object Keys {
