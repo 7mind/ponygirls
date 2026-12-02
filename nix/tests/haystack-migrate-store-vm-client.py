@@ -19,9 +19,8 @@ BASE = 'http://127.0.0.1:47328'
 # The browser's origin (the module's publicUrl): the account routes take a request of that authority only.
 ORIGIN = 'https://memory.cutover.test'
 HOST = 'memory.cutover.test'
-# Longer than the storage engine's bound of one statement (25 s), after which a request is answered 503; and than a
-# password's derivation under emulation.
-TIMEOUT = 180
+# Longer than the storage engine's bound of one statement (25 s), after which a request is answered 503.
+TIMEOUT = 90
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
