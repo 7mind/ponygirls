@@ -85,7 +85,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
       ("readMessageContext",(reader,id,budget) => s.reader.readMessageContext(reader,id,view,Span("m1",0,6),8,8,budget)))
   }
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Find)("Blackbox Atomic/GoodCommunication: an id the reader may not read is answered as an id that names no session, by every read, and nothing is charged for it") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Find,StorePart.Context)("Blackbox Atomic/GoodCommunication: an id the reader may not read is answered as an id that names no session, by every read, and nothing is charged for it") { withStore { s =>
     val (id,view,_)=published(s); val missing=UUID.randomUUID()
     reads(s,"a",id,view).foreach { (name,read) =>
       read("a",id,ReadBudget.unrestricted)
@@ -114,7 +114,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     IO.both(writer,reader).unsafeRunSync()
     assertEquals(s.reader.readSession("a",id,None).session.view,ContentView(31,None)); assertEquals(s.reader.statuses("a",0,100).total,61)
   }}
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts,StorePart.Find)("Blackbox Atomic/GoodCommunication: sharing gives a reader every read of the owner's sessions and its revocation takes them all back; sharing is not transitive") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts,StorePart.Find,StorePart.Context)("Blackbox Atomic/GoodCommunication: sharing gives a reader every read of the owner's sessions and its revocation takes them all back; sharing is not transitive") { withStore { s =>
     val (id,view,_)=published(s)
     s.share("a","b"); s.share("b","c")
     val every=reads(s,"a",id,view)
@@ -127,7 +127,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(s.reader.statuses("b",0,100),StatusResult(Nil,0))
     assertEquals(s.reader.session("a",id).view,view)
   }}
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts,StorePart.Find)("Blackbox Atomic/GoodCommunication: a disabled reader reads nothing, a disabled owner's sessions are read by nobody, and a purged source is no session") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts,StorePart.Find,StorePart.Context)("Blackbox Atomic/GoodCommunication: a disabled reader reads nothing, a disabled owner's sessions are read by nobody, and a purged source is no session") { withStore { s =>
     val (id,view,_)=published(s); val (other,otherView,_)=published(s)
     val every=reads(s,"a",id,view); val others=reads(s,"a",other,otherView)
     s.share("a","b"); s.reader.session("b",id)

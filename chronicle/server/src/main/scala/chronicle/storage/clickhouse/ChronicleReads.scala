@@ -4,7 +4,8 @@ import chronicle.{Check, DomainError, JsonUtf8Size}
 import chronicle.api.{ContentView, SessionInfo}
 import io.circe.Json
 import java.util.UUID
-import ponygirls.clickhouse.{Parameter, ReadView, Row, SnapshotQuery, SnapshotTable}
+import ponygirls.clickhouse.{AnswerTooLarge, Found, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable}
+import scala.concurrent.duration.FiniteDuration
 
 /** A job on a status page as the store's statement finds it: what its row costs the page and, where the statement
   * fetched it, the job. */
@@ -15,6 +16,11 @@ private[clickhouse] final case class ListedJob(id: String, cost: Long, job: Opti
   * the reader may read, the view and every value are of one state. */
 private[clickhouse] object Reads {
   import ChronicleKinds.*
+  /** Several keys and ranges in one statement (`ReadView.getAll`), answered also where the rows found measure more
+    * than the engine answers in one such statement (a revision's row can be most of that by itself, [[StorageLimits]]):
+    * then each key and each range is read by a statement of its own, as the engine asks of its caller. */
+  def all(view: ReadView, keys: Vector[(String, String)], ranges: Vector[KeyRange] = Vector.empty): Found =
+    try view.getAll(keys, ranges) catch { case _: AnswerTooLarge => Found(keys.map((kind, key) => view.get(kind, key)), ranges.map(view.range)) }
   private def noSession: Nothing = throw DomainError("not-found", "session not found")
   private def noView: Nothing = throw DomainError("not-found", "content view not found")
 
@@ -26,9 +32,12 @@ private[clickhouse] object Reads {
     * a source, and its owner's row is the reader's. */
   def source(view: ReadView, reader: String, id: UUID, more: Vector[(String, String)] = Vector.empty): (StoredSource, Long, Vector[Option[Row]]) = {
     if (!Keys.fits(reader)) noSession
-    val found = view.getAll(Vector(Src.name -> Src.key(id), User.name -> User.key(reader), Epoch.name -> IndexingKey) ++ more, Nil).rows
+    val own = Vector(Src.name -> Src.key(id), User.name -> User.key(reader), Epoch.name -> IndexingKey)
+    // Where the rows of `more` are too large to come with the source's, they are read once the reader may read it.
+    val (found, rest) = try { val rows = view.getAll(own ++ more, Nil).rows; (rows.take(own.size), () => rows.drop(own.size)) }
+      catch { case _: AnswerTooLarge => (view.getAll(own, Nil).rows, () => more.map((kind, key) => view.get(kind, key))) }
     val readable = found(0).map(SrcRow.value).filter(source => !source.tombstone && source.owner == reader && found(1).map(UserRow.value).exists(_.enabled))
-    (readable.getOrElse(noSession), found(2).map(EpochRow.value).getOrElse(Epochs.indexing(view)), found.drop(3))
+    (readable.getOrElse(noSession), found(2).map(EpochRow.value).getOrElse(Epochs.indexing(view)), rest())
   }
   /** What a read of a session charges first, the session's view: the head revision, and the published generation with
     * its revision, which this store does not have before a publication (slice A3). */
@@ -49,10 +58,10 @@ private[clickhouse] object Reads {
   def revision(row: Option[Row]): StoredRevision = row.map(RevRow.value).getOrElse(noView)
   def revision(view: ReadView, id: UUID, revision: Int): StoredRevision = this.revision(view.get(Rev.name, RevRow.key(id, revision)))
   /** What the stored members of a revision's description cost ([[RevRow.described]]), read without the revision's
-    * body: an admitted read charges the description before it fetches it. */
-  def described(view: ReadView, id: UUID, revision: Int): Long = {
+    * body: an admitted read charges the description before it fetches it. `bound`: the statement's own time bound. */
+  def described(view: ReadView, id: UUID, revision: Int, bound: Option[FiniteDuration]): Long = {
     val key = RevRow.key(id, revision)
-    view.select(SnapshotQuery("SELECT n2 AS described FROM revs WHERE key = {of:String}", List(SnapshotTable("revs", Rev.name, key)), List("of" -> Parameter.Text(key))))(_.whole("described"))
+    view.select(SnapshotQuery("SELECT n2 AS described FROM revs WHERE key = {of:String}", List(SnapshotTable("revs", Rev.name, key)), List("of" -> Parameter.Text(key)), bound))(_.whole("described"))
       .headOption.getOrElse(noView)
   }
   def info(source: StoredSource, view: ContentView, revision: StoredRevision): SessionInfo = {
@@ -62,14 +71,14 @@ private[clickhouse] object Reads {
 
   /** A status page of the jobs of `owners`' sources: their count and the jobs from the `offset`-th on, at most
     * `limit`, in the order of their ids' texts, each with what its row costs; with the jobs themselves where `fetched`.
-    * One statement, so the count and the page are of one reading of the owners' jobs. */
-  def jobs(view: ReadView, owners: List[String], offset: Int, limit: Int, fetched: Boolean): (Int, Vector[ListedJob]) = {
+    * One statement, so the count and the page are of one reading of the owners' jobs. `bound`: its own time bound. */
+  def jobs(view: ReadView, owners: List[String], offset: Int, limit: Int, fetched: Boolean, bound: Option[FiniteDuration]): (Int, Vector[ListedJob]) = {
     val table = SnapshotTable.under("jobs", JobBy.name, owners.map(owner => JobBy.prefix(owner)))
     // A job's id is the last component of its key, 36 characters.
     val page = s"SELECT key, ${if (fetched) "body" else "''"} AS body, n2 FROM jobs ORDER BY substring(key, -36) ASC LIMIT {limit:UInt64} OFFSET {offset:UInt64}"
     val rows = view.select(SnapshotQuery("SELECT toUInt8(0) AS part, '' AS id, '' AS body, toInt64(count()) AS number FROM jobs UNION ALL " +
       s"SELECT toUInt8(1) AS part, substring(key, -36) AS id, body, n2 AS number FROM ($page)", List(table),
-      List("limit" -> Parameter.Whole(limit.toLong), "offset" -> Parameter.Whole(offset.toLong)))) { record =>
+      List("limit" -> Parameter.Whole(limit.toLong), "offset" -> Parameter.Whole(offset.toLong)), bound)) { record =>
       (record.whole("part"), record.text("id"), record.whole("number"), Option.when(fetched && record.whole("part") == 1L)(JobRows.value(JobBy, record.text("body"))))
     }
     val total = rows.collect { case (0L, _, number, _) => number } match {

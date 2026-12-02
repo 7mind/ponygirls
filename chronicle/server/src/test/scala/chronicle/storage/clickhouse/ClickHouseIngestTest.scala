@@ -466,4 +466,144 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     val request = Wire.encode(IngestRequest.codecJson, large).noSpaces.getBytes(UTF_8).length
     assert(large.files.head.content.getBytes(UTF_8).length <= config.maxFileBytes && request <= config.maxBodyBytes && request > 7 * 1024 * 1024, s"the large request is of $request bytes")
   }}
+
+  test("the store keeps no revision that its reads could not return: a request whose revision's row would measure more than a sixth of the engine's answer bound is refused whole, as a unit too large, before anything is staged; one at the bound is stored, and its reads, the next revision, a stale expectation and a repeat answer as the port says, the row read by itself where it is too large to come with others") { ClickHouseFixture { fixture =>
+    val (storage, wire) = recorded(fixture)
+    val limit = StorageLimits.production.rowBytes
+    assertEquals(limit, (64L * 1024 * 1024 - 512) / 6); assertEquals(limit, 11184725L)
+    val base = revision(identity(), 0, List("u1" -> "first question"))
+    def titled(request: IngestRequest, characters: Int): IngestRequest = request.copy(metadata = request.metadata.copy(title = "t" * characters))
+    // What the row of the request at its longest leaves for a title: a request at the bound, and one a byte beyond it.
+    val room = (limit - Measure.of(RevRow.row(RevRow.largest(titled(base, 0))))).toInt
+    val (largest, beyond) = (titled(base, room), titled(base, room + 1))
+    val before = (state(fixture), slots(fixture), stages(fixture))
+    val refusal = sent(wire) {
+      val refused = raised(storage.ingest("a", beyond))
+      assertEquals((StorageFailure.classOf(refused), StorageFailure.state(refused), StorageFailure.code(refused)), (Some(StorageFailureClass.UnitTooLarge), Some("revision-row"), Some("unit-too-large")))
+    }
+    assertEquals(refusal, List("opening read", "several reads"), "decided in the unit that reads, before any staged INSERT")
+    assertEquals((state(fixture), slots(fixture), stages(fixture)), before)
+    val at = load
+    val (receipt, stored) = timed(storage.ingest("a", largest))
+    println(s"chronicle-clickhouse time: ingest, a revision's row at the store's bound of $limit bytes: $stored ms (one run; load $at)")
+    val id = receipt.sessionId; val pinned = ContentView(1, None)
+    val row = RevRow.row(revisionOf(storage, id, 1))
+    assert(Measure.of(row) <= limit && Measure.of(row) > limit - 1024, s"the stored row measures ${Measure.of(row)}")
+    // The row is too large to come with the source's rows in one statement: the engine says so, and it is read by itself.
+    val refused = storage.reading { view =>
+      try { view.getAll(Vector(row.kind -> row.key, SrcRow.kind.name -> SrcRow.kind.key(id)), Nil); fail("the engine answered rows beyond its bound") }
+      catch { case large: ponygirls.clickhouse.AnswerTooLarge => (large.measured, large.most) }
+    }
+    assertEquals(refused, (Measure.of(row) + Measure.of(SrcRow.row(source(storage, id))), limit), "the engine's measure of the rows is this storage's")
+    val (statements, read) = timed(sent(wire) { assertEquals(storage.readSession("a", id, Some(pinned)).session.metadata.title.length, room); () })
+    println(s"chronicle-clickhouse time: readSession, a pinned view of that revision: $read ms (one run; load $at)")
+    assertEquals(statements, List("opening read", "several reads", "several reads", "key of ch.rev", "opening read"))
+    assertEquals(storage.session("a", id).metadata.title.length, room)
+    assertEquals(storage.readSession("a", id, None, ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = () })).session.metadata, storage.session("a", id).metadata)
+    assertEquals(storage.messages("a", id, 0, 100, Some(pinned)).messages, largest.messages)
+    assertEquals(storage.locateMessage("a", id, pinned, "u1"), MessageLocation(pinned, 0, 1))
+    assertEquals(storage.pageChunks("a", id, 0, 100, Some(pinned)), ChunksResult(Nil, 0, 0, pinned))
+    // A reader who may not read the source is told so, whatever the revision's size.
+    List("b", "unknown-user").foreach(reader => assertEquals(code(storage.readSession(reader, id, Some(pinned))), ("not-found", "session not found")))
+    // The next revision extends it; a stale expectation is a conflict; a repeat answers its first receipt.
+    val next = titled(revision(base.source, 1, List("u1" -> "first question", "a1" -> "an answer")), room)
+    val second = storage.ingest("a", next)
+    assertEquals((second.sessionId, second.revision, revisionOf(storage, id, 2).epoch), (id, 2, revisionOf(storage, id, 1).epoch))
+    assertEquals(code(storage.ingest("a", again(largest, 1))), ("conflict", "expected revision mismatch; current=2"))
+    assertEquals((storage.ingest("a", largest), storage.ingest("a", next)), (receipt, second))
+    assertEquals(store(storage).headSnapshot("a", id), next)
+    assertEquals(named(fixture), stages(fixture))
+  }}
+
+  test("a row that the server would not take as one staged row refuses its request whole, as a unit too large, before any row is staged: a message by its value and its fold as they travel, a raw line by its content") { ClickHouseFixture { fixture =>
+    val engine = fixture.engine()
+    started(fixture, engine)
+    assertEquals(StorageLimits.production.stagedRowBytes, 536870912L - 4096L, "the server's bound of a JSON object, less the room of a row's own columns")
+    // A storage whose staged rows travel in 100,000 bytes at the most.
+    val storage = fixture.storage(engine, config, StorageLimits.production.copy(stagedRowBytes = 100000L))
+    val before = (state(fixture), slots(fixture), stages(fixture))
+    def tooLarge(request: IngestRequest, what: String): Unit = {
+      val refused = raised(storage.ingest("a", request))
+      assertEquals((StorageFailure.classOf(refused), StorageFailure.state(refused)), (Some(StorageFailureClass.UnitTooLarge), Some("staged-row")), what)
+      assertEquals((state(fixture), slots(fixture), stages(fixture)), before, what)
+    }
+    def texts(values: String*): IngestRequest = Fixtures.snapshot().copy(messages = values.toList.zipWithIndex.map((text, index) => Message(s"m$index", None, "user", text, None, 2)))
+    // A control character travels in seven bytes in a message's value and in six in its fold; a letter in one in each.
+    tooLarge(texts("short", "\u0001" * 8000), "8,000 control characters are 104,000 bytes of a row")
+    tooLarge(texts("x" * 50001), "50,001 letters are 100,002 bytes and more of a row")
+    assertEquals(storage.messages("a", storage.ingest("a", texts("short", "\u0001" * 7000, "x" * 49000)).sessionId, 0, 100, None).messages.map(_.text.length), List(5, 7000, 49000))
+    // A raw record of 30,000 escaped quotes, which is no message, travels in four bytes for each of them.
+    val short = revision(identity(), 0, List("q" -> "short"))
+    val long = file("session.jsonl", List(header, line("q", "short"), line("extra", "\"" * 30000)))
+    val quoted = short.copy(files = List(long), digest = long.sha256)
+    assert(quoted.files.head.content.length < 70000 && Measure.json(quoted.files.head.content) > 120000)
+    val after = (state(fixture), slots(fixture), stages(fixture))
+    val refused = raised(storage.ingest("a", quoted))
+    assertEquals((StorageFailure.classOf(refused), StorageFailure.state(refused), state(fixture), slots(fixture), stages(fixture)), (Some(StorageFailureClass.UnitTooLarge), Some("staged-row"), after._1, after._2, after._3))
+    // The bytes a text travels in, as the engine's JSON writes it.
+    List("" -> 2L, "plain" -> 7L, "\"\\" -> 6L, "\b\t\n\f\r" -> 12L, "\u0001\u001f" -> 14L, "\u007f\u0085" -> 14L, "é\u07ff" -> 6L, "\u0800界" -> 8L, "😀" -> 6L)
+      .foreach((text, bytes) => assertEquals((Measure.json(text), io.circe.Json.fromString(text).noSpaces.getBytes(UTF_8).length.toLong), (bytes, bytes), text.map(_.toInt).mkString(" ")))
+  }}
+
+  test("two ingests of one source that read one head, from two engines: the one whose block comes second is refused for the other writer and, made again as a route makes a request's unit, answers as the port says of the head that is there: a conflict for another request, the first receipt for the same one; so for a source's first revision, staged under two ids") { ClickHouseFixture { fixture =>
+    val (engine, proxy) = fixture.proxied()
+    val storage = started(fixture, engine)
+    val other = started(fixture)
+    /** `mine`, through the engine behind the proxy and under the route's repeat, its first block held while `theirs`
+      * commits through the other engine: what `mine` answers in the end, and how often it was made again. */
+    def racing(mine: => IngestReceipt)(theirs: => Any): (Either[(String, String), IngestReceipt], Int) = {
+      import cats.effect.unsafe.implicits.global
+      val (parked, gate) = (new CountDownLatch(1), new CountDownLatch(1))
+      proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate))
+      val repeats = new java.util.concurrent.atomic.AtomicInteger(0)
+      val (_, pending) = UploadHooks.started("racing-ingest") {
+        try Right(StoreUnits.unrefused(StoreUnits.Repeats.production, _ => cats.effect.IO { repeats.incrementAndGet(); () })(cats.effect.IO.blocking(mine)).unsafeRunSync())
+        catch { case refused: DomainError => Left(refused.code -> refused.detail) }
+      }
+      Engines.await(parked); theirs; gate.countDown()
+      (UploadHooks.outcome(pending), repeats.get)
+    }
+    val of = identity()
+    // A source's first revision by two requests: each staged its rows under an id of its own; one source is there.
+    val first = revision(of, 0, List("u1" -> "one"))
+    val rival = again(first, 0)
+    var won = Option.empty[IngestReceipt]
+    assertEquals(racing(storage.ingest("a", first)) { won = Some(other.ingest("a", rival)) }, (Left("conflict" -> "expected revision mismatch; current=1"), 1))
+    val id = won.get.sessionId
+    assertEquals((won.get.revision, state(fixture).keySet.count(_._1 == "ch.source"), state(fixture).keySet.count(_._1 == "ch.src")), (1, 1, 1))
+    // The same request from both: the second answers the first's receipt, and the revision is there once.
+    val second = revision(of, 1, List("u1" -> "one", "a1" -> "two"))
+    var theirs = Option.empty[IngestReceipt]
+    val repeated = racing(storage.ingest("a", second)) { theirs = Some(other.ingest("a", second)) }
+    assertEquals(repeated, (Right(theirs.get), 1))
+    assertEquals((theirs.get.revision, state(fixture).keySet.count(_._1 == "ch.rev"), storage.statuses("a", 0, 100).total), (2, 2, 2))
+    // Two requests for the revision after the same head: one is the head, the other a conflict.
+    val third = revision(of, 2, List("u1" -> "one", "a1" -> "two", "u2" -> "three"))
+    assertEquals(racing(storage.ingest("a", again(second, 2))) { other.ingest("a", third); () }, (Left("conflict" -> "expected revision mismatch; current=3"), 1))
+    assertEquals((store(storage).headSnapshot("a", id), state(fixture).keySet.count(_._1 == "ch.rev"), proxy.unused), (third, 3, 0))
+    // What the three refused units staged is under stages that no row names; every named stage holds rows.
+    assert(named(fixture).subsetOf(stages(fixture)) && (stages(fixture) -- named(fixture)).nonEmpty)
+  }}
+
+  test("a head switch of a source with a long history reads the jobs it changes, not every job the source ever had: beyond a page of the source's jobs the unit asks for the unfinished ones by their state") { ClickHouseFixture { fixture =>
+    val (storage, wire) = recorded(fixture)
+    val request = revision(identity(), 0, List("u1" -> "first question"))
+    val first = storage.ingest("a", request); val id = first.sessionId
+    val queued = jobOf(storage, first.jobId)
+    // Seventy finished jobs of the source, as seventy earlier revisions leave them, and one that a claim still holds.
+    val finished = (1 to 70).map(number => queued.copy(id = UUID.randomUUID(), state = if (number % 2 == 0) JobState.Complete else JobState.Failed, error = Option.when(number % 2 != 0)("model-http")))
+    val leased = queued.copy(id = UUID.randomUUID(), state = JobState.Running, fence = 3L, attempts = 1, until = Some(storage.reading(_.stamp) + 300000L))
+    storage.writing { view => finished.foreach(job => JobRows.rows(job).foreach(view.put)); JobRows.rows(leased).foreach(view.put); view.put(JobRows.queue(leased)) }
+    assert(finished.size + 2 > Ingest.JobPage)
+    val before = slots(fixture)
+    var second = Option.empty[IngestReceipt]
+    // The same content as the next revision stages nothing: the statements are the two units'.
+    assertEquals(sent(wire) { second = Some(storage.ingest("a", again(request, 1))) },
+      List("opening read", "several reads", "several reads", "opening read", "several reads", "statement: unfinished jobs", "block", "read-back"))
+    assertEquals((jobOf(storage, first.jobId).state, jobOf(storage, first.jobId).error, jobOf(storage, leased.id), jobOf(storage, second.get.jobId).state),
+      (JobState.Failed, Some(Jobs.supersededRevision), leased, JobState.Queued))
+    assertEquals(block(fixture, before + 1).view.mapValues(_.size).toMap, Map("ch.rev" -> 1, "ch.src" -> 1, "ch.srcby" -> 1, "ch.receipt" -> 1, "ch.job" -> 2, "ch.jobby" -> 2, "ch.jobsrc" -> 2,
+      "ch.jobkey" -> 1, "ch.jobq" -> 2), "the new job, the superseded one, and no finished job")
+    assertEquals(finished.map(job => jobOf(storage, job.id)), finished)
+  }}
 }

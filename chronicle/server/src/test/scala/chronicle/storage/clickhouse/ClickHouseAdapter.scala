@@ -29,8 +29,12 @@ final class ClickHouseFixture extends AutoCloseable {
     val wire = new RecordingWire(db.wire())
     opened(Engines.over(db, Engines.Units, wire)) -> wire
   }
+  /** An engine whose client accepts answers of `answerBytes` at the most, where production's accepts 64 MiB. */
+  def answering(answerBytes: Long): ClickHouseEngine = opened(ClickHouseEngine.resource(Engines.config(db, Engines.Units).copy(maxAnswerBytes = answerBytes)))
   /** A storage over `engine`, as a server configured with `config` has it. */
-  def storage(engine: ClickHouseEngine, config: Config): ClickHouseStorage = new ClickHouseStorage(engine, config, IndexProfileCatalog.current(config), global)
+  def storage(engine: ClickHouseEngine, config: Config): ClickHouseStorage = storage(engine, config, StorageLimits.production)
+  /** The same with these limits in the place of production's. */
+  def storage(engine: ClickHouseEngine, config: Config, limits: StorageLimits): ClickHouseStorage = new ClickHouseStorage(engine, config, IndexProfileCatalog.current(config), global, limits)
   def storage(engine: ClickHouseEngine): ClickHouseStorage = storage(engine, ClickHouseFixture.config)
   /** A storage over an engine of its own. */
   def storage(): ClickHouseStorage = storage(engine())
@@ -72,7 +76,8 @@ object ClickHouseFixture {
   private def statement(text: String): String = {
     val select = text.indexOf(") SELECT ")
     val selected = if (select < 0) text else text.substring(select + 2)
-    val what = if (selected.contains("base64Encode(substring(value")) "a window of a value" else if (selected.startsWith("SELECT ordinal, value ")) "values"
+    val what = if (selected.startsWith("SELECT body FROM jobs WHERE n1 IN")) "unfinished jobs" else if (selected.contains("base64Encode(substring(value")) "a window of a value"
+      else if (selected.startsWith("SELECT ordinal, value ")) "values"
       else if (selected.contains("toUInt64(cost)")) "costs" else if (selected.contains("message_id = ")) "locate" else if (selected.contains("n2 AS described")) "cost of a description"
       else if (selected.contains("FROM jobs")) (if (selected.contains("key, body AS body")) "jobs" else "costs of jobs") else selected.take(40)
     s"statement: $what"

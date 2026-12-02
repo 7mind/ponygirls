@@ -292,8 +292,10 @@ enum StorePart {
   /** The account plane and the owner's mutations: sharing, an owner's indexing choice, sessions and tokens, purge,
     * retry, rebuild and the profile switch (A5). */
   case Accounts
-  /** Find within a session and the context of a message: `searchSessionMessages` and `readMessageContext` (A4a). */
+  /** Find within a session: `searchSessionMessages` (A4a). */
   case Find
+  /** The context of a message: `readMessageContext` (A4a). */
+  case Context
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
   * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the

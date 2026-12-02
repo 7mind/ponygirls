@@ -1,7 +1,7 @@
 package chronicle.storage.clickhouse
 
 import chronicle.{ArchiveProjection, Check, ClaimedMessages, DomainError, EpochWriter, IndexingBudget, MessageChain, MessageFetch, ProblemPassages, ReadBudget, ResumableSha256,
-  SnapshotAdmission, StoredMessages, TextFold, UploadValidation, Wire}
+  SnapshotAdmission, StorageFailure, StorageFailureClass, StoredMessages, TextFold, UploadValidation, Wire}
 import chronicle.api.{IngestRequest, Message}
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
@@ -10,6 +10,7 @@ import java.time.Instant
 import java.util.UUID
 import ponygirls.clickhouse.{Parameter, ReadView, SnapshotQuery, SnapshotTable, Stage, StagedRow, StagedTable, StagedValue, Staging}
 import scala.collection.mutable
+import scala.concurrent.duration.FiniteDuration
 
 /** What an ingest staged of a segment: its place in the epoch, what it holds, and the stage of its rows in each table of
   * [[ChronicleTables.SegmentTables]] (None: no row of that table). */
@@ -116,6 +117,17 @@ private[clickhouse] object Content {
     flush()
     Some(stage)
   }
+  /** A row that the server would not take: a staged row travels as one JSON object, of at most `most` bytes
+    * ([[StorageLimits.stagedRowBytes]]). The request is refused whole, before any row of it is staged, with the class of
+    * a unit that changes more than the store takes: made again it fails again. `texts`: the row's values. */
+  private def within(most: Long, table: StagedTable, texts: String*): Unit = {
+    // Six bytes are the most a character travels in: only a row that long is measured as it travels.
+    if (texts.iterator.map(_.length.toLong).sum * 6L > most) {
+      val bytes = texts.iterator.map(Measure.json).sum
+      if (bytes > most) throw StorageFailure(StorageFailureClass.UnitTooLarge, Some("staged-row"),
+        new IllegalArgumentException(s"a row of ${table.name} of $bytes bytes is more than the $most that one staged row may travel in"))
+    }
+  }
   /** The values the archive's literal matching reads of a revision's description, as the fragments of their folds. */
   def metadataFragments(snapshot: IngestRequest): List[String] =
     ArchiveProjection.metadataValues(snapshot.metadata, snapshot.source).flatMap(value => ArchiveProjection.fragments(TextFold.fold(value)))
@@ -127,8 +139,11 @@ private[clickhouse] object Content {
     * only: nothing is read, and nothing names the stages until a unit records them.
     *
     * `internal` when the raw's digest state does not reproduce the request's digest, as the PostgreSQL writer checks
-    * what it stored. */
-  def stage(staging: Staging, owner: String, source: UUID, base: Option[StoredRevision], described: Option[HeadDescription], snapshot: IngestRequest): StagedRevision = {
+    * what it stored. A message or a raw row that would travel in more than `rowBytes` is refused before any row is
+    * staged, with a storage failure of the class `UnitTooLarge` ([[within]]). */
+  def stage(staging: Staging, owner: String, source: UUID, base: Option[StoredRevision], described: Option[HeadDescription], snapshot: IngestRequest, rowBytes: Long): StagedRevision = {
+    // What a row's values may travel in: the bound of a row, less the owner's name, which every row carries.
+    val room = rowBytes - Measure.json(owner)
     val extension = base.flatMap(head => extendedFrom(head, snapshot).map(head -> _))
     val head = extension.map(_._1)
     val epoch = head.fold(UUID.randomUUID())(_.epoch)
@@ -150,7 +165,9 @@ private[clickhouse] object Content {
       val offset = head.fold(0L)(_.files.head.bytes)
       var (segmentOffset, start, end, size) = (offset, extension.fold(0)(_._2), extension.fold(0)(_._2), 0L)
       def segment(): Unit = if (end > start) {
-        raw += StagedRow(raw.size.toLong, List(text(place.toString), text(segmentOffset.toString), text(content.substring(start, end))))
+        val lines = content.substring(start, end)
+        within(room, ChronicleTables.Raw, lines)
+        raw += StagedRow(raw.size.toLong, List(text(place.toString), text(segmentOffset.toString), text(lines)))
         segmentOffset += size; start = end; size = 0L
       }
       while (end < content.length) {
@@ -173,7 +190,11 @@ private[clickhouse] object Content {
     // The stored state must give the digest the request was validated with: the head's state continued over the delta.
     digest.foreach(state => Check(hex(state.digest) == snapshot.digest, "internal", "stored raw digest state does not reproduce the request digest"))
 
-    // The messages past the base, and the fragments of their folds.
+    // The messages past the base, and the fragments of their folds. A message whose row could not travel is found
+    // before the first INSERT: sixteen bytes are the most a character of a text takes in its value and its fold together.
+    delta.foreach { message =>
+      if (message.text.length.toLong * 16L > room) within(room, ChronicleTables.Messages, message.id, Wire.encode(Message.codecJson, message).noSpaces, TextFold.fold(message.text))
+    }
     var (messageBytes, fragmentBound, fragmentRows) = (0L, 0L, 0)
     val messages = delta.iterator.zipWithIndex.map { (message, index) =>
       val encoded = Wire.encode(Message.codecJson, message)
@@ -215,17 +236,19 @@ private[clickhouse] object Content {
       s"namespace = {owner:String} AND source = {source:String} AND stage IN (SELECT a1[$place] FROM segs WHERE key < {held:String}$also)"
   }
   private val MessagesPlace = ChronicleTables.SegmentTables.indexOf(ChronicleTables.Messages) + 1
-  private def within(from: Int, until: Int): List[(String, Parameter)] = List("from" -> Parameter.Whole(from.toLong), "until" -> Parameter.Whole(until.toLong))
+  private def between(from: Int, until: Int): List[(String, Parameter)] = List("from" -> Parameter.Whole(from.toLong), "until" -> Parameter.Whole(until.toLong))
   /** The segments that hold a position from `from` to below `until`, and the positions themselves. */
   private def positions(held: Held): String = held.rows(MessagesPlace, " AND n1 < {until:Int64} AND n1 + n2 > {from:Int64}") + " AND ordinal >= {from:Int64} AND ordinal < {until:Int64}"
   private def missing: Nothing = throw DomainError("projection", "message projection missing")
 
   /** The messages of the revision at the positions from `from` to below `until` (within its count), in their order,
     * each with its stored cost and size: one statement, which fetches no value. `projection` when the store does not
-    * hold exactly these positions. */
-  def sizes(view: ReadView, held: Held, from: Int, until: Int): Vector[SizedMessage] = {
+    * hold exactly these positions. `bound`, here and in [[values]]: the statement's own time bound, which an admitted
+    * read gives its statements (`SnapshotQuery.within`): the server ends the statement at it, and the read fails
+    * `unit-too-long`. */
+  def sizes(view: ReadView, held: Held, from: Int, until: Int, bound: Option[FiniteDuration] = None): Vector[SizedMessage] = {
     val rows = view.select(SnapshotQuery(s"SELECT ordinal, toUInt64(cost) AS cost, toUInt64(size) AS size FROM ${ChronicleTables.Messages.name} WHERE ${positions(held)} " +
-      "ORDER BY ordinal ASC LIMIT {count:UInt64}", List(held.table), held.parameters ++ within(from, until) ++ List("count" -> Parameter.Whole((until - from).toLong + 1L)))) { record =>
+      "ORDER BY ordinal ASC LIMIT {count:UInt64}", List(held.table), held.parameters ++ between(from, until) ++ List("count" -> Parameter.Whole((until - from).toLong + 1L)), bound)) { record =>
       SizedMessage(record.whole("ordinal").toInt, record.whole("cost"), record.whole("size"))
     }
     if (rows.map(_.position) != (from until until).toVector) missing
@@ -234,17 +257,17 @@ private[clickhouse] object Content {
   /** The stored values of `messages`, consecutive positions that [[sizes]] gave, in their order: fetched in statements
     * of at most `most` bytes of values ([[FetchBytes]]; a case gives a small bound), a larger value alone and in
     * windows. */
-  def values(view: ReadView, held: Held, messages: Vector[SizedMessage], most: Long = FetchBytes): Vector[String] = {
+  def values(view: ReadView, held: Held, messages: Vector[SizedMessage], most: Long = FetchBytes, bound: Option[FiniteDuration] = None): Vector[String] = {
     val values = Vector.newBuilder[String]
     var rest = messages
     while (rest.nonEmpty) {
-      if (rest.head.size > most) { values += window(view, held, rest.head, most); rest = rest.tail }
+      if (rest.head.size > most) { values += window(view, held, rest.head, most, bound); rest = rest.tail }
       else {
         var (count, bytes) = (0, 0L)
         while (count < rest.size && rest(count).size <= most && bytes + rest(count).size <= most) { bytes += rest(count).size; count += 1 }
         val (from, until) = (rest.head.position, rest.head.position + count)
         val rows = view.select(SnapshotQuery(s"SELECT ordinal, value FROM ${ChronicleTables.Messages.name} WHERE ${positions(held)} ORDER BY ordinal ASC LIMIT {count:UInt64}",
-          List(held.table), held.parameters ++ within(from, until) ++ List("count" -> Parameter.Whole(count.toLong + 1L))))(record => record.whole("ordinal").toInt -> record.text("value"))
+          List(held.table), held.parameters ++ between(from, until) ++ List("count" -> Parameter.Whole(count.toLong + 1L)), bound))(record => record.whole("ordinal").toInt -> record.text("value"))
         if (rows.map(_._1) != (from until until).toVector) missing
         values ++= rows.map(_._2)
         rest = rest.drop(count)
@@ -254,12 +277,12 @@ private[clickhouse] object Content {
   }
   /** One value above [[FetchBytes]], cut in the statement: its bytes in windows, each as base64, since a window's ends
     * fall inside characters. */
-  private def window(view: ReadView, held: Held, message: SizedMessage, most: Long): String = {
+  private def window(view: ReadView, held: Held, message: SizedMessage, most: Long, bound: Option[FiniteDuration]): String = {
     val bytes = new java.io.ByteArrayOutputStream(message.size.toInt)
     var start = 0L
     while (start < message.size) {
       val part = view.select(SnapshotQuery(s"SELECT base64Encode(substring(value, {start:UInt64}, {length:UInt64})) AS part FROM ${ChronicleTables.Messages.name} WHERE ${positions(held)} LIMIT 2",
-        List(held.table), held.parameters ++ within(message.position, message.position + 1) ++ List("start" -> Parameter.Whole(start + 1L), "length" -> Parameter.Whole(most))))(_.text("part"))
+        List(held.table), held.parameters ++ between(message.position, message.position + 1) ++ List("start" -> Parameter.Whole(start + 1L), "length" -> Parameter.Whole(most)), bound))(_.text("part"))
       if (part.size != 1) missing
       val decoded = java.util.Base64.getDecoder.decode(part.head)
       if (decoded.isEmpty) missing
