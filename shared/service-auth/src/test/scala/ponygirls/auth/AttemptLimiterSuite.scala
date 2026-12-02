@@ -153,7 +153,9 @@ final class AttemptLimiterSuite extends munit.FunSuite {
       counted <- (gate.signedInOccupancy, gate.signedInWaiting, gate.signedInAccounts).tupled
       third <- gate.signedIn("a")(IO.pure("third")).start
       refused <- IO.race(third.joinWithNever, IO.cede.whileM_(gate.signedInOccupancy.map(_ < 3)))
-      other <- gate.signedIn("b")(IO.pure("derived"))
+      // Another account's derivation is made in the place that is free; it does not come to wait for one.
+      another <- gate.signedIn("b")(IO.pure("derived")).start
+      other <- IO.race(another.joinWithNever, IO.cede.whileM_(gate.signedInWaiting.map(_ < 1))).map(_.left.toOption.flatten)
       _ <- release.complete(())
       served <- Vector(first, second).traverse(_.joinWithNever)
       end <- (gate.signedInOccupancy, gate.signedInAccounts).tupled
