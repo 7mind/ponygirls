@@ -1,6 +1,7 @@
 package blabber.application
 
 import blabber.domain.*
+import blabber.retrieval.PartBounds
 import blabber.storage.{ChatReads, ChatStore, ChatTransaction, Pending, PullRule, SessionPull}
 import blabber.support.*
 import blabber.support.Fixtures.*
@@ -216,6 +217,90 @@ trait SearchContract { self: ContractBase =>
       shown <- world.history(Alice)
       _ = assertEquals(shown.size, 2)
     } yield () })
+  }
+
+  test(s"the projection at start reads twice and then projects each room in units of work of at most ${SearchService.ProjectionBatch} messages, the Chat messages of a unit by one call of the index in their order; a unit that finds no message asks the index nothing, and what was projected is found [${label}]") {
+    val roomy = limits.copy(postsPerMinute = 6000)
+    val beyond = 3
+    run(around(new IndexCallsStore(_)).use { (store, index) => World.create(store, roomy).flatMap { world => for {
+      // The first message of the room is a System message, which is no source; then one batch of Chat messages and
+      // three more. A second room holds no message at all.
+      _ <- world.attach(Alice, "pi:a1", "api", topic = Some("harbour topic"))
+      _ <- world.attach(Bob, "pi:b1", "reviewer", room = "z-quiet")
+      _ <- (1 to SearchService.ProjectionBatch + beyond).toList.traverse_(n => world.post(Alice, "pi:a1", s"harbour $n"))
+      before <- (world.store.used, index.units).tupled
+      _ <- world.search.reproject
+      after <- (world.store.used, index.units).tupled
+      sources = (first: Int, last: Int) => (first to last).toVector.map(blabber.storage.SearchSource.id(MainRoom, _))
+      // The reads of the large messages and of the room ids; the room's two batches and the unit that finds no more;
+      // the quiet room's one unit.
+      _ = assertEquals(after._1.ended - before._1.ended, 2 + 3 + 1)
+      _ = assertEquals(after._2.drop(before._2.size), Vector(
+        IndexCalls(Vector.empty, Vector(sources(2, SearchService.ProjectionBatch + 1))),
+        IndexCalls(Vector.empty, Vector(sources(SearchService.ProjectionBatch + 2, SearchService.ProjectionBatch + beyond + 1))),
+        IndexCalls(Vector.empty, Vector.empty), IndexCalls(Vector.empty, Vector.empty)))
+      found <- world.find(Alice, "harbour", limit = 1)
+      _ = assertEquals(found.total, (SearchService.ProjectionBatch + beyond).toLong)
+    } yield () } })
+  }
+
+  /** The bounds of one call of the index at start that the worlds of the two cases below give their indexer, in place
+    * of the server's (1 MiB of bodies and 100,000 chunks: [[PartBounds.Production]], whose values
+    * `retrieval.MessageIndexerPartSuite` holds and which `ConfigSuite` finds in the indexer the server builds). The
+    * code that parts a batch is the server's; with these bounds a few short messages cross them, where the server's
+    * take megabytes of bodies and, on PostgreSQL, a hundred thousand rows. */
+  private val SmallParts = PartBounds(bodyBytes = 1024, chunks = 10)
+
+  test(s"the projection at start hands a batch whose bodies are heavier than its indexer's bound of one call (here ${SmallParts.bodyBytes} bytes, where a server's is ${PartBounds.Production.bodyBytes}) to the index in parts, each within that weight or one message, one call a part in the order of the messages and all in the batch's one unit of work: no call is given the projections of the whole batch [${label}]") {
+    // A 1024th of the bound: the sizes below are to it what KiB are to the server's bound.
+    val K = SmallParts.bodyBytes / 1024
+    // Eight bodies of one batch, 2.8 times the bound together: a common word, then a short word of the body's own to
+    // its size.
+    val sizes = Vector(300 * K, 300 * K, 300 * K, 600 * K, 10, 10, 700 * K, 700 * K)
+    val bodies = sizes.zipWithIndex.map((size, n) => ("harbour " + (('a' + n).toChar.toString * 3 + " ") * (size / 4)).take(size))
+    run(around(new IndexCallsStore(_)).use { (store, index) =>
+      World.create(store, store, limits, PostLimiter.Capacity, othersDirectAllowed = true, SearchSetup.lexical, Start, SmallParts).flatMap { world => for {
+      _ <- world.attach(Alice, "pi:a1", "api")
+      _ <- bodies.traverse_(body => world.post(Alice, "pi:a1", body))
+      before <- (world.store.used, index.units, index.handed).tupled
+      _ <- world.search.reproject
+      after <- (world.store.used, index.units, index.handed).tupled
+      sources = (seqs: Range) => seqs.toVector.map(blabber.storage.SearchSource.id(MainRoom, _))
+      // Two reads, the batch's unit and the unit that finds no more. The batch's unit calls the index four times: three
+      // bodies of 300, where the fourth would pass the bound; 600 and the two small ones; then each of 700.
+      _ = assertEquals(after._1.ended - before._1.ended, 2 + 2)
+      _ = assertEquals(after._2.drop(before._2.size), Vector(IndexCalls(Vector.empty, Vector(sources(1 to 3), sources(4 to 6), sources(7 to 7), sources(8 to 8))),
+        IndexCalls(Vector.empty, Vector.empty)))
+      // What each call was given: at most the bound's bytes of bodies, where one call for the batch would have been
+      // given all eight projections and 2.8 times the bound.
+      handed = after._3.drop(before._3.size)
+      _ = assertEquals(handed, Vector((3, 900L * K), (3, 600L * K + 20), (1, 700L * K), (1, 700L * K)))
+      _ = assert(handed.forall(_._2 <= SmallParts.bodyBytes) && sizes.sum > 2 * SmallParts.bodyBytes, handed.toString)
+      found <- world.find(Alice, "harbour", limit = 1)
+      _ = assertEquals(found.total, sizes.size.toLong)
+    } yield () } })
+  }
+
+  test(s"the projection at start hands a batch whose projections have more chunks together than its indexer's bound of one call (here ${SmallParts.chunks}, where a server's is as many as one source may have, ${PartBounds.Production.chunks}) to the index in parts too, though its bodies are light: two bodies whose chunks are exactly that many are one call, and the next message is another, in the batch's one unit of work [${label}]") {
+    // The smallest chunks a configuration permits: a body of 20 bytes is 5 chunks, and 44 bytes of bodies, well within
+    // the weight of one call, are 11 chunks.
+    val small = SearchSetup(None, ponygirls.retrieval.CandidatePolicy.candidatesPerLeg, blabber.retrieval.ProjectionPolicy(4))
+    val half = SmallParts.chunks / 2
+    val bodies = Vector("sea " * half, "sea " * (half - 1) + "bay ", "sea!")
+    run(around(new IndexCallsStore(_)).use { (store, index) =>
+      World.create(store, store, limits, PostLimiter.Capacity, othersDirectAllowed = true, small, Start, SmallParts).flatMap { world => for {
+      _ <- world.attach(Alice, "pi:a1", "api")
+      _ <- bodies.traverse_(body => world.post(Alice, "pi:a1", body))
+      before <- (world.store.used, index.units, index.handed).tupled
+      _ <- world.search.reproject
+      after <- (world.store.used, index.units, index.handed).tupled
+      sources = (seqs: Range) => seqs.toVector.map(blabber.storage.SearchSource.id(MainRoom, _))
+      _ = assertEquals(after._1.ended - before._1.ended, 2 + 2)
+      _ = assertEquals(after._2.drop(before._2.size), Vector(IndexCalls(Vector.empty, Vector(sources(1 to 2), sources(3 to 3))), IndexCalls(Vector.empty, Vector.empty)))
+      _ = assertEquals(after._3.drop(before._3.size), Vector((2, 2L * 4 * half), (1, 4L)))
+      found <- world.find(Alice, "sea", limit = 1)
+      _ = assertEquals(found.total, 3L)
+    } yield () } })
   }
 
   check("F5: equal scores are ordered by numeric sequence across a digit boundary, whether or not a hidden message precedes them") { world =>

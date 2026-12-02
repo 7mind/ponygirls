@@ -56,6 +56,10 @@ new FactsView({
 });
 ```
 
+`ReadOnlyBodyPager` is the base for other read-only panes that supply their own
+header, body and footer. It handles scrolling both with a structurally allocated
+viewport and in a flat editor slot.
+
 Tests cover controller interaction, actual layout allocation, scrolling, pointer
 routing, asynchronous closure and synchronous reentrancy. Real PTY acceptance is
 separate from component tests.

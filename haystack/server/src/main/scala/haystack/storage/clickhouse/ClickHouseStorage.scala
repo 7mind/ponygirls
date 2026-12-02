@@ -71,7 +71,11 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
     * binary's number, one read; in a store that an earlier binary wrote (layout 2), the first thousand of the
     * index's jobs get their rows of the queue there, and further units, each of a thousand jobs, follow until the
     * index has recorded its number. Interrupted, the store is of layout 3 with an index that is not laid out to its
-    * end: the next call, which every start makes before anything else, goes on from the index's own row. */
+    * end: the next call, which every start makes before anything else, goes on from the index's own row.
+    *
+    * No process of a binary of layout 2 runs beside this call or after it: the module's units stop it first, and by
+    * hand it is the operator's rule. One that keeps writing leaves the index jobs that no claim finds and rows of
+    * its queue on which every claim fails, and nothing repairs them (`ClickHouseRetrieval.migrate`). */
   def migrate(activityProjectId: String): IO[Unit] = IO(QualifiedId.encodeComponent(activityProjectId)) *> engine.createTables(retrieval.tables) *> engine.write { view =>
     ClickHouseStorage.laidOut(view)
     ClickHouseStorage.settled(view, HaystackKinds.ActivityKey, activityProjectId, "activity namespace mismatch")
