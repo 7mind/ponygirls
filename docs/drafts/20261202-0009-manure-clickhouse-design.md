@@ -350,12 +350,13 @@ start-up's `reconcile` keeps `artifacts`, since it needs the states and, for wha
 
 **The ids that may be due.** A pass of the sweeper reads the store page by page and then opens, **for every stored
 artifact**, a unit with the gate that reads the artifact again and deletes it if it is expired or an idle upload
-`[R Artifacts.scala:258-264]`. PostgreSQL pays two statements of a fraction of a millisecond an artifact. On the
-engine each is a unit that may write: the mutating side of the gate, the writer queue, the opening read, the
-fence's read and the head, 17.5 to 22.4 ms without a block. A pass is then 18 s at 1 000 artifacts, 3 minutes at
-10 000 and 37 minutes at 100 000, in every `sweep_interval_s` of 5 minutes `[O 03 B]`: for a service that does
-nothing else the sweeper would hold the queue and the gate most of the time, chunks would alternate with it,
-readers would pass between its units, and an expired artifact would keep its reservation for a pass that long.
+`[R Artifacts.scala:258-264]`. PostgreSQL pays two statements of a fraction of a millisecond an artifact `[I]`. On the
+engine each is a unit that may write: the mutating side of the gate, the writer queue, the opening read, the fence's
+read and the head (the manifest too, unless the process keeps it), 17.5 to 22.4 ms for the three statements without a
+block. A pass is then 18 s at 1 000 artifacts, 3 minutes at 10 000 and 37 minutes at 100 000, in every
+`sweep_interval_s` of 5 minutes `[O 03 B]`: for a service that does nothing else the sweeper would hold the queue and
+the gate most of the time, chunks would alternate with it, readers would pass between its units, and an expired artifact
+would keep its reservation for a pass that long.
 
 `MetadataReads.due(after, limit, now)`: ids in the order of the ids, after `after`, at most `limit`, among them
 every artifact whose expiry is at or before `now` and every artifact in `uploading`, as the store holds them when
