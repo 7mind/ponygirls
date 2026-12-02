@@ -218,6 +218,31 @@ trait SearchContract { self: ContractBase =>
     } yield () })
   }
 
+  test(s"the projection at start reads twice and then projects each room in units of work of at most ${SearchService.ProjectionBatch} messages, the Chat messages of a unit by one call of the index in their order; a unit that finds no message asks the index nothing, and what was projected is found [${label}]") {
+    val roomy = limits.copy(postsPerMinute = 6000)
+    val beyond = 3
+    run(around(new IndexCallsStore(_)).use { (store, index) => World.create(store, roomy).flatMap { world => for {
+      // The first message of the room is a System message, which is no source; then one batch of Chat messages and
+      // three more. A second room holds no message at all.
+      _ <- world.attach(Alice, "pi:a1", "api", topic = Some("harbour topic"))
+      _ <- world.attach(Bob, "pi:b1", "reviewer", room = "z-quiet")
+      _ <- (1 to SearchService.ProjectionBatch + beyond).toList.traverse_(n => world.post(Alice, "pi:a1", s"harbour $n"))
+      before <- (world.store.used, index.units).tupled
+      _ <- world.search.reproject
+      after <- (world.store.used, index.units).tupled
+      sources = (first: Int, last: Int) => (first to last).toVector.map(blabber.storage.SearchSource.id(MainRoom, _))
+      // The reads of the large messages and of the room ids; the room's two batches and the unit that finds no more;
+      // the quiet room's one unit.
+      _ = assertEquals(after._1.ended - before._1.ended, 2 + 3 + 1)
+      _ = assertEquals(after._2.drop(before._2.size), Vector(
+        IndexCalls(Vector.empty, Vector(sources(2, SearchService.ProjectionBatch + 1))),
+        IndexCalls(Vector.empty, Vector(sources(SearchService.ProjectionBatch + 2, SearchService.ProjectionBatch + beyond + 1))),
+        IndexCalls(Vector.empty, Vector.empty), IndexCalls(Vector.empty, Vector.empty)))
+      found <- world.find(Alice, "harbour", limit = 1)
+      _ = assertEquals(found.total, (SearchService.ProjectionBatch + beyond).toLong)
+    } yield () } })
+  }
+
   check("F5: equal scores are ordered by numeric sequence across a digit boundary, whether or not a hidden message precedes them") { world =>
     /** Alice's view of two messages of equal score: the same words in another order. */
     def ordered(hidden: Boolean): IO[Vector[String]] = fresh { other => for {
