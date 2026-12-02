@@ -16,14 +16,16 @@ let
   hmTree = builtins.fetchTree { type = "tarball"; url = hmSrc.url; narHash = hmSrc.outputHash; };
   fixture = "/home/alice/graph-fixtures";
   # While `hold` exists a migrate-store waits; it ends with the status in `exit-status` (0 without the file). A serve
-  # ends with status 1 once `crash` exists, as a server that fails does.
+  # ends with status 1 once `crash` exists, as a server that fails does, and at once at every start while it exists. A
+  # migrate fails while `fail-migrate` exists.
   standIn = pkgs.writeShellScriptBin "haystack-server" ''
     # An explicitly synthetic haystack-server for the unit graph: it reads no configuration and reaches no store.
     heap=""
     case "''${1:-}" in -Xmx*) heap="$1 "; shift ;; esac
     echo "stand-in haystack-server: ''${heap}$1" >&2
     case "$1" in
-      check-config | migrate) exit 0 ;;
+      check-config) exit 0 ;;
+      migrate) if [ -e ${fixture}/fail-migrate ]; then exit 1; fi; exit 0 ;;
       serve)
         while [ ! -e ${fixture}/crash ]; do ${pkgs.coreutils}/bin/sleep 0.2; done
         echo "stand-in haystack-server: serve ends with status 1" >&2

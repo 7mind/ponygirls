@@ -958,8 +958,8 @@ The option asks for both sections (an assertion), and `storage` may select eithe
   and the command's lines are in its journal (`journalctl -u haystack-migrate-store.service`).
 - **Only an operator starts it.** No target wants it and no unit names it. An activation starts neither a unit that
   never ran nor one whose last run failed, and leaves a running one as it is, also where the unit's file changes
-  (NixOS: `restartIfChanged = false`, without which an activation starts a failed unit whose file changed; Home
-  Manager: `X-SwitchMethod=keep-old`). Nothing changes `storage`, and nothing starts a run because a section or the
+  (NixOS: `restartIfChanged = false`, which keeps an activation from stopping and starting a running unit whose
+  file changed; Home Manager: `X-SwitchMethod=keep-old`). Nothing changes `storage`, and nothing starts a run because a section or the
   option was added.
 - **Never beside the server.** Each of the two units has a runtime directory (`/run/haystack-serving` and
   `/run/haystack-migrating`; under Home Manager `$XDG_RUNTIME_DIR/<prefix>-haystack-serving` and `…-migrating`), which
@@ -983,7 +983,21 @@ The option asks for both sections (an assertion), and `storage` may select eithe
     whatever directory there is (a server that step 1's activation did not restart has none: Home Manager restarts
     changed units only with `systemd.user.startServices = "sd-switch"`), and for a server that is being started in
     the same moment: the migration's own directory exists before it asks, and the server's unit is `activating`
-    from the moment its start is taken up, so one of the two sees the other.
+    from the moment its start is taken up, so one of the two sees the other. Which of the two then runs is not
+    said: in the check's run the migration ran and the server did not, and a server whose start was refused or
+    skipped stays down until it is started.
+
+  **The two marks, and one that is left behind.** They are directories of the service manager's, under `/run`
+  (Home Manager: `$XDG_RUNTIME_DIR`), and a boot clears them. On NixOS, with the option, `/run/haystack-serving`
+  is a link to `private/haystack-serving` (a dynamic user's directory that is kept over restarts): a stop of the
+  server removes the directory and leaves the link, which then leads nowhere, so the migration's assertion finds
+  nothing, and the server's next start makes the directory under it again. The server's directory outlives its
+  process in one case that is not a wait: a restart whose start does not come (in the check, a `systemctl restart`
+  of the server and its migrate unit, which failed: the stop of a restart keeps the directory, and nothing removes
+  it when the start is given up). The server is then down and the migration's unit is still refused by its
+  assertion, with the line `Assertion failed on job for …-haystack-migrate-store.service.`; starting and stopping
+  the server, or removing the directory, takes the mark away. Shown under Home Manager; what a server that systemd
+  gives up after its start limit leaves on NixOS was not run, and the same two ways out apply.
 
   `Conflicts=` was not used: by it a start of the migration stops the server, so a start by mistake is an outage and
   a migration, and on a host that has been cut over it stops the serving server for a run that ends
@@ -1145,7 +1159,9 @@ nix build .#checks.x86_64-linux.hm-haystack-migrate-store-unit-graph-vm   # the 
   revisions by two authors, a refused write, a person's sign-in and a token that the session issues are written
   through the service on PostgreSQL; the generation with both sections serves on and starts nothing; the
   migration's unit is refused while the server runs, by the assertion and, with the server's directory taken away,
-  by its own question to systemd (asked as the service's dynamic user); the server is refused while the unit runs;
+  by its own question to systemd (asked as the service's dynamic user); the server, restarted, is stopped over its
+  mark as systemd keeps it (the directory gone, the link left) and the unit admitted; the server is refused while
+  the unit runs;
   the generation with `storage = "clickhouse"` is activated too early, beside the run (every statement to a store
   slowed for it): the running unit is left as it is though its file changed, the set-up unit fails on the marker's
   line, the server stays down with no restart; the run is then stopped, ends with exit status 1 and
@@ -1158,9 +1174,12 @@ nix build .#checks.x86_64-linux.hm-haystack-migrate-store-unit-graph-vm   # the 
   it; the two refusals; the unit refused while the server waits for its automatic restart after a failed exit, and
   the server back alone; that restart skipped while the migration's directory is there; the unit refused by its
   question to the manager for a server whose directory was taken away; both units started in one request, of which
-  one runs; a start brings up both readiness units first; the command's exit status; a start after a
-  failure; a restart of a readiness unit and a switch that changes its file start nothing (a failed unit among
-  them), and a switch leaves a running one as it is; the heap bound before the command. The evaluation checks (`haystack-nixos-eval`,
+  one runs; the server's directory left behind by a restart whose start does not come, the refusal then, and the
+  start and stop that take it away; a start brings up both readiness units first; the command's exit status; a
+  start after a failure; a restart of a readiness unit and a switch that changes its file start nothing, and a
+  switch leaves a running one as it is; the heap bound before the command. That a switch does not start a unit
+  whose last run failed and whose file changed is this check's case alone: the NixOS check has the activation
+  beside a running unit. The evaluation checks (`haystack-nixos-eval`,
   `agentic-services-hm-eval`) hold the unit's shape in both families, the assertions and the heap bound's values,
   and `haystack-module-config` gives the unit's file, with exactly what the unit loads, and its command line up to
   the command to the native `check-config`.

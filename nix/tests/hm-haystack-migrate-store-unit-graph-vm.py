@@ -48,14 +48,16 @@ def said(unit):
 def runs():
     return sum(line.endswith('migrate-store') for line in said(MIGRATION))
 
+def own(unit):
+    """What a unit's own processes wrote to its journal."""
+    return user('journalctl --user -b --no-pager -o cat _SYSTEMD_USER_UNIT=' + unit).splitlines()
+
+def manager(unit, text):
+    """How often the manager wrote a line with this text about a unit."""
+    return sum(text in line for line in user('journalctl --user -b --no-pager -o cat USER_UNIT=' + unit).splitlines())
+
 def serves():
     return sum(line.endswith('serve') for line in said(HAYSTACK))
-
-def crashed(then):
-    """The server ends with status 1 and waits for its automatic restart (5 s); `then` runs in the guest at once, inside
-    that wait. Answers what `then` printed."""
-    return user('sh -c ' + shlex.quote('touch ' + FIXTURES + '/crash; until [ "$(systemctl --user show -P SubState ' + HAYSTACK + ')" = auto-restart ]; do sleep 0.1; done; rm '
-        + FIXTURES + '/crash; ' + then))
 
 def ended():
     return {name: show(MIGRATION, name) for name in ('ActiveState', 'Result', 'ExecMainStatus')}
@@ -85,25 +87,46 @@ assert REFUSED + MIGRATION in refused('start ' + MIGRATION)
 assert runs() == 0 and show(MIGRATION, 'ActiveState') == 'inactive' and (show(HAYSTACK, 'MainPID'), show(HAYSTACK, 'ActiveState')) == (server, 'active')
 milestone('the-migration-is-refused-while-the-server-runs')
 
-# The server ends with a failure and waits for its automatic restart: the migration's unit is refused in that wait as
-# while the server runs, and the server comes back alone.
+# What the manager did with the starts asked since `since` (the counts of `answers` then): for each unit, whether its
+# command ran, its assertion refused it, its own condition skipped it or its question to the manager refused it. Read
+# from the journal, where each of these leaves its line: a start that has no answer yet has none.
+def answers():
+    return {'server-ran': serves(), 'server-asserted': manager(HAYSTACK, 'asserts failed'), 'server-skipped': manager(HAYSTACK, 'exec-condition'),
+        'migration-ran': runs(), 'migration-asserted': manager(MIGRATION, 'asserts failed'), 'migration-refused': sum('refused' in line for line in own(MIGRATION))}
+
+def answered(since, unit):
+    now = answers()
+    return sorted(name[len(unit) + 1:] for name in now if name.startswith(unit + '-') and now[name] > since[name])
+
+# The server ends with a failure again and again and waits five seconds for each automatic restart, as one that runs
+# out of memory does: the migration's unit is refused in such a wait as while the server runs. The request is made in
+# the guest between two reads of the server's state, at the beginning of a wait: both must show the same wait, or the
+# case says that it read too late. Then the server, no longer made to fail, comes back alone.
 fixture('hold', '')
-before = serves()
-states = crashed('systemctl --user start --no-block ' + MIGRATION + '; sleep 1; systemctl --user show -P ActiveState ' + MIGRATION + '; systemctl --user show -P SubState ' + HAYSTACK).split()
-waiting = {'migration': states[0], 'server': states[1]}
-until(lambda: serves() == before + 1 or show(HAYSTACK, 'ActiveState') in ('inactive', 'failed'), 'the server neither came back nor stayed down', seconds=60)
-after = {'migration': show(MIGRATION, 'ActiveState'), 'server': show(HAYSTACK, 'ActiveState'), 'runs': runs()}
+since = answers()
+state = 'systemctl --user show -P SubState -P NRestarts ' + HAYSTACK + ' | tr "\\n" " "'
+around = user('sh -c ' + shlex.quote('touch ' + FIXTURES + '/crash; until [ "$(systemctl --user show -P SubState ' + HAYSTACK + ')" = auto-restart ]; do sleep 0.1; done; '
+    + 'before="$(' + state + ')"; systemctl --user start --no-block ' + MIGRATION + '; echo "$before|$(' + state + ')"')).strip().split('|')
+until(lambda: answered(since, 'migration'), 'the manager did not answer the start of the migration')
+verdict = answered(since, 'migration')
 print('HM_HAYSTACK_MIGRATE_STORE_UNIT_GRAPH_OBSERVED a-start-of-the-migration-while-the-server-waits-for-its-automatic-restart '
-    + json.dumps({'in-the-wait': waiting, 'after-the-wait': after}, sort_keys=True), flush=True)
-assert waiting == {'migration': 'inactive', 'server': 'auto-restart'} and after == {'migration': 'inactive', 'server': 'active', 'runs': 0}, (waiting, after)
-# The automatic restart itself does not start the server while the migration's mark is there (put there by hand, since
-# no run can be started in the wait): systemd tests no assertion at such a restart, the unit's own condition does.
-before = serves()
-crashed('mkdir "$XDG_RUNTIME_DIR/ivm-haystack-migrating"')
-until(lambda: show(HAYSTACK, 'SubState') != 'auto-restart', 'the automatic restart was not made', seconds=60)
-time.sleep(2)
-skipped = {name: show(HAYSTACK, name) for name in ('ActiveState', 'Result', 'NRestarts')}
-assert serves() == before and skipped['ActiveState'] == 'inactive' and skipped['Result'] == 'exec-condition', (skipped, said(HAYSTACK)[-2:])
+    + json.dumps({'server-before-and-after-the-request': around, 'migration': verdict}, sort_keys=True), flush=True)
+assert around[0] == around[1] and 'auto-restart' in around[0].split(), 'read too late: the request was not made within one wait of the server: ' + json.dumps(around)
+assert verdict == ['asserted'] and show(MIGRATION, 'ActiveState') == 'inactive', verdict
+fixture('crash')
+until(lambda: show(HAYSTACK, 'SubState') == 'running', 'the server did not come back')
+assert answered(since, 'migration') == ['asserted'] and runs() == 0
+# The automatic restart itself does not start the server while the migration's mark is there (put there by hand, before
+# the server fails, since no run can be started beside it): systemd tests no assertion at such a restart, the unit's
+# own condition does. The server is down afterwards, not failed, and nothing tries again.
+user('sh -c ' + shlex.quote('mkdir "$XDG_RUNTIME_DIR/ivm-haystack-migrating"'))
+since = answers()
+fixture('crash', '')
+until(lambda: show(HAYSTACK, 'ActiveState') in ('inactive', 'failed') or 'ran' in answered(since, 'server'), 'the server was neither left down nor started again')
+fixture('crash')
+skipped = {name: show(HAYSTACK, name) for name in ('ActiveState', 'Result')}
+assert skipped == {'ActiveState': 'inactive', 'Result': 'exec-condition'} and 'ran' not in answered(since, 'server'), (skipped, answered(since, 'server'), said(HAYSTACK)[-2:])
+until(lambda: answered(since, 'server') == ['skipped'], 'the manager wrote no line of the skipped start')
 user('sh -c ' + shlex.quote('rmdir "$XDG_RUNTIME_DIR/ivm-haystack-migrating"'))
 ctl('start ' + HAYSTACK)
 active(MIGRATE, HAYSTACK)
@@ -112,22 +135,42 @@ active(MIGRATE, HAYSTACK)
 user('sh -c ' + shlex.quote('rmdir "$XDG_RUNTIME_DIR/ivm-haystack-serving"'))
 server = show(HAYSTACK, 'MainPID')
 assert 'failed' in refused('start ' + MIGRATION) and runs() == 0 and (show(HAYSTACK, 'MainPID'), show(HAYSTACK, 'ActiveState')) == (server, 'active')
-assert any('refused' in line and HAYSTACK in line for line in user('journalctl --user -b --no-pager -o cat _SYSTEMD_USER_UNIT=' + MIGRATION).splitlines())
-# Both started in one request: one of the two runs, never both.
+until(lambda: [line for line in own(MIGRATION) if 'refused' in line] == ["migrate-store refused: " + HAYSTACK + " is active, and the migration runs only while the server's unit is stopped (inactive or failed)"],
+    'the unit did not write its refusal')
+# Both started in one request: never both. Each start is waited for until the manager has answered it.
 ctl('stop ' + HAYSTACK)
+since = answers()
 ctl('start --no-block ' + HAYSTACK + ' ' + MIGRATION)
-time.sleep(5)
-together = {'server': show(HAYSTACK, 'ActiveState'), 'migration': show(MIGRATION, 'ActiveState'), 'runs': runs()}
+until(lambda: answered(since, 'server') and answered(since, 'migration') and show(HAYSTACK, 'ActiveState') != 'activating', 'the manager did not answer both starts')
+together = {'server': answered(since, 'server'), 'migration': answered(since, 'migration')}
 print('HM_HAYSTACK_MIGRATE_STORE_UNIT_GRAPH_OBSERVED both-started-in-one-request ' + json.dumps(together, sort_keys=True), flush=True)
-assert not (together['server'] in ('active', 'activating') and (together['migration'] == 'activating' or together['runs'] > 0)), together
+assert not ('ran' in together['server'] and 'ran' in together['migration']), together
 fixture('hold')
 fixture('exit-status', '0')
 until(lambda: show(MIGRATION, 'ActiveState') != 'activating', 'the migration did not end')
 ctl('start ' + HAYSTACK)
 active(MIGRATE, HAYSTACK)
+# A restart of the server whose start does not come (its migrate unit fails meanwhile): the stop of a restart keeps the
+# server's directory, and it stays behind. The migration's unit is then refused by its assertion though the server is
+# down; a start and a stop of the server take the directory away.
+fixture('fail-migrate', '')
+refused('restart ' + MIGRATE + ' ' + HAYSTACK)
+until(lambda: show(HAYSTACK, 'ActiveState') in ('inactive', 'failed') and ctl('list-jobs --no-legend').strip() == '', 'the restart did not end')
+left = home.execute(PREFIX + 'sh -c ' + shlex.quote('test -d "$XDG_RUNTIME_DIR/ivm-haystack-serving"'))[0] == 0
+before = runs()
+assert left and show(HAYSTACK, 'ActiveState') == 'inactive' and REFUSED + MIGRATION in refused('start ' + MIGRATION) and runs() == before, (left, show(HAYSTACK, 'ActiveState'))
+fixture('fail-migrate')
+ctl('start ' + HAYSTACK)
+active(MIGRATE, HAYSTACK)
+ctl('stop ' + HAYSTACK)
+assert home.execute(PREFIX + 'sh -c ' + shlex.quote('test -e "$XDG_RUNTIME_DIR/ivm-haystack-serving"'))[0] != 0
+ctl('start ' + MIGRATION)
+assert runs() == before + 1 and show(MIGRATION, 'ActiveState') == 'inactive'
+ctl('start ' + HAYSTACK)
+active(MIGRATE, HAYSTACK)
 earlier = runs()
 told = len(said(MIGRATION))
-milestone('refused-in-the-wait-for-an-automatic-restart-at-that-restart-without-the-mark-and-in-one-request')
+milestone('refused-in-the-wait-for-an-automatic-restart-at-that-restart-without-the-mark-and-in-one-request-and-a-mark-left-behind')
 
 # With the server stopped, a start of the migration's unit brings up both stores' readiness units before its command
 # runs. While it runs, a start of the server is refused. It ends with its command's exit status, its lines in the journal.
