@@ -1179,6 +1179,88 @@ integration branch at `0c0d45ce` and at `2513eae0`).
   and `RowChecksSuite` for the first two, `RowChecksSuite` for the third).
 - **Counts.** 49 suites and 1,062 cases: `MessageIndexerPartSuite` 4, and the small-chunk case on three legs.
 
+**Third follow-up** (S2-PB3-4: a case too heavy for its time bound; the second follow-up was approved at `8b23e6439`;
+evidence in `followup-3/`; merged with the integration branch at `d2786be9`).
+
+- **Why.** The case of small chunks had to cross a server's bound of chunks, so its PostgreSQL leg stored 100,001
+  chunk rows, an INSERT each: alone in a JVM 17.6, 18.4 and 22.2 s at a 1-minute load of 51 to 62, and 12.6 s inside
+  its suite, under the bound of 60 s that every case of these suites has (`ChatSuite`), on a host whose load is 25 to
+  190 while a landing is verified. It would have timed out there without a defect.
+- **The bounds are given where the indexer is built.** `PartBounds(bodyBytes, chunks)` is the pair of one call;
+  `PartBounds.Production` is `MessageIndexer.PartBodyBytes` and `MessageIndexer.PartChunks`, the values as they
+  were. `MessageIndexer(policy, bounds)`; `part(bounds, weights)` is the function it was, its two comparisons made
+  with the pair it is given. `Main.messageIndexer(config)`, the one place where the server builds an indexer, gives
+  it `PartBounds.Production` explicitly, whatever the configuration; no parameter has a default. `World.create` has
+  one more form, with the pair; every other world has the production pair.
+- **The two cases that cross a bound on the stores** (three legs each) give their worlds `PartBounds(1024, 10)`.
+  Heavy bodies: eight bodies of 300, 300, 300, 600, 10, 10, 700 and 700 bytes (before: the same numbers of KiB, with
+  the two of 10 bytes, under a server's 1 MiB) are calls of 3, 3, 1 and 1 projections. Small chunks: at chunks of
+  four bytes, bodies of 5, 5 and 1 chunks (before: 50,000, 50,000 and 1, under a server's 100,000) are calls of 2 and
+  1. Every assertion is kept: the reads and the units of work, the calls with their sources in order, what each call
+  was given, no call above the bound and the batch more than twice the bound, what is then found (`cases/`). The
+  case of 259 ordinary messages is as it was, under the production pair. No other case changed.
+- **Where a server's values are held.** `ConfigSuite`: the indexer that `Main.messageIndexer` builds has exactly
+  `PartBounds(1048576, 100000)`, for the example configuration and for one of the smallest chunks.
+  `MessageIndexerPartSuite` (6 cases, no store): its four cases as they were, under the production pair (the
+  values; for bytes and for chunks, a first body beyond the bound is a part of its own, exactly the bound is one
+  part, one more closes it); the pair given (a smaller bound of bytes, or of chunks, parts the same bodies exactly
+  at it); and the two former arrangements of the stores' cases as real bodies, weighed as `reproject` weighs them
+  (2.8 MiB in parts of 3, 3, 1 and 1 with the bytes each had; 100,001 chunks of four bytes in parts of 2 and 1).
+- **Whether the pure cases suffice at a server's values.** They do. A bound enters the product in one comparison of
+  `part`, a pure function of the pair and the weights, and the four cases hold it at each bound, one above it and
+  beyond it. What the stores' cases add (real bodies weighed, the pair the indexer was built with and no other, the
+  parts handed over in order in one unit of work, the index then holding every message) does not depend on how
+  large a bound is, and `ConfigSuite` says which pair a server has. The sixth case keeps the one thing the four
+  give only as numbers, the weighing of bodies as heavy as a server's bounds. What no case shows any more is a
+  store taking one call of a server's weight (on PostgreSQL 100,000 chunk rows in one transaction): the old case did
+  so beside its subject, and one source of that many chunks is the shared library's own bound.
+- **Seconds** (`measure/`: a case alone in a JVM, three runs, each started below a load of 64; the load is the
+  1-minute load when the run ended; rows by `pg_stat_user_tables`).
+
+  | Case and leg | Before (`8b23e6439`) | After (`9639ad786`) | Rows inserted, of them chunks |
+  |---|---|---|---|
+  | small chunks, PostgreSQL | 17.6, 18.4, 22.2 s (load 51, 62, 54) | 1.4, 1.8, 1.4 s (51, 71, 71) | 100,039, 100,001; now 49, 11 |
+  | small chunks, memory and batching | 1.4 to 1.7 s and 1.3 to 1.4 s | 0.7 to 1.1 s and 0.8 to 1.0 s | |
+  | heavy bodies, PostgreSQL | 2.8, 1.9, 2.3 s (77, 50, 50) | 1.2, 1.2, 1.4 s (58, 54, 51) | 465, 367; now 106, 8 |
+  | heavy bodies, memory and batching | 1.1 to 1.3 s each | 0.6 to 0.7 s and 0.6 to 1.0 s | |
+  | an ordinary case (pages), PostgreSQL | 1.5, 1.4, 1.5 s (68, 64, 60) | 1.4, 1.3, 1.3 s (52, 58, 57) | 62, 7 |
+  | 259 messages (unchanged), PostgreSQL | 7.4, 7.1, 8.6 s (51, 48, 44) | 3.9, 5.1, 4.6 s (58, 86, 79) | 3,372, 259 |
+
+  On PostgreSQL each of the two cases now costs what an ordinary case costs. The case of 259 messages did not
+  change and measured half in the second session: two sessions differ by that much on this host. `PostgresChatSuite`
+  whole, one run each: 54.9 s of cases before (the case of small chunks 12.6 s) and 32.3 s after, at a load of 83
+  and 85 when it ended; there the two cases take 0.18 and 0.14 s, the median case 0.15 s. The largest share of the
+  bound of 60 s that a case of the suite now uses is 12% (7.0 s at that load): "unread counts stop at 1000", which
+  is not of this slice.
+- **PostgreSQL's statements.** For the product they are unchanged. By the method of 9.5 (`trace/`), one run of each
+  tree: the three PostgreSQL suites that run the projection at start (`PostgresChatSuite` without the two cases,
+  `PostgresSearchSuite`, `PostgresStoreFailureSuite`) have the same shapes and the same count of every shape on
+  `8b23e6439` and on `9639ad786` (14,567 units and 111 shapes; 8,735 and 127; 1,233 and 55). The other twelve were
+  not traced: nothing they run changed (`MessageIndexer.stored`, which every post calls, is as it was). The two
+  cases' own statements changed, which is the point. Alone, each has as many units as before (60 and 45), and the
+  shapes that differ are the transactions of the posts, the same statements with an INSERT for each chunk: 38, 75 and
+  88 a post before and one now; 50,000 a post before and 5 now (744 and 100,203 statements a run before, 385 and 213
+  now). The transaction of the batch at start has the same shape in both.
+- **Mutations** (`mutations/`: 15, each alone on `9639ad786` and reverted, each failing a case). `part` comparing the
+  chunks, or the bytes, with the production constant and not with the bound given, or without that clause: the case
+  of that bound on memory, the batching leg and PostgreSQL, and the pure case of the pair given. `reproject` parting
+  by the production pair whatever its indexer was built with: both cases on the three legs, and no pure case. `Main`
+  giving another pair (one chunk more, one byte less, the small pair): `ConfigSuite`'s case. `PartBounds.Production`,
+  or one of its two constants, with another value: the pure suite (the case of that bound, the values' case, the
+  real bodies) and `ConfigSuite`'s case. The second follow-up's three of `part` again: the pure suite, and with `<`
+  for the chunks also the stores' case of small chunks on its three legs.
+- **Sentences** (the second follow-up's review; Scaladoc only): `SearchService.reproject` names both bounds and
+  points at `MessageIndexer.reproject`; `PartBodyBytes` says that a batch of ordinary messages is one part at
+  ordinary chunk sizes.
+- **Counts.** 49 suites and 1,065 cases: `MessageIndexerPartSuite` 6 (4), `ConfigSuite` 13 (12).
+- **Found, not changed.** (i) "unread counts stop at 1000" is now the heaviest case of `PostgresChatSuite`, 7.0 and
+  9.4 s in the two runs of the suite; it stores 1,001 messages, a post each, and is no case of this slice.
+  (ii) Under a server's pair the clause of a first body beyond a bound is never met: a body is at most
+  `Limits.MaxBodyBytes`, which is the bound of bytes, and a body of more chunks than a source may have refuses the
+  start before any batch (F10). The clause keeps `part` total; only the pure suite reaches it. (iii) That
+  `serveOwned` takes its indexer from `Main.messageIndexer` is read in `Main`, not held by a case: no suite of the
+  JVM starts the server.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
