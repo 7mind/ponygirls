@@ -113,6 +113,8 @@ in {
   same immutable file. The database and its extensions (`vector`, `pg_trgm`) are the provider's
   (`ponygirls.servicePostgres`); the service's role is not a superuser. No backup unit: a dump would keep messages
   past their retention.
+- **Upgrade to the release whose account tables gain three columns** (`shared/service-auth/README.md`, "A first start of this release on a database"): make the first start of this release with no other process of the service serving on the database (the previous release, a stand-by, a second host): beside one, a single request of that process or the start itself may fail once with a deadlock that PostgreSQL ends (`40P01`), and is made again; the previous
+  release keeps starting and serving on the database afterwards.
 - **Proxy and the public origin.** A listener of its own on `ports.blabber` (8448): `/api/` to the backend with the
   stack's WebSocket headers, buffering off, a read timeout of 90 s (above the longest pull and the live socket's ping
   interval), nginx's error log off, a backend failure answered `503` with a fixed `Failure` (`application/json` whatever

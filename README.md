@@ -231,7 +231,7 @@ stream framing, and uncertain-operation recovery.
 
 | Package | What it is |
 |---|---|
-| `llm-skills` | The shared **skill set** — progressive-disclosure instruction documents (SKILL.md with metadata) every agent can be handed: baboon, constructive-test-taxonomy, dual-tests, environment, flake-upgrade, haystack-skills-sort, izumi, query-filters, resilient-ws-ui, tass, tui-testing. Metadata is validated at build time. |
+| `llm-skills` | The shared **skill set** — progressive-disclosure instruction documents (SKILL.md with metadata) every agent can be handed: baboon, constructive-test-taxonomy, dual-tests, environment, flake-mass-upgrade, flake-upgrade, haystack-skills-sort, izumi, query-filters, resilient-ws-ui, tass, tui-testing. Metadata is validated at build time. |
 | `llm-contexts` | The shared **context fragments**: the general context every agent reads (CLAUDE.md / AGENTS.md memory) and Pi's repo-agnostic operating manual (appended into Pi's system prompt). |
 | `llm-context-with-env` | The general context combined with the sandbox-environment skill, for hosts running agents inside `yolo`. |
 
@@ -834,7 +834,10 @@ Haystack and Manure.
   a managed single-node ClickHouse on loopback, with one database and one
   restricted user per key (`ponygirls.serviceClickhouse`): the store of the
   ClickHouse storage adapters. It refuses a state root it did not mark and never
-  rotates a password; see `nix/clickhouse/README.md`. Haystack's modules import
+  rotates a password; see `nix/clickhouse/README.md`. **The keys of one server
+  are not isolated from each other** (a known defect, stated at the head of
+  that file): put on one server only services that may read each other's
+  data. Haystack's modules import
   it and consume a key's connection (below, and "Haystack on ClickHouse" above);
   a configuration may import it beside them.
 - **`nixosModules.haystack`** — the native Haystack server

@@ -3,18 +3,31 @@ package ponygirls.auth
 import java.time.{Clock, Instant}
 import java.time.temporal.ChronoUnit
 import java.util.UUID
+import ponygirls.auth.boundary.ConfiguredTokens
 
 private[auth] final case class StoredUser(id: String, identity: String, enabled: Boolean)
-private[auth] final case class StoredSession(id: String, owner: String, digest: String, passwordIdentity: String)
-private[auth] final case class StoredToken(id: String, owner: String, digest: String, name: String, createdAt: Instant, revoked: Boolean)
+/** `expiresAt`: the session's end, for a session that has one. No field has a default: whoever makes a row states
+  * every value of it, and whoever reads one reads every value or fails. */
+private[auth] final case class StoredSession(id: String, owner: String, digest: String, passwordIdentity: String, expiresAt: Option[Instant])
+/** `scopes`: the list the token was given, in its order. `managed`: whether configuration manages the row, and no
+  * request issued it. */
+private[auth] final case class StoredToken(id: String, owner: String, digest: String, name: String, createdAt: Instant, revoked: Boolean, scopes: Vector[String],
+  managed: Boolean)
 
 /** The rows the shared account logic keeps: the fingerprints of the declared directory, the browser sessions and the
-  * issued tokens. Every method runs in the caller's transaction: its writes are kept when that transaction commits and
-  * gone when it rolls back. A fingerprint is unique by id, a session by digest and by id, a token by id and by digest. A
-  * second session or token under a stored key, a digest that is not 64 lower-case hexadecimal digits and U+0000 in a
-  * text are faults (an exception that is no `AccountFailure`), after which the transaction can only roll back.
+  * tokens, issued and managed by configuration. Every method runs in the caller's transaction: its writes are kept when
+  * that transaction commits and gone when it rolls back. A fingerprint is unique by id, a session by digest and by id,
+  * a token by id and by digest. A second session or token under a stored key, a digest that is not 64 lower-case
+  * hexadecimal digits and U+0000 in a text (a scope among them) are faults (an exception that is no `AccountFailure`),
+  * after which the transaction can only roll back. A row is read with every value it has or not at all: a stored row
+  * without one of them, or with one of another type, is a fault and never a default.
   */
 private[auth] trait AccountRepository {
+  /** The store's clock, by which the end of a session is judged: asked when a session that has an end is judged, and
+    * by nothing else, so a store whose sessions have no end is never asked. PostgreSQL: `clock_timestamp()` on the
+    * unit's connection. In memory: the clock the rows were given. ClickHouse: the stamp of the unit, the server's clock
+    * at the unit's opening read. */
+  def now: Instant
   /** Level 1 of the lock order (design D22); every fingerprint write happens after it. Until the unit of work ends it
     * excludes every other unit that calls it: of two of them one takes effect after the other, reading after the call
     * what the earlier one left, or one fails with the store's `conflict-with-writer` and nothing of it exists. */
@@ -40,7 +53,11 @@ private[auth] trait AccountRepository {
   def deleteToken(id: String): Unit
 }
 
-private[auth] final class Accounts(repository: AccountRepository, clock: Clock) {
+/** The account logic over the rows of one unit of work. `clock` stamps the creation time of an issued token and
+  * judges nothing: the end of a session is judged by the store's clock (`AccountRepository.now`). `rules` are the
+  * service's ([[AccountRules]]); without them the standard ones. */
+private[auth] final class Accounts(repository: AccountRepository, clock: Clock, rules: AccountRules) {
+  def this(repository: AccountRepository, clock: Clock) = this(repository, clock, AccountRules.standard)
   def this(repository: AccountRepository) = this(repository, Clock.systemUTC())
   private def check(ok: Boolean, code: String): Unit = if (!ok) throw AccountFailure(code)
   private def directory(users: Vector[AccountUser]): Map[String, AccountUser] = {
@@ -63,14 +80,30 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock) 
     case AccountOrigin.Declarative => repository.user(user.id).contains(stored(user))
     case AccountOrigin.Imperative => true
   }
+  /** A session is live while its owner is eligible and current, its password identity is its owner's, and its end,
+    * if it has one, has not come: it is live only before its end, by the store's clock, which is asked last and only
+    * for a session that has an end. */
   private def sessionLive(row: StoredSession, users: Map[String, AccountUser]): Boolean = users.get(row.owner).exists { user =>
     eligible(user) && current(user) && user.passwordHash.exists(hash => Secrets.equal(Secrets.digest(hash), row.passwordIdentity))
+  } && row.expiresAt.forall(end => repository.now.isBefore(end))
+  /** Whether the state of its owner lets a token authenticate (`AccountRules.ownerTokens`): the owner is eligible in
+    * the directory and, unless the rule is `Gated`, its entry is the one last installed. */
+  private def tokenOwner(owner: String, users: Map[String, AccountUser]): Boolean = users.get(owner).exists { user =>
+    eligible(user) && (rules.ownerTokens match {
+      case OwnerTokens.Revoked => current(user)
+      case OwnerTokens.Gated => true
+    })
   }
   private def credential(user: AccountUser, id: String, digest: String, browser: Boolean): AccountCredential =
     AccountCredential(user.id, user.userType, id, digest, browser)
-  private def listed(row: StoredToken): AccountToken = AccountToken(row.id, row.name, "issued", Some(row.createdAt.toString), row.revoked, AccountScopes.Api)
+  /** A token as the account protocol lists it: with the scopes of its row, unchanged, and as `configured` when
+    * configuration manages it. */
+  private def listed(row: StoredToken): AccountToken =
+    AccountToken(row.id, row.name, if (row.managed) ConfiguredTokens.Source else Accounts.IssuedSource, Some(row.createdAt.toString), row.revoked, row.scopes)
+  /** Of the owner's revoked issued tokens the newest 100 stay, by creation time and then id;
+    * a token that configuration manages is never removed here. */
   private def pruneRevoked(owner: String): Unit =
-    repository.tokens(owner).filter(_.revoked).sortBy(row => (row.createdAt, row.id)).dropRight(Accounts.maximumRetainedRevoked)
+    repository.tokens(owner).filter(row => row.revoked && !row.managed).sortBy(row => (row.createdAt, row.id)).dropRight(Accounts.maximumRetainedRevoked)
       .foreach(old => repository.deleteToken(old.id))
   private def sessionAuthority(users: Vector[AccountUser], session: AccountCredential): AccountUser = {
     check(session.browser, "forbidden")
@@ -84,7 +117,10 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock) 
     * fingerprint row; imperative owners have none and are never touched. When every declared user's
     * fingerprint is current and every other fingerprint is disabled, it returns without locks or writes.
     * Otherwise it takes the directory lock before reading its scope: fingerprint rows are written only
-    * under that lock, so the scope cannot grow before its owner locks are acquired.
+    * under that lock, so the scope cannot grow before its owner locks are acquired. It then removes the sessions of
+    * its scope that are not live, one past its end among them, and, under `OwnerTokens.Revoked`, revokes the issued
+    * tokens of every owner of its scope that is not eligible; under `Gated` it reads and changes no token for an
+    * owner's state. A token that configuration manages is not revoked.
     */
   def reconcile(users: Vector[AccountUser]): Unit = {
     val all = directory(users)
@@ -103,7 +139,8 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock) 
         users.foreach(user => repository.putUser(stored(user)))
         val inScope = scope.toSet
         repository.sessions.filter(row => inScope(row.owner) && !sessionLive(row, all)).foreach(row => repository.deleteSession(row.digest))
-        repository.allTokens.filter(row => inScope(row.owner) && !row.revoked && !all.get(row.owner).exists(eligible)).foreach(row => repository.revokeToken(row.id))
+        if (rules.ownerTokens == OwnerTokens.Revoked)
+          repository.allTokens.filter(row => inScope(row.owner) && !row.revoked && !row.managed && !all.get(row.owner).exists(eligible)).foreach(row => repository.revokeToken(row.id))
         scope.foreach(pruneRevoked)
       }
     }
@@ -164,7 +201,8 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock) 
     val secret = Secrets.generate()
     val digest = Secrets.digest(secret)
     val id = "session-" + UUID.randomUUID().toString
-    repository.insertSession(StoredSession(id, user.id, digest, Secrets.digest(user.passwordHash.get)))
+    // A session made by a sign-in has no end: no operation gives a session one.
+    repository.insertSession(StoredSession(id, user.id, digest, Secrets.digest(user.passwordHash.get), None))
     val replaced = previous.flatMap(secret => browser(users, secret))
     check(replaced.forall(prior => priorOwner.exists(_.id == prior.userId)), "unavailable")
     replaced.foreach(prior => repository.deleteSession(prior.digest))
@@ -176,10 +214,12 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock) 
     repository.ownerSessions(owner).filterNot(row => keep.exists(kept => kept.userId == owner && kept.digest == row.digest))
       .foreach(row => repository.deleteSession(row.digest))
   }
-  /** Marks every issued token of the owner revoked, under that owner's lock. */
-  def revokeTokens(owner: String): Unit = {
+  /** Marks every issued token of the owner revoked, under that owner's lock: what the imperative core asks when an
+    * administrator disables an account. Under `OwnerTokens.Gated` it does nothing, and takes no lock: the owner's
+    * state gates its tokens. A token that configuration manages is not revoked. */
+  def revokeTokens(owner: String): Unit = if (rules.ownerTokens == OwnerTokens.Revoked) {
     repository.lockOwner(owner)
-    repository.tokens(owner).filterNot(_.revoked).foreach(row => repository.revokeToken(row.id))
+    repository.tokens(owner).filterNot(row => row.revoked || row.managed).foreach(row => repository.revokeToken(row.id))
     pruneRevoked(owner)
   }
   def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential] = {
@@ -187,16 +227,18 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock) 
     if (!Secrets.canonical(secret)) None
     else repository.session(Secrets.digest(secret)).filter(sessionLive(_, all)).map(row => credential(all(row.owner), row.id, row.digest, true))
   }
+  /** The token a presented value is the secret of, issued or managed by configuration, while it is not revoked and
+    * its owner's state lets it authenticate. A value outside `AccountRules.bearerForm` is not looked up. */
   def bearer(users: Vector[AccountUser], secret: String): Option[AccountCredential] = {
     val all = directory(users)
-    if (!Secrets.canonical(secret)) None
-    else repository.tokenByDigest(Secrets.digest(secret)).filter(row => !row.revoked && all.get(row.owner).exists(user => eligible(user) && current(user)))
+    if (!rules.bearerForm.admits(secret)) None
+    else repository.tokenByDigest(Secrets.digest(secret)).filter(row => !row.revoked && tokenOwner(row.owner, all))
       .map(row => credential(all(row.owner), row.id, row.digest, false))
   }
   def live(users: Vector[AccountUser], owner: String, id: String, digest: String): Boolean = {
     val all = directory(users)
     repository.session(digest).exists(row => row.owner == owner && row.id == id && sessionLive(row, all)) ||
-      repository.tokenByDigest(digest).exists(row => row.owner == owner && row.id == id && !row.revoked && all.get(row.owner).exists(user => eligible(user) && current(user)))
+      repository.tokenByDigest(digest).exists(row => row.owner == owner && row.id == id && !row.revoked && tokenOwner(row.owner, all))
   }
   def logout(users: Vector[AccountUser], secret: String): Unit = {
     val current = browser(users, secret).getOrElse(throw AccountFailure("unauthorized"))
@@ -204,24 +246,36 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock) 
     repository.deleteSession(current.digest)
   }
   def tokens(owner: String): Vector[AccountToken] = repository.tokens(owner).map(listed)
-  def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = {
+  /** A token with the scopes of a service with one authority (`AccountScopes.Api`). */
+  def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = issue(users, session, name, AccountScopes.Api)
+  /** A token with the list of scopes it is given, kept in its order. A name that is not 1 to 128 characters without a control character, a list that is
+    * not well formed and a list the service's rule refuses are `invalid` before any lock and any write. The limit
+    * counts every token of the owner that is not revoked, issued or managed by configuration. */
+  def issue(users: Vector[AccountUser], session: AccountCredential, name: String, scopes: Vector[String]): AccountIssued = {
     check(name.nonEmpty && name.length <= 128 && !name.exists(_.isControl), "invalid")
+    check(AccountScopes.wellFormed(scopes) && rules.scopes(scopes), "invalid")
     val user = sessionAuthority(users, session)
     check(repository.tokens(user.id).count(!_.revoked) < Accounts.maximumActiveTokens, "invalid")
     val secret = Secrets.generate()
-    val row = StoredToken("issued-" + UUID.randomUUID().toString, user.id, Secrets.digest(secret), name,
-      clock.instant().truncatedTo(ChronoUnit.MICROS), false)
+    val row = StoredToken(rules.tokenIds.make(), user.id, Secrets.digest(secret), name, clock.instant().truncatedTo(ChronoUnit.MICROS), false, scopes, false)
     repository.insertToken(row)
     AccountIssued(listed(row), secret)
   }
+  /** Revokes an issued token of the session's user: another owner's is `not-found`, one that configuration manages is
+    * `forbidden` and stays as it is. */
   def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = {
     val user = sessionAuthority(users, session)
     val row = repository.token(id).filter(_.owner == user.id).getOrElse(throw AccountFailure("not-found"))
+    check(!row.managed, "forbidden")
     repository.revokeToken(row.id)
     pruneRevoked(user.id)
   }
 }
 private[auth] object Accounts {
+  /** Tokens of one owner that are not revoked, issued and managed by configuration together. */
   val maximumActiveTokens = 100
+  /** Revoked issued tokens of one owner that are kept: the newest, by creation time and then id. */
   val maximumRetainedRevoked = 100
+  /** How the account protocol names the source of a token a request issued. */
+  val IssuedSource = "issued"
 }

@@ -10,12 +10,14 @@ import { promisify } from 'node:util';
 
 // Behavioral / Active / Blackbox / Good Communication; specified source-view
 // behavior, with a controlled clipboard boundary for success/denial coverage.
-for (const scenario of ['markdown', 'render-failure', 'image']) {
+for (const scenario of ['markdown', 'render-failure', 'image', 'no-shell']) {
   test(`raw Markdown controls: ${scenario}`, async () => {
     assert.ok(process.env.CHROMIUM_BIN, 'set CHROMIUM_BIN');
     const text = scenario === 'render-failure' ? '```mermaid\na-->b\n```\n'.repeat(33) : '# Héllo\r\n\r\n> quote\r\n- item\r\n\tindent\r\n```html\r\n<script>window.uploadExecuted=true</script>\r\n```\r\n<img src="https://example.invalid/unwanted">\r\n';
+    const noShell = scenario === 'no-shell';
     const template = await readFile(new URL('../dist/index.html', import.meta.url), 'utf8');
-    const html = template.replaceAll('__MANURE_ASSET_BASE__', '/assets').replaceAll('__MANURE_SHELL_BASE__', SHELL_BASE).replaceAll('__MANURE_PATH__', 'readme.md').replaceAll('__MANURE_RAW_URL__', '/__manure/raw/readme.md').replaceAll('__MANURE_DOWNLOAD_URL__', '/download').replaceAll('__MANURE_CREATED_AT__', '2026-01-02T03:04:05Z').replaceAll('__MANURE_KIND__', scenario === 'image' ? 'image' : 'markdown').replace('</body>', '<script type="module" src="/probe.js"></script></body>');
+    const page = noShell ? template.replace(/<!--manure-shell-->[\s\S]*?<!--\/manure-shell-->/, '') : template;
+    const html = page.replaceAll('__MANURE_ASSET_BASE__', '/assets').replaceAll('__MANURE_SHELL_BASE__', SHELL_BASE).replaceAll('__MANURE_PATH__', 'readme.md').replaceAll('__MANURE_RAW_URL__', '/__manure/raw/readme.md').replaceAll('__MANURE_DOWNLOAD_URL__', '/download').replaceAll('__MANURE_CREATED_AT__', '2026-01-02T03:04:05Z').replaceAll('__MANURE_KIND__', scenario === 'image' ? 'image' : 'markdown').replace('</body>', '<script type="module" src="/probe.js"></script></body>');
     const probe = `const check = (value, message) => { if (!value) throw new Error(message); };
       ${UNTIL}
       (async () => {
@@ -26,6 +28,15 @@ for (const scenario of ['markdown', 'render-failure', 'image']) {
           if (${JSON.stringify(scenario)} === 'image') {
             check(copy.hidden, 'copy must be hidden for images');
             check(modes.hidden, 'no Markdown view switch for images');
+          } else if (${noShell}) {
+            check(copy.innerText === 'Copy raw', 'without hydrated icons, Copy raw keeps visible text');
+            check(document.querySelector('#download').innerText === 'Download original', 'without hydrated icons, Download original keeps visible text');
+            const preview = document.querySelector('#markdown-preview');
+            const geometry = () => preview.getBoundingClientRect();
+            check(geometry().width === 768 && geometry().x === (innerWidth - 768) / 2, 'Fixed reading column is centered without the content shell: ' + geometry().width);
+            document.querySelector('button[aria-label="Document width"]').click();
+            document.querySelector('[role=menuitemradio][data-width="50"]').click();
+            check(geometry().width === document.body.clientWidth / 2 && geometry().x === (innerWidth - geometry().width) / 2, '50% is centered without the content shell');
           } else {
             const [rendered, raw] = [...modes.querySelectorAll('button')];
             check(!modes.hidden && rendered.textContent === 'Rendered' && raw.textContent === 'Raw', 'Rendered | Raw switch');
@@ -79,7 +90,7 @@ for (const scenario of ['markdown', 'render-failure', 'image']) {
     try {
       const { stdout } = await promisify(execFile)(process.env.CHROMIUM_BIN, [
         '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', `--user-data-dir=${profile}`,
-        '--dump-dom', '--virtual-time-budget=10000', `http://127.0.0.1:${server.address().port}/`,
+        ...(noShell ? ['--window-size=1200,800'] : []), '--dump-dom', '--virtual-time-budget=10000', `http://127.0.0.1:${server.address().port}/`,
       ], { timeout:30000, maxBuffer:4 * 1024 * 1024 });
       assert.match(stdout, /data-result="passed"/, stdout.match(/data-result="[^"]*"/)?.[0] || 'probe did not finish');
       assert.equal(fetches, 1, 'tabs and copy must reuse fetched text');

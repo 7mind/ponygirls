@@ -6,32 +6,37 @@ import java.sql.Connection
   * `IdentityHistory`. `ownerKey` maps a public user id to its owner key in those tables (Haystack: the identity;
   * Manure: its digest mapping). `directory` reads the merged directory (`ImperativeAccountSql.directory`) on the
   * same connection; it is read again on every call, because an operation changes it within its transaction.
-  * Owner locks keep their existing keys, so imperative and declarative operations of one owner serialise.
+  * Owner locks keep their existing keys, so imperative and declarative operations of one owner serialise. `rules` are
+  * the service's choices about its tokens ([[AccountRules]]), the same as its other account operations on the
+  * connection run under; without them the standard ones.
   */
-final class SharedAccountSessions(c: Connection, ownerKey: String => String, directory: () => Vector[AccountUser])
+final class SharedAccountSessions(c: Connection, ownerKey: String => String, directory: () => Vector[AccountUser], rules: AccountRules)
   extends AccountSessions with IdentityHistory {
+  def this(c: Connection, ownerKey: String => String, directory: () => Vector[AccountUser]) = this(c, ownerKey, directory, AccountRules.standard)
   import ImperativeStatements.{query, text}
+  private val sql = AccountSql.under(rules)
 
   private def keyed(users: Vector[AccountUser]): Vector[AccountUser] = users.map(user => user.copy(id = ownerKey(user.id)))
   private def keyed(credential: AccountCredential): AccountCredential = credential.copy(userId = ownerKey(credential.userId))
 
   def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit =
-    AccountSql.lockOwners(c, declarative.map(ownerKey), imperative.map(ownerKey))
+    sql.lockOwners(c, declarative.map(ownerKey), imperative.map(ownerKey))
   /** Resolved through the directory: the owner of a session outside it cannot be validated by `establish` either. */
   def sessionOwner(secret: String): Option[String] =
     if (!Secrets.canonical(secret)) None
     else query(c, "SELECT owner FROM ponygirls_account_sessions WHERE digest=?", text(Secrets.digest(secret)))(_.getString(1)).headOption
       .flatMap(owner => directory().find(user => ownerKey(user.id) == owner).map(_.id))
   def live(session: AccountCredential): Boolean =
-    AccountSql.live(c, keyed(directory()), ownerKey(session.userId), session.tokenId, session.digest)
+    sql.live(c, keyed(directory()), ownerKey(session.userId), session.tokenId, session.digest)
   def establish(user: AccountUser, replaced: Option[String]): AccountSession = establishing(user, replaced).session
   /** `establish` with the session it replaced. */
   def establishing(user: AccountUser, replaced: Option[String]): AccountLogin = {
-    val login = AccountSql.establish(c, keyed(directory().filterNot(_.id == user.id) :+ user), ownerKey(user.id), replaced)
+    val login = sql.establish(c, keyed(directory().filterNot(_.id == user.id) :+ user), ownerKey(user.id), replaced)
     AccountLogin(login.session.copy(credential = login.session.credential.copy(userId = user.id)), login.replaced)
   }
-  def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = AccountSql.revokeSessions(c, ownerKey(userId), keep.map(keyed))
-  def revokeTokens(userId: String): Unit = AccountSql.revokeTokens(c, ownerKey(userId))
+  def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = sql.revokeSessions(c, ownerKey(userId), keep.map(keyed))
+  /** Under `OwnerTokens.Gated` nothing: the owner's state gates its tokens. */
+  def revokeTokens(userId: String): Unit = sql.revokeTokens(c, ownerKey(userId))
   def activated(user: AccountUser): Unit = ()
   def updated(user: AccountUser): Unit = ()
   /** A fingerprint row, live or tombstoned, under the name's owner key or, ASCII case-insensitively, under the name itself. */
