@@ -8,7 +8,9 @@ import ponygirls.retrieval.{RetrievalHit, RetrievalPage, RetrievalQuery, SourceP
 import scala.collection.immutable.SortedMap
 
 /** The hand-written in-memory store: one transaction at a time over an immutable state that a failing transaction
-  * leaves untouched. It refuses the writes the PostgreSQL schema refuses. Tests and local experiments only: nothing
+  * leaves untouched. It refuses the writes the PostgreSQL schema refuses: what a row breaks by itself through the
+  * checks it shares with every store without a schema ([[RowChecks]]), what takes other rows to decide (uniqueness, a
+  * room or a participant that exists, the head) by itself. Tests and local experiments only: nothing
   * survives the process. `indexed`: whether an account's messages are found now, the in-memory form of the shared
   * library's account-controlled policy (a source is found while it has owners and each of them is indexed), read by
   * every query. `accounts`: the caller's standing, asked by a unit that judges a caller ([[ChatReads.standing]]).
@@ -61,25 +63,9 @@ object MemoryChatStore {
     index: Map[String, SourceProjection]
   )
 
+  /** A write that breaks an invariant: of a row by itself ([[RowChecks]], which names it), or one that takes the
+    * other rows to decide, which this store keeps itself. */
   private def refuse(invariant: String): Nothing = throw new IllegalStateException("memory store invariant: " + invariant)
-
-  /** The checks of the schema on a participant's columns. */
-  private def shaped(p: Participant): Boolean = (p.kind match {
-    case ParticipantKind.Agent =>
-      p.agent.nonEmpty && p.sessionKey == p.agent.map(_.sessionKey) && p.displayName.isEmpty && p.nick != Syntax.PersonNick
-    case ParticipantKind.Human =>
-      p.agent.isEmpty && p.sessionKey.isEmpty && p.nick == Syntax.PersonNick && p.accept == Accept.Room && p.activity == Activity.Unknown
-  }) && (p.kind == ParticipantKind.Human || p.reportedAt.isEmpty)
-  /** The checks of the schema on a message's columns. */
-  private def shaped(m: Message): Boolean = {
-    val agentMatchesSender = m.agent.isDefined == m.sender.exists(_.kind == ParticipantKind.Agent)
-    val byKind = m.kind match {
-      case MessageKind.Chat => m.event.isEmpty && m.sender.nonEmpty
-      case MessageKind.System => m.event.nonEmpty && m.to.isEmpty && m.replyTo.isEmpty &&
-        (m.event.contains(SystemEvent.Topic) == m.sender.nonEmpty) && (m.event.contains(SystemEvent.Topic) || m.body.isEmpty)
-    }
-    agentMatchesSender && byKind
-  }
 
   /** The reads over one state: a view with nothing that writes. */
   private class Reads(protected var state: State, indexed: String => Boolean, val standing: CallerStanding) extends ChatReads {
@@ -150,15 +136,14 @@ object MemoryChatStore {
       val others = state.participants.values.filter(p => p.room == participant.room && p.id != participant.id)
       if (participant.active && others.exists(p => p.active && p.handle == participant.handle)) refuse("active handle taken")
       if (participant.kind == ParticipantKind.Human && others.exists(p => p.kind == ParticipantKind.Human && p.owner == participant.owner)) refuse("second person")
-      if (!shaped(participant)) refuse("participant columns do not match its kind")
-      if (participant.state == ParticipantState.Left && participant.leftAt.isEmpty) refuse("left without a time")
+      RowChecks.participant(participant).foreach(refuse)
       state = state.copy(participants = state.participants.updated(participant.id, participant))
     }
     def lockRoom(id: String): Option[Room] = room(id)
     // Transactions run one at a time: nothing else holds a row.
     def lockParticipants(ids: Vector[Long]): Unit = ()
     def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = room(id).getOrElse {
-      if (!id.matches(Syntax.RoomId) || retentionDays < 1) refuse("room shape")
+      RowChecks.room(id, retentionDays).foreach(refuse)
       val created = Room(id, "", retentionDays, 0, createdBy, createdAt, None)
       state = state.copy(rooms = state.rooms.updated(id, created))
       created
@@ -218,14 +203,14 @@ object MemoryChatStore {
       (message.sender.map(_.participantId).toVector ++ message.to.map(_.participantId)).foreach { id =>
         if (existingParticipant(id).room != room.id) refuse("participant of another room")
       }
-      if (!shaped(message)) refuse("message columns do not match its kind")
-      if (message.to.map(_.participantId).distinct.size != message.to.size) refuse("recipient named twice")
+      RowChecks.message(message, requestId).foreach(refuse)
       if (requestId.exists(id => message.sender.exists(sender => postByRequest(sender.participantId, id).nonEmpty))) refuse("request id taken")
       state = state.copy(
         rooms = state.rooms.updated(room.id, room.copy(lastSeq = message.seq)),
         messages = state.messages.updated(room.id, stored(room.id).updated(message.seq, Stored(message, requestId, outlooks))))
     }
     def indexSource(source: SourceProjection): Unit = state = state.copy(index = state.index.updated(source.id, source))
+    def indexSources(sources: Vector[SourceProjection]): Unit = sources.foreach(indexSource)
     def purgeSource(id: String): Unit = state = state.copy(index = state.index - id)
     def absent(room: String, seenBefore: Instant, at: Instant): Int = {
       val gone = participants(room).filter(p => p.active && p.lastSeenAt.fold(p.activeSince)(seen => if (seen.isAfter(p.activeSince)) seen else p.activeSince).isBefore(seenBefore))

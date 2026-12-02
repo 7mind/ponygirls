@@ -222,6 +222,38 @@ abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
     } yield ()
   }
 
+  check("beside posts, a pull whose cursor is beyond the head acknowledges the head it answers and nothing that is stored meanwhile: right after each such pull a unit of work reads exactly that head as acknowledged") { store =>
+    val Posts = 40
+    /** Pulls with a cursor beyond every head, telling `heads` the head of each answer, until the posts have ended and
+      * the head is the last of them: the head of each answer with what a unit of work read as acknowledged after it. */
+    def follow(of: Participant, met: Vector[(Int, Int)], done: Ref[IO, Boolean], heads: Queue[IO, Int]): IO[Vector[(Int, Int)]] = for {
+      answer <- pull(store, of, after = Int.MaxValue).map(_.getOrElse(fail("the participant is not active")))
+      acked <- recorded(store, of.id).map(_._1)
+      _ = assertEquals((answer.messages, answer.omitted), (Vector.empty, 0))
+      _ <- heads.offer(answer.head)
+      ended <- done.get
+      all <- if (ended && answer.head == Posts) IO.pure(met :+ (answer.head -> acked)) else follow(of, met :+ (answer.head -> acked), done, heads)
+    } yield all
+    /** The follower has answered a head of at least `seq`. */
+    def reached(seq: Int, heads: Queue[IO, Int]): IO[Unit] = heads.take.flatMap(head => if (head >= seq) IO.unit else reached(seq, heads))
+    for {
+      alice <- agent(store, "alice", "pi:a1", "api")
+      bob <- agent(store, "bob", "pi:b1", "reviewer")
+      done <- Ref.of[IO, Boolean](false)
+      heads <- Queue.unbounded[IO, Int]
+      following <- follow(bob, Vector.empty, done, heads).start
+      // The follower pulls without a pause; a message is posted once it has answered the one before, so that posts
+      // fall beside its pulls all along the room, whatever the scheduling.
+      _ <- (1 to Posts).toList.traverse_(n => post(store, alice, s"message $n") *> IO.whenA(n < Posts)(IO.race(reached(n, heads), following.joinWithNever).void))
+      _ <- done.set(true)
+      met <- following.joinWithNever
+      // Only this session's pulls acknowledge for it, one after another, and a head only grows: what a pull leaves
+      // acknowledged is the head of its own answer, whatever was stored while it ran.
+      _ = met.foreach((head, acked) => assertEquals(acked, head, s"a pull answered the head $head and left $acked acknowledged: $met"))
+      _ = assertEquals(met.lastOption, Some(Posts -> Posts))
+    } yield ()
+  }
+
   failing("a pull that the store refused for another writer, as too long or as too large leaves nothing of itself: no acknowledgement, no sight, no activity; the failure is the store's, and the pull made again takes effect") { (store, failing) =>
     val later = Start.plusSeconds(60)
     for {
@@ -264,3 +296,6 @@ abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
 final class MemoryChatPullSuite extends ChatPullContract(MemoryAdapter)
 final class PostgresChatPullSuite extends ChatPullContract(PostgresAdapter)
 final class BatchingChatPullSuite extends ChatPullContract(BatchingAdapter)
+/** The same contract on the test store in its second mode, in which a pull's answer stands beside a message that is
+  * stored between it and its acknowledgement ([[BatchingPullStore.marking]]). */
+final class BatchingByMarkChatPullSuite extends ChatPullContract(BatchingByMarkAdapter)
