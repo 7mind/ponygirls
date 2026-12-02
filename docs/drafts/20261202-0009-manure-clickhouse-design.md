@@ -418,9 +418,9 @@ leaves nothing behind, so after any failure it may be run again.
 
 | Store | `read` | `reconciled` in a read |
 |---|---|---|
-| PostgreSQL | the transaction it was: the root lease, the advisory lock, then the same statements, over an object that has no call that writes | the one `SELECT` that `reconcile` begins with, compared in the process: a new function of the account library beside `reconcile` (`unchanged` is already its first step) |
+| PostgreSQL | the transaction it was: the root lease's monitor, the advisory lock, then the same statements, over an object that has no call that writes | the one `SELECT` that `reconcile` begins with, compared in the process: a new function of the account library beside `reconcile` (`unchanged` is already its first step) |
 | Memory | under the store's lock, over the data as they are `[R manure/backend/src/test/scala/manure/MemoryMetadata.scala:63-71]` | the same comparison |
-| ClickHouse | `ClickHouseEngine.read`: one state for the unit, no wait for the queue `[R shared/clickhouse-runtime/README.md:47-48]` | one range read of `account.user` |
+| ClickHouse | `ClickHouseEngine.read`: one state for the unit, no wait for the queue `[R shared/clickhouse-runtime/README.md:47-48]`; whether it waits for other units' bodies is the lease's kind, below | one range read of `account.user` |
 
 **Moved to `read`**: `Accounts.bearer`, `browser`, `session`, `read`; `Artifacts.info`, `downloadable`, `status`,
 `externalPassword`, `externalInfo`, `contentInfo`, `openContent`, `snapshot`, `catalogue`, the first lookup of `finish`,
@@ -470,11 +470,14 @@ Every upload is answered, whatever its age: its last activity is in the head, wh
 Uploads are at most `max_sessions_global`, 1 000 by default, while the limit holds `[R Artifacts.scala:51]`: at the
 most 18 to 22 s of units a pass.
 
-**The process exclusion.** Moving a read to `read` gains nothing while `Artifacts.serialized` admits one operation
-at a time. It cannot simply be dropped for reads: `openContent` opens the file inside its unit, and a deletion
+**The process's two exclusions.** A process has two, and a read passes both (1.3): the gate
+(`Artifacts.serialized`), which admits one artifact operation at a time, and the root lease's monitor, which admits
+one unit body at a time, of any port, with the gate or without. Moving a read to `read` gains nothing while either
+stays as it is. Each gets two kinds, and the kind is the wiring's choice with the store (rule R6).
+
+*The gate.* It cannot simply be dropped for reads: `openContent` opens the file inside its unit, and a deletion
 removes the trees after its unit, so a reader that took its state before the deletion committed could find no file
-and answer `503` where it answers `404` today. So the gate gets two sides, `reading` and `mutating`, and its kind
-is the wiring's choice with the store (rule R6):
+and answer `503` where it answers `404` today. So the gate gets two sides, `reading` and `mutating`:
 
 - *single* (PostgreSQL, memory): both sides take the one permit. Exactly today's behaviour: a gated reader waits at
   the gate, where it holds no connection, and not at the advisory lock.
@@ -483,7 +486,60 @@ is the wiring's choice with the store (rule R6):
   trees are gone. A reader therefore reads a state from before the deletion began, and opens its file before the
   trees go, or reads one from after the deletion's commit was acknowledged, where the artifact is absent.
 
-The contract suites run the kind their store's wiring picks, and the memory legs once more with the other (2.8).
+*The root lease.* On PostgreSQL the monitor costs nothing that can be seen: a body holds it for 0.4 to 0.8 ms of
+statements, and the units of `Metadata` are one at a time in the database in any case `[O 05]`. On the engine it
+would cost the read path. The engine makes a unit's opening read before `work` and a writing unit's block and
+read-back after it `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/Units.scala:413-420, 443-458]`, so with `work` inside `root.run` every other statement of every
+unit is made inside the one monitor, at 7 to 9 ms a statement. Both arrangements were run, with the engine's
+statements and one lock of the process in the monitor's place `[O 04]`:
+
+| | The monitor around `work` | The lease not held across a unit's statements |
+|---|---|---|
+| Units of a file request (4 statements; one alone takes 33 ms), made by 8 threads at once | 32 a second, 246 ms each at the median | 233 a second, 33 ms each |
+| the same by 1, 2 and 4 threads | 29, 37 and 35 a second | 30, 58 and 121 a second |
+| A chunk's unit (8 statements), one writer, alone | 14.5 a second, 66 ms | the same |
+| the same beside 8 threads that read | 3.2 a second, 305 ms; the readers 27 a second | 12.3 a second, 80 ms; the readers 216 a second |
+| A read of 400 point reads (a query of 200 hits), beside the writer and 4 threads that read | it takes 3.5 s; meanwhile the writer ends 1 unit and the readers 4, and a unit that meets it takes 3.5 s | it takes 3.4 s; meanwhile the writer ends 44 units and the readers 385, the longest 124 and 67 ms |
+
+So the lease gets two kinds as well:
+
+- *exclusive* (PostgreSQL, memory): `run` as it is, one body at a time. PostgreSQL's wiring and the memory store
+  take the lease they take today, and nothing they do changes.
+- *shared* (ClickHouse): `run` validates the root as it does today (`checked()`), then runs its body holding the
+  lease shared: any number of bodies at once, and `close` alone, after every body in progress and before none. The
+  body is outside the directory's monitor; each directory operation takes that monitor and validates for itself, as
+  each does now `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:204-221]`. The storage validates once more when `work` has returned, before the block is
+  sent (N1).
+
+The change is one file of `manure/server`, `manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala` (`RootLease` and `ConfinedDirectory.lease`), in a slice of its own
+(S2-ML, section 9); `RootDirectories` makes the kind the wiring names `[R RootDirectories.scala:24]`. No caller
+changes: the storage, `Artifacts.blocking` and `Search` go on calling `root.run`.
+
+What the monitor is for, and what keeps each of those where the lease is shared:
+
+| Invariant of the root | Today | With the shared kind |
+|---|---|---|
+| No metadata effect on a root that was replaced under its path (`checked()`, `RootReplaced`: "validate immediately before metadata effects" `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:29-31]`) | checked when a body is entered, before its first statement; the `COMMIT` follows the monitor's release without another check | checked when a body is entered and again before the block is sent. On either store it is a check at an instant: the monitor never kept a root from being replaced after it |
+| The claim on the root is not released under work in progress | `RootLease.close` waits for the body in progress and refuses the next; the directory refuses to close while a lease or a file handle is open `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:42-46, 380-384]` | `close` holds the lease alone: it waits for every body in progress, and none is entered after it; the directory's refusals as they are |
+| A file handle outlives its unit (a download is read outside any unit and outside the gate) | the handle count, changed under the directory's monitor `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:228]` | unchanged |
+| The file work of two bodies does not interleave | the monitor; and, before it, the gate: every call of `payloads` is made by `Artifacts`, inside the gate, but `initialize` at a start, before anything else runs `[R Artifacts.scala:34, 52, 157-158, 166-173, 206-208, 252, 345]` | the gate alone. A mutating operation holds its side alone through its units and the file work between them; a reader's only file work is one open for reading, which is one directory operation under the directory's monitor; a unit without the gate (a credential check, `snapshot`, `catalogue`, an account operation, a query, the worker) touches no file of the root. What can overlap is opens for reading, the reading of open files and the closing of handles |
+
+Two things follow for the first slices. The rule that every call of `payloads` is made inside the gate becomes
+what file work rests on where the lease is shared, so it is pinned by a case (2.8). And whatever the storage keeps
+for the process (the manifests, what the start accepted for the fence) is used by several units at once.
+
+**PostgreSQL keeps the monitor.** Without it its units of `Metadata` would still run one at a time, meeting at the
+advisory lock instead, as eight clients do at 8.9 ms each `[O 05 C]`; and its units of `SearchStore`, which take no
+advisory lock, would begin to run beside them. That changes what PostgreSQL does in production, for no gain measured
+here, and is not proposed.
+
+Whether ClickHouse gets the shared kind is the owner's decision, since it changes the mechanism of root safety
+(Q-M3). The rest of this document is written for the shared kind and says, where a figure depends on it, what the
+monitor would make of it. If the monitor stays, the left column above is the service: units read one at a time and
+behind every `root.run` in progress, the gate's *shared* kind brings nothing and is not built, and what a `read`
+promises ("where the store can, it waits for no unit that writes") is kept by the store and undone by the process.
+
+The contract suites run the kinds their store's wiring picks, and the memory legs once more with the others (2.8).
 
 ### 2.3 The sentences
 
@@ -493,7 +549,7 @@ sentence.
 | Row | Where | Before | Proposed | Read in the two stores | Engine |
 |---|---|---|---|---|---|
 | P1 | the four ports | 2.1 | 2.1 | PG: `JdbcTransactionEngine.run` rolls a throwing callback back; a failing `commit()` is `database-unavailable` and may have committed `[R docs/drafts/20261130-2100-ports-for-second-store.md:109]`. Memory: the data are replaced only when `work` returned `[R manure/backend/src/test/scala/manure/MemoryMetadata.scala:67-68]` | yes |
-| P13, P2 | `Metadata` | "Lock order: root lease -> process exclusion -> quota advisory -> artifact rows -> receipts/grants. Every mutator takes the same quota lock first, so a quota SUM or session count cannot race with admission/deletion/publication" `[R Metadata.scala:10-12]` | Units of work of this port that may write take effect one after another: each reads, from its first call on, what the ones before it left, so a quota sum and a session count are of the state the unit writes to; or one fails `conflict-with-writer` and nothing of it exists. `work` runs once, under the validated root lease. The order of locks is said of a store that excludes by locks | PG: the advisory lock is the first statement of every unit, so every later statement (read committed) sees the earlier unit's commit `[R Metadata.scala:61]`. Memory: one unit at a time | yes, and coarser: every two units that write, of any port; between processes the slot |
+| P13, P2 | `Metadata` | "Lock order: root lease -> process exclusion -> quota advisory -> artifact rows -> receipts/grants. Every mutator takes the same quota lock first, so a quota SUM or session count cannot race with admission/deletion/publication" `[R Metadata.scala:10-12]` | Units of work of this port that may write take effect one after another: each reads, from its first call on, what the ones before it left, so a quota sum and a session count are of the state the unit writes to; or one fails `conflict-with-writer` and nothing of it exists. `work` runs once, under the validated root lease, which a store's wiring holds as an exclusion of the process or shares among units (2.2). The order of locks is said of a store that excludes by locks | PG: the advisory lock is the first statement of every unit, so every later statement (read committed) sees the earlier unit's commit `[R Metadata.scala:61]`. Memory: one unit at a time | yes, and coarser: every two units that write, of any port; between processes the slot |
 | P2 | `MetadataTxn.artifact`, `oneTime`, `content` | no sentence; PG reads them `FOR UPDATE` `[R Metadata.scala:171, 214, 218]` | none needed: the sentence above covers what the row locks add (a one-time grant is redeemed once) | PG: under the advisory lock a row lock can only make a unit of `SearchStore` wait, and the one that touches these rows is start-up's `reproject`, before the service serves `[R PostgresSearch.scala:54-60]` | yes |
 | P2 | `RootBindingUnit.adopt` | "Of two units of work that adopt at once at most one stores its binding, and each then sees the stored one through `stored`" `[R RootBindingStore.scala:53-55]` | "… at most one stores its binding; the other sees the stored one through `stored`, or fails `conflict-with-writer` and, started again, sees it" | PG: the second `INSERT … ON CONFLICT DO NOTHING` waits at the key, then reads the row `[R PostgresRootBinding.scala:13-15]`. Memory: one unit at a time | yes: the queue, or the slot |
 | P2 | `RootMigrationStore.exclusive` | 2.7 | 2.7 | | 2.7 |
@@ -628,6 +684,14 @@ default 2 GiB an artifact, a hash and a repair are 29 s each at 70 MiB/s: on slo
 60 s, where PostgreSQL, which counts each pause for itself, passes them. The cleaner's removals stay done when its
 unit fails, so a cleaner that passes the bound finishes over several passes. `[I]`
 
+**Waits.** The engine counts a unit's 60 s from its opening read, so whatever `work` waits for is inside them, and
+for a unit that may write inside the time it holds the writer queue. With the lease shared `work` waits for nothing
+of the process: the gate is taken before the unit and the queue before the opening read. With the monitor around
+`work` (Q-M3 b) every unit would wait there, after its opening read, for each body in progress: a chunk's unit took
+305 ms beside eight units that read where it takes 66 alone, and a unit that met a read of 3.5 s took 3.5 s
+`[O 04 B]` `[O 04 C]`. A Java monitor admits its waiters in no order, so under a steady stream of readers such a
+unit's wait has no bound but the unit's own.
+
 **Start-up's pages.** `reconcile` reads the store in pages of 1 000 whole artifacts, a constant
 `[R Domain.scala:83]` `[R Artifacts.scala:226]`, and a page must be as long as asked while more follow, since its
 length is how the caller knows. On the engine a page is one unit that reads its manifests at 16 ms a MiB
@@ -698,9 +762,14 @@ read again `[R RootMigrationPlan.scala:36, 58-60]`.
   more snapshots than a part, interrupted after its first part, leaves it served by its id, not found by a query,
   and found again after a start;
   `sweepGrants` asked again while it answers `true`. On PostgreSQL the trace shows that no such later unit runs.
-- **The gate**: the contract suites on memory once more with the *shared* kind, so that the kind ClickHouse will
-  run is exercised before the store exists: a deletion beside readers of the same artifact answers `200` or `404`,
-  never a failure.
+- **The gate and the lease**: the contract suites on memory once more with the *shared* kinds of both, so that
+  what ClickHouse will run is exercised before the store exists: a deletion beside readers of the same artifact
+  answers `200` or `404`, never a failure. The memory store runs one unit at a time by a lock of its own
+  `[R manure/backend/src/test/scala/manure/MemoryMetadata.scala:63-64]`, so these legs cannot show two bodies inside
+  the lease at once: that is the server module's scenarios (S2-ML) and a ClickHouse-only case of S2-M2.
+- **File work inside the gate**: on both stores, `ArtifactsContract` over a `Payloads` that fails a call made while
+  the gate's side for it is not held (the mutating side for everything but `open`), `initialize` at a start
+  excepted. It holds the rule the shared lease rests on, whichever store runs.
 
 ## 3. The mapping onto the engine
 
