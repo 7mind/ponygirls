@@ -303,7 +303,9 @@ trait ChatReads {
   * units. A store refuses a write that breaks one of its invariants (an unknown room or participant, a second
   * participant of one owner and session key in a room, a second person of one owner in a room, a second active holder
   * of one handle, a participant whose kind does not match its columns, a sequence other than the room head plus one, a
-  * second message of one sender and request id, a message whose columns do not match its kind) by throwing.
+  * second message of one sender and request id, a message whose columns do not match its kind, a room whose id or
+  * retention is out of shape, a recipient named twice in one message) by throwing. What a row breaks by itself is
+  * stated once for the stores that have no schema to refuse it ([[RowChecks]]).
   *
   * '''Exclusion.''' [[lockRoom]], [[lockOrCreateRoom]] and [[lockParticipants]] order units of work; none of them
   * names how. A store that excludes by a lock holds it until the unit ends, and the later unit waits at its call. A
