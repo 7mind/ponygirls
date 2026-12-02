@@ -1,5 +1,6 @@
 package chronicle
 
+import chronicle.api.*
 import java.nio.file.{Files,Path}
 import java.sql.Connection
 import java.util.UUID
@@ -197,6 +198,44 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
     assertEquals(("[0-9a-fA-F]{64}".r.findFirstIn(listedText).map(_ => "a digest"),rowTexts(listedText)),(None,Nil))
     assertEquals(numbers(listed)("CSC.tokens.not_carriable"),listed.listed.size.toString)
   }}
+
+  // The header's and the operations text's "no row that the server wrote is one", held by the server's own writes: the
+  // remedy for a counted row is its removal, so a change of what the server writes into a token's row must fail here
+  // before the script names working tokens. Every kind the product writes: a sign-in's session; a token issued through
+  // the mutation plane (Auth.mintToken), one of them revoked; one issued with the job-operation right through the
+  // account plane (Auth.issueAccountToken); two configured ones written by a start (StaticTokens.reconcile), one with
+  // the right.
+  test("the rows that the server writes can all be carried: a sign-in's session, an issued token, a revoked one, one issued with the job-operation right through the account plane and two configured ones are counted, none under tokens.not_carriable or a part of it, and mode=list names none") {
+    OwnedDatabase.created("shared_credentials") { base =>
+      def configured(name: String,scopes: List[Scope],jobs: Boolean): StaticTokenConfig = {
+        val file=Files.createTempFile("chronicle-shared-credentials-",".secret")
+        Files.setPosixFilePermissions(file,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")); Files.writeString(file,Wire.secret())
+        StaticTokenConfig(UUID.randomUUID(),"b",name,scopes,file.toString,jobs)
+      }
+      val config=base.copy(staticTokens=List(configured("configured",List(Scope.Ingest),false),configured("configured operator",List(Scope.Read),true)))
+      config.validate()
+      service(config) { db =>
+        db.initialize()
+        val auth=new Auth(db,config)
+        val session=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
+        auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("issued",List(Scope.Read,Scope.Raw))))
+        val revoked=auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("revoked",List(Scope.Ingest)))).asInstanceOf[Result.Token].result
+        auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(revoked.token.id)))
+        auth.issueAccountToken(session,"operator",Vector("Read","OperateJobs"),Vector(ponygirls.auth.AccountJson.actor("a")),true)
+        val ran=checked(config)
+        assertEquals((ran.exit,ran.keys,ran.lines.last),(0,keys(sharedRows=true),"CSC.result|complete"),ran.err)
+        // a: one session; issued (Read, Raw), revoked (Ingest), operator (Read, the right). b: configured (Ingest),
+        // configured operator (Read, the right). Every other count, tokens.not_carriable and its parts among them, is 0.
+        assertEquals(numbers(ran),(counts++shared).map(_ -> "0").toMap++Map("CSC.sessions.total"->"1","CSC.sessions.owners"->"1",
+          "CSC.tokens.total"->"5","CSC.tokens.issued_active"->"2","CSC.tokens.issued_revoked"->"1","CSC.tokens.configured"->"2","CSC.tokens.with_job_operations"->"2",
+          "CSC.tokens.most_active_of_one_owner"->"2","CSC.tokens.most_revoked_of_one_owner"->"1",
+          "CSC.tokens.scope.Ingest"->"2","CSC.tokens.scope.Read"->"3","CSC.tokens.scope.Raw"->"1",
+          "CSC.users.total"->"3","CSC.users.enabled"->"3","CSC.shared.tables_present"->"3"))
+        val listed=checked(config,Some("list"))
+        assertEquals((listed.exit,listed.lines),(0,ran.lines),listed.err)
+      }
+    }
+  }
 
   test("a mode that is neither count nor list is refused, and nothing is counted: CSC.result|refused-unknown-mode, exit 3") { started { (config,_) =>
     List("ids","LIST","").foreach { mode =>
