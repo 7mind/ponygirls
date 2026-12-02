@@ -131,8 +131,29 @@ object TransferSupport {
   def retrieved(storage: HaystackStorage, text: String): IO[Vector[String]] =
     new HaystackRetrieval(policy, profile, storage.index, storage.background, None, 16).search(text, RetrievalMode.Lexical, None, true, 0, 50).map(_.hits.map(_.id).toVector.sorted)
 
+  /** The name the cases' migrations give their target, in the form a retirement holds. */
+  val Successor = "memory://127.0.0.1:1/target_of_the_case"
+  /** A store on the engine as the source of a case's migration. No tool migrates from such a store, and it keeps no
+    * retirement: the migration's write to its source is nothing here, and its export says that it is not retired. */
+  private final class Unretired(inner: HaystackStorage & StoreExport) extends HaystackStorage with StoreExport with StoreRetirement {
+    def migrate(activityProjectId: String): IO[Unit] = inner.migrate(activityProjectId)
+    def items: ItemRepository = inner.items
+    def accounts: ponygirls.auth.AccountStorage = inner.accounts
+    def index: ponygirls.retrieval.RetrievalStore = inner.index
+    def background: ponygirls.retrieval.RetrievalStore = inner.background
+    def initializeProjection: IO[Unit] = inner.initializeProjection
+    def exporting[A](bounds: PieceBounds)(work: ExportView => IO[A]): IO[A] = inner.exporting(bounds)(work)
+    def standing: IO[StoreStanding] = inner.exporting(PieceBounds.production)(view => IO.pure(StoreStanding(view.origin, None)))
+    def retire(retirement: Retirement): IO[Unit] = IO.unit
+    def restore(retirement: Retirement): IO[Unit] = IO.unit
+  }
+  /** `source` as a migration takes it: with its own retirement where the store keeps one (PostgreSQL, memory). */
+  def retirable(source: HaystackStorage & StoreExport): HaystackStorage & StoreExport & StoreRetirement = source match {
+    case own: (HaystackStorage & StoreExport & StoreRetirement) => own
+    case other => new Unretired(other)
+  }
   /** A migration of `source` into `target` in pieces of `bounds`, with what it reported; `after` stops it for a case. */
   def migration(source: HaystackStorage & StoreExport, target: HaystackStorage & StoreImport & StoreExport, bounds: PieceBounds,
-      lines: java.util.concurrent.ConcurrentLinkedQueue[String], after: StoreMigration.Step => IO[Unit] = _ => IO.unit): StoreMigration =
-    new StoreMigration(source, target, Activity, bounds, line => IO { lines.add(line); () }, after, IO.pure(false))
+      lines: java.util.concurrent.ConcurrentLinkedQueue[String], after: StoreMigration.Step => IO[Unit] = _ => IO.unit, successor: String = Successor): StoreMigration =
+    new StoreMigration(retirable(source), target, successor, Activity, bounds, line => IO { lines.add(line); () }, after, IO.pure(false))
 }
