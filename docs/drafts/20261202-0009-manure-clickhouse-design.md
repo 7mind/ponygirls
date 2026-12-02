@@ -179,11 +179,11 @@ root commands and "which failures are the store's own" (`JdbcFailure`) `[R plugi
   `Main` `[R Artifacts.scala:25]` `[R Main.scala:88]`. It spans operations of several transactions (the three of a
   publication, a deletion with its file cleanup). `snapshot`, `catalogue`, the account operations, a query and the
   worker do not take it `[R Artifacts.scala:75-80]`; their bodies are serialised all the same, by the next item.
--  **The root lease** is not a lease of the database. It is the process's claim on the payload root: the device and
+- **The root lease** is not a lease of the database. It is the process's claim on the payload root: the device and
   inode claimed in the network namespace and a lock on the root's inode, which excludes another process of the service
   on the same root and kernel `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:29-46, 55-64]`.
   One lease serves the process `[R RootDirectories.scala:23-24]` `[R Main.scala:95]`.
--  **One unit body at a time, in a process: the root monitor.** `RootLease.run` is not only a validation. It runs its
+- **One unit body at a time, in a process: the root monitor.** `RootLease.run` is not only a validation. It runs its
   body inside the lease's own monitor and, inside that, the directory's, after `checked()` (the directory is open and
   the configured path still names the claimed inode)
   `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:37-40, 99-105, 337-341]`: "All root work is
@@ -229,7 +229,7 @@ root commands and "which failures are the store's own" (`JdbcFailure`) `[R plugi
   count the handle down, so a download's end waits for the body in progress
   `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:228, 473-478]`); the model's calls; the
   reading of the declared files before the account dispatcher's units `[R Auth.scala:251]`.
--  **What else orders work in a process.** Searched for after the monitor had been missed (`synchronized`, semaphores,
+- **What else orders work in a process.** Searched for after the monitor had been missed (`synchronized`, semaphores,
   locks, executors, `evalOn`, every caller of `root.run`, in the main sources of `manure/server` and `manure/backend`
   and in the shared modules a unit passes through; the output is kept with the evidence, section 13). Found, beside what
   this section already names: each directory operation is `synchronized` on the directory and validates for itself, each
@@ -508,7 +508,7 @@ So the lease gets two kinds as well:
 
 - *exclusive* (PostgreSQL, memory): `run` as it is, one body at a time. PostgreSQL's wiring and the memory store
   take the lease they take today, and nothing they do changes.
--  *shared* (ClickHouse): `run` validates the root as it does today (`checked()`), then runs its body holding the lease
+- *shared* (ClickHouse): `run` validates the root as it does today (`checked()`), then runs its body holding the lease
   shared: any number of bodies at once, and `close` alone, after every body in progress and before none. The body is
   outside the directory's monitor; each directory operation takes that monitor and validates for itself, as each does
   now `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:204-221]`. The storage validates once more
@@ -783,7 +783,7 @@ the account adapter (`ClickHouseAccounts`) and the retrieval adapter (`ClickHous
 
 ### 3.1 Rules
 
--  **N1. A unit of work is a unit of the engine.** `transaction` and `exclusive` are `engine.write`; `read`, `snapshot`
+- **N1. A unit of work is a unit of the engine.** `transaction` and `exclusive` are `engine.write`; `read`, `snapshot`
   and `observe` are `engine.read`. `work` runs once, on the engine's thread, inside `root.run`, as it runs inside the
   JDBC callback today `[R shared/clickhouse-runtime/README.md:33-34]` `[R plugins/ManurePlugin.scala:15]`, with the
   lease of the *shared* kind (2.2, Q-M3): the root is validated when `work` begins and once more when it has returned,
@@ -1201,7 +1201,7 @@ as it carries the UUID. Either keeps the sentence. `[I]`
   so the slice that changes `RootLease` (S2-ML) runs it and reports it, as it stands: its steps then show that the
   exclusive kind is the lease that was there (the held root refused to a contender and across network namespaces, a
   foreign volume, a tampered marker and a copied inode refused at a start, the restored root served again
-  `[R manure/tests/portable_root_probe.py:254-288]`). Its ClickHouse lane, when it exists, gains one step that no
+  `[R manure/tests/portable_root_probe.py:247-295]`). Its ClickHouse lane, when it exists, gains one step that no
   lane has today: while the service runs, the root's path is made to name another inode, as the probe's copied-inode
   step does before a start `[R manure/tests/portable_root_probe.py:276-288]`; a request that reads and one that
   writes are then both refused, nothing was written to the store and no file of the copy was opened or created; with
