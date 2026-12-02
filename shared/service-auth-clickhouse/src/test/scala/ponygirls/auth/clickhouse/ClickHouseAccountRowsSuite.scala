@@ -2,7 +2,7 @@ package ponygirls.auth.clickhouse
 
 import cats.effect.unsafe.implicits.global
 import java.time.{Clock, Instant, ZoneOffset}
-import ponygirls.auth.{AccountFailure, AccountRepository, IndexingChoice, IndexingPolicy, IndexingPreference, IndexingService, Secrets, StoredSession, StoredToken, StoredUser}
+import ponygirls.auth.{AccountFailure, AccountRepository, AccountScopes, IndexingChoice, IndexingPolicy, IndexingPreference, IndexingService, Secrets, StoredSession, StoredToken, StoredUser}
 import ponygirls.clickhouse.{Columns, KeyRange, Row, SnapshotQuery, SnapshotTable, WriteView}
 import scala.util.Try
 
@@ -64,8 +64,8 @@ final class ClickHouseAccountRowsSuite extends munit.FunSuite {
       "plus+and&equals=?#", "slash/and//more", "curly{braces}[]", "semi;colon,comma", "\u0001control\u007f", "A", "a", "\u00e9", "e\u0301", "\uffff", "\ud83d\ude00", "x" * 300)
     val identity = Secrets.digest("synthetic identity")
     val fingerprints = texts.map(text => StoredUser(text, identity, enabled = text.length % 2 == 0))
-    val sessions = texts.zipWithIndex.map((text, index) => StoredSession(s"session-$text", text, Secrets.digest(s"session $index"), identity))
-    val tokens = texts.zipWithIndex.map((text, index) => StoredToken(s"issued-$text", text, Secrets.digest(s"token $index"), s"name $text", At.plusSeconds(index.toLong), revoked = index % 3 == 0))
+    val sessions = texts.zipWithIndex.map((text, index) => StoredSession(s"session-$text", text, Secrets.digest(s"session $index"), identity, None))
+    val tokens = texts.zipWithIndex.map((text, index) => StoredToken(s"issued-$text", text, Secrets.digest(s"token $index"), s"name $text", At.plusSeconds(index.toLong), revoked = index % 3 == 0, scopes = AccountScopes.Api, managed = false))
     def read(repository: AccountRepository) = (repository.allUsers.sortBy(_.id), texts.map(repository.user), repository.sessions.sortBy(_.digest),
       texts.map(repository.ownerSessions), sessions.map(row => repository.session(row.digest)), repository.allTokens.sortBy(_.digest), texts.map(repository.tokens),
       tokens.map(row => (repository.token(row.id), repository.tokenByDigest(row.digest))))
@@ -88,8 +88,8 @@ final class ClickHouseAccountRowsSuite extends munit.FunSuite {
   test("refused here where PostgreSQL stores it: text that UTF-8 cannot encode, to store and to look up, and an empty id to store; an empty id is found nowhere") {
     val lone = "ali\ud800ce"
     val digest = Secrets.digest("synthetic row")
-    val session = StoredSession("session-synthetic", "alice", digest, digest)
-    val token = StoredToken("issued-synthetic", "alice", digest, "Synthetic client", At, false)
+    val session = StoredSession("session-synthetic", "alice", digest, digest, None)
+    val token = StoredToken("issued-synthetic", "alice", digest, "Synthetic client", At, false, AccountScopes.Api, false)
     Vector[(String, AccountRepository => Any)](
       "an owner that UTF-8 cannot encode, of a session" -> (_.insertSession(session.copy(owner = lone))),
       "an id that UTF-8 cannot encode, of a session" -> (_.insertSession(session.copy(id = lone))),
@@ -290,6 +290,118 @@ final class ClickHouseAccountRowsSuite extends munit.FunSuite {
       val issued = storage.transaction(_.issue(users, session.credential, "Synthetic client")).unsafeRunSync()
       assertEquals(issued.token.createdAt, Some(At.toString))
       assertEquals(storage.read(_.tokens("alice")).unsafeRunSync().map(_.createdAt), Vector(Some(At.toString)))
+    }
+  }
+
+  // ---- layout 2: a session's end, a token's scopes and whether configuration manages it ----
+
+  private def json(body: String): io.circe.JsonObject = io.circe.parser.parse(body).toOption.flatMap(_.asObject).getOrElse(fail("a body that is no JSON object"))
+  private val Digest = Secrets.digest("synthetic row of a layout")
+  private val Ending = StoredSession("session-ending", "alice", Digest, Digest, Some(At))
+  private val Scoped = StoredToken("issued-scoped", "alice", Digest, "Scoped", At, false, Vector("write", "read"), true)
+
+  test("layout 2 is the layout recorded, and its bodies hold every value of a row: a session's with its end or null, a token's with its scopes in their order and whether configuration manages it, the same under each of the row's three keys") {
+    assertEquals(ClickHouseAccounts.LayoutVersion, 2)
+    TestStores.engine { (db, engine) =>
+      val storage = TestStores.storage(engine, clock)
+      storage.transaction(_.installDeclared(declared, users)).unsafeRunSync()
+      val session = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, verified, None)).unsafeRunSync().session
+      val issued = storage.transaction(_.issue(users, session.credential, "Synthetic client")).unsafeRunSync()
+      engine.write { view =>
+        val (rows, repository) = accounts(view)
+        repository.insertSession(Ending)
+        repository.insertToken(Scoped)
+        rows.verify()
+      }.unsafeRunSync()
+      def bodies(kinds: String*): Vector[(String, io.circe.JsonObject)] = state(db).collect { case (kind, key, body) if kinds.contains(kind) => key -> json(body) }
+      assertEquals(state(db).collectFirst { case ("account.layout", "version", body) => body }, Some("2"))
+      val sessions = bodies("account.session", "account.session-owner")
+      assertEquals(sessions.map(_._2.keys.toVector).distinct, Vector(Vector("id", "owner", "digest", "passwordIdentity", "expires")))
+      assertEquals(sessions.map((_, body) => body("id").flatMap(_.asString).getOrElse("") -> body("expires").map(_.noSpaces).getOrElse("absent")).toSet,
+        Set(session.credential.tokenId -> "null", "session-ending" -> s"\"$At\""))
+      val tokens = bodies("account.token", "account.token-owner")
+      assertEquals(tokens.map(_._2.keys.toVector).distinct, Vector(Vector("id", "owner", "digest", "name", "createdAt", "revoked", "scopes", "managed")))
+      assertEquals(tokens.map((_, body) => (body("id").flatMap(_.asString).getOrElse(""), body("scopes").map(_.noSpaces).getOrElse("absent"), body("managed").map(_.noSpaces).getOrElse("absent"))).toSet,
+        Set((issued.token.id, "[\"api\"]", "false"), ("issued-scoped", "[\"write\",\"read\"]", "true")))
+      assertEquals((sessions.size, tokens.size), (4, 4))
+    }
+  }
+
+  test("the bodies are read strictly: a body without its end, its scopes or its managed flag, as layout 1 wrote it, or with one of them of another type, is a fault of the read and never a row with a default") {
+    val (session, token) = (json(AccountCodecs.encode(Ending)), json(AccountCodecs.encode(Scoped)))
+    assertEquals((AccountCodecs.session("account.session", session.toJson.noSpaces), AccountCodecs.token("account.token", token.toJson.noSpaces)), (Ending, Scoped))
+    assertEquals(AccountCodecs.session("account.session", session.add("expires", io.circe.Json.Null).toJson.noSpaces), Ending.copy(expiresAt = None))
+    import io.circe.Json
+    val unreadable = Vector[(String, () => Any)](
+      "a session without its end" -> (() => AccountCodecs.session("account.session", session.remove("expires").toJson.noSpaces)),
+      "a session whose end is a number" -> (() => AccountCodecs.session("account.session", session.add("expires", Json.fromLong(981173106L)).toJson.noSpaces)),
+      "a session whose end is no instant" -> (() => AccountCodecs.session("account.session", session.add("expires", Json.fromString("never")).toJson.noSpaces)),
+      "a token without its scopes" -> (() => AccountCodecs.token("account.token", token.remove("scopes").toJson.noSpaces)),
+      "a token without its managed flag" -> (() => AccountCodecs.token("account.token", token.remove("managed").toJson.noSpaces)),
+      "a token with neither" -> (() => AccountCodecs.token("account.token", token.remove("scopes").remove("managed").toJson.noSpaces)),
+      "a token whose scopes are null" -> (() => AccountCodecs.token("account.token", token.add("scopes", Json.Null).toJson.noSpaces)),
+      "a token whose scopes are one text" -> (() => AccountCodecs.token("account.token", token.add("scopes", Json.fromString("api")).toJson.noSpaces)),
+      "a token with a scope that is null" -> (() => AccountCodecs.token("account.token", token.add("scopes", Json.arr(Json.fromString("read"), Json.Null)).toJson.noSpaces)),
+      "a token whose managed flag is null" -> (() => AccountCodecs.token("account.token", token.add("managed", Json.Null).toJson.noSpaces)),
+      "a token whose managed flag is a text" -> (() => AccountCodecs.token("account.token", token.add("managed", Json.fromString("false")).toJson.noSpaces)))
+    unreadable.foreach { (what, read) =>
+      val failure = fault(what)(read())
+      assert(failure.getMessage.contains("an unreadable row of account."), s"$what: $failure")
+      assert(!failure.getMessage.contains(Digest), "the failure carries the body")
+    }
+  }
+
+  test("a store of layout 1 is refused when it is opened, as config, and left as it is; it gives no export, and its bodies are a fault of every read that meets them") {
+    TestStores.engine { (db, engine) =>
+      val owner = Secrets.digest("alice")
+      // The rows as layout 1 wrote them: the layout's row, a session and a token under their three keys each.
+      val sessionBody = s"""{"id":"session-old","owner":"alice","digest":"$Digest","passwordIdentity":"$Digest"}"""
+      val tokenBody = s"""{"id":"issued-old","owner":"alice","digest":"$Digest","name":"Old","createdAt":"$At","revoked":false}"""
+      engine.write { view =>
+        Vector(Row("account.layout", "version", "1", Columns.empty), Row("account.session", Digest, sessionBody, Columns.empty), Row("account.session-id", "session-old", Digest, Columns.empty),
+          Row("account.session-owner", s"$owner/$Digest", sessionBody, Columns.empty), Row("account.token", Digest, tokenBody, Columns.empty),
+          Row("account.token-id", "issued-old", Digest, Columns.empty), Row("account.token-owner", s"$owner/issued-old", tokenBody, Columns.empty)).foreach(view.put)
+      }.unsafeRunSync()
+      val before = (head(db), state(db))
+      val storage = new ClickHouseAccountStorage(engine, clock, (_, fingerprints) => fingerprints)
+      assertEquals(intercept[AccountFailure](storage.initialize.unsafeRunSync()).code, "config")
+      assertEquals(intercept[AccountFailure](engine.write(ClickHouseAccounts.initialize).unsafeRunSync()).code, "config")
+      assertEquals(engine.read(ClickHouseAccounts.current).unsafeRunSync(), false)
+      assertEquals((head(db), state(db)), before)
+      // A reader that was not stopped by the layout meets bodies it does not read: each read fails, none answers a row.
+      Vector[(String, AccountRepository => Any)]("the session by its digest" -> (_.session(Digest)), "the sessions" -> (_.sessions), "the owner's sessions" -> (_.ownerSessions("alice")),
+        "the token by its digest" -> (_.tokenByDigest(Digest)), "the token by its id" -> (_.token("issued-old")), "the tokens" -> (_.allTokens), "the owner's tokens" -> (_.tokens("alice"))
+      ).foreach { (what, read) =>
+        val ended = engine.read(view => read(new AccountRows(new UnitRows(view, None)))).attempt.unsafeRunSync()
+        assert(ended.left.exists(failure => !failure.isInstanceOf[AccountFailure] && failure.getMessage.contains("an unreadable row of account.")), s"$what of a layout-1 store: $ended")
+      }
+      assert(engine.read(view => ClickHouseAccounts.exported(view, IndexingService.Haystack).records(Some("1:"), 10)).attempt.unsafeRunSync().isLeft, "an export read a layout-1 session")
+      assertEquals((head(db), state(db)), before)
+    }
+  }
+
+  test("the store's clock is the stamp of the unit: a session whose end is the stamp is not live in that unit and one a millisecond later is, whatever the storage's clock says; a later unit judges by its own stamp") {
+    TestStores.engine { (_, engine) =>
+      // The storage's clock stands in 2001: were it asked, every end set here would be ahead.
+      val storage = TestStores.storage(engine, clock)
+      storage.transaction(_.installDeclared(declared, users)).unsafeRunSync()
+      val identity = Secrets.digest(Synthetic.Hash)
+      val secrets = Vector.fill(4)(Secrets.generate())
+      val (stamp, now, seen) = engine.write { view =>
+        val (rows, repository) = accounts(view)
+        val now = repository.now
+        Vector("at" -> now, "later" -> now.plusMillis(1), "behind" -> now.minusSeconds(3600), "ahead" -> now.plusSeconds(3600)).zip(secrets).foreach { case ((name, end), secret) =>
+          repository.insertSession(StoredSession(s"session-$name", "alice", Secrets.digest(secret), identity, Some(end)))
+        }
+        rows.verify()
+        (view.stamp, now, ClickHouseAccounts.reading(view, clock)(reads => secrets.map(reads.browser(users, _).map(_.tokenId))))
+      }.unsafeRunSync()
+      assertEquals(now, Instant.ofEpochMilli(stamp))
+      assertEquals(seen, Vector(None, Some("session-later"), None, Some("session-ahead")))
+      val later = storage.read(reads => secrets.map(reads.browser(users, _).map(_.tokenId))).unsafeRunSync()
+      val again = engine.read(_.stamp).unsafeRunSync()
+      assert(again >= stamp, s"the server's clock went back: $again after $stamp")
+      assertEquals((later(0), later(2), later(3)), (None, None, Some("session-ahead")))
     }
   }
 }

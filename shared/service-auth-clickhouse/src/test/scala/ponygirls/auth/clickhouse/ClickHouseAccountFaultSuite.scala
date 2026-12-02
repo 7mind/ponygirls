@@ -3,7 +3,7 @@ package ponygirls.auth.clickhouse
 import cats.effect.unsafe.implicits.global
 import java.time.{Clock, Instant, ZoneOffset}
 import java.util.concurrent.CountDownLatch
-import ponygirls.auth.{AccountRepository, IndexingChoice, IndexingPolicy, IndexingPreference, IndexingService, Secrets, StoredToken}
+import ponygirls.auth.{AccountRepository, AccountScopes, IndexingChoice, IndexingPolicy, IndexingPreference, IndexingService, Secrets, StoredToken}
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, Engines, Fault, FaultProxy, Held, TestDatabase, UnitLimits, WireCall}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
@@ -146,7 +146,7 @@ final class ClickHouseAccountFaultSuite extends munit.FunSuite {
       assertEquals(storage.read(_.browser(users, session.secret)).unsafeRunSync(), Some(session.credential))
       // The same to the read that keeps a token unique by its digest.
       val digest = Secrets.digest(issued.secret)
-      val second = StoredToken("issued-second", "bob", digest, "A second token under the digest", clock.instant(), false)
+      val second = StoredToken("issued-second", "bob", digest, "A second token under the digest", clock.instant(), false, AccountScopes.Api, false)
       def insert(): Either[Throwable, Unit] = engine.write { view =>
         val rows = new UnitRows(view, Some(view))
         val repository: AccountRepository = new AccountRows(rows)

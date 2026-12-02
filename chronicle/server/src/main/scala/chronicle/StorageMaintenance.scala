@@ -42,26 +42,40 @@ import cats.effect.IO
   *    its bound, however much the step has to do.
   *  - '''Idempotent and resumable.''' A step that finds nothing to do changes nothing, no epoch either. A step may
   *    fail, or be cancelled, between any two of its units: the units before stay, and a later call of the step does
-  *    the rest. Two calls of a step, in one process or in two, at once or one after the other, leave what one leaves.
+  *    the rest. Two calls of a step, in one process or in two, at once or one after the other, leave what one leaves;
+  *    on a store that cannot make the later of two units wait, one of two calls made at once in two processes may
+  *    fail for the other ([[StorageFailureClass.ConflictWithWriter]]), with the units it ended in effect, and a later
+  *    call does the rest.
   *  - '''Safe beside writers.''' A step holds nothing a writer needs for longer than a unit's bound, and by itself
-  *    makes no writer fail: a writer that fails beside a step fails by the rule that made the step's work (a purge, a
-  *    lease that passed). What a writer is at work on when the step reaches it (a source under an ingest or an upload,
-  *    a row another unit holds) is left as it is for a later pass. Where a step and a writer decide over the same
+  *    makes no writer of its own process fail: a writer that fails beside a step fails by the rule that made the
+  *    step's work (a purge, a lease that passed). Between processes the same holds on a store that makes the later
+  *    of two units wait (PostgreSQL); on one that cannot, a unit of a step and a unit of a writer in another process
+  *    are refused one for the other as any two units are ([[StorageFailureClass.ConflictWithWriter]]): nothing of the
+  *    refused unit exists, and its caller makes it again. What a writer is at work on when the step reaches it (a
+  *    source under an ingest or an upload, a row another unit holds) is left as it is for a later pass. Where a step
+  *    and a writer decide over the same
   *    thing, one takes effect after the other: a staged generation that a step found without a run and a retry that
   *    makes that run current again end with the generation removed and the run staging anew, or with the run current
   *    and the generation kept; never with a run continuing a generation that is being removed.
   *
   * A step is an effect: nothing happens until it runs. A failure of the store itself fails the step with a
-  * [[StorageFailure]] and ends the pass it belongs to; the next pass runs every step again. */
+  * [[StorageFailure]] and ends the pass it belongs to, whatever its class: a step that the store refused because
+  * another writer committed first is not made again within the pass, and a unit that the store ended at its bound on
+  * a unit's duration or size ([[StorageFailureClass.DeadlineExceeded]], [[StorageFailureClass.UnitTooLarge]]; a step's
+  * units are bounded so that none reaches either) left nothing. The next pass runs every step again. */
 trait StorageMaintenance {
   /** The literal-search aids of revisions that are no longer a source's head: after a head moves to content that does
     * not continue it, what let the archive index find the old head's text by its fragments is switched off, then the
     * old content is marked done. The content itself stays (a pinned view of the old revision reads it). */
   def pruneCandidates: IO[Unit]
-  /** What a purge left: the stored content of purged sources (their messages, raw files, records and fragments). The
-    * purge itself already removed every revision, generation and job of the source and made it unreadable; the
-    * source stays purged (its tombstone stays, and its identity takes no new revision). Content that an ingest or an
-    * upload is still writing when the step reaches it is left for a later pass (that writer fails at its commit). */
+  /** What a purge left. The purge itself, in its one unit, made the source unreadable and removed its revisions,
+    * generations and jobs for every reader and every claim at once; what else the store kept of them it may remove
+    * afterwards, and this step removes it: the stored content of purged sources (their messages, raw files, records
+    * and fragments), and, on a store that bounds what one unit changes, whatever of the source's the purge's unit did
+    * not hold (what its jobs had accepted and its generations were made of), in bounded units. Nothing of it can be
+    * selected by any port once the purge took effect. The source stays purged (its tombstone stays, and its identity
+    * takes no new revision). Content that an ingest or an upload is still writing when the step reaches it is left
+    * for a later pass (that writer fails at its commit). */
   def deletePurged: IO[Unit]
   /** Part uploads: an attempt whose lease has passed by the store's clock, and which no operation of its own has
     * found so yet, ends Expired at the step; one whose lease has not passed is left as it is. Of an attempt that

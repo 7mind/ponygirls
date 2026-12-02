@@ -43,10 +43,18 @@ trait AccountSnapshot[S] {
   def unchangedIn(current: S): Boolean
 }
 
-/** The scopes of tokens on the shared tables: issued and configured tokens carry the owner's whole API authority. The
-  * shared store and the services' authorisation represent nothing narrower. */
+/** The scopes of tokens. A token carries the list of scopes it was given: the store keeps the list in its order and
+  * answers it unchanged, compares no scope and derives no right from one. Which lists a service admits, and what each
+  * grants, is the service's (`AccountRules.scopes`). `Api` is the list of a service with one authority, whose issued
+  * and configured tokens carry the owner's whole API authority: the standard rules admit it and no other. */
 object AccountScopes {
   val Api: Vector[String] = Vector("api")
+  /** The most scopes one token carries. */
+  val Maximum = 16
+  /** What a list of scopes is, whatever a service admits: one to sixteen distinct non-empty texts without control
+    * characters. */
+  def wellFormed(scopes: Vector[String]): Boolean =
+    scopes.nonEmpty && scopes.size <= Maximum && scopes.distinct.size == scopes.size && scopes.forall(scope => scope.nonEmpty && !scope.exists(_.isControl))
 }
 
 /** Who a credential authenticates: the user and the token (configured, issued or session) it presents. */
@@ -190,7 +198,18 @@ trait AccountStore extends AccountReads {
     * standing is judged afterwards, under the owner's exclusion, against the fingerprint row. */
   def loginReplacing(users: Vector[AccountUser], login: String, password: String, derived: Derived, previous: Option[String]): AccountLogin
   def logout(users: Vector[AccountUser], secret: String): Unit
+  /** A token of the session's user with the scopes of a service with one authority (`AccountScopes.Api`). */
   def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued
+  /** A token with the list of scopes it is given: one to sixteen distinct non-empty texts without control characters,
+    * which the service's rule admits (`AccountRules.scopes`), kept in their order and answered unchanged by `tokens`
+    * and by this call. A list that is not such a list, or that the rule refuses, is `invalid` before any lock and
+    * any write. A view that states no rule of its own has the standard one, which admits `AccountScopes.Api` alone:
+    * that is what this default says, and what a view that wraps another must pass on to keep the wrapped store's
+    * rule. */
+  def issue(users: Vector[AccountUser], session: AccountCredential, name: String, scopes: Vector[String]): AccountIssued =
+    if (scopes == AccountScopes.Api) issue(users, session, name) else throw AccountFailure("invalid")
+  /** Revokes an issued token of the session's user. Another owner's token is `not-found`; a token that configuration
+    * manages is `forbidden`. */
   def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit
   /** The imperative core in this transaction; `directory` reads the merged directory again on every call. What its
     * operations end and change goes into `record`. `derived` is all the core knows of password derivations: an
@@ -242,8 +261,11 @@ object ConnectionTransactions {
 }
 
 /** `AccountStore` over the shared tables (`AccountSql`, `ImperativeAccountSql`, `IndexingPreferenceSql`). Owner keys
-  * are the user ids. `history` adds the service's own retained identities to the fingerprint rows. */
-final class SharedAccountStorage(transactions: ConnectionTransactions, history: (Connection, IdentityHistory) => IdentityHistory) extends AccountStorage {
+  * are the user ids. `history` adds the service's own retained identities to the fingerprint rows. `rules` are the
+  * service's choices about its tokens ([[AccountRules]]); without them the standard ones. */
+final class SharedAccountStorage(transactions: ConnectionTransactions, history: (Connection, IdentityHistory) => IdentityHistory, rules: AccountRules) extends AccountStorage {
+  def this(transactions: ConnectionTransactions, history: (Connection, IdentityHistory) => IdentityHistory) = this(transactions, history, AccountRules.standard)
+  private val sql = AccountSql.under(rules)
   def transaction[A](work: AccountStore => A): IO[A] = transactions.transaction(c => work(new Store(c)))
   /** A transaction as `transaction`'s, under read committed: each statement reads the state at its own start. */
   def read[A](work: AccountReads => A): IO[A] = transactions.transaction(c => work(new Reads(c)))
@@ -255,7 +277,7 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
   def checked[S <: AccountSnapshot[S]](check: (Connection, S) => Unit): DeclaredInstallation[S] = DeclaredInstallation.Own(s =>
     transactions.transaction(c => ImperativeAccountSql.installDeclared(c, s.declared) {
       check(c, s)
-      AccountSql.reconcile(c, s.users)
+      sql.reconcile(c, s.users)
     }))
   /** [[AccountReads]] on `connection`, in the transaction its owner runs: for a transaction of the service's own on the
     * database of the shared tables that reads the accounts beside its own rows (a unit of the service that judges its
@@ -267,22 +289,23 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
     def activeImperativeUsers(): Int = Using.resource(c.prepareStatement("SELECT count(*) FROM ponygirls_imperative_users WHERE status='active'")) { statement =>
       Using.resource(statement.executeQuery()) { result => result.next(); result.getInt(1) }
     }
-    def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential] = AccountSql.browser(c, users, secret)
-    def bearer(users: Vector[AccountUser], secret: String): Option[AccountCredential] = AccountSql.bearer(c, users, secret)
-    def tokens(owner: String): Vector[AccountToken] = AccountSql.tokens(c, owner)
+    def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential] = sql.browser(c, users, secret)
+    def bearer(users: Vector[AccountUser], secret: String): Option[AccountCredential] = sql.bearer(c, users, secret)
+    def tokens(owner: String): Vector[AccountToken] = sql.tokens(c, owner)
     def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
       ImperativeAccountSql.administrator(c, settings, declared, userId)
   }
   private final class Store(c: Connection) extends Reads(c) with AccountStore {
-    def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = ImperativeAccountSql.installDeclared(c, declared)(AccountSql.reconcile(c, users))
+    def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = ImperativeAccountSql.installDeclared(c, declared)(sql.reconcile(c, users))
     def loginReplacing(users: Vector[AccountUser], login: String, password: String, derived: Derived, previous: Option[String]): AccountLogin =
-      AccountSql.loginReplacing(c, users, login, password, derived, previous)
-    def logout(users: Vector[AccountUser], secret: String): Unit = AccountSql.logout(c, users, secret)
-    def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = AccountSql.issue(c, users, session, name)
-    def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = AccountSql.revoke(c, users, session, id)
+      sql.loginReplacing(c, users, login, password, derived, previous)
+    def logout(users: Vector[AccountUser], secret: String): Unit = sql.logout(c, users, secret)
+    def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = sql.issue(c, users, session, name)
+    override def issue(users: Vector[AccountUser], session: AccountCredential, name: String, scopes: Vector[String]): AccountIssued = sql.issue(c, users, session, name, scopes)
+    def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = sql.revoke(c, users, session, id)
     def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
         derived: Derived, clock: Clock, record: LifecycleRecord): ImperativeAccounts = {
-      val sessions = new SharedAccountSessions(c, identity, directory)
+      val sessions = new SharedAccountSessions(c, identity, directory, rules)
       ImperativeAccountSql.accounts(c, settings, declared, new RecordingSessions(sessions, record), history(c, sessions), derived, clock)
     }
     def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = IndexingPreferenceSql.store(c, service, policy)
