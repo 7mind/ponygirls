@@ -144,11 +144,13 @@ number of artifacts, spent inside the directory's monitor. It looks each entry u
 bytes instead ("The orphan pass" above). `CleanupMeasurement`, in the test sources, times the pass through
 `ConfinedDirectory` and the bridge over a directory that it makes itself in the shape of `live/`. It is a
 measurement, not a test: no suite and no probe runs it, and it asserts no time; its Scaladoc has the command.
-On ext4, on the JVM, with every entry kept, the best of three passes (2026-12-02, 1-minute load 59 to 64 on 128
-processors): 10,000 entries 235 ms before and 13 ms after; 31,623 entries 2.75 s and 40 ms; 100,000 entries
-30.3 s and 162 ms, of which the enumeration alone is about 60 ms; 650,001 entries, the service's bound, 0.9 s
-after (not measured before). With half of 10,000 entries removed: 415 ms and 208 ms, about 39 µs for each removed
-tree of a directory and a file.
+It holds that directory by a descriptor and creates and removes nothing by a path; it refuses a parent in which
+another user could replace an entry (one that group or others can write without the sticky bit).
+On ext4, on the JVM, with every entry kept, the best of three passes (2026-12-02, 1-minute load 31 to 53 on 128
+processors): 10,000 entries 283 ms before and 10 ms after; 31,623 entries 2.83 s and 32 ms; 100,000 entries
+32.8 s and 145 ms, of which the enumeration alone is about 50 ms; 650,001 entries, the service's bound, 0.6 to
+1.1 s after (not measured before). With half of 10,000 entries removed: 432 ms and 179 ms, about 34 µs for each
+removed tree of a directory and a file.
 
 ## Integrated native acceptance
 
