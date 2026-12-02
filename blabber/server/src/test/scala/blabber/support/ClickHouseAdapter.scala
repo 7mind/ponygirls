@@ -25,9 +25,11 @@ import scala.concurrent.duration.*
   * run), a page of 5 participants and of 7 messages (256 in production), and a part of one row for retention (8).
   * The production values are held by the storage's own suite (`ClickHouseStorageSuite`).
   *
-  * '''The bound of a case''' on this leg is five minutes (owner decision Q297; [[bound]]): every unit of work costs
-  * a commit of the engine here, and the heaviest case, 1 001 posts one after another, is 75 to 95 s by the design's
-  * count where the three other legs' bound is 60 s. */
+  * '''The bound of a case''' on this leg is five minutes (owner decision Q297; [[bound]]), where the three other
+  * legs' is 60 s: every unit of work costs a commit of the engine here and every read a statement. Its heaviest
+  * cases, measured (`blabber/README.md`, "The storage on ClickHouse"): the accounts' table of every route against
+  * every kind of caller, 476 requests with a reading of the chat and of the account rows around each, 200 s at a
+  * moderate load of the host and near the bound at a heavy one; 1 001 posts one after another, 116 to 141 s. */
 object ClickHouseAdapter extends StoreAdapter {
   val label = "clickhouse"
   override val bound: FiniteDuration = 5.minutes
@@ -58,16 +60,22 @@ object ClickHouseAdapter extends StoreAdapter {
     def create(clock: TestClock, standing: Standing): Resource[IO, BlabberStorage] =
       Resource.eval { val built = storage(engine, standing, clock = clock); built.migrate.as(built) }
   }
+  /** How many rows of one account kind a page of [[accountRows]] holds: more than a case leaves. */
+  private val AccountPage = 1000
   /** Every row of the account adapter's kinds in one state of the store, as text: what an account unit could have
-    * written. */
+    * written. One statement for all the kinds (a range each in one call of the engine), and one more for each kind
+    * that holds more than a page: a case that compares the rows before and after each of several hundred requests
+    * pays for this read twice a request. */
   def accountRows(engine: ClickHouseEngine): IO[String] = engine.read { view =>
-    AccountKinds.All.map { kind =>
-      def from(beyond: Option[String], found: Vector[String]): Vector[String] = {
-        val page = view.range(KeyRange(kind, "", beyond, 1000, reverse = false))
-        val all = found ++ page.map(row => s"${row.key}=${row.body}|${row.columns}")
-        if (page.size < 1000) all else from(Some(page.last.key), all)
-      }
-      kind + ":" + from(None, Vector.empty).mkString("|")
+    def shown(rows: Vector[ponygirls.clickhouse.Row]): Vector[String] = rows.map(row => s"${row.key}=${row.body}|${row.columns}")
+    val first = view.getAll(Nil, AccountKinds.All.map(kind => KeyRange(kind, "", None, AccountPage, reverse = false))).ranges
+    AccountKinds.All.zip(first).map { (kind, page) =>
+      def from(last: Vector[ponygirls.clickhouse.Row], found: Vector[String]): Vector[String] =
+        if (last.size < AccountPage) found else {
+          val next = view.range(KeyRange(kind, "", Some(last.last.key), AccountPage, reverse = false))
+          from(next, found ++ shown(next))
+        }
+      kind + ":" + from(page, shown(page)).mkString("|")
     }.mkString("\n")
   }
 }
