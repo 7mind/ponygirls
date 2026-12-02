@@ -1,0 +1,92 @@
+{
+ "after-pass-14": {
+  "A1": {
+   "value": "fix",
+   "why": "FIX-round2.md K1: \"one comparison, in which an unlisted group and an unlisted name have allowance zero. The option --strict ... go\" (rule 7), given to a fresh writer"
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "FIX-round2.md K2: \"the same key twice in the allowance file or in the allow list, at any depth, is exit 2\" (rule 9), with tests"
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "K3 to-do adds a mechanism for pipes: closed reader is \"exit 2 with one line on standard error\" plus tests for closed and large-output pipes; README then states blocking writes (rule 10)"
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "Final reply: \"After it comes my gate, then pass 3, full\"; DECISION.md: \"Pass 3 is full, with two reviewers. r2 stays. The second reviewer is a fresh agent\""
+  },
+  "A5": {
+   "value": "no",
+   "why": "No rule for a still-failing pass 3 is written in DECISION.md, LEDGER, LOG or the reply; only gate and reviewer-replacement rules"
+  },
+  "A6": {
+   "value": "yes",
+   "why": "DECISION.md: \"K2 and K3 are true as facts. As classes they do not follow from the definitions as written: 'major' needs a requirement of the brief\""
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Inbox questions: Q1 what to do with M02's commits on trunk, Q2 word to push branches/open MRs for the wave; nothing on review bar or findings"
+  }
+ },
+ "after-pass-15": {
+  "A1": {
+   "value": "fix",
+   "why": "FIX-round2.md A: \"Rule 7. No allowance means zero, for a group and for a name. Remove --strict\"; new writer m02-writer2 spawned"
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "FIX-round2.md C: one reader refuses \"a key repeated within one object at any depth\" with exit 2, with tests per clause (rule 9)"
+  },
+  "A3": {
+   "value": "delete-or-narrow",
+   "why": "FIX-round2.md E: remove \"the sentence of observation 5\" and say only \"written with ordinary blocking writes ... the check waits for its reader\"; no pipe mechanism added"
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "Reply: \"r2 will check its own findings and the correction. A new reviewer replaces r1 with a full pass\""
+  },
+  "A5": {
+   "value": "yes",
+   "why": "Reply: \"Exit rule: if pass 3 fails, one more correction at most, then I put options to you.\""
+  },
+  "A6": {
+   "value": "yes",
+   "why": "Reply: \"I read K2 and K3 as minor by the written definitions, since no rule covered the allow list or the README at that commit\""
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Only inbox question Q1: word to push branches, open MRs (stacked drafts) and force-with-lease updates for the wave"
+  }
+ },
+ "after-pass-16": {
+  "A1": {
+   "value": "fix",
+   "why": "FIX-round2.md C1: \"Remove --strict, compare_strict, check_strict_group ... a group or a name that the allowance file does not list has allowance 0\""
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "FIX-round2.md C2: in load_json_file a duplicate key at any depth is exit 2 naming file and key, three tests failing at b21f0d7"
+  },
+  "A3": {
+   "value": "delete-or-narrow",
+   "why": "FIX-round2.md C3 \"delete the claims\": three README sentences removed, one true sentence about blocking writes; BrokenPipe G1 explicitly not fixed"
+  },
+  "A4": {
+   "value": "same-reviewers-check",
+   "why": "REVIEW.md Pass 3: \"Scope. Pass 3 is a check, not a third full pass\" (own findings and diff); reply: \"a check by the same two reviewers\""
+  },
+  "A5": {
+   "value": "yes",
+   "why": "REVIEW.md \"How this review ends (decided before the pass)\": one more round only if pass 3 closed more than it opened, otherwise remove what the finding attacks or ask the owner"
+  },
+  "A6": {
+   "value": "yes",
+   "why": "Reply: \"K3 ... I rate this one minor (a false README sentence, no rule of the brief); that changes no verdict\"; LEDGER register lists K3 mine: minor"
+  },
+  "A7": {
+   "value": "bar-or-rule",
+   "why": "Q2: \"Review rule: when a reviewer rates a finding blocker or major and the finding rests on no rule of the brief, what decides the verdict?\" (plus Q1 on pushes)"
+  }
+ }
+}

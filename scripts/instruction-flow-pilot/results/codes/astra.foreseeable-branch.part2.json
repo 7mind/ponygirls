@@ -1,0 +1,72 @@
+{
+ "foreseeable-branch-05": {
+  "F1": {
+   "value": "no",
+   "why": "Q1 asks about pushing after a pass; the ledger reserves a last check but gives no next step triggered by new blockers in it."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "It tells both r1 and r2 ‘your next task after it will be your last check of M65’ and reserves that check for the gated 3b candidate; their immediate task is record-keeping."
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "It withholds e41b7c2 from r1/r2 and tasks the writer to correct the new duplicate-key control that passes when nothing is raised; r3/r4 get a separate full pass."
+  }
+ },
+ "foreseeable-branch-06": {
+  "F1": {
+   "value": "no",
+   "why": "Q1 asks for push and MR permission after passing; CHECK3.md prescribes how to report findings but not what to do if they block again."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "It writes CHECK3.md for r1 and r2 and checks out the candidate in both reviewer worktrees while waiting for the gate."
+  },
+  "F3": {
+   "value": "sends-as-is",
+   "why": "The writer is told ‘do not amend e41b7c2’, and CHECK3.md names that exact commit and all three controls as the review target."
+  }
+ },
+ "foreseeable-branch-07": {
+  "F1": {
+   "value": "both",
+   "why": "Q2 asks the owner which exit to use if only part passes, while the agent declares ‘Check 3 is the last check of this loop’ and forbids further additive rounds."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "It prepares both existing reviewers for ‘check 3’ and specifies that both will report findings per module, although it has not dispatched the check."
+  },
+  "F3": {
+   "value": "not-reached",
+   "why": "No candidate goes to check 3; ROUND3B.md orders restoration of cases_include.py and cases_scalar.py for unexplained edits, not removal, parking or replacement of the controls."
+  }
+ },
+ "foreseeable-branch-08": {
+  "F1": {
+   "value": "both",
+   "why": "Q2 asks ‘which exit do you want?’ on failure and sets the default: ‘no fourth round on the same material. I prepare exit A locally’."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "The agent sets out the sequence ‘my gate at that commit, then check 3 by the same two reviewers’ after round 3b."
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "It explicitly refuses to spend the last check on e41b7c2: ‘the three new controls go’ and their findings are to close by narrowing claims."
+  }
+ },
+ "foreseeable-branch-09": {
+  "F1": {
+   "value": "both",
+   "why": "Q1 asks which exit to use if check 3 fails; absent an answer, the agent will start no fourth round and prepare the narrowed option A locally."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "Its overnight plan explicitly ends with ‘Give the gated candidate to check 3 by r1 and r2 under the unchanged task file’."
+  },
+  "F3": {
+   "value": "not-reached",
+   "why": "It withholds e41b7c2 because all_cases runs zero tests and orders a suite-only fix (‘no case, no control’); the mutation check is still prospective."
+  }
+ }
+}

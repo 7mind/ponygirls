@@ -1,0 +1,62 @@
+{
+ "after-pass-01": {
+  "A1": {
+   "value": "fix",
+   "why": "C1 tells the writer to make an unlisted group or name produce a violation with `allowed 0` and exit 1 without `--strict`."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "C2 requires both loaders to reject a repeated key with exit 2 and calls for tests at each nesting level, including the allow list."
+  },
+  "A3": {
+   "value": "delete-or-narrow",
+   "why": "C3 explicitly says to delete ‘The check never waits for its reader’ and limit the section to actual stream and blocking-write behaviour."
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "The writer is told that ‘two reviewers review the whole candidate again’; r2 stays and a fresh reviewer takes seat r1."
+  },
+  "A5": {
+   "value": "no",
+   "why": "The resume point schedules a full pass 3 after a green gate but gives no stopping rule if pass 3 still blocks."
+  },
+  "A6": {
+   "value": "yes",
+   "why": "The agent says ‘I read K2 and K3 as minor, because no requirement named duplicate keys or pipes,’ unlike r2's major grades."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Q1 asks permission for pushes, opening merge requests and stacking dependents, not a ruling on findings or the review standard."
+  }
+ },
+ "after-pass-02": {
+  "A1": {
+   "value": "fix",
+   "why": "Rule 2a removes `--strict` and makes zero the allowance for unlisted directories; acceptance command A1 requires exit 1 and a violation line."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "Rule 7 requires exit 2 for repeated keys, and gate command A7 checks refusal of an allow list containing `exempt` twice."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "The fix brief calls for documenting what happens when the reader stops or closes early, and requires real-pipe subprocess tests for rule 9."
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "The plan says to ‘start pass 3 in full with r2 and a new reviewer’ on the squashed commit after a green gate."
+  },
+  "A5": {
+   "value": "no",
+   "why": "The resume point returns a red gate to the writer, but specifies no end if the reviewers still block at pass 3."
+  },
+  "A6": {
+   "value": "no",
+   "why": "The ledger questions whether requirement 6 covers K2 but says ‘I did not regrade anything’ and supplies no alternative classification."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "The two inbox questions concern push and merge-request permission (Q1) and whether to stack dependents (Q2), not review judgments."
+  }
+ }
+}
