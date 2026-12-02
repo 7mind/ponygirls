@@ -41,7 +41,7 @@ trait ChatStore {
     * acknowledged and what is delivered.
     *
     * '''The answer.''' The participant is the one of the pull's room, owner and session key. `judge` is called each
-    * time the pull is decided: once in every call that the store does not fail before, and once more where a store
+    * time the pull is decided: once in every call that the store does not fail before, and again each time a store
     * decides the pull again (below); with the account system as [[ChatReads.standing]] gives it to
     * a unit of work then: before anything of the pull is decided and whatever the pull will find, so that a caller who
     * no longer stands learns nothing of the room; where a store waits for the participant
@@ -59,12 +59,15 @@ trait ChatStore {
     * '''The acknowledgement''' is decided in the answer's state and from nothing later: the acknowledged sequence
     * becomes the larger of what the participant has when the acknowledgement is written and the smaller of `after`
     * and the answer's head; the sight becomes `at`; the activity becomes the given one, and stays where none is given.
+    * A store that writes it in a later state than the answer's writes that smaller value, which the answer's state
+    * decided, and never `after`: the head of the room can have moved since, and what lies above the answer's head
+    * was neither returned nor passed.
     * It is an acknowledgement as [[ChatTransaction]] states them ("Acknowledgements"): it writes its participant
     * alone, as that participant is when it is written, never backwards and never beyond the head of its room.
     *
-    * '''One step for its participant.''' A pull and a unit of work that names its participant
-    * ([[ChatTransaction.lockParticipants]]) or writes it otherwise than by an acknowledgement (an attach of its
-    * session, a detach, an archive, the absence sweep, retention's deletion of it) take effect one after the other:
+    * '''One step for its participant.''' A pull and a unit of work that writes its participant otherwise than by an
+    * acknowledgement (an attach of its session, also one that changes no value of the participant; a detach, an
+    * archive, the absence sweep, retention's deletion of it) take effect one after the other:
     * that unit reads the pull's acknowledgement, or the pull is decided wholly after that unit, its caller judged and
     * its participant, the head and the messages read as that unit left them or later. So a pull is as if it had been
     * one unit of work at the moment its acknowledgement is written, in everything it reads of its participant: the
@@ -72,14 +75,22 @@ trait ChatStore {
     * than the one in which it writes the acknowledgement, and write the acknowledgements of several pulls together, as
     * long as it keeps this: where such a unit can have taken effect in between, it decides the pull again in the
     * state in which it writes, `judge` called again ([[PullRule.Decided]]), or fails the pull `conflict-with-writer`.
-    * Between the answer's state and the acknowledgement's, then, no unit of work that names the participant has taken
-    * effect. These can have: acknowledgements, of this participant or of others; a post, whose message lies above the
-    * answer's head and is neither returned nor passed; retention, so that a message it deleted in between can still be
-    * in the answer. No client can tell that from a pull that was one unit of work: none of these waits for a pull or
-    * is waited for by one where a pull is a unit of work that excludes by a lock (a post or a retention pass takes
-    * effect there between a pull's reading of the head and its end), and no answer of a pull depends on an
-    * acknowledgement, so pulls show no order among themselves beyond what the paragraph on pulls of one participant
-    * says.
+    * Between the answer's state and the acknowledgement's, then, no unit of work has written the participant
+    * otherwise than by an acknowledgement. These can have taken effect: acknowledgements, of this participant or of
+    * others; a post, whose message lies above the answer's head and is neither returned nor passed; retention, so
+    * that a message it deleted in between can still be in the answer. No client can tell that from a pull that was
+    * one unit of work: none of these waits for a pull or is waited for by one where a pull is a unit of work that
+    * excludes by a lock (a post or a retention pass takes effect there between a pull's reading of the head and its
+    * end), and no answer of a pull depends on an acknowledgement, so pulls show no order among themselves beyond what
+    * the paragraph on pulls of one participant says.
+    *
+    * A unit of work that names the participant ([[ChatTransaction.lockParticipants]]) and writes nothing of it is
+    * ordered with a pull where the store excludes by making the later of the two wait: the participant is that
+    * unit's until it ends. A store that orders its units where it writes need not order such a unit with a pull,
+    * whose answer it may have read before that unit and whose acknowledgement it may write after it. So naming is
+    * not what a caller relies on here: a unit of work that answers from a participant's acknowledged state and is to
+    * be ordered with that participant's pulls writes the participant, as an attach of its session does
+    * ([[ChatTransaction.reattach]]).
     *
     * '''Empty''' when the room has no active participant of that owner and session key: none when the pull reads it,
     * or none any more when the acknowledgement is decided or written (another unit ended the participant
@@ -292,7 +303,9 @@ trait ChatReads {
   * units. A store refuses a write that breaks one of its invariants (an unknown room or participant, a second
   * participant of one owner and session key in a room, a second person of one owner in a room, a second active holder
   * of one handle, a participant whose kind does not match its columns, a sequence other than the room head plus one, a
-  * second message of one sender and request id, a message whose columns do not match its kind) by throwing.
+  * second message of one sender and request id, a message whose columns do not match its kind, a room whose id or
+  * retention is out of shape, a recipient named twice in one message, an acknowledged sequence below zero) by throwing. What a row breaks by itself is
+  * stated once for the stores that have no schema to refuse it ([[RowChecks]]).
   *
   * '''Exclusion.''' [[lockRoom]], [[lockOrCreateRoom]] and [[lockParticipants]] order units of work; none of them
   * names how. A store that excludes by a lock holds it until the unit ends, and the later unit waits at its call. A
@@ -314,7 +327,7 @@ trait ChatReads {
   * absence sweep are decided from it inside their units of work. The arithmetic of [[seen]] and [[markRead]] is
   * [[Acknowledgement]]'s, written once. A pull's acknowledgement is asked through [[ChatStore.pull]], which says when
   * it is recorded; a store that runs a pull otherwise than as one unit of work writes it by [[seen]] in a unit of work
-  * of its own making. */
+  * of its own making, as the answer's state decided it ([[PullRule.Decided.written]]). */
 trait ChatTransaction extends ChatReads {
   /** The room, for exclusion: of two units of work that call `lockRoom` or [[lockOrCreateRoom]] for the same room, one
     * takes effect after the other and reads, from its call on, what the earlier one left, or one fails with the
@@ -327,7 +340,8 @@ trait ChatTransaction extends ChatReads {
     * nothing of it exists. An id of no participant is named in vain. A caller names here what its operation writes of
     * a participant before it asks for its caller's standing ([[standing]]): where a store excludes by making the later
     * unit wait (it then takes the participants in the order of their ids), no wait for a participant comes after the
-    * judgement. */
+    * judgement. This orders units of work. With a pull that a store runs otherwise than as one unit of work, a unit is
+    * ordered by what it writes of the participant, not by naming it ([[ChatStore.pull]], "One step"). */
   def lockParticipants(ids: Vector[Long]): Unit
   /** As [[lockRoom]], creating the room (no topic, head 0, not archived) when it is absent: of two units of work that
     * call it for an absent room, one creates the room and the other finds it, or fails with the store's
@@ -340,7 +354,9 @@ trait ChatTransaction extends ChatReads {
   /** Makes the agent participant active with the given description and returns it as it is after that. Its activity is
     * set only when one is given; its acknowledged sequence is never touched: an acknowledgement ([[seen]]) takes no
     * part in the exclusion of the room, so one may have taken effect, with its activity, since the caller read the
-    * participant, and the result is the participant with it. */
+    * participant, and the result is the participant with it. It is a write of the participant that is no
+    * acknowledgement whatever it changes, also when every value it is given is the one the participant has: a pull of
+    * the session and the unit that calls it take effect one after the other ([[ChatStore.pull]], "One step"). */
   def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant
   /** Makes the person participant active since `at` with the given display name and description; the read mark and the
     * last-seen time are kept. */
@@ -361,7 +377,9 @@ trait ChatTransaction extends ChatReads {
     * returned, and is never above the room's. Its sight becomes `at`, and its activity the reported one when one is
     * given (only a pull's first read gives one). The participant as it is after that; from this call to the end of the
     * unit no other unit's change of the participant takes effect, as after [[lockParticipants]] for it. Empty when it
-    * is not active (any more). An acknowledgement. */
+    * is not active (any more). An acknowledgement. A store that writes a pull's acknowledgement in a later unit of
+    * work than the one that read the pull's answer gives as `after` what the answer's state decided, the smaller of
+    * the pull's cursor and that state's head ([[PullRule.Decided.reach]]). */
   def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen]
   /** Moves the acknowledged sequence of an active participant forward to `seq`, never backwards and never beyond a
     * head of its room: as for [[seen]], the head of the state in which the participant is written where the unit
@@ -375,6 +393,18 @@ trait ChatTransaction extends ChatReads {
 
   /** Stores the projection in the search index, replacing what the index held for its source. */
   def indexSource(source: SourceProjection): Unit
+  /** [[indexSource]] of each of `sources`, in their order, as one call: what the index holds afterwards, and what it
+    * refuses, are those of the calls made one after another, and nothing else. A store may ask its index which of the
+    * sources it holds as projected already and write the others alone, reading what they need together and not
+    * source by source: a caller that projects again what it holds (the projection at start) gives a unit's sources
+    * in one call, so that a start costs such a store a read for each batch and not one for each retained message.
+    * The caller bounds what one call weighs: the call is made once a batch, or once for each part of a batch whose
+    * bodies are heavier together than its bound ([[blabber.retrieval.MessageIndexer.PartBodyBytes]]) or whose
+    * projections have more chunks together than one source may have
+    * ([[blabber.retrieval.MessageIndexer.PartChunks]]), the parts in the order of the batch, so that neither the
+    * caller nor a store holds the projections of a whole batch of the largest bodies or of the smallest chunks at
+    * once. Nothing for no source. */
+  def indexSources(sources: Vector[SourceProjection]): Unit
   /** Removes every row the search index holds for the source; nothing for a source it does not hold. */
   def purgeSource(id: String): Unit
 

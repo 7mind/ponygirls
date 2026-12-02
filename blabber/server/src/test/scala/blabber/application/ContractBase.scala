@@ -21,6 +21,9 @@ abstract class ContractBase(adapter: StoreAdapter) extends ChatSuite {
       run(adapter.store.use(store => World.create(store, store, Fixtures.limits, PostLimiter.Capacity, othersDirectAllowed, setup).flatMap(body)))
     }
   def label: String = adapter.label
+  /** A store with a test store of the case's own (`inside`) where the adapter puts it ([[StoreAdapter.around]]): the
+    * store a world of the case stands on, and that test store. */
+  def around[S <: blabber.storage.ChatStore](inside: blabber.storage.ChatStore => S): cats.effect.Resource[IO, (blabber.storage.ChatStore, S)] = adapter.around(inside)
   /** A world on a store of its own, beside the test's. */
   def fresh[A](body: World => IO[A]): IO[A] = fresh(SearchSetup.lexical, othersDirectAllowed = true)(body)
   def fresh[A](setup: SearchSetup, othersDirectAllowed: Boolean)(body: World => IO[A]): IO[A] =
