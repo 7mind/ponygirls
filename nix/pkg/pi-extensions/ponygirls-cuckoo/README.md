@@ -21,14 +21,24 @@ numbered record of those objectives and rules that the model keeps current betwe
 - `/cuckoo reports`: view current-branch reports and effective settings.
 - `/cuckoo inquire now`: request a checkpoint even while automatic mode is OFF.
   Command completion walks both words, as well as the existing settings grammar.
-- Press **`i`** in any Cuckoo panel to close it and request the same inquiry.
-- `/cuckoo questions` (or `questions list`): show the standing questions and their stores.
-- `/cuckoo [default|project] questions add TEXT`: add a standing question, asked at
-  every checkpoint. `project` writes the trusted-project store; no prefix or `default`
-  writes the global store. Without `TEXT` the terminal UI prompts for it.
-- `/cuckoo [default|project] questions remove ID`: remove a question by the ID shown in
-  the list. Without a prefix every readable store is searched; without `ID` the
-  terminal UI offers a selection.
+- Press **`i`** in a report panel to close it and request the same inquiry.
+- `/cuckoo questions`: open the standing-questions pane; see
+  [Standing questions](#standing-questions). Outside the terminal UI it prints
+  the list.
+- `/cuckoo [session|project|default] questions list`: print every visible question
+  with its ID, layer and state, then where each layer is stored.
+- `/cuckoo [session|project|default] questions add TEXT`: add a standing question.
+  `session` adds it to this session's records, `project` to the trusted project's
+  file; no prefix or `default` adds it to the global file. Without `TEXT` the
+  terminal UI prompts for it.
+- `/cuckoo [session|project|default] questions remove ID`: remove a question from
+  the layer that defines it. Without a prefix every readable layer is searched;
+  without `ID` the terminal UI offers a selection. Built-in questions cannot be
+  removed.
+- `/cuckoo [session|project|default] questions on ID`, `off ID`, `inherit ID`:
+  switch a question on or off in one scope, or remove that scope's switch.
+  Without a prefix the session is switched. Without `ID` the terminal UI offers
+  a selection.
 - In a report panel, **Enter** focuses the current set or the report of the
   selected checkpoint: the arrows then move through its rules, objectives and
   answers, and **Escape** returns to the list; see [Reading the panel](#reading-the-panel).
@@ -100,33 +110,113 @@ copies into that new session. Opening history does not request model inference.
 ## Standing questions
 
 Standing questions are additional questions the model must answer in every
-checkpoint, next to objectives and rules. They are operator configuration, not
-session state:
+checkpoint, next to objectives and rules.
 
-- Global questions live in `<agentDir>/cuckoo-questions.json`; project questions in
-  `<cwd>/<CONFIG_DIR_NAME>/cuckoo-questions.json` (normally
-  `.pi/cuckoo-questions.json`). Both are small versioned JSON files written by
-  atomic replacement (not a cross-process transaction) and survive sessions,
-  reloads and restarts. Home Manager does not manage or overwrite them.
-- The project file is neither read nor written without Pi's project trust: an
-  untrusted checkout cannot add text to the inquiry.
-- An inquiry asks the global questions, then the project ones. There is no
-  session-scoped list. Limits: 32 questions per store, one line of at most 2000
-  characters each; control characters are removed on entry.
-- Each question has a short ID (`q-…`), unique across both stores. The model
-  echoes it, so answers do not depend on question order or wording.
-- A malformed file, or one ID present in both stores (typically after copying
-  the global file into a project), is a visible configuration fault: badge `!`,
-  one error notification, and an error line at the top of the report panel and
-  of `/cuckoo status`. No inquiry is issued from questions that cannot be read;
+### Layers
+
+A question is defined in exactly one of four layers:
+
+| | Built-in | Global | Project | Session |
+|---|---|---|---|---|
+| Where it lives | the extension | `<agentDir>/cuckoo-questions.json` and `cuckoo-question-switches.json` | `<cwd>/<CONFIG_DIR_NAME>/cuckoo-questions.json` and `cuckoo-question-switches.json` (normally in `.pi/`) | the session's own records |
+| Add, edit, remove | no | global scope | project scope | session scope |
+| Switch on or off | in every scope | in every scope | project and session scopes | session scope |
+| Asked in | every session | every session | this project, if trusted | the current branch of this session |
+
+On or off is a setting of its own, per question and per scope. A question is on
+or off by the narrowest scope that says so: session, then trusted project, then
+global. Where no scope says anything, a built-in question has its shipped
+default and a question you defined is on. A scope can switch the questions that
+its own layer or a broader one defines. In the layer that defines it a question
+is on unless that layer switches it off.
+
+An inquiry asks every question that is on, in the order built-in, global,
+project, session; within a layer in the stored order. A change takes effect at
+the next inquiry. Each checkpoint stores the questions it asked, so saved
+answers stay readable after a question is edited, removed or switched off, and
+a reply is validated against what was actually asked.
+
+Built-in questions have fixed text:
+
+| ID | Default | Question |
+|---|---|---|
+| `limit` | on | What one thing limits delivery now, and since when? Whose rule or which human action would lift it? If it has been the same for a working day, where did you put options to the owner? |
+| `human-waits` | off | Which actions that only a human can take is work waiting on (a merge, an approval, an answer, a message)? For each: who, since when, and where you asked. |
+| `own-rules` | off | Which of your own conventions (rules you set yourself, not the owner or the repository) costs the most time now? Would you change it, and have you told the owner? |
+| `review-loop` | off | For each review in progress: which pass is it, did the last round close more blocking findings than it opened, and what ends the review? |
+
+`/cuckoo default questions off limit` switches `limit` off in the global scope.
+
+### The pane
+
+`/cuckoo questions` opens a pane with the scope tabs of the settings pane:
+`session`, `project`, `global`. A tab shows the questions its layer can see:
+global shows built-in and global questions, project adds the project's, session
+shows all. The columns are the question, the layer that defines it (`From`),
+what the selected scope says (`Here`: `on`, `off` or `inherit`) and the state in
+effect with the scope it comes from (`Effective`). The detail under the list
+shows the selected question in full, its ID and layer, the directory in which the
+scope is saved,
+and a scope that overrides the selected one. The title shows how many questions
+are asked as saved, where the terminal is wide enough. Where it is too narrow
+for all columns the `From` column is dropped and named, then the `Here` column.
+
+| Key | Action |
+|---|---|
+| `↑` `↓` | select a question |
+| `tab`, `←` `→` | change the scope |
+| `space` | switch the selected question on or off in this scope |
+| `r` | remove this scope's switch (inherit) |
+| `a` | add a question to this scope's layer (one-line input) |
+| `e` | edit the text of a question that this scope's layer defines (Pi's editor, opened with the current text; several lines become one) |
+| `d` | remove a question that this scope's layer defines; on a row staged for removal, restore it |
+| `^S` | save the selected scope |
+| `esc` | close; with unsaved changes, discard them and close |
+
+The footer lists only the keys that apply to the selected row. Changes are
+drafts, marked `•` on their row and `*` on their tab, until `^S` saves the
+selected scope: the staged changes are applied to that layer as it is stored at
+that moment and saved once. The drafts of the other scopes stay. A
+new question is on and shows `new •`; a question staged for removal stays in
+its place, dimmed, as `removed •`. Tabs, rows and footer keys also take mouse
+clicks. In an untrusted project the project tab says that project questions
+are ignored and changes nothing.
+
+### Storage
+
+- The global and the project layer each keep two small JSON files in one
+  directory. `cuckoo-questions.json` holds the definitions,
+  `{ "version": 1, "questions": [{ "id", "question" }] }`, and is written only
+  when a definition changes. `cuckoo-question-switches.json` beside it holds the
+  switches, `{ "version": 1, "enabled": { "<id>": true | false } }`; it is
+  written only when a switch changes and is absent when the layer has none.
+  Each file is written by atomic replacement. The two replacements of one save
+  are not one transaction, and neither is a cross-process transaction. The files
+  survive sessions, reloads and restarts. Home Manager does not manage or
+  overwrite them.
+- The session layer is a `cuckoo.questions` entry in the session's records with
+  the questions and the switches together. The latest entry of this session on the current branch
+  holds; an entry copied into another session does not configure it. A forked
+  session starts without the session layer of the session it was forked from.
+- The project files are neither read nor written without Pi's project trust: an
+  untrusted checkout cannot add text to the inquiry or switch a question.
+- Limits: 32 questions per layer, one line of at most 2000 characters each;
+  control characters are removed on entry.
+- Each question has an ID, unique across the four layers; added questions get a
+  short one (`q-…`). The model echoes it, so answers do not depend on question
+  order or wording.
+- A switch whose question no longer exists is ignored and is dropped when its
+  layer is next saved. While the project is untrusted, a save of the session
+  layer keeps the session's switches of questions it cannot see.
+- A malformed file or session entry, or one ID in two layers (typically after
+  copying the global file into a project, or naming a question like a built-in
+  one), is a visible configuration fault: badge `!`, one
+  error notification, and an error line at the top of the report panel and of
+  `/cuckoo status`. No inquiry is issued from questions that cannot be read;
   saved reports stay readable and commentable.
 
-Adding or removing a question takes effect at the next inquiry. Each checkpoint
-stores the questions it asked, so saved answers stay readable after a question
-is edited or removed, and a reply is validated against what was actually asked.
-
-Without standing questions the inquiry text and the saved report format are
-exactly those described under [Cadence and output](#cadence-and-output). A
+With every question switched off the inquiry text and the saved report format
+are exactly those described under [Cadence and output](#cadence-and-output). A
 standing question asks for a report; the prompt states that it is not a new
 task, instruction or authorization. Answers are model self-reports like the rest
 of a checkpoint.
@@ -853,15 +943,15 @@ means no session-local rules were reported. Assistant conventions are not user
 approval or authorization. This is a recall prompt, not a policy enforcement or
 independent provenance-verification mechanism.
 
-With standing questions configured, the inquiry also lists them as JSON and
-the response must carry `"answers":[{"id":"q-…","answer":"…"}]` with exactly one
+When standing questions are on, the inquiry also lists them as JSON and
+the response must carry `"answers":[{"id":"limit","answer":"…"}]` with exactly one
 item per asked question: only `id` (copied exactly) and a nonempty `answer` of at
 most 8000 characters. Missing, duplicate, unknown or extra answers make the
 reply invalid; its raw text and the asked questions are retained. A reply to an
 inquiry without standing questions must not contain `answers`.
 
 New checkpoints use metadata version 6: the reply carries IDs, and the record
-stores the questions the inquiry asked (`id`, `question`, `scope`; none means
+stores the questions the inquiry asked (`id`, `question`, and `scope`: the layer `built-in`, `global`, `project` or `session`; none means
 the reply has no `answers`) and `assigned`, the IDs Cuckoo gave to the reply's
 `null` items in the order listed. IDs are checked and assigned once, when the
 reply is captured; reading a saved report decodes the reply and applies
