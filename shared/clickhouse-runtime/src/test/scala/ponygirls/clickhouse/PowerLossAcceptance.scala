@@ -230,6 +230,8 @@ object PowerLossAcceptance {
         case Left(failure: ClickHouseFailure) if failure.kind != ClickHouseFailure.Kind.Fault =>
           told.put(id, Outcome.Absent)
           if (failure.kind == ClickHouseFailure.Kind.Unavailable) Thread.sleep(Outage)
+        // The writers' queue did not take the unit (it waited behind one in doubt): the unit did not start.
+        case Left(_: ponygirls.runtime.RuntimeFailure) => told.put(id, Outcome.Absent)
         case Left(other) =>
           told.put(id, Outcome.Unknown)
           fault.compareAndSet(null, s"unit $id: $other")
