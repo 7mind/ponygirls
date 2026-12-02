@@ -131,7 +131,12 @@ in {
     # LegacyFreeCheckSuite runs the retained post-deployment check.
     "manure/scripts/check-legacy-free.sql" ]);
   manureTests = backendSource "manure-native-tests-source" (common ++ shared ++ manureSharedTestFixtures ++ [ "manure/generated/scala" "manure/backend/src" "manure/migrations" "manure/server/src" "manure/server/native-image" "manure/tests" ]);
-  backendTests = backendSource "chronicle-backend-tests-source" (runtime ++ tests);
+  # The server's test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures
+  # (sbt test->test): they compile here and run in chronicle-clickhouse-jvm.
+  backendTests = backendSource "chronicle-backend-tests-source" (runtime ++ tests ++ clickhouseRuntimeTests);
+  # The suites of Chronicle's ClickHouse storage: the same test sources, their runner and the fixture it starts.
+  chronicleClickhouseJvmTests = backendSource "chronicle-clickhouse-jvm-tests-source" (runtime ++ tests ++ clickhouseRuntimeTests ++ [
+    "chronicle/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
   sharedJvmTests = backendSource "shared-jvm-tests-source" (common ++ shared ++ sharedModuleTests ++ [ "scripts/junit-gate.py" ]);
   # The runner and the fixture it starts: a ClickHouse server the run owns.
   clickhouseRuntimeJvmTests = backendSource "clickhouse-runtime-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [
