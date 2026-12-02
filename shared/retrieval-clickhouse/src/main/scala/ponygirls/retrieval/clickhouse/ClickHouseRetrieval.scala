@@ -1,6 +1,7 @@
 package ponygirls.retrieval.clickhouse
 
 import cats.effect.IO
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ReadView, StagedTable, WriteView}
 import ponygirls.retrieval.{CandidatePolicy, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit}
 import ponygirls.runtime.RuntimeFailure
@@ -55,11 +56,13 @@ final case class PreferenceRows(kind: String, prefix: String, key: String => Str
   * of their own: a service that commits its own rows with a projection puts both into one unit of the engine.
   * [[units]] is the index as a [[RetrievalStore]] for code with units of its own (the indexing worker). [[tables]]
   * are the staged tables the index reads and writes: the service creates them with the engine's `createTables`,
-  * which is repeatable; the index needs no other layout (its rows in `control` use the table's typed columns).
+  * which is repeatable. Its rows in `control` use the table's typed columns and have a layout with a number
+  * ([[ClickHouseRetrieval.Layout]]), which [[migrate]] brings a namespace to and records.
   *
   * '''What it stores''' ([[Names]] has the name space). In `control`, per source: its head and scope
   * (`retrieval.source`), the indexing job of its head (`retrieval.job`), one row for each `accept` of that job
-  * (`retrieval.accepted`), its publication (`retrieval.publication`). In staged tables: chunks
+  * (`retrieval.accepted`), its publication (`retrieval.publication`); and, while that job can be claimed, the job's
+  * row of the queue (`retrieval.due`), which is all a claim reads to find its job. In staged tables: chunks
   * (`retrieval_chunks`, with the server's text index over their words; `retrieval_parked` for parked heads, in no
   * index) and vectors (`retrieval_vectors_<dimensions>`). A staged row is read only through a row of `control` that
   * names its stage: a head names the stage of its chunks, an `accepted` row the stage of its vectors, a publication
@@ -114,16 +117,59 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
   /** The staged tables of the index: the chunks, the parked chunks and, with a profile, the vectors of its dimension. */
   val tables: List[StagedTable] = List(Names.Chunks, Names.Parked) ++ vectors
 
+  private val queueFloor = new AtomicLong(0L)
+  private val layoutFound = new AtomicBoolean(false)
+  /** A head below which the queue of this index's profile holds no row, now and from now on ([[Queue]] says why a
+    * bound that was once true stays true): a claim declares the queue from it on. 0 until a unit of [[units]] with
+    * a claim has ended well: then the claim reads the whole queue, once. It is what this object has seen and is
+    * kept nowhere else; another object over the same namespace has its own. */
+  private[clickhouse] def floor: Long = queueFloor.get
+  /** Whether a unit of [[units]] that ended well found the namespace laid out as this binary writes it. */
+  private[clickhouse] def verified: Boolean = layoutFound.get
+  /** Takes what a unit found once the unit has ended well: only then is the state it read, with what it wrote, a state
+    * of the store. A unit that failed may have read its own deletes, which no other unit will ever see. */
+  private[clickhouse] def keep(found: Learned): Unit = {
+    found.floor.foreach(head => queueFloor.accumulateAndGet(head, (held, seen) => math.max(held, seen)))
+    if (found.laidOut) layoutFound.set(true)
+  }
+
   /** The index inside the caller's unit of work: every call reads and writes through `view` and takes part in that
     * unit. Nothing here opens or ends a unit. A unit that relied on a claim's lease and is refused by the server once
     * the lease has ended fails with the engine's `lease-ended`, which is the port's `stale-claim` ([[units]] says so
     * for its own units; a caller with units of its own maps it the same way). */
   def on(view: WriteView): RetrievalUnit = new RetrievalWrites(this, view)
+
+  /** One unit's part of laying the namespace out, inside a unit of the caller: for a service that records a layout
+    * of its own in the same unit. Nothing where the namespace's layout row has this binary's number
+    * ([[ClickHouseRetrieval.Layout]]), `config` where it has another. Else it reads a page of the namespace's jobs
+    * from the key `beyond` on (1 000 jobs, with their sources' rows by ranges of keys) and gives each unfinished job
+    * of layout 1 its row of the queue; the unit of the last page writes the layout's row. Returns the key the
+    * caller's next unit goes on beyond, None once the namespace is laid out. A unit writes two rows for a job at the
+    * most: 2 000 row versions, far within the engine's bound of a unit. */
+  def migrate(view: WriteView, beyond: Option[String]): Option[String] = new RetrievalWrites(this, view).layOut(beyond)
+  /** Brings the namespace's rows to the layout this binary writes, in units of `engine`, one for each 1 000 jobs:
+    * what a service calls at its start, after `createTables`. Layout 2 has, for each job that can be claimed, a row
+    * of the queue; a namespace written by an earlier binary (layout 1) holds jobs without one, which no claim would
+    * ever find. Each such job, queued, claimed or returned with a back-off, gets its row here from its own row and
+    * its source's; a finished or superseded job needs none. The last unit records the number.
+    *
+    * Repeatable. A namespace that has the number costs one read. After an interruption the step begins again and
+    * passes over the jobs it has given their rows. It may run beside units of this binary that write the namespace:
+    * every unit is isolated, and one that loses its slot fails `conflict-with-writer` and may be made again. Not
+    * beside an earlier binary, which writes jobs of layout 1 behind it: a service keeps such a binary out by a
+    * layout number of its own, as Haystack does.
+    *
+    * `config` for a namespace whose layout row has another number than this binary's: a later binary wrote it. */
+  def migrate(engine: ClickHouseEngine): IO[Unit] = {
+    def from(beyond: Option[String]): IO[Unit] = engine.write(migrate(_, beyond)).flatMap(next => if (next.isEmpty) IO.unit else from(next))
+    from(None)
+  }
   /** As [[on]], for a unit of the caller that only reads: the view has no call that writes. */
   def reads(view: ReadView): RetrievalReads = new RetrievalViews(this, view)
 
   /** The index as a store: each unit of work is one unit of `engine`, a unit that only reads one that does not wait for
-    * the writers' queue.
+    * the writers' queue. A unit with a claim that ended well leaves this object what it found of the queue
+    * ([[floor]]) and of the namespace's layout, so the next claim reads less.
     *
     * Failures. The four classes every storage port names reach the caller as the engine raises them
     * (`ponygirls.storage.StorageFailure`). The engine's `lease-ended` is no failure of the store: a unit that relied on
@@ -136,7 +182,10 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
     new RetrievalStore {
       def namespace: String = index.namespace
       def controlsIndexing: Boolean = index.controlsIndexing
-      def unit[A](work: RetrievalUnit => A): IO[A] = engine.write(view => work(index.on(view))).adaptError(ClickHouseRetrieval.refused)
+      def unit[A](work: RetrievalUnit => A): IO[A] = engine.write { view =>
+        val unit = new RetrievalWrites(index, view)
+        (work(unit), unit)
+      }.map { (result, unit) => index.keep(unit.learned); result }.adaptError(ClickHouseRetrieval.refused)
       def read[A](work: RetrievalReads => A): IO[A] = engine.read(view => work(index.reads(view))).adaptError(ClickHouseRetrieval.refused)
       def failureCode(error: Throwable): Option[String] = error match {
         case failure: StorageFailure => Some(failure.failureClass.code)
@@ -152,7 +201,18 @@ object ClickHouseRetrieval {
   val CandidatesPerLeg: Int = CandidatePolicy.candidatesPerLeg
   /** Every kind the index writes in a service's `control` table: a store that holds no row of them holds nothing of
     * an index, whatever its staged tables hold (a staged row is read only through such a row). */
-  val Kinds: Vector[String] = Vector(Names.Source, Names.Job, Names.Accepted, Names.Publication)
+  val Kinds: Vector[String] = Vector(Names.Source, Names.Job, Names.Accepted, Names.Publication, Names.Due, Names.Layout)
+  /** The layout of the index's rows in `control` that this code reads and writes, a number for each namespace
+    * (`retrieval.layout`, under the namespace's key). Layout 2: a job that can be claimed has a row of the queue
+    * (`retrieval.due`), which its own row names, and a claim reads the queue alone. Layout 1 was the four kinds
+    * without the queue; no row recorded it, and a job of it is known by its body, which names no row of the queue.
+    * [[ClickHouseRetrieval.migrate]] brings a namespace from 1 to 2. A namespace that this code began has no
+    * layout row until `migrate` is called for it, and needs none: it holds no job of layout 1. */
+  val Layout: Int = 2
+  /** What a claim is refused with (`config`) in a namespace that holds jobs of layout 1. */
+  val EarlierLayout = "the retrieval index holds jobs of an earlier layout, which no claim would find: run migrate with this binary first"
+  /** What `migrate` and a claim are refused with (`config`) in a namespace of another layout than this binary's. */
+  val OtherLayout = "the retrieval index is laid out by a version this binary does not know"
   /** What the engine's refusal of a block whose lease had ended is to a caller of the port. */
   private val refused: PartialFunction[Throwable, Throwable] = {
     case ClickHouseFailure(ClickHouseFailure.Kind.LeaseEnded, _) => RetrievalError("stale-claim", "retrieval claim no longer current")
