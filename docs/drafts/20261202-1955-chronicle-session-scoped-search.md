@@ -71,7 +71,7 @@ filter over more than 20,000 pieces inside a large archive can fail. The in-memo
 the exact ranking of the scope's pieces (`LegPass.Exact` from the start: `ch_search_chunks` by its `session_id`
 index, ordered by full-precision distance, the first 1000): complete by construction, no index pass, no count, never
 `unavailable` for candidates. Its cost is linear in the pieces of the scope's sessions and is not bounded by the
-count of sessions (section 8). The port states it; a third store has to do the same.
+count of sessions (5.7 has the measure). The port states it; a third store has to do the same.
 
 ## 5. The design
 
@@ -105,12 +105,23 @@ yet indexed is found), a read of its own before the session read, which authoriz
 ### 5.3 Authorization (R3)
 
 The scope is resolved to **readable** sessions first, in the read's own state: `SELECT s.id FROM ch_sources s WHERE
-s.id=ANY(…) AND <the visibility predicate>`, and by producer id through an index. Only resolved ids enter the search
-statements. An id that names nothing and an id of a session the caller may not read resolve to the same empty set
-and run the same statements with the same empty array: the same answer (no hit, total 0, the count scope of the
-mode), and no work proportional to the unreadable session's content. Residual: the producer-id lookup reads the
-index entries of the id, one per stored revision, readable or not; a column on `ch_sources` keyed by owner would
-remove that and costs a change of both ingest statements with a backfill (not taken).
+s.id=ANY(…) AND <the visibility predicate>`, and by producer id with one statement over the reader's sessions and
+their heads' rows of `ch_revision_info`. Only resolved ids enter the search statements. An id that names nothing and
+an id of a session the caller may not read resolve to the same empty set and run the same statements with the same
+empty array: the same answer (no hit, total 0, the count scope of the mode), and no work proportional to the
+unreadable session's content. Measured on the owned server (`after/claims.txt`): the answers equal in every mode, the
+same statement texts in the same order, and over 150 pairs of calls in alternating order a median difference of
+-0.72, +0.17 and -0.20 ms (lexical, semantic, hybrid) at medians of 16 to 19 ms.
+
+**No migration.** The first draft of this note took an index on the producer's id (a migration 034). It is not
+taken: the statement needs none to be correct, a schema change of the production store wants the owner's word and
+the repository's down script and tests, and the number 034 stays with the accounts design. Measured
+(`measure/scope-and-lookup.txt`: PostgreSQL 18.7, 200,000 sessions of which the reader owns 180,000, 600,000
+revisions, `ch_revision_info` 324 MB, load 55 to 75): the lookup takes 142 to 155 ms without an index and 29 to 32 ms
+with `CREATE INDEX … ON ch_revision_info((source->>'producerSessionId'),session_id,revision)` (49 MB; built in 0.59
+s under a SHARE lock on that table), the plan still reading the reader's sources. So a scope by producer id costs
+about 0.75 ms per thousand of the reader's sessions today; the index, or a column on `ch_sources` keyed by owner
+(which would also make the lookup read nothing of other owners), is a later decision with these numbers.
 
 ### 5.4 Where each part lives
 
@@ -119,7 +130,7 @@ remove that and costs a change of both ingest statements with a backfill (not ta
 | The scope's type, bound, validation, and the rule of 5.1 and 5.2 | `SessionScope`, `SessionScopePolicy` (new, beside `SearchPolicy`): backend-neutral |
 | The scoped reads | `SearchIndex.search/facets/tags` take a `SessionScope`; the existing signatures stay as final overloads with no scope |
 | The lookup of 5.2 | `ArchiveIndex.producerSessions` |
-| PostgreSQL | `PostgresSearch`: the resolution, one predicate `ch.session_id=ANY(?)` (`s.id=ANY(?)` for facets and tags) where a scope is given, the exact leg; migration 034: `CREATE INDEX … ON ch_revision_info((source->>'producerSessionId'),session_id,revision)` (a SHARE lock on that table while the start builds it) |
+| PostgreSQL | `PostgresSearch`: the resolution (`ProducerSessionRows` for producers' ids), one predicate `ch.session_id=ANY(?)` (`s.id=ANY(?)` for facets and tags) where a scope is given, the exact leg (`SemanticLeg.scoped`); no migration |
 | In memory | `MemorySearch`: the same rule over its reading |
 | Contract | `SearchIndexContract`, `ArchiveIndexContract`: the new cases on both stores |
 | MCP | `Mcp.scala`: the arguments, the schema, the text |
@@ -142,6 +153,31 @@ operations with the CLI's `--session`/`--producer-session` for `search` and `fac
 client (new optional arguments, new text; `get_session`, `get_chunks`, `get_messages` no longer list `sessionId`
 as required). No answer to an existing call changes.
 
+### 5.6 What a member of a shared group can still do with a producer's id
+
+Own first closes the case of a session that its owner has uploaded: nothing another member uploads under the same
+id enters the owner's scope or is read in its place. One window stays. Before the owner's session is uploaded at all
+(a session's first minutes, or as long as it never pauses for the collector's quiet window, section 8), the owner
+owns no session of the id, and a member who uploads a session under it is what the id names for the owner. It is
+bounded by what the member must know: the id of a session that is not archived yet. Pi draws it as a UUIDv7 (48 bits
+of time, 74 random), Claude Code and Codex as UUIDs: not guessable, so the member needs the id from outside the
+archive (a pasted log, a shared screen). Every hit and every `get_session` answer carries `session.ownerId`, and
+`whoami` the caller's id: the tools' text says that what a caller reads as its own has its own id there. A `conflict`
+names only sessions the caller may read. Cases on both stores: `SearchIndexContract` "a producer's session id names
+the reader's own sessions …", `ArchiveIndexContract` "producerSessions: …".
+
+### 5.7 The exact leg, measured
+
+`measure/scope-and-lookup.txt`: a table of `ch_search_chunks`' columns with its session index, vectors of 1024
+dimensions (the example configuration's), 100 sessions of 1,000 pieces each (a transcript of some megabytes; 547 MB),
+warm, the statement's ranking part without the join that authorizes each piece's session: 1 session 28 to 31 ms, 20
+sessions (20,000 pieces, the bound of the existing exact pass) 184 to 189 ms, **100 sessions (100,000 pieces) 0.80 to
+0.92 s**. Linear, about 9 ms per thousand pieces. The configured statement deadline (30 s in the example) is reached
+near three million pieces. When it ends the ranking the caller gets `unavailable`, "semantic candidates incomplete:
+the pieces of the scope's sessions could not be ranked within the statement deadline; name fewer sessions or use
+lexical mode" (`SemanticLeg.scoped`, held by `SemanticLegBudgetTest`): the statement returns the whole window or
+nothing.
+
 ## 6. Options weighed
 
 | Requirement | Option | Cost | Verdict |
@@ -150,7 +186,7 @@ as required). No answer to an existing call changes.
 | R1 | a scope beside the filter, at the port and in MCP; new operations for the WebSocket | two operations, one type | **yes** |
 | R1 | a `session:` term in the lexical query | the query language is PostgreSQL's `websearch_to_tsquery`, not ours; semantic mode has no query language | no |
 | R2 | one argument that takes either id | two namespaces in one field; an id's meaning depends on what exists | no |
-| R2 | `producerSessionIds` / `producerSessionId`, explicit | a lookup index | **yes** |
+| R2 | `producerSessionIds` / `producerSessionId`, explicit | a lookup statement over the reader's sessions (5.3) | **yes** |
 | R2 | a lookup tool (`find_sessions`) | a new tool changes the tool set the relevance evaluation pins (`agent_protocol_v3.mjs`) | later, with a WebSocket operation |
 | R2, not unique | the first match | reads another session silently | no |
 | R2, not unique | scope: the union; read: the one main session, else `conflict` | | **yes** |
@@ -215,8 +251,8 @@ Nothing is built. What it would take, by lag (3, row 4):
   leg is an exact scan of the scope's vectors and is complete; the cases come from the two contracts.
 - **The relevance evaluation**: its genuine-agent leg gives the model the server's tool catalogue through the MCP
   tester (`McpToolModelCodec`, `LiveMcpRunTools.definitions = Mcp.definitions`), so the tools' text is a prompt of
-  that leg, and `AGENTS.md` asks controlled live-provider cases with held-out content for a prompt change. They
-  need a provider; this slice's sandbox has no network, so they are not run here and are named in the report.
-- **Bounds not measured**: the exact leg over a scope at production dimensions (1024 and more). The existing
-  exact pass is trusted to 20,000 pieces; a scope of 100 large sessions can hold more. The statement deadline bounds
-  it as any read.
+  that leg, and `AGENTS.md` asks controlled live-provider cases with held-out content and runtime Context negative
+  controls for a prompt change. Done without a provider: the controlled content and cases
+  (`chronicle/eval/relevance/session-scope-fixtures.json`, held to the real runner's validator by a unit test) and a
+  scripted-agent run through the MCP tester of an owned server (the model is given the new catalogue; its scoped
+  calls are executed). **Not run: the live leg** (no network here); its command is in the evaluation's README.
