@@ -650,7 +650,16 @@ replica), like the pull signals.
   caller before anything is decided, what is acknowledged, what is delivered) is written once (`PullRule`,
   `Acknowledgement`) and every store calls it. The port lets a store read the answer in one state and write the
   acknowledgement in a later one, together with those of other pulls; a pull answers only when its acknowledgement is
-  recorded, so every later unit reads it. PostgreSQL and the in-memory store run a pull as one unit of work.
+  recorded, so every later unit reads it. Such a store writes what the answer's state decided, the smaller of the
+  cursor and the answer's head, and never the cursor: a message stored between the two states is neither returned
+  nor passed, and is not acknowledged either. A pull and a unit that writes its participant otherwise than by an
+  acknowledgement (an attach of its session, also one that changes nothing; a detach, an archive, the absence sweep,
+  retention's deletion) take effect one after the other: where such a unit can have fallen between the two states,
+  the store decides the pull again where it writes, its caller judged again (`PullRule.Decided.written`, which is
+  told what the store knows of the participant since the answer, `PullRule.Since`). A unit that only names a
+  participant and writes nothing of it is ordered with a pull by PostgreSQL's row lock, and the port does not ask it
+  of a store that orders its units where it writes; no unit of the service relies on it.
+  PostgreSQL and the in-memory store run a pull as one unit of work.
   PostgreSQL keeps each sentence by the transactions, row locks and statements of "Order" above, unchanged. A store's
   own failures have four classes
   (`ponygirls.storage.StorageFailureClass`), none of which PostgreSQL raises:
@@ -930,7 +939,16 @@ run on it unchanged. What those legs show is that every case holds when each pul
 unit of work after the one that read its answer; they place nothing between the two. `BatchingPullSuite` does: it
 holds the steps back and puts a post, a detach, an archive, a returning session, the end of a credential or a
 cancellation between a pull's answer and its acknowledgement, through the port and through the service, and
-`BatchingRoutesSuite` fails one step under two requests. `EmberSuite` has no such leg: a client that disconnects cancels a pull where it waits outside the
+`BatchingRoutesSuite` fails one step under two requests. The test store has two modes, for the two things a store can
+tell the rule when it writes. In the first (the legs named `Batching…`, `BatchingPullSuite`) it knows nothing of what
+was written since a pull's answer: the rule compares the participant and the head, and decides the pull again for
+every message stored in between. In the second (`BatchingPullByMarkSuite`, and `BatchingByMarkChatPullSuite` for the
+port's contract) it keeps a count of the writes of each participant that are no acknowledgement, as an adapter keeps
+one with the participant's row: a pull whose participant has the count it had before the answer was read stands
+beside a message stored meanwhile, and any other is decided again. The held cases run in both modes; where the modes
+differ each has its own case (a message in the gap: decided again, or standing with the acknowledgement of the
+answer's state; a cursor beyond the head, where the roster and a returning session's cursor are the answer's `next`;
+an attach of the session as it is with no message stored, which only the count tells). `EmberSuite` has no such leg: a client that disconnects cancels a pull where it waits outside the
 store, between two reads, on every store alike; a cancellation that meets a pull inside the store is the held case.
 The script gates the JUnit XML with `scripts/junit-gate.py` and prints the counts of the whole run, of the suites on
 PostgreSQL (class names containing `Postgres`) and of the others. Without the script's database environment the
