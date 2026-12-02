@@ -66,7 +66,9 @@ trait StorageMaintenance {
     * found so yet, ends Expired at the step; one whose lease has not passed is left as it is. Of an attempt that
     * ended, whichever way, what it staged and no revision holds is removed while the attempt still owns it, never the
     * content its source's revisions hold; an ended attempt that was not committed is forgotten once it is older than
-    * the retention, with the receipts of its parts. */
+    * the retention, with the receipts of its parts. The step is the latest moment at which what an ended attempt
+    * staged goes, and no guarantee that it is there until then: a store may remove it earlier ([[UploadStore]],
+    * ''What is kept''), and what the port answers of the attempt is the same either way. */
   def sweepUploads: IO[Unit]
   /** What only this backend has to do: it changes no answer of any port, only what reads cost the store, and a store
     * without such work does nothing. PostgreSQL merges the pending list of the fragments' trigram index, which every

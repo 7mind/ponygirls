@@ -129,6 +129,47 @@ final class UploadBoundaryTest extends munit.FunSuite {
     assertEquals(archive.messages("a",id,0,100,None).messages.map(_.text),List("question","answer","next question"))
   }}
 
+  // Where PostgreSQL keeps what an ended attempt staged until its sweep (UploadStore, ''What is kept'': the port
+  // promises the removal by the maintenance at the latest and lets a store remove it earlier, so StorageMaintenanceContract
+  // asserts that it is gone after sweepUploads and that every answer of a port stays, and not what is still there before).
+  // PostgreSQL-only: an abort and a failed commit delete no row; the rows stay past the committed counts of the attempt's
+  // epoch, whose tail the attempt still owns, and the attempt is not cleaned; of the steps of a pass sweepUploads alone
+  // deletes them (and, before any pass, the next writer after the head: the case above).
+  test("what an ended attempt staged stays past the committed counts of its epoch, the attempt its tail's owner and not cleaned, until sweepUploads: after an abort and after a failed commit, of an append and of a new source, through every other step of a pass") { database { (config,db,archive) =>
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
+    val steps=new PostgresMaintenance(db)
+    val head=header(3)++pi("u1","s","user","question",1)
+    val answer=pi("a1","u1","assistant","answer",2)
+    val (kept,other)=(source(),source())
+    archive.ingest("a",request(kept,0,head)); archive.ingest("a",request(other,0,head))
+    /** An attempt of `whole` over `base` that received `sent` as its one part. */
+    def staged(identity: SourceIdentity,expected: Int,whole: Content,base: Option[Content],sent: Content): UUID = {
+      val attempt=uploads.open("a",declaration(identity,expected,whole,base)).uploadId
+      send(uploads,"a",attempt,part(0,sent))
+      attempt
+    }
+    // An aborted append, an append whose commit failed, and an aborted upload of a new source.
+    val aborted=staged(kept,1,head++answer,Some(head),answer)
+    uploads.abort("a",aborted)
+    val failed=staged(other,1,head++answer,Some(head),pi("a1","u1","assistant","another answer",2))
+    assertEquals(code(uploads.commit("a",failed)),"content-mismatch")
+    val unborn=staged(source(),0,head,None,head)
+    uploads.abort("a",unborn)
+    /** Of each attempt: its phase, its cleaned mark, whether it owns its epoch's tail, and the message rows of its
+      * epoch past the counts of the epoch's revisions. */
+    def rows(): List[(String,Boolean,Boolean,Int)] = db.transaction(c => List(aborted,failed,unborn).map(attempt =>
+      Sql.one(c,"""SELECT u.phase,u.cleaned,EXISTS(SELECT 1 FROM ch_epochs e WHERE e.id=u.epoch AND e.tail_upload=u.id),
+        (SELECT count(*) FROM ch_epoch_messages m WHERE m.epoch=u.epoch AND m.position>=(SELECT coalesce(max(r.message_count),0) FROM ch_revisions r WHERE r.epoch=u.epoch))
+        FROM ch_uploads u WHERE u.id=?""",attempt)(r => (r.getString(1),r.getBoolean(2),r.getBoolean(3),r.getInt(4))).get))
+    val ended=List(("Aborted",false,true,1),("Failed",false,true,1),("Aborted",false,true,1))
+    assertEquals(rows(),ended,"an abort and a failed commit delete nothing")
+    List(steps.pruneCandidates,steps.deletePurged,steps.tune,steps.sweepStaged,steps.retire).foreach(_.unsafeRunSync())
+    assertEquals(rows(),ended,"no other step of a pass deletes it")
+    steps.sweepUploads.unsafeRunSync()
+    assertEquals(rows(),ended.map((phase,_,_,_) => (phase,true,false,0)),"sweepUploads deletes the rows, releases the tails and marks the attempts cleaned")
+    db.transaction(c => assertEquals(Sql.rows(c,"SELECT message_id FROM ch_epoch_messages")(_.getString(1)),List("u1","u1"),"the two heads keep their rows"))
+  }}
+
   // What the port says of an attempt that an open started beside a purge (UploadStore, ''Purge''). PostgreSQL-only: an
   // open and a purge share no lock, so the open is held at its owner's upload lock, after its check of the source, while
   // the purge commits; in the in-memory archive every two units are ordered and no such attempt exists. The two reads
