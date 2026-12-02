@@ -19,7 +19,7 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
       case Operation.Hello(versions) => IO { Wire.negotiate(versions); Result.Hello(Wire.versions,i.user) }
       case Operation.Ping(nonce) => IO { Check.text(nonce,128); Result.Pong(nonce) }
       case Operation.Pong(nonce) => IO.pure(Result.Pong(nonce))
-      case Operation.Whoami() | Operation.Search(_) => read(ReadAccess.current(i),e.operation)
+      case Operation.Whoami() | Operation.Search(_) | Operation.ScopedSearch(_,_) | Operation.ScopedFacets(_,_) => read(ReadAccess.current(i),e.operation)
       case Operation.Archive(q) =>
         i.requireScope(Scope.Read)
         archivePlan(uid,q).flatMap { (parsed,values) => IO.blocking(Result.Archive(archiveIndex.browse(uid,q,parsed,values))) }
@@ -64,6 +64,12 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
     }
   def searchTags(access: ReadAccess,query: TagSearchQuery): IO[Result] =
     access.blocking(i => Result.Facets(FacetsResult(Nil,Nil,searchIndex.tags(i.user.id,query,access.budget))))
+  /** The scope of a scoped operation. It names at least one id: a read of the whole corpus is `Search` or `Facets`. */
+  private def named(scope: SearchScope): SessionScope = {
+    val value=SessionScope(scope.sessionIds,scope.producerSessionIds)
+    Check(!value.isEmpty,"invalid","a session scope names at least one id")
+    SessionScopePolicy.validate(value); value
+  }
   /** `Search` confined to the sessions `scope` names (SearchIndex, ''Scope''). */
   def search(access: ReadAccess,q: SearchQuery,scope: SessionScope): IO[Result] = query(access,q,scope).map(Result.Search.apply)
   /** `Facets` confined to the sessions `scope` names. */
@@ -82,6 +88,8 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
         Result.Whoami(identity.user)
       }
       case Operation.Search(q) => query(access,q,SessionScope.none).map(Result.Search.apply)
+      case Operation.ScopedSearch(q,scope) => search(access,q,named(scope))
+      case Operation.ScopedFacets(f,scope) => facets(access,f,named(scope))
       case Operation.ArchiveSearch(q) =>
         ArchiveSearchPolicy.page(q.limit)
         access.identity.flatMap(i => archivePlan(i.user.id,q)).flatMap { (parsed,values) =>

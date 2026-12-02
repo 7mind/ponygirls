@@ -162,6 +162,31 @@ class McpSearchGuidanceTest extends munit.FunSuite {
     assertEquals(text.get[Boolean]("isError").toOption,Some(false)); assert(text.downField("content").downN(0).get[String]("text").toOption.get.contains(other.toString))
   }}
 
+  // Specified (CH-M1, R6): the operations an existing client sends are decoded and answered as before; the scope travels
+  // in operations of its own, which answer with the same results.
+  test("Blackbox-GoodCommunication: Search and Facets keep their wire shape; ScopedSearch and ScopedFacets confine them to a scope and answer with the same result types") { ReadSourceFixture.withFixture(_ => IO.pure(vector)) { f =>
+    def source(producer: String): IngestRequest = { val base=Fixtures.snapshot(); base.copy(source=base.source.copy(producerSessionId=producer)) }
+    val one=f.publish(source("pi-one"),"copper one","archive",Nil,Nil).sessionId; val two=f.publish(source("pi-two"),"copper two","archive",Nil,Nil).sessionId
+    def operation(json: String): Result = f.app.operation(f.identity,Wire.decode(ClientEnvelope.codecJson,Wire.parse(s"""{"requestId":"${UUID.randomUUID()}","operation":$json}"""))).unsafeRunSync()
+    val filter="""{"project":null,"gitBranch":null,"after":null,"before":null,"tags":[]}"""
+    val query=s"""{"query":"copper","mode":"Lexical","filter":$filter,"limit":20,"offset":0}"""
+    // The requests of an existing client, member for member.
+    assertEquals(operation(s"""{"Search":{"query":$query}}""").asInstanceOf[Result.Search].result.hits.map(_.session.id).toSet,Set(one,two))
+    assertEquals(operation(s"""{"Facets":{"filter":$filter}}""").asInstanceOf[Result.Facets].result.projects,List(Facet("project",2)))
+    assertEquals(Wire.encode(SearchFilter.codecJson,SearchFilter(None,None,None,None,Nil)).noSpaces,filter,"the filter's wire shape has the five members it had")
+    // A member the filter does not have is not a scope: the generated decoder ignores it, so the scope has operations of its own.
+    assertEquals(operation(s"""{"Search":{"query":${query.replace("\"tags\":[]","\"tags\":[],\"sessionIds\":[\""+one+"\"]")}}}""").asInstanceOf[Result.Search].result.total,2)
+    val scoped=operation(s"""{"ScopedSearch":{"query":$query,"scope":{"sessionIds":["$one"],"producerSessionIds":[]}}}""").asInstanceOf[Result.Search].result
+    assertEquals((scoped.hits.map(_.session.id),scoped.total,scoped.countScope),(List(one),1,SearchCountScope.ExactMatches))
+    assertEquals(operation(s"""{"ScopedSearch":{"query":$query,"scope":{"sessionIds":[],"producerSessionIds":["pi-two","pi-none"]}}}""").asInstanceOf[Result.Search].result.hits.map(_.session.id),List(two))
+    assertEquals(operation(s"""{"ScopedFacets":{"filter":$filter,"scope":{"sessionIds":["$two"],"producerSessionIds":[]}}}""").asInstanceOf[Result.Facets].result.projects,List(Facet("project",1)))
+    // A scoped operation names at least one id, at most 100 of a kind.
+    List(s"""{"ScopedSearch":{"query":$query,"scope":{"sessionIds":[],"producerSessionIds":[]}}}""",s"""{"ScopedFacets":{"filter":$filter,"scope":{"sessionIds":[],"producerSessionIds":[]}}}""",
+      s"""{"ScopedFacets":{"filter":$filter,"scope":{"sessionIds":[${List.fill(101)("\""+UUID.randomUUID()+"\"").mkString(",")}],"producerSessionIds":[]}}}""").foreach(json => assertEquals(intercept[DomainError](operation(json)).code,"invalid"))
+    // A scope member missing: not this model's operation.
+    assertEquals(intercept[DomainError](operation(s"""{"ScopedSearch":{"query":$query,"scope":{"sessionIds":["$one"]}}}""")).code,"invalid")
+  }}
+
   test("Blackbox-GoodCommunication: lexical ordinary terms, phrase, OR and minus match PostgreSQL websearch behavior") { ReadSourceFixture.withFixture(_ => IO.pure(vector)) { f =>
     def publish(text: String): UUID=f.publish(Fixtures.snapshot(),text,"archive",Nil,Nil).sessionId
     val phrase=publish("copper bridge"); val separated=publish("copper narrow bridge"); val tunnel=publish("copper tunnel"); val bridge=publish("bridge")

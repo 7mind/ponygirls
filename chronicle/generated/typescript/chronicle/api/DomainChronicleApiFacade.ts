@@ -108,6 +108,7 @@ import { SearchHit, SearchHit_JsonCodec } from './SearchHit.js';
 import { SearchMode, SearchMode_JsonCodec } from './SearchMode.js';
 import { SearchQuery, SearchQuery_JsonCodec } from './SearchQuery.js';
 import { SearchResult, SearchResult_JsonCodec } from './SearchResult.js';
+import { SearchScope, SearchScope_JsonCodec } from './SearchScope.js';
 import { ServerEnvelope, ServerEnvelope_JsonCodec } from './ServerEnvelope.js';
 import { SessionInfo, SessionInfo_JsonCodec } from './SessionInfo.js';
 import { SessionMessageSearchResult, SessionMessageSearchResult_JsonCodec } from './SessionMessageSearchResult.js';
@@ -239,6 +240,7 @@ class DomainChronicleApiV1_9_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(SearchMode_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => SearchMode_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(SearchQuery_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => SearchQuery_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(SearchResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => SearchResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(SearchScope_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => SearchScope_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ServerEnvelope_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ServerEnvelope_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(SessionInfo_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => SessionInfo_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(SessionMessageSearchResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => SessionMessageSearchResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -383,6 +385,7 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/:#SearchMode": ['1.9.0'],
         "chronicle.api/:#SearchQuery": ['1.9.0'],
         "chronicle.api/:#SearchResult": ['1.9.0'],
+        "chronicle.api/:#SearchScope": ['1.9.0'],
         "chronicle.api/:#ServerEnvelope": ['1.9.0'],
         "chronicle.api/:#SessionInfo": ['1.9.0'],
         "chronicle.api/:#SessionMessageSearchResult": ['1.9.0'],
@@ -467,6 +470,8 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/[chronicle.api/:#Operation]#RemoveMember": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#RetryJob": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#RevokeToken": ['1.9.0'],
+        "chronicle.api/[chronicle.api/:#Operation]#ScopedFacets": ['1.9.0'],
+        "chronicle.api/[chronicle.api/:#Operation]#ScopedSearch": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#Search": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#SearchSessionMessages": ['1.9.0'],
         "chronicle.api/[chronicle.api/:#Operation]#StartMcpTest": ['1.9.0'],
@@ -616,6 +621,7 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/:#SearchMode": { '1.9.0': 'identical' },
         "chronicle.api/:#SearchQuery": { '1.9.0': 'identical' },
         "chronicle.api/:#SearchResult": { '1.9.0': 'identical' },
+        "chronicle.api/:#SearchScope": { '1.9.0': 'identical' },
         "chronicle.api/:#ServerEnvelope": { '1.9.0': 'identical' },
         "chronicle.api/:#SessionInfo": { '1.9.0': 'identical' },
         "chronicle.api/:#SessionMessageSearchResult": { '1.9.0': 'identical' },
@@ -700,6 +706,8 @@ class DomainChronicleApiV1_9_0Meta implements BaboonMeta {
         "chronicle.api/[chronicle.api/:#Operation]#RemoveMember": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#RetryJob": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#RevokeToken": { '1.9.0': 'identical' },
+        "chronicle.api/[chronicle.api/:#Operation]#ScopedFacets": { '1.9.0': 'identical' },
+        "chronicle.api/[chronicle.api/:#Operation]#ScopedSearch": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#Search": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#SearchSessionMessages": { '1.9.0': 'identical' },
         "chronicle.api/[chronicle.api/:#Operation]#StartMcpTest": { '1.9.0': 'identical' },

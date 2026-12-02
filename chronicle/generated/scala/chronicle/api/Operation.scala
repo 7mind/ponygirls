@@ -3448,6 +3448,148 @@ package chronicle.api {
       override protected def LazyInstance: Lazy[BaboonJsonCodec[Operation.ActivityClaimOrderJobs]] = cachedLazyInstance
       override def instance: BaboonJsonCodec[Operation.ActivityClaimOrderJobs] = LazyInstance.value
     }
+    
+    
+    final case class ScopedSearch(
+      query: SearchQuery,
+      scope: SearchScope
+    ) extends Operation with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = Operation.ScopedSearch.baboonDomainVersion
+      override def baboonDomainIdentifier: String = Operation.ScopedSearch.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = Operation.ScopedSearch.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = Operation.ScopedSearch.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = Operation.ScopedSearch.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = Operation.ScopedSearch.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = Operation.ScopedSearch.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = Operation.ScopedSearch.baboonAdtType
+    }
+    
+    object ScopedSearch {
+      def baboonDomainVersion: String = "1.9.0"
+      def baboonDomainIdentifier: String = "chronicle.api"
+      def baboonTypeIdentifier: String = "chronicle.api/[chronicle.api/:#Operation]#ScopedSearch"
+      private lazy val _baboonSameInVersions: List[String] = List("1.9.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("1.9.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "chronicle.api/:#Operation"
+      def baboonAdtType: _root_.java.lang.Class[?] = Operation.getClass
+      def codecJson: BaboonJsonCodec[Operation.ScopedSearch] = Operation.ScopedSearch_JsonCodec.instance
+    }
+    
+    object ScopedSearch_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[Operation.ScopedSearch, BaboonJsonCodec[Operation.ScopedSearch]] {
+      def encode(ctx: BaboonCodecContext, value: Operation.ScopedSearch): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          "query" -> SearchQuery_JsonCodec.instance.encode(ctx, value.query),
+          "scope" -> SearchScope_JsonCodec.instance.encode(ctx, value.scope)
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, Operation.ScopedSearch] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(jsonObject) => for {
+              query <- getField(jsonObject, "query").flatMap(v => SearchQuery_JsonCodec.circeDecoder(v.hcursor))
+              scope <- getField(jsonObject, "scope").flatMap(v => SearchScope_JsonCodec.circeDecoder(v.hcursor))
+            } yield Operation.ScopedSearch(query,scope)
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to ScopedSearch: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = Operation.ScopedSearch.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = Operation.ScopedSearch.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = Operation.ScopedSearch.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = Operation.ScopedSearch.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = Operation.ScopedSearch.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Operation.ScopedSearch]] = Lazy(Operation.ScopedSearch_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[Operation.ScopedSearch]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[Operation.ScopedSearch] = LazyInstance.value
+    }
+    
+    
+    final case class ScopedFacets(
+      filter: SearchFilter,
+      scope: SearchScope
+    ) extends Operation with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = Operation.ScopedFacets.baboonDomainVersion
+      override def baboonDomainIdentifier: String = Operation.ScopedFacets.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = Operation.ScopedFacets.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = Operation.ScopedFacets.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = Operation.ScopedFacets.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = Operation.ScopedFacets.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = Operation.ScopedFacets.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = Operation.ScopedFacets.baboonAdtType
+    }
+    
+    object ScopedFacets {
+      def baboonDomainVersion: String = "1.9.0"
+      def baboonDomainIdentifier: String = "chronicle.api"
+      def baboonTypeIdentifier: String = "chronicle.api/[chronicle.api/:#Operation]#ScopedFacets"
+      private lazy val _baboonSameInVersions: List[String] = List("1.9.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("1.9.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.9.0", "prefix-compact" -> "1.9.0", "prefix-any-mode" -> "1.9.0", "identical" -> "1.9.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "chronicle.api/:#Operation"
+      def baboonAdtType: _root_.java.lang.Class[?] = Operation.getClass
+      def codecJson: BaboonJsonCodec[Operation.ScopedFacets] = Operation.ScopedFacets_JsonCodec.instance
+    }
+    
+    object ScopedFacets_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[Operation.ScopedFacets, BaboonJsonCodec[Operation.ScopedFacets]] {
+      def encode(ctx: BaboonCodecContext, value: Operation.ScopedFacets): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          "filter" -> SearchFilter_JsonCodec.instance.encode(ctx, value.filter),
+          "scope" -> SearchScope_JsonCodec.instance.encode(ctx, value.scope)
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, Operation.ScopedFacets] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(jsonObject) => for {
+              filter <- getField(jsonObject, "filter").flatMap(v => SearchFilter_JsonCodec.circeDecoder(v.hcursor))
+              scope <- getField(jsonObject, "scope").flatMap(v => SearchScope_JsonCodec.circeDecoder(v.hcursor))
+            } yield Operation.ScopedFacets(filter,scope)
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to ScopedFacets: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = Operation.ScopedFacets.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = Operation.ScopedFacets.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = Operation.ScopedFacets.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = Operation.ScopedFacets.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = Operation.ScopedFacets.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Operation.ScopedFacets]] = Lazy(Operation.ScopedFacets_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[Operation.ScopedFacets]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[Operation.ScopedFacets] = LazyInstance.value
+    }
     def baboonDomainVersion: String = "1.9.0"
     def baboonDomainIdentifier: String = "chronicle.api"
     def baboonTypeIdentifier: String = "chronicle.api/:#Operation"
@@ -3564,6 +3706,10 @@ package chronicle.api {
         case activityclaimordersummary: Operation.ActivityClaimOrderSummary => Json.obj("ActivityClaimOrderSummary" -> Operation.ActivityClaimOrderSummary_JsonCodec.instance.encode(ctx, activityclaimordersummary))
         
         case activityclaimorderjobs: Operation.ActivityClaimOrderJobs => Json.obj("ActivityClaimOrderJobs" -> Operation.ActivityClaimOrderJobs_JsonCodec.instance.encode(ctx, activityclaimorderjobs))
+        
+        case scopedsearch: Operation.ScopedSearch => Json.obj("ScopedSearch" -> Operation.ScopedSearch_JsonCodec.instance.encode(ctx, scopedsearch))
+        
+        case scopedfacets: Operation.ScopedFacets => Json.obj("ScopedFacets" -> Operation.ScopedFacets_JsonCodec.instance.encode(ctx, scopedfacets))
       
         case _ => throw new IllegalArgumentException(s"Cannot encode $value: unexpected subclass")
       }
@@ -3725,6 +3871,12 @@ package chronicle.api {
                 
                 case "ActivityClaimOrderJobs" =>
                   Operation.ActivityClaimOrderJobs_JsonCodec.instance.decode(ctx, json)
+                
+                case "ScopedSearch" =>
+                  Operation.ScopedSearch_JsonCodec.instance.decode(ctx, json)
+                
+                case "ScopedFacets" =>
+                  Operation.ScopedFacets_JsonCodec.instance.decode(ctx, json)
       
                 case _ => Left(new IllegalArgumentException(s"Cannot decode $wire to Operation: no matching value"))
               }
