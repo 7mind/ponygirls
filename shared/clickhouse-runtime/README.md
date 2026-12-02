@@ -332,11 +332,29 @@ three `CREATE TABLE` statements. The engine now sends every setting by which a s
 than without it (the rows above marked [E21]), and with them a user whose profile holds any of these settings at another
 value is answered as a user without one (the experiment's last phase; `ProfileSuite` does the same through sessions).
 
+The reads the engine got since are scanned the same way, as the engine sends them now, so 25 reads in all: several
+reads in one statement by keys, by ranges and by both, and a declared table of several prefixes (its rows, aggregates
+over it, and with a unit's own rows beside it). The scan is the follow-up of slice X2
+(`.local/storage-ports/evidence/engine-reads-and-scopes/followup/21x_new_reads_scan.py` and its output, on
+26.10.4.207): the six statements are the requests the engine itself built, replayed, and each of the 1692 settings
+that they do not send themselves, at 2930 values, was added to each of them, 17 565 statements. No setting changes
+what the engine reads of them but `filter`, which was known and which no request replaces, so nothing was added to
+what the engine sends. With `filter = 0` the three statements of several reads answer no row, which is no answer
+for them (the read fails `store-unavailable`), and the table of several prefixes has no rows, as every declared
+table has none under it. Eight settings spell the answers otherwise (below).
+
 Examined and not sent:
 
 - `output_format_json_quote_64bit_integers`, and `compatibility` at ten versions, which moves it: integers travel as
   strings, and the engine reads both spellings. Nothing else of the reads and the writes changed under `compatibility`
   (at `20.8` the server failed one read).
+- `max_block_size`, `group_by_two_level_threshold`, `group_by_two_level_threshold_bytes`,
+  `force_aggregation_in_order` and `serialize_string_in_memory_with_zero_byte`: the rows of the keys of several reads
+  in one statement come back in another order. The order is no part of that answer: the engine takes the rows of the
+  keys by kind and key, and orders the rows of a range itself. `output_format_json_escape_forward_slashes`: a `/` of a
+  text travels with or without a backslash, which is one text. `ProfileSuite` reads several keys of several kinds
+  under each of the six, and under 64-bit integers in quotes, in a session: each answered that statement with
+  another body here, and the engine read the same rows.
 - `output_format_json_named_tuples_as_objects`, `date_time_output_format`, `date_time_input_format`,
   `session_timezone`, `extremes`, `join_use_nulls`, `prefer_column_name_to_alias`, `input_format_allow_errors_num`,
   `apply_deleted_mask`: no answer and no stored row changed. Of every other scanned setting the same holds, or the
@@ -425,8 +443,9 @@ Facts about ClickHouse 26.10.4.207 that the code depends on and the design does 
   the request for that, which no cache, health page or misdirected answer does. A profile's `filter` that is false of
   some rows and names no column: one that names a column fails the opening read of every unit, which has only `head`
   and `stamp`, and one that is false of that read's row leaves it without a row (`store-unavailable` either way,
-  [E21]). And the server's own configuration beyond settings (see "What a profile or a session of the server can
-  change").
+  [E21]); several reads in one statement are one row as well, and fail without it, where a key read, a range read and
+  a declared table read no rows. And the server's own configuration beyond settings (see "What a profile or a session
+  of the server can change").
 - A unit's byte bound is the engine's own measure of its block (512 bytes per row version plus its text in UTF-8), an
   upper bound of what the server reports as written for the same block. Which measure the server applies at 256 MiB
   was not examined.
