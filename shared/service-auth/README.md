@@ -353,6 +353,14 @@ route's check and that unit is refused there, and a refused request has written 
 
 The account read (`account`) reads the configuration before its unit too, and writes nothing.
 
+What stays, found by the review of this correction and with the owner as Q299: `issue` and `revoke` read the
+configuration once, as the first statement of their unit. A switch published off after that read is not seen by
+the unit: while it waits for the owner's lock, during its remaining statements, or between its commit and the
+route's renewal of the session (`AccountPlane.authed(renew = true)`), which reads the configuration again and
+answers `401`. The row is then committed (or the revocation applied) and the reply is the refusal without the
+secret, as before the correction, in a narrower window. The contract's cases publish the switch as the unit
+begins and do not reach it.
+
 `AccountReplies.write` (package `ponygirls.auth.http4s`) writes a dispatcher reply after its transaction committed, for a
 service that keeps its own account boundary: status and body through the service's responder, `Retry-After`, the
 security events, then the cookie effect; what ends with a replaced session is built only for a new session. Users today:
@@ -571,8 +579,11 @@ derivation of an authenticated endpoint inside it (`ImperativeAccountApi.signedI
   they did): the second bound comes with it, on the path the first one took, and no service wires it.
 
 Recorded: the bound is of the process, not of an account, so one session that floods these endpoints can fill the
-queue and have other callers' proofs answered `503` for as long as it keeps it full; what bounds that session is the
-service's request limit per caller.
+queue and have other callers' proofs answered `503` for as long as it keeps it full (a request that succeeds, such
+as a second factor replaced with the right password, counts nothing). Nothing per caller bounds that session on
+these routes: the dispatcher's paths (`AccountPlane.imperative`, `indexing`) do not pass the service's admission of
+authenticated requests (`settings.admitted`, which only the five endpoints behind `authed` call). A share for each
+account is with the owner as Q299.
 
 Recorded, not built (fix 1):
 
