@@ -123,9 +123,9 @@ decision Q295). `ClickHouseQueueSuite` holds what follows.
   a reader once found stays below every row put afterwards. The index's object keeps that bound in memory
   (`floor`), from what a unit of `index.units(engine)` found once it has ended well, and a claim declares the
   queue's table from it on: under at most 49 beginnings of keys, which cover the heads from the bound on and no
-  other. So a claim reads the rows of the jobs that are unfinished now, and not those of every job that was ever
-  finished, which stay in `control` until the engine collects. A new object (a start of the process) reads the
-  whole queue once. A unit that failed moves nothing: it may have read its own deletes.
+  other. So a claim does not read the rows of jobs that were finished before the oldest row that is left; what was
+  put after that row is read with every version of it that `control` holds, until the engine collects. A new
+  object (a start of the process) reads the whole queue once. A unit that failed moves nothing: it may have read its own deletes.
 - **What a claim sends**: the unit's opening read, the statement over the queue (and over the owners' preferences
   in an account-controlled index), the job's row and its source's in one read (`getAll`), the chunks of the head,
   the block, its read-back. **A poll that finds nothing due** sends the opening read and the statement, and no
@@ -135,9 +135,10 @@ decision Q295). `ClickHouseQueueSuite` holds what follows.
 - **What it still costs.** The statement reads every row of the queue from the bound on, with every version of it
   that `control` still holds. The bound is the oldest row that is left, so two things grow a poll. *The jobs that
   are unfinished*: each has a row, read at every poll. *The history since the oldest of them*: a job that was
-  finished after the oldest unfinished job was queued left three versions of its row (put, changed by its claim,
-  deleted), and all of them are read at each poll until the engine collects: 3.2 rows read for each such job were
-  measured ("A queue that holds jobs which cannot be claimed"). While every job is claimed soon after it is
+  finished after the oldest unfinished job was queued left at least three versions of its row (put, changed by its
+  claim, deleted; each renewal of its lease, each return by `fail` and each projection of a kept head that changes
+  what the row holds adds one), and all of them are read at each poll until the engine collects: 3.2 rows read for
+  a job that left exactly these three were measured ("A queue that holds jobs which cannot be claimed"). While every job is claimed soon after it is
   queued, the oldest row is recent and neither is much. A job that stays unfinished holds the bound at its row for
   as long as it stays. Which jobs stay, and what ends each (`RetrievalStatements.due`, `DueRow.of` and the
   writers):
@@ -152,6 +153,12 @@ decision Q295). `ClickHouseQueueSuite` holds what follows.
     of attempts is final, and the job keeps its row and the row's key through every claim and return. It can be
     claimed, and is, each five minutes; it holds the bound all the same. It ends with a publication, a new head, a
     `remove` or a `purge`.
+  - *A job whose claim fails every time* (a head whose page of 500 chunks does not fit the engine's answer bound,
+    "Limits"): it stays queued and holds the bound, until a new head, a `remove` or a `purge`.
+  - *A head without owners*, in an account-controlled index: no account's choice can allow it, the head is parked,
+    its job is queued and the statement never lets it be claimed. It ends with a projection that names owners who
+    allow (the same version is accepted while the row's owners are empty), a new head with owners, a `remove` or
+    a `purge`.
   - Not such jobs: one whose source is not eligible or was removed (it has no row), one of another profile
     (another queue), a claimed job whose worker is gone (it is claimed again once its lease has ended).
 
@@ -428,7 +435,8 @@ the unit 5 ms). A read of `control` costs 4 to 5 ms whatever it returns, and a t
 keys 9 ms each time it is declared: the sources in scope cost 15 ms, with their publications 27 ms. The exact scan of
 the 9.6 MB of vectors is about 25 ms, the chunks of a page of 10 another 15 ms. A hybrid query reads the vectors
 twice and fuses about a thousand candidates. The claim's statement was 26 ms at this size while it read every job
-and every source of the namespace; it reads the queue now ("The worker's units, and what a poll reads"). All of
+and every source of the namespace; it reads the queue now ("The worker's units, and what a poll reads") and grows
+with the queue's rows and, until the engine collects, with their history since the oldest unfinished job. All of
 the others grow with the namespace's rows and, until the engine collects, with their history.
 
 How much of a unit is `fsync`: the two heaviest contract cases with the owned server's data on a tmpfs
@@ -515,9 +523,9 @@ ended, which with no other writer is how long it holds the writers' queue:
   100 000 sources a poll holds the writers' queue for 36 ms where it held it for 319 ms: with the worker's poll
   each 500 ms, 7 % of the queue where it was 64 %. With a job that stays unfinished among the history the figures
   are those of the next section: until the engine collects, a poll grows with the queue's history since the oldest
-  unfinished job. What is left is the
-  unit's opening read and a statement that reads a few granules of `control` (8 192 rows each) whatever the queue
-  holds: the table is declared under beginnings of keys, and the server reads the granules they touch.
+  unfinished job. Under that condition what is left is the unit's opening read and a statement that reads the
+  granules of `control` in which the rows from the bound on lie, a few (8 192 rows each) while few rows are left
+  after the bound: the table is declared under beginnings of keys, and the server reads the granules they touch.
 - **A claim** is one read more than it was (the job's row and its source's by key, after the statement names
   them), which costs about 15 ms at 1 000 sources, and a third of what it was at 100 000. The acceptance and the
   publication are as before but for one row version more in a publication's block; their reads by key cost more in
@@ -561,7 +569,8 @@ of a source of three chunks in the same queue:
 - **What remains once the engine has collected** is (c). By the engine's rule (its design's 5.8 and the Chronicle
   design's 3.2; not built here, and no collection was run for these figures) a pass removes, below its floor, every
   version that is not the newest of its key, and every delete that is the only version left of its key: of a
-  finished job's row of the queue all three versions, in one pass or two; of an unfinished job's row nothing. So
+  finished job's row of the queue every version, in one pass or two; of an unfinished job's row all but its
+  newest version. So
   (c) was written as it would be left: one version of each row. After a collection a poll costs what the
   unfinished jobs are, 51 ms at 10 000 and 173 ms at 100 000 of them (a third of the writers' queue at a poll
   each 500 ms), and grows again with what is finished until the next pass. An index with `defaultEnabled = false`
