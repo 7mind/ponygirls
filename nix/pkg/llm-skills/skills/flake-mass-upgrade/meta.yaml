@@ -1,0 +1,15 @@
+name: flake-mass-upgrade
+description: >-
+  Audit every Nix flake in a workspace directory (its immediate child
+  checkouts, e.g. ~/work/flakes) for upgrades and merge the results into one
+  report: packages, patches and inputs of each flake as in flake-upgrade, the
+  inputs that several flakes share (such as nixpkgs) with one target revision
+  for all of them, and the locks the flakes hold on each other. Reports the
+  entries that changed (every entry with `verbose`); applies changes ONLY
+  after the user reviews and asks, providers first, and never pushes unasked.
+  Builds on the flake-upgrade skill; a helper script is in the appendix.
+  Invoke ONLY when the user explicitly references this skill by name (e.g.
+  "/flake-mass-upgrade", "use the flake-mass-upgrade skill", "audit all flakes
+  here for upgrades"). Do NOT auto-invoke based on topic match, not for a
+  single flake (use flake-upgrade), and not for publishing or lock propagation
+  alone (use flurry).
