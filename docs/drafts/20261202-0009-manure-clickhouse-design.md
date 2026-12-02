@@ -1014,9 +1014,11 @@ headers and 45 000 row versions for its uploads: some tens of MiB of log, and a 
 - **The catalogue's page**: its artifacts in one statement (X2).
 - **Chunks**: no coarse operation of the port would help. What multiplies the rate is several chunks in one block,
   which is the engine's group commit (X3, Q277), and it can form a group only from units that wait in the queue
-  together: today the process gate lets one artifact operation in at a time. Letting chunks pass beside each other
-  is a change of `Artifacts`, not of a port, and has its own analysis (which of the gate's exclusions a chunk
-  needs: against the cleaner, and against the publication and the deletion of its own artifact). Question Q-M2.
+  together: today the process gate lets one artifact operation in at a time, and the storage submits the units
+  of `Artifacts` alone so that no work runs twice (N1). Letting chunks pass beside each other and be members is a
+  change of `Artifacts` and of that rule, not of a port, and has its own analysis: which of the gate's exclusions
+  a chunk needs (against the cleaner, against the publication and the deletion of its own artifact), and that a
+  chunk given back for a member's bounds is failed and sent again by its client. Question Q-M2.
 - **A query's delivery check**: hit by hit in the shared adapter; on the plan's list for all services.
 
 ## 7. Configuration and deployment
