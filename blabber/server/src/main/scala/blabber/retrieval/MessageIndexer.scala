@@ -53,7 +53,8 @@ object MessageIndexer {
     * batch of the largest bodies would be 256 MiB of text and several times that in objects, where one projection
     * at a time was alive before the batch was one call. With this bound and [[PartChunks]] a call is given at most
     * as much text and at most as many chunks as one projection could be, whatever the configuration. Ordinary
-    * messages are far lighter (256 bodies of 4 KiB weigh this bound): a batch of them is one part, and so one call.
+    * messages are far lighter (256 bodies of 4 KiB weigh this bound): a batch of them at ordinary chunk sizes is one
+    * part, and so one call.
     * Both bounds concern the projections of one call only. The unit of work still reads and holds the bodies of its
     * whole batch, up to 256 of them, as it did before the batch was one call: neither is a bound on a start's heap. */
   val PartBodyBytes: Int = Limits.MaxBodyBytes
