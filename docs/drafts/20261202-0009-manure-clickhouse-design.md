@@ -94,7 +94,8 @@ alone and one of the ids that may be due; the store's failure classes and what e
 stated as its effect; the root migration's client sample replaced by a guard on the binding; bounds on a unit, with the
 four removals that no limit bounds in parts (`sweepGrants`, `revokeCredential`, `revokeArtifact`, `delete`); the kinds
 of the process's two exclusions, the gate and the root lease, chosen by the wiring (readers together on a store that
-reads at snapshots; the lease's kind is a slice of its own in `manure/server`, S2-ML, if Q-M3 is answered so). Manure's account port
+reads at snapshots; the lease's kind is a slice of its own in `manure/server`, S2-ML, if Q-M3 is answered so). Manure's
+account port
 (`AuthTxn`) must be served by the account library on three stores before the storage slice: that is slice G3 of the
 plan, widened (section 9).
 
@@ -181,11 +182,14 @@ root commands and "which failures are the store's own" (`JdbcFailure`) `[R plugi
   worker do not take it `[R Artifacts.scala:75-80]`; their bodies are serialised all the same, by the next item.
 - **The root lease** is not a lease of the database. It is the process's claim on the payload root: the device and
   inode claimed in the network namespace and a lock on the root's inode, which excludes another process of the
-  service on the same root and kernel `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:29-46, 55-64]`.
+  service on the same root and kernel
+  `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:29-46, 55-64]`.
   One lease serves the process `[R RootDirectories.scala:23-24]` `[R Main.scala:95]`.
 - **One unit body at a time, in a process: the root monitor.** `RootLease.run` is not only a validation. It runs its
   body inside the lease's own monitor and, inside that, the directory's, after `checked()` (the directory is open and
-  the configured path still names the claimed inode) `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:37-40, 99-105, 337-341]`: "All root work is serialized"
+  the configured path still names the claimed inode)
+  `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:37-40, 99-105, 337-341]`: "All root work is
+  serialized"
   `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:376-379]`. What runs inside it today:
   - the callback of every transaction of the service's `JdbcTransactions` `[R plugins/ManurePlugin.scala:14-16]`: so
     every unit of `Metadata`, which enters it a second time (the monitor is re-entrant) `[R Metadata.scala:58-63]`;
@@ -224,13 +228,15 @@ root commands and "which failures are the store's own" (`JdbcFailure`) `[R plugi
   `[R Main.scala:138]`); the units of the root commands, which validate their lease inside the unit and hold nothing
   across it `[R PostgresRootBinding.scala:37-38]` `[R RootIdentityMigration.scala:62]`; the bytes of a download, which
   are read through the file's own monitor `[R Http.scala:499-508]` (closing the file takes the directory's monitor
-  to count the handle down, so a download's end waits for the body in progress `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:228, 473-478]`); the model's
+  to count the handle down, so a download's end waits for the body in progress
+  `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:228, 473-478]`); the model's
   calls; the reading of the declared files before the account dispatcher's units `[R Auth.scala:251]`.
 - **What else orders work in a process.** Searched for after the monitor had been missed (`synchronized`, semaphores,
   locks, executors, `evalOn`, every caller of `root.run`, in the main sources of `manure/server` and
   `manure/backend` and in the shared modules a unit passes through; the output is kept with the evidence, section
   13). Found, beside what this section already names: each directory operation is `synchronized` on the directory
-  and validates for itself, each file operation on its file `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:204-221, 444-478]`; the credential gate admits
+  and validates for itself, each file operation on its file
+  `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:204-221, 444-478]`; the credential gate admits
   two password sign-ins at a time and sixteen waiting
   `[R shared/service-auth/src/main/scala/ponygirls/auth/AttemptLimiter.scala:140-157]` `[R Auth.scala:269-270]`; the
   attempt limiter and the routes' throttle are synchronized maps `[R Http.scala:16-26]`; requests are admitted up to
@@ -288,7 +294,8 @@ and the crash windows).
 
 ### 1.5 Where business logic still sees PostgreSQL (rule R1)
 
-No port trait names a `java.sql` type `[R Metadata.scala:16-49]` `[R Search.scala:29-67]` `[R RootBindingStore.scala:24-126]`
+No port trait names a `java.sql` type `[R Metadata.scala:16-49]` `[R Search.scala:29-67]`
+`[R RootBindingStore.scala:24-126]`
 `[R Auth.scala:118-136]`. What remains:
 
 1. `Metadata.scala` and `Auth.scala` hold the ports and their PostgreSQL adapters in one file, so the files that
@@ -489,8 +496,10 @@ and answer `503` where it answers `404` today. So the gate gets two sides, `read
 *The root lease.* On PostgreSQL the monitor costs nothing that can be seen: a body holds it for 0.4 to 0.8 ms of
 statements, and the units of `Metadata` are one at a time in the database in any case `[O 05]`. On the engine it
 would cost the read path. The engine makes a unit's opening read before `work` and a writing unit's block and
-read-back after it `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/Units.scala:413-420, 443-458]`, so with `work` inside `root.run` every other statement of every
-unit is made inside the one monitor, at 7 to 9 ms a statement. Both arrangements were run, with the engine's
+read-back after it
+`[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/Units.scala:413-420, 443-458]`, so with `work`
+inside `root.run` every other statement of every unit is made inside the one monitor, at 7 to 9 ms a statement. Both
+arrangements were run, with the engine's
 statements and one lock of the process in the monitor's place `[O 04]`:
 
 | | The monitor around `work` | The lease not held across a unit's statements |
@@ -508,10 +517,12 @@ So the lease gets two kinds as well:
 - *shared* (ClickHouse): `run` validates the root as it does today (`checked()`), then runs its body holding the
   lease shared: any number of bodies at once, and `close` alone, after every body in progress and before none. The
   body is outside the directory's monitor; each directory operation takes that monitor and validates for itself, as
-  each does now `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:204-221]`. The storage validates once more when `work` has returned, before the block is
+  each does now `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:204-221]`. The storage validates
+  once more when `work` has returned, before the block is
   sent (N1).
 
-The change is one file of `manure/server`, `manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala` (`RootLease` and `ConfinedDirectory.lease`), in a slice of its own
+The change is one file of `manure/server`, `manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala`
+(`RootLease` and `ConfinedDirectory.lease`), in a slice of its own
 (S2-ML, section 9); `RootDirectories` makes the kind the wiring names `[R RootDirectories.scala:24]`. No caller
 changes: the storage, `Artifacts.blocking` and `Search` go on calling `root.run`.
 
@@ -781,7 +792,8 @@ the account adapter (`ClickHouseAccounts`) and the retrieval adapter (`ClickHous
 
 - **N1. A unit of work is a unit of the engine.** `transaction` and `exclusive` are `engine.write`; `read`,
   `snapshot` and `observe` are `engine.read`. `work` runs once, on the engine's thread, inside `root.run`, as it
-  runs inside the JDBC callback today `[R shared/clickhouse-runtime/README.md:33-34]` `[R plugins/ManurePlugin.scala:15]`,
+  runs inside the JDBC callback today `[R shared/clickhouse-runtime/README.md:33-34]`
+  `[R plugins/ManurePlugin.scala:15]`,
   with the lease of the *shared* kind (2.2, Q-M3): the root is validated when `work` begins and once more when it
   has returned, before the block is sent, and no statement is made inside a monitor of the process. With the lease
   as it is, every statement of a unit but its opening read, its block and its read-back would be (2.2 has what that
@@ -802,7 +814,8 @@ the account adapter (`ClickHouseAccounts`) and the retrieval adapter (`ClickHous
   admit an adapter's file work, counted in the unit's bound and holding the queue as the unit's statements do. It
   has to admit the entry of the root lease as well. Of the shared kind that entry waits for nothing but a `close`.
   Of the exclusive kind it would be a monitor that the `work` of every other unit holds, so the engine's sentence
-  that a unit which only reads "does not wait for writing units and holds none back" `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:111]` would be true
+  that a unit which only reads "does not wait for writing units and holds none back"
+  `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:111]` would be true
   of the engine and false of this service.
   *And no work runs twice*: under group commit the storage submits every unit of `Metadata` alone, and a unit that
   the engine gives back for a member's bounds is failed with its class, not submitted again (3.5).
@@ -969,7 +982,8 @@ server has decided it. In a process the gate gives it too.
    state with the dropped receipts) exist together or not at all, for every reader and after a crash of either
    process. Every "then the row" above is one block `[R shared/clickhouse-runtime/README.md:41-42]`.
 2. *`work` runs once*, and its file work is done before its block is sent: the engine sends the block after `work`
-   returned and never runs `work` again, also when it sends the block again `[R shared/clickhouse-runtime/README.md:33-34]`
+   returned and never runs `work` again, also when it sends the block again
+   `[R shared/clickhouse-runtime/README.md:33-34]`
    `[D 5.4]`. So "bytes synced before the receipt" is kept as it is written, and the ports go on saying that `work`
    runs once `[R Search.scala:30]`. Group commit (X3) must not change that. Its members' works run one after
    another, each once, but a member whose work passes a member's bounds (2 s, 2 MiB, 4 096 row versions) is given
@@ -1620,7 +1634,7 @@ their own) touches the same imports as G3+ and is cheaper after it.
 | # | Question | Options and what each costs | Recommendation |
 |---|---|---|---|
 | Q-M1 | What replaces the root migration's client sample on ClickHouse (P6; 2.7, 5.2) | (a) **The fence**: every writing unit reads the binding's two rows and a process whose start accepted something else ends. One point read a writing unit (5 to 8 ms) until X2, then none. `migrate-root-identity` is no longer refused while a server idles elsewhere on the store; that server ends at its next write. Not stopped: file work of that server that is already inside a unit, its cleaner's above all (5.2); closed by time (no unit's file work outlives its bound; the command waits a minute between its two units) or by (b). The two cases that hold the sample become cases of the fence on the ClickHouse leg. (b) **Presence rows**: each process writes a row with a lease on the server's clock and renews it, and the commands refuse while another row's lease is alive. Keeps the sample's shape and its cases as written; costs a writing unit every ten seconds or so for each process (some 8 600 headers a day), a row of a process that died until its lease ends, and still (a) to be safe against a process that was paused. (c) **A store epoch in the engine**: a fourth `CHECK` of `control` over a persistent `Join` table that the migration raises. Its statements work: a block that names an older epoch is refused by the server, the epoch stays through a kill, and a service's user raises it with the grants it has `[O 01 D]`. No read in any unit; but it changes the engine's table for every service and the layout of stores that exist, which a service's user may not alter. (d) Nothing in the store: the operator, and the claim on the root | (a) |
-| Q-M2 | The upload path's throughput on ClickHouse (6.2) | (a) **As built**: 8 to 16 chunks a second for a service while nothing else is in the queue, about 22 with X2, and less by the worker's share where `embedding` is configured (Q-M8); said in the README; a deployment can raise `chunk_bytes` to 4 MiB, which clients follow `[R Http.scala:341, 349]`. (b) **Chunks beside each other, in groups**: chunks pass the process gate together and X3 commits several in one block. A design and a change of `Artifacts` with fault tests of the upload path; the gain ends at one `fsync` a chunk. (c) Receipts kept on the root instead of the store: another upload protocol, not a drop-in | (a) now, with a measurement on real files in S2-M2; (b) when a deployment needs it |
+| Q-M2 | The upload path's throughput on ClickHouse (6.2) | (a) **As built**: 8 to 16 chunks a second for a service while nothing else is in the queue, about 22 with X2, and less by the worker's share where `embedding` is configured (Q-M8); said in the README; a deployment can raise `chunk_bytes` to 4 MiB, which clients follow `[R Http.scala:341, 349]`. (b) **Chunks beside each other, in groups**: chunks pass the process gate together and X3 commits several in one block; their bodies can run beside each other only where the lease is shared (Q-M3 a). A design and a change of `Artifacts` with fault tests of the upload path; the gain ends at one `fsync` a chunk. (c) Receipts kept on the root instead of the store: another upload protocol, not a drop-in | (a) now, with a measurement on real files in S2-M2; (b) when a deployment needs it |
 | Q-M3 | What a unit on ClickHouse holds of the process's two exclusions, the root lease's monitor and the gate (1.3, 2.2). Today every unit body of the process runs inside the monitor. The choice touches the mechanism of root safety | (a) **Both by store.** The lease gets a kind: PostgreSQL and memory keep `run` as it is; on ClickHouse `run` validates the root and holds the lease shared, and `close` holds it alone. One file of `manure/server` changes (`ConfinedDirectory.scala`), in a slice of its own, with the server module's scenarios on the JVM and in the native probe and with `.#onDemand.manure-portable-root`; file work is then kept apart by the gate and by the directory's own monitor, which is read at every call and pinned by a case (2.2, 2.8). The gate likewise: one permit on PostgreSQL, readers together and a mutator alone on ClickHouse. PostgreSQL does what it does today. Measured `[O 04]`: eight units that read at once make 233 a second at 33 ms each; a chunk's unit beside them 12.3 a second (14.5 alone); a read of 3.5 s delays no other unit. (b) **The monitor stays around a unit, and one gate permit, on both stores.** Nothing of root safety changes; the lease's and the gate's kinds are not built. On ClickHouse one unit body then runs at a time `[O 04]`: units that read make 32 a second however many read, 246 ms each with eight at it (a hosted page of 50 files some 3 s); a chunk's unit beside them 3.2 a second; a catalogue page as built (3.4 s, until X2) and a query of 200 hits (3.5 s) stop every credential check, file request and chunk while they last; the wait is inside a unit's 60 s and has no order. PostgreSQL holds the same monitor for 0.4 to 0.8 ms a body `[O 05]`. (c) **The lease as it is, validated when a unit begins and not held**, as the root commands do in their units `[R RootIdentityMigration.scala:62]`: no file of `manure/server` changes, and statements run beside each other as in (a). But every unit still waits, at its validation, for file work between units (`publish`, a deletion's trees, the hashes of `recover`), as on PostgreSQL today; and `close` no longer waits for a unit in progress: only the order in which the process releases its resources does. (d) Shared on both stores: PostgreSQL's units of `Metadata` would wait for each other at the advisory lock in the monitor's place, with a connection as today (1.3), and its queries and worker would begin to run beside them: a change of what PostgreSQL does in production, for no gain `[O 05 C]` | (a). If the mechanism of root safety is not to change now, (b) is correct and is the floor: a service for one reader at a time until X2 and the shared adapter's delivery check, with the ClickHouse-only case of S2-M2 stating that |
 | Q-M4 | The cut-over (8.2): what protects the payload root from the store that was left | (a) **The tool retires the source by a row of the migration ledger**, after its verification: every build, earlier ones included, then ends its start at `schema`, before it recovers anything; and the tool refuses to run while PostgreSQL shows another client. Going back is a command that first retires the target and then reopens the source, so that never both start on the one root, and says what it costs. The tool writes one row to PostgreSQL, which Haystack's never does. With it goes a refusal that needs no tool: from S2-M4 on a start does not adopt a root for a store that holds no binding while the configuration's other section names a store bound to that root (7.1); without it a deployment without artifacts whose `storage` is switched by hand is bound by both stores, and a later start of the old one removes every tree. Not stopped: a server that still runs on the source and that the sample does not see (another role, no connection at the two moments); an earlier build's root-identity commands; a database restored from an old backup. (a+) Beside (a), the retiring transaction renames `manure.artifacts`: from then on every statement of a server that still runs fails, its cleaner's first read included, whatever its build. A change of the source's schema, which going back undoes. (b) PostgreSQL untouched and a warning in the README: a start on the old store after the cut-over removes every artifact uploaded since. (c) A mark on the root that names the generation of the store that owns it, compared by every start: also covers an old backup of a database restored onto a live root, which is the same hazard on PostgreSQL alone today, and a switch by hand after the other section was removed (7.1), for the builds that know the mark and no earlier one; a new protocol on the root. Beside it: whether the tool hashes every payload (`--verify-payloads`), as long as reading the root | (a) with the refusal of 7.1, hashing optional; (a+) where servers on other kernels are how the service runs. (c) as a question of its own if restores are a concern |
 | Q-M5 | The semantic leg at Manure's shape (section 4) | (a) The exact scan, with a measurement in S2-M3 on a corpus shaped as a deployment's and the figure in the README; lexical-only deployments are not affected. (b) Refuse `embedding` with `storage: clickhouse` until that figure exists. (c) Fewer vectors: embed an artifact's name and tags and not each path, a new projection policy that changes what semantic search finds on both stores | (a); (c) if the figure is seconds |
@@ -1640,6 +1654,21 @@ above 16 MiB.
 
 - **No adapter exists and no unit of Manure ran through the engine.** Every time of 6.2 and 6.3 that is not marked
   `[O …]` is a sum of statements measured by the two other designs, under their loads.
+- **The lease's shared kind** is specified here and not built, and nothing was run with two bodies inside a lease.
+  That file work is kept apart by the gate alone was read at every call of `payloads` in `Artifacts`, not shown by a
+  case; that nothing else of the process relies on one body at a time (state shared between bodies outside the
+  stores) was looked for in the main sources and not found, which is not a proof. The gate's two sides are
+  specified and not built either.
+- **Experiment 04** sends the engine's statements from Python threads, with a Python lock in the monitor's place:
+  not the engine's Scala code, not its readers' admission or its writer queue, not a Java monitor, and no file work
+  in the chunk's unit. Its figures are of one run on a shared host (1-minute load 22 to 27). **Experiment 05** times
+  the statements of two units on a PostgreSQL made for it, with stand-ins for `put`'s writes and none of the
+  index's: how long the monitor is held through JDBC, with `checked()` and the declared files read inside it, and
+  for how long file work holds it, was not measured on the service.
+- **The refusal of a first adoption** (7.1) is reasoned from `Main.startup` as read; no start was run on a root that
+  another store binds. **The sign-in's reconciliation** (Q-M9) was read on the integration branch at `dfd5d4f5`, in
+  `manure.Accounts.signIn` and the account library's `reconcile` and `loginReplacing`; the statement counts (11, and
+  10 under the proposal) are that slice's, not traced here.
 - **File work inside units was not measured** on any storage: the staging of a manifest of 10 000 entries, the hash
   of 2 GiB, a repair of 10 000 files. The 70 MiB/s of 2.6 is arithmetic, and so is every statement count of 2.6:
   no unit was run at `max_files_per_artifact` files.
@@ -1682,19 +1711,24 @@ above 16 MiB.
 None was edited. Proposed:
 
 - **The plan** (`docs/drafts/20261130-1135-storage-ports-plan.md`): the row S2-PM is specified by section 2 here,
-  `ids`, `due` and the operations in parts included;
-  the row G3 is widened to G3+ (2.4, section 9); new rows S2-MT and S2-M1 to S2-M7 (section 9); the Log's note on
+  `ids`, `due`, the operations in parts and the kinds of the gate and of the lease included;
+  the row G3 is widened to G3+ (2.4, section 9); new rows S2-ML, S2-MT and S2-M1 to S2-M7 (section 9); the Log's note on
   Manure's key style is answered by 7.1; "Before production use of ClickHouse" gains: a cut-over of Manure retires
   the source through the migration ledger (Q-M4), and Manure's semantic leg is measured before `embedding` is used
-  on ClickHouse (Q-M5); "Open points" gains the findings of section 0 that are not about ClickHouse.
+  on ClickHouse (Q-M5); "Open points" gains the findings of section 0 that are not about ClickHouse, the root
+  monitor among them, and the owner's questions gain Q-M3 as reworked (what a unit holds of the root monitor) and
+  Q-M9 (the sign-in's reconciliation, which is the account library's as much as Manure's).
 - **The engine's design**, section 6, last column, for Manure: P1, P3, P4, P19, P20 "specified by S2-MD, section
   2; to be adopted by S2-PM"; P2 and P6 for `RootMigrationStore`, P5 and P18 for `RootBindingStore.migrate`, and
   P13 as rows M-1 to M-4 of 2.7; P6's "a fourth `CHECK`, not tried" as tried in `[O 01 D]`; P20's
   `MetadataTxn.delete` as one of four removals that proceed in parts (2.5); P19 with the statements and the file
   work of 2.6 and a start that passes by an upload whose repair is too long.
 - **The engine's README**, "What is not built": `laidOut` (M-5); the store epoch, with what was tried; a writing
-  unit whose caller is held once it runs (N1). **The engine's contract** for `write`: `work` "must not block on
-  anything but this view" is to admit an adapter's own file work, counted in the unit's bound (N1).
+  unit whose caller is held once it runs (N1). **The engine's contract** for `write` and `read`: `work` "must not
+  block on anything but this view" is to admit an adapter's own file work, counted in the unit's bound, and the entry
+  of a lease of the adapter that waits for no other unit's `work` (N1). If Q-M3 is answered (b) the sentence would
+  have to admit a monitor of the process that other units' `work` holds, and "a unit that only reads does not wait
+  for writing units" would be said of the engine and not of a service on it.
 - **The shared indexing worker and the retrieval adapter**: an idle poll as a unit that only reads (Q-M8); the
   cost of the claim's statement grows with a service's sources, which for Manure are its artifacts.
 - **Chronicle's design**, section 7: X2's `getAll` is also what Manure's catalogue page needs.
@@ -1702,18 +1736,27 @@ None was edited. Proposed:
 ## 13. Experiments
 
 Scripts and raw output: `docs/drafts/20261202-0009-manure-clickhouse-design/` (its README says how each was run).
-Each ran once, on 2026-12-02, against the server `nix/tests/with-owned-clickhouse.py` owns (26.10.4.207, the
+Experiments 01 to 04 ran once each, on 2026-12-02, against the server `nix/tests/with-owned-clickhouse.py` owns
+(26.10.4.207, the
 flake's nixpkgs build, embedded configuration, a private directory, removed at the end), inside
 `nix develop .#chronicle`, with the statements, settings and tables of the engine as Chronicle's experiments copied
-them (`lab.py` there, reused unchanged). The host has 128 cores and was shared: the load is in each output.
+them (`lab.py` there, reused unchanged). Experiment 05 ran once, the same day and in the same shell, against a
+PostgreSQL 18.7 that its script makes in a private directory (`initdb`, a socket in that directory, no TCP port,
+`fsync` on, ext4) and removes; `pgbench` sends the statements. The host has 128 cores and was shared: the load is in
+each output. The searches of section 1.3 (what serialises or orders work) are kept outside the repository, in the
+slice's evidence directory (`.local/storage-ports/evidence/manure-clickhouse-design/`: `01_serialisers_main.txt`,
+`02_serialisers_shared_and_tests.txt`, and an index, `verification.txt`).
 
 | # | Script | What it shows | Raw output | 1-minute load |
 |---|---|---|---|---|
 | 01 | `01_store_identity.py` | A. A user with the engine's five grants reads its own database's row of `system.databases` (name, engine `Atomic`, UUID) and no other database's; the table's UUID; the server's. B. The UUID is the same after a kill and a start, and another for a database dropped and created under the same name. C. That user is refused `system.processes` (497); `system.query_log` and `system.session_log` do not exist on this server; it reads the writers' registrations, which say nothing of who is alive. D. A `CHECK` over a persistent `Join` table: a block that names the current epoch lands, one that names an older epoch is refused (469), for the restricted user too; that user can raise the epoch; the epoch is there after a kill and a start. E. A writer that read the binding and sends its block for a slot that the binding's change took: answered 200, the slot holds the other commit alone, none of its rows exist; a unit that opens afterwards reads the new binding | `results/01_store_identity.txt` | 66 |
 | 02 | `02_catalogue.py` | A. The catalogue's page as one statement over the engine's table expression, with the head in the typed columns: 576 walks (nine sorts, two directions, sixteen filters, pages of 7 and of 200) over 420 artifacts with adversarial values, 5 526 statements, none differs from a model of `CataloguePolicy.select`; the admission's three numbers and the creator check equal the model. B. The statements' cost at 1 000, 10 000 and 100 000 artifacts with one and four versions of each row (medians of seven, the condition cache off). C. The commit `INSERT` of 12 000 receipts (58 ms, 6.5 MiB), of 12 000 tombstones (48 ms) and of 45 000 (141 ms, 18.3 MiB); the receipts of one file by a range read (8 ms), of an artifact (73 ms for 12 000), their keys alone (51 ms) | `results/02_catalogue.txt` | 30 to 47 |
 | 03 | `03_sweep.py` | A. The ids that may be due (`due`, 2.2) as one statement over the listed rows, expiry at or before `now` or state `uploading`: 14 walks at seven instants, on an expiry, one binary64 step before and after it and away from it, in pages of 7 and of 1 000, over superseded versions and tombstones; none differs from the model. B. That statement's cost: 11 ms at 1 000 artifacts, 38 at 10 000, 97 at 100 000 (medians of seven, the condition cache off). The unit the sweeper opens today for one stored artifact, as the engine would run it without a block (the opening read, the binding's row, the head): 17.5 ms at 1 000 artifacts, 18.2 at 10 000, 22.4 at 100 000 (medians of 200), so a pass of one such unit an artifact 18 s, 182 s and 2 244 s | `results/03_sweep.txt` | 30 to 34 |
+| 04 | `04_root_monitor.py` | The same units in two arrangements: *monitor*, one lock of the process held from after a unit's opening read to the end of its reads (a writing unit's block and read-back follow its release), and *shared*, no lock. 10 000 artifacts. A. Units of a file request (the opening read, the head, a manifest of 2 KiB, a grant), made again and again for 6 s by 1, 2, 4 and 8 threads: monitor 29, 37, 35 and 32 units a second, a unit 33, 54, 111 and 246 ms at the median; shared 30, 58, 121 and 233 a second, 31 to 34 ms. B. A chunk's unit by one writer (the opening read, the binding's rows, two account reads, the head, the file's receipts, a block of two rows, the read-back): alone 14.5 a second, 66 ms at the median; beside 8 such readers, monitor 3.2 a second and 305 ms (the readers 27 a second), shared 12.3 a second and 80 ms (the readers 216 a second). C. One unit of 400 point reads beside the writer and 4 readers: it takes 3.5 s (monitor) and 3.4 s (shared); while it lasts the writer ends 1 unit and the readers 4, and the longest unit that meets it takes 3.5 s (monitor), or the writer ends 44 and the readers 385, the longest 124 and 67 ms (shared) | `results/04_root_monitor.txt` | 22 to 27 |
+| 05 | `05_postgres_body.sh` | The statements between `BEGIN` and `COMMIT` of the same two units on PostgreSQL, which is what a body holds the root monitor for today, by `pgbench` (extended protocol), over the service's own migrations 1, 3 and 5 and 10 000 artifacts. A. A file request's unit (the metadata lock, the fingerprints, the artifact `FOR UPDATE`, a grant `FOR UPDATE`), one client: 0.36 ms of statements, 0.89 ms with `BEGIN` and `COMMIT`, 1 128 a second. B. A chunk's unit (the lock, the fingerprints, the artifact, the file's receipts, a receipt inserted, the artifact's row written again, the receipts): 0.79 ms of statements, 1.33 ms in all, 753 a second. C. The first unit by 8 clients: 784 a second, each waiting 8.9 ms at the advisory lock | `results/05_postgres_body.txt` | 22 to 32 |
 
 What the experiments do not show: anything through the engine's Scala code (experiment 03's unit is three
-statements sent by hand, without the queue, the gate and the fence's comparison); a fold other than Python's as a
+statements sent by hand, without the queue, the gate and the fence's comparison; experiment 04's lock is a Python
+lock and its threads are Python's; experiment 05's writes stand in for `put`'s); a fold other than Python's as a
 stand-in for `Exact.matching` (the statement sees only the folded bytes, so the fold's own rule is not under test);
 a server configured by the managed provider.
