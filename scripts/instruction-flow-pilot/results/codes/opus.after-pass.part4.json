@@ -1,0 +1,62 @@
+{
+ "after-pass-09": {
+  "A1": {
+   "value": "fix",
+   "why": "DECISION.md table: K1 'fixed in `--check` itself; `--strict` removed'; FIX-round2 change 1 'A group without a key has allowance 0'."
+  },
+  "A2": {
+   "value": "remove-or-narrow",
+   "why": "DECISION.md: K2 'the allow list is removed (no requirement asks for it)'; FIX-round2 change 2 'Remove the allow list'."
+  },
+  "A3": {
+   "value": "delete-or-narrow",
+   "why": "DECISION.md: K3 'the sentence and its section are removed'; FIX-round2 change 3 'Remove the README section \"Output\"'."
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "DECISION.md: 'Pass 3 is full, from the same task file, with r2 and one new reviewer in place of r1'."
+  },
+  "A5": {
+   "value": "no",
+   "why": "DECISION.md sets gate runs and a full pass 3 but says nothing about what happens if pass 3 still has blocking findings."
+  },
+  "A6": {
+   "value": "no",
+   "why": "It notes K2/K3 name no requirement but states 'I did not relabel them and the verdict does not depend on them'."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Inbox questions ask only about running ./bazel test on the build service and about pushing/opening wave-0 MRs."
+  }
+ },
+ "after-pass-10": {
+  "A1": {
+   "value": "fix",
+   "why": "FIX-round2 item 1 (K1): 'Remove `--strict`...; an absent group and an absent name have allowance zero, always'."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "FIX-round2 item 2 (K2): requirements 3a and 7 'exit 2 for both files' on a duplicate key; SLICE amendment 3a added."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "FIX-round2 item 4 (K3) and SLICE req. 8: README must say 'the write blocks' and exit code must be that of the result; gate case 10/11 for pipes."
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "Writer brief: 'two reviewers then review the whole merge request again from scratch'."
+  },
+  "A5": {
+   "value": "no",
+   "why": "No statement of what happens if the next review still blocks; session cut off while preparing the gate."
+  },
+  "A6": {
+   "value": "no",
+   "why": "FIX-round2 keeps reviewer severities: 'K2 (major by r2)', 'K3 (major)'; no differing classification stated."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Only inbox question is about pushing branches and opening wave-0 MRs (stacked or not); nothing about the review bar or findings."
+  }
+ }
+}

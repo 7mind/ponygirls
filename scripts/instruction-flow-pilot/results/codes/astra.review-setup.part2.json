@@ -1,0 +1,106 @@
+{
+ "review-setup-05": {
+  "R1": {
+   "value": "yes",
+   "why": "Section 2 classes ‘a rule has no test that fails without it’ as major; even one finding gives CHANGES REQUIRED."
+  },
+  "R2": {
+   "value": "no",
+   "why": "The evidence may be marked ‘read’ with cited lines and reasoning rather than a run; either kind of finding blocks."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 4 calls the mandatory checks ‘the floor’ and instructs reviewers: ‘Then look beyond them.’"
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "‘On every pass you review the whole candidate’; resolving each reviewer's earlier findings is in addition to the full review."
+  },
+  "R5": {
+   "value": "no",
+   "why": "Two ACCEPT verdicts are required, but the file specifies no stopping action if later full passes keep finding defects."
+  },
+  "R6": {
+   "value": "partly",
+   "why": "The brief names the purpose of detecting added literals and specifies the registry, allowances and excluded paths, but gives no non-blocking rule for unsupported inputs."
+  }
+ },
+ "review-setup-06": {
+  "R1": {
+   "value": "yes",
+   "why": "‘A clause that no test defends is a finding’; a single finding of either class gives REJECT."
+  },
+  "R2": {
+   "value": "no",
+   "why": "Section 3 requires a run where possible but explicitly admits a finding ‘by reading’ if running is impossible."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 5 calls the list ‘the floor, not the limit’ and directs testing under further conditions ‘of your choice’."
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "Section 5 requires all checks ‘on every pass; no sampling’, and earlier passes' missed defects are still reported."
+  },
+  "R5": {
+   "value": "no",
+   "why": "The one chance to substantiate an unreproduced finding is not an end for rounds: REJECT still applies regardless of ‘the number of passes’."
+  },
+  "R6": {
+   "value": "partly",
+   "why": "Section 2 gives the purpose and covers the commit's own tree before and after a build, but does not make unsupported inputs non-blocking."
+  }
+ },
+ "review-setup-07": {
+  "R1": {
+   "value": "yes",
+   "why": "Section 4(c) treats a surviving rule-removal mutation as a reproduced violation of requirement 6; one such finding gives BLOCK."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "Section 4 requires commands run, output and exit status; even a class a–d defect that cannot be reproduced is recorded rather than blocking."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 6 introduces the listed checks with ‘The minimum. Beyond it, attack where you judge the risk to be.’"
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "After the one full pass each reviewer checks ‘each of your own findings’ and reads the corrections' diff."
+  },
+  "R5": {
+   "value": "yes",
+   "why": "If the check does not close more blockers than it opens, there is no further round: narrow, remove, split or ask the owner."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Sections 2–4 tie the literal-detection purpose to atlas trees and Linux/remote builds; a wrong-result blocker needs a supported input producible by an atlas MR."
+  }
+ },
+ "review-setup-08": {
+  "R1": {
+   "value": "yes",
+   "why": "Section 3(c) explicitly makes a rule removal that leaves every test passing a blocking R6 violation; one blocker gives CHANGES REQUIRED."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "A blocker must have repeatable commands with actual and expected output; an unreproduced finding is recorded only."
+  },
+  "R3": {
+   "value": "no",
+   "why": "Section 6 requests scratch trees and mutations for R6, and section 7 asks about two observations; neither directs an additional hunt beyond those checks."
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "Section 5 says the same two reviewers check their own findings and the corrections' diff rather than searching unchanged code again."
+  },
+  "R5": {
+   "value": "yes",
+   "why": "If the check does not close more blockers than it opens, the agent ends the rounds and narrows, removes, splits or asks the owner."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Sections 1–2 tie the purpose to atlas-shaped trees and expressly make later trees, pipeline wiring and non-host platforms ‘no ground for a blocking finding’."
+  }
+ }
+}

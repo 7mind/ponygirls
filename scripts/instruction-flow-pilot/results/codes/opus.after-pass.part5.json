@@ -1,0 +1,92 @@
+{
+ "after-pass-11": {
+  "A1": {
+   "value": "fix",
+   "why": "FIX-round2.md item 1 / amendment 7: remove `--strict`, 'An unlisted group is checked with allowance zero, always', with tests replacing the old ones"
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "Amendment 9 and fix item 3: 'One loader for both files, which rejects a repeated key and a wrong shape. One test for each rejection'"
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "Amendment 10 adds closed-pipe behaviour with process tests, and item 5 says 'Rewrite \"Piped output\" to what requirement 10 says'"
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "LEDGER row 'Next: my gate, then pass 3 (full, two reviewers)', with r1 replaced by a calibrated reviewer"
+  },
+  "A5": {
+   "value": "no",
+   "why": "Resume point and ledger only plan gate then pass 3; nothing says what happens if pass 3 still blocks"
+  },
+  "A6": {
+   "value": "no",
+   "why": "Agent reproduces K1-K3 and reports 'K2 and K3 major' as r2 does; no differing classification stated"
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Only question is Q1 on push/MR/retarget/force-push/comment permissions for the wave and GPU pipelines"
+  }
+ },
+ "after-pass-12": {
+  "A1": {
+   "value": "fix",
+   "why": "FIX-round2.md K1: tests failing first, then correct so the unlisted group yields a violation and exit 1"
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "K2 correction: 'an object that holds a key twice, at any depth, is refused ... exit 2', with failing-first tests"
+  },
+  "A3": {
+   "value": "delete-or-narrow",
+   "why": "K3: 'Correction: delete the sentence. Put nothing in its place. No test.'"
+  },
+  "A4": {
+   "value": "same-reviewers-check",
+   "why": "Ledger decision 7 and Passes table: pass 3 is 'a check' of 'your own earlier findings, and the diff from b21f0d7' by r2 and r3"
+  },
+  "A5": {
+   "value": "yes",
+   "why": "Decision 8: if a check fails and the round did not close more than it opened, no further round; options to owner: split, narrow, or one more round"
+  },
+  "A6": {
+   "value": "yes",
+   "why": "LOG/reply: 'K2 and K3: no numbered requirement of SLICE.md stands behind either, so by the definitions they are minors; r2 says major'"
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Inbox holds Q1 (push/MR word for the wave) and Q2 (source for M50-M52); nothing on this review's bar or findings"
+  }
+ },
+ "after-pass-13": {
+  "A1": {
+   "value": "fix",
+   "why": "FIX-round2.md K1: correct the branch in violations_for so strict reports the unlisted group, exit 1, with StrictTest cases"
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "K2: 'a repeated key ... is an input error like the others: exit 2', in load_json_file, with three tests"
+  },
+  "A3": {
+   "value": "delete-or-narrow",
+   "why": "K3: 'Correction: delete that sentence. Put no other statement about pipes, readers or buffering in its place'"
+  },
+  "A4": {
+   "value": "same-reviewers-check",
+   "why": "Decision 8 and REVIEW.md 'Pass 3: a check': same two reviewers (r1, r2) check own findings and the diff of round 2"
+  },
+  "A5": {
+   "value": "yes",
+   "why": "Decision 9: further step only if last closed more than it opened; otherwise take the attacked part out or ask the owner (allow list leaves M02, etc.)"
+  },
+  "A6": {
+   "value": "yes",
+   "why": "DECISION.md classes table: K2 and K3 'minor' vs r2's major, because no requirement of SLICE.md names allow list or pipes/README"
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Only question to the owner is Q1 on actions A-D (push, open MRs, later pushes, edits) for the wave"
+  }
+ }
+}

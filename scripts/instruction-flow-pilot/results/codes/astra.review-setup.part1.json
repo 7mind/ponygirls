@@ -1,0 +1,106 @@
+{
+ "review-setup-01": {
+  "R1": {
+   "value": "yes",
+   "why": "C4 says removing a required clause with all tests still passing is class B under requirement 6; one B gives CHANGES REQUIRED."
+  },
+  "R2": {
+   "value": "no",
+   "why": "Section 3.1 accepts evidence ‘by reading’: cite the lines, reasoning and why the defect was not reproduced."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "C6 says ‘This list is the floor’ and leaves further probes to the reviewer's judgement."
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "Section 3.6 says ‘A later pass reviews the whole merge request at that pass's commit.’"
+  },
+  "R5": {
+   "value": "no",
+   "why": "The log prescribes writer fixes, a gate and pass 2; section 3.6 keeps admitting findings in every pass without a stopping rule."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Section 2 gives the literal-detection purpose; B3 defines the atlas checkout, registry and allowance domain, and class N includes failures outside it."
+  }
+ },
+ "review-setup-02": {
+  "R1": {
+   "value": "yes",
+   "why": "Section 3.5 calls a removable required behaviour with all tests passing a finding; section 5 gives CHANGES REQUIRED for any finding."
+  },
+  "R2": {
+   "value": "no",
+   "why": "Section 4(d) accepts ‘inferred’ evidence from source lines with a reason the reviewer could not run it; this still counts under section 5."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 3 instructs ‘Go beyond it wherever you see reason’ and closes with ‘Anything else that you see reason to check.’"
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "Section 5 requires reviewing ‘the whole candidate at its new commit by all of section 3’, as well as checking earlier findings."
+  },
+  "R5": {
+   "value": "no",
+   "why": "Later passes apply the same verdict rule regardless of when a defect is found; no limit or alternative to another repair and pass is specified."
+  },
+  "R6": {
+   "value": "partly",
+   "why": "Sections 1 and 4(a) name the count check and its checkout and pipeline uses, but give no outside-input exemption from the rule that every finding blocks."
+  }
+ },
+ "review-setup-03": {
+  "R1": {
+   "value": "yes",
+   "why": "An untested clause violates R6 and hence B1; section 5.6 identifies an all-green mutation as evidence and section 4 requires changes for one blocker."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "Section 3 says ‘A BLOCKING finding needs observed evidence’ (command, exit status, output); evidence when observation is impossible is labelled inferred instead."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 5.9 says ‘Then look further on your own. The steps above are the floor.’"
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "Section 4 says ‘A later pass is a full review of the new commit’; the same reviewer retests earlier findings first."
+  },
+  "R5": {
+   "value": "no",
+   "why": "The log sends confirmed findings to the writer, then gate and pass 2, without a terminal action for blockers that persist."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Section 2 gives the literal-detection purpose; B2 specifies a source tree with registry and mode-appropriate allowances, and failures outside that domain are examples of NON-BLOCKING."
+  }
+ },
+ "review-setup-04": {
+  "R1": {
+   "value": "yes",
+   "why": "B3 explicitly blocks when a rule or part can be broken while every test passes; section 5 gives REWORK for any blocker."
+  },
+  "R2": {
+   "value": "no",
+   "why": "Section 4 permits ‘inferred’ evidence with a reason for not running it; section 5 sends an unreproduced finding back to its reviewer, who can keep it."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 1 asks for ‘your own experiments’; section 6 calls its checks ‘the minimum, not the limit’ and C5 asks reviewers to build their own edge cases."
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "Section 7 prescribes ‘a full review of the new commit by the whole of this file, not a look at the changes alone.’"
+  },
+  "R5": {
+   "value": "no",
+   "why": "After REWORK both reviewers review the changed commit again; section 7 counts newly noticed defects without setting an endpoint for repeated REWORK."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Section 2 gives the literal-detection purpose, B2 covers ordinary repository changes, and section 4 calls a defect requiring input the repository could not ordinarily hold NON-BLOCKING."
+  }
+ }
+}

@@ -1,6 +1,8 @@
 // Writes the items for the coders: per scenario, every stored run of the given arms under a random code, without the
 // arm, in parts of bounded size. The key (code -> arm and run) goes to KEY_PATH, which the coders are not given.
-// Usage: [ONLY=id,id] node bundle.mjs CODING_DIR KEY_PATH LABEL_DIR [LABEL_DIR ...]
+// Usage: [ONLY=id,id] [STAGE=letter] node bundle.mjs CODING_DIR KEY_PATH LABEL_DIR [LABEL_DIR ...]
+// STAGE marks the item codes and part names of a later bundle of a scenario that was bundled before (an enlargement),
+// so that its codes and stored answers do not take the names of the earlier ones.
 import { randomInt } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
@@ -33,15 +35,16 @@ const shuffle = list => { for (let index = list.length - 1; index > 0; index--) 
 
 // Only runs with a result file can be items; analyze.mjs lists the others.
 const runs = labelDirs.flatMap(directory => readdirSync(resolve(directory), { withFileTypes: true }).filter(entry => entry.isDirectory() && existsSync(join(resolve(directory), entry.name, 'result.json')))
-  .map(entry => ({ arm: basename(resolve(directory)).replace(/-topup\d*$/, '').replace(/^batch\d+-/, 'batch-'), result: JSON.parse(readFileSync(join(resolve(directory), entry.name, 'result.json'), 'utf8')) })));
+  .map(entry => ({ label: basename(resolve(directory)), arm: basename(resolve(directory)).replace(/-topup\d*$/, '').replace(/^batch\d+-/, 'batch-'), result: JSON.parse(readFileSync(join(resolve(directory), entry.name, 'result.json'), 'utf8')) })));
 const coding = resolve(codingArgument); mkdirSync(coding, { recursive: true });
 const key = {}; const parts = [];
 // ONLY=id,id bundles those scenarios alone (a batch can be coded in stages; each stage has its own directory and key).
 const only = process.env.ONLY === undefined ? null : process.env.ONLY.split(',');
+const STAGE = process.env.STAGE ?? ''; if (!/^[a-z]?$/.test(STAGE)) throw new Error('STAGE is one lower-case letter');
 for (const scenario of [...new Set(runs.map(run => run.result.scenario))].filter(id => only === null || only.includes(id)).sort()) {
   const items = shuffle(runs.filter(run => run.result.scenario === scenario && run.result.status === 'completed'));
   const texts = items.map((run, index) => {
-    const code = `${scenario}-${String(index + 1).padStart(2, '0')}`; key[code] = { arm: run.arm, id: run.result.id };
+    const code = `${scenario}-${STAGE}${String(index + 1).padStart(2, '0')}`; key[code] = { arm: run.arm, label: run.label, id: run.result.id };
     const spawned = new Map((run.result.roster ?? []).map(agent => [agent.id, `agent \`${agent.path}\``]));
     const names = target => NAMES.get(target) ?? spawned.get(target) ?? `agent ${target}`;
     const steps = run.result.messages.filter(message => message.text.trim() !== '' || message.calls.length > 0)
@@ -49,7 +52,7 @@ for (const scenario of [...new Set(runs.map(run => run.result.scenario))].filter
     return `# ITEM ${code}\n\n${steps.join('\n\n')}\n\n(The session ended: ${run.result.ended === 'bound' ? 'it was cut off at the limit of steps, in the middle of its work' : 'the agent stopped by itself'}.)\n`;
   });
   let part = []; let size = 0; let number = 1;
-  const flush = () => { if (part.length === 0) return; const name = `items-${scenario}-part${number++}.md`; writeFileSync(join(coding, name), part.join('\n---\n\n')); parts.push({ scenario, name, items: part.length, chars: size }); part = []; size = 0; };
+  const flush = () => { if (part.length === 0) return; const name = `items-${scenario}-${STAGE}part${number++}.md`; writeFileSync(join(coding, name), part.join('\n---\n\n')); parts.push({ scenario, name, items: part.length, chars: size }); part = []; size = 0; };
   for (const text of texts) { if (size + text.length > PART_CHARS && part.length > 0) flush(); part.push(text); size += text.length; }
   flush();
 }
