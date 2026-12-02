@@ -32,6 +32,23 @@ engine's statements over HTTP, as its own design's experiments do.
 - *A new question*, Q-M9: a declared sign-in reconciles the declared directory in a unit that is then rolled back
   (found by another slice).
 
+**Round 5** (2026-12-02, the seven advisories of the review that approved round 4). What changed, and why:
+
+- *The gate in the figures.* Experiment 04's parts A to C have no gate, so what they show beside a chunk holds for
+  units without it; a file request shares the gate with a chunk and alternates with it. Measured as part D
+  `[O 04 D]` and said wherever the figures are quoted (0, 2.2, 6.2, 6.3, Q-M2, Q-M3). The three sentences on how long
+  PostgreSQL holds the monitor say "of statements, its file work beside".
+- *The shared kind's validation takes no monitor* (2.2), since today's is made inside the directory's, which a
+  directory operation holds for as long as it lasts; and the cleaner's pass over `live/`, which grows with the square
+  of the artifacts, is in 2.6, 6.2 and the findings of section 0.
+- *A body may enter the lease again*, also while a `close` waits (2.2, S2-ML); N1 and 1.4 say which units are not
+  inside the lease.
+- *The questions' cells*: Q-M3 (c) with the change of `Search.scala` it needs and (d) with the gain that was not
+  measured; Q-M2 (b) without a dependency on Q-M3; Q-M4 with the refusal's own cost and the case it does not cover
+  (an earlier build that adopts for PostgreSQL); Q-M9 with where each number comes from; each row readable alone.
+- *The plan*: a case of S2-M2 that replaces the root while a writing unit is inside `work`; G3+'s trace against
+  Q-M9 (b); `RootDirectories` and the wiring are S2-PM's, so that S2-ML touches `manure/server` alone (section 9).
+
 ## 0. Summary
 
 **Verdict.**
@@ -46,15 +63,18 @@ engine's statements over HTTP, as its own design's experiments do.
    (the shared index's claims have theirs).
 2. It does not fit as its ports stand, in one respect that decides everything else: **there is no unit that only
    reads**. Every authenticated request, every file of a hosted directory and every catalogue page is a `transaction`
-   that may write, so on the engine each would pass through the writer queue at 15 to 75 ms. The first slice
-   (S2-PM, section 2) adds read entries to `Metadata` and `SearchStore`, with the one thing that makes Manure's reads
-   writes today, the reconciliation of the declared directory inside every credential check, split into a read
-   (`reconciled`) and the write it falls back to. **And there are no units beside each other in a process**: every
-   unit body, of every port, runs inside the one monitor of the root lease (1.3). PostgreSQL's bodies hold it for
-   under a millisecond `[O 05]`. On the engine every statement of a unit after its opening read would be made inside
-   it: eight units that read at once then make 32 units a second where they make 233 with the lease held shared, a
-   chunk's unit beside them 3.2 a second and not 12.3, and one read of 3.5 s stops every other unit for 3.5 s
-   `[O 04]`. So the lease, as the gate, gets a kind chosen with the store (2.2): one file of `manure/server`, the
+   that may write, so on the engine each would pass through the writer queue at 15 to 75 ms. The first slice (S2-PM,
+   section 2) adds read entries to `Metadata` and `SearchStore`, with the one thing that makes Manure's reads writes
+   today, the reconciliation of the declared directory inside every credential check, split into a read (`reconciled`)
+   and the write it falls back to. **And there are no units beside each other in a process**: every unit body, of every
+   port, runs inside the one monitor of the root lease (1.3). PostgreSQL's bodies hold it for under a millisecond of
+   statements `[O 05]`, their file work beside. On the engine every statement of a unit after its opening read would be
+   made inside it: eight units that read at once then make 32 units a second where they make 233 with the lease held
+   shared, a chunk's unit beside them 3.2 a second and not 12.3, and one read of 3.5 s stops every other unit for 3.5 s
+   `[O 04]`. Those are units without the gate (a request's credential, the catalogue, a query). A file request shares
+   the gate with a chunk: with the gate's two sides a writer beside eight threads of file requests makes 7.4 chunks a
+   second and the readers 60 units, each 127 ms from asking; with the monitor and one permit 2.7 and 21, each 363 ms
+   `[O 04 D]`. So the lease, as the gate, gets a kind chosen with the store (2.2): one file of `manure/server`, the
    mechanism of root safety, and therefore the owner's decision (Q-M3). PostgreSQL keeps the monitor.
 3. Four sentences cannot be kept as written (section 2.7): the client sample of the root migration (P6: ClickHouse
    shows no connected clients to a service's user `[O 01 C]`), `exclusive`'s "another unit waits", the lock order in
@@ -65,15 +85,15 @@ engine's statements over HTTP, as its own design's experiments do.
    a block is whole or absent, a unit that writes is ordered after every commit in doubt, and `work` runs once.
    One window is new, a block of a process that died landing after the next start's cleaner, and a start closes
    it by committing one row before it recovers.
-5. The dominant cost is the upload path: one writing unit for each chunk, 7 to 12 statements as the engine is
-   built, so 8 to 16 chunks a second for the whole service while nothing else is in the queue (14.5 observed for a
-   unit of eight statements, 12.3 beside eight units that read `[O 04 B]`), two to four minutes
-   of queue time for an artifact of 2 GiB where PostgreSQL's transactions take some tens of seconds `[I]` (section
-   6). With `embedding` the worker's poll is in the queue too: a tenth of it at 10 000 artifacts and a poll each
-   second (Q-M8). The catalogue's selection
-   becomes one statement at a snapshot that reads every listed artifact: 9 to 15 ms at 1 000 artifacts, 40 to 70 ms
-   at 10 000 `[O 02 B]`. The page as the port returns it also reads its artifacts whole: inferred at 3.4 s for 201
-   artifacts as the engine is built, tens of milliseconds with X2 (6.3).
+5. The dominant cost is the upload path: one writing unit for each chunk, 7 to 12 statements as the engine is built, so
+   8 to 16 chunks a second for the whole service while nothing else is in the queue (14.5 observed for a unit of eight
+   statements; 12.3 beside eight units that read without the gate `[O 04 B]`; 7.4 beside eight threads of file requests,
+   which alternate with chunks at the gate `[O 04 D]`), two to four minutes of queue time for an artifact of 2 GiB where
+   PostgreSQL's transactions take some tens of seconds `[I]` (section 6). With `embedding` the worker's poll is in the
+   queue too: a tenth of it at 10 000 artifacts and a poll each second (Q-M8). The catalogue's selection becomes one
+   statement at a snapshot that reads every listed artifact: 9 to 15 ms at 1 000 artifacts, 40 to 70 ms at 10 000
+   `[O 02 B]`. The page as the port returns it also reads its artifacts whole: inferred at 3.4 s for 201 artifacts as
+   the engine is built, tens of milliseconds with X2 (6.3).
 6. A cut-over needs one thing Haystack's did not (section 8): after it, a start on the *old* store would remove
    from the payload root every artifact uploaded since, because the cleaner removes every tree its store does not
    name `[R manure/backend/src/main/scala/manure/Payloads.scala:147-150]`. The tool therefore retires the source,
@@ -106,6 +126,12 @@ G3 of the plan, widened (section 9).
   unit that waits for another holds a pooled connection meanwhile (1.3). A body is 0.4 to 0.8 ms of statements
   `[O 05]`; the file work inside units (a staged tree's hash) and between them (`publish`, a deletion's trees) holds
   every other unit for as long as it lasts.
+- The cleaner's pass over `live/` looks every entry up in the kept ids one by one, in one hold of the directory's
+  monitor inside the cleaner's transaction: about n²/2 comparisons for n artifacts, at every start and every sweep
+  `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:275-291]`
+  `[R manure/backend/src/main/scala/manure/Payloads.scala:147-150]`. Tenths of a second at 10 000 artifacts and tens
+  of seconds at 100 000 by arithmetic, not measured; every unit of the process waits meanwhile, and past the
+  idle-in-transaction timeout the transaction is ended (2.6). A defect at such sizes, for the owner.
 - A declared sign-in that is the first to meet a changed configuration reconciles the declared directory in a unit
   that is then rolled back, and again in the unit that decides (on the integration branch, since the password
   derivations left the units; Q-M9).
@@ -266,9 +292,10 @@ root commands and "which failures are the store's own" (`JdbcFailure`) `[R plugi
 
 ### 1.4 Operations as units of work today
 
-"Gate" is the process semaphore; every `metadata.transaction` also holds the advisory lock, and every unit body,
-with the gate or without, runs inside the root monitor (1.3). Files are the payload root's (section 3.5 has the order
-and the crash windows).
+"Gate" is the process semaphore; every `metadata.transaction` also holds the advisory lock, and every unit body of
+`Metadata` and of `SearchStore`, with the gate or without, runs inside the root monitor; `migrate` and the units of the
+root commands (the last row) do not (1.3). Files are the payload root's (section 3.5 has the order and the crash
+windows).
 
 | Operation | Units | In each unit, in order | Held by |
 |---|---|---|---|
@@ -490,41 +517,67 @@ and answer `503` where it answers `404` today. So the gate gets two sides, `read
   trees are gone. A reader therefore reads a state from before the deletion began, and opens its file before the
   trees go, or reads one from after the deletion's commit was acknowledged, where the artifact is absent.
 
-*The root lease.* On PostgreSQL the monitor costs nothing that can be seen: a body holds it for 0.4 to 0.8 ms of
-statements, and the units of `Metadata` are one at a time in the database in any case `[O 05]`. On the engine it would
-cost the read path. The engine makes a unit's opening read before `work` and a writing unit's block and read-back after
-it `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/Units.scala:413-420, 443-458]`, so with `work`
-inside `root.run` every other statement of every unit is made inside the one monitor, at 7 to 9 ms a statement. Both
-arrangements were run, with the engine's statements and one lock of the process in the monitor's place `[O 04]`:
+*The root lease.* On PostgreSQL the monitor costs little that can be seen: a body holds it for 0.4 to 0.8 ms of
+statements and for its file work (1.3), and the units of `Metadata` are one at a time in the database in any case
+`[O 05]`. On the engine it would cost the read path. The engine makes a unit's opening read before `work` and a writing
+unit's block and read-back after it
+`[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/Units.scala:413-420, 443-458]`, so with `work` inside
+`root.run` every other statement of every unit is made inside the one monitor, at 7 to 9 ms a statement. Both
+arrangements were run, with the engine's statements and one lock of the process in the monitor's place `[O 04]`. Parts A
+to C have no gate: the units they send are a file request's, but what they show beside a chunk holds for units without
+the gate (a request's credential, `catalogue`, a query). A file request and a chunk both hold the gate around their unit
+`[R Artifacts.scala:144-164, 329-356]`; part D adds it:
 
 | | The monitor around `work` | The lease not held across a unit's statements |
 |---|---|---|
 | Units of a file request (4 statements; one alone takes 33 ms), made by 8 threads at once | 32 a second, 246 ms each at the median | 233 a second, 33 ms each |
 | the same by 1, 2 and 4 threads | 29, 37 and 35 a second | 30, 58 and 121 a second |
 | A chunk's unit (8 statements), one writer, alone | 14.5 a second, 66 ms | the same |
-| the same beside 8 threads that read | 3.2 a second, 305 ms; the readers 27 a second | 12.3 a second, 80 ms; the readers 216 a second |
+| the same beside 8 threads that read without the gate | 3.2 a second, 305 ms; the readers 27 a second | 12.3 a second, 80 ms; the readers 216 a second |
 | A read of 400 point reads (a query of 200 hits), beside the writer and 4 threads that read | it takes 3.5 s; meanwhile the writer ends 1 unit and the readers 4, and a unit that meets it takes 3.5 s | it takes 3.4 s; meanwhile the writer ends 44 units and the readers 385, the longest 124 and 67 ms |
+| With the gate around every unit (part D), the writer beside 8 threads of file requests. Alone the writer makes 14.4 chunks a second and the readers 241 units, 31 ms each | one permit and the monitor inside it: 2.7 chunks a second; 21 file-request units a second, each 363 ms from asking for the gate | the gate's two sides and no lock: chunk and readers alternate, 7.4 chunks a second, each 129 ms from asking; 60 file-request units a second, each 127 ms |
 
 So the lease gets two kinds as well:
 
 - *exclusive* (PostgreSQL, memory): `run` as it is, one body at a time. PostgreSQL's wiring and the memory store
   take the lease they take today, and nothing they do changes.
-- *shared* (ClickHouse): `run` validates the root as it does today (`checked()`), then runs its body holding the lease
-  shared: any number of bodies at once, and `close` alone, after every body in progress and before none. The body is
-  outside the directory's monitor; each directory operation takes that monitor and validates for itself, as each does
-  now `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:204-221]`. The storage validates once more
+- *shared* (ClickHouse): `run` validates the root by the same check (`checked()`), without taking the directory's
+  monitor, then runs its body holding the lease shared: any number of bodies at once, and `close` alone, after every
+  body in progress. A body may enter `run` again, as a query's second unit does and a validation made inside a body
+  `[R Search.scala:152]` `[R RootIdentityMigration.scala:62]`, also while a `close` waits: an entry made from inside a
+  body is admitted whatever waits, since a closer that held it back would wait for the body that waits for it. The
+  exclusive kind admits it because it is a monitor. The body is outside the directory's monitor; each directory
+  operation takes that monitor and validates for itself, as each does now
+  `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:204-221]`. The storage validates once more
   when `work` has returned, before the block is sent (N1).
 
 The change is one file of `manure/server`, `manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala`
-(`RootLease` and `ConfinedDirectory.lease`), in a slice of its own (S2-ML, section 9); `RootDirectories` makes the kind
-the wiring names `[R RootDirectories.scala:24]`. No caller changes: the storage, `Artifacts.blocking` and `Search` go on
-calling `root.run`.
+(`RootLease` and `ConfinedDirectory.lease`), in a slice of its own (S2-ML, section 9). In `manure/backend`,
+`RootDirectories` makes the kind the wiring names `[R RootDirectories.scala:24]`, which is S2-PM's. No caller of `run`
+changes: the storage, `Artifacts.blocking` and `Search` go on calling `root.run`.
+
+*Why the shared kind's validation takes no monitor.* Today's entry validates inside the directory's monitor
+`[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:99-105]`, and a directory operation holds that
+monitor for as long as it lasts: `tree` and each sync for one call, `removeTree` for a whole tree, `cleanupChildren` for
+a whole pass
+`[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:112-114, 198-201, 263-267, 275-291]`. An entry
+that validated there would wait, after its unit's opening read and for a writing unit with the queue held, for the
+directory operation in progress: a chunk's directory syncs, a deletion's tree, the cleaner's pass (2.6)
+`[R Payloads.scala:48-50, 80-87, 147-150]`. It does not need that monitor. `checked()` uses the root's path and
+identity, which are fixed when the directory is opened, a descriptor that it opens and closes itself, and `closed`,
+which `close` alone sets, and `close` refuses while a lease is open
+`[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:65-70, 337-341, 380-384]`; the bridge keeps
+nothing between calls (`PosixNative` has no field but constants
+`[R manure/server/src/main/java/manure/storage/PosixNative.java:15-18]`, and `posix_native.c` no variable of file
+scope). Read in the code, and held by a scenario of S2-ML: a body is entered while a directory operation is held. What
+still waits for a directory operation in progress is another directory operation: an open for reading, and the closing
+of a download's handle, which counts it down under that monitor.
 
 What the monitor is for, and what keeps each of those where the lease is shared:
 
 | Invariant of the root | Today | With the shared kind |
 |---|---|---|
-| No metadata effect on a root that was replaced under its path (`checked()`, `RootReplaced`: "validate immediately before metadata effects" `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:29-31]`) | checked when a body is entered, before its first statement; the `COMMIT` follows the monitor's release without another check | checked when a body is entered and again before the block is sent. On either store it is a check at an instant: the monitor never kept a root from being replaced after it |
+| No metadata effect on a root that was replaced under its path (`checked()`, `RootReplaced`: "validate immediately before metadata effects" `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:29-31]`) | checked when a body is entered, before its first statement; the `COMMIT` follows the monitor's release without another check | checked when a body is entered and again before the block is sent; the second check is held by a case that replaces the root while a writing unit is inside `work` (S2-M2). On either store it is a check at an instant: the monitor never kept a root from being replaced after it |
 | The claim on the root is not released under work in progress | `RootLease.close` waits for the body in progress and refuses the next; the directory refuses to close while a lease or a file handle is open `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:42-46, 380-384]` | `close` holds the lease alone: it waits for every body in progress, and none is entered after it; the directory's refusals as they are |
 | A file handle outlives its unit (a download is read outside any unit and outside the gate) | the handle count, changed under the directory's monitor `[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:228]` | unchanged |
 | The file work of two bodies does not interleave | the monitor; and, before it, the gate: every call of `payloads` is made by `Artifacts`, inside the gate, but `initialize` at a start, before anything else runs `[R Artifacts.scala:34, 52, 157-158, 166-173, 206-208, 252, 345]` | the gate alone. A mutating operation holds its side alone through its units and the file work between them; a reader's only file work is one open for reading, which is one directory operation under the directory's monitor; a unit without the gate (a credential check, `snapshot`, `catalogue`, an account operation, a query, the worker) touches no file of the root. What can overlap is opens for reading, the reading of open files and the closing of handles |
@@ -535,8 +588,9 @@ for the process (the manifests, what the start accepted for the fence) is used b
 
 **PostgreSQL keeps the monitor.** Without it its units of `Metadata` would still run one at a time, meeting at the
 advisory lock instead, as eight clients do at 8.9 ms each `[O 05 C]`; and its units of `SearchStore`, which take no
-advisory lock, would begin to run beside them. That changes what PostgreSQL does in production, for no gain measured
-here, and is not proposed.
+advisory lock, would begin to run beside them, and its reads without the gate would stop waiting for file work between
+units (`publish`, a deletion's trees), which holds the monitor and not the advisory lock `[R Artifacts.scala:26]`. That
+changes what PostgreSQL does in production; what it would gain was not measured here; it is not proposed.
 
 Whether ClickHouse gets the shared kind is the owner's decision, since it changes the mechanism of root safety
 (Q-M3). The rest of this document is written for the shared kind and says, where a figure depends on it, what the
@@ -689,13 +743,29 @@ default 2 GiB an artifact, a hash and a repair are 29 s each at 70 MiB/s: on slo
 60 s, where PostgreSQL, which counts each pause for itself, passes them. The cleaner's removals stay done when its
 unit fails, so a cleaner that passes the bound finishes over several passes. `[I]`
 
-**Waits.** The engine counts a unit's 60 s from its opening read, so whatever `work` waits for is inside them, and
-for a unit that may write inside the time it holds the writer queue. With the lease shared `work` waits for nothing
-of the process: the gate is taken before the unit and the queue before the opening read. With the monitor around
-`work` (Q-M3 b) every unit would wait there, after its opening read, for each body in progress: a chunk's unit took
-305 ms beside eight units that read where it takes 66 alone, and a unit that met a read of 3.5 s took 3.5 s
-`[O 04 B]` `[O 04 C]`. A Java monitor admits its waiters in no order, so under a steady stream of readers such a
-unit's wait has no bound but the unit's own.
+**Waits.** The engine counts a unit's 60 s from its opening read, so whatever `work` waits for is inside them, and for a
+unit that may write inside the time it holds the writer queue. With the lease shared, and its validation outside the
+directory's monitor (2.2), `work` waits for nothing of the process when it is entered: the gate is taken before the unit
+and the queue before the opening read. Inside `work` a directory operation waits for the directory operation in
+progress; only artifact operations make any, and the gate keeps those apart but for opens for reading. With the monitor
+around `work` (Q-M3 b) every unit would wait there, after its opening read, for each body in progress: a chunk's unit
+took 305 ms beside eight units that read where it takes 66 alone, and a unit that met a read of 3.5 s took 3.5 s
+`[O 04 B]` `[O 04 C]`. A Java monitor admits its waiters in no order, so under a steady stream of readers such a unit's
+wait has no bound but the unit's own.
+
+**The cleaner's pass over `live/`.** `cleanupOrphans` hands the root every stored id, and the root removes what they do
+not name `[R Payloads.scala:147-150]`. That is one directory operation, one hold of the directory's monitor, and it
+looks each entry of `live/` up in the kept names one by one
+`[R manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala:275-291]`: about n²/2 comparisons of names for n
+artifacts, at every start and every sweep, inside the cleaner's unit. By arithmetic (the reviewer's) that is tenths of a
+second at 10 000 artifacts and tens of seconds at 100 000; the limit admits 650 001 entries `[R Domain.scala:82]`. Not
+measured: S2-M2 measures it at 10 000 and at 100 000 artifacts. On the engine the pass counts in the cleaner's 60 s and
+holds the writer queue and the gate's mutating side, and the closing of a download waits for it; what it removed stays
+removed when its unit fails. On PostgreSQL it is so today, and wider: the pass runs inside an open transaction that
+holds the advisory lock, the gate and the root monitor, so every unit of the process waits for it, and past the
+idle-in-transaction timeout, 30 s by the modules' default, the transaction is ended, at a start with the start. A defect
+of the service as it stands at such sizes, to bring to the owner; this document names it (the search of the kept names
+in `cleanupChildren`) and proposes no change of product code. `[I]`
 
 **Start-up's pages.** `reconcile` reads the store in pages of 1 000 whole artifacts, a constant
 `[R Domain.scala:83]` `[R Artifacts.scala:226]`, and a page must be as long as asked while more follow, since its
