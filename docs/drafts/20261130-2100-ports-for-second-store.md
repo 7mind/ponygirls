@@ -1732,3 +1732,132 @@ branch:
   answered with the record, held once); for a maintenance step (the pass ends alike, the next pass finds the step's
   work done). They state what the base did already, so none fails on it; mutation m13 (an unknown outcome made again
   in place) fails them on every leg.
+
+### 10.7 The worker's sites without a case, and the class in its four lines (slice S2-PC1-2, 2026-12-02)
+
+Branch `agent/chronicle-worker-repeat-sites`, from `827f49b91`. The two advisories that the second review of S2-PC1
+left: cases, and one field of four log lines. No behaviour of the worker, no sentence of a port and no statement of
+PostgreSQL changed. Evidence in `.local/storage-ports/evidence/chronicle-worker-repeat-sites/` (index
+`verification.txt`).
+
+**A1. Where the worker makes a refused unit again.** `Worker` (`Models.scala`) makes a unit again in three places:
+`again` (a unit of a claimed job, the line `job unit repeated … unit=<name>`), `fencedRecord` (a hold's record, the
+same line) and `claimed` (the claim, `job claim repeated`). Twenty-three calls go through them (the evidence's
+`sites.md` lists each with its port call and its case). Fifteen had a case that armed a refusal there. The review
+named seven without one; the code confirms the seven and has an eighth, the last row:
+
+| Call | `unit=` | Port call | Calls of the models (annotation, embedding), with and without the refusal |
+|---|---|---|---|
+| `deferLarge` | `defer` | `defer`: a class lane gives a large job back | 0, 0 |
+| `Windows.keep` | `continueAnnotation` | `continueAnnotation`: a kept answer's write | 2, 1: the kept answer is not asked again |
+| `Windows.rejected` | `rejectAnnotation` | `rejectAnnotation(…,prefix)`: a rejection in a window's chain, after a kept prefix | 3, 1 |
+| `Windows.renewed` | `renew` | `renew` between two asks (three callers: after a rejection, after a kept answer, after a rejection in a chain) | 2, 1 each |
+| `Windows.annotate` | `discardPartial` | `discardPartial`: a stored partial answer that no longer resumes | 1, 1 in the attempt that discards |
+| `Windows.embed` | `discardCheckpoints` | `discardCheckpoints`: parts accepted under another batch size | 0, 2: the annotation is not asked again |
+| `holdProvider` (through `fencedRecord`) | `holdProvider` | `holdProvider`: a provider hold's record | 1, 0 at the hold; 2, 1 when the job completed after it |
+| `laneIteration` (through `claimed`) | (the claim's line) | `claimInLane`: a lane's claim of the waiting order | 1, 1 |
+
+Every case before claimed through `Worker.once`, today's order: the lanes' claim called the same wrapper from another
+place, and no case reached that call.
+
+Each new case of `StoreFailureContract` runs its arrangement twice in one store, on two jobs: as it is, and with the
+site's unit refused once for another writer. It asserts of both runs the same expected values: the job as the store
+keeps it, its window's ledger, its partial answers, its accepted parts, its counts of claims and reservations, the
+calls of each model, and every line of the attempt but a repeat's; and of the refused run, that it asked the store
+for the unit exactly once more and logged the one line of its repeat with the unit's name. The failing store
+(`ArmedFailures`) needed no extension. The renewal between two asks shares its port operation with the heartbeat
+beside the attempt, whose first renewal comes 30 s after the attempt began: the case asserts that the store took
+exactly one renewal, so a heartbeat that had come first would fail it and not pass for it.
+
+**Mutations** (`mutations/round-1/summary.txt`): the wrapper removed at one site, nine times (each of the eight, and
+the provider hold's record both without its repeat at once and outside `fencedRecord` altogether), each applied alone
+to the slice's product and reverted. Each failed exactly the new case of its site, on the in-memory archive and on
+PostgreSQL (the lanes' claim: its one case in both forms of the failure), and no other of the contract's 33 cases;
+all compiled. Without its wrapper a unit of the attempt leaves the job held (`database-transient`, the attempt given
+back) where the run without a refusal completes or defers it: after a kept answer's refused write the attempt ends
+with one call of the model made and none of its answer kept. The lanes' claim without it fails as a claim fails and
+takes no job. A provider hold's record outside `fencedRecord` is not recorded, and the job keeps its lease; without
+only its repeat at once it is still written, after the failure back-off, and the missing line of the repeat alone
+shows it.
+
+**A2. The class in the four lines.** `job failed`, `job held`, `job failure not recorded` and `job claim failed`
+named a storage failure by `exceptionClass` (or `class`) and `sqlState`: what the backend reported and the backend's
+own code. A failure of the stores' common type has neither: its line read `exceptionClass=ponygirls.storage.
+StorageFailure sqlState=unavailable` for every class, and the class of what its backend reported where it carries
+that. Each of the four lines now ends with one more field when the failure is a second store's (which failures:
+below):
+
+    job failed jobId=… code=worker-fault exceptionClass=ponygirls.storage.StorageFailure sqlState=unavailable origin=… reason=unknown httpStatus=unavailable storageCode=unit-too-large
+    job held jobId=… code=database-transient sqlState=none class=StorageFailure stage=Annotation consecutive=1 nextAttemptAt=… storageCode=unit-too-long
+    job failed jobId=… code=database-transient sqlState=none class=StorageFailure stage=Annotation consecutive=10 nextAttemptAt=none storageCode=conflict-with-writer
+    job failure not recorded jobId=… failureCode=worker-fault code=worker-fault exceptionClass=ponygirls.storage.StorageFailure sqlState=unavailable origin=… storageCode=conflict-with-writer
+    job claim failed code=worker-fault exceptionClass=ponygirls.storage.StorageFailure sqlState=unavailable origin=… storageCode=conflict-with-writer
+
+- **The name.** A start's line and a repeat's line name the class's code `code` (`chronicle failure stage=migrate
+  code=unit-too-large …`, `job unit repeated … code=conflict-with-writer`), and so does the shared indexing worker.
+  The routes' lines (`Http.handle`) have no field: they say the class in words. In the four lines `code` is taken: it
+  is the code of the job's failure (`worker-fault`, `database-transient`), which is what `fail` records, and `job
+  failure not recorded` already has two codes, told apart by a prefix (`failureCode`, `code`). The field follows that
+  line: a prefixed code, `storageCode`, after `StorageFailure.code`, the function that answers it.
+- **Which failures.** A failure of the common type, bare or with what its backend reported; and a failure that an
+  adapter classified with `ConflictWithWriter` or `UnitTooLarge` (`StorageFailureClass.beyondPostgres`), as a start's
+  line names both forms (`Main`). One question, `Worker.storageCode`.
+- **PostgreSQL's lines are the ones they were**, character for character, by construction: for a failure without a
+  code the statement that logged the line before logs it, with the same template and arguments (the `None` branch of
+  each of the five statements; the native server's logger prints a field as `name=argument=value`, so a line built
+  with an empty last argument would not have been the same line there). `PostgresFailures.failure` gives no failure
+  that has a code: `PostgresFailuresTest` holds it for all 170 failures of the runtime. The lines themselves are held
+  whole, for every class PostgreSQL raises as its adapter classifies it, by a case of `StoreFailureContract` that
+  passed on the product before the change; and with failures that PostgreSQL itself raised by the cases that were
+  there (`TransientPublicationTest`, `TransientRecordContract`, `ContextWorkerRecoveryContract`,
+  `ProviderHoldContract`, `AnnotationContinuationTest`), none of which changed. The provider's `job held` and `job
+  failed` are not touched: a provider's failure is no storage failure.
+- **Cases** (`StoreFailureContract`, four, on each store): each line for each class a second store raises that
+  reaches it. `job claim failed`: a refusal beyond the repeats, a unit too large, too long, an unknown outcome. `job
+  failed`: a unit too large (the three forms) and an unknown outcome. `job held` and the `job failed` of the last hold
+  in a row: a refusal beyond the repeats (both forms) and a unit that ran too long. `job failure not recorded`: a
+  charged failure's record for every class, and a hold's record refused as too large. They failed on the product
+  before the change (`failing-first/`).
+- **One existing assertion changed**, because the field requires it. "a unit that the store goes on refusing … is
+  made again a bounded number of times …" compared the whole `job held` line of a refusal raised as the common
+  type: `… consecutive=1 nextAttemptAt=<end>` is now `… consecutive=1 nextAttemptAt=<end>
+  storageCode=conflict-with-writer`.
+
+**Found and not changed.**
+
+- **For the slice that gives the ClickHouse storage its jobs (A2) or selects it (A7): one spelling of a class's
+  code.** On the ClickHouse storage as built, `Failures.ofStore` classifies `unit-too-long` and `outcome-unknown`
+  itself, with the engine's code as the state, and passes the two other classes on as the common type. So on that
+  store the worker's four lines will read `sqlState=unit-too-long` or `sqlState=outcome-unknown` without
+  `storageCode`, while `conflict-with-writer` and `unit-too-large` read `storageCode=…`. Both name the code. That
+  slice chooses one spelling: the adapter passes all four on as the common type, or the lines give the field to
+  every failure of a common class that no PostgreSQL adapter raised (which needs a way to tell whose
+  `DeadlineExceeded` it is).
+- **`window failed`, the retirement line and `chronicle/docs/operations.md` do not carry the field.** `window failed
+  … code=… exceptionClass=… origin=…` (an annotation or embedding stage's failure, logged before the job's line,
+  which now names the code) and `search row retirement left to maintenance … exceptionClass=… sqlState=…` (a
+  retirement still refused after its repeats) name a storage failure as the four lines did: the slice was four
+  lines. `chronicle/docs/operations.md` describes `job held` and `job failed` without the field; it is outside this
+  slice's files, and no store that raises the classes can be selected yet: for the slice that selects one (A7).
+  `scripts/restart-acceptance.py` parses the two lines to their end; they are PostgreSQL's there, and unchanged.
+- **The reservation after a kept prefix** (`reserveAnnotation(…,prefix=true)`) goes through the one wrapper of the
+  two other reservations and is made, unrefused, by the new cases that keep a prefix; no case refuses that one call
+  (the failing store arms the next call of an operation, which is the window's first reservation).
+
+**On the integration branch with slice A1 (S2-PC1-3, 2026-12-02).** A1 gave `StoreFailureContract` a third leg, on
+Chronicle's ClickHouse storage, which has the content alone, and made each case name the parts of the store it
+needs (`on(StorePart…)`): a case is a case of the stores that have them. The cases of this section name theirs by
+what each does:
+
+| Cases | Parts | Why |
+|---|---|---|
+| The nine of the sites: the lanes' claim (both forms), the deferral, a kept answer's write, the rejection after a kept prefix, the renewal between two asks, the two discards, a provider hold's record | `Content`, `Jobs`, `Publications` | each ingests a source, claims its job and runs an attempt, whose first unit asks for the publication's parent; all but the deferral complete a publication, and each reads the job, its ledger or the queue's row |
+| The four of the lines that run an attempt: PostgreSQL's classes; `job failed`; `job held` and the last hold; `job failure not recorded` | `Content`, `Jobs`, `Publications`, `Accounts` | the same, and the owner's purge of each job's source between two arrangements |
+| `job claim failed` | none | the claim that the failing store fails is not asked of the store under it: the case needs a store that starts |
+
+Cases of the contract by leg, before the slice and now: in memory 19 and 33, PostgreSQL 19 and 33, ClickHouse 2 and
+3 (a start that is not made again, the production bound, and now the claim's line). No arrangement, no assertion
+and no source of the product changed with the merge. **Found and not changed:** the contract's case of a maintenance
+pass purges a source and reads what the purge left (`purge`, `leftBehind`: slice A5 on that storage) and names
+`Content`, `Jobs` and `Publications` only; it becomes a case of the ClickHouse leg with A3 and needs `Accounts`
+then.
