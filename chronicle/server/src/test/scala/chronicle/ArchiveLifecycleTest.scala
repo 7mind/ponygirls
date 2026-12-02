@@ -14,7 +14,9 @@ import scala.collection.mutable
   * index builds, the down scripts and the boundaries of the phases (ClaimOrderMigrationTest, EpochSchemaTest,
   * ArchiveProjectionTest, ArchiveHeadCandidateTest and the suites of the migrations). Not here until the accounts have
   * a port (slice F5): the sessions a start deletes, the configured tokens it reconciles and the imperative accounts,
-  * with the two diagnostics that count them (PersistentBrowserSessionTest, StaticTokenTest, AccountHttpTest). */
+  * with the two diagnostics that count them (PersistentBrowserSessionTest, StaticTokenTest, AccountHttpTest).
+  * A third store, on ClickHouse, runs the cases whose parts it has (StorePart); what only that store has of a start is
+  * chronicle.storage.clickhouse.ClickHouseStartTest. */
 abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ArchiveStateFixtures.*
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
@@ -51,8 +53,11 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
   }
   /** The queue as the store keeps it, job by job, and the owners. */
   private def queue(s: ContractStore) = { val snapshot=s.queue; (snapshot.rows.map(row => row.job.id -> s.queueRow(row.job.id)).toMap,snapshot.owners) }
+  /** A case that needs these parts of its store beside its start, its users and its epochs: a case of the stores that
+    * have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
 
-  test("a start repeated with the same declaration changes nothing that a port answers, and fills no job") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("a start repeated with the same declaration changes nothing that a port answers, and fills no job") { store { s =>
     val archive=s.archive
     val identity=source(); val first=archive.ingest("a",revision(identity,0,question))
     val view=published(s,claim(s,"a"))
@@ -70,7 +75,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(started(s,s.config),filled(0))
     assertEquals(all().copy(_3=before._3),before,"but for the lease the renewal moved")
   }}
-  test("a start ends the unfinished jobs of older revisions superseded, whatever their lease, and leaves Complete, Failed and head jobs as they are") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a start ends the unfinished jobs of older revisions superseded, whatever their lease, and leaves Complete, Failed and head jobs as they are") { store { s =>
     val archive=s.archive
     // a: revision 1 published (Complete); revision 2 unfinished under revision 3, as a previous process left it.
     val identity=source(); val complete=archive.ingest("a",revision(identity,0,question))
@@ -98,7 +103,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     // The heads the older jobs held up are claimed now.
     assertEquals(claim(s,"a").jobId,head.jobId); assertEquals(claim(s,"b").jobId,waiting.jobId)
   }}
-  test("a start gives every unfinished job the claim-order values it lacks, from one time: bulk for a current rebuild's member and for a retried job, fresh otherwise") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("a start gives every unfinished job the claim-order values it lacks, from one time: bulk for a current rebuild's member and for a retried job, fresh otherwise") { store { s =>
     val plain=queued(s,"a")
     val retried=queued(s,"a"); s.retry(retried.jobId)
     val member=rebuilt(s,"b",queued(s,"b").sessionId)
@@ -120,7 +125,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(started(s,s.config),filled(0))
     assertEquals(lacking.map(order(s,_)._1),times)
   }}
-  test("reseedClaimOrder renews every unfinished job's values from one time, files them as a start does, leaves the finished ones, and converges") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("reseedClaimOrder renews every unfinished job's values from one time, files them as a start does, leaves the finished ones, and converges") { store { s =>
     val plain=queued(s,"a"); s.plant(plain.jobId)(_.copy(bulk=Some(true)))
     val retried=queued(s,"a"); s.retry(retried.jobId); s.plant(retried.jobId)(_.copy(bulk=Some(false)))
     val member=rebuilt(s,"b",queued(s,"b").sessionId)
@@ -142,7 +147,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(jobs.map(job => order(s,job)._2),List(Some(false),Some(true),Some(true),Some(false)))
     assert(!order(s,plain.jobId)._1.get.isBefore(times.head.get))
   }}
-  test("a start seeds the target of a newly declared user, and disables a user the declaration removed or declares disabled, which keeps what it owns") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a start seeds the target of a newly declared user, and disables a user the declaration removed or declares disabled, which keeps what it owns") { store { s =>
     val archive=s.archive; val base=s.config
     val owned=queued(s,"c"); val view=published(s,claim(s,"c"))
     assertEquals(code(archive.ingest("e",revision(source(),0,question))),"unauthorized")
@@ -164,7 +169,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(archive.messages("c",owned.sessionId,0,100,None).messages.map(_.text),List("question"))
     assertEquals(code(archive.ingest("e",revision(source(),0,question))),"unauthorized")
   }}
-  test("a start advances the security epoch with each user it changes: one it enables, one it disables, one whose credential or login it replaces; no start moves the indexing epoch") { store { s =>
+  on()("a start advances the security epoch with each user it changes: one it enables, one it disables, one whose credential or login it replaces; no start moves the indexing epoch") { store { s =>
     val base=s.config
     // Declared disabled, a user is written as it stands: only the user a start changes is a changed row.
     def declared(change: UserConfig => UserConfig): Config = base.copy(users=base.users.map(user => change(user.copy(enabled=false))))
@@ -191,7 +196,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(s.epochs.indexing(),indexing)
     assertEquals(List("a","b","c").map(s.queue.owners(_).enabled),List(true,true,true))
   }}
-  test("a start that its declaration refuses in the first phase changes nothing and reports nothing; the next start does it all") { store { s =>
+  on(StorePart.Content,StorePart.Jobs)("a start that its declaration refuses in the first phase changes nothing and reports nothing; the next start does it all") { store { s =>
     val archive=s.archive; val base=s.config
     val identity=source(); val older=archive.ingest("a",revision(identity,0,question))
     val head=archive.ingest("a",revision(identity,1,answered))
@@ -210,7 +215,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(s.job(older.jobId).error,Some(Jobs.supersededRevision))
     assert(order(s,head.jobId)._1.nonEmpty)
   }}
-  test("a start refused after its users step changes nothing: its declaration's tokens cannot be read, after the phase ended older jobs, filled a job's claim-order values, removed a kept partial answer and wrote its users; the next start does it all") { store { s =>
+  on(StorePart.Content,StorePart.Jobs)("a start refused after its users step changes nothing: its declaration's tokens cannot be read, after the phase ended older jobs, filled a job's claim-order values, removed a kept partial answer and wrote its users; the next start does it all") { store { s =>
     val archive=s.archive; val base=s.config
     // a: an older revision's job left unfinished, and a head job without its claim-order values.
     val identity=source(); val older=archive.ingest("a",revision(identity,0,question))
@@ -242,7 +247,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals((s.partials(leased.jobId),s.chainMarkers(leased.jobId)),(Nil,Nil))
     assert(!archive.renew(attempt,300))
   }}
-  test("a start that gives a user the login another user holds is refused by the store itself, the other declared with it or no longer declared, after it wrote users; it changes nothing, and a start that gives the user a free login is taken") { store { s =>
+  on(StorePart.Content,StorePart.Jobs)("a start that gives a user the login another user holds is refused by the store itself, the other declared with it or no longer declared, after it wrote users; it changes nothing, and a start that gives the user a free login is taken") { store { s =>
     val archive=s.archive; val base=s.config
     val identity=source(); val older=archive.ingest("a",revision(identity,0,question))
     val head=archive.ingest("a",revision(identity,1,answered))
@@ -267,3 +272,4 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
 }
 final class ArchiveLifecycleDummyTest extends ArchiveLifecycleContract(MemoryAdapter)
 final class ArchiveLifecyclePostgresTest extends ArchiveLifecycleContract(PostgresAdapter)
+final class ArchiveLifecycleClickHouseTest extends ArchiveLifecycleContract(chronicle.storage.clickhouse.ClickHouseAdapter)

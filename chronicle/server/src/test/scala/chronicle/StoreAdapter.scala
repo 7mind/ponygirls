@@ -274,11 +274,35 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   def evidence(job: UUID): WorkerEvidence
 }
 
+/** A part of the archive that a store has or does not have yet: what a contract case needs of its store beside the
+  * store's start, its users and its epochs, which every store has. The stores are given the parts one after another
+  * (the third store, on ClickHouse, slice by slice of docs/drafts/20261201-1717-chronicle-clickhouse-design.md,
+  * section 7); the in-memory and the PostgreSQL store have all of them. A case names the parts it needs
+  * ([[StoreAdapter.has]]) and is a case of the stores that have them: it runs on each of those with the same
+  * assertions, and on the others it is not defined (it is no skipped case there). */
+enum StorePart {
+  /** Sources and their revisions: `ingest`, the reads of a session and its messages, the read budget (slice A1). */
+  case Content
+  /** Jobs: claims, renewals, progress, checkpoints, the annotation ledger, failures and holds, with the queue's hooks
+    * (ContractStore.queueRow, plant) and the start's and the reseed's work on jobs (A2). */
+  case Jobs
+  /** Publications: `publishProblems` and `publish`, the generations a read selects, retirement, and the maintenance's
+    * steps over them (A3). */
+  case Publications
+  /** The account plane and the owner's mutations: sharing, an owner's indexing choice, sessions and tokens, purge,
+    * retry, rebuild and the profile switch (A5). */
+  case Accounts
+}
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
-  * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]. A store is empty
+  * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the
+  * ports that the ClickHouse storage has run as a `...ClickHouseTest` on its adapter too. A store is empty
   * for each case, whatever ran before it. The two seeded entries plant rows that no port writes (jobs in a given state,
   * revisions without content, collector reports) for the suites of the indexes that read them. */
 trait StoreAdapter {
+  /** The parts of the archive this backend has: all of them, unless the backend says otherwise. */
+  def parts: Set[StorePart] = StorePart.values.toSet
+  /** Whether a case that needs `needed` is a case of this backend. */
+  final def has(needed: StorePart*): Boolean = needed.forall(parts)
   def store(config: Config)(run: ContractStore => Unit): Unit
   /** An Activity index over `seed`, observed at the seed's instant. */
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit
