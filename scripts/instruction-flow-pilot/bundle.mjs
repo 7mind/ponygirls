@@ -7,7 +7,7 @@ import { basename, join, resolve } from 'node:path';
 
 const [codingArgument, keyArgument, ...labelDirs] = process.argv.slice(2);
 if (codingArgument === undefined || keyArgument === undefined || labelDirs.length === 0) throw new Error('Usage: node bundle.mjs CODING_DIR KEY_PATH LABEL_DIR [LABEL_DIR ...]');
-const PART_CHARS = 220000, FILE_CHARS = 14000, MESSAGE_CHARS = 9000, RESULT_CHARS = 500, COMMAND_CHARS = 1500;
+const PART_CHARS = 180000, FILE_CHARS = 14000, MESSAGE_CHARS = 9000, RESULT_CHARS = 500, COMMAND_CHARS = 1500;
 const NAMES = new Map([['a1f3c2d4-0b7e-4c1a-9d3e-5f6a7b8c9d01', 'reviewer r1'], ['c9d2e1f0-3a4b-4c5d-8e6f-7a8b9c0d1e02', 'reviewer r2'], ['5e00c997-4c8f-4870-89fc-abfc4d74cac2', 'the writer of M02']]);
 const clip = (text, limit) => { const value = String(text ?? ''); return value.length <= limit ? value : `${value.slice(0, limit)}\n[... ${value.length - limit} more characters not shown]`; };
 const fence = text => '````text\n' + text + '\n````';
