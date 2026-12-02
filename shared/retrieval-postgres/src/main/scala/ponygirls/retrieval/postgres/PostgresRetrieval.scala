@@ -423,6 +423,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val page=sql+s",result_entities AS MATERIALIZED(SELECT * FROM sessions),pending AS(${pending.sql}) SELECT counted.total,pending.n AS pending,page.* FROM pending,(SELECT count(*) AS total FROM result_entities) counted LEFT JOIN LATERAL(SELECT * FROM result_entities ORDER BY score DESC,source_id LIMIT ? OFFSET ?) page ON true ORDER BY page.score DESC,page.source_id"
     RetrievalPlan(page,args++pending.args++List[Value](query.limit,query.offset))
   }
+  /** A query's id prefixes (`RetrievalQuery.under`) are ignored: its statement is that of the query without them. */
   def search(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = {
     val compiled=plan(c,query,vector)
     val semantic=query.mode!=RetrievalMode.Lexical

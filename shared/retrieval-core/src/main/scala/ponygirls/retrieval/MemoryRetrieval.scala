@@ -25,6 +25,7 @@ trait IndexingAllowance {
   * policy), or an account-controlled index over rows written by one that was not. `candidatesPerLeg`: the candidate
   * window of a leg of a semantic or hybrid query. `indexing`: the accounts' preferences; None for an index that is
   * not account-controlled. `clock`: the store's clock, which measures leases and the expiry of a claimed source.
+  * A query's id prefixes (`RetrievalQuery.under`) are ignored: every query reads every source of the namespace.
   *
   * Where it differs from PostgreSQL, and what therefore stays in the PostgreSQL-only suites:
   *  - Words. A chunk matches a text when each word of the text (runs of letters and digits, compared without case) is
