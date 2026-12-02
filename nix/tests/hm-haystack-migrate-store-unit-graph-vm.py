@@ -106,7 +106,8 @@ fixture('hold', '')
 since = answers()
 state = 'systemctl --user show -P SubState -P NRestarts ' + HAYSTACK + ' | tr "\\n" " "'
 around = user('sh -c ' + shlex.quote('touch ' + FIXTURES + '/crash; until [ "$(systemctl --user show -P SubState ' + HAYSTACK + ')" = auto-restart ]; do sleep 0.1; done; '
-    + 'before="$(' + state + ')"; systemctl --user start --no-block ' + MIGRATION + '; echo "$before|$(' + state + ')"')).strip().split('|')
+    + 'before="$(' + state + ')"; systemctl --user start --no-block ' + MIGRATION + '; echo "$before|$(' + state + ')"')).split('|')
+around = [' '.join(read.split()) for read in around]
 until(lambda: answered(since, 'migration'), 'the manager did not answer the start of the migration')
 verdict = answered(since, 'migration')
 print('HM_HAYSTACK_MIGRATE_STORE_UNIT_GRAPH_OBSERVED a-start-of-the-migration-while-the-server-waits-for-its-automatic-restart '
