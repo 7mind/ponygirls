@@ -713,7 +713,8 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
     }
   }
 
-  test("a saturated credential gate answers 503 with Retry-After; a signup cancelled while queued returns both signup slots") {
+  test("a saturated credential gate answers 503 with Retry-After; a signup cancelled while queued returns both signup slots; the indexing override of " +
+    "a signed-in administrator, whose proof passes the gate of signed-in callers, is served meanwhile") {
     val (gate, close) = CredentialGate.resource(1, 1).allocated.unsafeRunSync()
     try {
       val fixture = new Fixture(gate)
@@ -735,21 +736,29 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       val overrideRequest = fixture.requestAs(root, E.Post, "/admin/indexing", json(s"""{"userId":"root","override":"disabled","currentPassword":"$password"}"""))
       def overrideIndex: IO[AccountReply] = fixture.api.handleIndexing(policy, fixture.declared, fixture.indexingTransactions(policy), overrideRequest)
       def queued: IO[Unit] = gate.occupancy.flatMap(count => if (count == 2) IO.unit else IO.cede *> queued)
-      val (admitted, refused) = (for {
+      val (admitted, refused, overridden, overrideUnits) = (for {
         holder <- login(held).start
         _ <- entered.get
         waiting <- signup.start
         _ <- queued
-        refused <- overrideIndex
+        refused <- login(fixture.transactions)
+        // The held sign-in has not entered a unit of work of the fixture yet: what is entered now is the override's.
+        before <- IO(fixture.transactionCount)
+        overridden <- overrideIndex
+        overrideUnits <- IO(fixture.transactionCount - before)
         _ <- waiting.cancel
         _ <- release.complete(())
         admitted <- holder.joinWithNever
-      } yield (admitted, refused)).unsafeRunSync()
+      } yield (admitted, refused, overridden, overrideUnits)).unsafeRunSync()
       assertError(refused, 503, "unavailable")
       assertEquals(refused.retryAfterSeconds, Some(ImperativeAccountApi.UnavailableRetryAfterSeconds))
       assertError(admitted, 401, "unauthorized")
-      // The admitted sign-in alone entered units of work: the one that asked for its derivation and the one that decided.
-      assertEquals(fixture.transactionCount, 2)
+      // The override is a signed-in caller's operation (owner decision Q280): its proof is derived in the gate of signed-in
+      // callers, which the saturated gate of callers without a session does not delay.
+      assertEquals(overridden.status, 200)
+      // The override and the admitted sign-in each entered two units of work, the one that asked for its derivation and
+      // the one that decided; the sign-in the gate turned away entered none.
+      assertEquals((overrideUnits, fixture.transactionCount), (2, 4))
       assert((1 to AttemptLimiter.SignupsPerAddress).forall(_ => fixture.limiter.reserveSignup(address).isRight))
       assert((AttemptLimiter.SignupsPerAddress + 1 to AttemptLimiter.SignupsGlobal).forall(n => fixture.limiter.reserveSignup(s"203.0.113.$n").isRight))
     } finally close.unsafeRunSync()
