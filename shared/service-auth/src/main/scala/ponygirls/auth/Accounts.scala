@@ -252,7 +252,7 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock, 
     * not well formed and a list the service's rule refuses are `invalid` before any lock and any write. The limit
     * counts every token of the owner that is not revoked, issued or managed by configuration. */
   def issue(users: Vector[AccountUser], session: AccountCredential, name: String, scopes: Vector[String]): AccountIssued = {
-    check(name.nonEmpty && name.length <= 128 && !name.exists(_.isControl), "invalid")
+    check(rules.issuedNames.admits(name), "invalid")
     check(AccountScopes.wellFormed(scopes) && rules.scopes(scopes), "invalid")
     val user = sessionAuthority(users, session)
     check(repository.tokens(user.id).count(!_.revoked) < Accounts.maximumActiveTokens, "invalid")

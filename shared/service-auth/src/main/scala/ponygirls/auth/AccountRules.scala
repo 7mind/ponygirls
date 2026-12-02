@@ -37,6 +37,19 @@ enum OwnerTokens {
   case Gated
 }
 
+/** Which name an issued token may be given. Every rule admits 1 to 128 characters; a name outside it is `invalid`
+  * before anything is written. The name of a token that configuration manages is kept as its row gives it. */
+enum IssuedNames {
+  /** No control character: the standard. */
+  case NoControl
+  /** Any character but U+0000, which no store's text holds. */
+  case AnyText
+  private[auth] def admits(name: String): Boolean = name.nonEmpty && name.length <= 128 && (this match {
+    case NoControl => !name.exists(_.isControl)
+    case AnyText => name.indexOf('\u0000') < 0
+  })
+}
+
 /** The choices of one service about its tokens, given where the service builds its account storage (`AccountSql.under`,
   * `SharedAccountStorage`, `MemoryAccountStorage`, the ClickHouse storage). There is no default: a service states every
   * rule, or [[AccountRules.standard]], which the entry points without rules mean.
@@ -45,7 +58,7 @@ enum OwnerTokens {
   *    in their order and answers them unchanged; it compares no scope and derives no right from one. Whatever the rule
   *    says, a list is one to sixteen distinct non-empty texts without control characters ([[AccountScopes.wellFormed]]).
   *    A list the rule refuses is `invalid`, before any lock and any write.
-  *  - `tokenIds`, `ownerTokens`: see each.
+  *  - `tokenIds`, `ownerTokens`, `issuedNames`: see each.
   *  - `revokedKept`: of the issued tokens of an owner that are revoked, the newest so many are kept (by creation time,
   *    then id); the others are removed when a token of the owner is revoked. 100 is the standard.
   *
@@ -53,7 +66,7 @@ enum OwnerTokens {
   * (an issue beyond it is `invalid`); a token that configuration manages is not revoked (`forbidden`) and is neither
   * revoked for its owner's state nor removed with the revoked ones; a session is live only before its end, by the
   * store's clock, and no operation gives a session an end. */
-final case class AccountRules(scopes: Vector[String] => Boolean, tokenIds: TokenIds, ownerTokens: OwnerTokens, revokedKept: Int) {
+final case class AccountRules(scopes: Vector[String] => Boolean, tokenIds: TokenIds, ownerTokens: OwnerTokens, revokedKept: Int, issuedNames: IssuedNames) {
   require(revokedKept >= 0, "the number of revoked tokens kept is not negative")
 }
 object AccountRules {
@@ -61,5 +74,5 @@ object AccountRules {
     * `AccountScopes.Api` and no other list, ids are `issued-<uuid>`, an owner that is not eligible has its tokens
     * revoked, the 100 newest revoked tokens of an owner are kept, a name holds no control character, and only a
     * canonical secret is looked up. */
-  val standard: AccountRules = AccountRules(_ == AccountScopes.Api, TokenIds.Prefixed, OwnerTokens.Revoked, Accounts.maximumRetainedRevoked)
+  val standard: AccountRules = AccountRules(_ == AccountScopes.Api, TokenIds.Prefixed, OwnerTokens.Revoked, Accounts.maximumRetainedRevoked, IssuedNames.NoControl)
 }
