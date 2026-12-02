@@ -1,10 +1,11 @@
 package manure.storage
 
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.*
+import java.nio.file.{Files, Path}
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.LockSupport
+import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 /** A measurement, not a test: no suite and no probe runs it, and it asserts no time.
@@ -19,10 +20,11 @@ import scala.util.Using
   * wait of a second thread that calls another method of the same directory while the pass holds its monitor.
   *
   * Everything it creates or removes lies in one temporary directory that this process made and holds by a
-  * descriptor (`OwnedRoot`): no path to work on is taken from an argument, and nothing is created or removed by a
-  * path. `--under` names only the parent of that new directory (the file system), and must be a place where no other
-  * user can replace an entry. It waits while the host's 1-minute load is at or above `--load-ceiling` (64) and prints
-  * the load of every pass. A signal ends the run through its `finally`: the directory is removed first.
+  * descriptor ([[OwnedDirectory]]): no path to work on is taken from an argument, and nothing is created or removed
+  * by a path. `--under` names only the parent of that new directory (the file system), and must be a place where no
+  * other user can replace an entry. `CleanupMeasurementGuards` shows those guards at work, apart from any measurement.
+  * It waits while the host's 1-minute load is at or above `--load-ceiling` (64) and prints the load of every pass.
+  * A signal ends the run through its `finally`: the directory is removed first.
   *
   * {{{
   * nix develop .#backend --command bash -c '
@@ -33,193 +35,8 @@ import scala.util.Using
   * }}}
   */
 object CleanupMeasurement:
-  private val MaxEntries = 650001 // Limits.cleanupEntries
   private val MaxDepth = 68 // FilesystemPayloads.cleanupOrphans
-  private val Prefix = "manure-cleanup-measurement-"
-  private def utf8(value: String): Array[Byte] = value.getBytes(UTF_8)
-
-  /** What the kernel says of the inode that a descriptor of this process holds: never of a name. */
-  private final case class Held(directory: Boolean, uid: Int, permissions: Int)
-  private def held(fd: Int): Held =
-    val seen = Files.readAttributes(Path.of("/proc/self/fd", fd.toString), "unix:uid,mode")
-    val mode = seen.get("mode").asInstanceOf[Integer].intValue
-    Held((mode & 0xf000) == 0x4000, seen.get("uid").asInstanceOf[Integer].intValue, mode & 0xfff)
-  private lazy val self: Int = Files.getAttribute(Path.of("/proc/self"), "unix:uid").asInstanceOf[Integer].intValue
-
-  /** The one place this measurement creates or removes anything. It never does so by a path: it holds descriptors
-    * of the parent and of the directory it made there, and gives the bridge single names relative to them (the
-    * bridge follows no link and refuses a name that is not one component). What it removes at the end is what those
-    * descriptors hold, and the directory's own name only while that name still holds the directory made here.
-    */
-  private final class OwnedRoot(bridge: PosixNative, under: Path):
-    val name: String = Prefix + f"${new java.security.SecureRandom().nextLong()}%016x"
-    val path: Path = under.resolve(name) // for the product, which opens it without following a link, and for display
-    private val parent = bridge.openRoot(utf8(under.toString)) // every component opened without following a link
-    private val root =
-      try
-        trusted(parent)
-        bridge.mkdir(parent, utf8(name))
-        adopt(parent, name)
-      catch case error: Throwable =>
-        bridge.close(parent)
-        throw error
-    private var live = -1
-
-    /** A parent in which no other user can replace the entry made here: a directory of root's or of this user's
-      * that group and others cannot write, or that is sticky (as /tmp is). Anything else is refused.
-      */
-    private def trusted(fd: Int): Unit =
-      val it = held(fd)
-      if !(it.directory && (it.uid == 0 || it.uid == self) && ((it.permissions & 0x12) == 0 || (it.permissions & 0x200) != 0)) then
-        throw new IllegalArgumentException("refused: the parent is not a trusted location (another user could replace an entry in it)")
-
-    private def empty(fd: Int): Boolean =
-      try bridge.entries(fd, 1).isEmpty
-      catch case _: NativeFailure => false
-
-    /** A descriptor of the directory just made at `name`, or a refusal. What is at the name is opened without
-      * following a link and must be a directory of this user's, mode 0700, with nothing in it: nothing is resolved,
-      * and nothing that is a link, another user's or holds anything is taken for the directory made here.
-      */
-    private def adopt(directory: Int, name: String): Int =
-      val fd =
-        try bridge.openDirectory(directory, utf8(name))
-        catch case failure: NativeFailure =>
-          throw new IllegalStateException(s"refused: no directory to open at the name without following a link (errno ${failure.errno()})")
-      val it = held(fd)
-      if it.directory && it.uid == self && it.permissions == 0x1c0 && empty(fd) then fd
-      else
-        bridge.close(fd)
-        throw new IllegalStateException("refused: what is at the name is not the empty directory this process made")
-
-    /** Removes `name` from `directory` by rmdir, and only while that name still holds what `fd` holds. */
-    private def removeNamed(directory: Int, name: String, fd: Int): Boolean =
-      val still =
-        try
-          val now = bridge.openDirectory(directory, utf8(name))
-          try java.util.Arrays.equals(bridge.identity(now), bridge.identity(fd))
-          finally bridge.close(now)
-        catch case _: NativeFailure => false
-      if still then bridge.unlink(directory, utf8(name), true)
-      still
-
-    private def clear(fd: Int): Unit =
-      bridge.entries(fd, MaxEntries + 1).foreach { leaf =>
-        if bridge.kind(fd, leaf) == PosixNative.DIRECTORY then
-          val child = bridge.openDirectory(fd, leaf)
-          try clear(child)
-          finally bridge.close(child)
-          bridge.unlink(fd, leaf, true)
-        else bridge.unlink(fd, leaf, false)
-      }
-
-    def identity: Vector[Long] = bridge.identity(root).toVector
-
-    /** The guards shown at work, on disposable fixtures inside the directory made here, before anything else is
-      * created; one that did not refuse would end the run. The fixtures are removed again.
-      */
-    def refusals(): Unit =
-      def refused(label: String)(attempt: => Any): Unit =
-        val message =
-          try { attempt; throw new AssertionError(s"guard accepted $label") }
-          catch case refusal @ (_: IllegalStateException | _: IllegalArgumentException | _: NativeFailure) => refusal.getMessage
-        println(s"guard: refuses $label [$message]")
-      bridge.mkdir(root, utf8("decoy"))
-      val decoy = bridge.openDirectory(root, utf8("decoy"))
-      try
-        bridge.close(bridge.createFile(decoy, utf8("sentinel")))
-        Files.createSymbolicLink(path.resolve("link"), Path.of("decoy"))
-        refused("a link at the name of the directory it made")(adopt(root, "link"))
-        refused("a directory at that name that holds something")(adopt(root, "decoy"))
-        bridge.mkdir(root, utf8("shared"))
-        Files.setPosixFilePermissions(path.resolve("shared"), java.nio.file.attribute.PosixFilePermissions.fromString("rwxrwxrwx"))
-        val shared = bridge.openDirectory(root, utf8("shared"))
-        try refused("a parent that others can write and that is not sticky")(trusted(shared))
-        finally bridge.close(shared)
-        refused("a name that is a path")(bridge.mkdir(root, utf8("../" + Prefix + "elsewhere")))
-        bridge.mkdir(root, utf8("made"))
-        val made = adopt(root, "made")
-        try
-          Files.move(path.resolve("made"), path.resolve("moved"))
-          bridge.mkdir(root, utf8("made"))
-          if removeNamed(root, "made", made) then throw new AssertionError("guard removed a name that another directory had taken")
-          println("guard: refuses to remove a name that another directory has taken")
-        finally bridge.close(made)
-        if bridge.kind(decoy, utf8("sentinel")) != PosixNative.REGULAR then throw new AssertionError("the decoy was touched")
-        println("guard: the decoy and its sentinel are untouched")
-      finally bridge.close(decoy)
-      val closed = ConfinedDirectory.open(path, bridge)
-      closed.close()
-      refused("to wait for an observer whose first call fails")(new Observer(closed).start())
-      clear(root)
-      if !empty(root) then throw new AssertionError("the fixtures were not removed")
-
-    def populate(ids: Iterable[String]): Unit =
-      if live < 0 then
-        bridge.mkdir(root, utf8("live"))
-        live = bridge.openDirectory(root, utf8("live"))
-      val payload = utf8("payload")
-      ids.foreach { id =>
-        if Thread.interrupted() then throw new InterruptedException
-        bridge.mkdir(live, utf8(id))
-        val tree = bridge.openDirectory(live, utf8(id))
-        try
-          val file = bridge.createFile(tree, utf8("file"))
-          try bridge.write(file, 0L, payload)
-          finally bridge.close(file)
-        finally bridge.close(tree)
-      }
-
-    /** The enumeration alone: the call the pass makes, on the same directory. */
-    def entries(): Int = bridge.entries(live, MaxEntries + 1).length
-
-    /** True when the directory made here is gone with all it held. */
-    def remove(): Boolean =
-      try
-        clear(root)
-        removeNamed(parent, name, root)
-      finally
-        if live >= 0 then bridge.close(live)
-        bridge.close(root)
-        bridge.close(parent)
-
-  /** A second caller of the same directory: the longest it waited for one call. */
-  private final class Observer(directory: ConfinedDirectory):
-    @volatile private var running = true
-    @volatile private var failure: Throwable = null
-    private val longest = new AtomicLong(0L)
-    private val calling = new CountDownLatch(1)
-    private val thread = new Thread((() =>
-      try
-        while running do
-          val started = System.nanoTime()
-          directory.physicalIdentity
-          longest.accumulateAndGet(System.nanoTime() - started, math.max(_, _))
-          calling.countDown()
-          LockSupport.parkNanos(200000L)
-      catch case error: Throwable => failure = error
-      finally calling.countDown()
-    ): Runnable, "cleanup-measurement-observer")
-    thread.setDaemon(true)
-    /** Returns once the observer has made its first call (the bridge's first use is not a wait); a first call that
-      * fails is this method's failure, not a wait without end.
-      */
-    def start(): Unit =
-      thread.start()
-      try calling.await()
-      catch case interrupted: InterruptedException =>
-        running = false
-        throw interrupted
-      if failure != null then
-        thread.join()
-        throw new IllegalStateException(s"the observer's call failed: $failure", failure)
-      longest.set(0L)
-    def stop(): Unit =
-      running = false
-      thread.join()
-    def waited(): Long =
-      if failure != null then throw new IllegalStateException(s"the observer's call failed: $failure", failure)
-      longest.get
+  import OwnedDirectory.MaxEntries
 
   private def load(): Double = Files.readString(Path.of("/proc/loadavg")).takeWhile(_ != ' ').toDouble
 
@@ -248,10 +65,9 @@ object CleanupMeasurement:
 
   private def measure(bridge: PosixNative, under: Path, entries: Int, halfRemoved: Boolean, repeat: Int, ceiling: Double): Unit =
     val arrangement = if halfRemoved then "half-removed" else "all-kept"
-    val owned = new OwnedRoot(bridge, under)
+    val owned = new OwnedDirectory(bridge, under)
     try
-      println(s"root: ${owned.path} (${Files.getFileStore(owned.path).`type`()}), made by this process and held by descriptor")
-      owned.refusals()
+      println(s"root: ${owned.path}, made by this process and held by descriptor")
       val ids = identifiers(entries)
       val (kept, orphans) = if halfRemoved then ids.splitAt(entries / 2) else (ids, Vector.empty)
       val keep = known(kept)
@@ -268,7 +84,7 @@ object CleanupMeasurement:
           val enumerating = System.nanoTime()
           val listed = owned.entries()
           val enumerated = System.nanoTime() - enumerating
-          val observer = new Observer(directory)
+          val observer = new CleanupObserver(directory)
           observer.start()
           var elapsed = 0L
           val removed =
@@ -293,7 +109,7 @@ object CleanupMeasurement:
     finally
       val removing = System.nanoTime()
       val gone = owned.remove()
-      println(f"removed: the root and all it held in ${milliseconds(System.nanoTime() - removing)}%.0f ms; exists=${Files.exists(owned.path, LinkOption.NOFOLLOW_LINKS)}")
+      println(f"removed: the root and all it held in ${milliseconds(System.nanoTime() - removing)}%.0f ms; gone=$gone")
       if !gone then throw new IllegalStateException("refused: the root's name holds another directory than the one this process made; it was left")
 
   def main(args: Array[String]): Unit =
@@ -324,3 +140,195 @@ object CleanupMeasurement:
     Runtime.getRuntime.addShutdownHook(new Thread((() => { running.interrupt(); running.join() }): Runnable, "cleanup-measurement-signal"))
     sizes("--kept").foreach(entries => measure(bridge, under, entries, halfRemoved = false, repeat, ceiling))
     sizes("--half-removed").foreach(entries => measure(bridge, under, entries, halfRemoved = true, repeat, ceiling))
+
+/** What the kernel says of the inode that a descriptor of this process holds: never of a name. */
+private[storage] final case class HeldInode(directory: Boolean, uid: Int, permissions: Int)
+private[storage] object HeldInode:
+  def of(fd: Int): HeldInode =
+    val seen = Files.readAttributes(Path.of("/proc/self/fd", fd.toString), "unix:uid,mode")
+    val mode = seen.get("mode").asInstanceOf[Integer].intValue
+    HeldInode((mode & 0xf000) == 0x4000, seen.get("uid").asInstanceOf[Integer].intValue, mode & 0xfff)
+  /** This process's user: the owner of its own entry in procfs. */
+  lazy val self: Int = Files.getAttribute(Path.of("/proc/self"), "unix:uid").asInstanceOf[Integer].intValue
+  /** This process's umask, read and not set. */
+  def umask: Int =
+    Files.readAllLines(Path.of("/proc/self/status")).asScala
+      .collectFirst { case line if line.startsWith("Umask:") => Integer.parseInt(line.drop(6).trim, 8) }
+      .getOrElse(throw new IllegalStateException("refused: /proc/self/status names no umask"))
+
+private[storage] object OwnedDirectory:
+  val MaxEntries = 650001 // Limits.cleanupEntries
+  val Prefix = "manure-cleanup-measurement-"
+  def utf8(value: String): Array[Byte] = value.getBytes(UTF_8)
+
+/** The one directory in which a measurement creates and removes anything. Nothing here acts by a path: it holds
+  * descriptors of the parent and of the directory it made there, and gives the bridge single names relative to them
+  * (the bridge follows no link and refuses a name that is not one component). What it removes at the end is what
+  * those descriptors hold, and the directory's own name only while that name still holds the directory made here.
+  * What it cannot work with it refuses before it creates anything; a directory it made and then cannot take is
+  * removed again.
+  */
+private[storage] final class OwnedDirectory(bridge: PosixNative, under: Path):
+  import OwnedDirectory.*
+  val name: String = Prefix + f"${new java.security.SecureRandom().nextLong()}%016x"
+  /** For the product, which opens it without following a link, and for display. Nothing here acts by it. */
+  val path: Path = under.resolve(name)
+  private[storage] val parent: Int = bridge.openRoot(utf8(under.toString)) // every component opened without following a link
+  private[storage] val root: Int =
+    try
+      trusted(parent)
+      if (HeldInode.umask & 0x1c0) != 0 then
+        throw new IllegalArgumentException("refused: the umask takes permissions from the owner of what this process makes")
+      bridge.mkdir(parent, utf8(name))
+      try adopt(parent, name)
+      catch case refusal: Throwable =>
+        println(if discard() then "the directory just made was removed again"
+          else "what is at the name of the directory just made is not an empty directory of this user's: it was left")
+        throw refusal
+    catch case error: Throwable =>
+      bridge.close(parent)
+      throw error
+  private var live = -1
+  private var finished = false
+  private var gone = false
+
+  /** A parent in which no other user can replace the entry made here: a directory of root's or of this user's
+    * that group and others cannot write, or that is sticky (as /tmp is). Anything else is refused.
+    */
+  private[storage] def trusted(fd: Int): Unit =
+    val it = HeldInode.of(fd)
+    if !(it.directory && (it.uid == 0 || it.uid == HeldInode.self) && ((it.permissions & 0x12) == 0 || (it.permissions & 0x200) != 0)) then
+      throw new IllegalArgumentException("refused: the parent is not a trusted location (another user could replace an entry in it)")
+
+  private def empty(fd: Int): Boolean =
+    try bridge.entries(fd, 1).isEmpty
+    catch case _: NativeFailure => false
+
+  /** A descriptor of the directory just made at `name`, or a refusal. What is at the name is opened without
+    * following a link and must be a directory of this user's that only its owner can use (rwx------; a set-group-ID
+    * bit that the parent hands on is no objection), with nothing in it: nothing is resolved, and nothing that is a
+    * link, another user's or holds anything is taken for the directory made here.
+    */
+  private[storage] def adopt(directory: Int, name: String): Int =
+    val fd =
+      try bridge.openDirectory(directory, utf8(name))
+      catch case failure: NativeFailure =>
+        throw new IllegalStateException(s"refused: no directory to open at the name without following a link (errno ${failure.errno()})")
+    val accepted =
+      try
+        val it = HeldInode.of(fd)
+        it.directory && it.uid == HeldInode.self && (it.permissions & 0x1ff) == 0x1c0 && empty(fd)
+      catch case error: Throwable =>
+        bridge.close(fd)
+        throw error
+    if accepted then fd
+    else
+      bridge.close(fd)
+      throw new IllegalStateException("refused: what is at the name is not the empty directory this process made")
+
+  /** After a refused adoption: the directory this invocation made is removed again, by rmdir, when what is at its
+    * name is still an empty directory of this user's, which in a trusted parent nobody else can have put there.
+    * A link, a directory that holds something or another user's is left where it is.
+    */
+  private def discard(): Boolean =
+    try
+      val fd = bridge.openDirectory(parent, utf8(name))
+      try
+        val it = HeldInode.of(fd)
+        it.directory && it.uid == HeldInode.self && empty(fd) && removeNamed(parent, name, fd)
+      finally bridge.close(fd)
+    catch case _: NativeFailure | _: java.io.IOException => false
+
+  /** Removes `name` from `directory` by rmdir, and only while that name still holds what `fd` holds. */
+  private[storage] def removeNamed(directory: Int, name: String, fd: Int): Boolean =
+    val still =
+      try
+        val now = bridge.openDirectory(directory, utf8(name))
+        try java.util.Arrays.equals(bridge.identity(now), bridge.identity(fd))
+        finally bridge.close(now)
+      catch case _: NativeFailure => false
+    if still then bridge.unlink(directory, utf8(name), true)
+    still
+
+  private def clear(fd: Int): Unit =
+    bridge.entries(fd, MaxEntries + 1).foreach { leaf =>
+      if bridge.kind(fd, leaf) == PosixNative.DIRECTORY then
+        val child = bridge.openDirectory(fd, leaf)
+        try clear(child)
+        finally bridge.close(child)
+        bridge.unlink(fd, leaf, true)
+      else bridge.unlink(fd, leaf, false)
+    }
+
+  def identity: Vector[Long] = bridge.identity(root).toVector
+
+  /** `live/` with one directory an id, each holding one file. */
+  def populate(ids: Iterable[String]): Unit =
+    if live < 0 then
+      bridge.mkdir(root, utf8("live"))
+      live = bridge.openDirectory(root, utf8("live"))
+    val payload = utf8("payload")
+    ids.foreach { id =>
+      if Thread.interrupted() then throw new InterruptedException
+      bridge.mkdir(live, utf8(id))
+      val tree = bridge.openDirectory(live, utf8(id))
+      try
+        val file = bridge.createFile(tree, utf8("file"))
+        try bridge.write(file, 0L, payload)
+        finally bridge.close(file)
+      finally bridge.close(tree)
+    }
+
+  /** The enumeration alone: the call the pass makes, on the same directory. */
+  def entries(): Int = bridge.entries(live, MaxEntries + 1).length
+
+  /** Removes, once, what was made here. True when the directory is gone with all it held. */
+  def remove(): Boolean =
+    if !finished then
+      finished = true
+      try
+        clear(root)
+        gone = removeNamed(parent, name, root)
+      finally
+        if live >= 0 then bridge.close(live)
+        bridge.close(root)
+        bridge.close(parent)
+    gone
+
+/** A second caller of the same directory: the longest it waited for one call. */
+private[storage] final class CleanupObserver(directory: ConfinedDirectory):
+  @volatile private var running = true
+  @volatile private var failure: Throwable = null
+  private val longest = new AtomicLong(0L)
+  private val calling = new CountDownLatch(1)
+  private val thread = new Thread((() =>
+    try
+      while running do
+        val started = System.nanoTime()
+        directory.physicalIdentity
+        longest.accumulateAndGet(System.nanoTime() - started, math.max(_, _))
+        calling.countDown()
+        LockSupport.parkNanos(200000L)
+    catch case error: Throwable => failure = error
+    finally calling.countDown()
+  ): Runnable, "cleanup-measurement-observer")
+  thread.setDaemon(true)
+  /** Returns once the observer has made its first call (the bridge's first use is not a wait); a first call that
+    * fails is this method's failure, not a wait without end.
+    */
+  def start(): Unit =
+    thread.start()
+    try calling.await()
+    catch case interrupted: InterruptedException =>
+      running = false
+      throw interrupted
+    if failure != null then
+      thread.join()
+      throw new IllegalStateException(s"the observer's call failed: $failure", failure)
+    longest.set(0L)
+  def stop(): Unit =
+    running = false
+    thread.join()
+  def waited(): Long =
+    if failure != null then throw new IllegalStateException(s"the observer's call failed: $failure", failure)
+    longest.get
