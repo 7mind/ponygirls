@@ -5,7 +5,7 @@ import chronicle.api.*
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import ponygirls.clickhouse.RecordingWire
+import ponygirls.clickhouse.{RecordingWire, SnapshotQuery, SnapshotTable, StatementLimits}
 import scala.collection.mutable
 import scala.concurrent.duration.*
 
@@ -432,7 +432,7 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
       val before = wire.requests.size; read
       wire.requests.drop(before).map(request => ClickHouseFixture.named(request) -> BigDecimal(request.query.toMap.apply("max_execution_time")))
     }
-    assertEquals(StorageLimits.production.admittedStatement, 5.seconds)
+    assertEquals(fixture.limits.admittedStatement, 5.seconds)
     val (engines, own) = (BigDecimal(20), BigDecimal(5))
     def admitted: ReadBudget = limited(1000000)
     assertEquals(bounds(storage.messages("a", id, 0, 100, None, admitted)), List("opening read" -> engines, "several reads" -> engines, "statement: extent of a revision" -> own,
@@ -454,7 +454,7 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     fixture.db.command("CREATE VIEW ch_messages AS SELECT namespace, source, stage, ordinal, message_id, value, fold, toString(toUInt64(kept.cost) + sleepEachRow(0.5)) AS cost, size FROM ch_messages_kept AS kept")
     val (page, slow) = timed(storage.messages("a", id, 0, 100, Some(view(1))))
     assertEquals(page.messages.map(_.text), List("one", "two", "three")); assert(slow >= 1400, s"the unrestricted page took $slow ms")
-    val quick = fixture.storage(engine, config, StorageLimits.production.copy(admittedStatement = 400.millis))
+    val quick = fixture.storage(engine, config, fixture.limits.copy(admittedStatement = 400.millis))
     val charged = new Charged
     val (ended, took) = timed(failure(quick.messages("a", id, 0, 100, Some(view(1)), charged.budget)))
     assertEquals(ended, (Some(StorageFailureClass.DeadlineExceeded), Some("unit-too-long")))
@@ -463,5 +463,36 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     // Under production's bound the same admitted read is answered: its statement ends before 5 seconds.
     assertEquals(storage.messages("a", id, 0, 100, Some(view(1)), admitted), page)
     assertEquals(quick.messages("a", id, 0, 100, Some(view(1))), page, "a read without a budget is not bounded so")
+  }}
+
+  test("the bound of an admitted read's statement is stated within what the engine lets a statement's own bound be, how long its server lets a statement run or its client's wait less a second: limits beyond it are refused where they are stated, and the engine refuses a statement so bounded where a unit runs it") { ClickHouseFixture { fixture =>
+    val (engine, wire) = fixture.recorded()
+    val storage = started(fixture, engine)
+    val id = storage.ingest("a", request(List("one", "two", "three"))).sessionId
+    /** Whether the engine behind `of` takes a statement of the storage's kind with `bound` as its own. */
+    def taken(of: ClickHouseStorage, bound: FiniteDuration): Boolean =
+      try { of.reading(_.select(SnapshotQuery("SELECT count() AS rows FROM revs", List(SnapshotTable("revs", "ch.rev", "")), Nil, Some(bound)))(_.whole("rows"))); true }
+      catch { case _: IllegalArgumentException => false }
+    // The suites' engines, as production's: the server ends a statement after 20 s and the client waits 25 s.
+    assertEquals((StorageLimits.statementBound(StatementLimits(20, 25.seconds)), fixture.limits.statement), (20.seconds, 20.seconds))
+    assertEquals((taken(storage, 20.seconds), taken(storage, 20.seconds + 1.milli)), (true, false))
+    intercept[IllegalArgumentException](fixture.limits.copy(admittedStatement = 20.seconds + 1.milli))
+    List(Duration.Zero, 1500.micros).foreach(bound => intercept[IllegalArgumentException](fixture.limits.copy(admittedStatement = bound)))
+    // At the engine's bound an admitted read is answered, its statements sent with that bound.
+    val longest = fixture.storage(engine, config, fixture.limits.copy(admittedStatement = 20.seconds))
+    val before = wire.requests.size
+    assertEquals(longest.messages("a", id, 0, 100, None, limited(1000000)).messages.map(_.text), List("one", "two", "three"))
+    val own = wire.requests.drop(before).filter(request => ClickHouseFixture.named(request).startsWith("statement: "))
+    assertEquals((own.size, own.map(request => BigDecimal(request.query.toMap.apply("max_execution_time"))).distinct), (3, List(BigDecimal(20))), "the extent, the costs and the values")
+    // An engine whose client waits half a second longer than its server lets a statement run: 19.5 s. Its limits say
+    // so, and the engine takes a statement at that bound and none a millisecond beyond it.
+    val (close, limits) = fixture.configured(_.copy(statements = StatementLimits(20, 20500.millis)))
+    assertEquals((limits.statement, limits.admittedStatement), (19500.millis, 5.seconds))
+    val closer = fixture.storage(close, config, limits)
+    assertEquals((taken(closer, 19500.millis), taken(closer, 19501.millis)), (true, false))
+    intercept[IllegalArgumentException](limits.copy(admittedStatement = 19501.millis))
+    // An engine that lets no statement run as long as an admitted read's has no limits: its wiring is refused.
+    val short = intercept[IllegalArgumentException](fixture.configured(_.copy(statements = StatementLimits(4, 25.seconds))))
+    assert(short.getMessage.contains("5000 ms") && short.getMessage.contains("4000 ms"), short.getMessage)
   }}
 }

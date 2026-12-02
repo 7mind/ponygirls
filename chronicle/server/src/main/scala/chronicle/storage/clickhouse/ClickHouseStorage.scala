@@ -7,7 +7,7 @@ import chronicle.{AccessEpochs, ArchiveDeclaration, ArchiveLifecycle, Check, Cla
 import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, SourceIdentity, StatusResult}
 import io.circe.Json
 import java.util.UUID
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, KeyRange, ReadLimits, ReadView, Row, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, KeyRange, ReadLimits, ReadView, Row, StatementLimits, WriteView}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailureClass as UnitFailure
 import scala.collection.mutable
@@ -17,25 +17,50 @@ import scala.concurrent.duration.*
   * builds it. No configuration can select this store, so no deployment reaches one. */
 final class NotBuilt(what: String, slice: String) extends UnsupportedOperationException(s"$what is not built on ClickHouse yet (slice $slice of the design)")
 
-/** What the storage has to know of the engine it is on and of the ports' bounds, beside the engine itself.
+/** What the storage has to know of the engine it is on and of the ports' bounds, beside the engine itself. The two
+  * values of the engine are the engine's own, or the storage keeps what its engine cannot read and bounds what its
+  * engine refuses: a wiring states them from the configuration it opens the engine with ([[StorageLimits.of]]), and
+  * no storage has limits that nobody stated (the engine does not tell an adapter its configuration).
   *
   * @param answerBytes the most bytes of an answer that the engine's client accepts (`EngineConfig.maxAnswerBytes`: 64 MiB
   *                    in production). The storage keeps no row that a read of that engine could not return
-  *                    ([[rowBytes]]); the wiring gives the value it gave the engine
+  *                    ([[rowBytes]]). With the value of an engine that accepts more, the storage admits a revision
+  *                    whose row its own engine's reads cannot return: every read of that revision's description and
+  *                    every later ingest of its source then fails `Unavailable`, for good
+  * @param statement the most the engine lets a statement's own time bound be ([[StorageLimits.statementBound]] of
+  *                  `EngineConfig.statements`: 20 seconds in production)
   * @param admittedStatement after how long a statement of an admitted read is ended (`ReadBudget`: 5 seconds). A case
-  *                          gives a shorter time
+  *                          gives a shorter time. Whole milliseconds, and at most `statement`: the engine refuses a
+  *                          statement with a longer bound of its own where a unit runs it, with an
+  *                          `IllegalArgumentException`, so every admitted read would fail
   * @param stagedRowBytes the most bytes of one staged row as it travels, a JSON object: the server takes none beyond
   *                       536 870 912 (`input_format_json_max_object_size`, which a staged `INSERT` leaves at the
   *                       server's value); the bound here leaves 4 KiB for the row's own columns and names */
-final case class StorageLimits(answerBytes: Long, admittedStatement: FiniteDuration, stagedRowBytes: Long) {
+final case class StorageLimits(answerBytes: Long, statement: FiniteDuration, admittedStatement: FiniteDuration, stagedRowBytes: Long) {
   require(answerBytes >= 4096 && stagedRowBytes >= 4096, "invalid storage limits")
+  require(admittedStatement >= 1.milli && admittedStatement.toMicros % 1000 == 0, "the bound of an admitted read's statement is whole milliseconds")
+  require(admittedStatement <= statement,
+    s"a statement of an admitted read would be bounded at ${admittedStatement.toMillis} ms, and the engine lets a statement's own bound be ${statement.toMillis} ms at the most")
   /** The most a row of unbounded content (a revision's, which holds the request's envelope) may measure, by the
     * engine's measure of a row (512 bytes and its text in UTF-8, [[Measure]]): what the engine answers in one read
     * whatever the row's characters, a sixth of the answer bound (`ReadLimits.of`), 11 184 725 bytes in production. */
   val rowBytes: Long = ReadLimits.of(answerBytes).answerBytes
 }
 object StorageLimits {
-  val production: StorageLimits = StorageLimits(EngineConfig.ProductionAnswerBytes, 5.seconds, 536870912L - 4096L)
+  /** After how long a statement of an admitted read is ended: `ReadBudget`'s deadline class. */
+  val AdmittedStatement: FiniteDuration = 5.seconds
+  /** The most bytes of one staged row as it travels: the server's bound of a JSON object, less 4 KiB for the row's own
+    * columns and names. */
+  val StagedRowBytes: Long = 536870912L - 4096L
+  /** The most a statement's own time bound may be on an engine of these bounds of a statement: how long its server
+    * lets any statement run and, where that is less, its client's wait for an answer less the margin for the server's
+    * end of the statement to arrive. The engine decides so where a unit runs a statement (`SnapshotQuery.within`); its
+    * rule is private to it and stated again here, and `ClickHouseSessionReadsTest` holds the two equal. */
+  def statementBound(statements: StatementLimits): FiniteDuration = statements.serverSeconds.seconds.min(statements.deadline - StatementLimits.AnswerMargin).max(Duration.Zero)
+  /** The limits of a storage on an engine opened with the configuration `engine`: the engine's answer bound and its
+    * bound of a statement, with the ports' two bounds. Refused, with an `IllegalArgumentException`, for an engine that
+    * lets no statement run as long as an admitted read's ([[AdmittedStatement]]). */
+  def of(engine: EngineConfig): StorageLimits = StorageLimits(engine.maxAnswerBytes, statementBound(engine.statements), AdmittedStatement, StagedRowBytes)
 }
 
 /** How the engine's failures reach a caller of Chronicle's ports, which decides on the class of a
@@ -169,8 +194,10 @@ private[clickhouse] object Users {
   *
   * @param config the limits of a request (`SnapshotValidation`) and the default of an owner's indexing
   * @param catalog the profiles this deployment executes
-  * @param limits what the storage has to know of `engine` and of the ports' bounds ([[StorageLimits]]) */
-final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits = StorageLimits.production)
+  * @param limits what the storage has to know of `engine` and of the ports' bounds: `StorageLimits.of` the configuration
+  *               that `engine` was opened with. There is no default: limits of another engine than this one let the
+  *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
+final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits)
   extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts {
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
   /** A unit of this storage that only reads, for what is package-private until its port is built. */
