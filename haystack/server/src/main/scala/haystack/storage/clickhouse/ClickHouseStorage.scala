@@ -62,15 +62,22 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
 
   /** The engine's tables and the staged tables of the index, where they do not exist yet (several statements, each
     * repeatable: what a refused or failed call created stays and the next call uses it); then one unit that records
-    * the layout of Haystack's kinds and of the account kinds and binds the store to the activity project, or finds all
+    * the layout of the store and of the account kinds and binds the store to the activity project, or finds all
     * three as this binary writes them. A store laid out by another version or bound to another project is refused in
     * that unit, which then writes nothing. Of two processes that call it at once, one commits the unit and the other
-    * fails `conflict-with-writer` and, made again, finds the work done. */
+    * fails `conflict-with-writer` and, made again, finds the work done.
+    *
+    * The same unit lays the index out (`ClickHouseRetrieval.migrate`): where the index's own layout row has this
+    * binary's number, one read; in a store that an earlier binary wrote (layout 2), the first thousand of the
+    * index's jobs get their rows of the queue there, and further units, each of a thousand jobs, follow until the
+    * index has recorded its number. Interrupted, the store is of layout 3 with an index that is not laid out to its
+    * end: the next call, which every start makes before anything else, goes on from the index's own row. */
   def migrate(activityProjectId: String): IO[Unit] = IO(QualifiedId.encodeComponent(activityProjectId)) *> engine.createTables(retrieval.tables) *> engine.write { view =>
-    ClickHouseStorage.settled(view, HaystackKinds.LayoutKey, HaystackKinds.LayoutVersion.toString, "unknown database migration")
+    ClickHouseStorage.laidOut(view)
     ClickHouseStorage.settled(view, HaystackKinds.ActivityKey, activityProjectId, "activity namespace mismatch")
     ClickHouseAccounts.initialize(view)
-  }
+    retrieval.migrate(view, None)
+  }.flatMap(beyond => if (beyond.isEmpty) IO.unit else retrieval.migrate(engine))
   /** The staged tables of this storage's index again (a storage opened with another profile than the one that
     * migrated has a table of its own for its vectors), then every current item, page by page
     * ([[ClickHouseItemRepository.initializeProjection]]): the items the index holds as they are projected are read
@@ -152,9 +159,20 @@ object ClickHouseStorage {
   private def settled(view: WriteView, key: String, value: String, refusal: String): Unit = view.get(HaystackKinds.Store, key) match {
     case None => view.put(Row(HaystackKinds.Store, key, value, Columns.empty))
     case Some(row) if row.body == value => ()
-    // A store in the middle of an import: its layout's row says so, to this binary in words.
-    case Some(row) if key == HaystackKinds.LayoutKey && row.body == HaystackKinds.ImportingLayout => throw Fault("config", StoreImport.UnfinishedText)
     case Some(_) => throw Fault("config", refusal)
+  }
+  /** The layout's row: absent, it is written; this binary's number, found; the number before it, raised to this
+    * binary's (the caller's unit lays the index out, `migrate`). A store in the middle of an import says so in the
+    * row, to this binary in words. Any other value is a configuration fault, and nothing is written. */
+  private def laidOut(view: WriteView): Unit = {
+    val current = Row(HaystackKinds.Store, HaystackKinds.LayoutKey, HaystackKinds.LayoutVersion.toString, Columns.empty)
+    view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).map(_.body) match {
+      case None => view.put(current)
+      case Some(body) if body == current.body => ()
+      case Some(body) if body == HaystackKinds.PreviousLayout.toString => view.put(current)
+      case Some(body) if body == HaystackKinds.ImportingLayout => throw Fault("config", StoreImport.UnfinishedText)
+      case Some(_) => throw Fault("config", "unknown database migration")
+    }
   }
   /** Whether the unit's state has no row of a kind of Haystack's, of the accounts or of the index: one bounded read for
     * each kind. */
