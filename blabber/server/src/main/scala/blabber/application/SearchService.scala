@@ -137,6 +137,10 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
     * [[ProjectionBatch]] messages: at start, so that a changed policy, a changed profile or a changed answer reaches
     * every message. First it refuses, as a configuration fault naming the
     * limit and the size found, a retained message the library could not accept under the configured chunk size (F10).
+    * A batch gives the store its projections in one call ([[blabber.storage.ChatTransaction.indexSources]]), or in
+    * one call for each part of a batch that is beyond a bound the indexer was built with: of the bytes of its bodies
+    * (a server's: [[MessageIndexer.PartBodyBytes]]) or of the chunks of its projections (a server's:
+    * [[MessageIndexer.PartChunks]]), as [[MessageIndexer.reproject]] says.
     * No client makes a unit of it again, and each is the same when it is made twice (a batch stores the projections
     * its messages have under the policy of this start): one that the store refused for another writer is made again
     * at once ([[StoreFailures.repeated]]). A store that goes on refusing, and any other failure of the store, ends
@@ -150,7 +154,7 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
     def batch(after: Int): IO[Unit] = StoreFailures.repeated(background.transaction { transaction =>
       transaction.lockRoom(id).flatMap { room =>
         val messages = transaction.chatMessages(room.id, None, after, ProjectionBatch)
-        messages.foreach(indexer.reproject(transaction, room, _))
+        indexer.reproject(transaction, room, messages)
         messages.lastOption.map(_.seq)
       }
     }).flatMap(_.traverse_(batch))

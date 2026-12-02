@@ -3,7 +3,7 @@ package blabber.support
 import blabber.application.*
 import blabber.domain.*
 import blabber.http.LiveCommits
-import blabber.retrieval.{MessageIndexer, ProjectionPolicy}
+import blabber.retrieval.{MessageIndexer, PartBounds, ProjectionPolicy}
 import blabber.auth.Standing
 import blabber.storage.{ChatReads, ChatStore, ChatTransaction, MemoryBlabberStorage, PostgresBlabberStorage, PostgresChatStore, RoomSummary}
 import cats.effect.{IO, Ref, Resource}
@@ -110,7 +110,12 @@ object World {
     create(store, background, limits, limiterCapacity, othersDirectAllowed, setup, Fixtures.Start)
   /** `start`: the time of the service's clock at the start. */
   def create(store: ChatStore, background: ChatStore, limits: Limits, limiterCapacity: Int, othersDirectAllowed: Boolean, setup: SearchSetup,
-    start: Instant): IO[World] = for {
+    start: Instant): IO[World] = create(store, background, limits, limiterCapacity, othersDirectAllowed, setup, start, PartBounds.Production)
+  /** `parts`: what the indexer gives one call of the index at most at the projection at start. Every other world has
+    * the server's ([[PartBounds.Production]]); a case that is to cross a bound gives a small pair, so that a few
+    * short messages cross it. */
+  def create(store: ChatStore, background: ChatStore, limits: Limits, limiterCapacity: Int, othersDirectAllowed: Boolean, setup: SearchSetup,
+    start: Instant, parts: PartBounds): IO[World] = for {
     observed <- ObservedStore.create(store)
     time <- ManualTime.create(start)
     signals <- RoomSignals.create
@@ -121,7 +126,7 @@ object World {
     listener = new CommitListener {
       def committed(room: String, head: Int): IO[Unit] = announcements.update(_ :+ Announced(room, head)) *> commits.committed(room, head)
     }
-    indexer = new MessageIndexer(setup.projection)
+    indexer = new MessageIndexer(setup.projection, parts)
     backgroundStore = if (background eq store) observed else background
     service = new ChatService(observed, backgroundStore, signals, limiter, time, limits, Fixtures.PresenceWindow,
       Fixtures.RetentionDays, othersDirectAllowed, listener, indexer, line => moderation.update(_ :+ line))
