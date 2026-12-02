@@ -687,7 +687,7 @@ the current items), or gives the engine fewer readers at once: searches then wai
 before one fails `admission-timeout`. Start-up holds a page of at most 1 000 items and 8 MiB with their projections,
 and a commit one item. The modules give the bound with `maxHeapMb` ("From the Nix modules"); by this rule a store of
 3 000 items of 940 bytes needs 90 MB for the eight calls beside what the server needs otherwise, and the native
-executable under `-Xmx128m` answered sixteen searches, eight at once, on such a store, while under `-Xmx96m` it
+executable under `-Xmx128m` answered sixteen searches, eight at once, on such a store, while under `-Xmx64m` it
 ended with an out-of-memory error ("The native executable").
 
 ### Measured through the routes
@@ -797,9 +797,10 @@ suites' owned ClickHouse server and a PostgreSQL 18 cluster made by `initdb`. Mi
   bound). A bound above 32 GB is refused by the executable before it reads a command (`Error: The specified maximum
   heap size (32769m) must not be larger than the largest possible heap address space (32g)`, exit 1: the image is
   built with compressed references), and a text that is no size likewise (`Invalid option`).
-- **Under a bound, at 3 000 items** (measured on 2026-12-02 for the modules' option: the executable of `2eb60af6`, the
-  same items, a 1-minute load average of 30 to 104; the resident set's peak is the process's `ru_maxrss`, of a serving
-  process `VmHWM`; each bound once):
+- **Under a bound, at 3 000 items** (measured on 2026-12-02 for the modules' option: the executable of `2eb60af6`,
+  3 000 items of 940 bytes with one revision and one recorded write each, a 1-minute load average of 30 to 168; the
+  peak of a run is the process's `ru_maxrss`, a serving process's resident set is `VmRSS` with `VmHWM` in brackets;
+  each bound once, 96 MB twice):
 
   | `-Xmx` | `migrate-store`: the run, its peak | The first `serve` on the migrated store until ready, its resident set | The next `serve`; after sixteen searches, eight at once |
   |---|---|---|---|
@@ -807,13 +808,23 @@ suites' owned ClickHouse server and a PostgreSQL 18 cluster made by `initdb`. Mi
   | 512 MB | 150 s, 93 MB | 109 s, 72 MB | 1.8 s; answered, 199 MB (265) |
   | 256 MB | 159 s, 90 MB | 122 s, 73 MB | 2.2 s; answered, 165 MB (197) |
   | 128 MB | 139 s, 80 MB | 77 s, 63 MB | 1.5 s; answered, 102 MB (153) |
-  | 96 MB | 139 s, 81 MB | 86 s, 56 MB | 1.6 s; @@SEARCHES-96@@ |
-@@SMALL-BOUNDS@@
+  | 96 MB | 139 s, 81 MB; 163 s, 82 MB | 86 s, 56 MB; 108 s, 58 MB | 1.6 s, and the process had ended after the searches (its status and last lines not kept); 2.1 s, answered, 72 MB (124) |
+  | 64 MB | 171 s, 72 MB | 101 s, 56 MB | 1.9 s; no search answered: the process ended, exit 1 |
+  | 48 MB | 149 s, 72 MB | 80 s, 42 MB | 1.9 s; the same |
+  | 32 MB | 133 s, 55 MB | 82 s, 47 MB | 2.1 s; the same |
+
+  A heap that is too small ends the serving process: `java.lang.OutOfMemoryError: Garbage-collected heap size
+  exceeded. Consider increasing the maximum Java heap size, for example with '-Xmx'.` on standard error and exit
+  status 1, with the requests under way unanswered; the modules' units start the server again (`Restart=on-failure`).
+  The rule of "Heap" asks 90 MB for eight searches at once on this store beside what the server needs otherwise:
+  128 MB carried them, 96 MB once did and once did not, 64 MB and less did not. A server on PostgreSQL with the
+  same items was ready under `-Xmx32m` and under `-Xmx16m` (18 s and 15 s, 45 and 42 MB resident; searches were
+  not sent).
 
   So the migration needs less heap than a server of the same store: it holds the current items of both stores once
   while it compares their answers, and a piece of at most 256 records and 8 MiB while it copies, where a server holds
-  them once for each search that runs. Its resident set did not exceed 95 MB at 3 000 items under any bound, and a
-  bound that carries the server carries the run. Raw output and the probe:
+  them once for each search that runs. The run ended under every bound, down to 32 MB, its resident set never above
+  95 MB, and so did the first start after it; a bound that carries the server carries the run. Raw output and the probe:
   `.local/storage-ports/evidence/haystack-migrate-store-modules/measure/` of the main checkout, outside git.
 - **The suite takes as long on both stores**: its floor is the case that watches two real 30-second heartbeats.
   The other 41 cases take half as long again on ClickHouse.

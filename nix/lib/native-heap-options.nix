@@ -4,7 +4,9 @@
 # set the option runs the command line it ran before the option existed.
 { lib }:
 let
-  # Below this the executable does not serve: measured, a server on an empty store keeps about 20 MB of heap in use.
+  # The smallest bound under which a run was measured: at 3 000 items the migration, a first start on the migrated store
+  # and a start on PostgreSQL all ended under `-Xmx32m` (haystack/server/README.md, "The native executable"). The
+  # executable itself takes less.
   minMb = 32;
   # The executable refuses a larger bound: its image addresses a heap of 32 GB at the most (compressed references).
   maxMb = 32768;
@@ -20,9 +22,10 @@ in
       The largest heap of the native server, in megabytes of 2^20 bytes: the argument `-Xmx<n>m` before the command of
       ${units}. Null (the default) gives no argument: the executable then takes up to 80 % of the memory it sees (of the
       machine, or of the unit's control group if that has a bound), and what its heap took stays resident. The bound is
-      of the heap alone: the process is larger by what it holds outside it (about 45 MB on an empty store). ${sizing} A
-      heap that is too small ends the process with an out-of-memory error (the unit fails, and the server's is started
-      again); nothing is lost by that.
+      of the heap alone, between 32 and 32768 (the executable refuses more: its image addresses a heap of 32 GB at the
+      most); the process is larger by what it holds outside the heap. ${sizing} A heap that is too small ends the
+      process with an out-of-memory error and exit status 1, the requests under way unanswered; the server's unit is
+      then started again.
     '';
   };
   # The executable's arguments before its command.
