@@ -4,9 +4,10 @@ import cats.effect.IO
 
 /** The upkeep of what the archive's writers leave behind for later: the steps that [[EpochMaintenance]] runs one after
   * another, a pass an interval. A write of the archive is complete when it returns; what it no longer needs (a replaced
-  * head's search aids, a purged source's stored content, an ended upload's staging, a staged generation without a run,
-  * what made a replaced generation searchable) stays until a step removes it, because removing it there would make the
-  * write as long as its leftovers are large. Every step guarantees, whatever its backend:
+  * head's search aids, a purged source's stored content, a staged generation without a run, what made a replaced
+  * generation searchable) stays until a step removes it, because removing it there would make the write as long as its
+  * leftovers are large. What an ended upload staged goes at a step at the latest and may go earlier
+  * ([[sweepUploads]]; [[UploadStore]], ''What is kept''). Every step guarantees, whatever its backend:
   *
   *  - '''Invisible to the readers of the archive's content.''' No read of a session answers otherwise because a step
   *    ran, runs or did not run ([[SessionReads]]: its description, messages, chunks, passages, Find, the context of a
