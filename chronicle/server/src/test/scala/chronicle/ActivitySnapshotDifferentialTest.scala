@@ -164,7 +164,7 @@ final class ActivitySnapshotDifferentialTest extends munit.FunSuite {
           }
           // In order where a statement of the two orders its rows; where neither does, as a multiset: both sorted alike.
           if(ordersRows(statement.sql) || ordersRows(previousSql)) assertEquals(current,before,label)
-          else assertEquals(current.sorted(rowOrder),before.sorted(rowOrder),label)
+          else assertEquals(current.sorted(using rowOrder),before.sorted(using rowOrder),label)
           compared+=1
           current.foreach { row =>
             val heads=value(row,"archive_heads").map(_.toLong); val without=value(row,"without_target").map(_.toLong)
