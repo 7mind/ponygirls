@@ -1,7 +1,7 @@
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
 import { commentsOn, savedComments, type NodeRef, type ShownComment } from './comments.ts';
 import { ENTRY_KINDS, ID_PREFIX, entryId, parseEntryId, type EntryKind, type NextNumbers } from './ids.ts';
-import { validateAskedQuestions, type AskedQuestion, type QuestionScope } from './questions.ts';
+import { validateAskedQuestions, type AskedQuestion, type QuestionLayer } from './questions.ts';
 
 export const REPORT_TYPE = 'cuckoo.report';
 const SAVED_CHECKPOINT_PREFIX = /^\s*CUCKOO-CHECKPOINT[ \t]*(?:\r?\n|$)/;
@@ -13,7 +13,7 @@ export const MAX_REPORT_CHARS = 100000;
 /** `id` is the entry's ID in the numbered record; null in reports saved before numbering (versions 1 to 5). */
 export interface Objective { id: string | null; objective: string; progress: string; issues: string[] | null; eta: string | null }
 export interface SessionRule { id: string | null; rule: string; source: 'user' | 'assistant'; scope: string }
-export interface Answer { id: string; question: string; scope: QuestionScope; answer: string }
+export interface Answer { id: string; question: string; scope: QuestionLayer; answer: string }
 /** `answers` follows the asked order; null when the inquiry asked no standing questions (versions 1 to 4). */
 export interface Report { objectives: Objective[]; rules: SessionRule[] | null; answers: Answer[] | null }
 /**

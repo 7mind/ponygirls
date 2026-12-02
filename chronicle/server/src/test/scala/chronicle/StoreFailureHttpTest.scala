@@ -1,0 +1,171 @@
+package chronicle
+
+import chronicle.api.*
+import cats.effect.{IO,Resource}
+import cats.effect.unsafe.implicits.global
+import org.http4s.{Http as _,Message as _,*}
+import org.http4s.server.websocket.WebSocketBuilder2
+import org.typelevel.ci.CIString
+import java.time.Clock
+import java.util.UUID
+import ponygirls.storage.{StorageFailure as CommonFailure,StorageFailureClass as CommonClass}
+import scala.concurrent.duration.*
+
+/** What the routes answer when the store itself fails a request's unit with a class that only a second store raises,
+  * and with the class of a unit that ran too long ([[StorageFailureClass]]; Http.handle): for each route whose store
+  * is a port the HTTP layer is given (the ingest; an upload's open, part, commit, abort and status; a collector's
+  * report), over a store that fails where a case says, under which the store's real one works ([[FailingArchive]],
+  * [[FailingUploads]], [[FailingCollectors]]). Written once and run with those ports on PostgreSQL and on the
+  * in-memory archive. Both legs need PostgreSQL: the HTTP layer is built on Auth and Application, which are built on
+  * Database until slice F5, so the bearer is always resolved there, and the routes whose units are Auth's own (the
+  * account plane, the sessions, an owner's mutation by the job route and by the socket) have no store under them that
+  * a case could make fail. What the worker does is StoreFailureContract's. */
+abstract class StoreFailureHttpContract(memory: Boolean) extends munit.FunSuite {
+  import PortOperation.*
+  import UploadFixtures.*
+  override val munitTimeout=3.minutes
+  private val embedder=new Embedder {
+    def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("no query embedding"))
+    def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("no document embedding"))
+  }
+  private final case class Reply(status: Status,failure: Option[Failure],retryAfter: Option[String])
+  /** One request of a route with what its unit leaves in the store, read beside the routes: `effect` before the unit
+    * took effect (`before`) and after it. `settle` ends the upload attempt the call worked on, so that the owner's
+    * live attempts stay below their bound over the calls of one case. */
+  private final case class Call(operation: PortOperation,request: Request[IO],effect: () => String,before: String,after: String,settle: () => Unit=() => ())
+  private final class Routes(val store: ContractStore,val failures: ArmedFailures,val log: WorkerLog,app: HttpApp[IO],token: String) {
+    private val uploads=store.uploads(store.config,UploadPolicy.production)
+    private val head=header(3)++pi("u1","s","user","question",1)
+    def send(request: Request[IO]): Reply = app(request).flatMap(response => response.as[String].map { body =>
+      val failure=Option.when(!response.status.isSuccess)(Wire.decode(Failure.codecJson,Wire.parse(body)))
+      Reply(response.status,failure,response.headers.get(CIString("Retry-After")).map(_.head.value))
+    }).unsafeRunSync()
+    private def request(method: Method,path: String,body: String): Request[IO] =
+      Request[IO](method,Uri.unsafeFromString(path)).withEntity(body).putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $token"))
+    private def phase(id: UUID): String = store.uploadRecord(id).fold("none")(_.phase.toString)
+    /** A request of `operation`'s route, on state of its own that the store's ports arranged. */
+    def call(operation: PortOperation): Call = operation match {
+      case Ingest =>
+        val jobs=() => store.queue.rows.size.toString; val before=jobs()
+        Call(operation,request(Method.POST,"/api/ingest",Wire.encode(IngestRequest.codecJson,Fixtures.snapshot()).noSpaces),jobs,before,(before.toInt+1).toString)
+      case PortOperation.UploadOpen =>
+        val live=() => store.liveUploads("a").toString; val before=live()
+        val declared=declaration(source(),0,head,None)
+        Call(operation,request(Method.POST,"/api/ingest/uploads",Wire.encode(chronicle.api.UploadOpen.codecJson,declared).noSpaces),live,before,(before.toInt+1).toString,() => { uploads.abort("a",uploads.open("a",declared).uploadId); () })
+      case PortOperation.UploadPart =>
+        val id=uploads.open("a",declaration(source(),0,head,None)).uploadId
+        Call(operation,request(Method.POST,s"/api/ingest/uploads/$id/parts",Wire.encode(chronicle.api.UploadPart.codecJson,part(0,head)).noSpaces),() => uploads.status("a",id).receivedParts.toString,"0","1",() => { uploads.abort("a",id); () })
+      case UploadCommit =>
+        val id=uploads.open("a",declaration(source(),0,head,None)).uploadId; UploadFixtures.send(uploads,"a",id,part(0,head))
+        Call(operation,request(Method.POST,s"/api/ingest/uploads/$id/commit",""),() => phase(id),"Open","Committed",() => { uploads.abort("a",id); () })
+      case UploadAbort =>
+        val id=uploads.open("a",declaration(source(),0,head,None)).uploadId
+        Call(operation,request(Method.POST,s"/api/ingest/uploads/$id/abort",""),() => phase(id),"Open","Aborted",() => { uploads.abort("a",id); () })
+      case UploadStatus =>
+        val id=uploads.open("a",declaration(source(),0,head,None)).uploadId
+        Call(operation,request(Method.GET,s"/api/ingest/uploads/$id",""),() => phase(id),"Open","Open",() => { uploads.abort("a",id); () })
+      case CollectorReport =>
+        val reports=() => store.collectors.status("a").size.toString; val before=reports()
+        val report=CollectorProgressUpdate(s"collector-${UUID.randomUUID()}",1,UUID.randomUUID(),CollectorPhase.Idle,"2026-10-26T00:00:00Z",CollectorCounters(1,1,0,0,0,0,1,0,0,0,0,0,123L),123L,123L,None,None)
+        Call(operation,request(Method.POST,"/api/collector/progress",Wire.encode(CollectorProgressUpdate.codecJson,report).noSpaces),reports,before,(before.toInt+1).toString)
+      case other => fail(s"no route of $other is on a port")
+    }
+    def refusals: List[String] = log.lines.filter(_.startsWith("request "))
+  }
+  private val operations=List(Ingest,PortOperation.UploadOpen,PortOperation.UploadPart,UploadCommit,UploadAbort,UploadStatus,CollectorReport)
+  private def withRoutes(run: Routes => Unit): Unit = PostgresAdapter.database(Fixtures.config()) { pg =>
+    val config=pg.config; val db=pg.db
+    val store: ContractStore = if(memory) new MemoryStore(config) else pg
+    val failures=new ArmedFailures; val log=new WorkerLog
+    val auth=new Auth(db,config)
+    val collectors=new CollectorProgress(new FailingCollectors(store.collectors,failures),Clock.systemUTC())
+    val app=new Application(pg.postgres,pg.postgres,pg.search,embedder,auth,db,pg.epochs,collectors,pg.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,pg.postgres,Clock.systemUTC()),ModelFixtures.usage(config))
+    val protocol=new VersionedWire; val wire=new McpTestWire(protocol)
+    (for {
+      tools <- Resource.eval(McpTestFixtures.ordinaryTools)
+      model <- Resource.eval(McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("unused by the cases of a store's failures"))))
+      runs <- McpTestRuns.resource(tools,model,new PostgresRunAuthorization(db,auth),new SystemMcpRunClock(Clock.systemUTC(),cats.effect.Clock[IO]),wire,IO(UUID.randomUUID()))
+      controls <- BrowserControlAdmission.resource
+      snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
+      http = new Http(config,auth,app,new FailingArchive(store.archive,failures),new Mcp(app),log.logger,Http.WebRoot(None),protocol,new BrowserRpc(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,
+        new FailingUploads(store.uploads(config,UploadPolicy.production),failures),new RawStream(db,pg.postgres,auth,logstage.IzLogger(),RawStream.Policy.production))
+      plane <- http.accountPlane
+      ws <- Resource.eval(WebSocketBuilder2[IO])
+    } yield http.routes(ws,plane).orNotFound).use { routes => IO.blocking {
+      val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
+      val token=auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("store failures",List(Scope.Ingest)))).asInstanceOf[Result.Token].result.secret.get
+      run(new Routes(store,failures,log,routes,token))
+    }}.unsafeRunSync()
+  }
+  private val limit=StoreUnits.Repeats.production.limit
+  private val unavailable=Reply(Status.ServiceUnavailable,Some(Failure("unavailable","database unavailable")),Some("5"))
+  private val tooLarge=Reply(Status.PayloadTooLarge,Some(Failure("too-large","the request changes more than the store takes in one unit of work")),None)
+  private val failed=Reply(Status.InternalServerError,Some(Failure("unavailable","request failed")),None)
+
+  test("a request's unit that the store refuses for another writer, once and twice, is made again inside the request: the route answers as if nothing had been refused, and the unit took effect once") { withRoutes { routes =>
+    operations.foreach { operation => List(1 -> RaisedAs.Common,2 -> RaisedAs.Classified).foreach { (times,as) =>
+      val call=routes.call(operation); val asked=routes.failures.asked(operation)
+      routes.failures.refuse(operation,() => as.failure(StorageFailureClass.ConflictWithWriter),times)
+      val reply=routes.send(call.request)
+      assertEquals((reply.status,routes.failures.asked(operation)-asked,routes.failures.pending,call.effect()),(Status.Ok,times+1,0,call.after),s"$operation refused $times times")
+      call.settle()
+    }}
+    assertEquals(routes.refusals,Nil)
+  }}
+
+  test("a unit that the store goes on refusing for another writer is made again a bounded number of times; then the route answers 503 unavailable with Retry-After, nothing of the request exists, and the same request sent again takes effect") { withRoutes { routes =>
+    operations.foreach { operation =>
+      val call=routes.call(operation); val asked=routes.failures.asked(operation); val lines=routes.refusals.size
+      routes.failures.refuse(operation,() => RaisedAs.Common.failure(StorageFailureClass.ConflictWithWriter),limit+1)
+      val reply=routes.send(call.request)
+      // One more execution than the bound of the repeats, and not one beyond.
+      assertEquals((reply,routes.failures.asked(operation)-asked,routes.failures.pending,call.effect()),(unavailable,limit+1,0,call.before),operation.toString)
+      assertEquals(routes.refusals.drop(lines),List("request refused: the store was written by another writer first"),operation.toString)
+      assertEquals((routes.send(call.request).status,call.effect()),(Status.Ok,call.after),s"$operation, sent again")
+      call.settle()
+    }
+  }}
+
+  test("a unit that the store refuses as too large is not made again: the route answers 413 too-large, the answer to a request beyond a size bound, and nothing of the request exists") { withRoutes { routes =>
+    operations.zipWithIndex.foreach { (operation,index) =>
+      val as=RaisedAs.values(index%2)
+      val call=routes.call(operation); val asked=routes.failures.asked(operation); val lines=routes.refusals.size
+      routes.failures.refuse(operation,() => as.failure(StorageFailureClass.UnitTooLarge),1)
+      assertEquals((routes.send(call.request),routes.failures.asked(operation)-asked,call.effect()),(tooLarge,1,call.before),s"$operation, raised $as")
+      assertEquals(routes.refusals.drop(lines),List("request refused: it changes more than the store takes in one unit of work"),operation.toString)
+      call.settle()
+    }
+  }}
+
+  // Each failure is raised in the unit's place here: nothing of the request exists. An unknown outcome can also follow
+  // the unit's effect: the next case.
+  test("a unit that ran too long is answered as a statement that PostgreSQL ended at its time limit is, and an unknown outcome as before: 500, the unit made once") { withRoutes { routes =>
+    val classes=List[(String,() => Throwable)](
+      "unit-too-long of the common vocabulary" -> (() => CommonFailure(CommonClass.UnitTooLong,None)),
+      "PostgreSQL's statement timeout" -> (() => PostgresFailures.failure(ponygirls.runtime.JdbcFailure("database-unavailable",Some("57014")))),
+      "outcome-unknown of the common vocabulary" -> (() => CommonFailure(CommonClass.OutcomeUnknown,None)))
+    assertEquals(classes.map((_,failure) => StorageFailure.classOf(failure())),List(StorageFailureClass.DeadlineExceeded,StorageFailureClass.DeadlineExceeded,StorageFailureClass.OutcomeUnknown).map(Some(_)))
+    operations.foreach { operation => classes.foreach { (name,failure) =>
+      val call=routes.call(operation); val asked=routes.failures.asked(operation); val lines=routes.refusals.size
+      routes.failures.refuse(operation,failure,1)
+      assertEquals((routes.send(call.request),routes.failures.asked(operation)-asked,call.effect()),(failed,1,call.before),s"$operation, $name")
+      assertEquals(routes.refusals.drop(lines),List("request failed"),s"$operation, $name")
+      call.settle()
+    }}
+  }}
+
+  test("an unknown outcome that follows the unit's effect is answered 500 as well, the unit made once: all of the request exists, and the same request sent again is answered from what it left and takes effect no second time") { withRoutes { routes =>
+    operations.foreach { operation =>
+      val call=routes.call(operation); val asked=routes.failures.asked(operation); val lines=routes.refusals.size
+      routes.failures.lose(operation,() => CommonFailure(CommonClass.OutcomeUnknown,None))
+      assertEquals((routes.send(call.request),routes.failures.asked(operation)-asked,routes.failures.pending,call.effect()),(failed,1,0,call.after),operation.toString)
+      assertEquals(routes.refusals.drop(lines),List("request failed"),operation.toString)
+      assertEquals((routes.send(call.request).status,routes.failures.asked(operation)-asked,call.effect()),(Status.Ok,2,call.after),s"$operation, sent again")
+      call.settle()
+    }
+  }}
+}
+/** The routes over PostgreSQL's ports. */
+final class StoreFailureHttpPostgresTest extends StoreFailureHttpContract(memory=false)
+/** The routes over the in-memory archive's ports (the bearer resolved on PostgreSQL: see the contract). */
+final class StoreFailureHttpMemoryTest extends StoreFailureHttpContract(memory=true)
