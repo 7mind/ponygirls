@@ -81,7 +81,7 @@ final class PostgresMaintenance(db: Database) extends StorageMaintenance {
 
   def sweepUploads: IO[Unit] =
     transaction(c => Sql.rows(c,"SELECT id,owner,source_key FROM ch_uploads WHERE (phase='Open' AND expires_at<=clock_timestamp()) OR (phase<>'Open' AND NOT cleaned) ORDER BY id")(r => (r.getObject(1,classOf[UUID]),r.getString(2),r.getString(3))))
-      .flatMap(_.traverse_ { case (id,owner,key) => repeatWhile(transaction(c => PostgresMaintenance.ingestLock(c,owner,key) && Uploads.sweep(c,id))) }) *>
+      .flatMap(_.traverse_ { case (id,owner,key) => repeatWhile(transaction(c => PostgresMaintenance.ingestLock(c,owner,key) && PostgresUploads.sweep(c,id))) }) *>
       deleteRetired
   /** Ended attempts past the retention: their part receipts and pending parents first, then the attempts that have none
     * left, each statement bounded (one attempt may have thousands of receipts). Committed attempts are never retired. */

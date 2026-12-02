@@ -1,12 +1,13 @@
 package haystack.storage
 
 import cats.effect.IO
+import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import haystack.domain.QualifiedId
 import haystack.query.{Search, SearchInput, SearchSort}
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import haystack.storage.ClickHouseStorageAdapter.{Observed, Store}
-import haystack.storage.clickhouse.{ClickHouseItemRepository, ClickHouseStorage, HaystackKinds}
+import haystack.storage.clickhouse.{ClickHouseItemRepository, ClickHouseProjection, ClickHouseStorage, HaystackKinds}
 import java.util.concurrent.CountDownLatch
 import ponygirls.auth.IndexingPolicy
 import ponygirls.clickhouse.{Columns, Engines, Fault as WireFault, FaultProxy, Row, TestDatabase}
@@ -307,6 +308,356 @@ final class ClickHouseItemsTest extends ContractSuite {
         replay <- storage.items.commit(operation, Alice, Now)
         recorded <- store.recordedWrites
         _ = assertEquals((current.map(_.revision), history.map(_.revision), hits, replay.replayed, recorded, proxy.unused), (Some(1L), Vector(1L), List("p:landed"), true, 1L, 0))
+      } yield ()
+    })
+  }
+
+  // What follows holds a start's projection page by page (`ClickHouseItemRepository.initializeProjection`). The
+  // contract cases of start-up are `StorageContract`'s, on three stores; these hold what only this store has to
+  // keep: what a start sends for the items the index already holds, what it writes, and what a start that did not
+  // end leaves to the next one.
+
+  /** Item `i` of a store whose keys are in the order of their sources' keys in the index too, which orders ids by
+    * their base64url form: two digits and one, apart, so that no digit is the third byte of a group of three. With
+    * such keys the sources of a page lie together in the index, and one range of keys reads them. */
+  private def ordered(i: Int): String = f"p:i${i / 10}%02d-${i % 10}"
+  private def base64(text: String): String = java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+  private val SourceRows = "retrieval.source"
+  private val PublicationRows = "retrieval.publication"
+  private val JobRows = "retrieval.job"
+  /** The key of the index's rows of an item. */
+  private def sourceKey(item: String): String = base64(HaystackStorage.IndexNamespace) + "/" + base64(item)
+  /** `count` items that no index holds, as a server without an index wrote them: item `i` has `word<i>` in its title. */
+  private def unprojected(store: Store, count: Int): IO[ItemRepository] = for {
+    (items, _) <- store.unbound(None)
+    _ <- (1 to count).toVector.traverse_(i => items.commit(op(ordered(i), 0, doc(title = s"word$i")), Alice, Now))
+  } yield items
+  /** The heads the index holds, read below the ports: for each source its version and the id of its head, which
+    * every new head changes. */
+  private def heads(db: TestDatabase): IO[Map[String, (String, String)]] = IO.blocking {
+    db.rows(s"SELECT key, argMax(body, seq) AS head, argMax(deleted, seq) AS gone FROM control WHERE kind = '$SourceRows' GROUP BY key").filter(_.whole("gone") == 0L).map { row =>
+      val head = io.circe.parser.parse(row.text("head")).fold(throw _, _.hcursor)
+      new String(java.util.Base64.getUrlDecoder.decode(row.text("key").split('/')(1)), java.nio.charset.StandardCharsets.UTF_8) ->
+        (head.get[String]("version").fold(throw _, identity), head.get[String]("generation").fold(throw _, identity))
+    }.toMap
+  }
+  /** The slot of the newest unit of the store's log. */
+  private def slot(db: TestDatabase): IO[Long] = IO.blocking(db.rows("SELECT ifNull(max(seq), 0) AS head FROM control WHERE kind = 'commit'").head.whole("head"))
+  /** The rows the units after slot `since` wrote, each by its kind and key. */
+  private def written(db: TestDatabase, since: Long): IO[Vector[(String, String)]] =
+    IO.blocking(db.rows(s"SELECT kind, key FROM control WHERE seq > $since AND kind != 'commit' ORDER BY kind, key").map(row => row.text("kind") -> row.text("key")))
+  private def version(revision: Int): String = s"$revision/${Policy.id}"
+  /** What a page of start-up reads of the index when every one of its `items` lies together there: the sources' rows
+    * by one range of keys and, of those that have a row, the publications by another. */
+  private def asked(items: Int): Vector[String] = Vector(Observed.range(SourceRows, items), Observed.range(PublicationRows, items))
+  /** The unit of a page of at most `rows` items that finds `items` of them with `weights` weights listed: its
+    * opening read, the weights, the items (one more is asked for where no weight says that none follows). */
+  private def read(rows: Int, weights: Int, items: Int): Vector[String] =
+    Vector(Observed.Opening, Observed.range(HaystackKinds.Weight, rows + 1), Observed.range(HaystackKinds.Item, if (weights > items) items else items + 1))
+
+  test("a start on a store whose items the index holds as they are projected sends five statements for a page and none for an item, and writes nothing: a page is 32 items, then twice as many as the page before, each read by ranges of keys with a limit; no unit commits and nothing is staged") {
+    run(ClickHouseStorageAdapter.processes(1).use { case (db, stores) =>
+      val (store, wire) = stores.head
+      // Pages of 32 and of 64 items, and the 4 that are left for a page of up to 128.
+      val count = 100
+      for {
+        _ <- unprojected(store, count)
+        _ = assertEquals((1 to count).map(ordered).sortBy(base64), (1 to count).map(ordered), "the items' keys are in the order of their sources'")
+        storage <- started(store)
+        held <- heads(db)
+        before <- IO((wire.counts, wire.sent.size, wire.readsOf(Set(SourceRows, PublicationRows, JobRows)).size))
+        at <- slot(db)
+        _ <- storage.initializeProjection
+        sent <- IO(wire.sent.drop(before._2))
+        counts <- IO(wire.counts.zip(before._1).map(_ - _))
+        after <- (heads(db), slot(db), written(db, at)).tupled
+        // The tables of the engine and of a lexical index, each made where it is not there; then the three pages.
+        _ = assertEquals(sent, Vector.fill(4)(Observed.Created) ++ read(32, 33, 32) ++ asked(32) ++ read(64, 65, 64) ++ asked(64) ++ read(128, 4, 4) ++ asked(4))
+        _ = assertEquals(sent.size, 4 + 5 * 3, "five statements for each of three pages")
+        _ = assertEquals(counts, Vector(4 + 5 * 3, 3, 0, 3), "statements, units opened, blocks, units that ended without one")
+        _ = assertEquals(wire.readsOf(Set(SourceRows, PublicationRows, JobRows)).drop(before._3).map(_._2), Vector(32L, 32L, 64L, 64L, 4L, 4L).map(Observed.Read.Range(_)))
+        _ = assertEquals(after, (held, at, Vector.empty))
+        _ = assertEquals(held.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(1)).toMap)
+      } yield ()
+    })
+  }
+
+  test("a start reads the index by ranges of keys with a limit whether its items lie together there or not, never by a key and never by a statement over all rows of a kind: for a page whose sources other sources lie between, a range more for each such place at the most") {
+    one { (store, wire) =>
+      val count = ClickHouseItemRepository.ProjectionItems + 8
+      val index = Set(SourceRows, PublicationRows, JobRows)
+      def reading[A](work: IO[A]): IO[Vector[(String, Observed.Read)]] = IO(wire.readsOf(index).size).flatMap(before => work *> IO(wire.readsOf(index).drop(before)))
+      for {
+        // Keys that the index holds in another order than the items': 004 to 009 before 001 to 003, and so on.
+        (items, _) <- store.unbound(None)
+        _ <- (1 to count).toVector.traverse_(i => items.commit(op(f"p:item$i%03d", 0, doc(title = s"word$i")), Alice, Now))
+        _ = assertNotEquals((1 to count).map(i => f"p:item$i%03d").sortBy(base64), (1 to count).map(i => f"p:item$i%03d"))
+        storage = store.open(Policy, None, IndexingPolicy.defaults)
+        _ <- storage.migrate(Activity)
+        first <- reading(storage.initializeProjection)
+        again <- reading(storage.initializeProjection)
+        hits <- Vector(1, ClickHouseItemRepository.ProjectionItems, count).traverse(i => found(storage, s"word$i"))
+        _ = assertEquals(hits, Vector("p:item001", "p:item032", f"p:item$count%03d").map(List(_)))
+        ranges = (first ++ again).collect { case (kind, Observed.Read.Range(limit)) => kind -> limit }
+        _ = assertEquals((first ++ again).size, ranges.size, "every read of the index is a range of keys with a limit: " + (first ++ again))
+        _ = assert(ranges.forall(_._2 <= ClickHouseItemRepository.ProjectionItems.toLong), ranges.toString)
+        // The first start: for each of its two units the sources' rows, twice (what is left to do, and the projections'
+        // own reads), and the jobs a lexical index supersedes. Nothing has a publication to ask for.
+        _ = assertEquals(first.map(_._1).distinct.toSet, Set(SourceRows, JobRows))
+        // The second start, a page of 32 items and one of 8. In the index the first page's sources are 29 that lie
+        // together and, after six of the other page, three more; the second page's are six, and after two of the first
+        // page two more. Each page costs one range more than a page that lies together.
+        _ = assertEquals(again, Vector(SourceRows -> 32L, SourceRows -> 3L, PublicationRows -> 32L, SourceRows -> 8L, SourceRows -> 2L, PublicationRows -> 8L).map((kind, limit) => kind -> Observed.Read.Range(limit)))
+      } yield ()
+    }
+  }
+
+  test("a start on a store where some heads lack their projection writes exactly those: a source the index lost, an item with a revision that was never projected, a source that was removed; every other head and its row stay as they were") {
+    run(ClickHouseStorageAdapter.processes(1).use { case (db, stores) =>
+      val (store, wire) = stores.head
+      val count = 70
+      // One in the first page, three in the second, at its beginning, inside and at its end, and the last item.
+      val (lost, revised, removed) = (Vector(3, 40), Vector(33, 64), Vector(70))
+      val lacking = lost ++ revised ++ removed
+      for {
+        items <- unprojected(store, count)
+        storage <- started(store)
+        _ <- storage.index.unit { index => lost.foreach(i => index.purge(ordered(i))); removed.foreach(i => index.remove(ordered(i))) }
+        _ <- revised.traverse_(i => items.commit(op(ordered(i), 1, doc(title = s"word$i revised")), Bot, Later))
+        held <- heads(db)
+        at <- slot(db)
+        before <- IO((wire.counts, wire.sent.size))
+        _ <- storage.initializeProjection
+        sent <- IO(wire.sent.drop(before._2))
+        counts <- IO(wire.counts.zip(before._1).map(_ - _))
+        rows <- written(db, at)
+        after <- heads(db)
+        // A row of the source for each, and nothing else: a lexical index has no job to write, and no item's row is touched.
+        _ = assertEquals(rows, lacking.map(i => SourceRows -> sourceKey(ordered(i))).sorted)
+        _ = assertEquals(sent.count(_ == Observed.Staged), lacking.size, "the chunks of each are staged by one statement")
+        // Three pages of 32, 32 and 6 items: each had something to project, so none is larger.
+        _ = assertEquals((counts(1), counts(2)), (3, 3))
+        _ = assertEquals(after.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(if (revised.contains(i)) 2 else 1)).toMap)
+        _ = assertEquals(after -- lacking.map(ordered), held -- lacking.map(ordered), "the other heads are the ones that were there")
+        _ = assert(lacking.forall(i => !held.get(ordered(i)).contains(after(ordered(i)))))
+        hits <- (lacking.map(i => s"word$i") :+ "revised").traverse(found(storage, _))
+        _ = assertEquals(hits.map(_.toSet), lacking.map(i => Set(ordered(i))) :+ revised.map(ordered).toSet)
+        settled <- slot(db)
+        _ <- storage.initializeProjection
+        _ <- (heads(db), slot(db)).tupled.map(assertEquals(_, (after, settled)))
+      } yield ()
+    })
+  }
+
+  test("a page that grew over items the index holds and then meets more to project than a unit takes is cut there, and the next page begins at the first item it left: every item is projected once, none is passed over at the cut") {
+    run(ClickHouseStorageAdapter.processes(1).use { case (db, stores) =>
+      val (store, wire) = stores.head
+      val count = 96
+      // The first page of 32 is held; the second, of 64, holds 17 items the index has and 47 it lost.
+      val lost = (50 to count).toVector
+      for {
+        _ <- unprojected(store, count)
+        storage <- started(store)
+        _ <- storage.index.unit(index => lost.foreach(i => index.purge(ordered(i))))
+        held <- heads(db)
+        at <- slot(db)
+        before <- IO((wire.counts, wire.readsOf(Set(HaystackKinds.Item, HaystackKinds.Weight)).size, wire.sent.size))
+        _ <- storage.initializeProjection
+        counts <- IO(wire.counts.zip(before._1).map(_ - _))
+        pages <- IO(wire.readsOf(Set(HaystackKinds.Item, HaystackKinds.Weight)).drop(before._2).map(_._2))
+        staged <- IO(wire.sent.drop(before._3).count(_ == Observed.Staged))
+        rows <- written(db, at)
+        after <- heads(db)
+        // 32 items held; the 64 that follow read, of which the unit projects the first 32 it has to (50 to 81); then the
+        // 15 that are left. Where the weights say that none follows, one item more is asked for.
+        _ = assertEquals(after.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(1)).toMap)
+        _ = assertEquals(rows, lost.map(i => SourceRows -> sourceKey(ordered(i))).sorted)
+        _ = assertEquals(after -- lost.map(ordered), held)
+        _ = assertEquals(pages, Vector(33L, 32L, 65L, 65L, 33L, 16L).map(Observed.Read.Range(_)))
+        _ = assertEquals((counts(1), counts(2), staged), (3, 2, lost.size))
+      } yield ()
+    })
+  }
+
+  test("a unit of start-up stages no more chunks than its bound, and an item with more chunks than that alone: the page is cut before the item that would pass it") {
+    one { (store, wire) =>
+      // Chunks of four bytes: an item's title of five letters is two chunks and its description one.
+      val small = ProjectionPolicy("clickhouse-items-small-chunks", true, Vector.empty, 4)
+      def repository(chunks: Long): ClickHouseItemRepository = new ClickHouseItemRepository(store.engine,
+        Some(new ClickHouseProjection(small.copy(name = small.name + chunks), ClickHouseStorage.index(None, IndexingPolicy.defaults))), Some(IndexingPolicy.defaults), ClickHouseItemRepository.PageBytes, chunks)
+      def blocks[A](work: IO[A]): IO[Int] = IO(wire.counts(2)).flatMap(before => work *> IO(wire.counts(2) - before))
+      for {
+        (items, _) <- store.unbound(None)
+        _ <- (1 to 6).toVector.traverse_(i => items.commit(op(ordered(i), 0, doc(title = s"word$i")), Alice, Now))
+        _ <- store.open(Policy, None, IndexingPolicy.defaults).migrate(Activity)
+        // Seven chunks: two items of three, and the third would make nine. Two chunks: every item alone.
+        pairs <- blocks(repository(7).initializeProjection())
+        alone <- blocks(repository(2).initializeProjection())
+        all <- blocks(repository(18).initializeProjection())
+        _ = assertEquals((pairs, alone, all), (3, 6, 1))
+      } yield ()
+    }
+  }
+
+  test("a start whose process ends between two pages leaves the first page projected and nothing of the second: the next start finds the first as it is, projects the rest, and the store is as a start that was not interrupted leaves it") {
+    run(ClickHouseStorageAdapter.processes(2).use { case (db, stores) =>
+      val ((first, dying), (second, wire)) = (stores(0), stores(1))
+      val count = 70
+      for {
+        _ <- unprojected(first, count)
+        _ <- first.open(Policy, None, IndexingPolicy.defaults).migrate(Activity)
+        at <- slot(db)
+        // The first page's unit commits; the process is gone when the second opens.
+        opened = new java.util.concurrent.atomic.AtomicInteger
+        _ <- IO(dying.cut(request => Observed.name(request) == Observed.Opening && opened.incrementAndGet() == 2))
+        ended <- first.open(Policy, None, IndexingPolicy.defaults).initializeProjection.attempt
+        _ = assertEquals(ended.left.map(Engines.storeCode), Left(Some("store-unavailable")))
+        left <- (heads(db), written(db, at)).tupled
+        _ = assertEquals((left._1.keySet, left._2), ((1 to 32).map(ordered).toSet, (1 to 32).toVector.map(i => SourceRows -> sourceKey(ordered(i))).sorted))
+        // Another process: the next start.
+        storage = second.open(Policy, None, IndexingPolicy.defaults)
+        before <- IO((wire.counts, wire.sent.size))
+        _ <- storage.migrate(Activity) *> storage.initializeProjection
+        counts <- IO(wire.counts.zip(before._1).map(_ - _))
+        staged <- IO(wire.sent.drop(before._2).count(_ == Observed.Staged))
+        after <- heads(db)
+        // The page of 32 is held; then 32 and 6 items are projected, in two units.
+        _ = assertEquals((counts(2), staged), (2, count - 32))
+        _ = assertEquals(after.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(1)).toMap)
+        _ = assertEquals(after.view.filterKeys(left._1.keySet).toMap, left._1, "what the interrupted start projected is not projected again")
+        hits <- Vector(1, 32, 33, 64, 65, count).traverse(i => found(storage, s"word$i"))
+        _ = assertEquals(hits, Vector(1, 32, 33, 64, 65, count).map(i => List(ordered(i))))
+        settled <- slot(db)
+        _ <- storage.initializeProjection
+        _ <- (heads(db), slot(db)).tupled.map(assertEquals(_, (after, settled)))
+      } yield ()
+    })
+  }
+
+  // Real time: the unit's duration of the one engine whose commit goes into doubt, given short through that engine's
+  // configuration, as for the item commit above. A page of that start is one item, so that its unit is short.
+  test("a start whose unit's outcome is unknown, its block landed and its answer lost while the server is away, fails outcome-unknown; the next start finds that page projected, projects the rest, and writes no item twice") {
+    run(ClickHouseStorageAdapter.proxiedBeside(Engines.Units.copy(duration = 2.seconds)).use { case (db, proxy, steady, hurried) =>
+      val killed = new CountDownLatch(1)
+      // A second process on the store, whose units alone last two seconds at the most: a page of it is one item.
+      val repository = new ClickHouseItemRepository(hurried.engine, Some(new ClickHouseProjection(Policy, ClickHouseStorage.index(None, IndexingPolicy.defaults))), Some(IndexingPolicy.defaults), 1L)
+      for {
+        _ <- unprojected(steady, 3)
+        storage = steady.open(Policy, None, IndexingPolicy.defaults)
+        _ <- storage.migrate(Activity)
+        at <- slot(db)
+        _ <- IO(proxy.arm(FaultProxy.commit, WireFault.DropAnswer(() => { db.server.kill(); killed.countDown() })))
+        pending <- repository.initializeProjection().attempt.start
+        _ <- IO.blocking(Engines.await(killed))
+        unknown <- pending.joinWithNever
+        _ = assertEquals(unknown.left.map(StorageFailure.classOf), Left(Some(StorageFailureClass.OutcomeUnknown)))
+        _ <- IO.blocking(db.server.start())
+        left <- (heads(db), written(db, at)).tupled
+        _ = assertEquals((left._1.keySet, left._2), (Set(ordered(1)), Vector(SourceRows -> sourceKey(ordered(1)))))
+        _ <- repository.initializeProjection()
+        after <- (heads(db), written(db, at), slot(db)).tupled
+        _ = assertEquals(after._1.view.mapValues(_._1).toMap, (1 to 3).map(i => ordered(i) -> version(1)).toMap)
+        _ = assertEquals((after._1.get(ordered(1)), after._2, after._3 - at, proxy.unused), (left._1.get(ordered(1)), (1 to 3).toVector.map(i => SourceRows -> sourceKey(ordered(i))), 3L, 0))
+        hits <- (1 to 3).toVector.traverse(i => found(storage, s"word$i"))
+        _ = assertEquals(hits, (1 to 3).toVector.map(i => List(ordered(i))))
+      } yield ()
+    })
+  }
+
+  test("a start beside a second process that commits while a page's unit is under way: the unit is refused conflict-with-writer and leaves nothing, the page is decided again from what the other process left, at half as many items, and the start ends; the item the other process wrote keeps the head that process gave it") {
+    run(ClickHouseStorageAdapter.processes(2).use { case (db, stores) =>
+      val ((first, _), (second, wire)) = (stores(0), stores(1))
+      val count = 40
+      val once = new java.util.concurrent.atomic.AtomicBoolean(false)
+      for {
+        _ <- unprojected(first, count)
+        ours = first.open(Policy, None, IndexingPolicy.defaults)
+        _ <- ours.migrate(Activity)
+        theirs = second.open(Policy, None, IndexingPolicy.defaults)
+        at <- slot(db)
+        // The start's first unit has read its 32 items and what the index holds of them, and stages its first chunks:
+        // the other process commits a revision of one of those items, with its projection, before the unit's block.
+        revision = op(ordered(5), 1, doc(title = "word5 rewritten"), requestId())
+        _ <- IO(wire.interpose(request => Observed.name(request) == Observed.Staged) { () =>
+          if (once.compareAndSet(false, true)) { ours.items.commit(revision, Bot, Later).unsafeRunSync(); () }
+        })
+        before <- IO((wire.counts, wire.readsOf(Set(HaystackKinds.Item, HaystackKinds.Weight)).size))
+        _ <- theirs.initializeProjection
+        counts <- IO(wire.counts.zip(before._1).map(_ - _))
+        pages <- IO(wire.readsOf(Set(HaystackKinds.Item, HaystackKinds.Weight)).drop(before._2).map(_._2))
+        after <- (heads(db), slot(db), written(db, at)).tupled
+        // The refused unit of 32; the page again with 16, of which one is held; then 24 in a page of 32.
+        _ = assertEquals(after._1.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(if (i == 5) 2 else 1)).toMap)
+        _ = assertEquals(pages, Vector(33L, 32L, 17L, 16L, 33L, 25L).map(Observed.Read.Range(_)))
+        _ = assertEquals((counts(1), after._2 - at), (3, 3L), "three units of the start, of which two committed beside the other process's one")
+        // Each source has one row of the start or of the other process's commit: the refused unit left none.
+        _ = assertEquals(after._3.filter(_._1 == SourceRows), (1 to count).toVector.map(i => SourceRows -> sourceKey(ordered(i))).sorted)
+        hits <- Vector("rewritten", "word5", "word4", "word16", "word17", s"word$count").traverse(found(theirs, _))
+        _ = assertEquals(hits, Vector(5, 5, 4, 16, 17, count).map(i => List(ordered(i))))
+        current <- theirs.items.current(QualifiedId.decodeKey(ordered(5)))
+        _ = assertEquals(current.map(item => item.revision -> item.document.title), Some(2L -> "word5 rewritten"))
+      } yield ()
+    })
+  }
+
+  test("a start beside a writer that commits during every unit of one page decides the page again with half as many items each time, down to one, and gives up after twenty refusals with the store's conflict-with-writer; nothing of it exists, and the next start, alone, projects everything") {
+    run(ClickHouseStorageAdapter.processes(2).use { case (db, stores) =>
+      val ((first, _), (second, wire)) = (stores(0), stores(1))
+      val count = 34
+      val commits = new java.util.concurrent.atomic.AtomicInteger
+      for {
+        _ <- unprojected(first, count)
+        ours = first.open(Policy, None, IndexingPolicy.defaults)
+        _ <- ours.migrate(Activity)
+        theirs = second.open(Policy, None, IndexingPolicy.defaults)
+        at <- slot(db)
+        // Before each block of the start, the other process commits an item of its own.
+        _ <- IO(wire.interpose(request => Observed.name(request) == Observed.Block) { () =>
+          ours.items.commit(op(s"q:other${commits.incrementAndGet()}", 0, doc()), Bot, Later).unsafeRunSync(); ()
+        })
+        before <- IO((wire.counts, wire.readsOf(Set(HaystackKinds.Weight)).size))
+        refused <- theirs.initializeProjection.attempt
+        counts <- IO(wire.counts.zip(before._1).map(_ - _))
+        weights <- IO(wire.readsOf(Set(HaystackKinds.Weight)).drop(before._2).map(_._2))
+        left <- written(db, at)
+        _ = assertEquals(refused.left.map(StorageFailure.classOf), Left(Some(StorageFailureClass.ConflictWithWriter)))
+        // The page of 32 and twenty more decisions of it: 16, 8, 4, 2 items, then one item each time.
+        _ = assertEquals(weights, (Vector(32, 16, 8, 4, 2) ++ Vector.fill(16)(1)).map(rows => Observed.Read.Range(rows + 1L)))
+        _ = assertEquals((counts(1), commits.get, left.count(_._1 == SourceRows)), (21, 21, 21), "21 units, each refused by a commit of the other process: only that process's sources have rows")
+        _ <- IO(wire.interpose(_ => false)(() => ()))
+        _ <- theirs.initializeProjection
+        after <- heads(db)
+        _ = assertEquals(after.view.filterKeys(_.startsWith("p:")).mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(1)).toMap)
+      } yield ()
+    })
+  }
+
+  test("what a second process commits between two units of a start is not undone: a page is written from the state its own unit read, so an item of which that process wrote a revision after the start's first page keeps the head of that revision") {
+    run(ClickHouseStorageAdapter.processes(2).use { case (db, stores) =>
+      val ((first, _), (second, wire)) = (stores(0), stores(1))
+      val count = 40
+      val opened = new java.util.concurrent.atomic.AtomicInteger
+      for {
+        _ <- unprojected(first, count)
+        ours = first.open(Policy, None, IndexingPolicy.defaults)
+        _ <- ours.migrate(Activity)
+        theirs = second.open(Policy, None, IndexingPolicy.defaults)
+        _ <- theirs.migrate(Activity)
+        at <- slot(db)
+        // Before the start opens its second unit, the other process commits a revision of an item of the first page.
+        revision = op(ordered(5), 1, doc(title = "word5 rewritten"), requestId())
+        _ <- IO(wire.interpose(request => Observed.name(request) == Observed.Opening && opened.incrementAndGet() == 2) { () =>
+          ours.items.commit(revision, Bot, Later).unsafeRunSync(); ()
+        })
+        before <- IO(wire.counts)
+        _ <- theirs.initializeProjection
+        counts <- IO(wire.counts.zip(before).map(_ - _))
+        after <- (heads(db), slot(db)).tupled
+        // Two units of the start, the pages of 32 and of 8 items, and the other process's commit between them.
+        _ = assertEquals(after._1.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(if (i == 5) 2 else 1)).toMap)
+        hits <- Vector("rewritten", "word5").traverse(found(theirs, _))
+        _ = assertEquals(hits, Vector(List(ordered(5)), List(ordered(5))))
+        _ = assertEquals((counts(1), after._2 - at), (2, 3L))
       } yield ()
     })
   }

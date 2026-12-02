@@ -10,6 +10,7 @@ import ponygirls.auth.{IndexingPolicy, IndexingService}
 import ponygirls.auth.clickhouse.ClickHouseAccounts
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, ReadView, Row, WriteView}
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** How the repository projects: under `policy`, into `index`, through the view of the unit that writes the item. */
 final class ClickHouseProjection(val policy: ProjectionPolicy, val index: ClickHouseRetrieval)
@@ -40,10 +41,13 @@ final class ClickHouseProjection(val policy: ProjectionPolicy, val index: ClickH
   * the others `503 unavailable`.
   *
   * `pageBytes`: the keys and bodies one statement of a read of all items asks for. An answer is at most twice that and
-  * one more document (the server escapes a body), which must stay below the engine's answer bound. */
-final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Option[ClickHouseProjection], indexing: Option[IndexingPolicy], pageBytes: Long) extends ItemRepository {
+  * one more document (the server escapes a body), which must stay below the engine's answer bound. `projectionChunks`:
+  * the chunks one unit of start-up stages at the most ([[ClickHouseItemRepository.ProjectionChunks]] in a server). */
+final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Option[ClickHouseProjection], indexing: Option[IndexingPolicy], pageBytes: Long, projectionChunks: Long) extends ItemRepository {
   import ClickHouseItemRepository.*
+  def this(engine: ClickHouseEngine, projection: Option[ClickHouseProjection], indexing: Option[IndexingPolicy], pageBytes: Long) = this(engine, projection, indexing, pageBytes, ClickHouseItemRepository.ProjectionChunks)
   require(pageBytes >= 1, "invalid page weight")
+  require(projectionChunks >= 1, "invalid bound of a unit's chunks")
 
   /** The key of an item's rows; none for a key that has no qualified id (an empty component, text that is not Unicode):
     * no item has such a key. */
@@ -119,22 +123,70 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     if (view.get(HaystackKinds.Identity, key).isEmpty) view.put(Row(HaystackKinds.Identity, key, "", Columns.empty))
   }
 
-  /** Start-up, where the repository projects: every current item in key order, [[ProjectionItems]] of them (and at
-    * most `pageBytes`) in a unit of the engine, each projected through the index over the view that read it. A unit
-    * that changes nothing takes no slot, so repeating it commits nothing. */
+  /** Start-up, where the repository projects: every current item in key order, page by page, each page in one unit
+    * of the engine, which reads the page's items and decides at that one state what is left to do for them.
+    *
+    * '''A page''' is the items after the last one handled: at most `rows` of them and at most `pageBytes` of their
+    * rows (always one), two ranges of keys ([[ItemRow.page]]). Each is projected under the policy, in this process,
+    * and the index is asked which of the projections it does not hold already
+    * (`ponygirls.retrieval.RetrievalReads.outstanding`): it answers from ranges of its own rows and refuses nothing.
+    * Only the items it names are written through it: their projections in one call (`putAll`, which makes every
+    * check `put` makes, so a version the index holds with other content is refused there and fails the start), and
+    * a publication without owners its owners. An item the index holds as it is projected costs its share of the
+    * page's reads and nothing else, and a page of such items changes nothing: its unit takes no slot.
+    *
+    * '''How a page is cut.''' A unit projects or attributes at most [[ClickHouseItemRepository.ProjectionItems]]
+    * items, whose projections have at most `projectionChunks` chunks together (always one item): the statements that stage them stay far inside the engine's bound on a unit's duration, and its block is
+    * two rows for each. A page with more to do ends before the first item beyond that, and the next page begins
+    * there. `rows` is [[ClickHouseItemRepository.ProjectionItems]] for the first page and after every page that had
+    * something to do, and twice the page before, up to [[ClickHouseItemRepository.SettledItems]], after a page that
+    * had nothing to do: a store whose items are projected is read in few large pages, and one whose items are not is
+    * read no further than a unit projects.
+    *
+    * '''What a failure leaves.''' A unit is whole or absent, and each item is with its projection in the unit that
+    * read it. A start that ends at any point, by this process or by the store, leaves the pages whose units
+    * committed as a complete start leaves them: the next start finds them so and goes on with the rest. A unit that
+    * another writer's commit refused (`conflict-with-writer`) has left nothing: its page is decided again from its
+    * first read, with half as many items, [[ClickHouseItemRepository.ConflictRepeats]] times at the most, after
+    * which the start fails with that refusal. Every other failure of a unit ends the start.
+    *
+    * '''Which failure a start meets first.''' A page's items are all read and decoded before the index is asked, and
+    * a page is up to [[ClickHouseItemRepository.SettledItems]] items. An item whose stored text cannot be read
+    * therefore fails its whole page (`unavailable`) before any of the page is projected, also ahead of an item
+    * earlier in that page which the index would refuse (`conflict`). And what a refused or an unreadable item holds
+    * back is the items of its unit that had something to do, up to
+    * [[ClickHouseItemRepository.ProjectionItems]] less one, anywhere in its page: they stay unprojected at every
+    * start until the fault is gone. */
   def initializeProjection(): IO[Unit] = projection.fold(IO.unit) { shared =>
-    /** One unit; the key to go on after, while items follow. */
-    def batch(after: String): IO[Option[String]] = engine.write { view =>
-      val read = ItemRow.page(view, after, ProjectionItems, pageBytes)
-      read.items.foreach { stored =>
+    /** One unit: the page of at most `rows` items after `after`. Where the next page begins and how many items it
+      * may hold; none when no item follows. */
+    def page(after: String, rows: Int): IO[Option[(String, Int)]] = engine.write { view =>
+      val read = ItemRow.page(view, after, rows, pageBytes)
+      val index = shared.index.on(view)
+      val projected = read.items.map(shared.policy.project)
+      val left = index.outstanding(projected)
+      // The items in key order, as far as one unit goes: the first item that is due beyond its bounds ends the page.
+      var (due, chunks, taken) = (0, 0L, 0)
+      val cut = read.items.lazyZip(projected).exists { (_, source) =>
+        val work = left.projection(source.id) || left.attribution(source.id)
+        val beyond = work && due > 0 && (due == ProjectionItems || chunks + source.chunks.size > projectionChunks)
+        if (!beyond) { taken += 1; if (work) { due += 1; chunks += source.chunks.size } }
+        beyond
+      }
+      index.putAll(projected.take(taken).filter(source => left.projection(source.id)))
+      read.items.take(taken).filter(stored => left.attribution(stored.key.qualified)).foreach { stored =>
         val item = stored.key.qualified
-        HaystackRetrieval.reproject(shared.index.on(view), shared.policy, stored, revision =>
+        HaystackRetrieval.attribute(index, stored, revision =>
           Option.when(revision >= 1 && revision <= Int.MaxValue)(Keys.revision(item, revision)).flatMap(view.get(HaystackKinds.Revision, _)).map(RevisionRow.of(_).metadata.modifiedBy))
       }
-      read.items.lastOption.map(_.key.qualified).filter(_ => read.more)
+      read.items.take(taken).lastOption.filter(_ => cut || read.more).map(last => last.key.qualified -> (if (due > 0) ProjectionItems else (rows * 2).min(SettledItems)))
     }
-    def loop(after: String): IO[Unit] = batch(after).flatMap(_.fold(IO.unit)(loop))
-    loop("")
+    /** The page, decided again while another writer's commit refuses its unit. */
+    def decided(after: String, rows: Int, refused: Int): IO[Option[(String, Int)]] = page(after, rows).recoverWith {
+      case failure if refused < ConflictRepeats && StorageFailure.classOf(failure).contains(StorageFailureClass.ConflictWithWriter) => decided(after, (rows / 2).max(1), refused + 1)
+    }
+    def loop(after: String, rows: Int): IO[Unit] = decided(after, rows, 0).flatMap(_.fold(IO.unit)(loop(_, _)))
+    loop("", ProjectionItems)
   }
 }
 object ClickHouseItemRepository {
@@ -143,7 +195,16 @@ object ClickHouseItemRepository {
   /** The keys and bodies one statement of a read of all items asks for: an answer of at most twice that and one
     * document, 18 MiB, well below the 64 MiB an engine with production's bounds accepts. */
   val PageBytes: Long = 8L * 1024 * 1024
-  /** The items one unit of start-up projects: a unit lasts at most the engine's bound (60 s in production), and an
-    * item whose projection changed costs a staged `INSERT` and the index's reads. */
+  /** The items one unit of start-up projects or attributes at the most, and the items of the first page of a start
+    * and of every page after one that had something to do: a unit lasts at most the engine's bound (60 s in
+    * production), and an item whose projection changed costs a staged `INSERT`, synced. */
   val ProjectionItems = 32
+  /** The chunks one unit of start-up stages at the most, unless one item alone has more: 40 statements of 500 chunks
+    * beside the one each item has. An item of the measurements has 5 to 7 chunks. */
+  val ProjectionChunks = 20000L
+  /** The items of a page at the most: as many rows as one read of the index answers. */
+  val SettledItems = 1000
+  /** How often one page of start-up is decided again after another writer's commit refused its unit: twenty refusals
+    * in a row say that the other writer does not stop (the indexing worker's bound for one unit of its own). */
+  val ConflictRepeats = 20
 }

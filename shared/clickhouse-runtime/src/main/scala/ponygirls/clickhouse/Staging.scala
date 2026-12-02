@@ -19,7 +19,8 @@ final case class StagedRow(ordinal: Long, values: List[StagedValue])
   * [[insert]] returns only after the server acknowledged the whole statement. After an `INSERT` that was not
   * acknowledged the stage is abandoned: nothing more is inserted under it and no unit can record it, whatever landed or
   * lands later; stage the rows again under a new stage. A stage is recorded by at most one unit, whatever becomes of
-  * that unit; nothing is inserted under it afterwards.
+  * that unit; nothing is inserted under it afterwards. A stage recorded inside a scope of a unit that is then dropped
+  * ([[WriteView.attempt]]) is abandoned as well.
   *
   * Limits. A staged `INSERT` is not sent again by the engine. Rows under a stage nothing names stay in the table until
   * they are collected (design 5.8: not built). An acknowledged `INSERT` is as durable as a commit: staged tables sync
@@ -55,6 +56,10 @@ final class Stage private[clickhouse] (client: ClickHouseClient, val table: Stag
     state = Stage.State.Recorded
     id
   }
+
+  /** Called when the scope of a unit that recorded the stage is dropped ([[WriteView.attempt]]): the row that would
+    * have named the stage is gone, and the stage is spent as after an `INSERT` that was not acknowledged. */
+  private[clickhouse] def abandon(): Unit = synchronized { state = Stage.State.Abandoned }
 }
 object Stage {
   private enum State { case Open, Abandoned, Recorded }

@@ -350,4 +350,149 @@ final class FaultSuite extends ServerSuite {
       }
     })
   }
+
+  // A unit with a dropped scope (WriteView.attempt) under the faults of a commit: it is a unit like any other.
+
+  private final class Refusal extends RuntimeException("refused by the operation")
+  /** A unit that writes inside a scope it then drops, and the rest outside it. */
+  private def scoped(rest: String)(unit: WriteView): Unit = {
+    unit.put(row("item", "a", rest))
+    try unit.attempt { unit.put(row("item", "a", "dropped")); unit.put(row("item", "dropped", "dropped")); unit.delete("item", "kept"); throw new Refusal }
+    catch { case _: Refusal => () }
+    unit.put(row("item", "b", rest))
+  }
+  private def dropped(db: TestDatabase): Long = db.rows("SELECT count() AS rows FROM control WHERE body = 'dropped' OR key = 'dropped' OR deleted = 1").head.whole("rows")
+
+  // Real time: the unit's duration, given short through the engine's configuration (and the table's bound with it).
+  store.test("a commit in doubt of a unit with a dropped scope: outcome-unknown at the unit's deadline, its repeats the same block, and what landed is the rest alone") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    run(proxied(db, short).use { (engine, proxy) =>
+      val killed = new CountDownLatch(1)
+      for {
+        _ <- engine.write(_.put(row("item", "kept", "base")))
+        _ <- IO(proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { db.server.kill(); killed.countDown() })))
+        started <- IO.monotonic
+        first <- Engines.code(engine.write(scoped("in doubt"))).start
+        _ <- IO.blocking(await(killed))
+        second <- Engines.arriving(engine)(unit => unit.range(KeyRange("item", "", None, 10, reverse = false)).map(found => found.key -> found.body))
+        // The server stays down beyond the unit's deadline.
+        unknown <- first.joinWithNever
+        answered <- IO.monotonic
+        _ <- IO.blocking(db.server.start())
+        seen <- second
+      } yield {
+        assertEquals(unknown, Left("outcome-unknown"))
+        assert(answered - started >= short.duration, s"answered after ${answered - started}, before the unit's deadline")
+        assertEquals(seen, Vector("a" -> "in doubt", "b" -> "in doubt", "kept" -> "base"), "the unit in doubt had landed: the next unit reads the rest and nothing of the scope")
+        assertEquals(slot(db, 2), Vector(header(2, 0), ("item", "a", "in doubt", 0L), ("item", "b", "in doubt", 0L)))
+        val sent = proxy.calls.filter(FaultProxy.commit).drop(1)
+        assert(sent.size >= 2 && sent.forall(call => java.util.Arrays.equals(call.body, sent.head.body)) && sent.map(FaultProxy.token).distinct == List(Some("slot-2")), "every repeat is the same block under the same token")
+        assertEquals((headers(db), dropped(db)), (Vector((1L, 0L, 0L), (2L, 1L, 0L)), 0L))
+      }
+    })
+  }
+
+  store.test("the answer to the block of a unit with a dropped scope is lost: the block is repeated unchanged and the rest is committed once") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      for {
+        _ <- engine.write(_.put(row("item", "kept", "base")))
+        _ <- IO(proxy.arm(FaultProxy.commit, Fault.DropAnswer(nothing)))
+        answer <- Engines.code(engine.write(scoped("repeated")))
+      } yield {
+        assertEquals((answer, proxy.unused), (Right(()), 0))
+        assertEquals(slot(db, 2), Vector(header(2, 0), ("item", "a", "repeated", 0L), ("item", "b", "repeated", 0L)))
+        val sent = proxy.calls.filter(FaultProxy.commit).takeRight(2)
+        assert(java.util.Arrays.equals(sent(0).body, sent(1).body) && sent.map(FaultProxy.token).distinct == List(Some("slot-2")), "the repeat is the same block under the same token")
+        assertEquals((headers(db), dropped(db)), (Vector((1L, 0L, 0L), (2L, 1L, 0L)), 0L))
+      }
+    })
+  }
+
+  store.test("a unit with a dropped scope that loses its slot to another writer fails conflict-with-writer: nothing of it exists, the rest no more than the scope, and made again it commits the rest") { db =>
+    run((proxied(db, Engines.Units), Engines.engine(db, Engines.Units)).tupled.use { case ((first, proxy), second) =>
+      val (opened, committed) = (new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        _ <- first.write(_.put(row("item", "kept", "base")))
+        slow <- Engines.code(first.write { unit => scoped("of the first, read at " + unit.head)(unit); opened.countDown(); await(committed) }).start
+        _ <- IO.blocking(await(opened))
+        _ <- second.write(_.put(row("item", "a", "of the second")))
+        _ <- IO(committed.countDown())
+        lost <- slow.joinWithNever
+        between <- second.read(unit => (unit.head, unit.range(KeyRange("item", "", None, 10, reverse = false)).map(found => found.key -> found.body)))
+        again <- Engines.code(first.write(unit => scoped("of the first, read at " + unit.head)(unit)))
+        after <- second.read(unit => (unit.head, unit.range(KeyRange("item", "", None, 10, reverse = false)).map(found => found.key -> found.body)))
+      } yield {
+        assertEquals((lost, again), (Left("conflict-with-writer"), Right(())))
+        assertEquals(between, (2L, Vector("a" -> "of the second", "kept" -> "base")))
+        assertEquals(after, (3L, Vector("a" -> "of the first, read at 2", "b" -> "of the first, read at 2", "kept" -> "base")))
+        assertEquals(commits(proxy), 3, "the base, the block that lost its slot, the unit made again")
+        assertEquals((headers(db), dropped(db)), (Vector((1L, 0L, 0L), (2L, 1L, 0L), (3L, 2L, 0L)), 0L))
+      }
+    })
+  }
+
+  // Several reads in one statement (ReadView.getAll) under the faults of an answer: what is no answer of the server to
+  // the statement fails the read and the unit, as for a key read; in particular nothing reads as "no such row".
+
+  /** The one row of an answer to several reads that found nothing, as the server writes it. */
+  private val NothingFound = """{"weight":"0","kinds":[],"keys":[],"bodies":[],"s1s":[],"s2s":[],"n1s":[],"n2s":[],"t1s":[],"a1s":[],"a2s":[]}""" + "\n"
+  /** The one row that holds rows of `item`, each a key and a body, with what they measure unless `weight` says otherwise. */
+  private def held(found: Seq[(String, String)], weight: Option[Long] = None): String = {
+    def each(value: ((String, String)) => String): String = found.map(value).mkString("[", ",", "]")
+    val measured = found.map((key, body) => Rows.measure(Change.Put(row("item", key, body)))).sum
+    s"""{"weight":"${weight.getOrElse(measured)}","kinds":${each(_ => "\"item\"")},"keys":${each((key, _) => s"\"$key\"")},"bodies":${each((_, body) => s"\"$body\"")},""" +
+      s""""s1s":${each(_ => "\"\"")},"s2s":${each(_ => "\"\"")},"n1s":${each(_ => "\"0\"")},"n2s":${each(_ => "\"0\"")},"t1s":${each(_ => "\"0\"")},"a1s":${each(_ => "[]")},"a2s":${each(_ => "[]")}}""" + "\n"
+  }
+  private def held(key: String, body: String): String = held(List(key -> body))
+  /** A unit that reads two keys and a range in one statement and writes where it found no row; its answer is forged by
+    * each fault in turn. The log holds `a` and `p/a`, so every read that finds less was answered falsely. */
+  private def misread(db: TestDatabase, faults: (String, Fault)*): Unit = run(proxied(db, Engines.Units).use { (engine, proxy) =>
+    val ranges = List(KeyRange("item", "p/", None, 10, reverse = false))
+    def unit(swallow: Boolean)(view: WriteView): Unit = {
+      val found = try view.getAll(List("item" -> "a", "item" -> "none"), ranges) catch { case scala.util.control.NonFatal(error) if swallow => Found(Vector(None, None), Vector(Vector.empty)) }
+      if (found.rows.head.isEmpty) view.put(row("item", "a", "written over a row that was not seen"))
+      if (found.ranges.head.isEmpty) view.put(row("item", "p/a", "written over a row that was not seen"))
+      if (found.rows.head.exists(_.body != "base")) view.put(row("item", "misread", "a row with another body was read"))
+    }
+    for {
+      _ <- engine.write { view => view.put(row("item", "a", "base")); view.put(row("item", "p/a", "base")) }
+      answers <- faults.toList.traverse { (what, fault) =>
+        // Once as it is, and once with a work that goes on after the read failed.
+        List(false, true).traverse(swallow => IO(proxy.arm(FaultProxy.allRead, fault)) *> Engines.code(engine.write(unit(swallow)))).map(what -> _)
+      }
+      whole <- engine.read(view => (view.head, view.getAll(List("item" -> "a", "item" -> "none"), ranges)))
+    } yield {
+      assertEquals(answers, faults.toList.map((what, _) => what -> List(Left("store-unavailable"), Left("store-unavailable"))))
+      assertEquals(whole, (1L, Found(Vector(Some(row("item", "a", "base")), None), Vector(Vector(row("item", "p/a", "base"))))))
+      assertEquals((commits(proxy), proxy.unused), (1, 0), "a unit whose read was answered falsely sent a block")
+    }
+  })
+
+  store.test("several reads answered by an empty 200, of an intermediary or under the server's own headers, are not 'nothing found': the unit fails and writes nothing") { db =>
+    misread(db, "an intermediary that did not pass the statement on" -> Fault.Invent(""), "the server's headers and no row" -> Fault.Garble(""),
+      "an intermediary in place of the server's answer" -> Fault.Replace(""))
+  }
+
+  store.test("several reads answered by a 200 that does not name the statement's query id fail the unit, whatever the body holds: a page, or a well-formed row") { db =>
+    misread(db, "a foreign page" -> Fault.Replace(FaultProxy.Foreign), "a well-formed row that found nothing, not passed on" -> Fault.Invent(NothingFound),
+      "a well-formed row that found nothing, in place of the server's" -> Fault.Replace(NothingFound), "a well-formed row with the rows, in place of the server's" -> Fault.Replace(held("a", "base")))
+  }
+
+  store.test("several reads answered by a body cut short fail the unit: inside the row, and at the end of a row where two are due to no statement") { db =>
+    misread(db, "the row cut inside an array" -> Fault.Garble(held("a", "base").dropRight(40)), "the row cut before its end" -> Fault.Garble(NothingFound.dropRight(2)),
+      "the row cut after its first column" -> Fault.Garble("""{"weight":"0"}""" + "\n"), "the row without its last array" -> Fault.Garble(NothingFound.replace(""","a2s":[]""", "")))
+  }
+
+  store.test("several reads answered by the rows of another statement fail the unit: a key read's row, a range read's, another slot's, and rows of other keys, other values or another measure") { db =>
+    misread(db,
+      "a key read's row" -> Fault.Garble("""{"seq":1,"key":"a","deleted":0,"body":"base","s1":"","s2":"","n1":0,"n2":0,"t1":0,"a1":[],"a2":[]}""" + "\n"),
+      "a range read's rows" -> Fault.Garble("""{"key":"p/a","body":"base","s1":"","s2":"","n1":0,"n2":0,"t1":0,"a1":[],"a2":[]}""" + "\n"),
+      "a slot read's row" -> Fault.Garble("""{"holders":[]}""" + "\n"),
+      "two rows of two such statements" -> Fault.Garble(NothingFound + NothingFound),
+      "the row of several reads of other keys" -> Fault.Garble(held("b", "base")),
+      "a key of the range's kind before its prefix" -> Fault.Garble(held("p", "base")),
+      "one key with two values" -> Fault.Garble(held(List("a" -> "base", "a" -> "other"))),
+      "arrays of several lengths" -> Fault.Garble(held("a", "base").replace("""["a"]""", """["a","p/a"]""")),
+      "rows that measure otherwise" -> Fault.Garble(held(List("a" -> "base"), weight = Some(Rows.measure(Change.Put(row("item", "a", "base"))) - 1))))
+  }
 }

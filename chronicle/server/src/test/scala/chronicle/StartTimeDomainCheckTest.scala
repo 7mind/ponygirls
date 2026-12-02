@@ -62,7 +62,7 @@ final class StartTimeDomainCheckTest extends munit.FunSuite {
       store.db.transaction { c => Sql.exec(c,"UPDATE ch_revision_info SET metadata=jsonb_set(metadata,'{startedAt}',to_jsonb(?::text)) WHERE session_id=? AND revision=?",text,receipt.sessionId,receipt.revision); () }
     }
     // Upload attempts of an earlier release with such a declared start: one open, one whose lease has ended, one aborted.
-    val uploads=new Uploads(store.db,store.config,UploadPolicy.production)
+    val uploads=store.uploads(store.config,UploadPolicy.production)
     val attempts=List.fill(3)(uploads.open("a",UploadFixtures.declaration(UploadFixtures.source(),0,UploadFixtures.header(3),None)).uploadId)
     store.db.transaction { c =>
       attempts.foreach(id => Sql.exec(c,"UPDATE ch_uploads SET declaration=jsonb_set(declaration,'{metadata,startedAt}',to_jsonb(?::text)) WHERE id=?","+10000-01-01T00:00:00Z",id))

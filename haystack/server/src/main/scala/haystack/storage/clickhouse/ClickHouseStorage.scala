@@ -70,17 +70,22 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
     ClickHouseAccounts.initialize(view)
   }
   /** The staged tables of this storage's index again (a storage opened with another profile than the one that
-    * migrated has a table of its own for its vectors), then every current item, [[ClickHouseItemRepository.ProjectionItems]]
-    * in a unit. */
+    * migrated has a table of its own for its vectors), then every current item, page by page
+    * ([[ClickHouseItemRepository.initializeProjection]]): the items the index holds as they are projected are read
+    * and left, the others projected, at most [[ClickHouseItemRepository.ProjectionItems]] in a unit. */
   def initializeProjection: IO[Unit] = engine.createTables(retrieval.tables) *> items.initializeProjection()
 }
 object ClickHouseStorage {
   /** The storage as a server opens it: the account-controlled index of Haystack's namespace, bound to the preference
     * rows the account adapter writes for Haystack, and the item search bound to the same preferences. */
   def apply(engine: ClickHouseEngine, policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): ClickHouseStorage =
-    new ClickHouseStorage(engine, policy, new ClickHouseRetrieval(HaystackStorage.IndexNamespace, profile, ClickHouseRetrieval.CandidatesPerLeg, Some(
+    new ClickHouseStorage(engine, policy, index(profile, indexing), Some(indexing), Clock.systemUTC())
+  /** The index of such a storage: Haystack's namespace, account-controlled by the preference rows the account adapter
+    * writes for Haystack. */
+  def index(profile: Option[RetrievalProfile], indexing: IndexingPolicy): ClickHouseRetrieval =
+    new ClickHouseRetrieval(HaystackStorage.IndexNamespace, profile, ClickHouseRetrieval.CandidatesPerLeg, Some(
       PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Haystack), IndexingPreferenceLayout.key, IndexingPreferenceLayout.Enabled,
-        IndexingPreferenceLayout.Epoch, indexing.defaultEnabled))), Some(indexing), Clock.systemUTC())
+        IndexingPreferenceLayout.Epoch, indexing.defaultEnabled)))
 
   /** A row of the store's own that is written once: absent, it is written; equal, it is found; another value is a
     * configuration fault, and nothing is written. */

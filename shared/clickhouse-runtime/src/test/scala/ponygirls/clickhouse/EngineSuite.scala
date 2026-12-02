@@ -521,4 +521,317 @@ final class EngineSuite extends ServerSuite {
       }
     })
   }
+
+  // A scope inside a unit (WriteView.attempt).
+
+  private final class Refusal extends RuntimeException("refused by the operation")
+  /** Every row version the log holds, header rows too, without what two logs of the same units differ in: the ids of
+    * the commits and of the writers, and the stamps. */
+  private def versions(db: TestDatabase): Vector[String] =
+    db.rows("SELECT seq, kind, key, deleted, body, s1, s2, n1, n2, toUnixTimestamp64Micro(t1) AS t1, a1, a2, prev, void, toUnixTimestamp64Milli(valid_until) AS until FROM control ORDER BY seq, kind, key")
+      .map(found => List(found.whole("seq"), found.text("kind"), found.text("key"), found.whole("deleted"), found.text("body"), found.text("s1"), found.text("s2"), found.whole("n1"),
+        found.whole("n2"), found.whole("t1"), found.texts("a1"), found.texts("a2"), found.whole("prev"), found.whole("void"), found.whole("until")).mkString("|"))
+  /** The unit's state of `item`, read each way: key by key, as a range, and by a statement. */
+  private def items(unit: ReadView): (List[Option[String]], Vector[(String, String)], Vector[(String, String)]) =
+    (List("a", "b", "c", "d", "e", "f").map(key => unit.get("item", key).map(_.body)), unit.range(all("item")).map(found => found.key -> found.body),
+      unit.select(SnapshotQuery("SELECT key, body FROM items ORDER BY key", List(SnapshotTable("items", "item", "")), Nil))(found => found.text("key") -> found.text("body")))
+  private def told(pairs: (String, String)*): (List[Option[String]], Vector[(String, String)], Vector[(String, String)]) =
+    (List("a", "b", "c", "d", "e", "f").map(pairs.toMap.get), pairs.toVector, pairs.toVector)
+
+  store.test("a unit with a dropped scope commits exactly the rest: its log holds the rows that the log of the same unit without the scope holds") { db =>
+    val other = new TestDatabase(db.server)
+    try run((Engines.engine(db, Engines.Units), Engines.engine(other, Engines.Units)).tupled.use { (scoped, plain) =>
+      def story(engine: ClickHouseEngine, withScope: Boolean) = for {
+        _ <- engine.write(unit => List("a", "b", "c", "d").foreach(key => unit.put(row("item", key, "old"))))
+        own <- engine.write { unit =>
+          unit.put(Row("item", "a", "new", Columns("s", "t", -1, 2, 1767225600000001L, Vector("x"), Vector("y", "z"))))
+          unit.delete("item", "b")
+          unit.put(row("item", "e", "added"))
+          if (withScope) intercept[Refusal](unit.attempt {
+            // Over the unit's own writes, over committed rows, and new rows of two kinds.
+            unit.put(row("item", "a", "dropped"))
+            unit.put(row("item", "b", "dropped"))
+            unit.delete("item", "c")
+            unit.delete("item", "e")
+            unit.put(row("item", "f", "dropped"))
+            unit.put(row("other", "x", "dropped"))
+            unit.delete("other", "y")
+            throw new Refusal
+          })
+          unit.put(row("item", "d", "after the scope"))
+          items(unit)
+        }
+        after <- engine.read(items)
+      } yield (own, after)
+      (story(scoped, withScope = true), story(plain, withScope = false)).tupled.map { (withScope, without) =>
+        val expected = told("a" -> "new", "c" -> "old", "d" -> "after the scope", "e" -> "added")
+        assertEquals((withScope, without), ((expected, expected), (expected, expected)))
+        assertEquals(versions(db), versions(other))
+        assertEquals(versions(db).size, 5 + 5, "slot 1: a header and four rows; slot 2: a header and the rows a, b, d, e")
+        assertEquals(db.rows("SELECT count() AS rows FROM control WHERE body = 'dropped' OR kind = 'other'").map(_.whole("rows")), Vector(0L))
+      }
+    }) finally other.close()
+  }
+
+  store.test("a unit reads its own writes before, inside and after a scope: a kept scope's puts and deletes stay, a dropped scope's are gone, and nobody else sees any before the commit") { db =>
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      val (inScope, release) = (new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        _ <- engine.write(unit => List("a", "b", "c", "d").foreach(key => unit.put(row("item", key, "old"))))
+        writing <- engine.write { unit =>
+          unit.put(row("item", "a", "unit"))
+          unit.delete("item", "b")
+          val before = items(unit)
+          val inKept = unit.attempt {
+            unit.put(row("item", "c", "kept"))
+            unit.delete("item", "d")
+            unit.put(row("item", "e", "kept"))
+            items(unit)
+          }
+          val afterKept = items(unit)
+          var inDropped = told()
+          intercept[Refusal](unit.attempt {
+            unit.put(row("item", "a", "dropped"))
+            unit.put(row("item", "b", "dropped"))
+            unit.delete("item", "c")
+            unit.put(row("item", "d", "dropped"))
+            unit.delete("item", "e")
+            unit.put(row("item", "f", "dropped"))
+            inDropped = items(unit)
+            inScope.countDown()
+            await(release)
+            throw new Refusal
+          })
+          (before, inKept, afterKept, inDropped, items(unit))
+        }.start
+        _ <- IO.blocking(await(inScope))
+        outside <- engine.read(items)
+        _ <- IO(release.countDown())
+        own <- writing.joinWithNever
+        committed <- engine.read(items)
+      } yield {
+        val kept = told("a" -> "unit", "c" -> "kept", "e" -> "kept")
+        assertEquals(own, (told("a" -> "unit", "c" -> "old", "d" -> "old"), kept, kept, told("a" -> "dropped", "b" -> "dropped", "d" -> "dropped", "f" -> "dropped"), kept))
+        assertEquals((outside, committed), (told("a" -> "old", "b" -> "old", "c" -> "old", "d" -> "old"), kept))
+      }
+    })
+  }
+
+  store.test("a dropped scope's writes do not count for the unit's bounds: a unit at its row bound or at its byte bound commits after a scope that went beyond it; a kept scope's count") { db =>
+    val wire = new RecordingWire(db.wire())
+    val rows = Engines.Units.copy(rows = 4)
+    val bytes = Engines.Units.copy(bytes = Rows.RowOverheadBytes * 3 + 100)
+    def fill(unit: WriteView, keys: Range, body: String): Unit = keys.foreach(index => unit.put(row("item", index.toString, body)))
+    run((Engines.over(db, rows, wire, Pace.system), Engines.over(db, bytes, wire, Pace.system)).tupled.use { (byRows, byBytes) =>
+      for {
+        atRowBound <- Engines.code(byRows.write { unit =>
+          fill(unit, 1 to 2, "")
+          intercept[Refusal](unit.attempt { fill(unit, 1 to 9, "beyond the bound"); throw new Refusal })
+          fill(unit, 3 to 3, "")
+        })
+        atByteBound <- Engines.code(byBytes.write { unit =>
+          fill(unit, 1 to 1, "x" * 40)
+          intercept[Refusal](unit.attempt { fill(unit, 1 to 2, "y" * 5000); throw new Refusal })
+          fill(unit, 2 to 2, "x" * 40)
+        })
+        sent <- IO(wire.commits.size)
+        keptRows <- Engines.code(byRows.write { unit => fill(unit, 4 to 5, ""); unit.attempt(fill(unit, 6 to 7, "")) })
+        keptBytes <- Engines.code(byBytes.write { unit => fill(unit, 4 to 4, "x" * 40); unit.attempt(fill(unit, 5 to 5, "x" * 100)) })
+        held <- byRows.read(_.range(all("item")).map(found => found.key -> found.body))
+      } yield {
+        assertEquals((atRowBound, atByteBound, sent), (Right(()), Right(()), 2))
+        assertEquals((keptRows, keptBytes, wire.commits.size, head(db)), (Left("unit-too-large"), Left("unit-too-large"), 2, 2L))
+        assertEquals(held, Vector("1" -> "x" * 40, "2" -> "x" * 40, "3" -> ""))
+      }
+    })
+  }
+
+  store.test("a lease that only a dropped scope relied on is not the unit's: its block lands although that lease has ended; a kept scope's lease is the unit's") { db =>
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        // A lease that had ended before the unit opened: the server refuses a block that relies on it.
+        dropped <- Engines.code(engine.write { unit =>
+          unit.put(row("item", "a", "the rest"))
+          intercept[Refusal](unit.attempt { unit.relyOnLease(unit.stamp - 1); unit.put(row("item", "a", "dropped")); throw new Refusal })
+        }.void)
+        kept <- Engines.code(engine.write { unit => unit.attempt { unit.relyOnLease(unit.stamp - 1); unit.put(row("item", "a", "kept")) } })
+        seen <- engine.read(unit => (unit.head, unit.get("item", "a").map(_.body)))
+      } yield assertEquals((dropped, kept, seen), (Right(()), Left("lease-ended"), (1L, Some("the rest"))))
+    })
+  }
+
+  store.test("a scope is the unit's alone: it is refused after the unit ended and in a reading unit, and a write the engine refuses inside it drops it like any failure") { db =>
+    @volatile var ran = false
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        escaped <- engine.write(unit => unit)
+        reading <- engine.read(unit => intercept[IllegalStateException](unit.asInstanceOf[WriteView].attempt { ran = true }).getMessage)
+        malformed <- engine.write { unit =>
+          unit.put(row("item", "a", "the rest"))
+          intercept[IllegalArgumentException](unit.attempt { unit.put(row("item", "b", "dropped")); unit.put(row("commit", "a", "")) })
+          (unit.get("item", "a").map(_.body), unit.get("item", "b"))
+        }
+        // A read that failed inside a scope ends the unit, kept or dropped, as any failed read does.
+        failed <- Engines.code(engine.write { unit =>
+          unit.put(row("item", "c", "of a unit whose read failed"))
+          intercept[IllegalArgumentException](unit.attempt { unit.range(all("item").copy(limit = 0)); () })
+          try unit.attempt { unit.select(SnapshotQuery("SELECT no_such_column FROM items", List(SnapshotTable("items", "item", "")), Nil))(_.text("no_such_column")); () }
+          catch { case scala.util.control.NonFatal(_) => () }
+        })
+        seen <- engine.read(unit => (unit.head, unit.range(all("item")).map(found => found.key -> found.body)))
+      } yield {
+        assertEquals(intercept[IllegalStateException](escaped.attempt { ran = true }).getMessage, "the unit of work has ended")
+        assertEquals((ran, reading, malformed, failed, seen), (false, "the unit only reads", (Some("the rest"), None), Left("store-unavailable"), (1L, Vector("a" -> "the rest"))))
+      }
+    })
+  }
+
+  // Several reads in one statement (ReadView.getAll).
+
+  /** The same keys and ranges read one by one. */
+  private def oneByOne(unit: ReadView, keys: Seq[(String, String)], ranges: Seq[KeyRange]): Found = Found(keys.map(unit.get(_, _)).toVector, ranges.map(unit.range).toVector)
+  private def allReads(wire: RecordingWire): Int = wire.requests.count(request => new String(request.body, java.nio.charset.StandardCharsets.UTF_8).startsWith("SELECT weight, arrayMap("))
+
+  store.test("several reads in one statement read each key as a key read does and each range as a range read does: absent and deleted keys, typed columns, the order of the keys' bytes") { db =>
+    val wire = new RecordingWire(db.wire())
+    val typed = Row("item", "p/b", "typed é😀\u0000 \"quoted\" \\ /", Columns("s\u0001", "t", -1, Long.MaxValue, 1767225600000001L, Vector("x", ""), Vector("y\n", "z", "😀")))
+    // U+FFFF sorts before U+1F600 by bytes and after it by UTF-16 units.
+    val keys = Vector("p/", "p/a", "p/a\u0000", "p/\uffff", "p/😀", "q/a", "o/z")
+    val asked = Vector("item" -> "p/b", "item" -> "none", "item" -> "p/gone", "other" -> "p/b", "item" -> "p/😀", "item" -> "p/b", "none" -> "x", "item" -> "", "item" -> "p/a\u0000")
+    val ranges = Vector(KeyRange("item", "p/", None, 100, reverse = false), KeyRange("item", "p/", Some("p/a"), 2, reverse = false), KeyRange("item", "p/", None, 2, reverse = true),
+      KeyRange("item", "p/", Some("p/b"), 100, reverse = true), KeyRange("item", "", None, 100, reverse = false), KeyRange("none", "", None, 100, reverse = false),
+      KeyRange("item", "p/", Some("p/😀"), 5, reverse = false), KeyRange("other", "p", None, 1, reverse = false), KeyRange("item", "p/", None, 100, reverse = false))
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      for {
+        _ <- engine.write { unit => keys.foreach(key => unit.put(row("item", key, key))); unit.put(typed); unit.put(row("item", "p/gone", "to be deleted")); unit.put(row("other", "p/b", "of another kind")) }
+        _ <- engine.write(_.delete("item", "p/gone"))
+        read <- engine.read { unit =>
+          val before = wire.requests.size
+          val all = unit.getAll(asked, ranges)
+          (all, wire.requests.size - before, oneByOne(unit, asked, ranges), unit.getAll(Nil, Nil), unit.getAll(Vector("none" -> "x"), Nil), unit.getAll(Nil, Vector(KeyRange("none", "", None, 1, reverse = false))))
+        }
+      } yield {
+        val (all, statements, single, nothing, absent, empty) = read
+        assertEquals(all, single)
+        assertEquals(statements, 1, "the keys and the ranges were read by more than one statement")
+        assertEquals(all.rows, Vector(Some(typed), None, None, Some(row("other", "p/b", "of another kind")), Some(row("item", "p/😀", "p/😀")), Some(typed), None, None, Some(row("item", "p/a\u0000", "p/a\u0000"))))
+        assertEquals(all.ranges.map(_.map(_.key)), Vector(Vector("p/", "p/a", "p/a\u0000", "p/b", "p/\uffff", "p/😀"), Vector("p/a\u0000", "p/b"), Vector("p/😀", "p/\uffff"),
+          Vector("p/a\u0000", "p/a", "p/"), Vector("o/z", "p/", "p/a", "p/a\u0000", "p/b", "p/\uffff", "p/😀", "q/a"), Vector.empty, Vector.empty, Vector("p/b"),
+          Vector("p/", "p/a", "p/a\u0000", "p/b", "p/\uffff", "p/😀")))
+        assertEquals((nothing, absent, empty), (Found(Vector.empty, Vector.empty), Found(Vector(None), Vector.empty), Found(Vector.empty, Vector(Vector.empty))))
+        assertEquals(allReads(wire), 3, "a call that asks nothing sends nothing")
+      }
+    })
+  }
+
+  store.test("several reads in one statement apply a unit's own puts and deletes as key and range reads do: its rows enter a range, its deletes leave it, within the limit and in either order") { db =>
+    val wire = new RecordingWire(db.wire())
+    val asked = Vector("item" -> "p/a", "item" -> "p/b", "item" -> "p/c", "item" -> "p/d", "item" -> "p/new", "item" -> "p/none", "other" -> "x", "other" -> "y")
+    val ranges = Vector(KeyRange("item", "p/", None, 100, reverse = false), KeyRange("item", "p/", None, 2, reverse = false), KeyRange("item", "p/", None, 3, reverse = true),
+      KeyRange("item", "p/", Some("p/b"), 2, reverse = false), KeyRange("item", "p/", Some("p/e"), 2, reverse = true), KeyRange("other", "", None, 1, reverse = false),
+      KeyRange("item", "", None, 100, reverse = false))
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      for {
+        _ <- engine.write { unit => List("p/a", "p/b", "p/c", "p/d", "p/e", "p/f", "q/a").foreach(key => unit.put(row("item", key, "old"))); unit.put(row("other", "x", "old")) }
+        own <- engine.write { unit =>
+          val before = unit.getAll(asked, ranges)
+          // The first two rows of the range are deleted, a row is put before them and one between the others, the last is rewritten.
+          unit.delete("item", "p/a")
+          unit.delete("item", "p/b")
+          unit.put(row("item", "p/", "own"))
+          unit.put(row("item", "p/new", "own"))
+          unit.put(row("item", "p/f", "own"))
+          unit.delete("other", "x")
+          unit.put(row("other", "y", "own"))
+          unit.put(row("item", "z", "own, added and withdrawn"))
+          unit.delete("item", "z")
+          val sent = wire.requests.size
+          val all = unit.getAll(asked, ranges)
+          val statements = wire.requests.size - sent
+          // Its own rows alone, and no range: no statement.
+          val mine = unit.getAll(Vector("item" -> "p/a", "item" -> "p/new", "other" -> "y", "item" -> "z"), Nil)
+          (before, all, statements, wire.requests.size - sent, oneByOne(unit, asked, ranges), mine)
+        }
+        after <- engine.read(unit => unit.getAll(asked, ranges) -> oneByOne(unit, asked, ranges))
+      } yield {
+        val (before, all, statements, sent, single, mine) = own
+        assertEquals((all, statements, sent), (single, 1, 1))
+        assertEquals(before.rows.map(_.map(_.body)), Vector(Some("old"), Some("old"), Some("old"), Some("old"), None, None, Some("old"), None))
+        assertEquals(all.rows.map(_.map(_.body)), Vector(None, None, Some("old"), Some("old"), Some("own"), None, None, Some("own")))
+        assertEquals(all.ranges.map(_.map(found => found.key -> found.body)), Vector(
+          Vector("p/" -> "own", "p/c" -> "old", "p/d" -> "old", "p/e" -> "old", "p/f" -> "own", "p/new" -> "own"), Vector("p/" -> "own", "p/c" -> "old"),
+          Vector("p/new" -> "own", "p/f" -> "own", "p/e" -> "old"), Vector("p/c" -> "old", "p/d" -> "old"), Vector("p/d" -> "old", "p/c" -> "old"), Vector("y" -> "own"),
+          Vector("p/" -> "own", "p/c" -> "old", "p/d" -> "old", "p/e" -> "old", "p/f" -> "own", "p/new" -> "own", "q/a" -> "old")))
+        assertEquals(mine, Found(Vector(None, Some(row("item", "p/new", "own")), Some(row("other", "y", "own")), None), Vector.empty))
+        assertEquals(after, (all, all), "the committed unit is read as it read itself")
+      }
+    })
+  }
+
+  // Real time against the server's clock: the bound is the table's own, given short through the engine's configuration.
+  store.test("several reads in one statement are of the unit's snapshot: what commits meanwhile is not read, and after the snapshot's deadline the read fails unit-too-long") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    def passed(instant: Long): Unit = while (db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS now").head.whole("now") <= instant) Thread.sleep(20)
+    val asked = Vector("item" -> "a", "item" -> "b", "item" -> "c")
+    val ranges = Vector(all("item"))
+    run((Engines.engine(db, Engines.Units), Engines.over(db, short, db.wire(), new ManualPace)).tupled.use { (engine, brief) =>
+      val (reading, moved) = (new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        _ <- engine.write(unit => List("a", "b").foreach(key => unit.put(row("item", key, "1"))))
+        reader <- engine.read { unit =>
+          val before = unit.getAll(asked, ranges)
+          reading.countDown()
+          await(moved)
+          (unit.head, before, unit.getAll(asked, ranges), oneByOne(unit, asked, ranges))
+        }.start
+        _ <- IO.blocking(await(reading))
+        _ <- engine.write { unit => unit.put(row("item", "a", "2")); unit.delete("item", "b"); unit.put(row("item", "c", "2")) }
+        _ <- IO(moved.countDown())
+        seen <- reader.joinWithNever
+        now <- engine.read(unit => unit.head -> unit.getAll(asked, ranges))
+        expired <- Engines.code(brief.read { unit => unit.getAll(asked, ranges); passed(unit.stamp + 2000); unit.getAll(asked, ranges) })
+        swallowed <- Engines.code(brief.write { unit =>
+          passed(unit.stamp + 2000)
+          try unit.getAll(asked, ranges) catch { case scala.util.control.NonFatal(_) => () }
+          unit.put(row("item", "a", "written after a read that failed"))
+        })
+      } yield {
+        val old = Found(Vector(Some(row("item", "a", "1")), Some(row("item", "b", "1")), None), Vector(Vector(row("item", "a", "1"), row("item", "b", "1"))))
+        assertEquals(seen, (1L, old, old, old))
+        assertEquals(now, (2L, Found(Vector(Some(row("item", "a", "2")), None, Some(row("item", "c", "2"))), Vector(Vector(row("item", "a", "2"), row("item", "c", "2"))))))
+        assertEquals((expired, swallowed, head(db)), (Left("unit-too-long"), Left("unit-too-long"), 2L))
+      }
+    })
+  }
+
+  store.test("the rows of several reads are bounded by a sixth of the engine's answer bound: rows of text that JSON writes six times as long arrive at the bound, and beyond it the call is refused and the unit goes on") { db =>
+    // An answer bound of 64 KiB: the rows of one call measure 10 837 bytes at the most. A row here measures 512 bytes and 1 030 of text.
+    val config = Engines.config(db, Engines.Units).copy(maxAnswerBytes = 64 * 1024)
+    val most = ReadLimits.of(64 * 1024).answerBytes
+    val body = "\u0001" * 1024
+    val asked = (1 to 8).map(index => "item" -> index.toString)
+    run((ClickHouseEngine.resource(config), Engines.engine(db, Engines.Units)).tupled.use { (engine, writer) =>
+      for {
+        _ <- writer.write(unit => (1 to 8).foreach(index => unit.put(row("item", index.toString, body))))
+        read <- engine.write { unit =>
+          val within = unit.getAll(asked.take(7), Nil)
+          val refusals = List(() => unit.getAll(asked, Nil), () => unit.getAll(Nil, Vector(all("item"))), () => unit.getAll(asked.take(4), Vector(all("item").copy(limit = 4))))
+            .map(call => intercept[IllegalArgumentException](call()).getMessage)
+          // A row of the unit's own does not count, and of a range the rows the statement returns: as many as its limit and the
+          // unit's writes inside it. The unit commits after the refusals.
+          unit.put(row("item", "8", "own"))
+          val limited = unit.getAll(asked.takeRight(1), Vector(all("item").copy(limit = 6)))
+          (within.rows.flatten.map(_.body.length), refusals, limited.rows.map(_.map(_.body)), limited.ranges.map(_.map(_.key)))
+        }
+        after <- writer.read(_.get("item", "8").map(_.body))
+      } yield {
+        assertEquals(most, 10837L)
+        val (within, refusals, own, limited) = read
+        assertEquals(within, Vector.fill(7)(1024))
+        assertEquals(refusals, List(s"getAll: the rows found measure ${8 * 1541} bytes, more than $most", s"getAll: the rows found measure ${8 * 1541} bytes, more than $most",
+          s"getAll: the rows found measure ${8 * 1541} bytes, more than $most"))
+        assertEquals((own, limited, after), (Vector(Some("own")), Vector((1 to 6).map(_.toString).toVector), Some("own")))
+      }
+    })
+  }
 }

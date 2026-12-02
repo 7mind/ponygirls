@@ -34,7 +34,9 @@ object EngineConfig {
   /** The production bounds for a server at `endpoint`: 20 s per statement on the server and 25 s on the client, units
     * of at most 60 s, 64 waiting writers, 8 readers at once. */
   def production(endpoint: Endpoint): EngineConfig = EngineConfig(endpoint, StatementLimits(20, 25.seconds), UnitLimits.production,
-    AdmissionConfig(1, 64, 30.seconds), AdmissionConfig(8, 64, 30.seconds), 5.seconds, 64L * 1024 * 1024)
+    AdmissionConfig(1, 64, 30.seconds), AdmissionConfig(8, 64, 30.seconds), 5.seconds, ProductionAnswerBytes)
+  /** The largest answer body the client of a production engine accepts. */
+  val ProductionAnswerBytes: Long = 64L * 1024 * 1024
 }
 
 /** A storage engine over one database of one self-hosted, non-replicated ClickHouse server: units of work that commit
@@ -150,8 +152,9 @@ object ClickHouseEngine {
     val client = new ClickHouseClient(wire, config.endpoint.database, config.statements, ids)
     val fault = new FaultLatch
     val staging = new Staging(client, ids)
-    val writer = new Writer(client, config.statements, config.units, pace, ids, staging, fault, () => queue.closing)
-    new ClickHouseEngine(client, config, queue, writer, new Reader(client, config.units, pace, staging, fault), staging, readers, fault)
+    val reads = ReadLimits.of(config.maxAnswerBytes)
+    val writer = new Writer(client, config.statements, config.units, pace, ids, staging, fault, () => queue.closing, reads)
+    new ClickHouseEngine(client, config, queue, writer, new Reader(client, config.units, pace, staging, fault, reads), staging, readers, fault)
   }
 }
 
