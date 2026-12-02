@@ -57,7 +57,14 @@ private[auth] final class MemoryAccounts(clock: Clock) extends AccountRepository
     if (sessionRows.contains(row.digest) || sessionRows.values.exists(_.id == row.id)) refuse("a session with this digest or id is stored")
     sessionRows = sessionRows.updated(row.digest, row)
   }
-  def deleteSession(digest: String): Unit = { text(digest); sessionRows = sessionRows.removed(digest) }
+  /** Whether a row was stored under the digest: the owner of these rows runs one unit at a time, so the row a unit
+    * read is there when it removes it. */
+  def deleteSession(digest: String): Boolean = {
+    text(digest)
+    val stored = sessionRows.contains(digest)
+    sessionRows = sessionRows.removed(digest)
+    stored
+  }
   def allTokens: Vector[StoredToken] = tokenRows.values.toVector
   def tokenByDigest(digest: String): Option[StoredToken] = { text(digest); tokenRows.values.find(_.digest == digest) }
   /** Nothing to take: the owner of these rows runs one unit at a time. */
