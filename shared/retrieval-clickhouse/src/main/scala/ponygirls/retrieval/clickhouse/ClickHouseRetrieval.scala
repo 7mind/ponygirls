@@ -125,7 +125,10 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
   /** A head below which the queue of this index's profile holds no row, now and from now on ([[Queue]] says why a
     * bound that was once true stays true): a claim declares the queue from it on. 0 until a unit of [[units]] with
     * a claim has ended well: then the claim reads the whole queue, once. It is what this object has seen and is
-    * kept nowhere else; another object over the same namespace has its own. */
+    * kept nowhere else; another object over the same namespace has its own. It is the head of the oldest row that
+    * is left: while a job stays unfinished (its owner refuses, its source expired and was not purged, it fails on
+    * every attempt), the bound stays at that job's row, and every claim reads all that was put after it, with every
+    * version the table still holds. */
   private[clickhouse] def floor: Long = queueFloor.get
   /** Whether a unit of [[units]] that ended well found the namespace laid out as this binary writes it. */
   private[clickhouse] def verified: Boolean = layoutFound.get
@@ -158,9 +161,16 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
     *
     * Repeatable. A namespace that has the number costs one read. After an interruption the step begins again and
     * passes over the jobs it has given their rows. It may run beside units of this binary that write the namespace:
-    * every unit is isolated, and one that loses its slot fails `conflict-with-writer` and may be made again. Not
-    * beside an earlier binary, which writes jobs of layout 1 behind it: a service keeps such a binary out by a
-    * layout number of its own, as Haystack does.
+    * every unit is isolated, and one that loses its slot fails `conflict-with-writer` and may be made again.
+    *
+    * '''Never beside an earlier binary.''' Every process of the earlier binary is stopped before this call is first
+    * made, and none is started afterwards: a service's managed units do that, and by hand it is the operator's
+    * rule. A service's own layout number keeps an earlier binary from starting (Haystack's); nothing stops one
+    * that already runs. Such a process leaves jobs without a row of the queue, which no claim finds and no call
+    * reports (they stay `pending` in the queries that have them in scope), and rows of the queue that no job
+    * names, on which every claim fails with the invariant's message. Nothing in this adapter repairs such a store:
+    * this call finds the layout's row and reads no job, and neither a purge nor a new head removes a row that no
+    * job names.
     *
     * `config` for a namespace whose layout row has another number than this binary's: a later binary wrote it. */
   def migrate(engine: ClickHouseEngine): IO[Unit] = {

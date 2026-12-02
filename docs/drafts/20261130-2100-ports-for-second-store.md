@@ -915,6 +915,352 @@ Merged `agent/storage-ports-2` at `455be7d1` (S2-M's account transfer, G4, the e
   has rows for `MemoryMonitor`, `checked`, `held` and `SharedAccountStorage.reads(connection)`, each with its sentence
   and its user.
 
+### 9.12 Blabber's ports as the ClickHouse adapter needs them (slice S2-PB3, 2026-12-02)
+
+Branch `agent/blabber-ports-second-store-3`, from `d5802c65`, merged with the integration branch at `f8e6ac43` (R1).
+The specification is Blabber's design on the engine (`20261202-0055-blabber-clickhouse-design.md`): 2.6 (a) to (c),
+2.8 items 1 to 4, the row S2-PB3 of its section 8 and, in its section 13, item 5. Not in the slice: the sentence of
+the retained identities (2.8 item 5, owner decision Q294), which is as B2 built it; R1's `purgeAll` and id prefixes;
+a person's report as an operation. Changed: `blabber/` and this section. No statement of PostgreSQL changed.
+Evidence: `.local/storage-ports/evidence/blabber-ports-second-store-3/` (index `verification.txt`).
+
+**1. A pull that a store records later: what the store knows, and what it writes.**
+
+`PullRule.Decided.written(unit, judge, since)` takes what the store knows of the pull's participant between the
+answer's state and the unit that writes (`PullRule.Since`), and in every form gives `seen` the reach decided in the
+answer's state (`Decided.reach`, the smaller of the cursor and the answer's head), never the cursor.
+
+| `Since` | The answer stands | Who says it |
+|---|---|---|
+| `Unknown` | where the participant is as the answer's state had it in everything but what acknowledgements write, and the head of the room is the answer's (the form of 9.9) | a store that knows nothing: the test store's first mode |
+| `OnlyAcknowledgements` | always: the store vouches that no unit wrote the participant otherwise than by an acknowledgement since the answer's state, whatever the head has become | the test store's second mode; the adapter, from the count it keeps with the participant's row (S2-B2) |
+| `Written` | never: the pull is decided again in the unit that writes, its caller judged again | the same two, when the mark differs or the participant is gone |
+
+- *Why the reach.* `seen` bounds what it is given by the head of the unit that writes. Under `Unknown` that head is
+  the answer's, so the cursor and the reach record the same. Under `OnlyAcknowledgements` the head can have moved: a
+  pull with a cursor beyond the answer's head H, given to `seen` as asked after a post stored H + 1, is recorded at
+  H + 1 although it answered `next` = H, and a session that attaches again is given H + 1 for its cursor and never
+  receives that message. The design's review found it, not a case; the cases below hold it now.
+- *The port, as it now reads* (`ChatStore.pull`). "The acknowledgement": *a store that writes it in a later state
+  than the answer's writes that smaller value, which the answer's state decided, and never `after`*. "One step for
+  its participant": *a pull and a unit of work that writes its participant otherwise than by an acknowledgement (an
+  attach of its session, also one that changes no value of the participant; a detach, an archive, the absence sweep,
+  retention's deletion of it) take effect one after the other: that unit reads the pull's acknowledgement, or the
+  pull is decided wholly after that unit, its caller judged and its participant, the head and the messages read as
+  that unit left them or later.* A unit that names a participant (`lockParticipants`) and writes nothing of it is
+  ordered with a pull *where the store excludes by making the later of the two wait*, and a store that orders its
+  units where it writes need not order it; so *a unit of work that answers from a participant's acknowledged state
+  and is to be ordered with that participant's pulls writes the participant*. `judge` is called *again each time a
+  store decides the pull again*. `reattach` says that it is such a write whatever it changes; `seen` and
+  `lockParticipants` say their part. `Decided.written` states what its unit must be (its reads of the participant
+  and of the room and its write take effect as of one state, or it fails `conflict-with-writer`; a unit of a store
+  that locks is that only after `lockParticipants`, which `written` does not call before it reads) and that a store
+  which makes the writing unit again calls it again for every pull, the earlier outcomes void.
+- *This narrows one sentence, and by how much.* Before, the port ordered a pull also with a unit that only names its
+  participant. PostgreSQL still does, by the row lock. Read in `ChatService`: the units that name an agent session's
+  participant and write nothing of it are a refused attach or detach, whose refusal answers nothing of the
+  participant, and an archive that finds the room as requested, which answers the room; the one unit that answers a
+  participant's acknowledged sequence, an attach of its session, writes it (`reattach`). No caller relied on the
+  order by naming, and none may from now on.
+- *What each store does.* PostgreSQL and the in-memory store run a pull as one unit of work (`PullRule.asUnit`) and
+  never call `written`: their code is untouched by this item. `BatchingPullStore` (test sources) has two modes.
+  `over`, as before: `Since.Unknown`. `marking`: a count for each participant, raised by every call of a unit it
+  forwards that writes the participant otherwise than by an acknowledgement (`insertParticipant`, `reattach`,
+  `rejoin`, `leave`, and what an `absent` or an `expire` changed, read before and after); the counts of a unit are
+  applied as the last thing its work does, under the in-memory store's lock, and a pull's mark is taken before its
+  answer is read. The legs named `Batching…` stay on the first mode.
+- *Cases.* `BatchingPullSuite` (the first mode, 14 cases: its 11 and 3 new) and `BatchingPullByMarkSuite` (the
+  second, 15), the steps held. In both modes: the eight cases of 9.9 that place a detach, an archive, an attach, a
+  participant ended, pulls of one participant, a cancellation and a failed step; a cursor beyond the head with a
+  message stored in the gap (through the service: what the roster shows and the cursor a returning session is given
+  are the answer's `next`, 1 by the mark and 2 where the pull is decided again, and pulled on from there the session
+  meets the message unless that `next` passed it); an attach of the session as it is, with a message before it and
+  with none; a detach or the absence sweep with the end of the pull's credential (the pull is decided again and
+  refused as unauthorized, not as forbidden, which would tell of the room). Of the first mode alone, as they were:
+  a message in the gap (decided again), the service's waiting pull (the post returned by the same read), the end of
+  a credential. Of the second alone: a message in the gap (the answer stands, the message neither returned nor
+  passed, the acknowledgement as decided with the answer, the caller judged once); the service's waiting pull (the
+  answer stands empty and the commit's signal wakes the read that returns the post: two steps); the end of a
+  credential (beside a message the pull stands and is recorded at the answer's head; after an attach it is decided
+  again and refused); the rule under a store that vouches wrongly. `ChatPullContract` has one case more on every
+  leg, and a fourth leg, the second mode (`BatchingByMarkChatPullSuite`, 9 cases): beside posts, a pull whose cursor
+  is beyond the head leaves exactly the head it answers acknowledged. On PostgreSQL what forces a post between a
+  pull's statements is the existing case of `PostgresSemanticsSuite` ("a pull's acknowledgement belongs to the state
+  of its answer …"); in memory nothing can fall there.
+- *Failing first* (`failing-first/item1-*`). With `written` ignoring `since` (the rule of 9.9): five cases of the
+  second mode fail, each because the pull was decided again. With `since` honoured and the cursor given to `seen`
+  (the design's first version): the cursor beyond the head (the roster shows 2 and the attach is given 2 where the
+  answer's `next` is 1, and the session never meets message 2), the credential's case (recorded at 2), and the
+  contract's case on the second mode's leg (17 of its 163 pulls left a head above their answer's). With the reach:
+  none.
+- *Where the code and the design differ.* (i) 2.6 (a) keeps the credential's case "unchanged" in the new form; its
+  second half stores a message to make the pull be decided again, and by the mark the answer then stands: the case
+  stays for the first mode, and the second has its own. (ii) "`Unknown` is today's form" is so, and that form does
+  not keep the sentence as it is now worded for one unit, a session that attaches again as it is at the instant of
+  its last attach with no message stored since: the pull then stands, its caller judged before the attach and not
+  again. `Since.Unknown` says so, a case pins it (judged once there, twice by the mark), and only the test store's
+  first mode uses the form. (iii) "Neither order has a case": the order of the counts has one by race, the
+  contract's case of a pull and an attach at once on the second mode's leg (mutations, below).
+
+**2. `ChatTransaction.indexSources(sources)`.** *`indexSource` of each of `sources`, in their order, as one call:
+what the index holds afterwards, and what it refuses, are those of the calls made one after another, and nothing
+else. A store may ask its index which of the sources it holds as projected already and write the others alone …
+Nothing for no source.* PostgreSQL and the in-memory store run `indexSource` for each, PostgreSQL the statements it
+ran. `SearchService.reproject` gives each batch in one call (`MessageIndexer.reproject(transaction, room,
+messages)`) and asks the index nothing for a batch without a Chat message.
+
+- *Cases*, on memory, PostgreSQL and the batching leg. `ChatStoreContract`: every source of a call is found; of two
+  projections of one source in one call (two versions) the later is what the index holds; no source changes
+  nothing; nothing of a unit whose work threw is kept. `SearchContract`, through `StoreAdapter.around` over a store
+  that notes each unit's calls of the index (`IndexCallsStore`): a start over a room of a System message and 259
+  Chat messages and a room without a message is two reads and four units of work, which call the index once with
+  the 256 sources of the first batch in their order, once with the three of the second, and not at all in the unit
+  that finds no more and in the empty room's; `indexSource` is never called; all 259 are found.
+- *Failing first* (`failing-first/item2-*`): with the port's call in place and `reproject` as it was, the start's
+  case fails on the three legs (256 calls of `indexSource` in a unit where one call of `indexSources` is expected).
+- *For S2-B3.* By the sentence a later projection of an id in one call replaces an earlier one. The shared index's
+  `outstanding` refuses an id given twice (`invalid`): an adapter that asks it reduces a call to the last projection
+  of each id first. The service gives no id twice.
+
+**3. The cases of retention in parts take their test store through `StoreAdapter.around`** (2.6 (c)):
+`StoreFailureContract`'s "a store that deletes what retention names in parts …" and `ChatStoreContract`'s "a store
+that deletes one row a call …". On the batching leg `RowByRowExpiryStore` is now under the store that writes later.
+The design says that store was "no longer on top" in the first; it was not in the case at all (the case built its
+world on the row-by-row store over the failing store, which the leg's store stands on). Shown by a probe that is not
+committed (`failing-first/item3-*`): with the later-writing store refusing every pull, the case passed on the
+batching leg before the arrangement and fails with it. No assertion of either case tells the two arrangements on
+this test store; both hold on each.
+
+**4. `storage.RowChecks`**: what the schema refuses of a room, a participant or a message by the row alone, one
+object for the stores without a schema (`room`, `participant`, `message`, each answering the invariant broken by the
+name the in-memory store's refusal gives it). `MemoryChatStore` asks it where it had the checks itself; what takes
+other rows to decide stays the store's. The port's list of invariants names the room's shape and the recipient.
+
+- *The in-memory store's refusals are unchanged*: the contract's case below printed, by a probe that is not
+  committed, the class and message of each refusal before and after the move: 46 lines on the two in-memory legs,
+  the same (`failing-first/item4-A-…`, `item4-B-…`).
+- *Cases.* `ChatStoreContract`, three legs: twenty-four writes whose row breaks an invariant by itself (a room's id
+  and retention; six departures of an agent session and five of a person; ten of a message; a recipient named
+  twice), each in a unit of work of its own that first changes the topic: each is refused, nothing of any unit is
+  left, and the rows as they should be are kept. PostgreSQL's server named the constraint for each
+  (`failing-first/item4-postgres-what-the-schema-refused.on-9ea309dc.txt`: `rooms_id_check`,
+  `rooms_retention_days_check`, the two kind checks of `participants`, three checks of `messages`, the recipients'
+  primary key). `RowChecksSuite`, without a store: every clause, also the two that no primitive of the port can ask
+  a store to break (a participant that left without a time; a report on an agent session).
+
+**PostgreSQL's statements**, by the method of 9.5, over its fifteen suites (about 194,000 to 198,000 statements and
+52,000 units a run of the base, 842 unit shapes; `trace/`, `comparison.txt`). Two runs of `d5802c65`; one run after
+each item (`94d0d957`, `5a828146`, `7db2049d`); two of the last change of code (`14da83be`); one of the integration
+head `f8e6ac43` and one of the merge (`9ea309dc`).
+
+- Twelve suites got no case. Eleven of them have the same shapes in every pairing of the runs, and seven the same
+  count of every shape in all runs: `PostgresSearchSuite` (8,735 units, 127 shapes: the projection at start with a
+  profile and without one), `PostgresIndexingPreferenceSuite`, `PostgresStoreFailureSuite` (the projection's case),
+  `PostgresStoreFailureHttpSuite`, `PostgresAccountRacesSuite`, `PostgresChatIdentitiesSuite` and
+  `PostgresBlabberStorageSuite`. `PostgresAccountsSuite` differs by one `SET application_name`;
+  `PostgresLiveSuite`, `PostgresSemanticsSuite` and `PostgresStandingSuite` differ in the counts of their racing and
+  polling cases between any two runs, those of one tree included.
+- The twelfth, `PostgresDeclaredIdsSuite`, has shapes that differ between two runs of one tree: its case of two
+  installations at once installs a directory whose size follows which installation came first, so the loops of the
+  installing transaction have other lengths (87 and 92 shapes in the base's two runs). With every run of one
+  repeated statement written once it has the same 32 shapes in every pairing.
+- Three suites got cases (`PostgresChatSuite` one, `PostgresChatStoreSuite` two, `PostgresChatPullSuite` one). Run
+  on the slice's tree without those cases (a filter of test names), each is the first run of the base in every
+  shape and every count: 13,745 units and 108 shapes, 746 and 33, 1,545 and 24. With them no shape is lost; the new
+  ones are the new cases': the two batches of the start's case (256 and three projections in one transaction), and
+  thirteen of the store's contract (the unit that appends three messages, the calls of `indexSources`, the refused
+  units).
+- The merge with R1 changes none of this: the integration head against the base, and the merge against the slice's
+  own runs, have the same shapes suite by suite.
+
+**Mutations** (`mutations/summary.txt`; 52, each applied alone on `14da83be` and reverted, 50 failing at least one
+case, and every new case failing under at least one on each leg it runs on).
+
+- *The pull* (18). `written` given the cursor, and the reach taken against the head of the unit that writes: each
+  fails the cursor beyond the head and the credential's case of the second mode and the contract's case on its leg;
+  no case of the first mode can fail them, the heads being equal there, and none does. The store vouching whatever
+  its mark, and `written` standing under `Written`: the attach cases, the credential's and the detach's, and the
+  contract's case of a pull and an attach at once. The store never vouching: the four held cases in which an answer
+  stands, and the contract's case of one judgement a pull. A mark blind to a `reattach`, to a `leave`, to an
+  `absent`: the cases that place each. Those of 9.9 that
+  still apply (never deciding again, not comparing the participant, not asking the head, deciding again unjudged,
+  answering nothing where it would decide again, answering although the participant had ended) fail cases of the
+  mode they concern; the last is met only under a store that vouches wrongly, which has its case. The rule
+  acknowledging the cursor without the head fails the contract's new case on all four legs.
+- *Two fail no case, and one fails where the design expected none.* The test store's mark taken after the read: no
+  case in seven runs (argued in its Scaladoc). What an `expire` deleted not counted: no case can tell, since what
+  retention deletes has left before by a write that is counted. The counts applied after the unit's end instead of
+  inside it: the contract's case of a pull and an attach at once failed on the second mode's leg in seven runs of
+  seven.
+- *`indexSources`* (8): a store that skips the last source or reverses the order (in memory, and PostgreSQL) fails
+  the store's contract on its leg; `reproject` calling `indexSource` for each message, leaving out a batch's last,
+  reversing a batch or calling for an empty batch fails the start's case on the three legs.
+- *The row checks* (26): each of the 22 clauses dropped from the object fails `RowChecksSuite` and, for the 20 that
+  a primitive can ask for, the contract's case on the two in-memory legs; the in-memory store not asking the object
+  (three) fails the contract's case; PostgreSQL's schema without one check fails it on PostgreSQL.
+
+**Counts.** Blabber's runner: 48 suites and 1,048 cases (45 and 1,006 at `d5802c65`), on PostgreSQL 15 and 288
+(284), in memory and without a store 33 and 760 (722). New suites: `BatchingPullByMarkSuite` 15,
+`BatchingByMarkChatPullSuite` 9, `RowChecksSuite` 3. `BatchingPullSuite` has 14 (11); `ChatPullContract` and the
+service's contract one case more and `ChatStoreContract` two more on each of their three legs.
+
+**Cases whose text changed**, none in an assertion (`cases-unchanged.txt` compares every case of the four changed
+files with the base): three cases of `BatchingPullSuite` are registered for the first mode alone (`comparing` for
+`check`); its case of a failed step builds its store in the suite's mode (one line); the two cases of item 3 take
+their store through the adapter (four lines and seven).
+
+**Found, not changed.**
+
+- The in-memory store accepted two writes that PostgreSQL's schema refuses and that a primitive of the port can ask
+  for, an agent session inserted with a negative acknowledged sequence and a System message with a request id
+  (`found-memory-accepts-what-the-schema-refuses.txt`), and had one direction of
+  `(state = 'left') = (left_at IS NOT NULL)`. Closed in the follow-up below.
+- A write that PostgreSQL's schema refuses fails its unit with the JDBC runtime's `database-unavailable`, which
+  carries no class: a caller takes it for an unknown outcome. As before the slice.
+- `ChatStoreContract`'s two cases over `FailingChatStore` still put it on top of the leg's store; they make no pull.
+- `Since.Unknown`'s one unit, (ii) above.
+
+**Follow-up of the review** (approved at `d466852b` with three advisories; evidence in `followup/`; merged with the
+integration branch at `25bbf6e7`).
+
+- **ADV-3, a start's memory.** The statements were unchanged, but `reproject` built every projection of a batch
+  before its one call, where one projection at a time was alive before the slice: a start over a full batch of the
+  largest permitted bodies held 256 projections at once. A probe counts what each call of the index is given at a
+  start over one room of 256 messages of 16,384 bytes: on `d5802c65` 256 calls of one projection and 16,384 bytes;
+  on `d466852b` one call of 256 projections and 4,194,304 bytes; now four calls of 64 projections and 1,048,576
+  bytes. `MessageIndexer.PartBodyBytes` is 1 MiB, the largest body `limits.bodyBytes` permits: a call is given the
+  projections of at most as much text as one projection could hold before the slice, whatever the configuration (at
+  the largest bodies a part is one message), and a batch of ordinary messages is one part (256 bodies of 4 KiB weigh
+  the bound). A batch heavier than the bound is handed over in parts within it, or of one message, each built,
+  passed and released before the next, in the batch's one unit and in the messages' order. The port's sentence of
+  `indexSources` and the README say *once a batch, or once for each part of a batch whose bodies are heavier together
+  than the caller's bound*. `SearchContract`, three legs: eight bodies of 2.8 MiB in one batch are four calls of 3,
+  3, 1 and 1 projections in one unit of work, none above the bound; the case of 259 ordinary messages is as it was.
+  With the bound removed the heavy case fails on the three legs. PostgreSQL's trace (`followup/trace/`): one run of
+  the fifteen suites on `aae262d9` against the delivered tree's: no shape lost, `PostgresSearchSuite` and
+  `PostgresStoreFailureSuite` identical in every count; `PostgresChatSuite` run without the heavy case is identical
+  to the delivered tree's in every shape and count (14,567 units, 110 shapes, the start of 259 messages among them);
+  the heavy case alone, in parts and with the bound removed, has the same transaction for its batch.
+- **ADV-1, the row checks.** `RowChecks` gained the three it lacked: an acknowledged sequence below zero, a request
+  id on a System message (`RowChecks.message` takes the request id), a time of leaving on a participant that has not
+  left. The in-memory store's refusals change by these three and nothing else. `ChatStoreContract`, three legs: the
+  two that a primitive can ask for are refused and nothing of their units is kept (PostgreSQL by its schema; in
+  memory the case failed first on the checks as they were); `RowChecksSuite`: the three clauses (the third cannot be
+  asked through the port). The object's Scaladoc and the README say that it is not the whole schema and name what
+  is outside it: text that holds U+0000, which PostgreSQL's text cannot keep and the in-memory store accepts (the
+  service refuses it before the store); what the head's rule and the model keep.
+- **ADV-2.** `Since.Unknown` and `Decided.written` say that `Unknown` is a comparison which cannot see a write that
+  preserves every value, that a store which passes it does not judge the caller again after such a write, and that
+  a production adapter must pass its own mark.
+- **Counts.** 48 suites and 1,055 cases: seven more (the heavy case and the contract's case of the two refusals on
+  three legs each, one case of `RowChecksSuite`); on PostgreSQL 290.
+
+**Second follow-up** (the review of the first, approved at `a0c41b72`; evidence in `followup-2/`; merged with the
+integration branch at `0c0d45ce` and at `2513eae0`).
+
+- **A call is bounded in chunks too.** `PartBodyBytes` bounded the text of one call and not its chunk objects: at the
+  smallest permitted chunk (4 bytes) a batch within it could be 262,144 chunks. A part now also closes when its
+  projections would have more chunks together than one source may have (`MessageIndexer.PartChunks`, which is
+  `MessageProjection.MaxSourceChunks`, 100,000; a body's chunks are counted by `MessageProjection.chunkCount` before
+  its projection is built). So a call is given at most as much text and as many chunks as one projection could be.
+  `SearchContract`, three legs: with chunks of four bytes, two bodies of 200,000 bytes (100,000 chunks together) are
+  one call and the next message another; on the tree before it the case failed on the three legs (one call of
+  three). The 259-message case and the case of heavy bodies are as they were. PostgreSQL's trace: `PostgresChatSuite`
+  without the new case is identical to the first follow-up's run in every shape and count (14,627 units, 114
+  shapes); the new case alone has the same transaction for its batch in parts and with the chunk bound removed.
+- **`MessageIndexer.part` by itself** (`MessageIndexerPartSuite`, no store): an empty batch; a first body beyond a
+  bound is a part of its own; bodies that weigh exactly a bound are one part and one more closes it, for bytes and
+  for chunks. Mutations, each failing a case of it: the clause of the first body dropped; `<` for `<=`, for bytes
+  and for chunks. `Config`'s cap of `limits.bodyBytes` and `PartBodyBytes` are one constant (`Limits.MaxBodyBytes`).
+- **Sentences.** The bounds concern the projections of one call: the unit still reads and holds the bodies of its
+  whole batch, up to 256, as before the slice, and nothing bounds a start's heap (README, `PartBodyBytes`).
+  `ChatTransaction`'s list names the acknowledged sequence below zero; `RowChecksSuite`'s header says three clauses.
+- **The three row checks' mutations**: each dropped fails its case (the contract's case on the two in-memory legs
+  and `RowChecksSuite` for the first two, `RowChecksSuite` for the third).
+- **Counts.** 49 suites and 1,062 cases: `MessageIndexerPartSuite` 4, and the small-chunk case on three legs.
+
+**Third follow-up** (S2-PB3-4: a case too heavy for its time bound; the second follow-up was approved at `8b23e6439`;
+evidence in `followup-3/`; merged with the integration branch at `d2786be9`).
+
+- **Why.** The case of small chunks had to cross a server's bound of chunks, so its PostgreSQL leg stored 100,001
+  chunk rows, an INSERT each: alone in a JVM 17.6, 18.4 and 22.2 s at a 1-minute load of 51 to 62, and 12.6 s inside
+  its suite, under the bound of 60 s that every case of these suites has (`ChatSuite`), on a host whose load is 25 to
+  190 while a landing is verified. It would have timed out there without a defect.
+- **The bounds are given where the indexer is built.** `PartBounds(bodyBytes, chunks)` is the pair of one call;
+  `PartBounds.Production` is `MessageIndexer.PartBodyBytes` and `MessageIndexer.PartChunks`, the values as they
+  were. `MessageIndexer(policy, bounds)`; `part(bounds, weights)` is the function it was, its two comparisons made
+  with the pair it is given. `Main.messageIndexer(config)`, the one place where the server builds an indexer, gives
+  it `PartBounds.Production` explicitly, whatever the configuration; no parameter has a default. `World.create` has
+  one more form, with the pair; every other world has the production pair.
+- **The two cases that cross a bound on the stores** (three legs each) give their worlds `PartBounds(1024, 10)`.
+  Heavy bodies: eight bodies of 300, 300, 300, 600, 10, 10, 700 and 700 bytes (before: the same numbers of KiB, with
+  the two of 10 bytes, under a server's 1 MiB) are calls of 3, 3, 1 and 1 projections. Small chunks: at chunks of
+  four bytes, bodies of 5, 5 and 1 chunks (before: 50,000, 50,000 and 1, under a server's 100,000) are calls of 2 and
+  1. Every assertion is kept: the reads and the units of work, the calls with their sources in order, what each call
+  was given, no call above the bound and the batch more than twice the bound, what is then found (`cases/`). The
+  case of 259 ordinary messages is as it was, under the production pair. No other case changed.
+- **Where a server's values are held.** `ConfigSuite`: the indexer that `Main.messageIndexer` builds has exactly
+  `PartBounds(1048576, 100000)`, for the example configuration and for one of the smallest chunks.
+  `MessageIndexerPartSuite` (6 cases, no store): its four cases as they were, under the production pair (the
+  values; for bytes and for chunks, a first body beyond the bound is a part of its own, exactly the bound is one
+  part, one more closes it); the pair given (a smaller bound of bytes, or of chunks, parts the same bodies exactly
+  at it); and the two former arrangements of the stores' cases as real bodies, weighed as `reproject` weighs them
+  (2.8 MiB in parts of 3, 3, 1 and 1 with the bytes each had; 100,001 chunks of four bytes in parts of 2 and 1).
+- **Whether the pure cases suffice at a server's values.** They do. A bound enters the product in one comparison of
+  `part`, a pure function of the pair and the weights, and the four cases hold it at each bound, one above it and
+  beyond it. What the stores' cases add (real bodies weighed, the pair the indexer was built with and no other, the
+  parts handed over in order in one unit of work, the index then holding every message) does not depend on how
+  large a bound is, and `ConfigSuite` says which pair a server has. The sixth case keeps the one thing the four
+  give only as numbers, the weighing of bodies as heavy as a server's bounds. What no case shows any more is a
+  store taking one call of a server's weight (on PostgreSQL 100,000 chunk rows in one transaction): the old case did
+  so beside its subject, and one source of that many chunks is the shared library's own bound.
+- **Seconds** (`measure/`: a case alone in a JVM, three runs, each started below a load of 64; the load is the
+  1-minute load when the run ended; rows by `pg_stat_user_tables`).
+
+  | Case and leg | Before (`8b23e6439`) | After (`9639ad786`) | Rows inserted, of them chunks |
+  |---|---|---|---|
+  | small chunks, PostgreSQL | 17.6, 18.4, 22.2 s (load 51, 62, 54) | 1.4, 1.8, 1.4 s (51, 71, 71) | 100,039, 100,001; now 49, 11 |
+  | small chunks, memory and batching | 1.4 to 1.7 s and 1.3 to 1.4 s | 0.7 to 1.1 s and 0.8 to 1.0 s | |
+  | heavy bodies, PostgreSQL | 2.8, 1.9, 2.3 s (77, 50, 50) | 1.2, 1.2, 1.4 s (58, 54, 51) | 465, 367; now 106, 8 |
+  | heavy bodies, memory and batching | 1.1 to 1.3 s each | 0.6 to 0.7 s and 0.6 to 1.0 s | |
+  | an ordinary case (pages), PostgreSQL | 1.5, 1.4, 1.5 s (68, 64, 60) | 1.4, 1.3, 1.3 s (52, 58, 57) | 62, 7 |
+  | 259 messages (unchanged), PostgreSQL | 7.4, 7.1, 8.6 s (51, 48, 44) | 3.9, 5.1, 4.6 s (58, 86, 79) | 3,372, 259 |
+
+  On PostgreSQL each of the two cases now costs what an ordinary case costs. The case of 259 messages did not
+  change and measured half in the second session: two sessions differ by that much on this host. `PostgresChatSuite`
+  whole, one run each: 54.9 s of cases before (the case of small chunks 12.6 s) and 32.3 s after, at a load of 83
+  and 85 when it ended; there the two cases take 0.18 and 0.14 s, the median case 0.15 s. The largest share of the
+  bound of 60 s that a case of the suite now uses is 12% (7.0 s at that load): "unread counts stop at 1000", which
+  is not of this slice.
+- **PostgreSQL's statements.** For the product they are unchanged. By the method of 9.5 (`trace/`), one run of each
+  tree: the three PostgreSQL suites that run the projection at start (`PostgresChatSuite` without the two cases,
+  `PostgresSearchSuite`, `PostgresStoreFailureSuite`) have the same shapes and the same count of every shape on
+  `8b23e6439` and on `9639ad786` (14,567 units and 111 shapes; 8,735 and 127; 1,233 and 55). The other twelve were
+  not traced: nothing they run changed (`MessageIndexer.stored`, which every post calls, is as it was). The two
+  cases' own statements changed, which is the point. Alone, each has as many units as before (60 and 45), and the
+  shapes that differ are the transactions of the posts, the same statements with an INSERT for each chunk: 38, 75 and
+  88 a post before and one now; 50,000 a post before and 5 now (744 and 100,203 statements a run before, 385 and 213
+  now). The transaction of the batch at start has the same shape in both.
+- **Mutations** (`mutations/`: 15, each alone on `9639ad786` and reverted, each failing a case). `part` comparing the
+  chunks, or the bytes, with the production constant and not with the bound given, or without that clause: the case
+  of that bound on memory, the batching leg and PostgreSQL, and the pure case of the pair given. `reproject` parting
+  by the production pair whatever its indexer was built with: both cases on the three legs, and no pure case. `Main`
+  giving another pair (one chunk more, one byte less, the small pair): `ConfigSuite`'s case. `PartBounds.Production`,
+  or one of its two constants, with another value: the pure suite (the case of that bound, the values' case, the
+  real bodies) and `ConfigSuite`'s case. The second follow-up's three of `part` again: the pure suite, and with `<`
+  for the chunks also the stores' case of small chunks on its three legs.
+- **Sentences** (the second follow-up's review; Scaladoc only): `SearchService.reproject` names both bounds and
+  points at `MessageIndexer.reproject`; `PartBodyBytes` says that a batch of ordinary messages is one part at
+  ordinary chunk sizes.
+- **Counts.** 49 suites and 1,065 cases: `MessageIndexerPartSuite` 6 (4), `ConfigSuite` 13 (12).
+- **Found, not changed.** (i) "unread counts stop at 1000" is now the heaviest case of `PostgresChatSuite`, 7.0 and
+  9.4 s in the two runs of the suite; it stores 1,001 messages, a post each, and is no case of this slice.
+  (ii) Under a server's pair the clause of a first body beyond a bound is never met: a body is at most
+  `Limits.MaxBodyBytes`, which is the bound of bytes, and a body of more chunks than a source may have refuses the
+  start before any batch (F10). The clause keeps `part` total; only the pure suite reaches it. (iii) That
+  `serveOwned` takes its indexer from `Main.messageIndexer` is read in `Main`, not held by a case: no suite of the
+  JVM starts the server.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of

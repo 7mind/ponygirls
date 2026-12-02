@@ -52,6 +52,14 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(Http.maxRequestBytes(config.limits), 8192 * 6 + 16 * 68 + 8192)
   }
 
+  test("the server builds its indexer with exactly the production bounds of one call of the index at start, 1 MiB of bodies and 100,000 chunks, whatever the configuration says of bodies and chunks") {
+    val production = blabber.retrieval.PartBounds(bodyBytes = 1024 * 1024, chunks = 100000)
+    assertEquals(Main.messageIndexer(Config.load(example)).bounds, production)
+    // The smallest chunks, with the largest bodies they permit.
+    val smallChunks = change(List("limits", "bodyBytes"), Some(Json.fromInt(249999))).hcursor.downField("retrieval").downField("maxChunkBytes").set(Json.fromInt(4)).top.get
+    assertEquals(Main.messageIndexer(Config.load(write(smallChunks))).bounds, production)
+  }
+
   test("every member is required: a configuration without one names it") {
     val members = List(
       List("listenHost"), List("listenPort"), List("maxConnections"), List("webRoot"), List("database"), List("auth"), List("authReloadMs"), List("limits"), List("live"), List("presenceWindowMs"), List("retention"), List("administrators"), List("indexing"), List("retrieval"),
