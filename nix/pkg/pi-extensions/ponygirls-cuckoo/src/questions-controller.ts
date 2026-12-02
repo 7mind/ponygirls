@@ -1,3 +1,4 @@
+import { dirname } from 'node:path';
 import {
   MAX_QUESTIONS, QUESTION_SCOPES, applyQuestionChanges, questionText, resolveQuestions,
   type QuestionChange, type QuestionLayer, type QuestionLayers, type QuestionOrigin, type QuestionScope, type QuestionSnapshot, type StandingQuestion, type VisibleQuestion,
@@ -223,7 +224,7 @@ export class QuestionsController {
     this.selectedIndex = Math.max(0, Math.min(rows.length - 1, this.selectedIndex));
     return {
       scope: this.selectedScope, selectedIndex: this.selectedIndex, rows,
-      scopes: QUESTION_TABS.map(scope => ({ scope, changes: changedIds(this.drafts[scope]).size, editable: this.editable(scope), room: this.room(scope), target: scope === 'session' ? '' : this.host.showPath(this.snapshot.paths[scope]) })),
+      scopes: QUESTION_TABS.map(scope => ({ scope, changes: changedIds(this.drafts[scope]).size, editable: this.editable(scope), room: this.room(scope), target: scope === 'session' ? '' : this.host.showPath(dirname(this.snapshot.paths[scope])) })),
       projectTrusted: this.snapshot.projectTrusted, asked: this.snapshot.effective.length, notice: this.message,
     };
   }
