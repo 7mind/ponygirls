@@ -13,13 +13,15 @@ trait AccountRulesContract extends munit.FunSuite {
   protected def users: Vector[AccountUser]
 
   private val Secret = "synthetic-account-password"
-  /** The hash of the contract's users, derived, and the check of the password made, before any case's unit of work
-    * (owner decision Q266). */
+  /** The hash of the contract's users, and another one, as a declaration that differs has it: both derived, and the
+    * check of the password made, before any case's unit of work (owner decision Q266). */
   private lazy val hash: String = users.flatMap(_.passwordHash).head
+  private lazy val otherHash: String = Password.hash("changed-synthetic-declaration".toCharArray)
   private lazy val verified: Derived = DerivedBefore.signIn(Secret, hash)
   override def beforeAll(): Unit = {
     super.beforeAll()
     verified
+    otherHash
     ()
   }
   private def rejected(code: String)(body: => Any): Unit = assertEquals(intercept[AccountFailure](body).code, code)
@@ -29,6 +31,7 @@ trait AccountRulesContract extends munit.FunSuite {
   }
   /** The account logic over the rows under a service's rules. */
   private def ruled(repository: AccountRepository, rules: AccountRules): Accounts = new Accounts(repository, Clock.systemUTC(), rules)
+  private def gated(repository: AccountRepository): Accounts = ruled(repository, AccountRules.standard.copy(ownerTokens = OwnerTokens.Gated))
   private def signIn(accounts: Accounts, login: String): AccountSession = accounts.login(users, login, Secret, verified)
   /** A session of alice's with a secret of its own, stored as given: no operation of the port gives a session an end. */
   private def storedSession(repository: AccountRepository, name: String, end: Option[Instant]): (String, AccountCredential) = {
@@ -139,6 +142,68 @@ trait AccountRulesContract extends munit.FunSuite {
       standard.revoke(users, session.credential, plain.head.token.id)
       service.revoke(users, session.credential, prefixed.head)
       assertEquals(standard.tokens("alice").filter(_.revoked).map(_.id).toSet, Set(plain.head.token.id, prefixed.head))
+    }
+  }
+
+  test("the owner's state and its tokens, Gated: an installation and the core's revocation leave the tokens of an owner that is not eligible, a bearer is refused exactly while its owner is not, and the same secret authenticates again; the fingerprint is not asked for a token and still binds a session") {
+    val removed = users.filterNot(_.id == "alice")
+    val disabled = users.map(user => if (user.id == "alice") user.copy(enabled = false) else user)
+    withRepository { repository =>
+      val (accounts, standard) = (gated(repository), new Accounts(repository))
+      val session = signIn(accounts, "alice")
+      val issued = accounts.issue(users, session.credential, "Gated client")
+      val bearer = accounts.bearer(users, issued.secret).getOrElse(fail("the token does not authenticate"))
+      Vector(removed, disabled).foreach { changed =>
+        accounts.reconcile(changed)
+        assertEquals(accounts.bearer(changed, issued.secret), None)
+        assert(!accounts.live(changed, bearer.userId, bearer.tokenId, bearer.digest))
+        assertEquals(repository.token(issued.token.id).map(_.revoked), Some(false), "the installation revoked the token")
+        accounts.reconcile(users)
+        assertEquals(accounts.bearer(users, issued.secret), Some(bearer))
+        assert(accounts.live(users, bearer.userId, bearer.tokenId, bearer.digest))
+        // The session did not survive the installation that found its owner not eligible.
+        assertEquals(accounts.browser(users, session.secret), None)
+      }
+      // The core's revocation of an owner's tokens does nothing under this rule, and asks nothing of the store.
+      val recording = new RecordingAccounts(repository)
+      gated(recording).revokeTokens("alice")
+      assertEquals(recording.calls.toVector, Vector.empty)
+      assertEquals(accounts.bearer(users, issued.secret), Some(bearer))
+      // A token is still revoked by its owner, and then refused for good.
+      val fresh = signIn(accounts, "alice")
+      val second = accounts.issue(users, fresh.credential, "Revoked by its owner")
+      accounts.revoke(users, fresh.credential, second.token.id)
+      assertEquals(accounts.bearer(users, second.secret), None)
+      // A directory that differs from the one last installed and has the owner enabled (another password hash): the
+      // token authenticates and the session does not; under the standard rule the fingerprint refuses both.
+      val differing = users.map(user => if (user.id == "alice") user.copy(passwordHash = Some(otherHash)) else user)
+      assertEquals(accounts.bearer(differing, issued.secret), Some(bearer))
+      assert(accounts.live(differing, bearer.userId, bearer.tokenId, bearer.digest))
+      assertEquals(accounts.browser(differing, fresh.secret), None)
+      assert(!accounts.live(differing, "alice", fresh.credential.tokenId, fresh.credential.digest))
+      assertEquals((standard.bearer(differing, issued.secret), standard.browser(differing, fresh.secret)), (None, None))
+      assert(!standard.live(differing, bearer.userId, bearer.tokenId, bearer.digest))
+      // What Gated does not fence (design amendment A4): after an installation disabled the owner, a check under an
+      // older declaration that still has the owner enabled accepts the token, where the standard rule refuses it by
+      // the fingerprint. A service that chooses Gated gates every check by state the installing unit writes.
+      accounts.reconcile(disabled)
+      assertEquals((accounts.bearer(users, issued.secret), standard.bearer(users, issued.secret), accounts.bearer(disabled, issued.secret)), (Some(bearer), None, None))
+    }
+  }
+
+  test("the owner's state and its tokens, Revoked: the installation revokes the issued tokens of an owner that is not eligible and they stay revoked under every rule; the core's revocation revokes an owner's issued tokens under the owner's exclusion") {
+    withRepository { repository =>
+      val standard = new Accounts(repository)
+      val issued = standard.issue(users, signIn(standard, "alice").credential, "Revoked with its owner")
+      val other = standard.issue(users, signIn(standard, "bob").credential, "Bob's")
+      val recording = new RecordingAccounts(repository)
+      new Accounts(recording).revokeTokens("bob")
+      assertEquals(recording.calls.toVector.take(2), Vector("lockOwner", "tokens"))
+      assertEquals(standard.bearer(users, other.secret), None)
+      standard.reconcile(users.filterNot(_.id == "alice"))
+      assertEquals(repository.token(issued.token.id).map(_.revoked), Some(true))
+      standard.reconcile(users)
+      assertEquals((standard.bearer(users, issued.secret), gated(repository).bearer(users, issued.secret)), (None, None))
     }
   }
 
