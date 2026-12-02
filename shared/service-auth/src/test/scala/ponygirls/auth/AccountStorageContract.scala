@@ -113,6 +113,44 @@ final class MemoryAccountStorageSuite extends AccountStorageContract {
     assertEquals((monitor.entered.get, monitor.thrown.get), (5, 2))
   }
 
+  /** The configuration of an installation, as a service's own snapshot gives it. */
+  private final case class Installing(users: Vector[AccountUser], declared: DeclaredDirectory) extends AccountSnapshot[Installing] {
+    def imperative: Option[ImperativeSettings] = None
+    def configured: boundary.ConfiguredTokens = fail("an installation reads no configured token")
+    def unchangedIn(current: Installing): Boolean = current eq this
+  }
+  test("checked installs with the service's rule in one unit of the composition's lock: the rule runs once, with what is being installed, before the reconciliation; a rule that refuses leaves the directory as it was, and its failure passes through the lock") {
+    val monitor = new Counting
+    val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, monitor)
+    val bob = AccountUser("bob", "human", "Bob", Some("bob"), users.head.passwordHash, true, AccountOrigin.Declarative)
+    val refused = new IllegalStateException("refused by the service's rule")
+    /** Alice's session, once she has one. */
+    val signedIn = new java.util.concurrent.atomic.AtomicReference(Option.empty[AccountSession])
+    /** What the rule saw: the configuration, whether it ran inside the lock, and whether Alice's session was live in the
+      * rows as they were then, which the reconciliation of an installation without her ends. */
+    val seen = new java.util.concurrent.atomic.AtomicReference(Vector.empty[(Vector[String], Boolean, Option[Boolean])])
+    def install(installing: Installing, refuse: Boolean): Either[Throwable, Unit] = (storage.checked[Installing] { s =>
+      seen.updateAndGet(_ :+ ((s.users.map(_.id), monitor.held, signedIn.get.map(session => storage.held.browser(users, session.secret).nonEmpty))))
+      if (refuse) throw refused
+    } match {
+      case DeclaredInstallation.Own(install) => install(installing)
+      case DeclaredInstallation.Reconciled => fail("the in-memory storage's checked installation is its own")
+    }).attempt.unsafeRunSync()
+    assertEquals(install(Installing(users, declared), refuse = false), Right(()))
+    assertEquals((monitor.entered.get, monitor.thrown.get), (1, 0))
+    val session = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None).session).unsafeRunSync()
+    signedIn.set(Some(session))
+    val units = monitor.entered.get
+    // An installation that would end Alice's session (she is no longer declared), refused by the rule.
+    assertEquals(install(Installing(Vector(bob), DeclaredDirectory(Vector(bob), Set.empty)), refuse = true), Left(refused))
+    assertEquals((monitor.entered.get, monitor.thrown.get), (units + 1, 1))
+    assertEquals(storage.read(_.browser(users, session.secret)).unsafeRunSync(), Some(session.credential), "a refused installation ended a session")
+    // The same installation with a rule that passes takes effect: the rule ran before the reconciliation ended the session.
+    assertEquals(install(Installing(Vector(bob), DeclaredDirectory(Vector(bob), Set.empty)), refuse = false), Right(()))
+    assertEquals(storage.read(_.browser(users, session.secret)).unsafeRunSync(), None)
+    assertEquals(seen.get, Vector((Vector("alice"), true, None), (Vector("bob"), true, Some(true)), (Vector("bob"), true, Some(true))))
+  }
+
   test("the account rows for a caller that holds the lock: what a unit of work that only reads answers, without a unit of the storage; a caller that does not hold it is refused") {
     val monitor = new Counting
     val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, monitor)
