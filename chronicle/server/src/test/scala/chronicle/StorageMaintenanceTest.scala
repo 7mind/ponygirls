@@ -58,12 +58,14 @@ object ArchiveStateFixtures {
   * its steps. A pass changes no answer of a read of content, and the security epoch alone tells of it, by the staged
   * generations it removed (AccessEpochs); a second pass changes nothing at all; what a purge left is removed and the
   * source stays purged; a staged generation without a run goes and one with a run stays; a retirement that nothing
-  * ran is completed. In memory three steps find nothing to do (no literal-search aids, no uploads, nothing to tune):
-  * there the cases hold that they change nothing. Not here: how a step is bounded and how it passes a writer by (rows
-  * per statement, skipped rows, the try of a source's lock), which stay in the PostgreSQL-only suites that read the
-  * tables (EpochIngestTest, UploadBoundaryTest, StagedGenerationTest); and the upload cases (an ended attempt's staging
-  * swept while the head stays whole, an attempt Expired at the pass and not before), which wait for the uploads'
-  * port (slice F6). */
+  * ran is completed. In memory two steps find nothing to do (no literal-search aids, nothing to tune): there the cases
+  * hold that they change nothing. Part uploads (UploadStore; slice F6): what an ended attempt received is removed by
+  * `sweepUploads` alone while its head reads as before and takes its next append, also when another attempt took the
+  * place after the head; an attempt whose lease ended is recorded Expired at the pass and not before; an ended
+  * attempt that did not commit is forgotten after the retention and not before, and a committed one is kept. Not
+  * here: how a step is bounded and how it passes a writer by (rows per statement, skipped rows, the try of a source's
+  * lock), which stay in the PostgreSQL-only suites that read the tables (EpochIngestTest, UploadBoundaryTest,
+  * StagedGenerationTest). */
 abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ArchiveStateFixtures.*
   override val munitTimeout=2.minutes
@@ -237,6 +239,113 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     assert(left>0 && left<both,s"one source's retirement is left: $both, then $left")
     s.maintenance.retire.unsafeRunSync()
     assertEquals(s.retirements,0)
+  }}
+
+  // Part uploads (UploadStore). What an attempt received and no revision holds is read through the store's hooks
+  // (ContractStore.stagedMessages, uploadRecord): no port reads it, which is what the cases hold beside them.
+  private val answer=UploadFixtures.pi("a1","u1","assistant","answer",2)
+  private def attempt(uploads: UploadStore,owner: String,identity: SourceIdentity,expected: Int,whole: UploadFixtures.Content,base: Option[UploadFixtures.Content],sent: UploadFixtures.Content): UUID = {
+    val id=uploads.open(owner,UploadFixtures.declaration(identity,expected,whole,base)).uploadId
+    UploadFixtures.send(uploads,owner,id,UploadFixtures.part(0,sent))
+    id
+  }
+  test("what ended upload attempts received is removed by sweepUploads alone, after a head and of a source that never was, while the heads read as before and take their next append; no epoch moves, and a second pass changes nothing") { store { s =>
+    val archive=s.archive; val uploads=s.uploads(s.config,UploadPolicy.production)
+    val (kept,other)=(source(),source())
+    val first=archive.ingest("a",revision(kept,0,question)).sessionId
+    val second=archive.ingest("a",revision(other,0,question)).sessionId
+    // An aborted append, an append whose commit failed, and an aborted upload of a new source.
+    val aborted=attempt(uploads,"a",kept,1,answered,Some(question),answer)
+    uploads.abort("a",aborted)
+    val failed=attempt(uploads,"a",other,1,answered,Some(question),UploadFixtures.pi("a1","u1","assistant","another answer",2))
+    assertEquals(code(uploads.commit("a",failed)),"content-mismatch")
+    val unborn=attempt(uploads,"a",source(),0,question,None,question)
+    uploads.abort("a",unborn)
+    val attempts=List(aborted,failed,unborn)
+    def left(): (List[Int],List[Option[UploadRecord]]) = (attempts.map(s.stagedMessages),attempts.map(s.uploadRecord))
+    val ended=List(UploadPhase.Aborted,UploadPhase.Failed,UploadPhase.Aborted)
+    assertEquals(left(),(List(1,1,1),ended.map(phase => Option(UploadRecord(1,phase,false)))))
+    val views=List(ContentView(1,None),ContentView(2,None))
+    def answers(): List[String] = reads(s,"a",first,views)++reads(s,"a",second,views)
+    val before=(answers(),s.epochs.security(),s.epochs.indexing())
+    val steps=s.maintenance
+    List(steps.pruneCandidates,steps.deletePurged,steps.tune,steps.sweepStaged,steps.retire).foreach(_.unsafeRunSync())
+    assertEquals(left()._1,List(1,1,1),"no other step removes it")
+    steps.sweepUploads.unsafeRunSync()
+    val swept=(List(0,0,0),ended.map(phase => Option(UploadRecord(1,phase,true))))
+    assertEquals(left(),swept)
+    assertEquals((answers(),s.epochs.security(),s.epochs.indexing()),before)
+    pass(s)
+    assertEquals((left(),answers(),s.epochs.security(),s.epochs.indexing()),(swept,before._1,before._2,before._3),"a second pass")
+    // The heads take their next append, by upload and by ingest, where the ended attempts had received theirs.
+    val next=attempt(uploads,"a",kept,1,answered,Some(question),answer)
+    assertEquals(uploads.commit("a",next).revision,2)
+    assertEquals(archive.ingest("a",revision(other,1,answered)).revision,2)
+    List(first,second).foreach { id =>
+      assertEquals((archive.messages("a",id,0,100,None).messages.map(_.text),s.raw("a",id,2).files.map(_.content)),(List("question","answer"),List(answered.raw)))
+    }
+  }}
+  test("an upload attempt whose lease has ended is recorded Expired at the pass, and not before; one whose lease has not ended is left Open with what it received") { store { s =>
+    val lease=10.minutes
+    val uploads=s.uploads(s.config,UploadPolicy(lease,UploadPolicy.production.liveAttemptsPerOwner))
+    val identity=source(); s.archive.ingest("a",revision(identity,0,question))
+    val ending=attempt(uploads,"a",identity,1,answered,Some(question),answer)
+    val renewed=source()
+    val lasting=uploads.open("a",UploadFixtures.declaration(renewed,0,answered,None)).uploadId
+    s.advance(lease-1.minute)
+    pass(s)
+    assertEquals(List(ending,lasting).map(id => (s.uploadRecord(id).map(_.phase),s.stagedMessages(id))),List((Some(UploadPhase.Open),1),(Some(UploadPhase.Open),0)),"no lease has ended")
+    // A part renews the second attempt's lease; then the first one's ends.
+    UploadFixtures.send(uploads,"a",lasting,UploadFixtures.part(0,question))
+    s.advance(2.minutes)
+    assertEquals(s.uploadRecord(ending),Some(UploadRecord(1,UploadPhase.Open,false)),"an ended lease that nothing has recorded")
+    s.maintenance.sweepUploads.unsafeRunSync()
+    assertEquals((s.uploadRecord(ending),s.stagedMessages(ending)),(Some(UploadRecord(1,UploadPhase.Expired,true)),0),"recorded and removed by the pass")
+    assertEquals((s.uploadRecord(lasting),s.stagedMessages(lasting)),(Some(UploadRecord(1,UploadPhase.Open,false)),1))
+    assertEquals((uploads.status("a",ending).phase,code(UploadFixtures.send(uploads,"a",ending,UploadFixtures.part(1,answer)))),(UploadPhase.Expired,"upload-expired"))
+    UploadFixtures.send(uploads,"a",lasting,UploadFixtures.part(1,answer))
+    assertEquals(uploads.commit("a",lasting).revision,1)
+  }}
+  test("the sweep of an ended upload attempt leaves what the attempt that took its place has received: abort A, open B, B receives, sweep, commit B") { store { s =>
+    val archive=s.archive; val uploads=s.uploads(s.config,UploadPolicy.production)
+    val identity=source()
+    val id=archive.ingest("a",revision(identity,0,question)).sessionId
+    val a=attempt(uploads,"a",identity,1,question++UploadFixtures.pi("a1","u1","assistant","abandoned answer",2),Some(question),UploadFixtures.pi("a1","u1","assistant","abandoned answer",2))
+    uploads.abort("a",a)
+    val delta=answer++UploadFixtures.pi("u2","a1","user","next question",3)
+    val b=attempt(uploads,"a",identity,1,question++delta,Some(question),delta)
+    pass(s)
+    assertEquals((s.stagedMessages(a),s.stagedMessages(b)),(0,2))
+    assertEquals(uploads.commit("a",b).revision,2)
+    assertEquals(archive.messages("a",id,0,100,None).messages.map(_.text),List("question","answer","next question"))
+    assertEquals(s.raw("a",id,2).files.head.content,(question++delta).raw)
+    assertEquals(List(a,b).map(s.uploadRecord).toSet,Set(Option(UploadRecord(1,UploadPhase.Aborted,true)),Option(UploadRecord(1,UploadPhase.Committed,true))))
+  }}
+  test("an ended upload attempt that did not commit is forgotten after the retention, and not before, and its intent with it; a committed attempt is kept") { store { s =>
+    val uploads=s.uploads(s.config,UploadPolicy.production)
+    val open=UploadFixtures.declaration(source(),0,question,None)
+    val aborted=uploads.open("a",open).uploadId
+    UploadFixtures.send(uploads,"a",aborted,UploadFixtures.part(0,question))
+    uploads.abort("a",aborted)
+    val kept=UploadFixtures.declaration(source(),0,question,None)
+    val committed=uploads.open("a",kept).uploadId
+    UploadFixtures.send(uploads,"a",committed,UploadFixtures.part(0,question))
+    val receipt=uploads.commit("a",committed)
+    val other=open.copy(metadata=open.metadata.copy(title="another declaration"))
+    // Not before the retention: an hour short of it the attempt is kept, with nothing left of what it received, and
+    // binds its intent.
+    s.advance(Uploads.retention-1.hour)
+    pass(s)
+    assertEquals((s.uploadRecord(aborted),code(uploads.open("a",other))),(Some(UploadRecord(1,UploadPhase.Aborted,true)),"conflict"))
+    assertEquals(uploads.status("a",aborted).phase,UploadPhase.Aborted)
+    s.advance(2.hours)
+    pass(s)
+    assertEquals(s.uploadRecord(aborted),None)
+    assertEquals(List(code(uploads.status("a",aborted)),code(UploadFixtures.send(uploads,"a",aborted,UploadFixtures.part(1,answer))),code(uploads.commit("a",aborted)),code(uploads.abort("a",aborted))),List.fill(4)("not-found"))
+    assertEquals((uploads.status("a",committed).phase,uploads.open("a",kept).receipt,s.uploadRecord(committed)),(UploadPhase.Committed,Some(receipt),Some(UploadRecord(1,UploadPhase.Committed,true))))
+    // The forgotten attempt was its intent's last: another declaration opens the intent anew.
+    val again=uploads.open("a",other)
+    assertEquals((again.phase,s.uploadRecord(again.uploadId).map(_.attempt)),(UploadPhase.Open,Some(1)))
   }}
 }
 final class StorageMaintenanceDummyTest extends StorageMaintenanceContract(MemoryAdapter)

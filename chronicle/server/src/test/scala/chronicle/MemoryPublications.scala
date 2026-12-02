@@ -147,6 +147,11 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     }
     revisions((session,revision))=(epoch,request.messages.size)
   }
+  /** A revision that an upload committed (PostgresUploads.commit): stored in the epoch its attempt wrote, the head's for
+    * an append and one of its own for a replacement, whatever its content. */
+  def stored(session: UUID,revision: Int,epoch: UUID,messages: Int): Unit = revisions((session,revision))=(Some(epoch),messages)
+  /** The epoch that holds the revision, when it is stored as the lines of one raw file. */
+  def epochOf(session: UUID,revision: Int): Option[UUID] = revisions.get((session,revision)).flatMap(_._1)
 
   // Published generations: lineage, version and cut (ch_generations.lineage, lineage_version; ch_generation_lineage).
   private final case class Version(session: UUID,run: UUID,lineage: UUID,version: Int,cut: Option[Json],pieces: Int)
