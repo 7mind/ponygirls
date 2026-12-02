@@ -880,17 +880,22 @@ message="the source was written during the run: …"`, exit 1, the marker stays,
 change of what is carried is seen so (a commit, a sign-in, a token, a preference, a failed password). A write after
 that last read, before the configuration is switched, is seen by nothing: the server has to be stopped. The export
 takes no lock, so nothing makes a running server's writes wait or fail (holding `SHARE` locks on the carried tables
-for the run would; not built). The snapshot's connection is idle while ClickHouse takes a piece: with
-`database.limits.idleTransactionTimeoutMs` shorter than the slowest unit (well under a second here; the engine's bound
-is 60 s) PostgreSQL ends the session, the run fails `jdbc-…`, and the next run goes on.
+for the run would; not built). The snapshot's connection is idle in its transaction while ClickHouse takes a
+piece, and a piece took up to 2.3 s in the measurement below: 1.1 to 1.3 s for 256 revisions whose items are looked
+up first, 1.4 to 2.3 s for 256 recorded writes (a unit of the engine lasts 60 s at the most). So
+`database.limits.idleTransactionTimeoutMs` of the file the command is given must be well above the slowest piece:
+the modules' default of 30 s is sufficient. With a bound below a piece's duration PostgreSQL ends the session, the
+run fails `jdbc-…`, and the next run goes on from the target.
 
-**After.** Set `"storage": "clickhouse"` and start the server. Its start projects every current item before it
-serves (66 ms an item in the measurement below, where the unchanged store of "Measured through the routes" took 23):
-allow for it in the supervisor's start timeout. Then every read and write answers as before, sessions and tokens are
-valid, and a request that is sent again under its id answers its recorded outcome. A lexical `retrieve` answers from
-the start; with an embedding endpoint the worker embeds every item again, and a semantic or hybrid query counts the
-items not yet published as `pending`. The `database` section may stay in the file: a server uses the selected store
-only.
+**After.** Set `"storage": "clickhouse"` and start the server. Its first start projects every current item before
+it serves, 32 items in a unit of the engine: 78 s until it was ready for the 3 000 items of the measurement below
+(26 ms an item), and 3.9 s for the start after it, which finds them projected. Allow for the first one in whatever
+waits for the service. A first start that is interrupted loses nothing: the units that committed stay, and the
+next start reads their items and projects the rest ("The projection at a start"). Then every read and write
+answers as before, sessions and tokens are valid, and a request that is sent again under its id answers its
+recorded outcome. A lexical `retrieve` answers from the start; with an embedding endpoint the worker embeds every
+item again, and a semantic or hybrid query counts the items not yet published as `pending`. The `database` section
+may stay in the file: a server uses the selected store only.
 
 **Going back** is switching `storage` back: the command changed nothing on PostgreSQL. What was written on ClickHouse
 since the cut-over is not on PostgreSQL, and no tool carries it there.
@@ -901,25 +906,32 @@ password hashes of imperative accounts and their sealed TOTP secrets; it needs n
 secret, a digest, a hash, a name of the store or a text of a document: the lines are names of steps and kinds, and
 numbers. The marker in the target holds a digest of the carried content by kind and the source's cluster identifier.
 
-**Measured** on 2026-12-01 on the host of the figures above (1-minute load average 53 to 113), the JVM, production's
-piece bounds, owned stores as in the suites: 3 000 items of about 940 bytes, 4 000 revisions, 4 300 recorded writes
-(300 of them refusals) and 50 preferences, in 39 pieces.
+**Measured** on 2026-12-02 on the host of the figures above (1-minute load average 31 to 86), once, with the
+merged code (the pages of "The projection at a start" among it): the command and then `serve` as `Main` runs
+them, each in a JVM of its own, production's piece bounds, the modules' default limits of the `database` section,
+owned stores as in the suites. 3 000 items of about 940 bytes, 4 000 revisions, 4 300 recorded writes (300 of them
+refusals) and 50 preferences, in 39 pieces. The times are between the command's lines.
 
 | Step | Time | Rate |
 |---|---|---|
-| `source`: everything read once from PostgreSQL | 0.7 s | 12 000 records a second |
-| `copy` revisions | 11.1 s | 3 200 revisions a second where an item's key follows the keys before it in the target's order (7 pieces of 256 in 0.08 s each); 190 a second where each new item is looked up first (9 pieces in 1.3 s each): the keys PostgreSQL gives in its own order and ClickHouse orders differently, here the items of `project10` to `project19` after `project1` |
-| `copy` recorded writes | 31.2 s | 138 a second: each is looked up by its identity first |
-| `copy` account rows | 0.5 s | 50 preferences in 0.35 s; a kind without rows 0.04 s |
-| `verify` content: the target through its own readers | 94.8 s | 32 items a second: two ranges of keys for each item |
-| `verify` answers: every item's history and every revision on both stores, four items at once | 42.9 s | 70 items a second |
-| `verify` source unchanged | 0.14 s | |
-| The run | 181.6 s | |
-| The first start on the migrated store: `initializeProjection` | 197.6 s | 66 ms an item |
+| Until the line `source`: the JVM, both stores waited for and opened, everything read once from PostgreSQL | 2.2 s | |
+| `copy` revisions | 10.7 s | 2 800 revisions a second where an item's key follows the keys before it in the target's order (5 pieces of 256 in 0.08 to 0.10 s each); 200 a second where each new item is looked up first (7 pieces in 1.1 to 1.3 s each): the keys PostgreSQL gives in its own order and ClickHouse orders differently, here the items of `project10` to `project19` after `project1` |
+| `copy` recorded writes | 29.8 s | 144 a second: each is looked up by its identity first. A piece of 256 took 1.4 to 2.3 s |
+| `copy` account rows | 0.5 s | 50 preferences in 0.30 s; a kind without rows 0.03 to 0.04 s |
+| `verify` content: the target read back through its own readers | 60.9 s | 49 items a second: two ranges of keys for each item |
+| `verify` answers: every item's history and every revision on both stores, four items at once | 34.6 s | 87 items a second |
+| `verify` source unchanged; `complete` | 0.2 s; 0.2 s | |
+| The run, from the process's start to its end | 139.6 s | |
+| The first `serve` on the migrated store, from the process's start until `haystack: ready` | 77.9 s | 26 ms an item: 94 units of 32 items, each item's chunks staged by a statement of its own |
+| The next `serve`, until ready | 3.9 s | 1.3 ms an item; a lexical `retrieve` answered after both starts |
 
-So a run takes about a minute for each 1 000 items of this size on this host under that load, most of it the
-verification, and the store on record (250 items, 359 revisions, 206 recorded writes, 2026-11-18) well under a
-minute. Raw output: `.local/storage-ports/evidence/haystack-migrate-store/measure/` of the main checkout.
+So a run takes about three quarters of a minute for each 1 000 items of this size on this host under that load,
+most of it the verification, and the store on record (250 items, 359 revisions, 206 recorded writes, 2026-11-18)
+well under a minute; its first start takes a little more than half as long as the run. Raw output and the probe:
+`.local/storage-ports/evidence/haystack-migrate-store-merge/measure/` of the main checkout. The figures of the
+slice that built the command (at the port, before a start decided a page at a time: 181.6 s for the run and
+197.6 s, 66 ms an item, for the first projection, at a load of 53 to 113) are in
+`.local/storage-ports/evidence/haystack-migrate-store/measure/`.
 
 **Tests.**
 
@@ -1122,7 +1134,8 @@ Then:
 - **Of the migration** ("Migrating a PostgreSQL store to ClickHouse"): the Nix modules do not run it, so the
   procedure is the operator's by hand; its verification reads two ranges of keys for each item and its copy looks
   up each recorded write and each item whose key does not follow the ones before it, a statement each (the engine
-  has no read of several keys in one statement); nothing carries a store back to PostgreSQL; the other services'
+  reads several keys in one statement since, `ReadView.getAll`, which the import does not use yet: a piece of 256
+  recorded writes is 256 statements and 1.4 to 2.3 s); nothing carries a store back to PostgreSQL; the other services'
   tools (Manure, Blabber, Chronicle) are theirs to build on the account library's export and import.
 - **Before production use of ClickHouse** (the plan's list, `docs/drafts/20261130-1135-storage-ports-plan.md`):
   collection of old versions (design 5.8), without which the log and every read of many items, the start-up check
