@@ -22,14 +22,19 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
   *    authorization does: `project` and `gitBranch` are the metadata's values, exactly; `after` and `before` bound its
   *    `startedAt`, both inclusively, and a session without one passes neither; each of `tags` is one of the session's
   *    tags, exactly, and all of them must be. [[SearchPolicy.validate]] refuses a malformed filter as `invalid` before
-  *    the store is asked.
+  *    the store is asked for the filter's sessions. Two refusals that a read states for the reader or for the corpus as
+  *    a whole come before it where they apply, on every backend: [[facets]]' `unavailable` while a publication of the
+  *    corpus is not in the current passage format, and a semantic or hybrid [[search]]'s `unauthorized` and
+  *    `unavailable`. [[tags]] refuses a malformed filter first.
   *  - '''Times.''' A start and a bound are compared as the microseconds [[SearchPolicy.microsecond]] gives each text:
   *    what PostgreSQL's `timestamptz` makes of it, which is the nearest microsecond except at half a microsecond, where
   *    it is not the decimal rounding. The texts that rule places are its ''domain'', [[SearchPolicy.places]]: an
   *    instant's text with a year `0001` to `9999`, an offset under 16 hours and no second 60 with a fraction (owner
-  *    decision Q282). A bound outside the domain is `invalid` ([[SearchPolicy.validate]]), in every read and whatever
-  *    its corpus. An ingest and an upload refuse a start outside it, so a start stored since then is of the domain; a
-  *    start stored before may be any instant's text. A session whose stored start is outside the domain is, to a
+  *    decision Q282). A bound outside the domain is `invalid` ([[SearchPolicy.validate]]) in every read, whatever the
+  *    sessions of its corpus hold; only the two refusals named under ''Filters'' precede it, so a request that can
+  *    never be valid may be answered by one of them while it applies. An ingest and an upload refuse a start outside
+  *    the domain, so a start stored since then is of the domain; a start stored before may be any instant's text. A
+  *    session whose stored start is outside the domain is, to a
   *    filter, a session without a start: it passes neither `after` nor `before`, and every filter without a time
   *    bound as any other session does. Its start is returned as it is stored. So no read fails for a stored start,
   *    of the reader's corpus or of any other session, and nothing of an answer is ordered by one.
