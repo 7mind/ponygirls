@@ -30,7 +30,8 @@ object ImperativeAccess {
 }
 /** Imperative accounts (when enabled) and indexing administration share the credential admission; every password sign-in,
   * in both modes and on both routes, takes a slot of `limiter`'s per-client window and verifies in `gate` (fix 1). The
-  * dispatcher makes the password derivations of its operations between their transactions (`Auth.derivations`). */
+  * dispatcher makes the password derivations of its operations between their transactions (`Auth.derivations`), those of
+  * signed-in callers in the second bound of the same `gate` (owner decision Q280), which this wiring gets with it. */
 final class AccountPlane private (val access: Option[ImperativeAccess],val declared: DeclaredDirectory,val limiter: AttemptLimiter,val gate: CredentialGate) {
   val api = new ImperativeAccountApi(limiter,gate,Auth.derivations)
 }

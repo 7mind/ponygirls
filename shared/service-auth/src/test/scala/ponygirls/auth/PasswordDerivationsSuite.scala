@@ -53,6 +53,52 @@ final class PasswordDerivationsSuite extends munit.FunSuite {
     // Reported in the unit that lacked the hash and in the one that had it.
     assertEquals(offered, 1)
   }
+  test("with a bound given, each derivation is made inside it and no unit is; a derivation the bound turns away is not made and fails the " +
+      "operation unavailable; an operation that used up its derivations asks the bound for no place") {
+    /** A bound that records what was inside it: whether a unit ran when it was entered, and the derivations made in it. */
+    final class Bound(recording: Recording, admit: Int => Boolean) {
+      var entered = 0
+      val inside = mutable.ArrayBuffer.empty[(Boolean, Int)]
+      val around: IO[Derived] => IO[Option[Derived]] = derivation => IO.defer {
+        entered += 1
+        if (!admit(entered)) IO.pure(None)
+        else {
+          val (inUnit, before) = (recording.inUnit, recording.checks.size + recording.hashes.size)
+          derivation.map { derived =>
+            inside += ((inUnit, recording.checks.size + recording.hashes.size - before))
+            Some(derived)
+          }
+        }
+      }
+    }
+    val first = hashOf(Secret)
+    // A password change's shape: a proof, then a hash, each asked for by a unit of its own.
+    def change(recording: Recording, units: mutable.ArrayBuffer[Int]): Derived => IO[(Boolean, Boolean)] = derived => IO(recording.unit { (held: Derived) =>
+      units += held.made
+      (held.verified(Secret, first), FastPasswordHasher.verify(Secret.toCharArray, held.hashed(Secret)))
+    }(derived))
+    val served = new Recording
+    val (bound, units) = (new Bound(served, _ => true), mutable.ArrayBuffer.empty[Int])
+    assertEquals(served.derivations.derivingWithin(bound.around)(change(served, units)).unsafeRunSync(), (true, true))
+    // Three units, holding no, one and two derivations; the bound entered twice, each time for one derivation, with no unit running.
+    assertEquals((units.toVector, bound.inside.toVector), (Vector(0, 1, 2), Vector((false, 1), (false, 1))))
+    assert(served.checks.forall(!_._3) && served.hashes.forall(!_._2), "a derivation was made while a unit ran")
+    // The second derivation is turned away: the operation fails, the hash was not made, and no unit ran after the refusal.
+    val refused = new Recording
+    val (full, entered) = (new Bound(refused, _ < 2), mutable.ArrayBuffer.empty[Int])
+    assertEquals(intercept[AccountFailure](refused.derivations.derivingWithin(full.around)(change(refused, entered)).unsafeRunSync()).code, "unavailable")
+    assertEquals((entered.toVector, full.entered, refused.checks.size, refused.hashes.size), (Vector(0, 1), 2, 1, 0))
+    // An operation whose material changes each time is given the bound's derivations, and its next request does not reach the bound.
+    val exhausted = new Recording
+    val counted = new Bound(exhausted, _ => true)
+    var asked = 0
+    val changing: Derived => IO[Boolean] = derived => IO(exhausted.unit { (held: Derived) =>
+      asked += 1
+      held.verified(Secret, hashOf(s"synthetic material $asked"))
+    }(derived))
+    assertEquals(intercept[AccountFailure](exhausted.derivations.derivingWithin(counted.around)(changing).unsafeRunSync()).code, "unavailable")
+    assertEquals((counted.entered, exhausted.checks.size), (PasswordDerivations.Maximum, PasswordDerivations.Maximum))
+  }
   test("an operation is given the bound's derivations; one that asks for another fails unavailable, with effects and blocking alike") {
     /** A unit whose material is another one each time it runs, more often than the bound allows; then it needs nothing. */
     def changing(recording: Recording): Derived => Boolean = {
