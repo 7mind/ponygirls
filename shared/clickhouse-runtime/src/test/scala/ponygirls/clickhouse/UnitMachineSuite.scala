@@ -820,11 +820,11 @@ final class UnitMachineSuite extends munit.FunSuite {
     assertEquals((twice.script.commits.size, twice.script.finished), (1, true))
   }
 
-  test("what one call of several reads may ask and be answered: 256 keys, 64 ranges, a statement of 262 144 bytes, rows that measure a sixth of the answer bound; beyond each it is refused and the unit goes on") {
-    assertEquals(ReadLimits.of(EngineConfig.ProductionAnswerBytes), ReadLimits(256, 64, 262144, (64L * 1024 * 1024 - 512) / 6))
+  test("what one call of several reads may ask and be answered: 256 keys, 64 ranges, a request that the server takes, rows that measure a sixth of the answer bound; beyond each it is refused and the unit goes on") {
+    assertEquals(ReadLimits.of(EngineConfig.ProductionAnswerBytes), ReadLimits(256, 64, (64L * 1024 * 1024 - 512) / 6))
     val b = bench()
     begin(b, 0)
-      // The three bounds of what is asked are refused before a statement is sent: the first statement is the one at the bounds.
+      // The bounds of what is asked are refused before a statement is sent: the first statement is the one at the bounds.
       .step { case Sent.Other(_) => rows(frame(Nil)) }
       .step { case Sent.Other(_) => rows(frame(Nil)) }
       .step { case Sent.Other(_) => rows(frame(Nil, weight = Some(Most + 1))) }
@@ -832,20 +832,27 @@ final class UnitMachineSuite extends munit.FunSuite {
       .step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
     val keys = (1 to 257).map(index => "item" -> s"k$index")
     val ranges = (1 to 65).map(index => all("item", s"p$index/"))
-    // A character of four bytes in UTF-8 travels in twelve: ten keys of 2 000 such characters are within the bound, eleven beyond it.
+    // A character of four bytes in UTF-8 travels in twelve. Eleven keys of 2 000 such characters travel in 264 000 bytes: the
+    // call is sent (the engine had a bound of 262 144 bytes on a statement with its parameters, which was not the server's).
+    // The server's limits are on one field, which a key of 10 923 such characters is beyond (131 076 bytes), and on the
+    // request's line, which nine keys of 10 921 are beyond.
     val long = (1 to 11).map(index => "item" -> ("😀" * 2000 + index))
     assertEquals(b.unit { unit =>
-      val refusals = List(() => unit.getAll(keys, Nil), () => unit.getAll(Nil, ranges), () => unit.getAll(long, Nil)).map(call => intercept[IllegalArgumentException](call()).getMessage)
+      val refusals = List(() => unit.getAll(keys, Nil), () => unit.getAll(Nil, ranges), () => unit.getAll(List("item" -> "a", "item" -> "😀" * 10923), Nil),
+        () => unit.getAll((1 to 9).map(index => "item" -> ("😀" * 10921 + index)), Nil)).map(call => intercept[IllegalArgumentException](call()).getMessage)
       unit.getAll(keys.take(256), ranges.take(64))
-      unit.getAll(long.take(10), Nil)
+      unit.getAll(long, Nil)
       val large = intercept[IllegalArgumentException](unit.getAll(List("item" -> "a"), Nil)).getMessage
       // The unit goes on: it reads again and commits.
       val again = unit.getAll(List("item" -> "a"), Nil).rows.map(_.map(_.body))
       unit.put(row("item", "b", "written after the refusals"))
-      (refusals, large, again)
-    }, Right((List("requirement failed: getAll: more than 256 keys", "requirement failed: getAll: more than 64 ranges", "requirement failed: getAll: the statement is longer than 262144 bytes"),
+      (refusals.take(3), refusals(3).replaceFirst("of 11[0-9]{5} bytes", "of more than a megabyte"), large, again)
+    }, Right((List("requirement failed: getAll: more than 256 keys", "requirement failed: getAll: more than 64 ranges",
+      "requirement failed: the field param_v1 of a request travels in 131076 bytes: the server takes 131072 (http_max_field_value_size)"),
+      "requirement failed: a request line of more than a megabyte: the server takes 1048576 (http_max_uri_size)",
       s"getAll: the rows found measure ${Most + 1} bytes, more than $Most", Vector(Some("1")))))
     ended(b)
+    assertEquals(b.script.requests(3).query.count(_._1.startsWith("param_v")), 11, "the call of eleven long keys went out")
     // Malformed text and an unbounded range are refused as for a key and a range read; nothing is sent.
     b.script.step { case Sent.Open => opened(1, Stamp0) }
     assertEquals(b.unit { unit =>
@@ -853,6 +860,39 @@ final class UnitMachineSuite extends munit.FunSuite {
         () => unit.getAll(Nil, List(all("item", "").copy(limit = 0))), () => unit.getAll(Nil, List(all("item", "lone \udc00")))).map(call => intercept[IllegalArgumentException](call())).size
     }, Right(5))
     ended(b)
+  }
+
+  test("every read of a unit is one request, refused before it is sent when the server would not take it: a kind, a key, a prefix, a bound, a parameter or a staged read's names that travel in more than 131 072 bytes, a statement of more than 262 144; the read has not failed, and the unit reads again and commits") {
+    val beyond = "k" * 131073
+    val chunks = StagedTable("chunks", List(StagedColumn.Text("body")))
+    val counted = SnapshotQuery("SELECT count() AS n FROM items", List(SnapshotTable("items", "item", "")), Nil)
+    def range(kind: String, prefix: String, bound: Option[String]): KeyRange = KeyRange(kind, prefix, bound, 1, reverse = false)
+    val b = bench()
+    begin(b, 0).step { case Sent.Point("item", "a") => rows() }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit { unit =>
+      // Each read with the field of its request that is one byte too long.
+      val reads = List[(String, () => Any)](
+        "param_kind" -> (() => unit.get(beyond, "a")), "param_key" -> (() => unit.get("item", beyond)),
+        "param_kind" -> (() => unit.range(range(beyond, "", None))), "param_prefix" -> (() => unit.range(range("item", beyond, None))), "param_beyond" -> (() => unit.range(range("item", "", Some(beyond)))),
+        "param_k1" -> (() => unit.getAll(List("item" -> "a", beyond -> "a"), Nil)), "param_v1" -> (() => unit.getAll(List("item" -> "a", "item" -> beyond), Nil)),
+        "param_rk0" -> (() => unit.getAll(Nil, List(range(beyond, "", None)))), "param_rp0" -> (() => unit.getAll(Nil, List(range("item", beyond, None)))),
+        "param_rb1" -> (() => unit.getAll(Nil, List(range("item", "", None), range("item", "", Some(beyond))))),
+        "param_wanted" -> (() => unit.select(counted.copy(parameters = List("wanted" -> Parameter.Text(beyond))))(_.whole("n"))),
+        "param_snapshot_kind_0" -> (() => unit.select(counted.copy(tables = List(SnapshotTable("items", beyond, ""))))(_.whole("n"))),
+        "param_snapshot_prefix_0_1" -> (() => unit.select(counted.copy(tables = List(SnapshotTable.under("items", "item", List("p/", beyond)))))(_.whole("n"))),
+        "param_namespace" -> (() => unit.staged(chunks, beyond, "source", "stage", 0, 1)), "param_source" -> (() => unit.staged(chunks, "ns", beyond, "stage", 0, 1)),
+        "param_stage" -> (() => unit.staged(chunks, "ns", "source", beyond, 0, 1)))
+      val refused = reads.map((field, read) => field -> intercept[IllegalArgumentException](read()).getMessage)
+      // A statement's text: alone it is the body of the request; beside the unit's own rows it is a field of the line.
+      val text = intercept[IllegalArgumentException](unit.select(counted.copy(text = s"SELECT count() AS n, '${"x" * 262144}' AS padding FROM items"))(_.whole("n"))).getMessage
+      unit.put(row("item", "own", "the unit's own"))
+      val beside = intercept[IllegalArgumentException](unit.select(counted.copy(text = s"SELECT count() AS n, '${"x" * 131072}' AS padding FROM items"))(_.whole("n"))).getMessage
+      (refused.filterNot((field, message) => message == s"requirement failed: the field $field of a request travels in 131073 bytes: the server takes 131072 (http_max_field_value_size)"),
+        text.replaceFirst("of 26[0-9]{4} bytes", "of more"), beside.replaceFirst("in 13[0-9]{4} bytes", "in more"), unit.get("item", "a"))
+    }, Right((Nil, "requirement failed: a statement of more: the server takes 262144 (max_query_size)",
+      "requirement failed: the field query of a request travels in more: the server takes 131072 (http_max_field_value_size)", None)))
+    ended(b)
+    assertEquals(b.script.requests.size, 5, "a registration, the opening read, the one key read after the refusals, the block and its read-back")
   }
 
   test("the two bounds of a call of several reads are held against the fields the server takes of one request: the largest call, every key of a kind of its own and every range beyond a key, is a request of 808 fields, counted on the request itself") {

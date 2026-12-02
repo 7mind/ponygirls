@@ -161,7 +161,56 @@ final class ClientSuite extends munit.FunSuite {
       assertEquals(refused.getMessage, "requirement failed: a request of 1001 fields: the server takes 1000 (http_max_fields)")
       assertEquals(wire.requests.map(_.query.size), List(1000), "the refused statement reached the wire")
     }
-    assertEquals(RequestLimits.server.fields, 1000)
+    assertEquals(RequestLimits.server, RequestLimits(1000, 4096, 131072, 1048576, 262144, 1073741824L))
+  }
+
+  test("the rows beside a statement are bounded together, at a gibibyte for the server's default: with a bound given to the client, rows of as many bytes are sent and one byte more is refused before the wire sees it") {
+    val wire = new ScriptedWire(_ => answer(200, None, ""))
+    val bounded = new ClickHouseClient(wire, "db", limits, () => Asked, RequestLimits.server.copy(besideBytes = 100))
+    def beside(first: Int, second: Int): Statement = Statement("SELECT 1 FROM one, two", Nil, Nil,
+      Payload.Tables(List(ExternalTable("one", "x UInt8", new Array[Byte](first)), ExternalTable("two", "x UInt8", new Array[Byte](second)))))
+    assertEquals(bounded.execute(beside(60, 40)), Answer.Done(Vector.empty))
+    assertEquals(intercept[IllegalArgumentException](bounded.execute(beside(60, 41))).getMessage,
+      "requirement failed: rows of 101 bytes beside a statement: the server takes 100 (http_max_multipart_form_data_size)")
+    assertEquals(wire.requests.size, 1, "the refused statement reached the wire")
+  }
+
+  test("a field's name of 4 096 bytes and its value of 131 072 as the request's line holds them, a line of 1 048 576 bytes and a statement of 262 144 are sent; one byte more of each is refused before the wire sees it, by the limit's name") {
+    val wire = new ScriptedWire(_ => answer(200, None, ""))
+    /** The request that went out for the statement, or the refusal of the statement. */
+    def sent(statement: Statement): Either[String, WireRequest] = {
+      val before = wire.requests.size
+      try {
+        client(wire).execute(statement)
+        Right(wire.requests.drop(before).head)
+      } catch { case refused: IllegalArgumentException => assertEquals(wire.requests.size, before, "the refused statement reached the wire"); Left(refused.getMessage) }
+    }
+    def one(value: String): Statement = Statement("SELECT {a:String}", List("a" -> Parameter.Text(value)), Nil, Payload.Alone)
+    def encoded(text: String): Int = java.net.URLEncoder.encode(text, StandardCharsets.UTF_8).length
+    def line(request: WireRequest): Int = 2 + request.query.map((name, value) => encoded(name) + 1 + encoded(value)).sum + request.query.size - 1
+    // What a character of a value travels in: a letter and a space in one byte; an accented letter in six (two bytes of
+    // UTF-8, each as %XX); a backslash in six (escaped as a parameter, then two %5C); a line break in four; an emoji in twelve.
+    List("k" -> 1, " " -> 1, "\u00e9" -> 6, "\\" -> 6, "\n" -> 4, "\ud83d\ude00" -> 12).foreach { (character, travels) =>
+      val most = 131072 / travels
+      assertEquals(sent(one(character * most)).map(request => encoded(request.query.last._2)), Right(most * travels), character)
+      assertEquals(sent(one(character * (most + 1))), Left(s"requirement failed: the field param_a of a request travels in ${(most + 1) * travels} bytes: the server takes 131072 (http_max_field_value_size)"))
+    }
+    def named(length: Int): Statement = Statement("SELECT 1", List("n" * length -> Parameter.Whole(1)), Nil, Payload.Alone)
+    assertEquals(sent(named(4090)).map(_.query.last._1.length), Right(4096))
+    assertEquals(sent(named(4091)), Left("requirement failed: a field's name of 4097 bytes in a request: the server takes 4096 (http_max_field_name_size)"))
+    // Seven values of 131 072 bytes and an eighth as long as the line has room for.
+    def lined(last: Int): Statement = Statement("SELECT 1", List.tabulate(7)(index => s"p$index" -> Parameter.Text("k" * 131072)) :+ ("last" -> Parameter.Text("k" * last)), Nil, Payload.Alone)
+    val room = 1048576 - sent(lined(1)).map(line).getOrElse(0)
+    assertEquals(sent(lined(1 + room)).map(request => line(request) -> request.target.length), Right(1048576 -> 1048576))
+    assertEquals(sent(lined(2 + room)), Left("requirement failed: a request line of 1048577 bytes: the server takes 1048576 (http_max_uri_size)"))
+    // The statement's bytes, not its characters; beside rows or external data it is a field of the line as well.
+    def text(statement: String, payload: Payload = Payload.Alone): Statement = Statement(statement, Nil, Nil, payload)
+    val rows = Payload.Rows("{}\n".getBytes(StandardCharsets.UTF_8))
+    assertEquals((sent(text("x" * 262144)).map(_.body.length), sent(text("\u00e9" * 131072)).map(_.body.length)), (Right(262144), Right(262144)))
+    assertEquals((sent(text("x" * 262145)), sent(text("\u00e9" * 131072 + "x"))), (Left("requirement failed: a statement of 262145 bytes: the server takes 262144 (max_query_size)"),
+      Left("requirement failed: a statement of 262145 bytes: the server takes 262144 (max_query_size)")))
+    assertEquals(sent(text("x" * 131072, rows)).map(_.query.head._2.length), Right(131072))
+    assertEquals(sent(text("x" * 131073, rows)), Left("requirement failed: the field query of a request travels in 131073 bytes: the server takes 131072 (http_max_field_value_size)"))
   }
 
   test("statement limits and names outside their ranges are refused") {
