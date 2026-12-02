@@ -24,6 +24,7 @@ private[clickhouse] trait SentStatements { this: ServerSuite =>
     else if (text == "INSERT INTO control FORMAT JSONEachRow") "block"
     else if (text.startsWith("SELECT groupArray(commit_id)")) "read-back"
     else if (text.startsWith("INSERT INTO retrieval_")) "staged INSERT"
+    else if (text.startsWith("SELECT weight, ")) "keys of " + request.query.collect { case (name, kind) if name.matches("param_k[0-9]+") => kind }.sorted.mkString(",")
     else if (parameters.keysIterator.exists(_.startsWith("param_snapshot_kind_"))) s"statement over $kinds"
     else parameters.get("param_limit").fold(s"key of $kinds")(limit => s"range of $kinds, $limit")
   }

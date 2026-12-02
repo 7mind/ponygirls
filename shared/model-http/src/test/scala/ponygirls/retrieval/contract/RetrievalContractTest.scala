@@ -177,6 +177,20 @@ abstract class RetrievalContractTest extends BackendSuite {
     claims.foreach(claim => store.unit { u => u.accept(claim,0,List(vector)); u.publish(claim) })
     modes.foreach(mode => assertEquals(store.search(query(mode)).hits.map(_.id),expected,mode))
   }
+  test("Blackbox: of jobs that are due for different reasons, one queued, one returned whose back-off is over and those whose claims' leases have ended, the job of the first source by id is claimed first") {
+    val f=fixture(); val store=f.index
+    val t0=Instant.parse("2030-01-01T00:00:00Z")
+    // Projected in another order than that of their ids, each in a unit of its own.
+    List("c","a","d","b").foreach(id => store.put(source(id,"alpha",Set("reader"))))
+    val a=store.unit(_.claim(30,t0)).get; val b=store.unit(_.claim(30,t0)).get
+    assertEquals((a.sourceId,b.sourceId),("a","b"))
+    assertEquals(store.unit(_.fail(a,t0)),Some(t0.plusSeconds(2)))
+    // While a's back-off lasts and b's lease runs, the queued jobs are the due ones.
+    assertEquals(store.unit(_.claim(30,t0.plusSeconds(1))).map(_.sourceId),Some("c"))
+    f.endLeases()
+    // Now a is due since its retry time, b and c since their leases ended, d since it was queued: by id, whatever made each due and whenever.
+    assertEquals(List.fill(5)(store.unit(_.claim(30,t0.plusSeconds(2))).map(claim => (claim.sourceId,claim.attempt))),List(Some(("a",2)),Some(("b",2)),Some(("c",2)),Some(("d",1)),None))
+  }
   test("Blackbox: a projection outside its bounds is invalid, a version reused with other chunks is a conflict, and neither changes what is found") {
     val store=fresh(); val s=source("one","alpha",Set("reader")); val chunk=s.chunks.head
     store.put(s)
