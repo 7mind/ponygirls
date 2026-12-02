@@ -15,6 +15,8 @@ import scala.concurrent.duration.*
   * through the archive's port, so the model is held against the PostgreSQL archive's statements and against the
   * in-memory archive's use of the rule (ClaimRule) alike. No case of this suite needs a lock, a statement or a column. */
 abstract class ClaimOrderQueueContract(adapter: StoreAdapter) extends munit.FunSuite {
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   import ClaimOrderFixtures.*
   /** The step the model says `lane` takes `job` by: Preferred when the lane's first step has a candidate. */
   private def step(lane: ClaimLane,s: Snapshot,job: UUID): ClaimStep = {
@@ -26,7 +28,7 @@ abstract class ClaimOrderQueueContract(adapter: StoreAdapter) extends munit.FunS
     if(eligible(s).filter(first).minOption.exists(_.job==job)) ClaimStep.Preferred else ClaimStep.Borrowed
   }
 
-  test("T1: over a generated queue (three owners, tied ages, both classes, sized, held, leased, lease-ended, exhausted, blocked heads) every claim of every lane kind takes the minimum of its lane's order, by the preferred step first") { store(adapter) { s =>
+  on(StorePart.Content,StorePart.Jobs)("T1: over a generated queue (three owners, tied ages, both classes, sized, held, leased, lease-ended, exhausted, blocked heads) every claim of every lane kind takes the minimum of its lane's order, by the preferred step first") { store(adapter) { s =>
     val a=s.archive
     val random=new scala.util.Random(20261125L)
     for(i <- 0 until 42) {
@@ -67,14 +69,14 @@ abstract class ClaimOrderQueueContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(eligible(snapshot(s)),Nil,"no candidate is left that no lane takes")
   }}
 
-  test("T1: jobs of one age are claimed in session_id order whatever their owners") { store(adapter) { s =>
+  on(StorePart.Content,StorePart.Jobs)("T1: jobs of one age are claimed in session_id order whatever their owners") { store(adapter) { s =>
     val a=s.archive
     val jobs=(0 until 12).map(i => job(s,owners(i%3),5,false))
     val bySource=jobs.sortBy(id => source(s,id).toString)
     assertEquals((0 until 12).map(i => taken(a,if(i%2==0) freshLane else freshLane2)).toList,bySource.toList)
   }}
 
-  test("T1: each owner's distinct nonzero target and indexing epochs go with its claims; a Running attempt of an older indexing epoch is reclaimed without an attempt charge") { store(adapter) { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("T1: each owner's distinct nonzero target and indexing epochs go with its claims; a Running attempt of an older indexing epoch is reclaimed without an attempt charge") { store(adapter) { s =>
     val a=s.archive
     val epochs=Map("a" -> (3L,2L),"b" -> (7L,5L),"c" -> (11L,13L))
     epochs.foreach { case (owner,(target,indexing)) => s.targetEpoch(owner,target); s.indexing(owner,true,indexing) }
@@ -95,7 +97,7 @@ abstract class ClaimOrderQueueContract(adapter: StoreAdapter) extends munit.FunS
     assert(a.publish(claims.head,Nil))
   }}
 
-  test("T1: with every owner opted out (or disabled) no lane claims and no claim fails; the jobs stay as they were") { store(adapter) { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("T1: with every owner opted out (or disabled) no lane claims and no claim fails; the jobs stay as they were") { store(adapter) { s =>
     val a=s.archive
     val jobs=List(job(s,"a",1,false),job(s,"b",2,true),job(s,"c",3,false,Some(150)))
     // The account's own write of the choice for a and b (IndexingPreferences.setChoice on PostgreSQL); c is disabled.
@@ -106,7 +108,7 @@ abstract class ClaimOrderQueueContract(adapter: StoreAdapter) extends munit.FunS
     } finally s.enable("c")
   }}
 
-  test("T1: a head whose older revision is Running with a valid lease is passed by every lane until that run ends; then it is the oldest candidate again") { store(adapter) { s =>
+  on(StorePart.Content,StorePart.Jobs)("T1: a head whose older revision is Running with a valid lease is passed by every lane until that run ends; then it is the oldest candidate again") { store(adapter) { s =>
     val a=s.archive
     val request=Fixtures.snapshot(); val first=a.ingest("a",request)
     s.plant(first.jobId)(Planted.leased(s))
@@ -122,7 +124,7 @@ abstract class ClaimOrderQueueContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(taken(a,lane0),head)
   }}
 
-  test("T1: flag off (claimOrder source-id, the default) the worker claims in today's order, owner then source id, whatever the stored ages, and never through the waiting order") { store(adapter,Fixtures.config().copy(indexing=IndexingCapacity.defaults.copy(annotationSessions=1))) { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T1: flag off (claimOrder source-id, the default) the worker claims in today's order, owner then source id, whatever the stored ages, and never through the waiting order") { store(adapter,Fixtures.config().copy(indexing=IndexingCapacity.defaults.copy(annotationSessions=1))) { s =>
     val c=s.config; val a=s.archive
     assertEquals(ClaimOrderMode.of(c),ClaimOrderMode.SourceId)
     val jobs=(0 until 6).map(i => job(s,owners(2-i%3),100-i,i%2==0))
@@ -151,7 +153,7 @@ abstract class ClaimOrderQueueContract(adapter: StoreAdapter) extends munit.FunS
     assert(!log.lines.exists(_.startsWith("job claimed")),"today's order logs no waiting-order claim")
   }}
 
-  test("T2: four owners, four lanes: owner d's oldest fresh job behind three other owners' Running fresh jobs is taken at the next fresh-lane claim, before every younger fresh job") { store(adapter,withUsers(waiting(Fixtures.config()),"d")) { s =>
+  on(StorePart.Content,StorePart.Jobs)("T2: four owners, four lanes: owner d's oldest fresh job behind three other owners' Running fresh jobs is taken at the next fresh-lane claim, before every younger fresh job") { store(adapter,withUsers(waiting(Fixtures.config()),"d")) { s =>
     val a=s.archive
     val running=List(job(s,"a",1,false),job(s,"b",2,false),job(s,"c",3,false))
     assertEquals(List(lane0,bulkLane,freshLane).map(taken(a,_)),running)
@@ -167,3 +169,4 @@ abstract class ClaimOrderQueueContract(adapter: StoreAdapter) extends munit.FunS
 final class ClaimOrderDummyTest extends ClaimOrderQueueContract(MemoryAdapter)
 /** The PostgreSQL leg; without the owned database of scripts/test-postgres.sh every case fails, as before the contract. */
 final class ClaimOrderTest extends ClaimOrderQueueContract(PostgresAdapter) with ClaimOrderRequiresPostgres
+final class ClaimOrderClickHouseTest extends ClaimOrderQueueContract(chronicle.storage.clickhouse.ClickHouseAdapter)

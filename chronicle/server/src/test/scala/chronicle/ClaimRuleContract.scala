@@ -12,6 +12,8 @@ import scala.concurrent.duration.*
   * the store's time; no case depends on what a clock reads meanwhile. A candidate that is not free has no place here
   * (ClaimRuleTest for the rule, the PostgreSQL concurrency suites for the archive). */
 abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   override val munitTimeout=5.minutes
   private val lease=300
   private val lanes=Vector(ClaimLane.of(0,1),ClaimLane.of(1,1),ClaimLane.of(2,1),ClaimLane.of(3,1))
@@ -99,7 +101,7 @@ abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
   }
   private def scope(random: scala.util.Random): ClaimScope = if(random.nextInt(4)==0) ClaimScope.Owner(owners(random.nextInt(3))) else ClaimScope.AllOwners
 
-  test("the waiting order: over a generated queue every lane's claim, of all owners or of one, ends and takes what the rule says of the queue as the store shows it, and changes nothing else; so again once every lease and hold has ended, and with an owner's indexing off") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("the waiting order: over a generated queue every lane's claim, of all owners or of one, ends and takes what the rule says of the queue as the store shows it, and changes nothing else; so again once every lease and hold has ended, and with an owner's indexing off") { withStore { s =>
     val random=new scala.util.Random(20261130L)
     val jobs=generated(s,random,54)
     def next(): Asked = Asked(None,Some(lanes(random.nextInt(lanes.size))),scope(random))
@@ -111,7 +113,7 @@ abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
     val third=drained(s,"with c's indexing on again",next)
     assert(first>=10 && second>=5 && third>=1,s"the generated queue exercised the rule: $first, $second and $third claims of ${jobs.size} jobs")
   }}
-  test("today's order: over a generated queue every claim, with the large-job permit or without it, of all owners or of one, ends and takes what the rule says of the queue as the store shows it, and changes nothing else; so again once every lease and hold has ended, and with an owner disabled") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("today's order: over a generated queue every claim, with the large-job permit or without it, of all owners or of one, ends and takes what the rule says of the queue as the store shows it, and changes nothing else; so again once every lease and hold has ended, and with an owner disabled") { withStore { s =>
     val random=new scala.util.Random(20261201L)
     val jobs=generated(s,random,54)
     def next(): Asked = Asked(Some(if(random.nextInt(3)==0) LargeJobs.Admitted else LargeJobs.Skipped),None,scope(random))
@@ -131,7 +133,7 @@ abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
   }
   private val (lane0,bulkLane,freshLane)=(lanes(0),lanes(1),lanes(2))
 
-  test("the order between two owners: today's order asks the owner of the lower id first and each owner's sources in the order of their ids, whatever the ages; the waiting order takes the job that waits longest, whatever its owner") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs)("the order between two owners: today's order asks the owner of the lower id first and each owner's sources in the order of their ids, whatever the ages; the waiting order takes the job that waits longest, whatever its owner") { withStore { s =>
     import ClaimOrderFixtures.{job,source}
     // b's jobs wait longer than a's.
     val ofA=(0 until 4).map(i => job(s,"a",50+i,false)).toList; val ofB=(0 until 4).map(i => job(s,"b",10+i,false)).toList
@@ -142,7 +144,7 @@ abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
     val youngest=job(s,"a",60,false); val oldest=job(s,"c",1,false)
     assertEquals(List.fill(5)(freshLane).map(inLane(s,_).map(_.jobId)),List(Some(oldest),Some(older(0)),Some(older(1)),Some(youngest),None))
   }}
-  test("a held job and a leased one are claimed in neither order while the hold lasts and the lease is valid; the held one is taken once the store's clock has reached the hold's end, the leased one once it has passed the lease's end") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs)("a held job and a leased one are claimed in neither order while the hold lasts and the lease is valid; the held one is taken once the store's clock has reached the hold's end, the leased one once it has passed the lease's end") { withStore { s =>
     import ClaimOrderFixtures.{job,Planted}
     val held=job(s,"a",1,false); val leased=job(s,"b",2,false)
     s.plant(held)(Planted.held(s)); s.plant(leased)(row => Planted.leased(s)(row).copy(until=Some(s.now.plusSeconds(7200))))
@@ -159,7 +161,7 @@ abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals((reclaimed.jobId,reclaimed.facts.map(facts => (facts.preState,facts.reclaimed,facts.step)),s.queueRow(leased).attempts,s.queueRow(leased).fence),(leased,Some(("Running",true,ClaimStep.Preferred)),2,2L))
     none()
   }}
-  test("the large-job permit: today's claim without it passes by a sized job and a job with more than LargeJobs.windows windows recorded, and takes them with it; in the waiting order a class lane takes no sized job, reclaims a large one whose lease ended, and lane 0 takes the sized ones first") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs)("the large-job permit: today's claim without it passes by a sized job and a job with more than LargeJobs.windows windows recorded, and takes them with it; in the waiting order a class lane takes no sized job, reclaims a large one whose lease ended, and lane 0 takes the sized ones first") { withStore { s =>
     import ClaimOrderFixtures.{job,Planted}
     val sized=job(s,"a",1,false,Some(150)); val large=job(s,"a",2,false); val small=job(s,"b",3,false); val sizedSmall=job(s,"c",4,false,Some(40)); val later=job(s,"c",0,false)
     s.plant(large)(row => Planted.leaseEnded(s)(row).copy(total=Some(LargeJobs.windows+1)))
@@ -174,7 +176,7 @@ abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(inLane(s,lane0).map(claim => (claim.jobId,claim.facts.map(_.step))),Some((sizedSmall,Some(ClaimStep.Preferred))),"sized whatever the count")
     assertEquals(inLane(s,lane0),None)
   }}
-  test("a claim's supersession is a unit of its own: it stays when the store refuses the claim's take, which ends no job lease-exhausted and takes none") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs)("a claim's supersession is a unit of its own: it stays when the store refuses the claim's take, which ends no job lease-exhausted and takes none") { withStore { s =>
     val a=s.archive; val request=Fixtures.snapshot()
     val older=a.ingest("a",request).jobId
     s.plant(older)(row => row.copy(state=JobState.Running,attempts=1,fence=row.fence+1,until=Some(s.now.plusSeconds(3600))))
@@ -192,3 +194,4 @@ abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
 }
 final class ClaimRuleDummyTest extends ClaimRuleContract(MemoryAdapter)
 final class ClaimRulePostgresTest extends ClaimRuleContract(PostgresAdapter)
+final class ClaimRuleClickHouseTest extends ClaimRuleContract(chronicle.storage.clickhouse.ClickHouseAdapter)

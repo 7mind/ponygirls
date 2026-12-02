@@ -20,6 +20,8 @@ import scala.util.Using
   * cases are those of `claimOrder` (the legs of the waiting order: the same cases, the claims of lane 0). What only
   * PostgreSQL can arrange or assert of T3 is in its leg (ClaimOrderColumnsTest). */
 abstract class ClaimOrderColumnsContract(adapter: StoreAdapter) extends munit.FunSuite {
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   import ClaimOrderFixtures.Planted
   import UploadFixtures.{Content,header,pi}
   protected def claimOrder: ClaimOrderSetting = ClaimOrderSetting.SourceId
@@ -87,7 +89,7 @@ abstract class ClaimOrderColumnsContract(adapter: StoreAdapter) extends munit.Fu
   protected def retriable(s: ContractStore): List[(String,QueueRow => QueueRow)] =
     List("Queued" -> queued,"held" -> Planted.held(s),"deferred" -> deferred,"leased Running" -> Planted.leased(s),"lease-ended Running" -> Planted.leaseEnded(s),"Failed" -> exhausted,"Complete" -> Planted.complete)
 
-  test("T3 r1: a source's first job, by direct ingest, and an opted-out owner's, waits from its transaction's now() as fresh work") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("T3 r1: a source's first job, by direct ingest, and an opted-out owner's, waits from its transaction's now() as fresh work") { store { s =>
     val before=s.now
     val request=Fixtures.snapshot(); val ingested=s.archive.ingest("a",request)
     s.chooseIndexing("b",false)
@@ -104,7 +106,7 @@ abstract class ClaimOrderColumnsContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals((state(s,ingested.jobId)._1,order(s,ingested.jobId)),(JobState.Complete,finished))
   }}
 
-  test("T3 r2/QA-i: append and full replacement over a Queued, held, deferred or lease-ended Running predecessor inherit its waiting_since and bulk") { store { s =>
+  on(StorePart.Content,StorePart.Jobs)("T3 r2/QA-i: append and full replacement over a Queued, held, deferred or lease-ended Running predecessor inherit its waiting_since and bulk") { store { s =>
     // Through the archive's ingest, which switches by the one rule: an append extends the head's content, a replacement does not.
     for((name,predecessor) <- supersedable(s); append <- List(true,false)) {
       val source=new Source(s.archive,"a"); val one=source.ingest()
@@ -116,7 +118,7 @@ abstract class ClaimOrderColumnsContract(adapter: StoreAdapter) extends munit.Fu
     }
   }}
 
-  test("T3 QA-ii vs D3a: a validly leased predecessor whose indexing epoch moved is inherited; one of the current epoch is not") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("T3 QA-ii vs D3a: a validly leased predecessor whose indexing epoch moved is inherited; one of the current epoch is not") { store { s =>
     def leasedSource(owner: String): (Source,UUID,Order) = {
       val source=new Source(s.archive,owner); val first=source.ingest()
       val claim=claimOwner(s,owner).get
@@ -134,7 +136,7 @@ abstract class ClaimOrderColumnsContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(order(s,replaced.jobId),inherited)
   }}
 
-  test("T3 QA-iii: with a lease-ended older Running job and a queued head, the switch inherits the queued head's values") { store { s =>
+  on(StorePart.Content,StorePart.Jobs)("T3 QA-iii: with a lease-ended older Running job and a queued head, the switch inherits the queued head's values") { store { s =>
     val source=new Source(s.archive,"a"); val first=source.ingest()
     assertEquals(claimOwner(s,"a").map(_.jobId),Some(first.jobId))
     val second=source.ingest()
@@ -146,7 +148,7 @@ abstract class ClaimOrderColumnsContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(order(s,third.jobId),head)
   }}
 
-  test("T3 r4: RetryJob from every state queues the job from its transaction's now() as fresh work") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("T3 r4: RetryJob from every state queues the job from its transaction's now() as fresh work") { store { s =>
     for((name,prior) <- retriable(s)) {
       val receipt=new Source(s.archive,"a").ingest()
       s.plant(receipt.jobId)(prior); plant(s,receipt.jobId,bulk=true)
@@ -156,7 +158,7 @@ abstract class ClaimOrderColumnsContract(adapter: StoreAdapter) extends munit.Fu
     }
   }}
 
-  test("T3 r5: one bulk retry-failed apply queues all its jobs at its transaction's now() as bulk work; others keep theirs") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("T3 r5: one bulk retry-failed apply queues all its jobs at its transaction's now() as bulk work; others keep theirs") { store { s =>
     val failed=List.fill(3)(new Source(s.archive,"a").ingest().jobId)
     failed.zipWithIndex.foreach { (id,n) => s.plant(id)(exhausted); plant(s,id,bulk=n==0) }
     val other=new Source(s.archive,"a").ingest().jobId; val kept=plant(s,other,bulk=false)
@@ -165,7 +167,7 @@ abstract class ClaimOrderColumnsContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(order(s,other),kept)
   }}
 
-  test("T3 r5: one owner rebuild queues its jobs at its transaction's now() as bulk work") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("T3 r5: one owner rebuild queues its jobs at its transaction's now() as bulk work") { store { s =>
     // Both heads have a job of the rebuild's profile, one of them ended: the rebuild queues these jobs again.
     val x=new Source(s.archive,"a").ingest().jobId; s.plant(x)(exhausted); plant(s,x,bulk=false)
     val y=new Source(s.archive,"a").ingest().jobId; plant(s,y,bulk=true)
@@ -176,7 +178,7 @@ abstract class ClaimOrderColumnsContract(adapter: StoreAdapter) extends munit.Fu
     bulkTogether(s,heads.map(_.id),before,after)
   }}
 
-  test("T3 r6/B9: preference changes, claim, deferral, hold, failure-to-Queued, lease-ended and invalidated reclaim and parking keep the values") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("T3 r6/B9: preference changes, claim, deferral, hold, failure-to-Queued, lease-ended and invalidated reclaim and parking keep the values") { store { s =>
     val archive=s.archive
     val receipt=new Source(archive,"a").ingest(); val id=receipt.jobId
     val values=plant(s,id,bulk=true)
@@ -370,5 +372,10 @@ class ClaimOrderColumnsTest extends ClaimOrderColumnsContract(PostgresAdapter) {
 /** T3 rerun under the waiting order (claim-order DESIGN §12 NEW-4): the same cases with `indexing.claimOrder` "waiting", the
   * claims of lane 0: identical column values. */
 final class ClaimOrderColumnsWaitingTest extends ClaimOrderColumnsTest with ClaimOrderRequiresPostgres {
+  override protected def claimOrder: ClaimOrderSetting = ClaimOrderSetting.Waiting
+}
+/** The ClickHouse leg under today's order, and under the waiting order (the claims of lane 0). */
+final class ClaimOrderColumnsClickHouseTest extends ClaimOrderColumnsContract(chronicle.storage.clickhouse.ClickHouseAdapter)
+final class ClaimOrderColumnsWaitingClickHouseTest extends ClaimOrderColumnsContract(chronicle.storage.clickhouse.ClickHouseAdapter) {
   override protected def claimOrder: ClaimOrderSetting = ClaimOrderSetting.Waiting
 }
