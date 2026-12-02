@@ -2,7 +2,9 @@ package haystack.storage.postgres
 
 import cats.effect.IO
 import haystack.domain.{Fault,ItemKey,OperationDigest,QualifiedId}
+import haystack.storage.{Retirement,TransferRefusal,TransferRefused}
 import java.sql.{Connection,PreparedStatement}
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 import ponygirls.runtime.JdbcDatabase
 import java.nio.charset.StandardCharsets
@@ -15,8 +17,67 @@ final case class MigrationRefused(version: String, reason: String) extends Runti
 object Migrations {
   private val NodeReplayRetired = "0007-node-replay-retired"
   private val versions = Vector("0001-initial", "0002-search", "0003-tags", "0004-scala-current", "0005-exact-numeric-query", "0006-tag-completion", NodeReplayRetired)
-  /** The migrations of a database this binary reads without changing its layout: all of these, and no other. */
-  private[postgres] def current: Set[String] = versions.toSet
+  /** A migration is named by its number and words, and so is every row of the ledger that a build's start wrote.
+    * Every build refuses a database whose ledger holds any other row (`unknown database migration`, below, since the
+    * first Scala server): that is what retires a store. */
+  require(versions.forall(_.matches("[0-9]{4}-[a-z0-9-]+")), "invalid migration name")
+  /** The row that retires a store ([[haystack.storage.StoreRetirement]]): the one row of the ledger that is no
+    * migration. Its version names the store this one was left for and the digest of what was carried there; its
+    * `applied_at` is when. No migration of any build can be named so, so every build refuses the database, a later one
+    * with more migrations too. It holds what [[Retirement]] holds: a name of a bounded form, never a credential. */
+  private val Retired = ("migrated-to=(" + Retirement.Name + ") content=(" + Retirement.Content + ")").r
+  private def row(retirement: Retirement): String = {
+    require(retirement.valid, "invalid retirement")
+    s"migrated-to=${retirement.successor} content=${retirement.content}"
+  }
+  /** What the recorded versions say of a database: none when it is not one this binary reads without changing its
+    * layout (the migrations of this binary, all of them, and besides them nothing but the one row that retires it);
+    * otherwise for what it is retired, if it is. */
+  private[postgres] def laidOut(applied: Set[String]): Option[Option[Retirement]] =
+    if (!versions.forall(applied)) None else (applied -- versions).toList match {
+      case Nil => Some(None)
+      case List(Retired(successor, content)) => Some(Some(Retirement(successor, content)))
+      case _ => None
+    }
+  /** Why a start refuses a ledger that holds `unknown` besides this binary's migrations. A store the migration tool
+    * retired is told as that, with the row's time read from the ledger once more; every other row as a build always
+    * told it. */
+  private def refusal(c: Connection, unknown: Set[String]): Fault = unknown.toList match {
+    case List(text @ Retired(successor, _)) =>
+      val at = Sql.rows(c,"SELECT applied_at FROM schema_migrations WHERE version=?",Seq(text))(_.getTimestamp(1).toInstant).head
+      Fault("config",s"the store was migrated to $successor at ${at.truncatedTo(ChronoUnit.SECONDS)} and retired: start the server on that store, or go back with revert-store")
+    case _ => Fault("config","unknown database migration")
+  }
+  private def recorded(c: Connection): Set[String] = Sql.rows(c,"SELECT version FROM schema_migrations")(_.getString(1)).toSet
+  /** Retires the database for `retirement.successor`: the one row, in one transaction under the schema lock a start
+    * takes, so that a start has read the ledger before it or is refused by it. A database that holds the same row
+    * is left as it is; one that is retired otherwise, or is not laid out as this binary reads it, is refused, and
+    * nothing is written. */
+  def retire(database: JdbcDatabase, retirement: Retirement): IO[Unit] = database.transaction { c =>
+    val text = row(retirement)
+    Sql.lock(c,"haystack/migrate/",Vector("schema"))
+    laidOut(recorded(c)) match {
+      case Some(None) => Sql.update(c,"INSERT INTO schema_migrations(version) VALUES(?)",text)
+      case Some(Some(held)) if held == retirement => ()
+      case Some(Some(_)) => throw TransferRefused(TransferRefusal.SourceRetired)
+      case None => throw TransferRefused(TransferRefusal.SourceNotCurrent)
+    }
+    ()
+  }
+  /** Takes a retired database back: removes exactly the row of `retirement`, under the schema lock. A database that
+    * is not retired is left as it is; one that is retired otherwise, or holds another row no migration wrote, is
+    * refused, and nothing is removed. */
+  def restore(database: JdbcDatabase, retirement: Retirement): IO[Unit] = database.transaction { c =>
+    val text = row(retirement)
+    Sql.lock(c,"haystack/migrate/",Vector("schema"))
+    laidOut(recorded(c)) match {
+      case Some(Some(held)) if held == retirement => Sql.update(c,"DELETE FROM schema_migrations WHERE version=?",text)
+      case Some(None) => ()
+      case Some(Some(_)) => throw TransferRefused(TransferRefusal.SourceRetired)
+      case None => throw TransferRefused(TransferRefusal.SourceNotCurrent)
+    }
+    ()
+  }
   /** The constraint of 0007 would refuse such a row too, but only as a generic database failure with no count. */
   private def refuseNodeReplayRows(c: Connection): Unit = {
     val others = Sql.rows(c,"SELECT count(*) FROM write_requests WHERE digest_format IS DISTINCT FROM ?",Seq(OperationDigest.Format))(_.getLong(1)).head
@@ -28,7 +89,7 @@ object Migrations {
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
     val exists = Sql.rows(c,"SELECT to_regclass('schema_migrations') IS NOT NULL")(_.getBoolean(1)).head
     val applied = if (exists) Sql.rows(c,"SELECT version FROM schema_migrations")(_.getString(1)).toSet else Set.empty[String]
-    if (!applied.subsetOf(versions.toSet)) throw Fault("config","unknown database migration")
+    if (!applied.subsetOf(versions.toSet)) throw refusal(c,applied -- versions)
     versions.filterNot(applied).foreach { version =>
       val resource = Option(getClass.getResourceAsStream("/" + version + ".sql")).getOrElse(throw Fault("config","missing migration resource"))
       val sql = try new String(resource.readAllBytes(),StandardCharsets.UTF_8) finally resource.close()

@@ -92,6 +92,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
     * Haystack's, of the accounts or of the index has a row. */
   def importState: IO[ImportState] = engine.createTables(retrieval.tables) *> engine.read { view =>
     ImportMarker.read(view) match {
+      case Some(marker) if ClickHouseStorage.retired(view) => ImportState.Retired(marker.source)
       case Some(marker) => if (marker.complete) ImportState.Complete(marker.source) else ImportState.Unfinished(marker.source, marker.progress)
       case None => if (ClickHouseStorage.holdsNothing(view)) ImportState.Empty else ImportState.Occupied
     }
@@ -109,7 +110,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
   /** One unit of an import: the import's row is read at the unit's head, the piece is the next one or the unit is
     * refused, and the rows of the piece and the import's row with the new progress are one block. */
   private def piece(sequence: Long, resume: String)(take: (WriteView, ImportMarker) => ImportMarker): IO[Unit] = engine.write { view =>
-    val marker = ImportMarker.unfinished(view)
+    val marker = ClickHouseStorage.importing(view)
     if (sequence != marker.progress.sequence + 1) throw TransferRefused(TransferRefusal.OutOfOrder)
     view.put(take(view, marker).copy(progress = ImportProgress(sequence, resume)).row)
   }
@@ -128,11 +129,19 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
   }
   /** The last unit of an import: the layout's row gets its number and the import's row says that it ended, together. */
   def completeImport(sequence: Long): IO[Unit] = engine.write { view =>
-    val marker = ImportMarker.unfinished(view)
+    val marker = ClickHouseStorage.importing(view)
     if (sequence != marker.progress.sequence) throw TransferRefused(TransferRefusal.OutOfOrder)
     if (marker.open.nonEmpty) throw TransferRefused(TransferRefusal.BrokenChain)
     view.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, HaystackKinds.LayoutVersion.toString, Columns.empty))
     view.put(marker.copy(complete = true).row)
+  }
+  /** The engine's tables, where they do not exist yet (a store that holds nothing is asked too), then one unit: the
+    * import's row names `source`, or the unit is refused; then the layout's row as a store that was
+    * left has it ([[HaystackKinds.RetiredLayout]]), unless it holds that already. The import's row stays as it is:
+    * it names the store this one was left for. */
+  def retireImport(source: ImportSource): IO[Unit] = engine.createTables(retrieval.tables) *> engine.write { view =>
+    if (!ImportMarker.read(view).exists(_.source == source)) throw TransferRefused(TransferRefusal.NotOfSource)
+    if (!ClickHouseStorage.retired(view)) view.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, HaystackKinds.RetiredLayout, Columns.empty))
   }
 }
 object ClickHouseStorage {
@@ -154,7 +163,18 @@ object ClickHouseStorage {
     case Some(row) if row.body == value => ()
     // A store in the middle of an import: its layout's row says so, to this binary in words.
     case Some(row) if key == HaystackKinds.LayoutKey && row.body == HaystackKinds.ImportingLayout => throw Fault("config", StoreImport.UnfinishedText)
+    case Some(row) if key == HaystackKinds.LayoutKey && row.body == HaystackKinds.RetiredLayout => throw left(view)
     case Some(_) => throw Fault("config", refusal)
+  }
+  /** Whether the unit's state is of a store that was left for the store it was filled from. */
+  private[clickhouse] def retired(view: ReadView): Boolean = view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).exists(_.body == HaystackKinds.RetiredLayout)
+  /** What a server is told of such a store: the configuration fault that names the store it was left for, by the
+    * origin its import's row holds (a store is left by `retireImport` only, which requires that row). */
+  private[clickhouse] def left(view: ReadView): Fault = Fault("config", ImportMarker.read(view).fold("unknown database migration")(marker => StoreImport.retiredText(marker.source.origin)))
+  /** The import the unit's state is in the middle of; a store that was left is in the middle of none. */
+  private def importing(view: ReadView): ImportMarker = {
+    if (retired(view)) throw TransferRefused(TransferRefusal.NotImporting)
+    ImportMarker.unfinished(view)
   }
   /** Whether the unit's state has no row of a kind of Haystack's, of the accounts or of the index: one bounded read for
     * each kind. */

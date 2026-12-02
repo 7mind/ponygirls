@@ -224,6 +224,8 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     def page(after: String, rows: Int): IO[Option[(String, Int)]] = engine.write { view =>
       // A store in the middle of an import is not a server's to project: its first unit says so.
       if (after.isEmpty && view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).exists(_.body == HaystackKinds.ImportingLayout)) throw Fault("config", StoreImport.UnfinishedText)
+      // Nor is a store that was left for the store it was filled from.
+      if (after.isEmpty && ClickHouseStorage.retired(view)) throw ClickHouseStorage.left(view)
       val read = ItemRow.page(view, after, rows, pageBytes)
       val index = shared.index.on(view)
       val projected = read.items.map(shared.policy.project)
