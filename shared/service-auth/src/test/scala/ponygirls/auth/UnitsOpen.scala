@@ -55,11 +55,23 @@ object UnitsOpen {
     case counted: Counted => counted
     case plain => new Counted(plain)
   }
+  /** Whether the calling thread is inside a hash or a check of a hasher passed through [[hasher]]: that call was
+    * reported, and a PBKDF2 computation it makes itself is the same derivation. */
+  private val reported = new ThreadLocal[Boolean] { override def initialValue(): Boolean = false }
   /** `underlying`, each of whose hashes and checks is reported as a derivation before it is made: for a hasher that is
-    * not PBKDF2. PBKDF2 is observed where it is computed, so `PasswordHasher.Pbkdf2` is returned as it is. */
+    * not PBKDF2, or not always (a suite's hasher that keeps PBKDF2 for one stored hash): a call is one derivation,
+    * whatever it computes. PBKDF2 is observed where it is computed, so `PasswordHasher.Pbkdf2` is returned as it is.
+    * A fixture whose runtime has such a hasher passes it through here; without that, the guard sees none of the
+    * derivations the hasher makes. */
   def hasher(underlying: PasswordHasher): PasswordHasher = if (underlying eq PasswordHasher.Pbkdf2) underlying else new PasswordHasher {
-    def hash(chars: Array[Char]): String = { derived(); underlying.hash(chars) }
-    def verify(chars: Array[Char], encoded: String): Boolean = { derived(); underlying.verify(chars, encoded) }
+    private def once[A](derive: => A): A = {
+      derived()
+      val nested = reported.get
+      reported.set(true)
+      try derive finally reported.set(nested)
+    }
+    def hash(chars: Array[Char]): String = once(underlying.hash(chars))
+    def verify(chars: Array[Char], encoded: String): Boolean = once(underlying.verify(chars, encoded))
   }
 
   private val Module = Password.getClass.getName
@@ -74,7 +86,7 @@ object UnitsOpen {
     observers.add(seen)
     try {
       if (probing.get) body
-      else Pbkdf2Probe.watching(() => if (ofTheAccounts) derived()) {
+      else Pbkdf2Probe.watching(() => if (!reported.get && ofTheAccounts) derived()) {
         probing.set(true)
         try body finally probing.set(false)
       }
