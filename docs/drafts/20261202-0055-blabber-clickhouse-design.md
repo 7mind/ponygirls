@@ -78,6 +78,15 @@ pass (Q-B2); whether a store may retain an identity longer than its chat data (Q
 worker's claim is reworked before the native lanes (Q-B4); a read-only count of the production store (Q-B5); the
 period of the accounts' reload on this store (Q-B6); the suites' bounds on a ClickHouse leg (Q-B7).
 
+**Changed after the first review** (commit `783e908f` was reviewed). The acknowledgement that a step writes is the
+reach decided in the answer's state, with its held case, its mutation and the store each runs on (2.5, 2.6 (a),
+2.8). The suites' bounds on a ClickHouse leg are counted and put to the owner, and the wire lane is reconciled
+with the worker's claim (6.5, 6.6, 8, Q-B4, Q-B7; the slice R2 is new). The migration verifies every derived kind
+(7). And from the advisories: admissions for writers and what `background` is (3.3); a tab's reports and the live
+sockets' reads (4.3; 2.8, item 7); reads that are not a fixed number of statements, and the bucket's size as a
+value of the layout (2.1, 2.3, 2.4); one lock for the in-memory composition (1.2); what Q-B3 costs an
+installation (9); why going back is not a switch (7).
+
 ## 1. The inventory
 
 ### 1.1 What the tables hold, and which port carries each
@@ -1141,7 +1150,9 @@ fails ends the run `verification-failed` and leaves the marker.
    compares key by key and column by column in both directions: a row that is missing, a row without its primary
    row, a row under another time or with another count. With it the invariants of the carried rows: no message
    above its room's head, no participant's id at or above the counter, each participant's acknowledged sequence
-   at most its room's head. A count and a digest for each derived kind are printed.
+   at most its room's head. (A room's head and the counter are carried values and not derived ones: the first
+   pass compares them with the source and the third reads the head through `room`; this pass holds them against
+   the rows around them.) A count and a digest for each derived kind are printed.
 3. *Answers* through `ChatReads` on both stores: for every room the room, its participants, its history read to
    the end as a reader of everything, in pages (Haystack's verification read two ranges an item and was the
    longest step of its run `[HM]`; a page of messages is one range); `postByRequest` for every stored request id;
