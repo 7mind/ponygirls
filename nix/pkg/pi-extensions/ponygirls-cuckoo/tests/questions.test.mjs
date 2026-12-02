@@ -211,6 +211,13 @@ test('a question is on by the narrowest layer that says so, else by its default;
   assert.deepEqual(f.session(f.ctx).read().enabled, { limit: false });
   assert.deepEqual(f.standing.switch(f.ctx, 'session', session.id, false), { ...session, enabled: false, origin: 'session' });
   assert.deepEqual(f.standing.switch(f.ctx, 'session', session.id, null), { ...session, enabled: true, origin: 'session' });
+  // In its own layer a question is on unless switched off there: switching it on again leaves no switch behind.
+  f.standing.switch(f.ctx, 'session', session.id, false);
+  assert.deepEqual(f.standing.switch(f.ctx, 'session', session.id, true), { ...session, enabled: true, origin: 'session' });
+  assert.deepEqual(f.session(f.ctx).read().enabled, { limit: false });
+  f.standing.switch(f.ctx, 'session', global.id, true);
+  assert.deepEqual(f.session(f.ctx).read().enabled, { limit: false, [global.id]: true }, 'a narrower layer keeps its on');
+  f.standing.switch(f.ctx, 'session', global.id, null);
   const text = questionsText(f.standing.read(f.ctx));
   assert.match(text, /^Cuckoo standing questions: 2 of 5 asked at every checkpoint\n  limit \(built-in, off · session\): What limits delivery\?\n  review-loop \(built-in, off · project\): /);
   assert.match(text, /\nGlobal: .*\nProject: .*\nSession: the records of this session$/);

@@ -1,9 +1,11 @@
 import { completeCuckooArguments } from './src/complete.ts';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { isAbsolute, join, relative } from 'node:path';
 import { Type } from 'typebox';
 import { getAgentDir, type BoundaryResult, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft, type TurnEndEvent } from '@earendil-works/pi-coding-agent';
 import { parseToggleCommand } from '@ponygirls/pi-settings';
+import { homeRelative } from '@ponygirls/pi-ui';
 import { CuckooPreferences, FilePreferenceStore, type PreferenceScope, type PreferenceStore } from './src/preferences.ts';
 import { FEATURES, featureId } from './src/features.ts';
 import { CuckooFeatures } from './src/feature-runtime.ts';
@@ -22,6 +24,8 @@ import { RECALL_TOOL, RECALL_NOTICE, CURRENT_NOTICE, MODEL_GUIDANCE, DEFAULT_LIS
 import { INQUIRY_TYPE, RESUME, RESUME_TYPE, STATE_TYPE, closedInquiryText, inquiryDue, inquiryText, observe, stateOnBranch, type State } from './src/state.ts';
 import { CuckooView, REPORTS_SHORTCUT, type CommentHost } from './src/view.ts';
 import { CuckooSettingsView, bindSettingsCallbacks } from './src/settings-view.ts';
+import { QuestionsController, type QuestionsHost } from './src/questions-controller.ts';
+import { CuckooQuestionsView } from './src/questions-view.ts';
 import { reportContent, terminalText, type CuckooContent } from './src/presentation.ts';
 
 const QUESTIONS_USAGE = 'Usage: /cuckoo [default|project] questions [list | add TEXT | remove ID]';
@@ -101,6 +105,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
   const now = (): number => Date.now();
   let view = new CuckooView(inquire, commentHost, now);
   let settingsView = new CuckooSettingsView();
+  let questionsView = new CuckooQuestionsView();
   let manualRequested = false;
   let fault: string | null = null;
   const stateDraft = (state: State): SessionBoundaryDraft => ({ type: 'custom', customType: STATE_TYPE, data: state });
@@ -186,10 +191,27 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
       } catch (error) { cancel(ctx, 'Manual inquiry could not start; no automatic retry'); throw error; }
     } catch (error) { ctx.ui.notify(terminalText(`Cuckoo: ${String(error)}`), 'error'); }
   }
+  /** The standing questions of this session as the pane edits them. */
+  function questionsHost(ctx: ExtensionContext): QuestionsHost {
+    const home = homedir();
+    return {
+      read: () => standing.read(ctx),
+      newId: reserved => standing.newId(ctx, reserved),
+      apply: (scope, changes) => { standing.apply(ctx, scope, changes); },
+      applied: () => refresh(ctx),
+      showPath: path => {
+        const inProject = relative(ctx.cwd, path);
+        return inProject.startsWith('..') || isAbsolute(inProject) ? homeRelative(path, home) : inProject;
+      },
+      inputQuestion: (scope, signal) => ctx.ui.input(`New ${scope} Cuckoo standing question`, 'Asked at every checkpoint', { signal }),
+      editQuestion: (scope, current) => ctx.ui.editor(`Edit ${scope} Cuckoo standing question`, current),
+    };
+  }
   async function questionsCommand(ctx: ExtensionContext, scope: QuestionScope | null, rest: string): Promise<void> {
     const verb = rest === '' ? 'list' : rest.split(/\s+/)[0];
     const argument = rest.slice(verb.length).trim();
     const interactive = ctx.mode === 'tui' && ctx.hasUI;
+    if (rest === '' && scope === null && interactive) { await questionsView.show(ctx, () => new QuestionsController(questionsHost(ctx))); return; }
     if (verb === 'list' && argument === '') { ctx.ui.notify(terminalText(questionsText(standing.read(ctx))), 'info'); return; }
     if (verb === 'add') {
       const target = scope === null ? 'global' : scope;
@@ -328,6 +350,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
   pi.on('session_start', (_event, ctx) => {
     features.start(ctx);
     settingsView.dispose(); settingsView = new CuckooSettingsView();
+    questionsView.dispose(); questionsView = new CuckooQuestionsView();
     manualRequested = false;
     view = new CuckooView(inquire, commentHost, now);
     try { cancel(ctx, 'Checkpoint interrupted by reload or session replacement; no automatic retry'); } catch (error) { warn(ctx, error); }
@@ -335,6 +358,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
   });
   pi.on('session_tree', (_event, ctx) => {
     settingsView.dispose(); settingsView = new CuckooSettingsView();
+    questionsView.dispose(); questionsView = new CuckooQuestionsView();
     try { features.navigate(ctx); cancel(ctx, 'Checkpoint interrupted by branch navigation; no automatic retry'); } catch (error) { warn(ctx, error); }
     refresh(ctx);
   });
@@ -449,7 +473,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
   });
   pi.on('turn_start', (_event, ctx) => refresh(ctx));
   // Closing the report panel saves its comments; that must not depend on the other disposals succeeding.
-  pi.on('session_shutdown', (_event, ctx) => { try { view.dispose(ctx); } finally { settingsView.dispose(); features.shutdown(); } });
+  pi.on('session_shutdown', (_event, ctx) => { try { view.dispose(ctx); } finally { settingsView.dispose(); questionsView.dispose(); features.shutdown(); } });
 }
 export default function (pi: ExtensionAPI): void {
   const display = { showJson: false };
