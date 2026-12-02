@@ -31,10 +31,10 @@ final class PostgresSearchSuite extends ChatSuite {
   private val temp = new TempPaths
   override def afterEach(context: AfterEach): Unit = try temp.release() finally super.afterEach(context)
   /** The index with the scripted endpoint's profile and the production ranking window. */
-  private val embeddedIndex: PostgresRetrieval = SearchIndex.create(Projection, Some(ScriptedEmbedding.space), IndexingPolicy.defaults)
+  private val embeddedIndex: PostgresRetrieval = PostgresBlabberStorage.index(Projection, Some(ScriptedEmbedding.space), IndexingPolicy.defaults)
   /** The configuration's answer off: no account's messages are found or embedded while none has chosen otherwise. */
   private val Off = IndexingPolicy(defaultEnabled = false, allowOptIn = false, allowOptOut = false)
-  private val embeddedOff: PostgresRetrieval = SearchIndex.create(Projection, Some(ScriptedEmbedding.space), Off)
+  private val embeddedOff: PostgresRetrieval = PostgresBlabberStorage.index(Projection, Some(ScriptedEmbedding.space), Off)
   private val BatchSize = 4
   private val LeaseSeconds = 120
   private val PollInterval = 500.millis
@@ -61,14 +61,14 @@ final class PostgresSearchSuite extends ChatSuite {
     World.create(store, background, limits, PostLimiter.Capacity, othersDirectAllowed,
       SearchSetup(Some(queries), candidatesPerLeg, Projection), at).flatMap { world =>
       val events = new ConcurrentLinkedQueue[IndexingEvent]
-      val worker = SearchIndex.worker(index, database, documents, BatchSize, LeaseSeconds, PollInterval, world.time.now, event => IO(events.add(event)).void)
+      val worker = SearchIndex.worker(PostgresAdapter.units(index, database), documents, BatchSize, LeaseSeconds, PollInterval, world.time.now, event => IO(events.add(event)).void)
       body(new Embedded(world, database, embedding, worker, events))
     }
   }
   private def withEmbedded[A](database: JdbcDatabase, store: ChatStore, othersDirectAllowed: Boolean)(body: Embedded => IO[A]): IO[A] =
     withEmbedded(database, store, store, embeddedIndex, othersDirectAllowed, None, CandidatePolicy.candidatesPerLeg)(body)
   private def embeddedDatabase[A](body: JdbcDatabase => IO[A]): IO[A] =
-    PostgresAdapter.database(PostgresAdapter.config).evalTap(SearchIndex.initialize(_, embeddedIndex)).use(body)
+    PostgresAdapter.database(PostgresAdapter.config).evalTap(PostgresAdapter.registered(embeddedIndex)).use(body)
   /** A world on a database of its own over `index`, whose worker works on `index`. */
   private def fresh[A](index: PostgresRetrieval, othersDirectAllowed: Boolean)(body: Embedded => IO[A]): IO[A] =
     embeddedDatabase { database =>
@@ -246,7 +246,7 @@ final class PostgresSearchSuite extends ChatSuite {
     run(PostgresAdapter.database(PostgresAdapter.config).use { database =>
       World.create(PostgresAdapter.chatStore(database), limits).flatMap { world =>
         val embedding = new ScriptedEmbedding
-        val worker = SearchIndex.worker(PostgresAdapter.index, database, embedding.client, BatchSize, LeaseSeconds, PollInterval, world.time.now, _ => IO.unit)
+        val worker = SearchIndex.worker(PostgresAdapter.units(PostgresAdapter.index, database), embedding.client, BatchSize, LeaseSeconds, PollInterval, world.time.now, _ => IO.unit)
         for {
           _ <- world.attach(Alice, "pi:a1", "api")
           _ <- world.post(Alice, "pi:a1", "harbour plain")
@@ -346,7 +346,7 @@ final class PostgresSearchSuite extends ChatSuite {
   }
   test("the projection at start applies the current policy and profile to every retained message: what a first run under the answer off kept is found and embedded under it on") {
     run(embeddedDatabase { database =>
-      val offLexical = SearchIndex.create(Projection, None, Off)
+      val offLexical = PostgresBlabberStorage.index(Projection, None, Off)
       for {
         // A first run whose answer is off and which has no endpoint: the messages are projected, nobody finds them.
         at <- start
@@ -491,7 +491,7 @@ final class PostgresSearchSuite extends ChatSuite {
     val Window = 4
     val small = ponygirls.retrieval.postgres.WindowedIndex(SearchIndex.Namespace, Some(RetrievalProfile(ScriptedEmbedding.space, Projection.id)),
       ponygirls.auth.IndexingService.Blabber, IndexingPolicy.defaults, Window)
-    run(PostgresAdapter.database(PostgresAdapter.config).evalTap(SearchIndex.initialize(_, small)).use { database =>
+    run(PostgresAdapter.database(PostgresAdapter.config).evalTap(PostgresAdapter.registered(small)).use { database =>
       val store = new PostgresChatStore(database, small, NoAccounts)
       withEmbedded(database, store, store, small, othersDirectAllowed = true, None, Window) { e =>
         val observe: IO[Vector[SearchPage]] = (for {
