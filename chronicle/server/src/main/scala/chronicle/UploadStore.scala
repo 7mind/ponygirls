@@ -34,13 +34,23 @@ import java.util.UUID
   * one of its source (an attempt of another intent is live there), or one more of its owner than the bound, is refused
   * `upload-busy`. An attempt stops counting when it ends or when its lease ends, whichever comes first.
   *
-  * '''An intent is bound to its declaration.''' The first `open` of an intent binds it to the declaration, whole: an
-  * `open` that names the intent with any other declaration is refused `conflict`, for as long as the store keeps an
-  * attempt of the intent or the receipt of its commit (''What is kept''). An `open` with the intent's own declaration
-  * answers the Committed attempt, with its receipt, once the intent is committed; else the intent's live attempt,
-  * with what it has received, while it has one; else it starts a new attempt of the intent. The request ids of a
-  * source are one name space for uploads and `ingest`: an `open` under a request id that an `ingest` of the source
-  * committed, and an `ingest` under one that an upload committed, are refused `conflict`.
+  * '''A declaration.''' What a declaration may hold is what its check passes (Uploads.declared), and a store keeps
+  * every declaration that passes: none is refused, or fails the store, for what it holds. Its display strings
+  * (title, producer, project, the git fields, model, tags) are any scalar Unicode, a U+0000 too, as those of a direct
+  * ingest are. A store keeps a declaration in the form a direct ingest stores those strings (Uploads.stored, the one
+  * projection of both: a U+0000 as six characters, a backslash and `u0000`), so the committed revision reads as the
+  * ingest of the same session reads ([[SessionArchive.ingest]]). Declarations are compared in that form: two that
+  * differ only where one has a U+0000 and the other the six characters stored for it are the same declaration. (A
+  * direct ingest binds its request id to the request as it was sent, and tells those two apart.)
+  *
+  * '''An intent is bound to its declaration.''' The first `open` of an intent binds it to the declaration, whole and
+  * as it is stored (''A declaration''): an `open` that names the intent with any other declaration is refused
+  * `conflict`, for as long as the store keeps an attempt of the intent or the receipt of its commit (''What is
+  * kept''). An `open` with the intent's own declaration answers the Committed attempt, with its receipt, once the
+  * intent is committed; else the intent's live attempt, with what it has received, while it has one; else it starts
+  * a new attempt of the intent. The request ids of a source are one name space for uploads and `ingest`: an `open`
+  * under a request id that an `ingest` of the source committed, and an `ingest` under one that an upload committed,
+  * are refused `conflict`.
   *
   * '''A new attempt.''' Started only when the source is not purged (`gone`), `expectedRevision` is the source's head
   * revision (0 for a source without one: `conflict` otherwise) and the head is not the largest revision a source can
@@ -147,7 +157,7 @@ trait UploadStore {
   def limits: UploadLimits
   /** Opens `open`'s intent for `owner` (''An intent is bound to its declaration'', ''A new attempt''): the state of
     * the intent's Committed, live or new attempt. The declaration is checked on its own first (Uploads.declared:
-    * `invalid`, `too-large`). */
+    * `invalid`, `too-large`), and is kept and compared in its stored form from then on (''A declaration''). */
   def open(owner: String,open: UploadOpen): UploadState
   /** The attempt's state, read by the store's clock: an Open one whose lease has ended is recorded and answered
     * Expired (''Recorded refusals''). */

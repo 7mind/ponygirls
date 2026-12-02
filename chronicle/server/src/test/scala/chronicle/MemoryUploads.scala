@@ -101,8 +101,10 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
     a
   }
 
-  def open(config: Config,policy: UploadPolicy,owner: String,open: UploadOpen): UploadState = {
-    Uploads.declared(open,config)
+  def open(config: Config,policy: UploadPolicy,owner: String,declared: UploadOpen): UploadState = {
+    Uploads.declared(declared,config)
+    // From here on the declaration is the one that is kept and compared, as PostgreSQL keeps it (Uploads.stored).
+    val open=Uploads.stored(declared)
     val key=Uploads.sourceKey(open.source)
     val digest=Uploads.declarationDigest(open)
     archive.enabled(owner)
