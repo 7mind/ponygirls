@@ -67,6 +67,27 @@ final class ProfileSuite extends ServerSuite {
     }
   }
 
+  // Several reads in one statement (ReadView.getAll): its answer is one row of aggregates and arrays, which each of
+  // these settings would leave out, reshape or cut for a statement that did not send its own value.
+  private val Asked = Vector("item" -> "a", "item" -> "c", "item" -> "none")
+  private val Ranges = Vector(all("item"), KeyRange("item", "", None, 1, reverse = true), all("none"))
+  private def several(engine: ClickHouseEngine): IO[(Found, Found, Found)] = for {
+    _ <- engine.write(unit => List("a", "b", "c").foreach(key => unit.put(Row("item", key, key + "1", Columns("s", "", 7, 0, 0, Vector("x", "y"), Vector.empty)))))
+    own <- engine.write { unit => unit.put(row("item", "a", "a2")); unit.delete("item", "c"); unit.getAll(Asked, Ranges) }
+    seen <- engine.read(unit => unit.getAll(Asked, Ranges) -> Found(Asked.map(unit.get(_, _)), Ranges.map(unit.range)))
+  } yield (own, seen._1, seen._2)
+  private val Several: Found = {
+    val b = Row("item", "b", "b1", Columns("s", "", 7, 0, 0, Vector("x", "y"), Vector.empty))
+    Found(Vector(Some(row("item", "a", "a2")), None, None), Vector(Vector(row("item", "a", "a2"), b), Vector(b), Vector.empty))
+  }
+
+  (ProfileSuite.Otherwise.map(List(_)) ++ ProfileSuite.Delivery).foreach { settings =>
+    val named = settings.map((setting, value) => s"$setting = $value").mkString(", ")
+    store.test(s"$named in a session of the server: several reads in one statement are answered as without it, a unit's own rows among them") { db =>
+      run(Engines.over(db, Engines.Units, session(db, settings*), Pace.system).use(several).map(seen => assertEquals(seen, (Several, Several, Several))))
+    }
+  }
+
   // The two settings by which a profile changes how the server sends an answer, and which the engine does not send:
   // headers written while the statement runs (a refusal then arrives under status 200, with its exception code in a
   // header), and a body held back until the statement has ended. Under each the server names the statement's query id
