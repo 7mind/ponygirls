@@ -21,7 +21,7 @@ numbered record of those objectives and rules that the model keeps current betwe
 - `/cuckoo reports`: view current-branch reports and effective settings.
 - `/cuckoo inquire now`: request a checkpoint even while automatic mode is OFF.
   Command completion walks both words, as well as the existing settings grammar.
-- Press **`i`** in any Cuckoo panel to close it and request the same inquiry.
+- Press **`i`** in a report panel to close it and request the same inquiry.
 - `/cuckoo questions`: open the standing-questions pane; see
   [Standing questions](#standing-questions). Outside the terminal UI it prints
   the list.
@@ -145,8 +145,7 @@ Built-in questions have fixed text:
 | `own-rules` | off | Which of your own conventions (rules you set yourself, not the owner or the repository) costs the most time now? Would you change it, and have you told the owner? |
 | `review-loop` | off | For each review in progress: which pass is it, did the last round close more blocking findings than it opened, and what ends the review? |
 
-A session with no questions file therefore asks one standing question, `limit`.
-`/cuckoo default questions off limit` switches it off everywhere.
+`/cuckoo default questions off limit` switches `limit` off in the global scope.
 
 ### The pane
 
@@ -158,8 +157,8 @@ what the selected scope says (`Here`: `on`, `off` or `inherit`) and the state in
 effect with the scope it comes from (`Effective`). The detail under the list
 shows the selected question in full, its ID and layer, where the scope is saved,
 and a scope that overrides the selected one. The title shows how many questions
-are asked as saved, where the terminal is wide enough. Below 77 columns the
-`From` column is dropped and named, below 55 the `Here` column too.
+are asked as saved, where the terminal is wide enough. Where it is too narrow
+for all columns the `From` column is dropped and named, then the `Here` column.
 
 | Key | Action |
 |---|---|
@@ -196,7 +195,8 @@ are ignored and changes nothing.
   overwrite them.
 - The session layer is a `cuckoo.questions` entry in the session's records with
   the questions and the switches together. The latest entry of this session on the current branch
-  holds; an entry copied into another session does not configure it.
+  holds; an entry copied into another session does not configure it. A forked
+  session starts without the session layer of the session it was forked from.
 - The project files are neither read nor written without Pi's project trust: an
   untrusted checkout cannot add text to the inquiry or switch a question.
 - Limits: 32 questions per layer, one line of at most 2000 characters each;
@@ -209,7 +209,7 @@ are ignored and changes nothing.
   layer keeps the session's switches of questions it cannot see.
 - A malformed file or session entry, or one ID in two layers (typically after
   copying the global file into a project, or naming a question like a built-in
-  one), is a visible configuration fault that names both places: badge `!`, one
+  one), is a visible configuration fault: badge `!`, one
   error notification, and an error line at the top of the report panel and of
   `/cuckoo status`. No inquiry is issued from questions that cannot be read;
   saved reports stay readable and commentable.
