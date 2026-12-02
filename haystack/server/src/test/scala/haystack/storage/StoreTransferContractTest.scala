@@ -540,6 +540,10 @@ abstract class StoreRetirementContract(from: StorageAdapter, to: StorageAdapter)
       held <- retirement(source); _ = assertEquals(held.map(_.successor), Some(Successor))
       refused <- start(first); _ = assert(refused.left.exists(text => text.startsWith("config: ") && text.contains(Successor)), refused)
       _ <- start(second).map(assertEquals(_, Left("config: " + StoreImport.UnfinishedText)))
+      // The same target under another name is another store to the source: the run that would complete it is refused.
+      state <- target.importState
+      elsewhere <- migration(source, target, bounds, lines, successor = Elsewhere).run.attempt; _ = assertEquals(refusal(elsewhere), Some(s"SourceRetired($Successor)"))
+      _ <- target.importState.map(assertEquals(_, state))
       before = lines.asScala.count(_.startsWith("copy "))
       _ <- migration(source, target, bounds, lines).run
       _ = assertEquals(lines.asScala.count(_.startsWith("copy ")), before)
