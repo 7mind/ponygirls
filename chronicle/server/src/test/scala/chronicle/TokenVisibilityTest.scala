@@ -51,4 +51,26 @@ class TokenVisibilityTest extends munit.FunSuite {
     assertEquals(auth.tokens(owner).tokens.count(t => !t.info.revoked),100)
     assertEquals(intercept[DomainError](auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("overflow",List(Scope.Read))))).code,"invalid")
   }}
+  // Pinned before the credential store's move (slice C1): a mint is refused, `invalid`, when its owner has
+  // TokenPolicy.maximumPerOwner tokens that are not revoked, issued and configured together (Auth.mintToken: `SELECT count(*)
+  // FROM ch_tokens WHERE owner=? AND NOT revoked`). A revoked token counts for nothing, however many there are, and none is
+  // removed: no statement deletes an issued token.
+  test("a mint counts the owner's tokens that are not revoked, issued and configured, and no revoked one: beside a hundred revoked the hundredth active token is minted, the next is refused, and a revocation makes room for one") { database { (c,db,auth,owner) =>
+    (1 to 100).foreach(n => issued(db,n,true))
+    (101 to 198).foreach(n => issued(db,n,false))
+    Fixtures.initialize(c.copy(staticTokens=List(configured(UUID.randomUUID()))))
+    def mint(name: String): TokenResult = auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(name,List(Scope.Read)))).asInstanceOf[Result.Token].result
+    /** The owner's rows: not revoked, revoked. */
+    def rows: (Int,Int) = db.transaction(x => Sql.one(x,"SELECT count(*) FILTER (WHERE NOT revoked),count(*) FILTER (WHERE revoked) FROM ch_tokens WHERE owner='a'")(r => (r.getInt(1),r.getInt(2))).get)
+    assertEquals(rows,(99,100))
+    val hundredth=mint("hundredth")
+    assertEquals(auth.bearer(hundredth.secret.get).token.map(_.id),Some(hundredth.token.id))
+    assertEquals(intercept[DomainError](mint("overflow")),DomainError("invalid","token limit"))
+    assertEquals(rows,(100,100))
+    auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(hundredth.token.id)))
+    val next=mint("after a revocation")
+    assertEquals(auth.bearer(next.secret.get).token.map(_.id),Some(next.token.id))
+    assertEquals(intercept[DomainError](mint("overflow again")),DomainError("invalid","token limit"))
+    assertEquals(rows,(100,101))
+  }}
 }

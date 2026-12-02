@@ -11,9 +11,11 @@ import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
 import scala.util.Using
 
 /** Long-lived parts of the accounts: the in-memory windows (the per-client sign-in window among them) and the
-  * credential gate, which every password sign-in passes with imperative accounts on or off; the shared dispatcher over
-  * them; the clock of the imperative core; and the password derivations, which hold the service's hasher and make every
-  * derivation outside the units of work of the account storage (`PasswordDerivations`). */
+  * credential gate, which every password sign-in passes with imperative accounts on or off and whose second bound the
+  * derivations of signed-in callers pass (`CredentialGate`: one object, so a service that has the one has the other);
+  * the shared dispatcher over them; the clock of the imperative core; and the password derivations, which hold the
+  * service's hasher and make every derivation outside the units of work of the account storage
+  * (`PasswordDerivations`). */
 final class ImperativeRuntime private (val api: ImperativeAccountApi, private[auth] val limiter: AttemptLimiter, private[auth] val gate: CredentialGate,
   val clock: Clock, private[auth] val derivations: PasswordDerivations)
 object ImperativeRuntime {
@@ -288,6 +290,13 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
   * operation has one), so a reload published meanwhile decides it; every decision uses the merged directory. SQL
   * callbacks never acquire another connection or run an effect synchronously. Issued tokens carry `AccountScopes.Api`.
   *
+  * The master switch of imperative accounts is so judged in the unit that writes (owner decision Q280): a session
+  * whose account the switch suspended between the route's check and the unit is refused there, and the unit writes
+  * nothing (`issue`, `revoke`, the units of a sign-in and of the imperative dispatcher; an indexing request whose
+  * configuration is no longer the one it was admitted under is `conflict`). Two operations read the configuration
+  * before their unit: `account`, which writes nothing, and `logout`, whose reply is its unit's own (the route does
+  * not renew a session it ended), so that the reply and the rows agree either way.
+  *
   * Units of work that only read are the storage's `read`: the resolution of a credential (`resolve`, `live`,
   * `identify`, `standing`), the presented session of an account request, `account`, `suspended` and the directory a
   * reload announces. Everything else is a `transaction`: it writes, or it is a request of the imperative or indexing
@@ -558,7 +567,9 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
     case None => IO.pure(None)
     case Some(secret) => storage.read(store => store.browser(directory(store, s), secret))
   }
-  /** `actor` is the `X-Account-Actor` values of the request; `None` for a logout without the account protocol. */
+  /** `actor` is the `X-Account-Actor` values of the request; `None` for a logout without the account protocol. The
+    * configuration is the one read before the unit: a sign-out that was admitted ends its session also when the
+    * master switch suspended the account meanwhile, and is answered so. */
   def logout(captured: Captured, actor: Option[Vector[String]]): IO[Unit] = IO.defer {
     val s = current()
     committed { (store, record) =>
@@ -575,25 +586,28 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
       AccountView(user(directory(store, s), session.userId), s.configured.listed(session.userId) ++ store.tokens(session.userId))
     }
   }
-  def issue(captured: Captured, name: String, requested: Vector[String], actor: Vector[String]): IO[AccountIssued] = IO.defer {
+  /** The configuration is read in the transaction, as the session's standing is (owner decision Q280): a reload
+    * published while the request waited for it decides the issue. A session whose imperative account the master switch
+    * suspended by then is `InvalidCredentials` there, and the unit ends without a row: read before the unit, the
+    * earlier configuration let the token be committed for a request that the route, which renews the session under
+    * the current one, then refused. */
+  def issue(captured: Captured, name: String, requested: Vector[String], actor: Vector[String]): IO[AccountIssued] = storage.transaction { store =>
     val s = current()
-    storage.transaction { store =>
-      // Before the scopes: after the request body this is the only lookup of the session, and one that ended is refused as such.
-      val session = browser(store, s, captured)
-      if (requested != AccountScopes.Api) refuse(AccountRefusal.InvalidTokenScopes)
-      AccountJson.requireActor(actor, session.userId)
-      store.issue(directory(store, s), session, name)
-    }
+    // Before the scopes: after the request body this is the only lookup of the session, and one that ended is refused as such.
+    val session = browser(store, s, captured)
+    if (requested != AccountScopes.Api) refuse(AccountRefusal.InvalidTokenScopes)
+    AccountJson.requireActor(actor, session.userId)
+    store.issue(directory(store, s), session, name)
   }
-  def revoke(captured: Captured, id: String, actor: Vector[String]): IO[Unit] = IO.defer {
+  /** The configuration is read in the transaction, as for `issue` and for the same reason: a revocation that is refused
+    * revokes nothing and tells the lifecycle nothing. */
+  def revoke(captured: Captured, id: String, actor: Vector[String]): IO[Unit] = committed { (store, record) =>
     val s = current()
-    committed { (store, record) =>
-      val session = browser(store, s, captured)
-      AccountJson.requireActor(actor, session.userId)
-      if (s.configured.listed(session.userId).exists(_.id == id)) refuse(AccountRefusal.ConfiguredTokenImmutable)
-      store.revoke(directory(store, s), session, id)
-      record.ended(id)
-    }
+    val session = browser(store, s, captured)
+    AccountJson.requireActor(actor, session.userId)
+    if (s.configured.listed(session.userId).exists(_.id == id)) refuse(AccountRefusal.ConfiguredTokenImmutable)
+    store.revoke(directory(store, s), session, id)
+    record.ended(id)
   }
 }
 object DeclarativeAccountService {

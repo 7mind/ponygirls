@@ -187,6 +187,55 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
     }}
   }
 
+  // Pinned before the credential store's move (slice C1; row 9 of section 3 of its design). The deletion of a session, and of
+  // what the account operations here do that alone, advances the security epoch: by one for each deleted row, inside the
+  // deleting transaction (009_transient_security_epoch.sql: `CREATE TRIGGER ch_security_sessions AFTER DELETE ON ch_sessions
+  // FOR EACH ROW EXECUTE FUNCTION ch_advance_security_epoch()`). A sign-out is one deletion (Auth.logout: `DELETE FROM
+  // ch_sessions WHERE hash=? AND owner=?`). A configured user's sign-in inserts a row, a renewal locks and reads one, and a
+  // mint and a revocation write `ch_tokens`, which has no trigger.
+  test("a session's deletion alone advances the security epoch: the sign-out of an unrelated session by one, which invalidates captured authority; a statement by one for each row it deletes, inside its transaction; a sign-in, a renewal, a mint, a revocation and a token list by nothing") { withDatabaseFixture { (f,db) =>
+    val auth=new Auth(db,Fixtures.config())
+    def epoch(): Long = db.transaction(SecurityEpoch.current)
+    def outcome(verified: Either[Throwable,Identity]): String = verified match { case Right(identity) => s"accepted ${identity.user.id}"; case Left(refusal: DomainError) => refusal.code; case Left(other) => other.getClass.getName }
+    for {
+      start <- IO.blocking(epoch())
+      secret <- IO.blocking(Fixtures.signIn(auth,LoginRequest("c","synthetic"))._2)
+      unrelated <- IO.blocking(auth.browser(secret))
+      _ <- IO.blocking {
+        auth.refreshBrowser(secret)
+        val minted=auth.mutate(unrelated,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("synthetic",List(Scope.Read)))).asInstanceOf[Result.Token].result
+        auth.mutate(unrelated,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(minted.token.id)))
+        auth.tokens(unrelated)
+      }
+      quiet <- IO.blocking(epoch())
+      stamp <- f.authorization.capture(f.identity)
+      before <- f.authorization.verify(stamp).attempt
+      _ <- IO.blocking(auth.logout(unrelated))
+      after <- IO.blocking(epoch())
+      rejected <- f.authorization.verify(stamp).attempt
+      fresh <- f.authorization.capture(f.identity)
+      accepted <- f.authorization.verify(fresh).attempt
+      // Two more sessions of that user, deleted by one statement; then the same statement, which deletes none.
+      rows <- IO.blocking {
+        List.fill(2)(Fixtures.signIn(auth,LoginRequest("c","synthetic")))
+        db.transaction { c =>
+          val first=SecurityEpoch.current(c)
+          val deleted=Sql.exec(c,"DELETE FROM ch_sessions WHERE owner='c'")
+          val second=SecurityEpoch.current(c)
+          val none=Sql.exec(c,"DELETE FROM ch_sessions WHERE owner='c'")
+          (deleted,second-first,none,SecurityEpoch.current(c)-second)
+        }
+      }
+      _ <- IO {
+        assertEquals(quiet,start,"a sign-in, a renewal, a mint, a revocation and a token list")
+        assertEquals(outcome(before),"accepted b")
+        assertEquals(after,quiet+1,"the sign-out of an unrelated session")
+        assertEquals(List(outcome(rejected),outcome(accepted)),List("authorization-changed","accepted b"))
+        assertEquals(rows,(2,2L,0,0L),"rows deleted and the epoch's advance, for a statement that deletes two sessions and for one that deletes none")
+      }
+    } yield ()
+  }}
+
   test("GoodCommunication: natural session expiry is checked even when the security epoch is unchanged") { withDatabaseFixture { (f,db) =>
     for {
       _ <- IO.blocking(db.transaction(c => Sql.exec(c,"UPDATE ch_sessions SET expires=now()+interval '500 milliseconds' WHERE hash=?",f.identity.credentialHash)))
