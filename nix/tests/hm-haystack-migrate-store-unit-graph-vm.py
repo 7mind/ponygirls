@@ -62,8 +62,8 @@ active(SETUP, MIGRATE, HAYSTACK, *STORES)
 
 # Nothing has started the migration's unit, and nothing would: no unit or target names it, and it has no Install section.
 assert runs() == 0 and show(MIGRATION, 'LoadState') == 'loaded' and show(MIGRATION, 'ActiveState') == 'inactive'
-named = {name: show(MIGRATION, name) for name in ('WantedBy', 'RequiredBy', 'BoundBy', 'UpheldBy', 'TriggeredBy', 'UnitFileState')}
-assert named == {'WantedBy': '', 'RequiredBy': '', 'BoundBy': '', 'UpheldBy': '', 'TriggeredBy': '', 'UnitFileState': 'static'}, named
+named = {name: show(MIGRATION, name) for name in ('WantedBy', 'RequiredBy', 'BoundBy', 'UpheldBy', 'TriggeredBy')}
+assert named == {'WantedBy': '', 'RequiredBy': '', 'BoundBy': '', 'UpheldBy': '', 'TriggeredBy': ''} and '[Install]' not in ctl('cat ' + MIGRATION), named
 services = lambda name: {unit for unit in show(MIGRATION, name).split() if unit.endswith('.service')}
 assert services('Wants') == {SETUP, *STORES} and {SETUP, *STORES} <= services('After') and services('Requires') == set() and HAYSTACK not in show(MIGRATION, 'Conflicts').split()
 assert show(MIGRATION, 'Type') == 'oneshot' and show(MIGRATION, 'TimeoutStartUSec') == 'infinity'
