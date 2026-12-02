@@ -52,9 +52,9 @@ object Migrations {
   /** Retires the database for `retirement.successor`: the one row, in one transaction under the schema lock a start
     * takes, so that a start has read the ledger before it or is refused by it. A database that holds the same row
     * is left as it is; one that is retired otherwise, or is not laid out as this binary reads it, is refused, and
-    * nothing is written. */
-  def retire(database: JdbcDatabase, retirement: Retirement): IO[Unit] = database.transaction { c =>
-    val text = row(retirement)
+    * nothing is written. A retirement that the row cannot hold (a name outside the bounded form, a text that is no
+    * digest) is refused before the database is asked anything. */
+  def retire(database: JdbcDatabase, retirement: Retirement): IO[Unit] = IO(row(retirement)).flatMap(text => database.transaction { c =>
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
     laidOut(recorded(c)) match {
       case Some(None) => Sql.update(c,"INSERT INTO schema_migrations(version) VALUES(?)",text)
@@ -63,12 +63,11 @@ object Migrations {
       case None => throw TransferRefused(TransferRefusal.SourceNotCurrent)
     }
     ()
-  }
+  })
   /** Takes a retired database back: removes exactly the row of `retirement`, under the schema lock. A database that
     * is not retired is left as it is; one that is retired otherwise, or holds another row no migration wrote, is
     * refused, and nothing is removed. */
-  def restore(database: JdbcDatabase, retirement: Retirement): IO[Unit] = database.transaction { c =>
-    val text = row(retirement)
+  def restore(database: JdbcDatabase, retirement: Retirement): IO[Unit] = IO(row(retirement)).flatMap(text => database.transaction { c =>
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
     laidOut(recorded(c)) match {
       case Some(Some(held)) if held == retirement => Sql.update(c,"DELETE FROM schema_migrations WHERE version=?",text)
@@ -77,7 +76,7 @@ object Migrations {
       case None => throw TransferRefused(TransferRefusal.SourceNotCurrent)
     }
     ()
-  }
+  })
   /** The constraint of 0007 would refuse such a row too, but only as a generic database failure with no count. */
   private def refuseNodeReplayRows(c: Connection): Unit = {
     val others = Sql.rows(c,"SELECT count(*) FROM write_requests WHERE digest_format IS DISTINCT FROM ?",Seq(OperationDigest.Format))(_.getLong(1)).head
