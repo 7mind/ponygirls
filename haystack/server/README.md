@@ -19,6 +19,8 @@ error=MigrationRefused message="migration 0007-node-replay-retired: … count N 
 0007 is applied, binaries that do not list it refuse that database
 ("unknown database migration").
 
+**Upgrade to the release whose account tables gain three columns** (`shared/service-auth/README.md`, "A first start of this release on a database"): make the first start of this release with no other process of the service serving on the database (the previous release, a stand-by, a second host): beside one, a single request of that process or the start itself may fail once with a deadlock that PostgreSQL ends (`40P01`), and is made again; the previous release keeps starting and serving on the database afterwards.
+
 [Complete required config](../docs/scala-config.example.json). All displayed keys
 are required; `webRoot`, `auth.rateLimit`, `retrieval.embedding` may be null. The optional key `storage` selects the
 store, `"postgresql"` (the default: a file without the key means what it meant) or `"clickhouse"`; `database` is

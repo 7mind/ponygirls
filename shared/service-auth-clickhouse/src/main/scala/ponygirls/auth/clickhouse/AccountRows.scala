@@ -1,5 +1,6 @@
 package ponygirls.auth.clickhouse
 
+import java.time.Instant
 import ponygirls.auth.{AccountRepository, RowChecks, StoredSession, StoredToken, StoredUser}
 
 /** [[AccountRepository]] over the rows of one unit of work of the engine ([[UnitRows]]): the fingerprints of the
@@ -14,9 +15,12 @@ import ponygirls.auth.{AccountRepository, RowChecks, StoredSession, StoredToken,
   *    read both keys and refuse a second row as a fault. A fingerprint is one row for each id (`putUser` replaces it).
   *  - '''Values.''' What the tables' checks and types refuse is refused by the same rules as the in-memory rows
   *    ([[RowChecks]]): a digest, a password identity or a fingerprint that is not 64 lower-case hexadecimal digits,
-  *    U+0000 in a text to store or to look up. Refused in addition, where PostgreSQL does not: text that UTF-8 cannot
-  *    encode (it reaches PostgreSQL as `?`), and an empty id of a fingerprint, a session or a token (a key is not
-  *    empty).
+  *    U+0000 in a text to store or to look up, a scope among them. Refused in addition, where PostgreSQL does not:
+  *    text that UTF-8 cannot encode (it reaches PostgreSQL as `?`), a scope among them, and an empty id of a
+  *    fingerprint, a session or a token (a key is not empty).
+  *  - '''The clock.''' `now`, by which the end of a session is judged, is the unit's stamp: the server's clock at the
+  *    unit's opening read, one instant for the whole unit. A unit lasts at most the engine's bound (60 s in
+  *    production), so a session is judged live for at most so long after its end, by a unit that opened before it.
   *  - '''A session or a token and its owner.''' The tables have no foreign key and neither have these rows: that a
   *    session is created only for a user of standing is `Accounts`' rule, decided on reads of this unit's state. What
   *    this store adds is that the owner's entry of a session or token (`account.session-owner`, `account.token-owner`)
@@ -45,6 +49,7 @@ private[clickhouse] final class AccountRows(rows: UnitRows) extends AccountRepos
   def lockDirectory(): Unit = rows.call(())
   /** Holds by construction: see the class. The id is refused as a lookup of it would be. */
   def lockOwner(owner: String): Unit = rows.call(lookup(owner))
+  def now: Instant = rows.call(Instant.ofEpochMilli(rows.stamp))
 
   def allUsers: Vector[StoredUser] = rows.call(rows.all(User, "").map { (key, body) =>
     val row = AccountCodecs.user(User, body)
@@ -140,6 +145,7 @@ private[clickhouse] final class AccountRows(rows: UnitRows) extends AccountRepos
   def insertToken(row: StoredToken): Unit = rows.call {
     RowChecks.token(row)
     wellFormed(row.id, row.owner, row.name)
+    wellFormed(row.scopes*)
     if (rows.get(TokenId, row.id).nonEmpty || rows.get(Token, row.digest).nonEmpty) refuse("a token with this id or digest is stored")
     store(row)
   }
