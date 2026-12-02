@@ -145,6 +145,17 @@ which then ends for want of its derivation. It takes the directory's and the own
 (`DELETE FROM ponygirls_account_sessions`), all of it is rolled back, and the deciding unit does it again and commits.
 The reconciliation is thus made twice, once kept; the derivation is still made with no unit open.
 
+On PostgreSQL, by service (the statements of each service's complete suites before the change and after, two runs of
+each): the only units a service gained are the ones that end for want of a derivation, each the first statements of
+the unit that follows it, ended by `ROLLBACK`. Haystack and Blabber: a declared sign-in reads the imperative users
+first (Blabber the tokens by digest too, for a password of a bearer secret's form), an in-service sign-in or proof
+takes the owner's lock and reads the account's row. Manure: the same after its metadata lock, the declared sign-in
+with its read of the fingerprints. Chronicle: an in-service sign-in's owner's lock and row, 93 more such units in its
+suites and its configured sign-in unchanged at one transaction with its verification inside; the other steady
+differences of its trace are the four more server starts of two cases added with the change (every start-up statement
+differs by exactly four) and the searches its suites repeat while they wait for the indexing workers, which differ
+between two runs of one tree as well.
+
 Recorded, not built: besides a replaced hash, one change between a sign-in's units still costs it a second derivation.
 With imperative accounts on, a reload that makes the login a declared one, or switches imperative accounts off, before
 the second unit of an attempt that the imperative core had begun hands the attempt to the declared sign-in
