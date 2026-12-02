@@ -61,32 +61,77 @@ final case class StatementLimits(serverSeconds: Int, deadline: FiniteDuration) {
 /** What the server takes of one request of its HTTP interface. A statement of the engine is one request, and the line
   * of that request holds a field for the statement's query id, for each setting and for each parameter, and beside
   * rows or external data also for the statement itself and for each table's structure and format: so what a caller
-  * passes (the keys of a read, the prefixes of a declared table, the parameters of its own statement) decides whether
-  * the server takes the request.
+  * passes (the keys of a read, the prefixes of a declared table, the text and the parameters of its own statement)
+  * decides whether the server takes the request.
   *
   * A statement beyond a limit is refused where it would be sent ([[ClickHouseClient]]), before anything is sent, with
-  * an `IllegalArgumentException` that names the limit: its caller asked too much. Sent, the server would refuse it
-  * before reading any of it, which the engine could only tell as `store-unavailable`, the failure of a store that may
-  * take the same statement later. A read so refused has not failed: its unit goes on.
+  * an `IllegalArgumentException` that names the limit: its caller asked too much. Sent, the server would refuse it,
+  * which the engine could only tell as `store-unavailable`, the failure of a store that may take the same statement
+  * later. A read so refused has not failed: its unit goes on.
   *
-  * The limits are the server's, of its default profile (its configuration): it reads a request's line before it knows
-  * the user or any setting, so no setting that travels with a statement, no session and no profile of the user moves
-  * them (observed on 26.10.4.207 with each of the four; a server whose configuration lowers one refuses requests that
-  * the engine sends, as `store-unavailable`). The engine therefore sends none of them.
+  * Sizes are of what travels. In a request's line a letter, a digit and `.`, `-`, `*`, `_` are a byte each and so is a
+  * space; every other byte of a text's UTF-8 form is three (`%XX`). A `String` parameter is escaped first
+  * ([[Parameter]]), so a backslash is six bytes and a tab, a line break or a NUL four. A text of 21 845 bytes always
+  * fits a field; one of ASCII letters fits up to 131 072.
   *
-  * @param fields the fields of a request's line (`http_max_fields`, at its default). Observed on 26.10.4.207: a
-  *   request of 1 000 fields is answered, one of 1 001 is refused with HTTP 500 and exception code 1000, "Too many
-  *   form fields". The parts of a multipart body (a unit's own rows beside a read) are counted apart
+  * The four limits on the line are the server's own, of its default profile (its configuration): it reads a
+  * request's line before it knows the user or any setting, so no setting that travels with a statement, no session
+  * and no profile of the user moves them (observed on 26.10.4.207 for each of the four, and that a server started
+  * with a configuration whose default profile lowers them refuses at the lower values). The engine cannot send them.
+  * `max_query_size` is a setting of the statement: the request's own value holds, and a session's or a profile's
+  * where the request has none. The engine does not send it: a profile that lowers it makes the server refuse a
+  * statement that the engine admits (HTTP 400 with exception code 62), which is read as the failure it is and never
+  * as an answer, as for every other setting under which the server fails a statement (README, "What a profile or a
+  * session of the server can change").
+  *
+  * @param fields the fields of a request's line (`http_max_fields`). Observed on 26.10.4.207: a request of 1 000
+  *   fields is answered, one of 1 001 is refused with HTTP 500 and exception code 1000, "Too many form fields". The
+  *   parts of a multipart body (a unit's own rows beside a read) are counted apart
+  * @param nameBytes a field's name as the line holds it (`http_max_field_name_size`): 4 096 answered, 4 097 refused
+  *   with HTTP 500 and exception code 1000, "Field name too long". The engine's names and an adapter's parameter
+  *   names (64 characters at the most) are far below it
+  * @param valueBytes a field's value as the line holds it (`http_max_field_value_size`): 131 072 answered, 131 073
+  *   refused with HTTP 500 and exception code 1000, "Field value too long". A kind, a key, a prefix, a bound, a
+  *   parameter of an adapter's statement; and the statement itself where it travels in the line, beside a unit's own
+  *   rows
+  * @param lineBytes the request's target, `/?` and its fields (`http_max_uri_size`): 1 048 576 answered, 1 048 577
+  *   refused with HTTP 400 and no exception code, "HTTP request URI invalid or too long"
+  * @param statementBytes the statement's text in UTF-8 (`max_query_size`): 262 144 answered, 262 145 refused with
+  *   HTTP 400 and exception code 62. The rows of an `INSERT` and external data are not part of it
+  * @param besideBytes the rows that travel beside a statement as external data, those of all its tables together
+  *   (`http_max_multipart_form_data_size`): 1 073 741 824 answered, one byte more refused with HTTP 500 and exception
+  *   code 290. A unit's own rows of the kinds a read reaches, in their JSON form. Also a setting of the statement:
+  *   what holds for `max_query_size` above holds for it
   */
-final case class RequestLimits(fields: Int) {
-  /** @throws IllegalArgumentException when the server would refuse the request, naming the limit */
-  private[clickhouse] def admit(request: WireRequest): Unit =
+final case class RequestLimits(fields: Int, nameBytes: Int, valueBytes: Int, lineBytes: Int, statementBytes: Int, besideBytes: Long) {
+  /** What is known of a statement before its request is built.
+    * @throws IllegalArgumentException when the server would refuse the request, naming the limit */
+  private[clickhouse] def admit(statement: Statement): Unit = statement.payload match {
+    case Payload.Tables(tables) =>
+      val beside = tables.iterator.map(_.lines.length.toLong).sum
+      require(beside <= besideBytes, s"rows of $beside bytes beside a statement: the server takes $besideBytes (http_max_multipart_form_data_size)")
+    case _ => ()
+  }
+  /** @param statement the bytes of the statement's text
+    * @throws IllegalArgumentException when the server would refuse the request, naming the limit */
+  private[clickhouse] def admit(request: WireRequest, statement: Int): Unit = {
     require(request.query.size <= fields, s"a request of ${request.query.size} fields: the server takes $fields (http_max_fields)")
+    // The target: "/?", the fields, and a "&" between two of them.
+    var line = 1L + request.query.size
+    request.query.foreach { (name, value) =>
+      val (named, held) = (WireRequest.encoded(name).length, WireRequest.encoded(value).length)
+      require(named <= nameBytes, s"a field's name of $named bytes in a request: the server takes $nameBytes (http_max_field_name_size)")
+      require(held <= valueBytes, s"the field $name of a request travels in $held bytes: the server takes $valueBytes (http_max_field_value_size)")
+      line += named + 1L + held
+    }
+    require(line <= lineBytes, s"a request line of $line bytes: the server takes $lineBytes (http_max_uri_size)")
+    require(statement <= statementBytes, s"a statement of $statement bytes: the server takes $statementBytes (max_query_size)")
+  }
 }
 object RequestLimits {
   /** The limits of ClickHouse 26.10.4.207 at its defaults, which are those of a server whose default profile sets
     * none of them (the managed provider's is empty). */
-  val server: RequestLimits = RequestLimits(1000)
+  val server: RequestLimits = RequestLimits(1000, 4096, 131072, 1048576, 262144, 1073741824L)
 }
 
 /** What became of a statement. `A` is what its rows were read as.
@@ -208,13 +253,14 @@ object Record {
   * Every statement travels under a query id of its own (`ids`: a fresh one at each call, never one of a statement that
   * may still run), and only an answer that names it counts as the server's answer to the statement ([[Answer]]).
   *
-  * A statement whose request the server would not take ([[RequestLimits]]) is not sent: [[command]] and [[rows]] throw
-  * an `IllegalArgumentException` that names the limit, as they do for a statement that is malformed. Every statement
-  * passes this one place, the engine's own and an adapter's alike; the engine's own statements other than a unit's
-  * reads have a line that does not depend on what a caller passes (a block's rows are the body, not fields), so only
-  * a read is ever refused so.
+  * A statement whose request the server would not take (`requests`: [[RequestLimits]], the server's own unless a suite
+  * gives others) is not sent: [[command]] and [[rows]] throw an `IllegalArgumentException` that names the limit, as
+  * they do for a statement that is malformed. Every statement passes this one place, the engine's own and an
+  * adapter's alike. Of the engine's own statements only a unit's reads depend on what a caller passes: the request
+  * of a commit, of a staged `INSERT` and of a registration has a line that no caller changes, and its rows are the
+  * body, which none of these limits is on.
   */
-final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimits, ids: () => String) {
+final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimits, ids: () => String, requests: RequestLimits = RequestLimits.server) {
   require(database.matches(Endpoint.Identifier), "invalid database name")
   limits.validate()
   private val common = ClickHouseClient.every(database, limits)
@@ -239,9 +285,13 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
     *   not sent */
   private def send[A](statement: Statement, within: FiniteDuration)(read: String => Vector[A]): Answer[A] = {
     val id = ids()
-    val request = ClickHouseClient.request(common, statement, id, within)
     // What the server would refuse is not sent: the caller asked too much, and is told so by the limit's name.
-    RequestLimits.server.admit(request)
+    requests.admit(statement)
+    val request = ClickHouseClient.request(common, statement, id, within)
+    requests.admit(request, statement.payload match {
+      case Payload.Alone => request.body.length
+      case _ => statement.text.getBytes(StandardCharsets.UTF_8).length
+    })
     val answer = try wire.send(request) catch { case lost: WireLost => return Answer.Lost(lost.reason) }
     Answer.of(answer, id)(read)
   }

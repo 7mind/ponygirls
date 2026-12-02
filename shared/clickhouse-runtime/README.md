@@ -22,6 +22,7 @@ view.head; view.stamp                                              // the snapsh
 view.get(kind, key): Option[Row]; view.range(KeyRange(kind, prefix, beyond, limit, reverse)): Vector[Row]
 view.getAll(keys: Seq[(kind, key)], ranges: Seq[KeyRange]): Found(rows: Vector[Option[Row]], ranges: Vector[Vector[Row]])
 AnswerTooLarge(measured, most)                                     // getAll's refusal of rows too many for one answer
+RequestLimits.server                                               // what the server takes of one request: beyond it a statement is refused unsent
 view.staged(table, namespace, source, stage, from, limit): Vector[StagedRow]
 view.select(SnapshotQuery(text, tables: List[SnapshotTable(name, kind, prefix)], parameters))(decode: Record => A): Vector[A]
 SnapshotTable.under(name, kind, prefixes); SnapshotQuery(text, tables, parameters, within = Some(5.seconds))
@@ -165,8 +166,11 @@ parameters (`snapshot_…`) beside the adapter's.
 - Limits: the deadline is enforced through the declared tables, so each must be read (the engine checks only that the
   name occurs in the text); a declared table reads every version of its kind under its prefix, whatever the statement
   filters; the statement carries its own `LIMIT`; a `Record` is read inside `decode`. The statement is one request:
-  each of its parameters and each kind and prefix of its tables is a field of it, and one that the server would not
-  take is refused with an `IllegalArgumentException` before anything is sent ("What one request may hold").
+  each of its parameters and each kind and prefix of its tables is a field of it, 1 000 at the most with those of
+  every statement and each of at most 131 072 bytes as it travels; its text, with the tables the engine writes before
+  it, is at most 262 144 bytes, and 131 072 as the request's line holds it in a writing unit with rows of its own
+  under a declared table. One that the server would not take is refused with an `IllegalArgumentException` before
+  anything is sent ("What one request may hold").
 - A table of several prefixes (`SnapshotTable.under(name, kind, prefixes)`; the Chronicle design's M9) is one table:
   the rows of the kind under any of its prefixes, a key once, read in one pass with a term on the primary key for
   each prefix, where a table for each prefix is a read each. At most 128 prefixes.
@@ -209,17 +213,20 @@ then four statements whatever it compares: the opening read, the reads, the bloc
   one, a body cut short, a row of another statement, a key that was not asked for, one key with two values, and rows
   that do not measure what `weight` says are no answer: the read fails `store-unavailable`, and the unit with it.
   No tuple leaves the statement, so no setting of how a tuple is written shapes the answer.
-- **Bounds** (`ReadLimits`). One call asks at most 256 keys and 64 ranges; its statement travels in at most
-  262 144 bytes (its text, and the kinds, keys, prefixes and bounds as the request line holds them: the server's
-  default `max_query_size`, a quarter of its default bound for a request line); and the rows its statement returns
+- **Bounds** (`ReadLimits`). One call asks at most 256 keys and 64 ranges. Its statement is one request, which the
+  server takes within its limits ("What one request may hold"): each kind, key, prefix and bound travels in at most
+  131 072 bytes, and the line of the request, which holds them all, in 1 048 576. And the rows its statement returns
   measure at most a sixth of the engine's answer bound (`EngineConfig.maxAnswerBytes`; the measure is a block's, 512
   bytes a row and its text in UTF-8; a sixth, because JSON may write a byte as six: 10.6 MiB in production). Beyond
-  one of the first three the call is refused with an `IllegalArgumentException` that names it, before anything is
-  sent: the caller asked too much. The fourth depends on what the store holds, which a caller cannot know beforehand,
-  so its refusal has a type of its own, `AnswerTooLarge(measured, most)`: it is told by the answer itself, whose row
-  then holds the weight and no rows, and an adapter that matches the type reads the same keys and ranges by `get` and
-  `range`, or in smaller calls. (The type is an `IllegalArgumentException` too, as the refusal was before it had one:
-  match it first.) Neither refusal is a failed read: the unit goes on.
+  the keys, the ranges or what the server takes of a request, the call is refused with an `IllegalArgumentException`
+  that names the bound, before anything is sent: the caller asked too much. The bound of the rows depends on what the
+  store holds, which a caller cannot know beforehand, so its refusal has a type of its own,
+  `AnswerTooLarge(measured, most)`: it is told by the answer itself, whose row then holds the weight and no rows, and
+  an adapter that matches the type reads the same keys and ranges by `get` and `range`, or in smaller calls. (The
+  type is an `IllegalArgumentException` too, as the refusal was before it had one: match it first.) Neither refusal
+  is a failed read: the unit goes on. (Until the limits of a request were tried on a server the engine bounded a
+  call's statement and parameters together at 262 144 bytes, which is the server's bound for a statement's text
+  alone: a call beyond it is answered.)
 - **Why 256 keys and 64 ranges.** The server's limit is on the fields of a request, 1 000, and the engine keeps it
   for every statement ("What one request may hold"). The two numbers are what a caller can count before it calls,
   and they are held against that limit by the count itself: a call's request has the 37 fields of every such
@@ -256,31 +263,60 @@ the one statement one for each key).
 
 A statement is one request of ClickHouse's HTTP interface. The line of the request holds a field for the statement's
 query id, for each setting and for each parameter, and beside rows or external data also for the statement and for
-each table's structure and format. The server takes a request within limits that it applies before it reads the
-statement. The engine applies the same limits where a statement becomes a request (`ClickHouseClient`, the one place
-every statement passes, the engine's own and an adapter's), and refuses a statement beyond one with an
+each table's structure and format. The server takes a request within limits, most of which it applies before it reads
+the statement. The engine applies them where a statement becomes a request (`ClickHouseClient`, the one place every
+statement passes, the engine's own and an adapter's), and refuses a statement beyond one with an
 `IllegalArgumentException` that names the limit, before anything is sent: the caller asked too much, a read so
 refused has not failed, and its unit goes on. Sent, such a request is answered by an error of the server, which the
 engine can only tell as `store-unavailable`: the failure of a store that may take the same statement later, and one
 that ends the unit.
 
-| Limit (`RequestLimits`) | The server takes | Beyond it the server answers | What can reach it |
-|---|---|---|---|
-| the fields of a request's line | 1 000 (`http_max_fields`) | HTTP 500, code 1000, "Too many form fields" | an adapter's own statement, by its parameters and its tables' kinds and prefixes (eight tables of 128 prefixes are 1 071 fields). Several reads in one statement stay below it by their own bounds (808); every other statement of the engine has a number that no caller changes (47 for a commit, whose rows are the body) |
+| Limit (`RequestLimits`) | The server takes | Beyond it the server answers | Its setting, and where the server reads it | What can reach it |
+|---|---|---|---|---|
+| the fields of a request's line | 1 000 | HTTP 500, code 1000, "Too many form fields" | `http_max_fields`, of its configuration | an adapter's own statement, by its parameters and its tables' kinds and prefixes (eight tables of 128 prefixes are 1 071 fields). Several reads in one statement stay below it by their own bounds (808); every other statement of the engine has a number that no caller changes (47 for a commit) |
+| a field's name as the line holds it | 4 096 bytes | HTTP 500, code 1000, "Field name too long" | `http_max_field_name_size`, of its configuration | nothing the engine sends: its names, and those of an adapter's parameters, are 70 bytes at the most |
+| a field's value as the line holds it | 131 072 bytes | HTTP 500, code 1000, "Field value too long" | `http_max_field_value_size`, of its configuration | a kind, a key, a prefix or a bound of a read; a parameter of an adapter's statement; the namespace, the source and the stage of a staged read; and an adapter's statement itself in a writing unit with rows of its own under a declared table, where the statement is a field of the line |
+| the line of a request (its target: `/?` and the fields) | 1 048 576 bytes | HTTP 400 without a code, "HTTP request URI invalid or too long" | `http_max_uri_size`, of its configuration | several reads in one statement and an adapter's statement, by their keys, prefixes and parameters together |
+| a statement's text | 262 144 bytes | HTTP 400, code 62, "Max query size exceeded" | `max_query_size`, of the statement | an adapter's statement: its text with the tables the engine writes before it |
+| the rows beside a statement (external data), those of all its tables | 1 073 741 824 bytes | HTTP 500, code 290 | `http_max_multipart_form_data_size`, of the statement | a range read and an adapter's statement in a writing unit, by the unit's own rows of the kinds they read, in their JSON form |
 
-Observed on 26.10.4.207, at the server's defaults (`.local/storage-ports/evidence/engine-request-limits/probes/`):
-a request of 1 000 fields is answered and one of 1 001 refused, whether the statement travels alone, beside rows or
-beside external data; the parts of a multipart body are counted apart.
+Each number was found on 26.10.4.207 at the server's defaults, by a request at it that the server answered and one
+beyond it that the server refused (`.local/storage-ports/evidence/engine-request-limits/probes/`, raw requests of the
+engine's shape), and `RequestLimitsSuite` holds each through the engine: the statement at the limit is sent and
+answered by the owned server, one byte or one field more is refused before anything goes out, and the same request
+with that byte, sent past the engine, is refused by the server (the rows beside a statement at a low value that the
+statement carries: a gibibyte was sent once, by the probe). The fields are counted alike whether the statement
+travels alone, beside rows or beside external data, whose parts are counted apart.
 
-The limit is the server's own, of its default profile, which is its configuration: the server reads a request's line
-before it knows the user or any setting. So the engine cannot send it: with `http_max_fields` at another value in the
-request itself, in a session, in the user's settings and in a settings profile granted to the user, the limit stayed
-where it was; a server started from a configuration whose default profile holds 45 takes 45 fields and refuses 46.
-A server whose configuration lowers the limit refuses requests that the engine sends, as `store-unavailable` for
-every unit (the managed provider's default profile is empty: `nix/clickhouse/README.md`).
+**Sizes are of what travels.** In a request's line a letter, a digit and `.`, `-`, `*`, `_` are a byte each and so is
+a space; every other byte of a text's UTF-8 form is three (`%XX`). A `String` parameter is escaped first, so a
+backslash is six bytes and a tab, a line break or a NUL four. A kind, key, prefix or bound of 21 845 bytes always
+fits a field; one of ASCII letters and digits fits up to 131 072; a euro sign is nine bytes and an emoji twelve.
 
-`RequestLimitsSuite` sends an adapter's statement of 1 000 fields to the owned server, alone and with a unit's own
-rows, and shows that nothing goes out for one of 1 001; `ClientSuite` holds the count for each form of a request.
+**Where the server reads a limit, and why the engine sends none of them.** The four limits on the line are the
+server's own, of its default profile, which is its configuration: the server reads a request's line before it knows
+the user or any setting. With each of the four at another value in the request itself, in a session, in the user's
+settings and in a settings profile granted to the user, the limit stayed where it was; a server started from a
+written configuration whose default profile holds lower values refuses exactly beyond those. So the engine cannot
+send them, and a server whose configuration lowers one refuses requests that the engine sends, as
+`store-unavailable` for the unit (the managed provider's default profile is empty: `nix/clickhouse/README.md`).
+`max_query_size` and `http_max_multipart_form_data_size` are settings of a statement: the request's own value holds,
+a session's or a profile's where the request has none. The engine sends neither. Its rule is for a setting by which
+the server answers a statement 200 and otherwise than it is written ("What a profile or a session of the server can
+change"); a profile that lowers one of these makes the server refuse a statement that the engine admits, with an
+error and its code, and the caller gets `store-unavailable` (observed through the engine with each lowered in a
+session: a key read under `max_query_size = 300` fails with code 62, a range read with a unit's own row beside it
+under `http_max_multipart_form_data_size = 10` with code 290). No answer is misread; it is the server's
+configuration refusing the engine, as under the other settings with which the server fails a statement.
+
+**What concerns a block.** The rows of an `INSERT` are the body of its request and no field of it: none of the
+limits above is on a unit's block, a staged `INSERT` or a registration, whose lines no caller changes. A row is
+committed under a key of 131 073 bytes with a body of four mebibytes (`RequestLimitsSuite`; that key can then not be
+asked by `get` or `getAll`, and is read by a range or a declared table); blocks of one row of 128 MiB, of 200 MiB
+and of 256 MiB less two kibibytes landed (the probe). One limit of the server is on the rows themselves: a JSON
+object of more than 536 870 912 bytes is refused with HTTP 400 and code 117 (`input_format_json_max_object_size`, a
+setting of the statement; a row whose JSON line was 480 MiB landed, one of 540 MiB was refused). The engine does not
+bound it and does not send it; see "Open points" for what a unit with such a row meets.
 
 ## The commit protocol
 
@@ -393,6 +429,11 @@ Examined and not sent:
   `apply_deleted_mask`: no answer and no stored row changed. Of every other scanned setting the same holds, or the
   server failed the statement (82 settings on the reads, 56 on the writes, 52 on the `CREATE TABLE`s), which the engine
   tells as `store-unavailable`.
+- `max_query_size`, `http_max_multipart_form_data_size`, `input_format_json_max_object_size`: limits on what a
+  request may hold, which a statement's own value would replace ("What one request may hold"). Lowered in a profile,
+  each makes the server refuse a statement that the engine admits, with an error and its code (62, 290, 117): no 200
+  changes. A read so refused fails `store-unavailable`; a block so refused stays in doubt, as under any error that
+  the server keeps answering a commit with.
 - `filter`: a wrapping `WHERE` over every `SELECT`. No parameter of a request replaces a profile's (the server joins
   them by AND, and an empty one is refused); only a `SETTINGS` clause inside the statement does, which the engine does
   not write into an adapter's text. See "What remains".
@@ -566,6 +607,11 @@ ways in its second kill case, and has a third case without kills: 40 units of pu
 code units and prefixes order differently, some inside scopes kept or dropped, with random keys and ranges read both
 ways before, inside and after each unit's writes and by a reader at each head, and the log held equal to a model.
 
+What one request may hold: `ClientSuite` holds each limit at its number for each form of a request (alone, beside
+rows, beside external data) and what a character travels in; `WireSuite` that the line the limits measure is the line
+the wire sends; `UnitMachineSuite` every read of a unit with one field a byte too long, refused with nothing sent and
+the unit committing afterwards; `RequestLimitsSuite` each limit against the owned server, as said above.
+
 A scope inside a unit: `UnitMachineSuite` holds the statements of a unit with a dropped scope equal, byte for byte, to
 those of the same unit without it, and the order of a kept scope's rows; `EngineSuite` the rows the log holds
 afterwards, the unit's reads before, inside and after a kept and a dropped scope, the bounds and the lease;
@@ -631,3 +677,14 @@ Of the engine:
   450 kills (both writers' blocks for the slot were in flight when the server died; the next unit found the slot empty
   after a 200 and took the next one). The engine handled it as designed.
 - A block is built in memory before it is sent: a unit near the byte bound needs several times its size.
+- A row whose JSON line is longer than 536 870 912 bytes is refused by the server at every attempt (HTTP 400, code
+  117: "What one request may hold"), which the protocol takes for an error of unknown outcome: the caller is told
+  `outcome-unknown` at the unit's deadline, and the writer sends the block again until the engine closes, with no
+  writing unit after it. A unit within its byte bound can hold such a row only if more than 85 MiB of the row are
+  characters that JSON writes in six bytes (control characters other than the five with a short escape). Observed
+  with the setting at 1 000 in a session and a row of 2 000 bytes: `outcome-unknown` after the unit's 2 s, 204 blocks
+  sent until the engine closed, each answered 400 with code 117, nothing of the unit in the log. It belongs to the
+  bounds of a block (a bound on a row's JSON form, refused `unit-too-large`; or the setting sent with the commit at
+  what the byte bound admits) and is not built.
+- A unit's own rows that travel beside a read are bounded at the server's gibibyte in their JSON form, by a refusal
+  of the read. Whether a unit should rather be refused its writes there was not decided: the unit can still commit.

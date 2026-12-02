@@ -35,8 +35,8 @@ final case class Found(rows: Vector[Option[Row]], ranges: Vector[Vector[Row]])
   * Of the bounds of a call it is the one a caller cannot keep by itself: it depends on what the store holds, not on
   * what was asked. So it has this type of its own, which an adapter matches to read the same keys and ranges by
   * [[ReadView.get]] and [[ReadView.range]], or in smaller calls; nothing is wrong with the unit, whose snapshot the
-  * call did not leave. What a caller got wrong (too many keys or ranges, a statement too long, malformed text) is
-  * refused with an `IllegalArgumentException` that is not of this type. This type is itself an
+  * call did not leave. What a caller got wrong (too many keys or ranges, a key that travels in more than the server
+  * takes, malformed text) is refused with an `IllegalArgumentException` that is not of this type. This type is itself an
   * `IllegalArgumentException`, as the refusal was before it had a type: match it first.
   *
   * @param measured what the rows found measure, by the engine's measure of a block (512 bytes a row and its text)
@@ -45,18 +45,17 @@ final case class Found(rows: Vector[Option[Row]], ranges: Vector[Vector[Row]])
 final class AnswerTooLarge private[clickhouse] (val measured: Long, val most: Long)
   extends IllegalArgumentException(s"getAll: the rows found measure $measured bytes, more than $most")
 
-/** What one [[ReadView.getAll]] may ask and be answered. Beyond one of the three bounds of what is asked the call is
+/** What one [[ReadView.getAll]] may ask and be answered. Beyond one of the two bounds of what is asked the call is
   * refused with an `IllegalArgumentException` that names the bound, before anything is sent: the caller asked too
-  * much. Beyond the fourth, which depends on the rows the store holds, it is refused with [[AnswerTooLarge]]. Either
-  * way nothing is wrong with the unit, which may read otherwise.
+  * much. So is a call whose statement the server would not take, as every statement is ([[RequestLimits]]). Beyond the
+  * third bound, which depends on the rows the store holds, it is refused with [[AnswerTooLarge]]. Either way nothing
+  * is wrong with the unit, which may read otherwise.
   *
   * @param keys the keys of one call
   * @param ranges the ranges of one call
-  * @param statementBytes the statement as it travels: its text, and its parameters (the kinds, keys, prefixes and
-  *   bounds asked) in the form they have in the request line
   * @param answerBytes the engine's measure of the rows found (that of a block: 512 bytes a row and its text in UTF-8)
   */
-final case class ReadLimits(keys: Int, ranges: Int, statementBytes: Int, answerBytes: Long)
+final case class ReadLimits(keys: Int, ranges: Int, answerBytes: Long)
 object ReadLimits {
   /** What one call may ask: 256 keys and 64 ranges, which a group of 32 units that each compare eight rows and read
     * two ranges asks (the Chronicle design's 4.1 and 4.5); a larger group reads in several calls, or needs keys that
@@ -80,14 +79,11 @@ object ReadLimits {
   private[clickhouse] val LargestCallFields: Int = ClickHouseClient.fields(Statements.all(Snapshot(0, 0, 0, 0),
     Vector.tabulate(MaxKeys)(index => s"kind$index" -> "key"), Vector.fill(MaxRanges)(KeyRange("kind", "", Some("key"), 1, reverse = false) -> 1L), 0))
   require(LargestCallFields <= RequestLimits.server.fields, s"a call of $MaxKeys keys and $MaxRanges ranges is a request of $LargestCallFields fields: the server takes ${RequestLimits.server.fields}")
-  /** ClickHouse's default `max_query_size`, the text the server's parser takes; a request line of that size is a
-    * quarter of the server's default bound for one (`http_max_uri_size`). */
-  val MaxStatementBytes = 262144
   /** JSON may write one byte of text as six (`\u0000`), and 512 bytes a row cover what else a row costs there: rows
     * that measure a sixth of the client's answer bound arrive within it. */
   val AnswerShare = 6
   /** The bounds of an engine whose client accepts answers of `maxAnswerBytes` ([[EngineConfig.maxAnswerBytes]]). */
-  def of(maxAnswerBytes: Long): ReadLimits = ReadLimits(MaxKeys, MaxRanges, MaxStatementBytes, ((maxAnswerBytes - Rows.RowOverheadBytes) / AnswerShare).max(0L))
+  def of(maxAnswerBytes: Long): ReadLimits = ReadLimits(MaxKeys, MaxRanges, ((maxAnswerBytes - Rows.RowOverheadBytes) / AnswerShare).max(0L))
 }
 
 /** A table of a snapshot statement: under `name`, the rows of `kind` in the unit's state whose keys start with `prefix`
@@ -170,9 +166,13 @@ trait ReadView {
   def head: Long
   /** The server's clock at the opening read, in milliseconds since the epoch: the one clock for leases. */
   def stamp: Long
-  /** The row of `kind` with `key` in the unit's state. */
+  /** The row of `kind` with `key` in the unit's state. The kind and the key are fields of the statement's request,
+    * of which the server takes 131 072 bytes each as they travel ([[RequestLimits]]): a longer one is refused with an
+    * `IllegalArgumentException` before anything is sent, and the unit goes on. (A row can be written under such a
+    * key, since a block's rows are the body of its request; it is then read by a range or a declared table.) */
   def get(kind: String, key: String): Option[Row]
-  /** The rows of a range in the unit's state, in key order. */
+  /** The rows of a range in the unit's state, in key order. Its kind, its prefix and its bound travel as the kind and
+    * the key of [[get]] do, within the same limit. */
   def range(range: KeyRange): Vector[Row]
   /** Several reads in one statement: every key of `keys` (a kind and a key each) as [[get]] reads it and every range of
     * `ranges` as [[range]] reads it, in the unit's state. A writing unit's own puts and deletes are applied as `get`
@@ -190,12 +190,14 @@ trait ReadView {
     * answer: the read fails `store-unavailable` and the unit with it, as for every read answered otherwise than by the
     * server's answer to its statement.
     *
-    * Bounds ([[ReadLimits]]). A call asks at most 256 keys and 64 ranges, its statement travels in at most
-    * 262 144 bytes, and the rows its statement returns measure at most a sixth of the engine's answer bound (512 bytes
-    * a row and its text): the rows of the keys the unit did not write itself and, of each range, its first rows, as
-    * many as its limit and the unit's own writes inside it. A call beyond one of the first three is refused with an
-    * `IllegalArgumentException` that names it, before anything is sent: the caller asked too much. A call whose rows
-    * measure too much is refused with [[AnswerTooLarge]], a type of its own, because it depends on what the store
+    * Bounds ([[ReadLimits]]). A call asks at most 256 keys and 64 ranges; its statement is one request, which the
+    * server takes within its limits ([[RequestLimits]]: each kind, key, prefix and bound travels in at most 131 072
+    * bytes, and the whole line of the request in 1 048 576); and the rows its statement returns measure at most a
+    * sixth of the engine's answer bound (512 bytes a row and its text): the rows of the keys the unit did not write
+    * itself and, of each range, its first rows, as many as its limit and the unit's own writes inside it. A call
+    * beyond one of the first two, or one whose request the server would not take, is refused with an
+    * `IllegalArgumentException` that names the bound, before anything is sent: the caller asked too much. A call whose
+    * rows measure too much is refused with [[AnswerTooLarge]], a type of its own, because it depends on what the store
     * holds and a caller cannot know it beforehand: an adapter matches that type and reads the same keys and ranges by
     * [[get]] and [[range]]. Neither refusal is a failed read: the unit goes on.
     *
@@ -228,8 +230,11 @@ trait ReadView {
     * bounded by the engine's answer bound: the statement carries its own `LIMIT`. A [[Record]] is read inside `decode`
     * and not afterwards. The statement is one request, which the server takes within its limits ([[RequestLimits]]):
     * its parameters and its tables' kinds and prefixes are a field each, beside those the engine sends with every
-    * statement. One beyond a limit is refused here with an `IllegalArgumentException` that names the limit, before
-    * anything is sent, and the unit goes on: the caller asked too much.
+    * statement, 1 000 at the most and each of at most 131 072 bytes as it travels; its text, with the tables the
+    * engine writes before it, is at most 262 144 bytes, and in a writing unit with rows of its own under a declared
+    * table at most 131 072 as the request's line holds it (the statement is a field of the line then). One beyond a
+    * limit is refused here with an `IllegalArgumentException` that names the limit, before anything is sent, and the
+    * unit goes on: the caller asked too much.
     *
     * Failures. `unit-too-long` after the snapshot's deadline, and when the statement ran for the bound it was given
     * ([[SnapshotQuery.within]]; a bound above the engine's bound for every statement is refused here with an
@@ -470,12 +475,6 @@ private[clickhouse] object Statements {
     Statement(text, parameters, Point, Payload.Alone)
   }
 
-  /** The bytes a statement travels in besides its settings and its rows: its text, and each parameter as the request
-    * line holds it. */
-  def travelled(statement: Statement): Long = statement.text.getBytes(StandardCharsets.UTF_8).length.toLong + statement.parameters.map { (name, value) =>
-    "param_".length + name.length + 2L + java.net.URLEncoder.encode(Parameter.encode(value), StandardCharsets.UTF_8).length
-  }.sum
-
   /** An adapter's statement at the snapshot: each declared table is a common table expression, the newest version per
     * key over the committed versions of its kind and the unit's own (which travel as `snapshot_own_<n>`), without the
     * deleted keys. The aggregation by key keeps a filter of the statement above it: it is evaluated on newest versions
@@ -549,11 +548,10 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
     * one of `ranges`), a key with one value however often it is held, and that measure what the row says they
     * measure. Anything else is no answer ([[Answer.Unreadable]]), in particular no row at all: absence is told by the
     * one row, never by its lack.
-    * @throws IllegalArgumentException when the statement is beyond the bound of one call, and as [[AnswerTooLarge]]
-    *   when the rows found are; the read has not failed then */
+    * @throws IllegalArgumentException when the server would not take the statement ([[RequestLimits]]), and as
+    *   [[AnswerTooLarge]] when the rows found are beyond the bound of one call; the read has not failed then */
   def all(keys: Vector[(String, String)], ranges: Vector[(KeyRange, Long)]): Map[(String, String), Row] = {
     val statement = Statements.all(at, keys, ranges, limits.answerBytes)
-    require(Statements.travelled(statement) <= limits.statementBytes, s"getAll: the statement is longer than ${limits.statementBytes} bytes")
     val asked = keys.toSet
     def unreadable(what: String): Nothing = throw new UnreadableAnswer(what)
     val answers = rows(statement) { record =>

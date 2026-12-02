@@ -8,6 +8,21 @@ import cats.effect.IO
 final class RequestLimitsSuite extends ServerSuite {
   import Engines.row
 
+  private def encoded(text: String): Int = java.net.URLEncoder.encode(text, java.nio.charset.StandardCharsets.UTF_8).length
+  /** The target of a request as it travels, measured here and not by the engine: `/?`, each field as `name=value` in
+    * its encoded form, and a `&` between two. */
+  private def line(request: WireRequest): Int = 2 + request.query.map((name, value) => encoded(name) + 1 + encoded(value)).sum + request.query.size - 1
+  /** A request that went out, with one of its fields changed. */
+  private def changed(request: WireRequest, field: String)(change: String => String): WireRequest =
+    request.copy(query = request.query.map((name, value) => if (name == field) name -> change(value) else name -> value))
+  /** What the server itself answers to a request that the engine does not send: sent past the client, under a query
+    * id of its own. Its status and its exception code. */
+  private def server(db: TestDatabase, request: WireRequest): (Int, Option[String]) = {
+    val answer = db.wire().send(changed(request, "query_id")(_ => ServerSuite.queryIds()))
+    answer.status -> answer.exceptionCode
+  }
+  private def refusal(call: => Any): String = intercept[IllegalArgumentException](call).getMessage
+
   /** An adapter's statement over eight declared tables of one kind, seven of 128 prefixes and one of `last`: the sum of
     * their rows. Each prefix of a table is a field of the request. */
   private def counting(last: Int): SnapshotQuery = SnapshotQuery((0 until 8).map(index => s"(SELECT count() FROM t$index)").mkString("SELECT ", " + ", " AS rows"),
@@ -46,5 +61,142 @@ final class RequestLimitsSuite extends ServerSuite {
         assertEquals(after, Some("written after the refusal"))
       }
     })
+  }
+
+  store.test("a key, a prefix and a bound that travel in 131 072 bytes are asked and answered, by a key read, a range read, several reads in one statement and an adapter's statement; one byte more is refused before anything is sent and the unit goes on; the server refuses that byte too; and a row is written under a key that cannot be asked") { db =>
+    val wire = new RecordingWire(db.wire())
+    // In a request's line a letter is one byte, a euro sign nine (three bytes of UTF-8, each as %XX) and a line break
+    // four (escaped as a parameter, and the backslash of that as %5C).
+    val (most, beyond) = ("k" * 131072, "k" * 131073)
+    val (euros, breaks) = ("\u20ac" * 14563, "\n" * 32768)
+    val value = "requirement failed: the field %s of a request travels in %d bytes: the server takes 131072 (http_max_field_value_size)"
+    def under(prefix: String, wanted: String): SnapshotQuery = SnapshotQuery("SELECT body FROM items WHERE key = {wanted:String}", List(SnapshotTable("items", "item", prefix)), List("wanted" -> Parameter.Text(wanted)))
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      for {
+        // The row under the key of 131 073 bytes has a body of four mebibytes beside it: a block's rows are the body of
+        // its request, and no limit of a request's line is on them.
+        _ <- engine.write { unit =>
+          List(most -> "at the limit", euros -> "euros", breaks -> "breaks").foreach((key, body) => unit.put(row("item", key, body)))
+          unit.put(row("item", beyond, "b" * (4 << 20)))
+        }
+        read <- engine.read { unit =>
+          val answered = (unit.get("item", most).map(_.body), unit.get("item", euros).map(_.body), unit.get("item", breaks).map(_.body),
+            unit.range(KeyRange("item", most, None, 10, reverse = false)).map(_.body.length), unit.range(KeyRange("item", "k", Some(most), 10, reverse = false)).map(_.key == beyond),
+            unit.getAll(Vector("item" -> most, "item" -> "none"), Vector(KeyRange("item", "", Some(most), 1, reverse = true))).rows.map(_.map(_.body)),
+            unit.select(under(most, most))(_.text("body")))
+          val asked = wire.requests.find(_.query.contains("param_key" -> most)).get
+          val sent = wire.requests.size
+          val refused = List(
+            refusal(unit.get("item", beyond)), refusal(unit.get(beyond, "a")), refusal(unit.get("item", euros + "\u20ac")), refusal(unit.get("item", breaks + "\n")),
+            refusal(unit.range(KeyRange("item", beyond, None, 10, reverse = false))), refusal(unit.range(KeyRange("item", "k", Some(beyond), 10, reverse = false))),
+            refusal(unit.getAll(Vector("item" -> "none", "item" -> beyond), Vector.empty)), refusal(unit.getAll(Vector.empty, Vector(KeyRange("item", "", Some(beyond), 1, reverse = true)))),
+            refusal(unit.select(under(beyond, "a"))(_.text("body"))), refusal(unit.select(under("", beyond))(_.text("body"))))
+          // Nothing went out for the ten, and the unit goes on: the row that cannot be asked by its key is read by a range.
+          (answered, refused, wire.requests.size - sent, unit.range(KeyRange("item", "k", Some(most), 10, reverse = false)).map(_.body.length), asked)
+        }
+      } yield {
+        val (answered, refused, sent, after, asked) = read
+        assertEquals(answered, (Some("at the limit"), Some("euros"), Some("breaks"), Vector(12, 4 << 20), Vector(true), Vector(Some("at the limit"), None), Vector("at the limit")))
+        assertEquals(refused, List(value.format("param_key", 131073), value.format("param_kind", 131073), value.format("param_key", 131076), value.format("param_key", 131076),
+          value.format("param_prefix", 131073), value.format("param_beyond", 131073), value.format("param_v1", 131073), value.format("param_rb0", 131073),
+          value.format("param_snapshot_prefix_0", 131073), value.format("param_wanted", 131073)))
+        assertEquals((sent, after), (0, Vector(4 << 20)))
+        // The limit is the server's: the key read that it answered, with one byte more in its key, it refuses.
+        assertEquals((encoded(most), server(db, asked) match { case (status, _) => status }, server(db, changed(asked, "param_key")(_ + "k"))), (131072, 200, (500, Some("1000"))))
+      }
+    })
+  }
+
+  store.test("a request whose line is 1 048 576 bytes is sent and answered, and one byte more is refused before anything is sent: several reads in one statement whose keys travel in more than a megabyte together; the server refuses that byte too") { db =>
+    val wire = new RecordingWire(db.wire())
+    // Seven keys of 131 072 bytes and an eighth as long as the line has room for.
+    val seven = ('a' to 'g').map(letter => "item" -> letter.toString * 131072).toVector
+    def reads(last: String): Vector[(String, String)] = seven :+ ("item" -> last)
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      for {
+        // The line of the same call with an eighth key of one byte says how long the eighth key may be.
+        room <- engine.read { unit => unit.getAll(reads("h"), Vector.empty); 1048576 - line(wire.requests.last) }
+        last = "h" * (1 + room)
+        _ <- engine.write { unit => unit.put(row("item", seven.head._2, "first")); unit.put(row("item", last, "last")) }
+        read <- engine.read { unit =>
+          val found = unit.getAll(reads(last), Vector.empty).rows.map(_.map(_.body))
+          val (asked, sent) = (wire.requests.last, wire.requests.size)
+          val refused = refusal(unit.getAll(reads(last + "h"), Vector.empty))
+          (found, asked, refused, wire.requests.size - sent, unit.getAll(reads(last), Vector.empty).rows.count(_.nonEmpty))
+        }
+      } yield {
+        val (found, asked, refused, sent, again) = read
+        assertEquals((found, line(asked)), (Vector(Some("first"), None, None, None, None, None, None, Some("last")), 1048576))
+        assertEquals((refused, sent, again), ("requirement failed: a request line of 1048577 bytes: the server takes 1048576 (http_max_uri_size)", 0, 2))
+        assertEquals(server(db, changed(asked, "param_v7")(_ + "h")), (400, None))
+      }
+    })
+  }
+
+  store.test("a statement of 262 144 bytes is sent and answered, and one byte more is refused before anything is sent; beside a unit's own rows the statement is a field of the request's line, of 131 072 bytes as it travels; the server refuses each byte more") { db =>
+    val wire = new RecordingWire(db.wire())
+    // An adapter's statement padded by a literal: `letters` bytes of ASCII and `accented` characters of two bytes each.
+    def padded(letters: Int, accented: Int): SnapshotQuery = SnapshotQuery(s"SELECT count() AS rows, length('${"x" * letters}${"\u00e9" * accented}') AS padding FROM items", List(SnapshotTable("items", "item", "")), Nil)
+    def ask(unit: ReadView, query: SnapshotQuery): Vector[(Long, Long)] = unit.select(query)(found => found.whole("rows") -> found.whole("padding"))
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      for {
+        _ <- engine.write(unit => List("a", "b").foreach(key => unit.put(row("item", key, "x"))))
+        alone <- engine.read { unit =>
+          // Alone, the statement is the body of its request.
+          ask(unit, padded(0, 0))
+          val room = 262144 - wire.requests.last.body.length
+          val answered = ask(unit, padded(room % 2, room / 2))
+          val (asked, sent) = (wire.requests.last, wire.requests.size)
+          val refused = refusal(ask(unit, padded(room % 2 + 1, room / 2)))
+          (answered, room, asked, refused, wire.requests.size - sent, ask(unit, padded(1, 1)))
+        }
+        beside <- engine.write { unit =>
+          // With a row of the unit's own under the declared table, the statement is the field `query` of the line.
+          unit.put(row("item", "c", "own"))
+          ask(unit, padded(0, 0))
+          val room = 131072 - encoded(wire.requests.last.query.toMap.apply("query"))
+          val answered = ask(unit, padded(room, 0))
+          val (asked, sent) = (wire.requests.last, wire.requests.size)
+          val refused = refusal(ask(unit, padded(room + 1, 0)))
+          (answered, room, asked, refused, wire.requests.size - sent, ask(unit, padded(1, 1)))
+        }
+      } yield {
+        val (answered, room, asked, refused, sent, again) = alone
+        assertEquals((answered, asked.body.length, asked.contentType), (Vector(2L -> room.toLong), 262144, None))
+        assertEquals((refused, sent, again), ("requirement failed: a statement of 262145 bytes: the server takes 262144 (max_query_size)", 0, Vector(2L -> 3L)))
+        assertEquals(server(db, asked.copy(body = asked.body :+ ' '.toByte)), (400, Some("62")))
+        val (own, ownRoom, ownAsked, ownRefused, ownSent, ownAgain) = beside
+        assertEquals((own, encoded(ownAsked.query.toMap.apply("query")), ownAsked.contentType.nonEmpty), (Vector(3L -> ownRoom.toLong), 131072, true))
+        assertEquals((ownRefused, ownSent, ownAgain), ("requirement failed: the field query of a request travels in 131073 bytes: the server takes 131072 (http_max_field_value_size)", 0, Vector(3L -> 3L)))
+        assertEquals(server(db, changed(ownAsked, "query")(_ + " ")), (500, Some("1000")))
+      }
+    })
+  }
+
+  store.test("a field's name of 4 096 bytes is sent and answered, and one byte more is refused before anything is sent; the server refuses that byte too") { db =>
+    val wire = new RecordingWire(db.wire())
+    val client = new ClickHouseClient(wire, db.name, ServerSuite.Statements, ServerSuite.queryIds)
+    // A parameter that the statement does not name: its field is `param_` and the name.
+    def named(length: Int): Statement = Statement("SELECT 1 AS one FORMAT JSONEachRow", List("n" * length -> Parameter.Whole(1)), Nil, Payload.Alone)
+    assertEquals(client.rows(named(4090))(_.whole("one")), Answer.Done(Vector(1L)))
+    assertEquals(refusal(client.rows(named(4091))(_.whole("one"))), "requirement failed: a field's name of 4097 bytes in a request: the server takes 4096 (http_max_field_name_size)")
+    assertEquals(wire.requests.map(_.query.map(_._1.length).max), List(4096))
+    assertEquals(server(db, wire.requests.head.copy(query = wire.requests.head.query.map((name, value) => if (name.length == 4096) (name + "n") -> value else name -> value))), (500, Some("1000")))
+  }
+
+  store.test("the rows beside a statement are bounded together by the server: at the value a statement carries, rows of as many bytes are answered and one byte more is refused by the server; a client with that bound refuses the byte before anything is sent") { db =>
+    // The server's default is a gibibyte of rows, the engine's bound, which no case sends. The server's setting travels
+    // here with the statement, and the same number is the client's bound: two tables of 72 and 40 bytes of rows.
+    def lines(count: Int): Array[Byte] = (1 to count).map(index => s"""{"x":$index}\n""").mkString.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    def counted(taken: Int, rows: Int): Statement = Statement("SELECT (SELECT count() FROM one) + (SELECT count() FROM two) AS rows FORMAT JSONEachRow", Nil,
+      List("http_max_multipart_form_data_size" -> taken.toString), Payload.Tables(List(ExternalTable("one", "x UInt8", lines(9)), ExternalTable("two", "x UInt8", lines(rows)))))
+    val wire = new RecordingWire(db.wire())
+    val bounded = new ClickHouseClient(wire, db.name, ServerSuite.Statements, ServerSuite.queryIds, RequestLimits.server.copy(besideBytes = 112))
+    assertEquals((lines(9).length, lines(5).length, RequestLimits.server.besideBytes), (72, 40, 1073741824L))
+    assertEquals(bounded.rows(counted(112, 5))(_.whole("rows")), Answer.Done(Vector(14L)))
+    assertEquals(refusal(bounded.rows(counted(112, 6))(_.whole("rows"))), "requirement failed: rows of 120 bytes beside a statement: the server takes 112 (http_max_multipart_form_data_size)")
+    assertEquals(wire.requests.size, 1)
+    // The measure is the server's: the same rows under a value one byte below them it refuses.
+    assertEquals(db.direct.rows(counted(111, 5))(_.whole("rows")), Answer.Failed(500, Some(290)))
   }
 }
