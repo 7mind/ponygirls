@@ -1,7 +1,7 @@
 """Frozen, authorized UTF-8 source observations; evaluator-only, never agent input."""
 from dataclasses import dataclass
 from typing import Literal
-from text_presentation_v1 import PresentationIntegrityError, source_arguments
+from text_presentation_v1 import PresentationIntegrityError, read_session, source_arguments
 
 MAX_ANCHOR = 2048
 MAX_SIDE = 2048
@@ -280,12 +280,19 @@ def context_observations(task_id, index, args, result, sources):
     return observations
 
 
+def session_of(event):
+    """The session a read was of (text_presentation_v1.read_session), as evidence integrity."""
+    try:
+        return read_session(event)
+    except PresentationIntegrityError as error:
+        raise EvidenceIntegrityError(str(error)) from error
+
+
 def legacy_read_view(tool, args, returned_view):
-    allowed = {'sessionId', 'revision', 'generationId'}
+    allowed = {'sessionId', 'producerSessionId', 'revision', 'generationId'}
     if tool in ('get_messages', 'get_chunks'):
         allowed |= {'offset', 'limit'}
     require(type(args) is dict and set(args).issubset(allowed), 'unknown legacy read argument; nested view is not a legacy MCP selector')
-    require(type(args.get('sessionId')) is str and bool(args['sessionId']), 'legacy sessionId required')
     require('generationId' not in args or 'revision' in args, 'generationId requires revision')
     if 'generationId' in args:
         require(type(args['generationId']) is str and bool(args['generationId']), 'explicit legacy generationId must be a string')
@@ -328,7 +335,7 @@ def observe_trace(task_id, trace, sources):
         if tool == 'read_message_context':
             observations.extend(context_observations(task_id, index, args, result, sources))
         elif tool == 'get_messages':
-            view = legacy_read_view(tool, args, result['view']); sid = args['sessionId']
+            view = legacy_read_view(tool, args, result['view']); sid = session_of(event)
             messages = sources.session(sid, view)
             offset = legacy_page(args, result, result['messages'])
             require(result['total'] == len(messages), 'message page total/source mismatch')
@@ -343,12 +350,12 @@ def observe_trace(task_id, trace, sources):
                 groups = [(hit['session']['id'], View.parse(hit['session']['view']), hit['chunks']) for hit in hits]
             elif tool == 'get_session':
                 view = legacy_read_view(tool, args, result['session']['view'])
-                require(args['sessionId'] == result['session']['id'], 'session request/result identity mismatch')
+                require(session_of(event) == result['session']['id'], 'session request/result identity mismatch')
                 groups = [(result['session']['id'], view, result['chunks'])]
             else:
                 view = legacy_read_view(tool, args, result['view'])
                 legacy_page(args, result, result['chunks'])
-                groups = [(args['sessionId'], view, result['chunks'])]
+                groups = [(session_of(event), view, result['chunks'])]
             for sid, view, chunks in groups:
                 sources.session(sid, view)
                 for chunk in chunks:

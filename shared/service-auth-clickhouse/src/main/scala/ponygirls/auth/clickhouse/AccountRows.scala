@@ -88,6 +88,10 @@ private[clickhouse] final class AccountRows(rows: UnitRows) extends AccountRepos
     lookup(digest)
     storedSession(digest)
   }
+  /** Holds by construction, as `lockOwner` does: nothing to take. The unit reads the row at its one state, and a
+    * unit that writes lands only on that state: of two units that pin or end one session, the one that commits
+    * second is refused (`conflict-with-writer`). */
+  def pinSession(digest: String): Option[StoredSession] = session(digest)
   def insertSession(row: StoredSession): Unit = rows.call {
     RowChecks.session(row)
     wellFormed(row.id, row.owner)
@@ -131,6 +135,8 @@ private[clickhouse] final class AccountRows(rows: UnitRows) extends AccountRepos
     lookup(digest)
     storedToken(digest)
   }
+  /** Holds by construction, as `pinSession` does. */
+  def pinToken(digest: String): Option[StoredToken] = tokenByDigest(digest)
   def token(id: String): Option[StoredToken] = rows.call {
     lookup(id)
     tokenOf(id)
@@ -160,6 +166,24 @@ private[clickhouse] final class AccountRows(rows: UnitRows) extends AccountRepos
       rows.delete(Token, row.digest)
       rows.delete(TokenId, row.id)
       rows.delete(TokenOwner, under(row.owner, row.id))
+    }
+  }
+  /** A token that is not stored stays absent. The stored row is written again with the digest, the name and the
+    * scopes given and as not revoked; its owner, its creation time and whether configuration manages it are taken
+    * from the stored row. A new digest moves the row of `account.token`: the old key is removed, and a digest that
+    * another token holds is refused as a fault. */
+  def updateToken(id: String, digest: String, name: String, scopes: Vector[String]): Unit = rows.call {
+    lookup(id)
+    tokenOf(id).foreach { row =>
+      val next = row.copy(digest = digest, name = name, scopes = scopes, revoked = false)
+      RowChecks.token(next)
+      wellFormed(next.name)
+      wellFormed(next.scopes*)
+      if (next.digest != row.digest) {
+        if (rows.get(Token, next.digest).nonEmpty) refuse("a token with this digest is stored")
+        rows.delete(Token, row.digest)
+      }
+      store(next)
     }
   }
 }

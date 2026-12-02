@@ -160,6 +160,24 @@ trait AccountReads {
     * flag of an enabled declared user, or the flag of an active imperative user while the master switch is on; false
     * for anyone else. Whether a session of the account is live is the caller's. */
   def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean
+  /** Whether the credential is live, judged by its kind: a session's credential by the session stored under its
+    * digest, with its id and its owner, as `browser` judges one; a bearer's by the token so stored, not revoked and
+    * with an owner whose state lets it authenticate, as `bearer` judges one. A re-check of a credential that a unit
+    * resolved before. The members below `administrator` are stated by every store of the library; a view that wraps
+    * a store and states nothing of one refuses it ([[AccountReads.unstated]]): it must pass the call on. */
+  def live(users: Vector[AccountUser], credential: AccountCredential): Boolean = AccountReads.unstated("live")
+  /** `bearer`, with what the token's row says of the right it acts by: the scopes it was given, in their order, and
+    * whether configuration manages it. The one read of the one row that `bearer` makes. */
+  def grant(users: Vector[AccountUser], secret: String): Option[AccountGrant] = AccountReads.unstated("grant")
+  /** The grant of a bearer's credential, read again from its row, for a unit that acts by a token it has pinned:
+    * none for a session's credential, and none unless `live` holds of the bearer's. */
+  def grant(users: Vector[AccountUser], bearer: AccountCredential): Option[AccountGrant] = AccountReads.unstated("grant")
+}
+object AccountReads {
+  /** The refusal of a view of the account storage that states nothing of an operation: a fault of the wiring, which
+    * ends the unit of work. */
+  private[auth] def unstated(operation: String): Nothing =
+    throw new UnsupportedOperationException(s"account storage: this view of the store does not state `$operation`")
 }
 /** One transaction's account storage: the shared tables of sessions, issued tokens, declared-directory fingerprints
   * and imperative users, and the indexing preferences. Every method runs in the caller's transaction. Its reads are
@@ -217,6 +235,58 @@ trait AccountStore extends AccountReads {
   def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
     derived: Derived, clock: Clock, record: LifecycleRecord): ImperativeAccounts
   def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences
+
+  // ---- for a service that keeps its own credential boundary and runs the units itself (design `20261201-1843`,
+  // 2.5, 2.8, 2.9). Every store of the library states each; a view that wraps a store and states nothing of one
+  // refuses it (`AccountReads.unstated`). ----
+
+  /** `installDeclared`, with what a service states beyond the standard installation, in the one unit of work.
+    * `imperative`: whether the imperative accounts are on (the settings while the master switch is on), as the reads
+    * of the directory are given it; asked by an installation that sweeps and by no other
+    * ([[AccountInstallation]]). `managed`: the tokens that configuration manages, all of them, or `None` for a
+    * service that manages none in the store, whose installation reads and writes no token for it.
+    *
+    * The managed part runs under the directory's exclusion and, in the installation's one call of the lock order,
+    * the exclusion of every owner whose rows it writes. Refused `config`, each judged on the rows as the unit finds
+    * them and before any write: a listed id that a row of another owner holds, managed or issued; a listed id that
+    * an issued token holds; a listed digest that a row of another id holds, issued or managed, a row that the same
+    * installation would remove or write again included; two of the list with one id or one digest; an owner whose
+    * issued tokens that are not revoked and listed tokens together exceed the limit of 100. Then each token of the
+    * list is added, or its row written again with its digest, name and scopes, its creation time kept, and is
+    * active; a managed token that the list no longer has is removed; issued tokens stay. An installation never
+    * changes a row's owner, and applies no rule to a listed name. `revoke` refuses a managed token (`forbidden`).
+    *
+    * Without managed tokens and under the standard rules it is `installDeclared(declared, users)`. */
+  def install(imperative: Option[ImperativeSettings], declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]]): Unit =
+    AccountReads.unstated("install")
+  /** The owners' exclusion of the lock order (`AccountSessions.lockOwners` states it), for a unit that will call an
+    * operation that takes an owner's exclusion (a sign-in, `issue`, `revoke`, an operation of the core) after it has
+    * taken a credential's: it takes the owners' first, by this call, once, with its complete set of owners. */
+  def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = AccountReads.unstated("lockOwners")
+  /** Takes the credential's own exclusion and answers whether the credential is live, as `live` judges it. While
+    * the unit lasts no other unit ends that credential: of two units that pin or end one credential, one takes
+    * effect after the other, or one fails with the store's `conflict-with-writer`. It excludes no other credential
+    * and no other unit of the owner, and takes no owner's exclusion. PostgreSQL: a lock on the credential's row in
+    * the library's table, for writing on a session and shared on a token; every removal of a session and every
+    * revocation, rewrite or removal of a token writes that row and so waits for it. In memory: one unit at a time.
+    * ClickHouse: nothing to take; of two units that write, the one that commits second is refused. */
+  def pin(users: Vector[AccountUser], credential: AccountCredential): Boolean = AccountReads.unstated("pin")
+  /** A sign-out by the credential, under the session's pin alone: it pins, judges and removes, for a caller that
+    * holds no secret. A bearer's credential is `forbidden`; a session that is not live is `unauthorized`, and
+    * nothing is removed. It neither takes the owner's exclusion nor waits for a unit that holds it; `logout`, by the
+    * secret and under the owner's exclusion, is what the account plane calls. */
+  def endSession(users: Vector[AccountUser], session: AccountCredential): Unit = AccountReads.unstated("endSession")
+  /** The library's own sessions of this unit, as an object to pass calls on to: for a service that puts sessions of
+    * its own between the imperative core and the library's (`imperativeOver`), and adds its part to each call. It
+    * is also the library's part of the identity history (`retained`: a fingerprint row under the name). `directory`
+    * reads the merged directory and is asked again on every call. What these sessions remove, the service's effects
+    * are told of ([[AccountEffects]]). */
+  def sessions(directory: () => Vector[AccountUser]): AccountSessions & IdentityHistory = AccountReads.unstated("sessions")
+  /** The imperative core in this unit over the sessions a service gives: `imperative` builds it over the library's
+    * own. `history` is the whole identity history the core asks: the service's own beside the library's, which
+    * `sessions` answers. Nothing is recorded for a lifecycle: the service's sessions see every call. */
+  def imperativeOver(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory,
+    derived: Derived, clock: Clock): ImperativeAccounts = AccountReads.unstated("imperativeOver")
 }
 /** The account storage as units of work, one per call.
   *
@@ -262,10 +332,14 @@ object ConnectionTransactions {
 
 /** `AccountStore` over the shared tables (`AccountSql`, `ImperativeAccountSql`, `IndexingPreferenceSql`). Owner keys
   * are the user ids. `history` adds the service's own retained identities to the fingerprint rows. `rules` are the
-  * service's choices about its tokens ([[AccountRules]]); without them the standard ones. */
-final class SharedAccountStorage(transactions: ConnectionTransactions, history: (Connection, IdentityHistory) => IdentityHistory, rules: AccountRules) extends AccountStorage {
+  * service's choices about its tokens ([[AccountRules]]); without them the standard ones. `effects` gives, for the
+  * connection of a unit, what the service changes with the account rows in that unit ([[AccountEffects]]); without
+  * it none. */
+final class SharedAccountStorage(transactions: ConnectionTransactions, history: (Connection, IdentityHistory) => IdentityHistory, rules: AccountRules,
+    effects: Connection => AccountEffects) extends AccountStorage {
+  def this(transactions: ConnectionTransactions, history: (Connection, IdentityHistory) => IdentityHistory, rules: AccountRules) =
+    this(transactions, history, rules, _ => AccountEffects.none)
   def this(transactions: ConnectionTransactions, history: (Connection, IdentityHistory) => IdentityHistory) = this(transactions, history, AccountRules.standard)
-  private val sql = AccountSql.under(rules)
   def transaction[A](work: AccountStore => A): IO[A] = transactions.transaction(c => work(new Store(c)))
   /** A transaction as `transaction`'s, under read committed: each statement reads the state at its own start. */
   def read[A](work: AccountReads => A): IO[A] = transactions.transaction(c => work(new Reads(c)))
@@ -275,16 +349,16 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
     * configuration being installed, then the reconciliation. An error `check` raises refuses the installation, and
     * nothing of it is written. */
   def checked[S <: AccountSnapshot[S]](check: (Connection, S) => Unit): DeclaredInstallation[S] = DeclaredInstallation.Own(s =>
-    transactions.transaction(c => ImperativeAccountSql.installDeclared(c, s.declared) {
-      check(c, s)
-      sql.reconcile(c, s.users)
-    }))
+    transactions.transaction(c => AccountSql.under(rules, effects(c)).installChecked(c, s.imperative, s.declared, s.users, None)(check(c, s))))
   /** [[AccountReads]] on `connection`, in the transaction its owner runs: for a transaction of the service's own on the
     * database of the shared tables that reads the accounts beside its own rows (a unit of the service that judges its
     * caller), with the statements of a unit of work that only reads. Nothing is committed, rolled back or closed here:
     * the transaction is the caller's, and under read committed each statement reads the state at its own start. */
   def reads(connection: Connection): AccountReads = new Reads(connection)
+  /** The operations of a unit that only reads: no effect is ever told by one. */
+  private val reading = AccountSql.under(rules)
   private class Reads(c: Connection) extends AccountReads {
+    protected def sql: AccountSqlOperations = reading
     def directory(settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser] = ImperativeAccountSql.directory(c, settings, declared)
     def activeImperativeUsers(): Int = Using.resource(c.prepareStatement("SELECT count(*) FROM ponygirls_imperative_users WHERE status='active'")) { statement =>
       Using.resource(statement.executeQuery()) { result => result.next(); result.getInt(1) }
@@ -294,8 +368,23 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
     def tokens(owner: String): Vector[AccountToken] = sql.tokens(c, owner)
     def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
       ImperativeAccountSql.administrator(c, settings, declared, userId)
+    override def live(users: Vector[AccountUser], credential: AccountCredential): Boolean = sql.live(c, users, credential)
+    override def grant(users: Vector[AccountUser], secret: String): Option[AccountGrant] = sql.grant(c, users, secret)
+    override def grant(users: Vector[AccountUser], bearer: AccountCredential): Option[AccountGrant] = sql.grant(c, users, bearer)
   }
   private final class Store(c: Connection) extends Reads(c) with AccountStore {
+    /** The service's effects over this unit's connection, and the operations that tell them. */
+    private val unitEffects = effects(c)
+    private val writing = AccountSql.under(rules, unitEffects)
+    override protected def sql: AccountSqlOperations = writing
+    override def install(imperative: Option[ImperativeSettings], declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]]): Unit =
+      sql.install(c, imperative, declared, users, managed)
+    override def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = sql.lockOwners(c, declarative, imperative)
+    override def pin(users: Vector[AccountUser], credential: AccountCredential): Boolean = sql.pin(c, users, credential)
+    override def endSession(users: Vector[AccountUser], session: AccountCredential): Unit = sql.endSession(c, users, session)
+    override def sessions(directory: () => Vector[AccountUser]): AccountSessions & IdentityHistory = new SharedAccountSessions(c, identity, directory, rules, unitEffects)
+    override def imperativeOver(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory,
+        derived: Derived, clock: Clock): ImperativeAccounts = ImperativeAccountSql.accounts(c, settings, declared, sessions, history, derived, clock)
     def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = ImperativeAccountSql.installDeclared(c, declared)(sql.reconcile(c, users))
     def loginReplacing(users: Vector[AccountUser], login: String, password: String, derived: Derived, previous: Option[String]): AccountLogin =
       sql.loginReplacing(c, users, login, password, derived, previous)
@@ -305,8 +394,8 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
     def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = sql.revoke(c, users, session, id)
     def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
         derived: Derived, clock: Clock, record: LifecycleRecord): ImperativeAccounts = {
-      val sessions = new SharedAccountSessions(c, identity, directory, rules)
-      ImperativeAccountSql.accounts(c, settings, declared, new RecordingSessions(sessions, record), history(c, sessions), derived, clock)
+      val sessions = new SharedAccountSessions(c, identity, directory, rules, unitEffects)
+      ImperativeAccountSql.accounts(c, settings, declared, new RecordingSessions(sessions, sessions.establishing, record), history(c, sessions), derived, clock)
     }
     def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = IndexingPreferenceSql.store(c, service, policy)
   }
