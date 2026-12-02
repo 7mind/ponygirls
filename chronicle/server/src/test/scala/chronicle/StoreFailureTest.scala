@@ -300,7 +300,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     * boundary of fragment 10 covers a prefix of it. */
   private def window: IngestRequest = ClaimOrderFixtures.messages(16)
 
-  RaisedAs.values.foreach { as => test(s"a lane's claim of the waiting order that the store refuses for another writer is made again as today's claim is: the job is claimed once and completes, the models called once (raised $as)") {
+  RaisedAs.values.foreach { as => on(StorePart.Content,StorePart.Jobs,StorePart.Publications)(s"a lane's claim of the waiting order that the store refuses for another writer is made again as today's claim is: the job is claimed once and completes, the models called once (raised $as)") {
     adapter.store(ClaimOrderFixtures.waiting(Fixtures.config())) { f =>
       val claimed="job claimed jobId=J lane=2 laneKind=fresh class=fresh step=Preferred reclaimed=false invalidated=false leaseEndedSeconds=N waitingSeconds=N"
       madeAgain(Claim,as,(Kept(complete,List("none"),0,(1,1),WorkerEvidence(1,1,0)),(1,1),claimed::accepted::published)) { arm =>
@@ -313,7 +313,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }}
 
-  test("a large job's deferral that the store refuses for another writer is made again: the job is back in the queue with its window count, its attempt not charged and no hold, and no model was called") {
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a large job's deferral that the store refuses for another writer is made again: the job is back in the queue with its window count, its attempt not charged and no hold, and no model was called") {
     adapter.store(ClaimOrderFixtures.waiting(Fixtures.config())) { f =>
       val total=LargeJobs.windows+1
       val lines=List("job claimed jobId=J lane=2 laneKind=fresh class=fresh step=Preferred reclaimed=false invalidated=false leaseEndedSeconds=N waitingSeconds=N",
@@ -332,7 +332,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }
 
-  test("with annotation continuations a kept answer's write that the store refuses for another writer is made again: the answer is kept once and only the rest of the window is asked, as without the refusal") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("with annotation continuations a kept answer's write that the store refuses for another writer is made again: the answer is kept once and only the rest of the window is asked, as without the refusal") { withStore { f =>
     val config=ModelFixtures.continuations(f.config)
     val expected=(Kept(complete,List("continued","accepted(1)"),0,(1,1),WorkerEvidence(1,2,1)),(2,1),continued::s"$accepted continuedWindows=1 resumedWindows=0"::published)
     madeAgain(ContinueAnnotation,RaisedAs.Common,expected) { arm =>
@@ -345,7 +345,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }}
 
-  test("with annotation continuations a rejection's record after a kept prefix that the store refuses for another writer is made again: the rejection is recorded once, the prefix stays, and the rest is asked again in the same attempt") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("with annotation continuations a rejection's record after a kept prefix that the store refuses for another writer is made again: the rejection is recorded once, the prefix stays, and the rest is asked again in the same attempt") { withStore { f =>
     val config=ModelFixtures.continuations(f.config)
     val expected=(Kept(complete,List("continued","model-output-invalid","accepted(1)"),0,(1,1),WorkerEvidence(1,3,2)),(3,1),List(continued,rejected(2,2),s"$accepted continuedWindows=1 resumedWindows=0"):::published)
     madeAgain(RejectAnnotation,RaisedAs.Classified,expected) { arm =>
@@ -358,7 +358,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }}
 
-  test("the renewal of the lease between two asks of a window, refused for another writer, is made again: after a rejection, after a kept answer and after a rejection in a window's chain the next ask follows in the same attempt") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("the renewal of the lease between two asks of a window, refused for another writer, is made again: after a rejection, after a kept answer and after a rejection in a window's chain the next ask follows in the same attempt") { withStore { f =>
     val chain=ModelFixtures.continuations(f.config)
     /** One window whose first ask is followed by a renewal and a second ask. The renewal beside the attempt, 30 s
       * after its start, has not come by then: the store is asked for the one renewal of the two asks. */
@@ -381,7 +381,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
       new Lane(f,chain,answer=call => if(call==1) rejection else IO.unit))
   }}
 
-  test("with annotation continuations the discard of a stored partial answer that the store refuses for another writer is made again: the partial is discarded once and the whole window asked once, as without the refusal") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("with annotation continuations the discard of a stored partial answer that the store refuses for another writer is made again: the partial is discarded once and the whole window asked once, as without the refusal") { withStore { f =>
     val config=ModelFixtures.continuations(f.config)
     val discarded="annotation partial discarded jobId=J fence=F windowOrdinal=0 totalWindows=1 reason=carry"
     val expected=(Kept(complete,List("continued","none","accepted(0)"),0,(1,1),WorkerEvidence(1,3,1)),(1,1),discarded::s"$accepted continuedWindows=0 resumedWindows=0"::published)
@@ -400,7 +400,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }}
 
-  test("the discard of embedding parts accepted under another batch size that the store refuses for another writer is made again: the parts are discarded once and the window embedded once under the current size, the annotation not asked again") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("the discard of embedding parts accepted under another batch size that the store refuses for another writer is made again: the parts are discarded once and the window embedded once under the current size, the annotation not asked again") { withStore { f =>
     def configured(batch: Int): Config = f.config.copy(indexing=f.config.indexing.copy(embeddingBatchSize=batch))
     val discarded="accepted work discarded jobId=J fence=F windowOrdinal=0 totalWindows=1 stage=embedding discardedParts=2 currentParts=2 embeddingBatchSize=4"
     val expected=(Kept(complete.copy(attempts=2),List("none"),0,(1,2),WorkerEvidence(2,1,0)),(0,2),discarded::"windows accepted jobId=J fence=F totalWindows=1 reusedDecisions=0 reusedEmbeddingParts=0"::published)
@@ -418,7 +418,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }}
 
-  test("a provider hold's record that the store refuses for another writer is made again at once: the job is held once for the provider's refusal, its attempt refunded, and the model is asked again only when the hold has ended") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a provider hold's record that the store refuses for another writer is made again at once: the job is held once for the provider's refusal, its attempt refunded, and the model is asked again only when the hold has ended") { withStore { f =>
     val config=f.config.copy(indexing=f.config.indexing.copy(providerBackoff=true))
     val failed="window failed jobId=J fence=F windowOrdinal=0 totalWindows=1 stage=annotation annotationAttempt=1 annotationRejectionLimit=5 code=model-http exceptionClass=chronicle.ModelHttpStatus origin=O reason=http-status httpStatus=503 structure={}"
     val held="job held jobId=J code=model-http httpStatus=503 stage=Annotation class=refunded hold=1 holdEnds=T reservation=1"
@@ -536,7 +536,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     if(raised.endsRecord) unrecorded(Jobs.transientCode,new Lane(f,f.config)) { failures => failures.refuse(WindowWork,unavailable,1); failures.refuse(HoldTransient,raised.raise,1) }
   }
 
-  test("the worker's lines of a failure as PostgreSQL's adapter classifies it are what they were, for every class PostgreSQL raises: `job claim failed`, `job failed`, `job held` and `job failure not recorded` name the runtime's failure and its SQLSTATE, and no field more") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("the worker's lines of a failure as PostgreSQL's adapter classifies it are what they were, for every class PostgreSQL raises: `job claim failed`, `job failed`, `job held` and `job failure not recorded` name the runtime's failure and its SQLSTATE, and no field more") { withStore { f =>
     assertEquals(postgresFailures.map(_.failureClass).toSet,StorageFailureClass.values.toSet--StorageFailureClass.beyondPostgres,"every class PostgreSQL raises")
     postgresFailures.foreach { raised =>
       claimLine(f,raised)
@@ -545,21 +545,22 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }}
 
+  // A case of every store, whatever parts it has: a claim that the failing store fails is not asked of the store under it.
   test("`job claim failed` names the class's code of a claim's failure in the stores' common vocabulary, in a last field storageCode: a refusal beyond the repeats, a unit too large, too long, and an unknown outcome") { withStore { f =>
     secondStoreFailures.foreach(claimLine(f,_))
   }}
 
-  test("`job failed` names the class's code of a charged failure in the stores' common vocabulary: a job that fails for a unit too large, or for an unknown outcome, is told from a fault") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("`job failed` names the class's code of a charged failure in the stores' common vocabulary: a job that fails for a unit too large, or for an unknown outcome, is told from a fault") { withStore { f =>
     assertEquals(secondStoreFailures.filterNot(_.held).map(_.name),List("unit-too-large","unit-too-large, classified","unit-too-large, with what the backend reported","outcome-unknown"))
     secondStoreFailures.filterNot(_.held).foreach(chargedLine(f,_))
   }}
 
-  test("`job held`, and `job failed` after the last hold in a row, name the class's code of the failure that is not charged: a refusal beyond the repeats and a unit that ran too long") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("`job held`, and `job failed` after the last hold in a row, name the class's code of the failure that is not charged: a refusal beyond the repeats and a unit that ran too long") { withStore { f =>
     assertEquals(secondStoreFailures.filter(_.held).map(_.name),List("conflict-with-writer","conflict-with-writer, classified","unit-too-long"))
     secondStoreFailures.filter(_.held).foreach(heldLines(f,_))
   }}
 
-  test("`job failure not recorded` names the class's code of the record's failure: a record of a charged failure refused beyond the repeats, too large, too long or of an unknown outcome, and a hold's record refused as too large") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("`job failure not recorded` names the class's code of the record's failure: a record of a charged failure refused beyond the repeats, too large, too long or of an unknown outcome, and a hold's record refused as too large") { withStore { f =>
     assertEquals(secondStoreFailures.filter(_.endsRecord).map(_.name),List("unit-too-large","unit-too-large, classified","unit-too-large, with what the backend reported"))
     secondStoreFailures.foreach(unrecordedLines(f,_))
   }}
