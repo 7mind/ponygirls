@@ -771,6 +771,11 @@ derivations run one after another again, as they did inside its unit of work bef
 - **State.** An account has an entry exactly while it has a request in the gate (at most two); the entry leaves
   with the last of them, so the state is bounded by the requests in flight and not by the accounts ever seen.
 
+The share bounds an account, not accounts in aggregate: nine accounts acting together, each with its one derivation
+and its one waiter, can still fill the process's bound of 2 places and 16 waiters on these routes (where sign-up
+activates an account at once, nine fit inside the sign-up windows), and other callers' proofs are then `503` as
+before.
+
 Recorded, not built (fix 1):
 
 - The credential gate is held across the whole sign-in: its two transactions, their
