@@ -318,6 +318,10 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     val uploads=s.uploads(s.config,UploadPolicy(lease,UploadPolicy.production.liveAttemptsPerOwner)); val archive=s.archive
     val (identity,_)=ingested(s)
     val whole=head++answer
+    /** Which try of its intent the attempt is and its recorded phase: an attempt's record but for `cleaned`, which
+      * says nothing before a pass (when what an ended attempt received goes is its store's, UploadStore, ''What is
+      * kept''). */
+    def tried(id: UUID): Option[(Int,UploadPhase)] = s.uploadRecord(id).map(record => (record.attempt,record.phase))
     // An attempt holds its source whatever it is to become: a source that does not exist yet, a replacement, an append.
     val fresh=source()
     val unborn=uploads.open("a",declaration(fresh,0,head,None)).uploadId
@@ -332,7 +336,7 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(code(archive.ingest("a",request(identity,1,whole))),"upload-busy")
     uploads.abort("a",first)
     val second=uploads.open("a",declaration(identity,1,whole,Some(head))).uploadId
-    assertEquals(s.uploadRecord(first).map(_.phase),Some(UploadPhase.Aborted))
+    assertEquals(tried(first),Some((1,UploadPhase.Aborted)))
     send(uploads,"a",second,part(0,answer))
     // The lease ends: the attempt holds its source no longer, though nothing has recorded it Expired.
     s.advance(lease)
@@ -341,7 +345,7 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(code(archive.ingest("a",request(identity,2,whole))),"conflict","an ingest refused for its revision")
     assertEquals(s.uploadRecord(second).map(_.phase),Some(UploadPhase.Open),"a refused unit records nothing")
     assertEquals(archive.ingest("a",request(identity,1,whole)).revision,2)
-    assertEquals(s.uploadRecord(second).map(_.phase),Some(UploadPhase.Expired),"the ingest that stored a revision recorded it")
+    assertEquals(tried(second),Some((1,UploadPhase.Expired)),"the ingest that stored a revision recorded it")
     assertEquals(code(send(uploads,"a",second,part(1,more))),"upload-expired")
     // An open that starts an attempt records the one whose lease ended.
     val third=uploads.open("a",declaration(identity,2,whole++more,Some(whole))).uploadId
@@ -351,9 +355,11 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     send(uploads,"a",fourth,part(0,more))
     assertEquals(uploads.commit("a",fourth).revision,3)
     // What the ended attempts received is gone after a pass at the latest (a store may have removed it when the next
-    // writer came: PostgreSQL's tail takeover, which UploadBoundaryTest holds).
+    // writer came: PostgreSQL's tail takeover, which UploadBoundaryTest holds). The attempts, each the first of an
+    // intent of its own, as the store keeps them then.
     pass(s)
-    assertEquals(List(first,second,third).map(id => (s.uploadRecord(id).map(_.cleaned),s.stagedMessages(id))),List.fill(3)((Some(true),0)))
+    assertEquals(List(first,second,third,fourth).map(id => (s.uploadRecord(id),s.stagedMessages(id))),
+      List(UploadPhase.Aborted,UploadPhase.Expired,UploadPhase.Expired,UploadPhase.Committed).map(phase => (Some(UploadRecord(1,phase,true)),0)))
   }}
 
   test("an owner has at most the policy's number of live attempts: one more is upload-busy until one ends or its lease ends") { store { s =>
