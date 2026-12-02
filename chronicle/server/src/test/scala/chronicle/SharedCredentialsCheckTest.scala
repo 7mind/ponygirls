@@ -1,0 +1,221 @@
+package chronicle
+
+import java.nio.file.{Files,Path}
+import java.sql.Connection
+import java.util.UUID
+
+/** The operator's count of what the move of the credential store onto the shared account library will find,
+  * scripts/check-shared-credentials.sql (slice C1; docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md,
+  * 4.6 with the amendments A1 and A3), run exactly as the operator runs it (psql -f), in both of its modes, against a
+  * database of the case's own that this release started (OwnedDatabase): without credentials, and with rows of every
+  * kind it counts, planted with plain SQL, since most of them no release writes. Every expected count is derived from
+  * the planted rows, each of which says what it is. */
+final class SharedCredentialsCheckTest extends munit.FunSuite {
+  import OwnedDatabase.{connected,service}
+  private val check=Path.of("scripts","check-shared-credentials.sql")
+  private val uuid="[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+  private final case class Checked(exit: Int,lines: List[String],err: String) {
+    def keys: List[String] = lines.map(_.takeWhile(_!='|'))
+    def counters: Map[String,String] = lines.filterNot(_.startsWith("CSC.list.")).map { line => val separator=line.indexOf('|'); line.take(separator) -> line.drop(separator+1) }.toMap
+    def listed: List[String] = lines.collect { case line if line.startsWith("CSC.list.token|") => line.stripPrefix("CSC.list.token|") }
+  }
+  /** The script as the operator runs it, with a search path that does not reach the service's tables. */
+  private def checked(config: Config,mode: Option[String]=None,options: String="-c search_path=csc_nowhere"): Checked = {
+    Check(Files.isRegularFile(check),"test",s"missing check $check")
+    val psql=Path.of(sys.env.getOrElse("POSTGRES_HOME",throw DomainError("test","POSTGRES_HOME required (nix develop .#chronicle)")),"bin","psql").toString
+    val address=config.jdbcUrl.stripPrefix("jdbc:postgresql://").takeWhile(_!='/')
+    val connection=Map("PGHOST"->address.takeWhile(_!=':'),"PGPORT"->address.dropWhile(_!=':').drop(1),"PGUSER"->config.databaseUser,"PGPASSWORD"->Fixtures.databasePassword,
+      "PGDATABASE"->OwnedDatabase.name(config),"PGOPTIONS"->options)
+    val ran=CheckChild.run(List(psql,"-X","-q","-v","ON_ERROR_STOP=1")++mode.toList.flatMap(value => List("-v",s"mode=$value"))++List("-f",check.toString),sys.env,connection,CheckChild.limit)
+    Checked(ran.exit,ran.out.linesIterator.toList,ran.err)
+  }
+  /** A database of the case's own, started by this release. */
+  private def started(run: (Config,Database) => Unit): Unit = OwnedDatabase.created("shared_credentials")(config => service(config) { db => db.initialize(); run(config,db) })
+  private val counts=List("CSC.sessions.total","CSC.sessions.owners","CSC.sessions.with_an_end","CSC.sessions.not_carried","CSC.sessions.past_their_end","CSC.sessions.of_disabled_owners",
+    "CSC.sessions.hash_not_sha256","CSC.tokens.total","CSC.tokens.issued_active","CSC.tokens.issued_revoked","CSC.tokens.configured","CSC.tokens.with_job_operations","CSC.tokens.of_disabled_owners",
+    "CSC.tokens.not_carriable","CSC.tokens.not_carriable.name","CSC.tokens.not_carriable.scopes","CSC.tokens.not_carriable.created_at","CSC.tokens.not_carriable.hash","CSC.tokens.info_id_differs",
+    "CSC.tokens.name_control_char","CSC.tokens.most_active_of_one_owner","CSC.tokens.most_revoked_of_one_owner","CSC.tokens.scope.Ingest","CSC.tokens.scope.Read","CSC.tokens.scope.Raw",
+    "CSC.tokens.scope.other","CSC.receipts.naming_a_token","CSC.users.total","CSC.users.enabled","CSC.users.id_empty","CSC.users.id_over_128","CSC.users.login_empty","CSC.users.outside_library_rule",
+    "CSC.users.credential_not_pbkdf2","CSC.shared.tables_present")
+  private val shared=List("CSC.shared.users","CSC.shared.sessions","CSC.shared.tokens")
+  private def keys(sharedRows: Boolean): List[String] = ("CSC.database"::counts)++(if(sharedRows) shared else Nil):+"CSC.result"
+  private def numbers(ran: Checked): Map[String,String] = ran.counters--List("CSC.database","CSC.result")
+  /** The digest of a secret that nobody has. */
+  private def digest(): String = Wire.hash(Wire.secret())
+
+  test("a started database without credentials: every count of sessions, tokens and receipts is 0, the users are the three declared, the shared tables are there and empty; the last line is CSC.result|complete, exit 0; without the shared tables their rows are not printed") { started { (config,db) =>
+    val ran=checked(config)
+    assertEquals((ran.exit,ran.keys,ran.lines.last),(0,keys(sharedRows=true),"CSC.result|complete"),ran.err)
+    val expected=(counts++shared).map(_ -> "0").toMap++Map("CSC.users.total"->"3","CSC.users.enabled"->"3","CSC.shared.tables_present"->"3")
+    assertEquals(numbers(ran),expected)
+    assertEquals(ran.counters("CSC.database"),OwnedDatabase.name(config))
+    // The same counts in the list mode and under the mode's own name, and nothing listed.
+    List(Some("list"),Some("count")).foreach { mode => val again=checked(config,mode); assertEquals((again.exit,again.lines),(0,ran.lines),again.err) }
+    // A database that only earlier releases started has none of the shared tables.
+    db.transaction { c => Sql.exec(c,"DROP TABLE ponygirls_account_users,ponygirls_account_sessions,ponygirls_account_tokens"); () }
+    val earlier=checked(config)
+    assertEquals((earlier.exit,earlier.keys,earlier.lines.last),(0,keys(sharedRows=false),"CSC.result|complete"),earlier.err)
+    assertEquals(numbers(earlier),expected--shared+("CSC.shared.tables_present"->"0"))
+  }}
+
+  test("planted rows of every kind are counted, each once under each count it belongs to; the default run prints nothing but counts; mode=list prints, beside the same counts, exactly the ids of the token rows that cannot be carried and nothing else of a row") { started { (config,db) =>
+    val astral=new String(Character.toChars(0x1F600))
+    val (past,future)=("clock_timestamp()-interval '1 hour'","clock_timestamp()+interval '1 hour'")
+    val scopes16=(1 to 16).map(n => f"s$n%02d").toList
+    def list(scopes: List[String]): String = scopes.map(scope => "\""+scope+"\"").mkString("[",",","]")
+    val notCarriable=List.newBuilder[UUID]
+    db.transaction { c =>
+      // ---- users, beside the three declared ones (enabled, with a password hash): 13 rows, 2 of them enabled ----
+      def user(id: String,login: String,enabled: Boolean=false,credential: String="x"): Unit = { Sql.exec(c,"INSERT INTO ch_users(id,login,enabled,credential) VALUES(?,?,?,?)",id,login,enabled,credential); () }
+      user("","empty-id")                                          // id_empty
+      user("x"*129,"long-id")                                      // id_over_128
+      user("y"*127+astral,"astral-id")                             // id_over_128: 128 characters, 129 UTF-16 code units
+      user("z"*128,"boundary-id")                                  // none: 128
+      user("empty-login","")                                       // login_empty
+      user("long-login","l"*129)                                   // outside_library_rule
+      user("astral-login","m"*127+astral)                          // outside_library_rule: 129 UTF-16 code units
+      user("boundary-login","n"*128)                               // none: 128
+      user("tab-login","tab\tlogin")                               // outside_library_rule: U+0009
+      user("c1-login","next\u0085line")                            // outside_library_rule: U+0085, a control character that is no ASCII
+      user("del-login","del\u007Flogin")                           // outside_library_rule: U+007F
+      user("plain-credential","plain-credential",enabled=true,credential="not a password hash")                           // credential_not_pbkdf2
+      user("long-credential","long-credential",enabled=true,credential="pbkdf2-sha256$600000$"+"A"*250+"$"+"A"*44)        // credential_not_pbkdf2: over 256 characters
+      // ---- sessions: 7 rows of 5 owners ----
+      def session(owner: String,hash: String=digest(),expires: String="NULL"): Unit = { Sql.exec(c,s"INSERT INTO ch_sessions(hash,owner,expires) VALUES(?,?,$expires)",hash,owner); () }
+      session("a")                                                 // carried
+      session("a",expires=future)                                  // carried; with_an_end
+      session("b",expires=past)                                    // with_an_end, past_their_end
+      session("empty-login")                                       // of_disabled_owners
+      session("c",hash="not-a-digest")                             // hash_not_sha256
+      session("long-login",expires=past)                           // with_an_end, past_their_end and of_disabled_owners: not carried, once
+      session("c",hash=digest().toUpperCase)                       // hash_not_sha256: upper case
+      // ---- tokens: 12 that can be carried, 25 that cannot ----
+      /** A token's `info` as the server writes it, each of the three values as its JSON text; an empty one is left out. */
+      def info(id: UUID,name: String="\"planted\"",scopes: String="[\"Read\"]",created: String="\"2026-12-01T10:00:00Z\""): String =
+        List(Some("\"id\":\""+id+"\""),Option.when(name.nonEmpty)("\"name\":"+name),Option.when(scopes.nonEmpty)("\"scopes\":"+scopes),Option.when(created.nonEmpty)("\"createdAt\":"+created),
+          Some("\"revoked\":false")).flatten.mkString("{",",","}")
+      def token(carried: Boolean,json: UUID => String=info(_),owner: String="a",hash: String=digest(),revoked: Boolean=false,configured: Boolean=false,jobs: Boolean=false): UUID = {
+        val id=UUID.randomUUID()
+        Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info,revoked,static_config,operate_jobs) VALUES(?,?,?,?::jsonb,?,?,?)",id,owner,hash,json(id),revoked,configured,jobs)
+        if(!carried) notCarriable+=id
+        id
+      }
+      token(true,info(_,scopes=list(List("Read","Raw")),created="\"2026-12-01T10:00:00.123456789Z\""))  // nine decimals
+      token(true,info(_,scopes=list(List("Ingest"))),revoked=true)                                          // issued_revoked
+      token(true,info(_,scopes=list(List("Ingest")),created="\"2026-12-01T10:00:00.123Z\""),owner="b",configured=true)   // configured
+      token(true,jobs=true)                                                                                 // with_job_operations
+      token(true,owner="empty-login")                                                                       // of_disabled_owners
+      token(true,info(_,name="\"tab\\there\""))                                                             // name_control_char: carried as it is
+      token(true,_ => info(UUID.randomUUID()))                                                              // info_id_differs
+      token(true,info(_,scopes=list(List("Read","Custom"))))                                                // a scope that is no typed one
+      token(true,info(_,scopes=list(scopes16)))                                                             // 16 scopes
+      token(true,info(_,scopes=list(scopes16.take(15))),jobs=true)                                          // 15 scopes and the right
+      token(true,owner="b",revoked=true,configured=true)                                                    // configured, whatever its row says of revocation
+      token(true,info(_,name="\""+"n"*200+"\""))                                                            // a name of 200 characters: carried as it is
+      token(false,info(_,name=""))                                                                          // .name: none
+      token(false,info(_,name="null"))                                                                      // .name: null
+      token(false,info(_,name="\"\""))                                                                      // .name: empty
+      token(false,info(_,name="7"))                                                                         // .name: a number
+      token(false,info(_,scopes=""))                                                                        // .scopes: none
+      token(false,info(_,scopes="\"Read\""))                                                                // .scopes: no array
+      token(false,info(_,scopes="[]"))                                                                      // .scopes: empty
+      token(false,info(_,scopes=list(List("Read","Read"))))                                                 // .scopes: not distinct
+      token(false,info(_,scopes="[\"Read\",1]"))                                                            // .scopes: an element that is no text
+      token(false,info(_,scopes=list(List("Read",""))))                                                     // .scopes: an empty text
+      token(false,info(_,scopes=list(scopes16:+"s17")))                                                     // .scopes: 17
+      token(false,info(_,scopes=list(scopes16)),jobs=true)                                                  // .scopes: 16 and the right
+      token(false,info(_,scopes=list(List("Read","OperateJobs"))),jobs=true)                                // .scopes: the right's scope twice once it is carried
+      token(false,info(_,scopes="[\"Read\",\"ta\\tb\"]"))                                                   // .scopes: a control character
+      token(false,info(_,scopes="[]"),jobs=true)                                                            // .scopes: empty, with the right
+      token(false,info(_,created=""))                                                                       // .created_at: none
+      token(false,info(_,created="\"yesterday\""))                                                          // .created_at: not the form
+      token(false,info(_,created="\"2026-13-45T25:61:61Z\""))                                               // .created_at: the form, and no time
+      token(false,info(_,created="\"2026-12-01T10:00:00+01:00\""))                                          // .created_at: an offset
+      token(false,info(_,created="20261201"))                                                               // .created_at: a number
+      token(false,info(_,created="\"2026-12-01T10:00:00.1234567890Z\""))                                    // .created_at: ten decimals
+      token(false,hash="not-a-digest")                                                                      // .hash
+      token(false,hash=digest().toUpperCase)                                                                // .hash: upper case
+      token(false,_ => "{}",hash="also-not-a-digest")                                                       // .name, .scopes, .created_at, .hash; info_id_differs
+      token(false,_ => "[]")                                                                                // .name, .scopes, .created_at; info_id_differs
+      // ---- receipts: two that name a token (one of them a token that is gone), one that names none ----
+      List(Some(UUID.randomUUID()),Some(UUID.randomUUID()),None).foreach {
+        case Some(actor) => Sql.exec(c,"INSERT INTO ch_mutations(owner,request_id,digest,result,token) VALUES('a',?,'synthetic','{}'::jsonb,?)",UUID.randomUUID(),actor)
+        case None => Sql.exec(c,"INSERT INTO ch_mutations(owner,request_id,digest,result) VALUES('a',?,'synthetic','{}'::jsonb)",UUID.randomUUID())
+      }
+      // ---- the shared tables: 1 user, 2 sessions, 3 tokens ----
+      Sql.exec(c,"INSERT INTO ponygirls_account_users(id,identity,enabled) VALUES('a',?,true)",digest())
+      (1 to 2).foreach(n => Sql.exec(c,"INSERT INTO ponygirls_account_sessions(id,owner,digest,password_identity) VALUES(?,'a',?,?)",s"session-$n",digest(),digest()))
+      (1 to 3).foreach(n => Sql.exec(c,"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at) VALUES(?,'a',?,'synthetic',now())",s"token-$n",digest()))
+      ()
+    }
+    val refused=notCarriable.result()
+    assertEquals(refused.size,25)
+    val expected=Map(
+      "CSC.sessions.total"->"7","CSC.sessions.owners"->"5","CSC.sessions.with_an_end"->"3","CSC.sessions.not_carried"->"5",
+      "CSC.sessions.past_their_end"->"2","CSC.sessions.of_disabled_owners"->"2","CSC.sessions.hash_not_sha256"->"2",
+      "CSC.tokens.total"->"37","CSC.tokens.issued_active"->"34","CSC.tokens.issued_revoked"->"1","CSC.tokens.configured"->"2",
+      "CSC.tokens.with_job_operations"->"5","CSC.tokens.of_disabled_owners"->"1",
+      "CSC.tokens.not_carriable"->"25","CSC.tokens.not_carriable.name"->"6","CSC.tokens.not_carriable.scopes"->"13",
+      "CSC.tokens.not_carriable.created_at"->"8","CSC.tokens.not_carriable.hash"->"3",
+      "CSC.tokens.info_id_differs"->"3","CSC.tokens.name_control_char"->"1",
+      // a: every token but the three of b and of the disabled owner, less its revoked one. Revoked: one of a, one of b.
+      "CSC.tokens.most_active_of_one_owner"->"33","CSC.tokens.most_revoked_of_one_owner"->"1",
+      // Read: 8 of the carried rows' lists, 18 of the others'. other: Custom, 16+15 of the carried; "", 17+16, OperateJobs, the one with a tab.
+      "CSC.tokens.scope.Ingest"->"2","CSC.tokens.scope.Read"->"26","CSC.tokens.scope.Raw"->"1","CSC.tokens.scope.other"->"68",
+      "CSC.receipts.naming_a_token"->"2",
+      "CSC.users.total"->"16","CSC.users.enabled"->"5","CSC.users.id_empty"->"1","CSC.users.id_over_128"->"2","CSC.users.login_empty"->"1",
+      "CSC.users.outside_library_rule"->"5","CSC.users.credential_not_pbkdf2"->"2",
+      "CSC.shared.tables_present"->"3","CSC.shared.users"->"1","CSC.shared.sessions"->"2","CSC.shared.tokens"->"3")
+    val ran=checked(config)
+    assertEquals((ran.exit,ran.keys,ran.lines.last),(0,keys(sharedRows=true),"CSC.result|complete"),ran.err)
+    assertEquals(numbers(ran),expected)
+    // Counts only: no id of a token, and no login, owner, name, hash or stored text of a planted row.
+    def rowTexts(printed: String): List[String] = List("empty-login","long-login","tab-login","plain-credential","planted","Custom","not-a-digest","yesterday","synthetic","session-1","token-1").filter(printed.contains)
+    val printed=ran.lines.mkString("\n")
+    assertEquals((uuid.r.findFirstIn(printed),"[0-9a-fA-F]{64}".r.findFirstIn(printed).map(_ => "a digest"),rowTexts(printed)),(None,None,Nil))
+    assertEquals(ran.lines.filterNot(_.startsWith("CSC.database|")).map(_.dropWhile(_!='|').drop(1)).filterNot(value => value.matches("[0-9]+") || value=="complete"),Nil)
+    // The same counts whatever the session's search path.
+    assertEquals(checked(config,options="-c search_path=public").lines,ran.lines)
+    // mode=list: the same lines, and between the counts and the result one line for each row that cannot be carried,
+    // by its id (ch_tokens.id is a uuid: its canonical text), in the order of the ids, and nothing else of a row.
+    val listed=checked(config,Some("list"))
+    assertEquals(listed.exit,0,listed.err)
+    assertEquals(listed.lines.filterNot(_.startsWith("CSC.list.")),ran.lines)
+    assertEquals(listed.lines.dropWhile(!_.startsWith("CSC.list.")).takeWhile(_.startsWith("CSC.list.")).size,25,"the listed rows are one block")
+    assertEquals(listed.lines.takeWhile(!_.startsWith("CSC.list.")).size,ran.lines.size-1,"the list follows every count and precedes the result")
+    assertEquals(listed.listed,refused.map(_.toString).sorted)
+    assert(listed.listed.forall(_.matches(uuid)),"each listed id is a UUID in its canonical text")
+    val listedText=listed.lines.mkString("\n")
+    assertEquals(("[0-9a-fA-F]{64}".r.findFirstIn(listedText).map(_ => "a digest"),rowTexts(listedText)),(None,Nil))
+    assertEquals(numbers(listed)("CSC.tokens.not_carriable"),listed.listed.size.toString)
+  }}
+
+  test("a mode that is neither count nor list is refused, and nothing is counted: CSC.result|refused-unknown-mode, exit 3") { started { (config,_) =>
+    List("ids","LIST","").foreach { mode =>
+      val ran=checked(config,Some(mode))
+      assertEquals((ran.exit,ran.lines),(3,List("CSC.result|refused-unknown-mode")),s"mode=$mode: ${ran.err}")
+      assert(ran.err.contains("mode is count (the default) or list"),ran.err)
+    }
+  }}
+
+  test("a database in which the tables do not resolve is refused, and nothing is counted: without the service's tables, with a view under a table's name, with a token id that is no uuid column; CSC.result|refused-missing-objects, exit 3") {
+    PostgresAdapter.required()
+    def refusal(config: Config,missing: String): Unit = List(None,Some("list")).foreach { mode =>
+      val ran=checked(config,mode)
+      assertEquals((ran.exit,ran.lines),(3,List(s"CSC.missing|$missing","CSC.result|refused-missing-objects")),ran.err)
+      assert(ran.err.contains("expected tables or columns do not resolve"),ran.err)
+    }
+    val base=Fixtures.config()
+    refusal(base.copy(jdbcUrl=base.jdbcUrl.take(base.jdbcUrl.lastIndexOf('/')+1)+"postgres"),"public.ch_mutations,public.ch_sessions,public.ch_tokens,public.ch_users")
+    started { (config,db) =>
+      // What the move of the sessions leaves under the table's name is a view; and a token's id is a uuid column, so an
+      // id that is no UUID cannot be listed: a table of another layout is refused.
+      db.transaction { c =>
+        Sql.exec(c,"DROP TABLE ch_sessions")
+        Sql.exec(c,"CREATE VIEW ch_sessions AS SELECT 'moved'::text AS moved")
+        Sql.exec(c,"ALTER TABLE ch_tokens ALTER COLUMN id TYPE text"); ()
+      }
+      refusal(config,"public.ch_sessions,public.ch_tokens.id")
+    }
+  }
+}

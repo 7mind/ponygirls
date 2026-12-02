@@ -452,6 +452,38 @@ class AccountHttpTest extends munit.FunSuite {
     } yield () }.unsafeRunSync()
   }
 
+  // Pinned before the credential store's move (slice C1; row 10 of section 3 of its design). The case above counts the session
+  // rows; this is what their holder sees. A start with accounts off leaves every imperative account's row disabled
+  // (PostgresLifecycle.start: `UPDATE ch_users SET enabled=false`, the active accounts enabled again only
+  // `if(declaration.accountsEnabled)`) and then deletes the sessions of the disabled (`DELETE FROM ch_sessions WHERE owner
+  // IN(SELECT id FROM ch_users WHERE NOT enabled) OR expires <= clock_timestamp()`): sign-in is required again
+  // (CONTRACT.md), also once accounts are on again, where a session that was only refused would authenticate again.
+  test("a start with accounts off ends an imperative account's sessions for good: its cookie is refused after that start and after the next one with accounts on, when a new sign-in is taken; a configured user's session lasts through every start") {
+    fixture(Some(imperativeAccounts(false))).use { f =>
+      def reads(cookies: String*): IO[List[(Status,Option[String])]] = cookies.toList.traverse(cookie => f.get(cookie).map(reply => reply.status -> reply.json.hcursor.downField("user").get[String]("id").toOption))
+      for {
+        name <- IO(username())
+        signed <- f.signup(name,false)
+        configured <- f.login("a")
+        _ <- IO.blocking(f.restart(f.config))
+        kept <- reads(signed.cookie,configured.cookie)
+        _ <- IO.blocking(f.restart(f.config.copy(accounts=None)))
+        off <- reads(signed.cookie,configured.cookie)
+        _ <- IO.blocking(f.restart(f.config))
+        on <- reads(signed.cookie,configured.cookie)
+        again <- f.request(Method.POST,root+"/login",None,s"""{"login":"$name","password":"$imperativePassword"}""",Nil)
+        fresh <- reads(again.cookie,signed.cookie)
+        _ <- IO {
+          assertEquals((signed.status,configured.status,again.status),(Status.Ok,Status.Ok,Status.Ok))
+          assertEquals(kept,List(Status.Ok -> Some(name),Status.Ok -> Some("a")),"after a start with accounts on")
+          assertEquals(off,List(Status.Unauthorized -> None,Status.Ok -> Some("a")),"after the start with accounts off")
+          assertEquals(on,List(Status.Unauthorized -> None,Status.Ok -> Some("a")),"after the next start with accounts on")
+          assertEquals(fresh,List(Status.Ok -> Some(name),Status.Unauthorized -> None),"the new sign-in's cookie, and the earlier one")
+        }
+      } yield ()
+    }.unsafeRunSync()
+  }
+
   test("BG GoodCommunication specified: legacy login refuses a mandatory-TOTP imperative account commits its wrong-password failure and signs in other accounts") {
     fixture(Some(imperativeAccounts(false))).use { f =>
       def failures(name: String): IO[Option[Int]] = IO.blocking(f.services.database.transaction(c => Sql.one(c,"SELECT password_failures FROM ponygirls_imperative_users WHERE id=?",name)(_.getInt(1))))
