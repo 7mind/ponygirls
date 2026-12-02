@@ -61,12 +61,20 @@ enum StorageFailureClass {
   case OutcomeUnknown
   /** Another writer committed first, and the store does not decide this unit against what that writer left (the
     * common `conflict-with-writer`). Nothing of the unit exists or will exist, and nothing else has to change for it
-    * to succeed: the caller may make the whole unit again, from its first read. Only a store that cannot make the
-    * later of two units wait raises it; PostgreSQL never does. */
+    * to succeed: the caller makes the whole unit again, from its first read, at once and a bounded number of times
+    * ([[StoreUnits]]). A unit of a claimed job is made again within the attempt, which is not charged; a claim and a
+    * failure record are made again likewise; a unit of a request that writes is made again inside the request; a
+    * start is made again. A unit that the store still refuses after the repeats is handled as one that the store
+    * cannot take now: the job is held with back-off and its attempt not charged, a request is answered 503 with
+    * Retry-After, a failed claim is asked again after the failure back-off, a start ends the process with the
+    * class's code. A step of the maintenance is not made again: its pass ends, and the next pass runs it. Only a
+    * store that cannot make the later of two units wait raises it; PostgreSQL never does. */
   case ConflictWithWriter
   /** The unit changes more than the store lets one unit change (the common `unit-too-large`). Nothing of it exists or
-    * will exist. Made again as it is, it fails again: its work belongs in several units. Only a store that bounds what
-    * one unit changes raises it; PostgreSQL never does. */
+    * will exist. Made again as it is, it fails again: it is not made again, and its work belongs in several units. A
+    * job's attempt is charged, as on a [[Fault]]; a request is answered 413 `too-large`, the answer to a request beyond
+    * a size bound of the service (over the socket the error `too-large`); a start ends the process with the class's
+    * code. Only a store that bounds what one unit changes raises it; PostgreSQL never does. */
   case UnitTooLarge
   /** Any other failure of the store or of its adapter: a rule of the store refused the unit, or a fault. The unit took
     * no effect, unless the failure arose after its commit, while its resources were released. Nothing suggests that a
