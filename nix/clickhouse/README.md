@@ -9,6 +9,24 @@ its own. Haystack's modules are wired to this provider (`storage = "clickhouse"`
 connections.KEY`: the root README, "Haystack on ClickHouse"); Manure, Blabber and Chronicle are not yet. The provider
 and its database set stay enabled independently of application flags. There is no OCI image (owner decision Q270).
 
+> **Known defect, found 2026-12-02: the keys of one server are not isolated from each other.** A key's user, with
+> exactly the five privileges below, can read another key's rows and table names by its own statements. The
+> statements that say otherwise in this file ("the user with rights in its own database only", "isolation between
+> four keys") describe what the server refuses when it is asked directly, and that is all they establish.
+>
+> The mechanism: the user may create tables in its own database, and a table's `TTL … DELETE WHERE` condition is
+> evaluated by the server's own background merge, with the server's access and not the user's. Observed on
+> 26.10.4.207, with users this provider provisioned: `CREATE TABLE every AS merge(REGEXP('.'), '^control$')`, then a
+> table whose TTL deletes the rows `WHERE b IN (SELECT body FROM <own database>.every)`, then an insert of guesses:
+> within a second the guess that equals another key's value is gone, and the user sees which. The same over
+> `system.tables` gives every key's table names, and a prefix match walks a value character by character. With
+> `ALTER DELETE` (never granted here) a delete's condition does the same at once.
+>
+> No grant of this provider closes it: `CREATE TABLE` is what it needs, and the engine asks for that privilege at
+> every start. Until the owner's decision on the boundary is built (a server for each service, or a serving user
+> without `CREATE TABLE`): **put on one server only services that may read each other's data.** PostgreSQL's
+> provider (`nix/postgres`) is not affected.
+
 ```nix
 # Home Manager                                             # NixOS
 ponygirls.serviceClickhouse = {                            ponygirls.serviceClickhouse = {
@@ -54,7 +72,8 @@ own statements. To bound the server's memory, bound its unit (`MemoryMax=` on `p
   none, is answered 401 (code 194), a known user with a wrong or missing password 403 (code 516). The server refuses to
   create an account without a password, or with one stored in clear (`allow_no_password`, `allow_implicit_no_password`,
   `allow_plaintext_password` are 0).
-- **A database and a user per key**, the user with rights in its own database only ("The restricted user").
+- **A database and a user per key**, the user with rights in its own database only ("The restricted user"). That
+  is what the server refuses when asked directly; it is **not** isolation between keys (the note at the head).
 - **Nothing between the engine and its statements.** The default profile is empty; no setting, constraint, quota,
   row policy or role is bound to a key's user or database. Provisioning verifies this each time and fails if it finds
   one; it does not remove what somebody else added. It looks twice: as the administrator, at what is bound to the

@@ -294,7 +294,8 @@ lazy val chronicleTestGrouping: Option[TestGrouping] = sys.env.get("CHRONICLE_TE
 lazy val chronicleTestGroupingSettings: Seq[Setting[?]] = chronicleTestGrouping.toSeq.flatMap { grouping =>
   Seq(
     Test / testGrouping := Def.uncached {
-      val tests = (Test / definedTests).value
+      // The suites of ClickHouseSuites are no suites of Test (its filter): they take no place in a group either.
+      val tests = (Test / definedTests).value.filterNot(test => onClickHouse(test.name))
       val fork = (Test / forkOptions).value
       val log = streams.value.log
       TestGroups.assign(tests, chronicleIsolatedSuites, grouping.databases.size, grouping.seed).zipWithIndex.map { case (group, i) =>
@@ -310,7 +311,13 @@ lazy val chronicleTestGroupingSettings: Seq[Setting[?]] = chronicleTestGrouping.
     Global / concurrentRestrictions := Seq(Tags.limitAll(EvaluateTask.SystemProcessors), Tags.limit(Tags.ForkedTestGroup, grouping.databases.size), Tags.exclusiveGroup(Tags.Clean))
   )
 }
-lazy val chronicleServer = project.in(file("chronicle")).dependsOn(contracts, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres).settings(serviceSettings ++ baboonAssemblySettings).settings(
+// Chronicle's storage on ClickHouse (chronicle.storage.clickhouse) is built on the engine; its suites take the engine's owned-server fixtures by a
+// test-to-test dependency. They are the classes of the server's test sources whose names hold "ClickHouse": the ClickHouse legs of the contract suites, beside
+// their Dummy and Postgres legs, and what only that store has. They need a ClickHouse server the runner owns and run in ClickHouseSuites
+// (chronicle/scripts/test-clickhouse.sh: chronicleServer/ClickHouseSuites/testFull); every other suite runs in Test, as before (test-postgres.sh, test-fast.sh).
+lazy val chronicleServer = project.in(file("chronicle")).dependsOn(contracts, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test").configs(ClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks)).settings(
+  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite)),
+  ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
   name := "chronicle-server",
   // PostgreSQL suites truncate shared tables and mutate profile state.
   Test / parallelExecution := false,

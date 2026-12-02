@@ -12,7 +12,12 @@ import scala.util.Try
   * strictly: a body that is no such object, or a field that is absent or of another type, is no row but a fault of the
   * store, never a default. Instants are the ISO-8601 texts `Instant` writes, kept as given (the tables keep
   * microseconds; the account logic truncates to them before it writes); byte strings are base64; an absent value is
-  * `null`. A failure never carries the body: it holds password hashes and sealed secrets. */
+  * `null`. A failure never carries the body: it holds password hashes and sealed secrets.
+  *
+  * These are the bodies of layout 2 ([[ClickHouseAccounts.LayoutVersion]]): a session's has its end (`expires`, an
+  * instant or `null`), a token's its scopes (`scopes`, a list of texts in the token's order) and whether configuration
+  * manages it (`managed`). A body of layout 1, which has none of the three, is unreadable here as any body with an
+  * absent field is: the store it is in is refused when it is opened (`ClickHouseAccounts.initialize`). */
 private[clickhouse] object AccountCodecs {
   private type Read[A] = Decoder.Result[A]
   private def field[A](c: HCursor, name: String)(using decoder: Decoder[A]): Read[A] = c.downField(name).success match {
@@ -37,22 +42,23 @@ private[clickhouse] object AccountCodecs {
   }
 
   def encode(row: StoredSession): String = Json.obj("id" -> Json.fromString(row.id), "owner" -> Json.fromString(row.owner),
-    "digest" -> Json.fromString(row.digest), "passwordIdentity" -> Json.fromString(row.passwordIdentity)).noSpaces
+    "digest" -> Json.fromString(row.digest), "passwordIdentity" -> Json.fromString(row.passwordIdentity), "expires" -> optional(row.expiresAt)(instant)).noSpaces
   def session(kind: String, body: String): StoredSession = read(kind, body) { c =>
     for {
       id <- field[String](c, "id"); owner <- field[String](c, "owner"); digest <- field[String](c, "digest")
-      passwordIdentity <- field[String](c, "passwordIdentity")
-    } yield StoredSession(id, owner, digest, passwordIdentity)
+      passwordIdentity <- field[String](c, "passwordIdentity"); expires <- field[Option[Instant]](c, "expires")
+    } yield StoredSession(id, owner, digest, passwordIdentity, expires)
   }
 
   def encode(row: StoredToken): String = Json.obj("id" -> Json.fromString(row.id), "owner" -> Json.fromString(row.owner),
     "digest" -> Json.fromString(row.digest), "name" -> Json.fromString(row.name), "createdAt" -> instant(row.createdAt),
-    "revoked" -> Json.fromBoolean(row.revoked)).noSpaces
+    "revoked" -> Json.fromBoolean(row.revoked), "scopes" -> Json.arr(row.scopes.map(Json.fromString)*), "managed" -> Json.fromBoolean(row.managed)).noSpaces
   def token(kind: String, body: String): StoredToken = read(kind, body) { c =>
     for {
       id <- field[String](c, "id"); owner <- field[String](c, "owner"); digest <- field[String](c, "digest"); name <- field[String](c, "name")
       createdAt <- field[Instant](c, "createdAt"); revoked <- field[Boolean](c, "revoked")
-    } yield StoredToken(id, owner, digest, name, createdAt, revoked)
+      scopes <- field[Vector[String]](c, "scopes"); managed <- field[Boolean](c, "managed")
+    } yield StoredToken(id, owner, digest, name, createdAt, revoked, scopes, managed)
   }
 
   private def counter(value: FailureCounter): Json = Json.obj("failures" -> Json.fromInt(value.failures), "failedAt" -> optional(value.failedAt)(instant))
