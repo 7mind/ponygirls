@@ -52,7 +52,9 @@ object ClickHouseFailure {
     *  - `UnitTooLong` when the unit outlived the bound from its opening read: refused here before its block was sent,
     *    by the server's `not_stale` constraint (after a commit in doubt: once the slot is decided against it), or by
     *    the deadline every snapshot read carries;
-    *  - `UnitTooLarge` when the unit's block would exceed the rows or the bytes one block may have (5.2 step 3):
-    *    refused before it was sent. Large data belongs in a staged table. */
+    *  - `UnitTooLarge` when the unit's block would exceed the rows or the bytes one block may have (5.2 step 3), or
+    *    the JSON form of one of its rows the bound of a row ([[UnitLimits.rowJson]]): refused before it was sent, and
+    *    for a row already at a read beside which the unit's own rows would travel. Large data belongs in a staged
+    *    table. */
   private[clickhouse] def common(failureClass: StorageFailureClass): StorageFailure = StorageFailure(failureClass, None)
 }
