@@ -17,10 +17,34 @@ import scala.jdk.CollectionConverters.*
   * PostgreSQL archive's statements and against the in-memory archive's use of the rule (ClaimRule) alike. */
 abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunSuite {
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
-  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  private def on(needed: StorePart*)(options: munit.TestOptions)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(options)(body)
   import ClaimOrderFixtures.*
-  // Sources of up to 9,600 messages indexed through the worker, and queues of 702 sources.
-  override val munitTimeout=5.minutes
+  /** The bound of the case whose body this thread is starting, where a leg declared one for it ([[restartFlagOffBound]]). */
+  private val startingBound=new ThreadLocal[Duration]
+  /** The bound of a case of this suite: 5 minutes on every leg (sources of up to 9,600 messages indexed through the
+    * worker, and queues of 702 sources), but for the one case that a leg gives a bound of its own.
+    *
+    * munit (1.3.6) has a bound for a suite, not for a case, but asks for it each time a case starts: `BaseFunSuite.test`
+    * puts a call of `munitTimeout` before a case's body, on the thread that starts the body. The transform below sets
+    * [[startingBound]] around that start for the tagged case alone, and only on a leg that declares a bound for it: every
+    * other case, and that case on every other leg, is asked about with nothing set and has the suite's 5 minutes. Were
+    * the bound asked for on another thread, or the transform not applied, the case would have the suite's bound too:
+    * the mechanism can fail only towards the shorter bound, and it cannot give a leg's bound to another case, since
+    * the thread's value is removed when the case's start returns. Of these members only the tag is read while the
+    * class is constructed (the cases are registered then): the thread's value and a leg's bound are read when a case
+    * starts. */
+  override def munitTimeout: Duration = Option(startingBound.get).getOrElse(5.minutes)
+  /** Marks the case of the restart's queue under today's order ("T11 (25 Nov restart), flag off"). An object, so that it
+    * is there when the case is registered, wherever the cases stand in this class. */
+  private object RestartFlagOff extends munit.Tag("RestartFlagOff")
+  /** The bound that a leg declares for that case in the place of the suite's (None: the suite's). A leg states it as a
+    * named value, with what was measured and who decided it. */
+  protected def restartFlagOffBound: Option[FiniteDuration] = None
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+ new TestTransform("a leg's own bound of the case of the restart's queue under today's order",test =>
+    if(test.tags(RestartFlagOff)) test.withBody(() => restartFlagOffBound match {
+      case None => test.body()
+      case Some(bound) => startingBound.set(bound); try test.body() finally startingBound.remove()
+    }) else test)
   private val large=LargeJobs.windows+1
   protected def deferrals(log: WorkerLog): List[String] = log.lines.filter(_.startsWith("large job deferred"))
   protected def claimLine(log: WorkerLog,job: UUID): List[String] = log.lines.filter(_.startsWith(s"job claimed jobId=$job"))
@@ -174,7 +198,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(lower.map(s.queueRow(_).state).distinct,List(JobState.Queued))
   }}
 
-  on(StorePart.Content,StorePart.Jobs)("T11 (25 Nov restart), flag off: today's claims take the 700 lower-id heads before either lease-ended head, with or without the permit") { store(adapter,Fixtures.config()) { s =>
+  on(StorePart.Content,StorePart.Jobs)("T11 (25 Nov restart), flag off: today's claims take the 700 lower-id heads before either lease-ended head, with or without the permit".tag(RestartFlagOff)) { store(adapter,Fixtures.config()) { s =>
     val a=s.archive
     val (small,big,lower,_)=restartQueue(s)
     val claims=(0 until 700).map(i => a.claim(a.knownProfiles,ClaimScope.AllOwners,300,if(i%4==0) LargeJobs.Admitted else LargeJobs.Skipped).get.jobId)
@@ -187,3 +211,17 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
 final class ClaimOrderLargeDummyTest extends ClaimOrderLargeContract(MemoryAdapter)
 /** The PostgreSQL leg; without the owned database of scripts/test-postgres.sh every case fails, as before the contract. */
 final class ClaimOrderLargeTest extends ClaimOrderLargeContract(PostgresAdapter) with ClaimOrderRequiresPostgres
+/** The ClickHouse leg: the one case of the suite that needs only content and jobs (the others drive a worker, whose
+  * job begins with a publication's parent: slice A3 of the Chronicle ClickHouse design). */
+final class ClaimOrderLargeClickHouseTest extends ClaimOrderLargeContract(chronicle.storage.clickhouse.ClickHouseAdapter) {
+  /** The bound of "T11 (25 Nov restart), flag off: …" on the ClickHouse leg, and of that case alone: 20 minutes, where
+    * the suite's bound is 5 (decided by the owner, decision Q328: "This one case gets a declared bound of 20 minutes on
+    * the ClickHouse leg (about three times what was measured at a load of 50, as Q327's 15 minutes was), stated beside
+    * it with the measurement; the suite's other cases keep 5 minutes there."). Measured: run alone on this leg, the
+    * case ended after 411.5 s, at a 1-minute load of 50 at its start and 48 to 58 during the run, and was cut by the
+    * suite's 5 minutes. It ingests 702 sources from 8 threads, plants 702 jobs and makes 700 claims: about 20,000
+    * statements on this store, where an ingest is 11 to 12, a claim that takes a job 11 and a plant of the fixture
+    * was 6 (4 since). Nothing of the case is changed; the in-memory and the PostgreSQL leg keep the suite's bound. */
+  private val restartFlagOffOnClickHouse: FiniteDuration=20.minutes
+  override protected def restartFlagOffBound: Option[FiniteDuration] = Some(restartFlagOffOnClickHouse)
+}
