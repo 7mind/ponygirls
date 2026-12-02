@@ -1326,3 +1326,39 @@ and bind every slice that implements the design; where the body says otherwise, 
 - **A7 (2.5, `AccountRules.bearerForm` for Chronicle).** Chronicle's form is the canonical form or the token file's
   characters and lengths, without the count of distinct characters, so that it covers every stored row.
 
+
+## 12. What slice C1 found and left for the later slices (added by the integrator, 2026-12-02; binding)
+
+C1 and its follow-up (merged on the integration branch at `fa281591` and `d0d46aa0`) built the characterisation,
+the shared tables at a start and `chronicle/scripts/check-shared-credentials.sql`. Their reports and reviews leave
+these for the slices named; where the body above says otherwise, this section holds.
+
+- **C2a, the check script against the real migration.** Migration `034` does not exist yet, so the state "sessions
+  moved, tokens not" is planted in `SharedCredentialsCheckTest` from 4.1 and 4.2 (a view under `ch_sessions` with a
+  text column `moved`; the script then prints `sessions.moved|1` in place of its seven session lines). C2a re-runs
+  that case against its real migration and keeps the view's `moved` column, or changes the script and the case
+  together. C2a also adds the refusal in the moved state that the review of C1-2 found unpinned: `ch_sessions` as
+  the design's view and `ch_tokens` not resolving (the view `035` leaves under the name, or an `id` of another
+  type) end with exit 3, `CSC.missing|public.ch_tokens` (or `public.ch_tokens.id`) and
+  `CSC.result|refused-missing-objects` in both modes; a script that skipped the whole resolution once the sessions
+  have moved must fail it.
+- **C2a, the initialiser's lock.** The library's initialiser takes a SHARE lock on the session and token tables at
+  every start. In Chronicle's database the tables are empty and unused until C2a; from then on a start waits for,
+  and holds back, the writers of those tables for the initialiser's statements. C2a measures it at a start beside
+  a serving stand-by and says whether the start's phase needs anything.
+- **C2b, the text `OperateJobs` in a stored token's scopes.** A row whose `info.scopes` holds the text is no right
+  today (the typed decode in `Auth.bearer` rejects it and `currentToken` requires the column `operate_jobs`); the
+  copy of 4.2 step 4 would carry the text into the library's `scopes`, where 2.1 reads it as the job-operation
+  right. The script counts such a row as not carriable (`tokens.not_carriable.operate_jobs_text`), with the right
+  or without. C2b's copy refuses such a row whatever the column says, by the script's predicate, or the design is
+  amended to say that the row gains the right; the second needs the owner.
+- **C2b, the id at revocation.** The revoke route compares UUIDs, not texts: an upper-case id revokes today
+  (pinned by C1 in `AccountHttpCharacterisationTest`). C2b passes the parsed id's canonical text to the library,
+  so that the route keeps answering as today; accepting canonical text only would be a change of a reply and the
+  owner's.
+- **4.6's keys as shipped.** The script prints 35 counts and, with `-v mode=list`, the ids of the rows
+  `tokens.not_carriable` counts: `sessions.*` (7) or `sessions.moved`; `tokens.*` (20, `tokens.not_carriable` in
+  parts); `receipts.naming_a_token`; `users.*` (7, `users.id_over_128` apart); `shared.*` (4); `list.token`;
+  `result`. Its predicate for "not carriable" is stricter than amendment A3 in three places (a real time, at most
+  15 scopes beside the job right, no control character in a scope), so that no row passes the check and fails the
+  copy: C2b's refusal uses the script's predicate.
