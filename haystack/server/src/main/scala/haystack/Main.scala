@@ -3,13 +3,13 @@ package haystack
 import cats.effect.{IO,IOApp,ExitCode,Resource}
 import cats.syntax.all.*
 import distage.*
-import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,EngineConfig}
-import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcPoolSizing,CatsIOInjector,StartFailure}
+import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,ClickHouseWaitFailure,EngineConfig}
+import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcPoolSizing,CatsIOInjector,RuntimeFailure,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,staged,unstage}
 import ponygirls.retrieval.{EmbeddingClient,EmbeddingTelemetry,RetrievalError,RetrievalProfile}
 import haystack.auth.{Auth,AccountService,ImperativeRuntime}
 import ponygirls.auth.{AccountFailure,PasswordHasher}
-import haystack.storage.{HaystackStorage,ItemRepository,PieceBounds,StoreMigration,StoreMigrationRefused,TransferRefused}
+import haystack.storage.{HaystackStorage,ItemRepository,PieceBounds,Retirement,StoreImport,StoreMigration,StoreMigrationRefusal,StoreMigrationRefused,StoreReturn,TransferRefused}
 import haystack.storage.clickhouse.ClickHouseStorage
 import haystack.storage.postgres.{MigrationRefused,PostgresStorage}
 import haystack.application.ItemService
@@ -34,20 +34,37 @@ object Main extends IOApp {
           address.fold(IO.unit)(serve(config,file,store,_))
         }
       }.as(ExitCode.Success)
-    case List("migrate-store",path)=>
-      // Both sections, whatever `storage` selects: the tool reads the one and fills the other.
-      stage("config",IO.blocking { val c=Config.load(Path.of(path));Auth.load(c.auth);(c,c.postgresql.getOrElse(throw Fault("config","invalid service configuration")),c.clickhouse.getOrElse(throw Fault("config","invalid service configuration"))) })
-        .flatMap(migrateStore).as(ExitCode.Success)
-    case _=>IO.println("usage: haystack-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json | migrate-store CONFIG.json").as(ExitCode.Error)
+    case List("migrate-store",path)=>stage("config",IO.blocking(bothStores(path))).flatMap(migrateStore).as(ExitCode.Success)
+    case List("revert-store",path)=>stage("config",IO.blocking(bothStores(path))).flatMap(revertStore(_,_,_,_,withoutTarget=false)).as(ExitCode.Success)
+    case List("revert-store",path,RevertStoreWithoutTarget)=>stage("config",IO.blocking(bothStores(path))).flatMap(revertStore(_,_,_,_,withoutTarget=true)).as(ExitCode.Success)
+    case _=>IO.println("usage: haystack-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json | migrate-store CONFIG.json | revert-store CONFIG.json ["+RevertStoreWithoutTarget+"]").as(ExitCode.Error)
   })(failure)
+
+  /** What `revert-store` is told when the ClickHouse server of its file cannot be reached and it is to go on. */
+  private val RevertStoreWithoutTarget="--target-unreachable"
+  /** The file of `migrate-store` and `revert-store`: both sections, whatever `storage` selects (the one store is read
+    * or taken back, the other filled or left), and the name the PostgreSQL store is given of the ClickHouse store
+    * when it is retired for it: the scheme, the host and the port of the section's URL and its database, nothing
+    * else of the section (the engine's rules for an endpoint leave the URL no user, query or path). A name that a
+    * retirement cannot hold is a fault of the configuration, told before either store is reached. */
+  private def bothStores(path:String):(Config,PostgresqlConfig,ClickHouseConfig,String)={
+    def invalid():Nothing=throw Fault("config","invalid service configuration")
+    val c=Config.load(Path.of(path));Auth.load(c.auth)
+    val (source,target)=(c.postgresql.getOrElse(invalid()),c.clickhouse.getOrElse(invalid()))
+    val uri=target.endpoint.uri
+    val name=uri.getScheme+"://"+uri.getHost.toLowerCase(java.util.Locale.ROOT)+(if(uri.getPort<0)"" else ":"+uri.getPort)+"/"+target.endpoint.database
+    if(!name.matches(Retirement.Name))invalid()
+    (c,source,target,name)
+  }
 
   /** `migrate-store`: everything primary of the PostgreSQL store of the section `database` into the ClickHouse store of
     * the section `clickhouse`, which holds nothing ([[StoreMigration]], which sees the two storages' ports only). Both
     * stores are waited for and opened as a start opens the selected one: PostgreSQL as the process's one pool, opened on
     * use (one connection holds the export's snapshot; the comparison of the answers takes a few more for its reads),
-    * ClickHouse as the process's one engine. Nothing of PostgreSQL is changed, neither a row nor its layout. Every
-    * step and piece is one line on standard error; a signal stops the run before its next unit. */
-  private def migrateStore(config:Config,source:PostgresqlConfig,target:ClickHouseConfig):IO[Unit]={
+    * ClickHouse as the process's one engine. Of PostgreSQL one thing is changed, after the verification: the row of
+    * its ledger that retires it for `name`, the ClickHouse store's. Every step and piece is one line on standard
+    * error; a signal stops the run before its next unit. */
+  private def migrateStore(config:Config,source:PostgresqlConfig,target:ClickHouseConfig,name:String):IO[Unit]={
     def waitLine(line:String):Unit=System.err.println("haystack "+line)
     val stores=for{
       _<-Resource.eval(stage("database-wait",IO.interruptibleMany(DatabaseWait.await(source.database,source.startWait,waitLine)) *> IO.interruptibleMany(ClickHouseWait.await(target.endpoint,target.startWait,waitLine))))
@@ -57,10 +74,33 @@ object Main extends IOApp {
     }yield (PostgresStorage(database,config.retrieval.policy,profile(config),config.indexingPolicy),ClickHouseStorage(engine,config.retrieval.policy,profile(config),config.indexingPolicy),stop)
     stores.use { (from,to,stop)=>
       val stopped=new java.util.concurrent.atomic.AtomicBoolean(false)
-      val migration=new StoreMigration(from,to,config.auth.activityProjectId,PieceBounds.production,line=>IO(System.err.println("haystack migrate-store "+line)),_=>IO.unit,IO(stopped.get))
+      val migration=new StoreMigration(from,to,name,config.auth.activityProjectId,PieceBounds.production,line=>IO(System.err.println("haystack migrate-store "+line)),_=>IO.unit,IO(stopped.get))
       // A signal is told at once, and takes effect before the run's next unit.
       (stop *> IO { stopped.set(true); System.err.println("haystack migrate-store stopping after the unit in progress") }).background.surround(migration.run).void
     }
+  }
+
+  /** `revert-store`: going back from `migrate-store` ([[StoreReturn]]). The PostgreSQL store of the section
+    * `database`, which the migration retired for the ClickHouse store `name` of the section `clickhouse`, is taken
+    * back, after the ClickHouse store was left for it: it carries nothing. PostgreSQL is waited for and opened as a
+    * start opens it. The ClickHouse server is waited for when the source is known to be retired for it, as a start
+    * waits (`startWaitMs`); a wait that ends without the server accepting statements, whatever it met, is a target
+    * that was not reached: the run is refused, unless it was told to go on without the target, and then says that
+    * the target is not retired. Every step is one line on standard error. */
+  private def revertStore(config:Config,source:PostgresqlConfig,target:ClickHouseConfig,name:String,withoutTarget:Boolean):IO[Unit]={
+    def waitLine(line:String):Unit=System.err.println("haystack "+line)
+    def say(line:String):IO[Unit]=IO(System.err.println("haystack revert-store "+line))
+    val reached:Resource[IO,Option[StoreImport]]=Resource.eval(IO.interruptibleMany(ClickHouseWait.await(target.endpoint,target.startWait,waitLine)).attempt).flatMap {
+      case Right(_)=>ClickHouseEngine.resource(EngineConfig.production(target.endpoint)).map(engine=>Some(ClickHouseStorage(engine,config.retrieval.policy,profile(config),config.indexingPolicy)))
+      case Left(away@(_:ClickHouseWaitFailure| _:RuntimeFailure))=>
+        Resource.eval(say("target not reached code="+StartFailure.classify(away,known).code) *> IO.raiseUnless(withoutTarget)(StoreMigrationRefused(StoreMigrationRefusal.TargetUnreachable))).as(None)
+      case Left(other)=>Resource.eval(IO.raiseError(other))
+    }
+    val stores=for{
+      _<-Resource.eval(stage("database-wait",IO.interruptibleMany(DatabaseWait.await(source.database,source.startWait,waitLine))))
+      database<-JdbcDatabase.service(source.database,JdbcPoolSizing.compatible(source.database.limits)).adaptError(staged("database"))
+    }yield PostgresStorage(database,config.retrieval.policy,profile(config),config.indexingPolicy)
+    stores.use(from=>new StoreReturn(from,reached,name,PieceBounds.production,say,_=>IO.unit).run)
   }
 
   /** The one place that names a backend: the storage of the store the configuration selects, opened for the process;
@@ -89,7 +129,10 @@ object Main extends IOApp {
     }
   }
 
-  /** Fault texts are fixed only for configuration faults; a migration refusal is fixed text and a row count. The
+  /** Fault texts are fixed only for configuration faults; a migration refusal is fixed text and a row count. Two texts
+    * name a store, in the bounded form the migration tool recorded (scheme, host, port, database: never a
+    * credential): the configuration fault of a start on a retired store, which also says when it was retired, and the
+    * tool's `source-retired`. The
     * ClickHouse engine's own failures and its start wait's are named by the engine's module. A refusal of the index
     * or of the embedding client (`RetrievalError`) is named by its code, as a refusal of the accounts is, never by its
     * text, which may hold a value: a start that the index refuses says `conflict`, `invalid` or `config`. */

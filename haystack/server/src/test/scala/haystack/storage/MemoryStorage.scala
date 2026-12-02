@@ -28,6 +28,18 @@ final class MemoryState {
   def bound: Option[String] = synchronized(activity)
   /** What names the state among the stores of a process: what a cluster and a database are to PostgreSQL. */
   val origin: String = "memory/" + java.util.UUID.randomUUID().toString
+  /** For which store the state was left, if it was (`StoreRetirement`): what the ledger's row is to PostgreSQL. */
+  var retirement: Option[Retirement] = None
+  /** Whether the state, filled by an import, was left for the store it was filled from (`StoreImport.retireImport`):
+    * what the layout's row says on the engine. */
+  var left = false
+  /** What a start is told of a state that was left, either way: a configuration fault that names the other store. */
+  def refuseRetired(): Unit = synchronized {
+    retirement.foreach(held => throw Fault("config", s"the store was migrated to ${held.successor} and retired"))
+    if (left) throw Fault("config", StoreImport.retiredText(items.imported.fold("")(_._1.origin)))
+  }
+  /** A unit of an import: a state that was left takes none. */
+  def importing[A](unit: => A): A = synchronized { if (left) throw TransferRefused(TransferRefusal.NotImporting); unit }
 }
 
 /** Haystack's storage in memory: `MemoryItemRepository`, the shared `MemoryRetrieval` and the shared
@@ -52,7 +64,7 @@ final class MemoryState {
   *    index read before `initializeProjection`, works here and fails on PostgreSQL, whose tables do not exist yet.
   *    Only the PostgreSQL leg of a case catches such a use. */
 final class MemoryStorage(state: MemoryState, policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy)
-    extends HaystackStorage with StoreExport with StoreImport {
+    extends HaystackStorage with StoreExport with StoreImport with StoreRetirement {
   private val preferences = new IndexingAllowance {
     def allows(owner: String): Boolean = state.accounts.preference(IndexingService.Haystack, owner).enabled(indexing)
     def epoch(owner: String): Long = state.accounts.preference(IndexingService.Haystack, owner).epoch
@@ -62,8 +74,8 @@ final class MemoryStorage(state: MemoryState, policy: ProjectionPolicy, profile:
   val accounts: AccountStorage = state.accounts
   val index: RetrievalStore = RetrievalStore.memory(retrieval)
   val background: RetrievalStore = index
-  def migrate(activityProjectId: String): IO[Unit] = IO { state.items.refuseUnfinished(); state.bind(activityProjectId) }
-  def initializeProjection: IO[Unit] = items.initializeProjection()
+  def migrate(activityProjectId: String): IO[Unit] = IO { state.refuseRetired(); state.items.refuseUnfinished(); state.bind(activityProjectId) }
+  def initializeProjection: IO[Unit] = IO(state.synchronized(if (state.left) state.refuseRetired())) *> items.initializeProjection()
 
   /** The rows as they are when the export opens: every piece is of that state. A state no `migrate` or import bound
     * is not a store yet. */
@@ -71,18 +83,32 @@ final class MemoryStorage(state: MemoryState, policy: ProjectionPolicy, profile:
     val activity = state.bound.getOrElse(throw TransferRefused(TransferRefusal.SourceNotCurrent))
     val frozen = state.items.frozen
     val accountRows = state.accounts.exported(IndexingService.Haystack)
+    val retired = state.synchronized(state.retirement)
     new ExportView {
       val origin: String = state.origin
       val activityProject: String = activity
+      val retirement: Option[Retirement] = retired
       def revisions(after: Option[String]): IO[ExportPiece[RevisionSnapshot]] = IO(frozen.revisions(after, bounds))
       def writes(after: Option[String]): IO[ExportPiece[RecordedWrite]] = IO(frozen.writes(after, bounds))
       def accounts(after: Option[String]): IO[ExportPiece[AccountRecord]] = IO { val piece = accountRows.records(after, bounds.records); ExportPiece(piece.records, piece.next) }
     }
   }.flatMap(work)
+  /** A state that was laid out and is not retired otherwise takes the retirement; the same one again changes nothing. */
+  def retire(retirement: Retirement): IO[Unit] = IO(state.synchronized {
+    require(retirement.valid, "invalid retirement")
+    if (state.bound.isEmpty) throw TransferRefused(TransferRefusal.SourceNotCurrent)
+    if (state.retirement.exists(_ != retirement)) throw TransferRefused(TransferRefusal.SourceRetired)
+    state.retirement = Some(retirement)
+  })
+  def restore(retirement: Retirement): IO[Unit] = IO(state.synchronized {
+    if (state.retirement.exists(_ != retirement)) throw TransferRefused(TransferRefusal.SourceRetired)
+    state.retirement = None
+  })
 
   /** Empty: a state that nothing bound and whose rows nothing wrote. */
   def importState: IO[ImportState] = IO(state.synchronized {
     state.items.imported match {
+      case Some((source, _, _)) if state.left => ImportState.Retired(source)
       case Some((source, progress, complete)) => if (complete) ImportState.Complete(source) else ImportState.Unfinished(source, progress)
       case None => if (state.bound.isEmpty && state.items.untouched && state.accounts.holdsNothing) ImportState.Empty else ImportState.Occupied
     }
@@ -93,9 +119,13 @@ final class MemoryStorage(state: MemoryState, policy: ProjectionPolicy, profile:
     state.items.beginImport(source, resume)
     state.bind(activityProjectId)
   })
-  def importRevisions(sequence: Long, records: Vector[RevisionSnapshot], resume: String): IO[Unit] = IO(state.items.restore(sequence, records, resume))
-  def importWrites(sequence: Long, records: Vector[RecordedWrite], resume: String): IO[Unit] = IO(state.items.restoreWrites(sequence, records, resume))
+  def importRevisions(sequence: Long, records: Vector[RevisionSnapshot], resume: String): IO[Unit] = IO(state.importing(state.items.restore(sequence, records, resume)))
+  def importWrites(sequence: Long, records: Vector[RecordedWrite], resume: String): IO[Unit] = IO(state.importing(state.items.restoreWrites(sequence, records, resume)))
   def importAccounts(sequence: Long, records: Vector[AccountRecord], resume: String): IO[Unit] =
-    IO(state.items.restoreBeside(sequence, resume)(TransferRefused.accounts(state.accounts.imported(records))))
-  def completeImport(sequence: Long): IO[Unit] = IO(state.items.completeImport(sequence))
+    IO(state.importing(state.items.restoreBeside(sequence, resume)(TransferRefused.accounts(state.accounts.imported(records)))))
+  def completeImport(sequence: Long): IO[Unit] = IO(state.importing(state.items.completeImport(sequence)))
+  def retireImport(source: ImportSource): IO[Unit] = IO(state.synchronized {
+    if (!state.items.imported.exists(_._1 == source)) throw TransferRefused(TransferRefusal.NotOfSource)
+    state.left = true
+  })
 }
