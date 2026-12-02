@@ -9,7 +9,8 @@ import java.util.UUID
   * with that choice alone; a choice that switches nothing, a read and new content advance neither. The changes are made
   * through the stores' hooks until the accounts have a port (slice F5). Not here until then: a deleted session and a
   * session's update, which PostgresRunAuthorizationTest and PersistentBrowserSessionTest hold on PostgreSQL; a start's
-  * effect is ArchiveLifecycleContract's. By how much a change advances an epoch is each store's own and no case's. */
+  * effect is ArchiveLifecycleContract's. By how much a change advances an epoch is each store's own and no case's.
+  * A third store, on ClickHouse, runs the cases whose parts it has (StorePart). */
 abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ArchiveStateFixtures.*
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
@@ -25,8 +26,11 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     assert(after>security && index>indexing,s"$what advances both epochs: ($security,$indexing), then ($after,$index)")
   }
   private def leaves(s: ContractStore,what: String)(work: => Unit): Unit = { val before=epochs(s); work; assertEquals(epochs(s),before,s"$what advances neither epoch") }
+  /** A case that needs these parts of its store beside its users and its epochs: a case of the stores that have them
+    * (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
 
-  test("sharing, its revocation and sharing restored each advance the security epoch; a share that is there and a revocation of none advance neither") { store { s =>
+  on(StorePart.Accounts)("sharing, its revocation and sharing restored each advance the security epoch; a share that is there and a revocation of none advance neither") { store { s =>
     secures(s,"a share")(s.share("a","b"))
     leaves(s,"a share that is there")(s.share("a","b"))
     val shared=s.epochs.security()
@@ -35,13 +39,13 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     secures(s,"sharing restored")(s.share("a","b"))
     assert(s.epochs.security()>shared,"restored sharing does not return the epoch to what it was while shared before")
   }}
-  test("a user disabled and enabled again each advance the security epoch; disabling a disabled user advances neither") { store { s =>
+  on()("a user disabled and enabled again each advance the security epoch; disabling a disabled user advances neither") { store { s =>
     secures(s,"disabling")(s.disable("b"))
     leaves(s,"disabling again")(s.disable("b"))
     secures(s,"enabling")(s.enable("b"))
     leaves(s,"enabling again")(s.enable("b"))
   }}
-  test("the purge of a source advances the security epoch: of one without a publication and of a published one") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("the purge of a source advances the security epoch: of one without a publication and of a published one") { store { s =>
     val archive=s.archive
     val unpublished=archive.ingest("a",revision(source(),0,question)).sessionId
     val published=archive.ingest("b",revision(source(),0,question)).sessionId
@@ -50,7 +54,7 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     secures(s,"the purge of a published source")(s.purge(published))
     assertEquals(intercept[DomainError](archive.session("b",published)).code,"not-found")
   }}
-  test("an owner's indexing switched off and on advances both epochs each time; a choice that leaves it as it was advances neither") { store { s =>
+  on(StorePart.Accounts)("an owner's indexing switched off and on advances both epochs each time; a choice that leaves it as it was advances neither") { store { s =>
     leaves(s,"on while it is on")(s.chooseIndexing("a",true))
     switches(s,"off")(s.chooseIndexing("a",false))
     leaves(s,"off while it is off")(s.chooseIndexing("a",false))
@@ -58,7 +62,7 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     leaves(s,"on while it is on, after a switch")(s.chooseIndexing("a",true))
     switches(s,"another owner's choice")(s.chooseIndexing("b",false))
   }}
-  test("a staged generation that the maintenance removes advances the security epoch and leaves the indexing epoch") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a staged generation that the maintenance removes advances the security epoch and leaves the indexing epoch") { store { s =>
     val archive=s.archive
     val receipt=archive.ingest("a",revision(source(),0,question))
     val attempt=claim(s,"a")
@@ -68,7 +72,7 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(s.staged(receipt.jobId),None)
     leaves(s,"a sweep without work")(s.maintenance.sweepStaged.unsafeRunSync())
   }}
-  test("reads advance neither epoch") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("reads advance neither epoch") { store { s =>
     val archive=s.archive
     val receipt=archive.ingest("a",revision(source(),0,question))
     val view=ArchiveStateFixtures.published(s,claim(s,"a"))
@@ -79,7 +83,7 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
       s.queue; s.job(receipt.jobId)
     }
   }}
-  test("new content advances neither epoch: a source, a revision, a claim, accepted work, a publication and its retirement") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("new content advances neither epoch: a source, a revision, a claim, accepted work, a publication and its retirement") { store { s =>
     val archive=s.archive
     val identity=source()
     leaves(s,"new content") {
@@ -95,7 +99,7 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
       assertEquals(archive.session("a",receipt.sessionId).indexedRevision,Some(3))
     }
   }}
-  test("neither epoch ever returns to an earlier value over changes of every kind") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("neither epoch ever returns to an earlier value over changes of every kind") { store { s =>
     val archive=s.archive
     val id=archive.ingest("a",revision(source(),0,question)).sessionId
     val changes=List[() => Unit](() => s.share("a","b"),() => s.chooseIndexing("a",false),() => s.revokeSharing("a","b"),() => s.disable("c"),() => s.chooseIndexing("a",true),
@@ -107,3 +111,4 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
 }
 final class AccessEpochsDummyTest extends AccessEpochsContract(MemoryAdapter)
 final class AccessEpochsPostgresTest extends AccessEpochsContract(PostgresAdapter)
+final class AccessEpochsClickHouseTest extends AccessEpochsContract(chronicle.storage.clickhouse.ClickHouseAdapter)
