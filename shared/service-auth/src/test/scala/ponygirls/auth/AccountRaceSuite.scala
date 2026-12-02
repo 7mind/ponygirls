@@ -314,6 +314,33 @@ final class AccountRaceSuite extends munit.FunSuite {
     } finally executor.shutdownNow()
   }
 
+  test("an installation that waits behind another one of the same directory finds every fingerprint current when it holds the directory: it tells the service that it installs, once, and removes nothing") {
+    reset(Vector(declared("alice")))
+    val session = Using.resource(connection()) { c =>
+      val made = AccountSql.login(c, Vector(declared("alice")), "alice", "synthetic-race-password", raceVerified)
+      c.commit()
+      made
+    }
+    val both = Vector(declared("alice"), declared("bob"))
+    val told = new java.util.concurrent.ConcurrentLinkedQueue[String]
+    val effects = new AccountEffects {
+      def installing(): Unit = { told.add("installing"); () }
+      def sessionEnded(owner: String, sessionId: String): Unit = { told.add(s"sessionEnded:$owner:$sessionId"); () }
+    }
+    val executor = Executors.newSingleThreadExecutor()
+    try Using.resource(connection()) { holder =>
+      val pid = scalar(holder, "SELECT pg_backend_pid()")
+      AccountSql.reconcile(holder, both)
+      val waiting = executor.submit(committed(c => AccountSql.under(AccountRules.standard, effects).reconcile(c, both)))
+      awaitBlockedBy(pid, 1)
+      assertEquals(told.size, 0, "nothing is told before the directory is held")
+      holder.commit()
+      assertEquals(waiting.get(10, TimeUnit.SECONDS).left.map(_.toString), Right(()))
+      assertEquals(told.toArray.toVector.map(_.toString), Vector("installing"))
+      Using.resource(connection())(observer => assertEquals(AccountSql.browser(observer, both, session.secret), Some(session.credential)))
+    } finally executor.shutdownNow()
+  }
+
   // ---- pin and endSession (design `20261201-1843`, 2.9; 7.3 case 9): the credential's own exclusion is a lock on its
   // row, for which every removal of a session and every revocation of a token waits. ----
 
