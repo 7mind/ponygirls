@@ -7,8 +7,8 @@ import blabber.support.Fixtures.*
   * schema accepts them break nothing, and each single departure breaks the invariant named. The departures that a
   * primitive of the port can ask a store for run through the stores too, PostgreSQL's schema among them
   * ([[ChatStoreContract]], "a store refuses, by throwing, a write whose row breaks an invariant of the row itself").
-  * Two cannot be asked through the port and are held here alone: a participant that left without a time, and a report
-  * on an agent session. */
+  * Three cannot be asked through the port and are held here alone: a participant that left without a time, one with
+  * a time of leaving that has not left, and a report on an agent session. */
 final class RowChecksSuite extends munit.FunSuite {
   private val described = agentOf("pi:a1")
   private val session = Participant(1L, MainRoom, "alice", "api", ParticipantKind.Agent, "", Some(described), Some("pi:a1"), "about", ParticipantState.Active, Accept.Own, 3,
