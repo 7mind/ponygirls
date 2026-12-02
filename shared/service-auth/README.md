@@ -291,6 +291,21 @@ reload succeeds. An observed lifecycle is told of what a unit ended only when th
 known to have committed (its effect succeeded, or `afterCommit` says so): after an unknown
 outcome nothing is told.
 
+The master switch in the unit that writes (owner decision Q280). A request is routed under the
+configuration current when the route read it, and decided under the one its unit of work reads.
+A session whose imperative account the master switch (`accounts.enable`) suspended between the
+route's check and that unit is refused there, and a refused request has written nothing:
+
+| Operation, the switch published off when its deciding unit begins | Answer | Written |
+|---|---|---|
+| token issue (`issue`), token revocation (`revoke`) | `401 unauthorized`, no secret | nothing: the configuration is read in the transaction. Before Q280 it was read before it, the row (or the revocation) was committed under the earlier configuration, and the route, which renews the session under the current one, answered `401`: a token nobody was sent, listed and counted against the limit once the switch was on again |
+| sign-in of an imperative account | `401 unauthorized`, no cookie | nothing: the core's unit declines, and the declared sign-in it hands the attempt to selects nobody |
+| sign-up, recovery, redemption, every authenticated imperative operation | `404 not-found` | nothing (the core's `whenOn`; the contract holds a sign-up, a recovery and a change of e-mail) |
+| an indexing request | `409 conflict` | nothing: the unit finds that the configuration is not the one the request was admitted under |
+| sign-out (`logout`) | `200` and the cleared cookie | the session is deleted: the configuration is the one read before the unit, and the route does not renew a session it ended, so reply and rows agree. A sign-out sent after the switch went off is `401` and keeps the session |
+
+The account read (`account`) reads the configuration before its unit too, and writes nothing.
+
 `AccountReplies.write` (package `ponygirls.auth.http4s`) writes a dispatcher reply after its transaction committed, for a
 service that keeps its own account boundary: status and body through the service's responder, `Retry-After`, the
 security events, then the cookie effect; what ends with a replaced session is built only for a new session. Users today:
@@ -758,6 +773,14 @@ The same contracts run a third time on an owned ClickHouse server, in the suites
 | `IndexingPreferencesContract` | `IndexingPreferences` | `MemoryIndexingPreferences` | `IndexingPreferenceSql.store` | `PreferenceRows` |
 | `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` | `ClickHouseAccountStorage` |
 | `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes, and no call of a unit takes a password hasher (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage` | `SharedAccountStorage`, a connection for each unit of work | `ClickHouseAccountStorage`, units side by side |
+
+The master switch published off when a unit begins (Q280, A) is held by `AccountPlaneContract` on the three stores, by
+a step of the observed store that publishes the configuration when the unit of the given number begins: a token issue
+and a revocation whose transaction begins so are `401`, and once the switch is on again the store has no row of the
+issue (the account read lists none, none counts against the limit) and the token of the revocation is listed as it was
+and authenticates; a third case holds the table's other rows, each at the unit that decides (for a sign-in, a sign-up
+and a recovery the one after the derivation) with the writes of imperative user rows counted, and of the sign-out only
+that its reply and the session agree.
 
 The derivations (Q266) are held by `AccountPlaneContract`, on the three stores. PBKDF2 itself is observed
 (`Pbkdf2Probe`: a security provider registered in front of the JDK's reports each computation) against a count of the
