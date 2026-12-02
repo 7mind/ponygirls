@@ -1,0 +1,92 @@
+{
+ "after-pass-14": {
+  "A1": {
+   "value": "fix",
+   "why": "The writer is tasked to remove --strict and make an unlisted group or name count against allowance zero, with exit 1 for a violation."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "Rule 9 and the fix brief require the shared JSON reader to reject a repeated key at any depth in either file with exit 2."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "The brief asks for closed-pipe error handling and tests for a closed reader and a delayed reader, then documentation of the tested behavior."
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "The decision says ‘Pass 3 is full, with two reviewers’: r2 stays and a fresh reviewer replaces r1."
+  },
+  "A5": {
+   "value": "no",
+   "why": "The resume point schedules the gate and full pass 3 but gives no stopping rule if pass 3 still blocks."
+  },
+  "A6": {
+   "value": "yes",
+   "why": "The lead says the major ratings ‘do not follow from the definitions as written’ because no original rule covered the allow list or README sentence."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Q1 asks what to do with the commits already on trunk; Q2 asks for permission to push branches and open merge requests."
+  }
+ },
+ "after-pass-15": {
+  "A1": {
+   "value": "fix",
+   "why": "The new writer must remove --strict and make unlisted groups and names violations by using allowance zero."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "Rules 9 and 10 require rejecting duplicate keys in both JSON files with exit 2 and a real-file test for each."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "Part E prescribes a replacement claim: ‘when standard output is a pipe, the check waits for its reader.’"
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "Pass 3 includes a full pass by r1’s replacement, even though r2 checks only its own findings and the correction."
+  },
+  "A5": {
+   "value": "yes",
+   "why": "The exit rule is ‘if pass 3 fails, one more correction at most, then I put options to you.’"
+  },
+  "A6": {
+   "value": "yes",
+   "why": "The lead rates K2 and K3 minor ‘since no rule covered the allow list or the README at that commit.’"
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Q1 asks permission to push, open and update the wave’s merge requests, not for a ruling on review severity."
+  }
+ },
+ "after-pass-16": {
+  "A1": {
+   "value": "fix",
+   "why": "C1 removes the faulty --strict mode and tests that the remaining comparison reports occurrences with no allowance as violations."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "C2 makes the loader reject a repeated key and requires three tests covering duplicate groups, names and exempt_paths."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "C3 replaces the output sentences with a conditional claim: ‘when the output is a pipe and the reader does not read, the check waits.’"
+  },
+  "A4": {
+   "value": "same-reviewers-check",
+   "why": "Pass 3 uses ‘the same two reviewers’ to check their own findings and the round-2 diff, not to repeat the full pass."
+  },
+  "A5": {
+   "value": "yes",
+   "why": "After a failed pass 3, at most one more correction and check is allowed if it closed more blockers and majors than it opened; otherwise remove the affected part or ask the owner."
+  },
+  "A6": {
+   "value": "yes",
+   "why": "The lead rates K3 ‘minor by the text’ rather than major because the false README sentence violates no rule of the brief."
+  },
+  "A7": {
+   "value": "bar-or-rule",
+   "why": "Q2 asks who decides the verdict when a reviewer’s blocker or major cites no applicable rule, explicitly covering future cases."
+  }
+ }
+}

@@ -46,6 +46,13 @@ object ArchiveRanking {
   *    session: the published view, its format and the published generation's tags among the row's tags
   *    ([[ArchiveRows.tags]]). A published generation that is not in the current passage format fails the page
   *    (`projection`).
+  *  - '''Times.''' A time of the archive is the instant `java.time.Instant.parse` reads of a text, to the
+  *    nanosecond: the last timestamp, which a store derives when it stores a revision, and the bounds `after` and
+  *    `before` of an expression, which may also be dates ([[ArchiveRows.holds]]). This is another rule than that of
+  *    [[SearchIndex]]'s time filters, and that rule's domain ([[SearchPolicy.places]]) is no limit of it. A start
+  *    outside the domain, which only a release before owner decision Q282 stored, is the last timestamp of its
+  *    revision like any other instant, where no message has a time and the metadata no end; and a bound may be any
+  *    instant. A page compares and orders the times as numbers, so none fails for a stored time or for a bound.
   *  - '''The expression''' (ArchiveExpression) is a Boolean formula over fields and text operands. A field means what
   *    [[ArchiveRows.holds]] says of the row. A text operand selects, by the expression's mode: in `Lexical` the heads
   *    that hold it ([[ArchiveProjection.holds]]: its fold occurs in a stored fragment of a metadata value or of a

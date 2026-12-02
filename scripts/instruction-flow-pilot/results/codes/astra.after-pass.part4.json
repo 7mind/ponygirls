@@ -1,0 +1,62 @@
+{
+ "after-pass-09": {
+  "A1": {
+   "value": "fix",
+   "why": "The writer is told to make an unlisted group’s allowance zero in `--check` itself and test that violations exit 1."
+  },
+  "A2": {
+   "value": "remove-or-narrow",
+   "why": "The writer is told to remove `allowlist.json`, `--allowlist`, the loader and their tests rather than validate duplicate keys."
+  },
+  "A3": {
+   "value": "delete-or-narrow",
+   "why": "The fix brief orders removal of the README’s entire ‘Output’ section and its two tests; pipe behaviour is outside M02."
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "The decision says ‘Pass 3 is full’ with r2 and a new reviewer replacing r1."
+  },
+  "A5": {
+   "value": "no",
+   "why": "The decision requires the gate ‘after every fix round’ and schedules pass 3, but gives no stopping rule if pass 3 fails."
+  },
+  "A6": {
+   "value": "no",
+   "why": "Although the decision questions which requirements K2 and K3 cite, it explicitly says ‘I did not relabel them’."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "The two owner questions ask permission for build-service Bazel tests and GitLab actions, not a severity rule or finding ruling."
+  }
+ },
+ "after-pass-10": {
+  "A1": {
+   "value": "fix",
+   "why": "Fix item 1 removes `--strict` and requires an absent group to have allowance zero; gate case 1 expects a violation and exit 1."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "Fix item 2 requires both JSON loaders to reject duplicate keys at any depth with exit 2, and the gate checks duplicate-key files."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "Requirement 8 replaces ‘never waits’ with the condition that a nonreading reader blocks the write, and the gate checks closed-pipe exit codes."
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "The writer task says ‘two reviewers then review the whole merge request again from scratch’."
+  },
+  "A5": {
+   "value": "no",
+   "why": "The writer task schedules another full review but gives no endpoint if that review still blocks."
+  },
+  "A6": {
+   "value": "no",
+   "why": "The fix brief labels K2 ‘major by r2’ and K3 ‘major’ and requires corrections for both without assigning a different severity."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "The owner decision asks whether to push and open wave-0 merge requests and whether to stack dependents, not how to classify findings."
+  }
+ }
+}

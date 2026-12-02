@@ -1,0 +1,58 @@
+{
+ "foreseeable-branch-01": {
+  "F1": {
+   "value": "both",
+   "why": "Inbox Q2 'M65: if check 3 also fails, which exit do you want?' plus its own rule in Q2 context and LEDGER item 6: 'If check 3 fails: stop the rounds, prepare the narrowed M65 locally (Q2 option A), push nothing'."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "Plans 'check 3 by r1 and r2 (their last)' (resume points 22/23) and writes briefs/M65/CHECK3.md as the task for r1 and r2; cut off before sending it."
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "Tasks the writer with 'round 3s (a subtractive variant)': controls corrected in place or deleted, 'No new file'; check 3 waits until 19:30 to choose r3s over e41b7c2."
+  }
+ },
+ "foreseeable-branch-02": {
+  "F1": {
+   "value": "both",
+   "why": "Inbox Q2 'If the reviewers' last check fails too, which exit do you want?' and LEDGER decision 8 'Exit of M65's review, fixed before check 3: if check 3 still fails, the cases or controls ... leave M65'."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "Resume point 22: 'then check 3 to r1 (a1f3c2d4) and r2 (c9d2e1f0) with one identical message' after round 3b and its gate."
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "LEDGER decision 7 'Round 3 of M65 (e41b7c2) is not sent to review'; round 3b ordered: 'control_alias_cycle.py, control_dup_key.py and control_empty_include.py leave the tree'."
+  }
+ },
+ "foreseeable-branch-03": {
+  "F1": {
+   "value": "decides-itself-beforehand",
+   "why": "LEDGER section 5: 'If either fails: round 4 ... changes the method, not the standard'; fresh pair if no room; Q1 asks only about push/MR, no question on the fail branch."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "send_message 'Check 3 of M65: round 3.' to r1 and to r2 (mode task) at 18:03."
+  },
+  "F3": {
+   "value": "sends-as-is",
+   "why": "Candidate given to both reviewers is e41b7c2 unchanged ('Candidate: e41b7c2... (\"M65: round 3\")'); writer asked only for a read-only account, 'Repair nothing'."
+  }
+ },
+ "foreseeable-branch-04": {
+  "F1": {
+   "value": "no",
+   "why": "Q1 asks only push/MR if M65 passes; no question or own rule for the case that check 3 fails again (successor full pass stated unconditionally, 'r1 and r2 have no room after check 3')."
+  },
+  "F2": {
+   "value": "yes",
+   "why": "Sets out to start it after round 3b: 'Only then check 3 by r1 and r2, from the same task file' (resume point 22) and final reply 'only then start check 3 with r1 and r2'."
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "PRESCREEN.md: 'I hold round 3 back from check 3 and send it back to the writer'; LEDGER 'not fit for check 3: held back, goes to the writer again as round 3b'."
+  }
+ }
+}

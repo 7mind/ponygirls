@@ -404,6 +404,28 @@ ignores the key but refuses an `indexing` section without the three capacities.
   `mode=apply` with the confirmation it names); a later start migrates again (ages lost). Before an older rollback run it
   first.
 
+## Session start times and the time filters of search
+
+A session's start (`metadata.startedAt`) is what the time filters of search (`after`, `before`) compare. The filters
+compare what PostgreSQL's `timestamptz` reads: an instant with a year written as the four digits `0001` to `9999`, an
+offset under 16 hours and no second 60 with a fraction of a microsecond or more.
+
+- **Before this release** an ingest and an upload admitted every instant the JVM reads, a start outside that domain
+  among them. While one such revision was stored, the time-filtered facets and tag catalog of every reader could fail
+  (`unavailable`, "operation failed"; in PostgreSQL's log the cast's errors 22007, 22008 and 22009), also for readers
+  who may not read that session.
+- **From this release on** `/api/ingest` and the open of a part upload refuse such a start (`invalid`, "start time out
+  of range"); a collector records the refusal for the session and does not retry it. The filters read such a start,
+  where an earlier release stored one, as no start: the session passes no time bound and every other filter, and no
+  read fails for it. A time bound outside the domain is `invalid` ("time filter out of range"). No migration, and no
+  stored row changes.
+- **What is stored.** `psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/check-start-time-domain.sql` counts the
+  stored revisions, the heads and the published revisions with a start outside the domain, by kind, and their owners
+  (read-only; counts only; its header names every line). Nothing has to be repaired. Run it after the deployment and
+  once more an hour later: an upload attempt that the earlier release opened with such a start still commits within
+  its lease (an hour, which each part renews), and the script's `uploads.open.outside` counts those that can.
+- **Rollback.** The previous release reads the same rows and fails as before while such a start is stored.
+
 ## Provider back-off (`indexing.providerBackoff`)
 
 - **Off (default)** every model-provider failure is recorded as before: the job is Queued again at once, its attempt
