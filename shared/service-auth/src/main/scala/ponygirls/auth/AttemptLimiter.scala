@@ -2,6 +2,7 @@ package ponygirls.auth
 
 import cats.effect.{IO, Ref, Resource}
 import cats.effect.std.Semaphore
+import cats.syntax.all.*
 import java.net.{Inet4Address, InetAddress}
 import java.time.{Clock, Duration, Instant}
 import java.util.concurrent.atomic.AtomicBoolean
@@ -142,24 +143,43 @@ object AttemptLimiter {
   *  - [[signedIn]] bounds the password derivations that callers with a session cause (the proof of the current
   *    password, the hash of a new one): `SignedInConcurrency` derivations at once and at most `SignedInQueueLength`
   *    waiting. Its bracket is one derivation and nothing else: no unit of work of the account storage is open, or
-  *    waited for, while a place is held or waited for, so a store that is slow holds no place.
+  *    waited for, while a place is held or waited for, so a store that is slow holds no place. Within it each
+  *    account has a share (owner decision Q299): one derivation at a time and `SignedInWaitingPerAccount` waiting,
+  *    so one account's derivations run one after another and one account holds at most one place and one waiter
+  *    of the bound, whatever it sends.
   *
   * Anything beyond a bound is refused, and the caller answers `503`. A waiting operation has no deadline of its own:
   * cancelling it (a request timeout) frees its place at once. The waiting are served in the order they began to wait.
   */
-final class CredentialGate private (signIns: CredentialGate.Bound, signedInCallers: CredentialGate.Bound) {
+final class CredentialGate private (signIns: CredentialGate.Bound, signedInCallers: CredentialGate.Bound, shares: CredentialGate.Shares) {
   /** `None` when the gate refused the work; failures of the work itself are propagated unchanged. */
   def run[A](work: IO[A]): IO[Option[A]] = signIns.run(work)
-  /** One password derivation of a caller who is signed in; `derivation` is the derivation alone. `None` when the bound
-    * refused it, and it was not made. A failure of the derivation is propagated unchanged; its place is given back
-    * when it returned, failed or, cancelled, came to its end. */
-  def signedIn[A](derivation: IO[A]): IO[Option[A]] = signedInCallers.run(derivation)
+  /** One password derivation that the signed-in caller `account` causes; `derivation` is the derivation alone.
+    * `account` is the id of the caller's account as the library has it, a declared user's or an imperative one's: the
+    * account that derives, whatever account the operation is about. `None` when the account's share or the bound
+    * refused it, and it was not made. A failure of the derivation is propagated unchanged.
+    *
+    * In this order: the account's share is entered, or the request is refused at once and has taken no place of the
+    * bound; then it is counted among the bound's running and waiting, or refused; then it waits for its account's
+    * turn, without a place of the bound's `SignedInConcurrency`, which it asks for only when the account's other
+    * derivation has ended; then it waits for such a place, in the order it came to ask. So an account has at most one
+    * place and, counted among the waiting, one request more. Each of the four is given back when the derivation
+    * returned, failed or, cancelled, came to its end, and a request that leaves while it waits gives back what it
+    * had; an account without a request has no entry. */
+  def signedIn[A](account: String)(derivation: IO[A]): IO[Option[A]] = shares.entered(account).use {
+    case None => IO.pure(None)
+    case Some(turn) => signedInCallers.admitted.use(entered => if (entered) turn.use(_ => signedInCallers.permitted(derivation)).map(Some(_)) else IO.pure(None))
+  }
   /** Running plus waiting operations. */
   private[auth] def occupancy: IO[Int] = signIns.occupancy
   /** Running plus waiting derivations of signed-in callers. */
   private[auth] def signedInOccupancy: IO[Int] = signedInCallers.occupancy
   /** The derivations of signed-in callers that wait in the queue for a place. */
   private[auth] def signedInWaiting: IO[Int] = signedInCallers.waiting
+  /** The accounts that have a derivation running or waiting: the entries of the shares. */
+  private[auth] def signedInAccounts: IO[Int] = shares.accounts
+  /** The requests of `account` in the gate of signed-in callers, and those of them that wait for the account's turn. */
+  private[auth] def signedInShare(account: String): IO[(Int, Int)] = shares.of(account)
 }
 object CredentialGate {
   val Concurrency = 2
@@ -169,14 +189,38 @@ object CredentialGate {
     * of a full queue waits for eight derivations before its own. */
   val SignedInConcurrency = 2
   val SignedInQueueLength = 16
+  /** The derivations of one account that wait, in the gate of signed-in callers, for the one the account has running. */
+  val SignedInWaitingPerAccount = 1
   /** One bound: `running` has the places, `admitted` counts the running and the waiting, at most `capacity`. */
-  private final class Bound(running: Semaphore[IO], admitted: Ref[IO, Int], capacity: Int) {
-    def run[A](work: IO[A]): IO[Option[A]] =
-      Resource.make(admitted.modify(count => if (count >= capacity) (count, false) else (count + 1, true)))(entered =>
-        if (entered) admitted.update(_ - 1) else IO.unit).use(entered => if (entered) running.permit.use(_ => work.map(Some(_))) else IO.pure(None))
-    def occupancy: IO[Int] = admitted.get
+  private final class Bound(running: Semaphore[IO], counted: Ref[IO, Int], capacity: Int) {
+    /** Counted among the running and the waiting until released; false when the bound is full, and then not counted. */
+    val admitted: Resource[IO, Boolean] = Resource.make(counted.modify(count => if (count >= capacity) (count, false) else (count + 1, true)))(entered =>
+      if (entered) counted.update(_ - 1) else IO.unit)
+    /** `work` in a place, waited for in the order of asking. */
+    def permitted[A](work: IO[A]): IO[A] = running.permit.use(_ => work)
+    def run[A](work: IO[A]): IO[Option[A]] = admitted.use(entered => if (entered) permitted(work).map(Some(_)) else IO.pure(None))
+    def occupancy: IO[Int] = counted.get
     /** The semaphore's count is negative by the places waited for. */
     def waiting: IO[Int] = running.count.map(count => math.max(0L, -count).toInt)
+  }
+  /** The requests an account has in the gate of signed-in callers, and its turn, which one of them has at a time. */
+  private final case class Share(requests: Int, turn: Semaphore[IO])
+  /** The shares of the accounts in the gate of signed-in callers. An account has an entry exactly while it has a
+    * request in the gate, so the state is bounded by the requests in flight, not by the accounts ever seen. */
+  private final class Shares(state: Ref[IO, Map[String, Share]]) {
+    /** One request of `account` entered into its share until released, with the account's turn for it to take; `None`
+      * when the account has a derivation and `SignedInWaitingPerAccount` waiting already, and then nothing was entered. */
+    def entered(account: String): Resource[IO, Option[Resource[IO, Unit]]] = Resource.make(Semaphore[IO](1L).flatMap(fresh => state.modify { shares =>
+      shares.get(account) match {
+        case None => (shares.updated(account, Share(1, fresh)), Some(fresh))
+        case Some(share) if share.requests <= SignedInWaitingPerAccount => (shares.updated(account, share.copy(requests = share.requests + 1)), Some(share.turn))
+        case Some(_) => (shares, None)
+      }
+    }))(taken => if (taken.isEmpty) IO.unit else state.update(shares => shares.get(account).fold(shares)(share =>
+      if (share.requests <= 1) shares - account else shares.updated(account, share.copy(requests = share.requests - 1))))).map(_.map(_.permit))
+    def accounts: IO[Int] = state.get.map(_.size)
+    def of(account: String): IO[(Int, Int)] = state.get.flatMap(_.get(account).fold(IO.pure((0, 0)))(share =>
+      share.turn.count.map(count => (share.requests, math.max(0L, -count).toInt))))
   }
   private def bound(concurrency: Int, queueLength: Int): IO[Bound] =
     Semaphore[IO](concurrency.toLong).product(Ref.of[IO, Int](0)).map((running, admitted) => new Bound(running, admitted, concurrency + queueLength))
@@ -187,7 +231,8 @@ object CredentialGate {
   /** With both bounds given. */
   private[auth] def resource(concurrency: Int, queueLength: Int, signedInConcurrency: Int, signedInQueueLength: Int): Resource[IO, CredentialGate] = {
     require(concurrency > 0 && queueLength >= 0 && signedInConcurrency > 0 && signedInQueueLength >= 0, "invalid gate bounds")
-    Resource.eval(bound(concurrency, queueLength).product(bound(signedInConcurrency, signedInQueueLength))).map((signIns, signedIn) => new CredentialGate(signIns, signedIn))
+    Resource.eval((bound(concurrency, queueLength), bound(signedInConcurrency, signedInQueueLength), Ref.of[IO, Map[String, Share]](Map.empty)).tupled)
+      .map((signIns, signedIn, shares) => new CredentialGate(signIns, signedIn, new Shares(shares)))
   }
 }
 
