@@ -37,7 +37,7 @@ final class UnitMachineSuite extends munit.FunSuite {
       "max_execution_time" -> "20", "async_insert" -> "0") ++ ClickHouseClient.OverflowModes.map(_ -> "throw") ++ ClickHouseClient.AsWritten ++
       List("insert_deduplication_token" -> "slot-1", "insert_deduplicate" -> "1", "deduplicate_insert" -> "enable", "max_insert_block_size" -> "1048449",
         "max_insert_block_size_bytes" -> "0", "min_insert_block_size_rows" -> "1048449", "min_insert_block_size_bytes" -> "268402944", "use_strict_insert_block_limits" -> "0",
-        "max_threads" -> "1", "max_insert_threads" -> "1"))
+        "max_threads" -> "1", "max_insert_threads" -> "1", "input_format_json_max_object_size" -> "536870912"))
   }
 
   test("the next unit of the writer does not register again, opens at the slot it committed and commits in the next") {
@@ -986,5 +986,49 @@ final class UnitMachineSuite extends munit.FunSuite {
     assertEquals(bounds(StatementLimits(20, 21.seconds), List(20001.millis), Some(20.seconds)), List("20 s") -> List("max_execution_time" -> "20.000"))
     assertEquals(bounds(EngineConfig.production(Endpoint(java.net.URI.create("http://127.0.0.1:8123"), "service", "default", None)).statements, List(20001.millis, 24.seconds, 25.seconds), Some(20.seconds)),
       List("20 s") -> List("max_execution_time" -> "20.000"))
+  }
+
+  test("the bound of a row's JSON form is the server's limit for a JSON object less the room for a slot's digits, and the server's limit travels with every statement that carries a unit's rows: the block, a void header, and a range and a statement beside which the unit's own rows travel") {
+    assertEquals((UnitLimits.production.rowJson, UnitLimits.RowJsonRoom, UnitLimits.production.rowJson + UnitLimits.RowJsonRoom), (536870848, 64, 536870912))
+    List(1023, UnitLimits.MaxRowJson + 1).foreach(bound => intercept[IllegalArgumentException](Limits.copy(rowJson = bound).validate()))
+    Limits.copy(rowJson = 1024).validate()
+    val b = new Bench(Limits.copy(rowJson = 4096))
+    val counted = SnapshotQuery("SELECT count() AS n FROM items", List(SnapshotTable("items", "item", "")), Nil)
+    begin(b, 0).step { case Sent.Point("item", "a") => rows() }.step { case Sent.Other(_) => rows() }.step { case Sent.Other(_) => rows("""{"n":"0"}""") }
+      .step { case Sent.Other(_) => rows() }.step { case Sent.Other(_) => rows("""{"n":"1"}""") }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit { unit =>
+      unit.get("item", "a")
+      unit.range(all("item", ""))
+      unit.select(counted)(_.whole("n"))
+      unit.put(row("item", "a", "own"))
+      unit.range(all("item", ""))
+      unit.select(counted)(_.whole("n"))
+    }, Right(Vector(1L)))
+    ended(b)
+    // The registration, the opening read and the three reads without rows of the unit's own do not carry it; the two reads with them and the block do.
+    assertEquals(b.script.requests.map(_.query.collect { case ("input_format_json_max_object_size", value) => value }), List(Nil, Nil, Nil, Nil, Nil, List("4160"), List("4160"), List("4160"), Nil))
+  }
+
+  test("a kind or a key that no read could name is not written: put and delete refuse one that travels in more than 131 072 bytes, by the measure of a read's field, and the staging a namespace or a source; one of 14 563 characters always passes; nothing is sent, and the unit commits what it wrote") {
+    val chunks = StagedTable("chunks", List(StagedColumn.Text("body")))
+    // A euro sign travels in nine bytes, the most a character does: 14 563 of them are 131 067 bytes, one more is beyond.
+    val (longest, beyond) = ("\u20ac" * 14563, "\u20ac" * 14564)
+    def refused(what: String): String = s"requirement failed: a $what that travels in 131076 bytes, which no read could name: the server takes 131072 of a field (http_max_field_value_size)"
+    val b = bench()
+    // The stage that the unit opens at its end takes the writer's second id, so the unit's commit id is the third.
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-3") }
+    assertEquals(b.unit { unit =>
+      val refusals = List[(String, () => Any)]("key" -> (() => unit.put(row("item", beyond, "x"))), "kind" -> (() => unit.put(row(beyond, "a", "x"))),
+        "key" -> (() => unit.delete("item", beyond)), "kind" -> (() => unit.delete(beyond, "a")), "key" -> (() => unit.attempt(unit.put(row("item", beyond, "x")))),
+        "namespace" -> (() => unit.staging.open(chunks, beyond, "source")), "source" -> (() => unit.staging.open(chunks, "ns", beyond)))
+        .map((what, write) => what -> intercept[IllegalArgumentException](write()).getMessage)
+      unit.put(row(longest, longest, "x"))
+      unit.delete(longest, longest + "a".take(0))
+      unit.put(row("item", longest, "written after the refusals"))
+      unit.staging.open(chunks, longest, longest)
+      (refusals.filterNot((what, message) => message == refused(what)), unit.get("item", longest).map(_.body), unit.get(longest, longest))
+    }, Right((Nil, Some("written after the refusals"), None)))
+    ended(b)
+    assertEquals((b.script.requests.size, b.script.commits.head.rows.size, RequestLimits.server.valueBytes / 9), (4, 3, 14563))
   }
 }
