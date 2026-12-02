@@ -101,3 +101,51 @@ test("removing subagents rejects a pending subagent save without blocking main-o
   assert.equal(saved, 1);
   assert.deepEqual(prefs.effective(ctx), { ...DEFAULTS, enabled: true, mainNested: false }); main.dispose();
 });
+
+for (const scope of ["session", "project", "global", "managed"] as const) test(`automatic off ignores unused values below ${scope} without relaxing editor validation`, t => {
+  const root = mkdtempSync(join(tmpdir(), "a-prefs-")), cwd = join(root, "project"), agent = join(root, "agent");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(cwd, ".pi"), { recursive: true }); mkdirSync(agent);
+  const sessionManager = SessionManager.inMemory(cwd);
+  const ctx = { cwd, sessionManager, isProjectTrusted: () => true };
+  const pref = new InstructionPreferences(agent);
+  const global = join(agent, "archeologist.json"), managed = join(agent, "archeologist-defaults.json"), project = join(cwd, ".pi", "archeologist.json");
+  const append = (values: unknown) => sessionManager.appendCustomEntry("archeologist.preferences", { sessionId: sessionManager.getSessionId(), values });
+  const off = JSON.stringify({ version: 1, enabled: false, global: "unused" });
+  new ProjectTrustStore(agent).set(root, true);
+  switch (scope) {
+    case "session": append("obsolete payload"); append(JSON.parse(off)); mkdirSync(global); writeFileSync(project, "unreadable as preferences"); break;
+    case "project": writeFileSync(project, off); mkdirSync(global); break;
+    case "global": writeFileSync(global, off); mkdirSync(managed); break;
+    case "managed": writeFileSync(managed, off); break;
+  }
+  assert.deepEqual(pref.effective(ctx), ALL_OFF);
+  if (scope === "project" || scope === "global") assert.throws(() => pref.snapshot(ctx), { code: "EISDIR" });
+  else assert.throws(() => pref.snapshot(ctx), /Archeologist/);
+});
+
+test("automatic preferences reject corrupt needed activation and validate the active configuration", t => {
+  const cwd = mkdtempSync(join(tmpdir(), "a-prefs-active-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const file = join(cwd, "archeologist.json");
+  const ctx = { cwd, sessionManager: SessionManager.inMemory(cwd), isProjectTrusted: () => false };
+  const pref = new InstructionPreferences(cwd);
+  for (const raw of [{ enabled: "off" }, { enabled: true, global: "unused" }]) {
+    writeFileSync(file, JSON.stringify({ version: 1, ...raw }));
+    assert.throws(() => pref.effective(ctx), /Archeologist/);
+  }
+});
+
+test("an absent session master switch inherits, but a present undefined switch is invalid", t => {
+  const cwd = mkdtempSync(join(tmpdir(), "a-prefs-master-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "archeologist.json"), JSON.stringify({ version: 1, enabled: false }));
+  const sessionManager = SessionManager.inMemory(cwd);
+  const ctx = { cwd, sessionManager, isProjectTrusted: () => false };
+  const pref = new InstructionPreferences(cwd);
+  const append = (values: unknown) => sessionManager.appendCustomEntry("archeologist.preferences", { sessionId: sessionManager.getSessionId(), values });
+  append({ version: 1 });
+  assert.deepEqual(pref.effective(ctx), ALL_OFF);
+  append({ version: 1, enabled: undefined });
+  assert.throws(() => pref.effective(ctx), { message: "Invalid Archeologist preference: enabled" });
+});

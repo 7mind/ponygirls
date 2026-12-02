@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, readdirSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
-import { createAgentSession, createEventBus, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, createEventBus, DefaultResourceLoader, ProjectTrustStore, SessionManager, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { closeOpenAICodexWebSocketSessions, stream as streamCodex } from "@earendil-works/pi-ai/api/openai-codex-responses";
-import type { Model } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, type Model } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
-import { requestAdmission, type Admission } from "../../context-rules/bridge.ts";
+import type { Admission } from "../../context-rules/bridge.ts";
+import { observeAdmissions } from "./admission-fixture.ts";
 import { DISCOVERY_OFF } from "../../context-rules/rules.ts";
 
 const extension = fileURLToPath(new URL("../index.ts", import.meta.url));
@@ -249,6 +250,7 @@ test("Codex continues with held instructions across off, compaction and re-enabl
     reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 512,
   };
   const sessionManager = SessionManager.inMemory(cwd), eventBus = createEventBus();
+  const bridge = observeAdmissions(eventBus);
   const sessionId = sessionManager.getSessionId();
   const apiKey = `fixture.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } })).toString("base64")}.fixture`;
   writeFileSync(join(agentDir, "auth.json"), JSON.stringify({ "openai-codex": { type: "oauth", access: apiKey, refresh: "fixture", expires: Date.now() + 3600000 } }));
@@ -264,7 +266,7 @@ test("Codex continues with held instructions across off, compaction and re-enabl
   session.agent.streamFunction = (_model, context, options) => {
     summarizing = options?.cacheRetention === "none" && options.sessionId !== sessionId;
     const id = summarizing ? options?.sessionId : sessionId;
-    const admission = requestAdmission(eventBus, binding);
+    const admission = bridge.read(binding);
     assert.ok(id && admission);
     streamSessions.add(id);
     contexts.push({ admission, transcript: JSON.stringify(context.messages) });
@@ -313,7 +315,11 @@ test("Codex continues with held instructions across off, compaction and re-enabl
 
   await session.prompt("/archeologist off");
   assert.equal(requests.length, 7, "off is a command, not a model turn");
-  assert.deepEqual(requestAdmission(eventBus, binding), { grants: DISCOVERY_OFF, mainFiles: [] }, "idle bridge stays empty");
+  const oldProvider = bridge.registrations.at(-1)!;
+  writeFileSync(join(agentDir, "archeologist.json"), JSON.stringify({ version: 1, enabled: true, global: "unused while off" }));
+  await session.reload();
+  assert.equal(oldProvider.provide(), undefined);
+  assert.deepEqual(bridge.read(binding), { grants: DISCOVERY_OFF, mainFiles: [] }, "idle bridge stays empty");
   readPath = "unvisited/probe";
   await session.prompt("Read C while off.");
   assert.equal(requests.length, 9);
@@ -359,6 +365,7 @@ test("Codex continues with held instructions across off, compaction and re-enabl
   assertOriginals(contexts[12].transcript);
   assert.deepEqual(contexts[12].admission, { grants: DISCOVERY_OFF, mainFiles: held });
 
+  writeFileSync(join(agentDir, "archeologist.json"), JSON.stringify({ version: 1, enabled: true }));
   await session.prompt("/archeologist on");
   assert.equal(requests.length, 13, "on is a command, not a model turn");
   readPath = "unvisited/probe";
@@ -374,4 +381,84 @@ test("Codex continues with held instructions across off, compaction and re-enabl
   assert.equal(contexts[14].transcript.split("UNVISITED_RULE").length - 1, 1);
   assert.deepEqual(contexts[14].admission, { grants: { nested: true, worktree: true, parent: true, global: true }, mainFiles: instructions });
   assert.deepEqual(errors, []);
+});
+
+for (const restriction of ["held lock", "read-only directory", "closed unsaved project directory", "closed saved project directory"] as const) test(`cold inactivity preserves one ordinary request with a ${restriction} after startup`, async t => {
+  const root = mkdtempSync(join(tmpdir(), "a-cold-")), agentDir = join(root, "agent"), cwd = join(root, "cwd");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const original = process.env.PI_CODING_AGENT_DIR;
+  t.after(() => { if (original === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = original; });
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  mkdirSync(agentDir); mkdirSync(cwd);
+  const model: Model<"openai-completions"> = {
+    id: "fixture", name: "Fixture", provider: "fixture", api: "openai-completions", baseUrl: "http://127.0.0.1:1",
+    reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 32768, maxTokens: 512,
+  };
+  for (const [file, data] of Object.entries({
+    "models.json": { providers: { fixture: { apiKey: "fixture", api: model.api, baseUrl: model.baseUrl, models: [model] } } },
+    "settings.json": { compaction: { enabled: false }, retry: { enabled: false } },
+  })) writeFileSync(join(agentDir, file), JSON.stringify(data));
+  const lock = join(agentDir, "trust.json.lock"), preferences = join(agentDir, "archeologist.json");
+  const project = join(cwd, ".pi"), closedProject = restriction.startsWith("closed"), saved = restriction === "closed saved project directory";
+  if (closedProject) mkdirSync(project);
+  if (saved) {
+    new ProjectTrustStore(agentDir).set(cwd, true);
+    writeFileSync(join(project, "archeologist.json"), JSON.stringify({ version: 1, enabled: false }));
+  }
+  let baseline: unknown;
+  for (const profile of ["unloaded", "default off", "explicit off"] as const) {
+    if (profile === "explicit off") writeFileSync(preferences, JSON.stringify({ version: 1, enabled: false }));
+    const eventBus = createEventBus(), bridge = observeAdmissions(eventBus);
+    let projectTrusted: boolean | undefined;
+    const resourceLoader = new DefaultResourceLoader({
+      cwd, agentDir, eventBus, noExtensions: true, additionalExtensionPaths: profile === "unloaded" ? [] : [extension],
+      extensionFactories: [pi => { pi.on("session_start", (_event, ctx) => { projectTrusted = ctx.isProjectTrusted(); }); }],
+    });
+    await resourceLoader.reload();
+    assert.deepEqual(resourceLoader.getExtensions().errors, []);
+    const sessionManager = SessionManager.inMemory(cwd);
+    const { session } = await createAgentSession({ cwd, agentDir, model, resourceLoader, sessionManager });
+    try {
+      const errors: unknown[] = [], requests: unknown[] = [], notices: string[] = [];
+      const uiContext = { notify: (message: string) => { notices.push(message); } } as ExtensionUIContext;
+      await session.bindExtensions({ mode: "rpc", uiContext, onError: error => errors.push(error) });
+      assert.deepEqual(errors, [], `${profile} startup`);
+      assert.deepEqual(notices, [], `${profile} startup notices`);
+      if (restriction === "held lock") mkdirSync(lock);
+      else if (restriction === "read-only directory") chmodSync(agentDir, 0o500);
+      else {
+        assert.equal(projectTrusted, true);
+        assert.equal(new ProjectTrustStore(agentDir).getReadOnly(cwd), saved ? true : null);
+        chmodSync(project, 0o000);
+      }
+      const filesBefore = readdirSync(agentDir).sort();
+      session.agent.streamFunction = (_model, context) => {
+        requests.push({ ...context, messages: context.messages.map(({ timestamp: _timestamp, ...message }) => message) });
+        const stream = createAssistantMessageEventStream();
+        const answer = { role: "assistant", content: [{ type: "text", text: "Complete." }], api: model.api, provider: model.provider,
+          model: model.id, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { ...model.cost, total: 0 } },
+          timestamp: Date.now(), stopReason: "stop" } as const;
+        queueMicrotask(() => { stream.push({ type: "done", reason: "stop", message: { ...answer, content: [...answer.content] } }); stream.end(); });
+        return stream;
+      };
+      await session.prompt("Ordinary request.");
+      assert.equal(session.getLastAssistantText(), "Complete.");
+      assert.equal(requests.length, 1);
+      if (profile === "unloaded") baseline = requests[0];
+      else assert.deepEqual(requests[0], baseline, profile);
+      assert.deepEqual(errors, [], profile);
+      if (saved && profile !== "unloaded") {
+        assert.equal(notices.length, 1);
+        assert.match(notices[0], /^Archeologist discovery paused: Error: EACCES.*archeologist\.json/);
+      } else assert.deepEqual(notices, [], profile);
+      assert.deepEqual(readdirSync(agentDir).sort(), filesBefore);
+      assert.deepEqual(bridge.registrations, []);
+      assert.ok(sessionManager.getEntries().every(entry => entry.type !== "custom" || !entry.customType.startsWith("archeologist.")));
+    } finally {
+      session.dispose();
+      chmodSync(agentDir, 0o700);
+      if (closedProject) chmodSync(project, 0o700);
+      rmSync(lock, { recursive: true, force: true });
+    }
+  }
 });

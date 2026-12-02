@@ -59,6 +59,7 @@ buildNpmPackage (finalAttrs: {
   # released pi version includes it.
   patches = [
     ./patches/context-file-names.patch
+    ./patches/read-only-project-trust.patch
     ./patches/oauth-refresh-on-401.patch
     ./patches/captured-terminal-output.patch
     ./patches/surface-settings-write-errors.patch
@@ -307,6 +308,7 @@ buildNpmPackage (finalAttrs: {
     runHook preInstallCheck
     reported_version=$("$out/bin/pi" --version)
     test "$reported_version" = "${finalAttrs.version}"
+    PI_OFFLINE=1 node ${./tests/project-trust-runtime.mjs} "$out/lib/node_modules/pi-monorepo"
     PI_OFFLINE=1 node ${./tests/compaction-transport-runtime.mjs} "$out/lib/node_modules/pi-monorepo"
     runHook postInstallCheck
   '';

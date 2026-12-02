@@ -74,12 +74,14 @@ function fixture(t: TestContext, options: FixtureOptions, plan: (rules: Rules) =
   });
   const cwd = join(dir, "repo");
   const hostAgentDir = join(dir, "profile");
+  const instructionAgentDir = join(dir, "rule-profile");
   const agentDir = join(dir, "worker-home");
   const settings = { transport: "websocket-cached", compaction: options.partialCompaction ? { enabled: true, keepRecentTokens: KEEP_RECENT_TOKENS } : { enabled: false } };
   mkdirSync(agentDir);
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings));
+  snapshot(join(hostAgentDir, "AGENTS.md"), "legacy host directory, not the global rule source");
   const rules: Rules = {
-    global: snapshot(join(hostAgentDir, "AGENTS.md"), "global"),
+    global: snapshot(join(instructionAgentDir, "AGENTS.md"), "global"),
     project: snapshot(join(cwd, "AGENTS.md"), "project"),
     a: snapshot(join(cwd, "a", "AGENTS.md"), "A"),
     b: snapshot(join(cwd, "b", "AGENTS.md"), "B"),
@@ -110,7 +112,7 @@ function fixture(t: TestContext, options: FixtureOptions, plan: (rules: Rules) =
   const policy = inherited ? { ...defaultSupervisorPolicy(), nesting: true, maxDepth: 2 } : defaultSupervisorPolicy();
   let parentId: string | undefined;
   const sup = new Supervisor({
-    rootId, rootDir, policy, store, hostAgentDir,
+    rootId, rootDir, policy, store, hostAgentDir, instructionAgentDir,
     governor: () => ({ cwd, model: MODEL, instructions: { skills: [], contextFiles: startup } }),
     discovery: () => ({ grants, mainFiles: inherited ? [rules.project] : [] }),
     executors: { host, sandbox: host },

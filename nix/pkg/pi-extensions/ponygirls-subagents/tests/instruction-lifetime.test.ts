@@ -1,17 +1,89 @@
 import assert from "node:assert/strict";
 import { execFileSync, fork } from "node:child_process";
-import fs, { symlinkSync, readFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import fs, { symlinkSync, readFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { syncBuiltinESMExports } from "node:module";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { DISCOVERY_OFF } from "../../context-rules/rules.ts";
-import { HostToolExecutor, type ToolJobSpec, type ToolJobResult } from "../src/sandbox.ts";
+import { DummyToolExecutor, HostToolExecutor, type ToolJobSpec, type ToolJobResult } from "../src/sandbox.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
 import { Supervisor } from "../src/supervisor.ts";
 import { FileRunStore } from "../src/store.ts";
 import { CtlWorker } from "./ctl-worker.ts";
 import { testGovernor } from "./fake-worker.ts";
+
+test("global instructions use the instruction root while sandbox masking retains the host root", async t => {
+  const root = mkdtempSync(join(tmpdir(), "rules-roots-"));
+  const hostAgentDir = join(root, "legacy"), instructionAgentDir = join(root, "canonical"), repo = join(root, "repo"), state = join(root, "store");
+  for (const dir of [hostAgentDir, instructionAgentDir, repo]) mkdirSync(dir);
+  const canonical = { path: join(instructionAgentDir, "AGENTS.md"), content: "canonical rules" };
+  writeFileSync(canonical.path, canonical.content);
+  writeFileSync(join(hostAgentDir, "AGENTS.md"), "not the instruction root");
+  const files = [canonical];
+  const grants = { ...DISCOVERY_OFF, global: true };
+  const executor = new DummyToolExecutor();
+  const workers: CtlWorker[] = [], initialize: Record<string, unknown>[] = [];
+  class ObservedWorker extends CtlWorker {
+    override async request(op: string, payload: unknown) {
+      if (op === "initialize") initialize.push(payload as Record<string, unknown>);
+      return super.request(op, payload);
+    }
+  }
+  const options = { rootId: "roles", rootDir: state, hostAgentDir, instructionAgentDir, policy: { ...defaultSupervisorPolicy(), repos: [{ repoId: "test", checkoutPath: repo, readRoots: [repo], allowWriters: false }] }, governor: () => ({ ...testGovernor(), cwd: instructionAgentDir, instructions: { skills: [], contextFiles: files } }), discovery: () => ({ grants, mainFiles: [] }), executors: { host: executor, sandbox: executor }, workerFactory: (o: { agentId: string }) => { const w = new ObservedWorker(o.agentId); workers.push(w); return w; } };
+  const sup = new Supervisor(options);
+  t.after(async () => { try { await sup.shutdown(); } finally { rmSync(root, { recursive: true, force: true }); } });
+  const spawn = (name: string) => sup.spawn("governor", { taskName: name, message: "Read.", profile: "reader", isolation: "sandbox", repoId: "test" }, name);
+  await spawn("active");
+  assert.deepEqual(initialize[0].instructions, { skills: [], contextFiles: [canonical] });
+  assert.equal(initialize[0].verifyInstalledInstructions, true);
+  assert.equal((await workers[0].call("read", { path: "data" })).isError, false);
+  assert.deepEqual(executor.specs[0].view?.hidePaths, [state, hostAgentDir]);
+  grants.global = false;
+  grants.parent = true;
+  await spawn("project-only");
+  assert.deepEqual(initialize[1].instructions, { skills: [], contextFiles: [] });
+  grants.parent = false;
+  await spawn("off");
+  assert.deepEqual(initialize[2].instructions, { skills: [], contextFiles: [] });
+  assert.equal("verifyInstalledInstructions" in initialize[2], false);
+  assert.equal((await workers[2].call("read", { path: "data" })).isError, false);
+  assert.deepEqual(executor.specs[1].view?.hidePaths, [state, hostAgentDir]);
+});
+
+test("global discovery without an instruction root does not fall back to the host root", async t => {
+  const root = mkdtempSync(join(tmpdir(), "rules-missing-root-")), hostAgentDir = join(root, "legacy");
+  mkdirSync(hostAgentDir);
+  writeFileSync(join(hostAgentDir, "AGENTS.md"), "not the instruction root");
+  const sup = new Supervisor({ rootId: "missing", rootDir: join(root, "store"), hostAgentDir, policy: defaultSupervisorPolicy(), governor: () => ({ ...testGovernor(), cwd: root }), discovery: () => ({ grants: { ...DISCOVERY_OFF, global: true }, mainFiles: [] }), workerFactory: o => new CtlWorker(o.agentId) });
+  t.after(async () => { try { await sup.shutdown(); } finally { rmSync(root, { recursive: true, force: true }); } });
+  await assert.rejects(sup.spawn("governor", { taskName: "reader", message: "Read.", profile: "reader" }, "id"), { code: "INVALID", message: /Agent directory unavailable for instruction discovery/ });
+  assert.deepEqual(sup.list("governor"), []);
+});
+
+for (const repoId of [".-tools", "..-tools"]) test(`startup discovery allocates and retains a registered writer for ${repoId}`, async t => {
+  const root = mkdtempSync(join(tmpdir(), "rules-repo-id-")), repo = join(root, "repo"), state = join(root, "state"), pool = join(root, "pool");
+  mkdirSync(repo); writeFileSync(join(repo, "AGENTS.md"), "registered repo instructions");
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.name=test", "-c", "user.email=t@t", ...args], { encoding: "utf8" }).trim();
+  git("init", "-q"); git("add", "."); git("commit", "-qm", "base");
+  const host = new HostToolExecutor(), sandbox = new DummyToolExecutor();
+  sandbox.handler = () => ({ stdout: "[]", stderr: "", exitCode: 0, signal: null, timedOut: false, truncated: false });
+  let sup: Supervisor | undefined;
+  t.after(async () => { try { await sup?.shutdown(); } finally { rmSync(root, { recursive: true, force: true }); } });
+  const open = () => new Supervisor({ rootId: "registered", rootDir: state, store: new FileRunStore(state, "registered"), policy: { ...defaultSupervisorPolicy(), worktreeRoot: pool, repos: [{ repoId, checkoutPath: repo, readRoots: [repo], allowWriters: true }] }, discovery: () => ({ grants: { ...DISCOVERY_OFF, worktree: true }, mainFiles: [] }), governor: () => ({ ...testGovernor(), cwd: repo }), executors: { host, sandbox }, workerFactory: o => new CtlWorker(o.agentId) });
+  sup = open();
+  const spawn = () => sup!.spawn("governor", { taskName: "writer", message: "Write.", profile: "writer", isolation: "sandbox", repoId }, "id");
+  const first = await spawn();
+  assert.equal(dirname(first.workdir), join(pool, "registered", "worktrees"));
+  assert.ok(basename(first.workdir).startsWith(`wt-${repoId}-`));
+  assert.equal(readFileSync(join(first.workdir, "AGENTS.md"), "utf8"), "registered repo instructions");
+  await sup.shutdown();
+  sup = open();
+  const replay = await spawn();
+  assert.equal(replay.agentId, first.agentId);
+  assert.equal(replay.workdir, first.workdir);
+  assert.deepEqual(sup.list("governor").map(item => item.id), [first.agentId]);
+});
 
 function discoveryFixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "rules-live-")), cwd = join(root, "repo");
@@ -243,7 +315,7 @@ for (const mode of ["owned", "prepared", "allocated", "allocated-dirty"]) test(`
 
 test("a pooled checkout awaiting discovery cannot be handed out as a prepared workspace", async t => {
   const root = mkdtempSync(join(tmpdir(), "staged-prepared-")), repo = join(root, "repo"), pool = join(root, "pool"), prepared = join(root, "prepared");
-  mkdirSync(repo); writeFileSync(join(repo, "file"), "base");
+  mkdirSync(join(repo, "sub"), { recursive: true }); writeFileSync(join(repo, "sub/file"), "base");
   const git = (...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.name=test", "-c", "user.email=t@t", ...args], { cwd: repo, encoding: "utf8" });
   git("init", "-q"); git("add", "."); git("commit", "-qm", "base"); git("worktree", "add", "--detach", "-q", prepared, "HEAD");
   const before = git("worktree", "list", "--porcelain"), host = new DelayedLookup(), abort = new AbortController();
@@ -251,14 +323,91 @@ test("a pooled checkout awaiting discovery cannot be handed out as a prepared wo
   t.after(async () => { abort.abort(); host.release.resolve(); await sup.shutdown(); rmSync(root, { recursive: true, force: true }); });
   const owner = sup.spawn("governor", { taskName: "stage", message: "Work.", profile: "writer" }, "stage", abort.signal).then(() => null, e => e);
   await host.entered.promise; host.armed = false;
-  const dir = join(pool, "pool-test", "worktrees"), staged = join(dir, readdirSync(dir)[0]);
+  const dir = join(pool, "pool-test", "worktrees"), staged = join(dir, readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isDirectory())[0].name);
   const alias = join(root, "alias"); symlinkSync(staged, alias);
   const reader = (workspacePath: string, name: string) => sup.spawn("governor", { taskName: name, message: "Read.", profile: "reader", workspacePath }, name);
   await reader(prepared, "unrelated");
   await assert.rejects(reader(alias, "overlap"), /staged workspace/);
+  const second = new Supervisor({ rootId: "independent", rootDir: join(root, "independent"), policy: { ...defaultSupervisorPolicy(), workspaceOwnerCheckoutAllowed: true }, governor: () => ({ ...testGovernor(), cwd: join(alias, "sub") }), workerFactory: opts => new CtlWorker(opts.agentId) });
+  try {
+    await assert.rejects(second.spawn("governor", { taskName: "same-tree", message: "Read.", profile: "reader" }, "same-tree"), /staged workspace/);
+    await assert.rejects(second.spawn("governor", { taskName: "prepared", message: "Read.", profile: "reader", workspacePath: alias }, "prepared"), /staged workspace/);
+  } finally { await second.shutdown(); }
   abort.abort(); assert.ok(await owner);
   assert.equal(git("worktree", "list", "--porcelain"), before);
   assert.equal(sup.list("governor").find(item => item.path === "/root/unrelated")?.workdir, prepared);
+});
+
+for (const mode of ["pre-inode", "pre-add", "allocated-moved"]) test(`crash in ${mode} keeps unverified artifacts and recovers only proven claims`, async t => {
+  const root = mkdtempSync(join(tmpdir(), "claim-crash-")), repo = join(root, "repo"), state = join(root, "state");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(repo); writeFileSync(join(repo, "file"), "base");
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.name=test", "-c", "user.email=t@t", ...args], { encoding: "utf8" }).trim();
+  git("init", "-q"); git("add", "."); git("commit", "-qm", "base");
+  const child = fork(new URL("./fixtures/pending-workspace-crash.mjs", import.meta.url), [root, mode], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
+  const deadline = setTimeout(() => child.kill("SIGKILL"), 15_000);
+  let stderr = "";
+  child.stderr!.on("data", data => { stderr += data; });
+  const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
+  try {
+    const { cwd } = await new Promise<{ cwd: string }>((resolve, reject) => {
+      child.once("message", resolve); child.once("exit", () => reject(new Error(`fixture exited before fault: ${stderr}`))); child.once("error", reject);
+    });
+    const marker = join(dirname(cwd), `.ponygirls-${mode === "pre-inode" ? "preparing" : "pending"}-${basename(cwd)}`);
+    const bytes = readFileSync(marker);
+    let admin: string | null = null;
+    if (mode === "pre-add") {
+      assert.ok(!existsSync(cwd));
+      mkdirSync(join(cwd, "sub"), { recursive: true });
+      const alias = join(root, "alias"); symlinkSync(cwd, alias);
+      const other = new Supervisor({ rootId: "independent", rootDir: join(root, "independent"), policy: defaultSupervisorPolicy(), governor: () => ({ ...testGovernor(), cwd: join(alias, "sub") }), workerFactory: o => new CtlWorker(o.agentId) });
+      try {
+        await assert.rejects(other.spawn("governor", { taskName: "reader", message: "Read.", profile: "reader" }, "id"), { code: "CONFLICT" });
+      } finally { await other.shutdown(); }
+      rmdirSync(join(cwd, "sub")); rmdirSync(cwd);
+    } else if (mode === "allocated-moved") {
+      admin = git("-C", cwd, "rev-parse", "--absolute-git-dir");
+      renameSync(cwd, join(root, "moved"));
+    }
+    child.kill("SIGKILL"); await exited;
+    const open = () => new Supervisor({ rootId: "state", rootDir: state, store: new FileRunStore(state, "state"), policy: defaultSupervisorPolicy(), governor: testGovernor });
+    if (mode === "pre-add") {
+      const recovered = open();
+      try { assert.deepEqual(recovered.list("governor").map(item => item.path), ["/root/published"]); }
+      finally { await recovered.shutdown(); }
+      assert.ok(!existsSync(marker));
+      assert.equal(readdirSync(join(state, "tmp")).length, 1);
+    } else {
+      assert.throws(open, { code: "WORKSPACE_UNAVAILABLE" });
+      assert.deepEqual(readFileSync(marker), bytes);
+      assert.equal(readdirSync(join(state, "tmp")).length, 2);
+      if (admin) assert.ok(existsSync(admin));
+    }
+  } finally { clearTimeout(deadline); if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await exited; }
+});
+
+test("replacing a pending worktree claim with identical bytes cannot publish or remove its checkout", async t => {
+  const root = mkdtempSync(join(tmpdir(), "claim-replaced-")), repo = join(root, "repo"), state = join(root, "state");
+  mkdirSync(repo); writeFileSync(join(repo, "file"), "base");
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.name=test", "-c", "user.email=t@t", ...args], { encoding: "utf8" }).trim();
+  git("init", "-q"); git("add", "."); git("commit", "-qm", "base");
+  const host = new DelayedLookup();
+  const open = () => new Supervisor({ rootId: "state", rootDir: state, store: new FileRunStore(state, "state"), policy: defaultSupervisorPolicy(), governor: () => ({ ...testGovernor(), cwd: repo }), discovery: () => ({ grants: { ...DISCOVERY_OFF, worktree: true }, mainFiles: [] }), executors: { host, sandbox: host }, workerFactory: o => new CtlWorker(o.agentId) });
+  const sup = open();
+  t.after(async () => { host.release.resolve(); try { await sup.shutdown(); } finally { rmSync(root, { recursive: true, force: true }); } });
+  const spawning = assert.rejects(sup.spawn("governor", { profile: "writer", taskName: "pending", message: "Work." }, "pending"), { code: "WORKSPACE_UNAVAILABLE" });
+  await host.entered.promise;
+  const pool = join(state, "worktrees"), leaf = readdirSync(pool, { withFileTypes: true }).find(entry => entry.isDirectory())!.name, tree = join(pool, leaf);
+  const admin = git("-C", tree, "rev-parse", "--absolute-git-dir"), marker = join(pool, `.ponygirls-pending-${leaf}`);
+  const bytes = readFileSync(marker);
+  renameSync(marker, `${marker}.original`);
+  writeFileSync(marker, bytes, { mode: 0o600 });
+  host.release.resolve(); await spawning;
+  assert.deepEqual(sup.list("governor"), []);
+  await sup.shutdown();
+  assert.throws(open, { code: "WORKSPACE_UNAVAILABLE" });
+  assert.deepEqual(readFileSync(marker), bytes);
+  assert.ok(existsSync(tree)); assert.ok(existsSync(admin));
 });
 
 for (const worktree of [false, true]) test(`an ambiguous visible spawn retains its checkout and tmp on reopen (discovery: ${worktree})`, async t => {
