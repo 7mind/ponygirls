@@ -1346,3 +1346,81 @@ None of them is edited by this slice.
   namespace of one source for each message (5).
 - **`blabber/README.md`**: "one replica" is said under "Behaviour of the server"; with Q-B1 answered it belongs
   under "Deployment" as a rule, with what may run beside `serve`.
+
+## 13. Amendments from the second review (binding on the slices named)
+
+Added by the integrator on 2026-12-02 after the review that approved this design (round 2, eight advisories). The
+sections above are as the review read them; where one of them and this section differ, this section holds. A slice
+named here is briefed with its item.
+
+1. **A cold copy of a shared state root holds Blabber's messages (6.4, 4.4, Q-B2). Binds S2-B6.** On ClickHouse
+   the modules make no backup and tell the operator to make a cold copy of the managed server's whole state root
+   (`nix/clickhouse/README.md`, "Backup"; the Home Manager module gives that warning for Haystack). 6.4 places
+   Blabber's database on the same server, as the key `blabber`. An operator who backs up Haystack as told then
+   holds every Blabber message of that moment and keeps it past its retention; that is the reason the PostgreSQL
+   module makes no dump of Blabber. 6.4's conclusion that `backupWarning` has nothing to say for Blabber is
+   withdrawn. **Q-B8**, the owner's, before S2-B6: (a) a ClickHouse server (state root) of Blabber's own; (b) a
+   documented cold copy that leaves Blabber's database out, if the provider can offer one; (c) accept it and warn.
+   Whatever the answer, the module warns when Blabber selects a managed server that other keys share, and the
+   README note that 6.4 proposes says so.
+2. **A room's participants are read in pages (2.1 B3 to B5 and B9, 2.3, 2.4 `roster`). Binds S2-B1.** Only active
+   participants are bounded (`participantsPerRoom`); every agent session is a participant of its own, and one that
+   left stays until retention's cutoff. A range of the engine carries a limit, and a `getAll` whose rows measure
+   more than a sixth of the answer bound is refused: of the order of 4 000 to 7 000 participants at two rows each.
+   Without this item the adapter's limit would cut the set silently (wrong uniqueness of a handle, wrong recipients
+   and outlooks, wrong sweeps), or every attach, post, detach, archive, retention part and roster of such a room
+   would fail where PostgreSQL answers. So B9 extends to the participants' ranges: they are read to the end in
+   pages bounded by weight; the statement counts of 2.3 are counts a page; the page is a constructor value that the
+   fixture sets small, as the bucket and retention's part are; the ClickHouse-only suite gets a case that crosses a
+   page; and the README gives a post's and an attach's cost as a function of the participants active and left.
+3. **That the cut-over is one-way is the owner's decision (7, 9). Binds S2-BM.** Section 7 establishes that after
+   the first write on ClickHouse there is no safe switch back (the sessions' own cursors lie above PostgreSQL's
+   heads, sequence numbers would be reused with other content, request ids stored twice) and then decides that the
+   tool has no reverse step. Q269 decided Haystack's model, in which setting `storage` back is the way back.
+   **Q-B9**, before S2-BM: (a) one-way, as written; (b) `migrate-store` in the reverse direction: an export on the
+   ClickHouse storage (pass 1 of the verification already compares against the target's own export), a `restore`
+   on PostgreSQL, and the transfer contract on the reverse pair; (c) a documented manual procedure that raises
+   `last_seq` and the identity sequence.
+4. **Rates, and what raises the post ceiling (4.3, 8, Q-B5). Binds S2-B2's measurements and the count of Q-B5.**
+   Whether Blabber fits depends on rates: posts (about ten a second) and reports (0.55 % of the queue a tab) bound
+   a deployment. Q-B5's count therefore adds the peak posts a minute, the sessions that wait, the live sockets
+   open, and `pullMaxWaitMs`, `presenceWindowMs` and `authReloadMs` as deployed. The row "X3, group commit: no" of
+   section 8 is corrected: what group commit gains for Blabber was not measured, and no planned slice raises the
+   post ceiling. What would, if production is near it: declared reads under X3, or the index's staged `INSERT`
+   made before the unit.
+5. **A pull that is decided again in a step (2.3 step 3, 2.5, 2.6 (a), 4.2). Binds S2-B2.** (i) "No pull adds more
+   than two statements to a step" leaves out the judgement: `PullRule.pull` asks `judge` whatever the pull finds,
+   and for a credential in the account rows that is the standing's three statements. After an archive or an
+   absence sweep of a room with W waiting pulls of issued tokens the next step holds the writer queue for about
+   3·W statements (several seconds at W = 256). S2-B2 either counts them in the README's figures or reads the
+   standings of a step's pulls together, by its measurement. (ii) 2.5's sentence that a unit is refused
+   `conflict-with-writer` only while a second process writes is corrected: a step fails a pull that way in one
+   process when the pull would be decided again with more than a page above its cursor (a page is ten rows with
+   `limits.bodyBytes` at 1 MiB, B9); the README lists it among what is observable on this store. (iii) "2.3,
+   step 5" in 2.6 (a) is step 3; the gate by which the adapter's steps are held for the held cases is a
+   constructor hook, and S2-B2 states what it holds before it builds it.
+6. **Retention's range reads past its own tombstones (2.2 "Why `blabber.due`", 2.3, 2.8 item 6, 4.4). Binds
+   S2-B1 and S2-B3.** "A range over this kind from its beginning reads only what it returns" holds only while the
+   prefix has no tombstones: each part deletes its due rows, and the next part's range reads past every tombstone
+   at the start of the room's prefix until a collection pass removes them. With a backlog of N messages and a part
+   of 8 the rows read grow as about N²/8 (of the order of 10⁹ for 100 000 messages). So the adapter remembers, for
+   each room within a process, the last due key it deleted and starts its range beyond it, and falls back to the
+   beginning after a start; or S2-B1 states the cost and chooses the part's size by it. S2-B3's measurements get a
+   backlog (a burst that reaches its retention together; the first pass after downtime).
+7. **The migration's verification compares the typed columns (7, pass 2). Binds S2-BM.** Pass 2 recomputes the
+   derived kinds; it also compares each primary row's typed columns (`blabber.message`: s1, s2, n1, n2, t1, a1,
+   a2; `blabber.participant`: n1, s1, s2) with what its body gives, by the same function a serving unit's put
+   uses. The adapter's own statements answer from those columns (unread counts, `omitted`, `lastVisibleAt`, the
+   online counts, `chatMessagesOf`), and passes 1 and 3 would not see a wrong one in a room whose member accounts
+   have no person.
+8. **R2 has a step for stores that exist (8). Binds R2.** R2 keeps the due jobs as rows of a new kind. A store
+   that already holds `retrieval.job` rows (Haystack on ClickHouse where it is selected; a Blabber store created
+   between S2-B5 and R2) has none of them, so jobs queued before the upgrade would never be claimed and their
+   sources would stay `pending`. `migrate` builds the due rows from the job rows under a new layout number, with a
+   case that upgrades a store holding queued jobs. "No port changed" stands; "changes Haystack's store only for
+   the better" holds with this step.
+
+**The questions, as they are put to the owner.** Q-B1, Q-B3, Q-B4, Q-B5 and Q-B7 at once (B2, S2-PB3, S2-B1 and
+the order of R2 wait for them). Q-B2 with X1's measured cost of a pass; Q-B6 only if S2-B5's measurement calls for
+a change (its recommendation is to change nothing); Q-B8 before S2-B6; Q-B9 before S2-BM. The plan's "Owner
+decisions" records the numbers they get there and the answers.
