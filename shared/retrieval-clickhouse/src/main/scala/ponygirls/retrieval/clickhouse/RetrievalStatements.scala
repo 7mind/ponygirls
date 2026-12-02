@@ -2,7 +2,7 @@ package ponygirls.retrieval.clickhouse
 
 import java.nio.charset.StandardCharsets.UTF_8
 import ponygirls.clickhouse.{Columns, Parameter, Record, Row, SnapshotQuery, SnapshotTable, StagedTable}
-import ponygirls.retrieval.CandidatePolicy
+import ponygirls.retrieval.{CandidatePolicy, IdPrefixes}
 
 /** The scope of a query as the statements take it: the terms of its principals and filters ([[SourceRow.principal]],
   * [[SourceRow.attribute]]) and its time ([[Moment.code]]). */
@@ -36,7 +36,6 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   /** The beginning of every key of this namespace. */
   val prefix: String = namespace + "/"
   private val sources = SnapshotTable("sources", Names.Source, prefix)
-  private val publications = SnapshotTable("publications", Names.Publication, prefix)
   private val jobs = SnapshotTable("jobs", Names.Job, prefix)
   private val preferenceTable = preferences.map(rows => SnapshotTable("preferences", rows.kind, rows.prefix))
   private val controlled = preferences.nonEmpty
@@ -51,6 +50,43 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   def before(key: String): String = key.substring(0, key.length - 1) + (key.last - 1).toChar + "~"
   /** The source of a key of this namespace. */
   def source(key: String): String = key.substring(prefix.length)
+
+  /** The beginning that the keys of every source under an id prefix share: the namespace's beginning and the
+    * characters of the prefix's base64url form that every longer id keeps. Those are all of them where the prefix's
+    * UTF-8 bytes are a multiple of three, and all but the last otherwise: that one also holds bits of an id's next
+    * byte. The key of every source under the prefix begins so; where a character was left off, so do the keys of the
+    * ids that differ from the prefix only in the last two bits of its last byte (one byte beyond a multiple of three)
+    * or in the last four (two bytes beyond). */
+  def under(idPrefix: String): String = {
+    val encoded = Names.base64(idPrefix)
+    prefix + (if (idPrefix.getBytes(UTF_8).length % 3 == 0) encoded else encoded.dropRight(1))
+  }
+  /** The beginnings of keys that a query's statement declares its tables under, for a query that gives id prefixes
+    * (`RetrievalQuery.under`): one for each prefix ([[under]]), without those that another one holds, so that no key
+    * begins with two of them. None, which is the whole namespace, for a query without prefixes and for one whose
+    * prefixes do not fit its statement: more than [[RetrievalStatements.MaxPrefixTerms]] terms over the `kinds` of rows
+    * the statement reads under them, or more than [[RetrievalStatements.MaxPrefixBytes]] as they travel. The namespace
+    * is always a right answer to a hint, and costs what the namespace holds. */
+  def beginnings(under: Option[IdPrefixes], kinds: Int): Vector[String] = under.fold(Vector.empty[String]) { prefixes =>
+    val sorted = prefixes.values.toVector.map(this.under).distinct.sorted
+    // In this order a beginning that another one holds follows it, with nothing but such beginnings between the two.
+    val apart = sorted.foldLeft(Vector.empty[String])((kept, next) => if (kept.lastOption.exists(next.startsWith)) kept else kept :+ next)
+    val terms = apart.size.toLong * kinds
+    val bytes = apart.iterator.map(RetrievalStatements.travelling).sum * kinds
+    if (terms > RetrievalStatements.MaxPrefixTerms || bytes > RetrievalStatements.MaxPrefixBytes) Vector.empty else apart
+  }
+  /** The tables a statement declares for the rows of `kind`, and what its text reads them as. Without `beginnings`:
+    * the table `name` under the namespace's beginning. With them: tables under the beginnings, at most
+    * `SnapshotTable.MaxPrefixes` each; one table has the name `name`, and several are `name_0`, `name_1` and so on,
+    * read as their union, in which no row occurs twice because no key begins with two of the beginnings. */
+  private def declared(name: String, kind: String, beginnings: Vector[String]): (List[SnapshotTable], String) =
+    if (beginnings.isEmpty) (List(SnapshotTable(name, kind, prefix)), name)
+    else beginnings.grouped(SnapshotTable.MaxPrefixes).toList match {
+      case List(all) => (List(SnapshotTable.under(name, kind, all.toList)), name)
+      case several =>
+        val tables = several.zipWithIndex.map((group, index) => SnapshotTable.under(s"${name}_$index", kind, group.toList))
+        (tables, tables.map(table => s"SELECT * FROM ${table.name}").mkString("(", " UNION ALL ", ")"))
+    }
 
   private def array(values: Iterable[String], plain: Boolean): Parameter = {
     values.foreach(value => require(if (plain) value.matches(Names.Plain) else !value.exists(char => char == '\'' || char == '\\' || char.isControl), "a value of an array parameter needs no escape"))
@@ -116,8 +152,10 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   /** A query by words: the heads in scope with a chunk that holds every word of `words` (every chunk for None), each by
     * its best chunk (the most words of the text; among equals the first of the source), ordered by score, then source.
     * `total` counts every such source. In an account-controlled index only heads whose owners each allow, a parked one
-    * by the chunks it was written with, which no index holds: they are matched by a scan. */
-  def lexical(scope: Scope, words: Option[Vector[String]], offset: Int, limit: Int): (SnapshotQuery, Record => FoundPage) = {
+    * by the chunks it was written with, which no index holds: they are matched by a scan. `under`: the beginnings of
+    * keys the sources' rows are read under ([[beginnings]]); none for the namespace. */
+  def lexical(scope: Scope, words: Option[Vector[String]], offset: Int, limit: Int, under: Vector[String] = Vector.empty): (SnapshotQuery, Record => FoundPage) = {
+    val (sourceTables, fromSources) = declared("sources", Names.Source, under)
     // An index without account control does not know parked heads: it reads what was indexed before one.
     val stage = if (controlled) "s1" else s"if($IsParked, JSONExtractString(body, 'indexed'), s1)"
     val origin = if (controlled) s"toUInt8($IsParked)" else "toUInt8(0)"
@@ -133,7 +171,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     val read = if (controlled) List(indexed, parked) else List(indexed)
     val steps = marked ++ List(
       s"""(SELECT (groupArray(id), groupArray(stage), groupArray(head), groupArray(origin)) FROM (
-         |  SELECT $Id AS id, $stage AS stage, body AS head, $origin AS origin FROM sources WHERE $InScope AND ${allowedOr("a2", "1")})) AS scoped""".stripMargin,
+         |  SELECT $Id AS id, $stage AS stage, body AS head, $origin AS origin FROM $fromSources WHERE $InScope AND ${allowedOr("a2", "1")})) AS scoped""".stripMargin,
       s"""(SELECT groupArray((source, best, first, parked)) FROM (
          |  SELECT source, max(hit) AS best, argMax(ordinal, (hit, -toInt64(ordinal))) AS first, any(origin) AS parked FROM (${read.map(_._1).mkString(" UNION ALL ")}) GROUP BY source)) AS matched""".stripMargin,
       "arraySlice(arraySort(m -> (-toInt64(m.2), m.1), matched), {offset:UInt64} + 1, {limit:UInt64}) AS page",
@@ -143,7 +181,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
       |  arrayMap(m -> transform(m.1, scoped.1, scoped.3, ''), page) AS named, $PageColumns)""".stripMargin
     val parameters = common ++ scoped(scope) ++ words.toList.flatMap(wordParameters) ++
       List("offset" -> Parameter.Whole(offset.toLong), "limit" -> Parameter.Whole(limit.toLong))
-    (SnapshotQuery(text, sources :: preferenceTable.toList, parameters), record => page(record, record.whole("total"), 0L))
+    (SnapshotQuery(text, sourceTables ++ preferenceTable.toList, parameters), record => page(record, record.whole("total"), 0L))
   }
 
   /** A semantic or a hybrid query, over the publications under the index's profile of the sources in scope, in an
@@ -156,8 +194,12 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     * reciprocal of its rank by words (each rank over every candidate, `CandidatePolicy.reciprocalRankConstant` added;
     * equal candidates in the order of their sources, then of their chunks), and a source is found by its best
     * candidate. `total` counts the sources among the candidates. `pending` counts the sources in scope whose head (in
-    * an account-controlled index: whose owners each allow) has no such publication of its own version. */
-  def ranked(scope: Scope, vector: List[Float], hybrid: Boolean, words: Vector[String], offset: Int, limit: Int): (SnapshotQuery, Record => FoundPage) = {
+    * an account-controlled index: whose owners each allow) has no such publication of its own version. `under`: the
+    * beginnings of keys the sources' rows and the publications are read under ([[beginnings]]); none for the
+    * namespace. */
+  def ranked(scope: Scope, vector: List[Float], hybrid: Boolean, words: Vector[String], offset: Int, limit: Int, under: Vector[String] = Vector.empty): (SnapshotQuery, Record => FoundPage) = {
+    val (sourceTables, fromSources) = declared("sources", Names.Source, under)
+    val (publicationTables, fromPublications) = declared("publications", Names.Publication, under)
     val table = vectors.getOrElse(throw new IllegalStateException("retrieval invariant: a ranked query without a profile")).name
     val distance = "cosineDistance(arrayMap(x -> toFloat64(x), embedding), wanted)"
     val servedChunks = "(SELECT z.1, z.2 FROM (SELECT arrayJoin(arrayZip(scoped.1, scoped.3)) AS z))"
@@ -189,9 +231,9 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
       s"""(SELECT (groupArrayIf(id, served), groupArrayIf(stages, served), groupArrayIf(chunks, served), groupArrayIf(publication, served), countIf(counted AND NOT (served AND current))) FROM (
          |  SELECT s.id AS id, p.stages AS stages, p.chunks AS chunks, p.publication AS publication, (p.present = 1 AND ${allowedOr("p.owners", "1")}) AS served,
          |    p.version = s.version AS current, ${allowedOr("s.owners", "1")} AS counted
-         |  FROM (SELECT key, $Id AS id, JSONExtractString(body, 'version') AS version, a2 AS owners FROM sources WHERE $InScope) AS s
+         |  FROM (SELECT key, $Id AS id, JSONExtractString(body, 'version') AS version, a2 AS owners FROM $fromSources WHERE $InScope) AS s
          |  LEFT JOIN (SELECT key, 1 AS present, a1 AS stages, s1 AS chunks, body AS publication, JSONExtractString(body, 'version') AS version, a2 AS owners
-         |    FROM publications WHERE s2 = {profile:String}) AS p ON p.key = s.key)) AS scoped""".stripMargin,
+         |    FROM $fromPublications WHERE s2 = {profile:String}) AS p ON p.key = s.key)) AS scoped""".stripMargin,
       s"""(SELECT groupArray((source, best, first)) FROM (
          |  SELECT source, min(d) AS best, argMin(ordinal, (d, ordinal)) AS first FROM (
          |    SELECT source, ordinal, $distance AS d FROM $table WHERE namespace = {namespace:String} AND (source, stage) IN $servedVectors)
@@ -209,7 +251,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
       "profile" -> Parameter.Text(profile.getOrElse(throw new IllegalStateException("retrieval invariant: a ranked query without a profile"))),
       "wanted" -> Parameter.Text(vector.map(java.lang.Float.toString).mkString("[", ",", "]")), "window" -> Parameter.Whole(window.toLong),
       "offset" -> Parameter.Whole(offset.toLong), "limit" -> Parameter.Whole(limit.toLong))
-    (SnapshotQuery(text, sources :: publications :: preferenceTable.toList, parameters), record => page(record, record.whole("total"), record.whole("pending")))
+    (SnapshotQuery(text, sourceTables ++ publicationTables ++ preferenceTable.toList, parameters), record => page(record, record.whole("total"), record.whole("pending")))
   }
 
   /** The first source by id whose job is due (`RetrievalUnit.claim`): the job of the head of an eligible source that
@@ -264,4 +306,18 @@ private[clickhouse] object RetrievalStatements {
     * The pinned server (26.10.4.207) took 400 in one call (observed), so nothing failed there; a server that enforces
     * the bound refuses the statement, and the port takes a text of up to `RetrievalUnit.MaxQueryLength` characters. */
   val WordsPerCall = 64
+  /** The most terms on the beginnings of keys that the tables of one statement are declared with, all its tables
+    * together. Each is a field of the statement's request, of which the server takes 1 000 with everything else the
+    * request carries (the engine's bound on a request), and a term of the statement's text. A query by words reads the
+    * sources' rows under its prefixes, so it takes as many as the port lets a query give (`IdPrefixes.Max`); a
+    * semantic or hybrid query reads the publications under them as well, and takes half as many. With this bound the
+    * largest statement of the index is a request of about 600 fields. */
+  val MaxPrefixTerms = 512
+  /** The most that the beginnings of one statement's tables travel in, all together, as the line of the request holds
+    * them: what the server takes of one field (131 072 bytes), so that each of them fits one, and an eighth of what it
+    * takes of a line. */
+  val MaxPrefixBytes = 131072L
+  /** The bytes a beginning of keys travels in: a letter, a digit, `-` and `_` are a byte each in a request's line, and
+    * the `/` after the namespace is three. */
+  def travelling(beginning: String): Long = beginning.iterator.map(char => if (char.isLetterOrDigit || char == '-' || char == '_') 1L else 3L).sum
 }
