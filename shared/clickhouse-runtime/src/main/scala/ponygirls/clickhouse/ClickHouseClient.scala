@@ -114,6 +114,15 @@ object StatementLimits {
   *   what holds for `max_query_size` above holds for it
   */
 final case class RequestLimits(fields: Int, nameBytes: Int, valueBytes: Int, lineBytes: Int, statementBytes: Int, besideBytes: Long) {
+  /** A text that a read has to name as the value of a `String` parameter, a kind or a key that is being written:
+    * what no read could name is not written. The measure and the limit are those of a read's field ([[valueBytes]]):
+    * the text as a parameter in the request's line. A text of 14 563 characters always passes (a character travels
+    * in nine bytes at the most, three of UTF-8 and each as `%XX`).
+    * @throws IllegalArgumentException that names the limit */
+  private[clickhouse] def nameable(what: String, text: String): Unit = if (text.length > valueBytes / 9) {
+    val travels = WireRequest.encoded(Parameter.encode(Parameter.Text(text))).length
+    require(travels <= valueBytes, s"a $what that travels in $travels bytes, which no read could name: the server takes $valueBytes of a field (http_max_field_value_size)")
+  }
   /** What is known of a statement before its request is built.
     * @throws IllegalArgumentException when the server would refuse the request, naming the limit */
   private[clickhouse] def admit(statement: Statement): Unit = statement.payload match {
@@ -270,7 +279,7 @@ object Record {
   * of a commit, of a staged `INSERT` and of a registration has a line that no caller changes, and its rows are the
   * body, which none of these limits is on.
   */
-final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimits, ids: () => String, requests: RequestLimits = RequestLimits.server) {
+final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimits, ids: () => String, private[clickhouse] val requests: RequestLimits = RequestLimits.server) {
   require(database.matches(Endpoint.Identifier), "invalid database name")
   limits.validate()
   private val common = ClickHouseClient.every(database, limits)
