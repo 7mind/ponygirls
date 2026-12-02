@@ -69,6 +69,7 @@ chronicle.SearchMaintenanceDummyTest
 chronicle.SessionMessageSearchDummyTest
 chronicle.SessionReadsBoundaryDummyTest
 chronicle.SessionReadsDummyTest
+chronicle.StorageFailureTest
 chronicle.StorageMaintenanceDummyTest
 chronicle.TextFoldTest
 chronicle.TimingDefaultsTest
