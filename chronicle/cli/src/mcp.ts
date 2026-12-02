@@ -16,13 +16,15 @@ export function operationTool(operation: Operation): ToolCall | null {
     if (isObject(body['view'])) { result['revision'] = body['view']['revision']!; if (body['view']['generationId'] !== null) result['generationId'] = body['view']['generationId']!; }
     return result;
   };
+  // A scope's lists travel as the tool's arguments; a list without an id is not sent (the tool refuses an empty one).
+  const scope = (data: unknown): JsonObject => { const result: JsonObject = {}; if (isObject(data)) for (const key of ['sessionIds', 'producerSessionIds']) { const ids = data[key]; if (Array.isArray(ids) && ids.length > 0) result[key] = ids; } return result; };
   if (name === 'Whoami') return { name: 'whoami', arguments: {} };
-  if (name === 'Search') { const query = body['query']; if (!isObject(query) || typeof query['mode'] !== 'string') throw new CliError('protocol-error', 'Invalid internal search encoding.'); return { name: 'search_sessions', arguments: { ...filter(query['filter']), query: query['query']!, mode: query['mode'].toLowerCase(), limit: query['limit']!, offset: query['offset']! } }; }
+  if (name === 'Search' || name === 'ScopedSearch') { const query = body['query']; if (!isObject(query) || typeof query['mode'] !== 'string') throw new CliError('protocol-error', 'Invalid internal search encoding.'); return { name: 'search_sessions', arguments: { ...filter(query['filter']), ...scope(body['scope']), query: query['query']!, mode: query['mode'].toLowerCase(), limit: query['limit']!, offset: query['offset']! } }; }
   if (name === 'GetSession') return { name: 'get_session', arguments: withView() };
   if (name === 'GetChunks' || name === 'GetMessages') return { name: name === 'GetChunks' ? 'get_chunks' : 'get_messages', arguments: { ...withView(), offset: body['offset']!, limit: body['limit']! } };
   if (name === 'ReadMessageContext') return { name: 'read_message_context', arguments: body };
   if (name === 'Related') return { name: 'related_sessions', arguments: body };
-  if (name === 'Facets') return { name: 'list_facets', arguments: filter(body['filter']) };
+  if (name === 'Facets' || name === 'ScopedFacets') return { name: 'list_facets', arguments: { ...filter(body['filter']), ...scope(body['scope']) } };
   if (name === 'IngestStatus') return { name: 'ingest_status', arguments: body };
   return null;
 }
