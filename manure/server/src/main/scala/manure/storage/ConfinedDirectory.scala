@@ -26,24 +26,139 @@ final case class RootFilesystem(kind: Long, deviceMajor: Long, deviceMinor: Long
 final class OpenFileHandles extends IOException("close refused: storage file handles remain open")
 final class OpenRootLeases extends IOException("close refused: storage operation leases remain open")
 
+/** How a [[RootLease]] admits the bodies of `run`. Given when the lease is made ([[ConfinedDirectory.lease]]) and
+  * fixed for its life.
+  */
+enum RootLeaseKind:
+  /** One body at a time, inside the directory's monitor: the lease as it was before it had kinds. */
+  case Exclusive
+  /** Bodies beside each other, outside the directory's monitor; `close` alone, after every body in progress. */
+  case Shared
+
 /** A service/worker lifetime reservation. Validate immediately before metadata effects;
   * acquiring a lease alone is not permission to use a subsequently replaced root.
+  *
+  * `run` validates the root (the directory is open and its configured path still names the inode it was opened
+  * with), then runs `body`; a failed validation runs nothing of it. The thread that is inside a body may enter `run`
+  * again. `close` ends the lease, once: it does not return while another thread's body is in progress, no body is
+  * entered after it (`ClosedChannelException`), and only then may the directory be closed, which refuses while a
+  * lease is open (`OpenRootLeases`). What a body excludes meanwhile is the lease's [[kind]]: [[ExclusiveRootLease]],
+  * [[SharedRootLease]].
   */
-final class RootLease private[storage] (
+sealed abstract class RootLease extends AutoCloseable:
+  def kind: RootLeaseKind
+  def run[A](body: => A): A
+  def validate(): Unit = run(())
+  def close(): Unit
+
+/** The exclusive kind: the lease as it was before it had kinds, and what `ConfinedDirectory.lease()` makes.
+  *
+  * `run` holds this lease's monitor and, inside it, the directory's (`validated`), across the validation and the
+  * body: one body at a time in a process, and none beside a directory operation of another thread. A second entry by
+  * the body's thread is the monitors' own re-entry. `close` takes this lease's monitor: it waits for the body in
+  * progress, and for nothing when the body's own thread calls it. Lock order: this lease, then the directory.
+  */
+private[storage] final class ExclusiveRootLease(
   validated: (() => Any) => Any,
   released: () => Unit
-) extends AutoCloseable:
+) extends RootLease:
+  def kind: RootLeaseKind = RootLeaseKind.Exclusive
   private var closed = false
   def run[A](body: => A): A = synchronized {
     if closed then throw new ClosedChannelException
     validated(() => body).asInstanceOf[A]
   }
-  def validate(): Unit = run(())
   override def close(): Unit = synchronized {
     if !closed then
       closed = true
       released()
   }
+
+/** The shared kind: bodies beside each other. For a store whose unit of work makes its statements inside the body,
+  * so that the exclusive kind would let the service run one unit at a time.
+  *
+  * `run` counts its thread in, validates by the directory's check (`checked`) without the directory's monitor, runs
+  * the body and counts the thread out, also when the validation or the body fails. Any number of threads are inside
+  * at once, and an entry waits for nothing. An entry by a thread that is inside already is admitted whatever waits:
+  * a closer that held it back would wait for the body that waits for it. `close` holds the lease alone. From the
+  * moment it is asked no thread enters that is not inside already: such an entry is refused at once
+  * (`ClosedChannelException`), it does not wait for the close. `close` returns only after every body in progress has
+  * ended and after the directory's count of this lease was given back, which happens once. Asked by a thread that is
+  * inside a body of this lease it could never return: it is refused (`IllegalStateException`) and changes nothing.
+  * Its wait is not ended by an interrupt, as the wait for a monitor is not; the interrupt is kept for the caller.
+  *
+  * The invariants of the root, and what keeps each under this kind:
+  *
+  *  - No body is entered on a root that was replaced under its path. `checked` is `ConfinedDirectory.checked()`, the
+  *    check of the exclusive kind and of every directory operation. It reads the root's path and identity, which are
+  *    fixed when the directory is opened and which nothing writes afterwards (the bridge copies the path's bytes at
+  *    each call); a descriptor that it opens, reads the identity of and closes itself; and the directory's `closed`,
+  *    which `ConfinedDirectory.close` alone sets, and never while a lease is open. No directory operation changes any
+  *    of these, and the bridge keeps nothing between calls. So the check needs no monitor and does not wait for the
+  *    directory operation in progress (a tree's removal, a cleaning pass). It is a check at an instant under either
+  *    kind: no monitor ever kept a root from being replaced after it.
+  *  - A body that is inside when the root is replaced is not interrupted. Its next entry fails that check before the
+  *    entry's body runs (`RootReplaced`, or the failure of the path itself), and its next directory operation fails it
+  *    inside the directory's monitor before the operation touches anything.
+  *  - The claim on the root is not released under work in progress. The directory counts its open leases and refuses
+  *    to close while there is one. This lease gives its count back in `close`, after the last body in progress has
+  *    ended and when none can be entered. Every read of the directory's `closed` by a body is therefore ordered before
+  *    the one write of it, through the monitor of `inside` and the directory's: that read needs no monitor either.
+  *  - A file handle outlives its body. The directory counts its open handles under its own monitor and refuses to
+  *    close while there is one, whatever the kind of its leases.
+  *  - File work is serialised by the directory, not by this lease. Each directory operation is one `synchronized`
+  *    call of the directory with its own validation, under either kind. What the exclusive kind adds is that a whole
+  *    body excludes every other body and every directory operation of another thread. Here a body does not: where the
+  *    file work of two bodies must not interleave, their callers keep them apart.
+  *
+  * Locks. The monitor of `inside` guards the counts and `closing`; nothing is called under it, and a closer's wait
+  * releases it. The monitor of `closers` orders the closers and is held while the count is given back, which takes
+  * the directory's monitor: lease, then directory, the order of the exclusive kind. No directory operation calls a
+  * lease, so nothing takes them in the other order.
+  */
+private[storage] final class SharedRootLease(
+  checked: () => Unit,
+  released: () => Unit
+) extends RootLease:
+  def kind: RootLeaseKind = RootLeaseKind.Shared
+  /** The threads inside a body, each with the number of its entries. */
+  private val inside = scala.collection.mutable.HashMap.empty[Thread, Int]
+  private var closing = false // under the monitor of `inside`
+  private val closers = new Object
+  private var closed = false // under the monitor of `closers`
+  def run[A](body: => A): A =
+    val thread = Thread.currentThread()
+    inside.synchronized {
+      val entries = inside.getOrElse(thread, 0)
+      if closing && entries == 0 then throw new ClosedChannelException
+      inside(thread) = entries + 1
+    }
+    try
+      checked()
+      body
+    finally inside.synchronized {
+      val entries = inside(thread) - 1
+      if entries != 0 then inside(thread) = entries
+      else
+        inside -= thread
+        if inside.isEmpty then inside.notifyAll()
+    }
+  override def close(): Unit =
+    inside.synchronized {
+      if inside.contains(Thread.currentThread()) then
+        throw new IllegalStateException("close refused: called from inside a body of this lease")
+      closing = true
+      var interrupted = false
+      while inside.nonEmpty do
+        try inside.wait()
+        catch case _: InterruptedException => interrupted = true
+      if interrupted then Thread.currentThread().interrupt()
+    }
+    closers.synchronized {
+      if !closed then
+        closed = true
+        released()
+    }
 
 final case class TreeEntry(name: RelativeName, directory: Boolean)
 final case class RawInventoryEntry(pathHex: String, directory: Boolean, size: Long, sha256: String)
@@ -99,11 +214,26 @@ final class ConfinedDirectory private (
   def lease(): RootLease = synchronized {
     checked()
     leases += 1
-    new RootLease(
+    new ExclusiveRootLease(
       body => synchronized { checked(); body() },
       () => synchronized { leases -= 1 }
     )
   }
+
+  /** A lease of the kind named; the exclusive one is what `lease()` makes. A shared lease is counted and given back
+    * as the exclusive one is. It validates by the same `checked()`, which it calls outside this directory's monitor:
+    * [[SharedRootLease]] says why that is sound.
+    */
+  def lease(kind: RootLeaseKind): RootLease = kind match
+    case RootLeaseKind.Exclusive => lease()
+    case RootLeaseKind.Shared => synchronized {
+      checked()
+      leases += 1
+      new SharedRootLease(
+        () => checked(),
+        () => synchronized { leases -= 1 }
+      )
+    }
 
   /** Strict, bounded no-follow topology inventory for publication. Invalid UTF-8,
     * symlinks and special inodes fail closed; cleanup still uses the raw-name API.
@@ -376,6 +506,8 @@ final class ConfinedDirectory private (
   /** Refusal retains root and claim. Once closing starts, both fds are consumed exactly
     * once even if close reports an error; the error is propagated, never called success.
     * All root work is serialized; file work retains ownership through its handle count.
+    * The one thing done outside this monitor, the validation of a shared lease, is kept
+    * before any close by the lease count.
     */
   override def close(): Unit = synchronized {
     if !closed then
