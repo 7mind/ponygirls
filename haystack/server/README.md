@@ -1095,7 +1095,9 @@ nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a
   passed retires the source.
 - **The native executable** (`tests-current/migrate-store.native.mjs`, one case; not a file of the transport
   suite): the same through the static ELF on the owned fixture's PostgreSQL database, as its least-privileged
-  role, and a database of an owned ClickHouse server.
+  role, and a database of an owned ClickHouse server: the run with its line `retire source`, the retired
+  PostgreSQL store refused by `serve` and `migrate` and passed by `check-config`, the server on ClickHouse, and
+  `revert-store` with both stores afterwards.
 - The account rows' own contract is the account library's (`shared/service-auth/README.md`).
 
 Twenty-four mutations of the export, the import and the migration each failed cases of these suites (the list and
