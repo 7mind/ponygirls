@@ -1388,13 +1388,15 @@
           };
           # The cut-over of that module from PostgreSQL to ClickHouse as an operator makes it: the generation with both
           # sections, the migration's unit (refused beside the server, stopped, started again, ended), the generation
-          # that selects ClickHouse; the server under a heap bound.
+          # that selects ClickHouse; the server under a heap bound. And the way back: the generation on the retired
+          # PostgreSQL store refused, the unit of revert-store, the generation on PostgreSQL serving again.
           haystack-migrate-store-vm = import ./nix/tests/haystack-migrate-store-vm.nix {
             inherit pkgs;
             haystackModule = self.nixosModules.haystack;
             haystackPackage = self.packages.${system}.haystack;
           };
-          # The migration's unit of the Home Manager module in a user manager: its graph, with a stand-in for the server.
+          # The migration's unit of the Home Manager module and the two of the way back in a user manager: their
+          # graph, with a stand-in for the server.
           hm-haystack-migrate-store-unit-graph-vm = import ./nix/tests/hm-haystack-migrate-store-unit-graph-vm.nix {
             inherit pkgs;
             agenticHmModule = self.homeManagerModules.agenticServicesServer;
