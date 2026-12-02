@@ -22,28 +22,22 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
   *    authorization does: `project` and `gitBranch` are the metadata's values, exactly; `after` and `before` bound its
   *    `startedAt`, both inclusively, and a session without one passes neither; each of `tags` is one of the session's
   *    tags, exactly, and all of them must be. [[SearchPolicy.validate]] refuses a malformed filter as `invalid` before
-  *    the store is asked.
+  *    the store is asked for the filter's sessions. Two refusals that a read states for the reader or for the corpus as
+  *    a whole come before it where they apply, on every backend: [[facets]]' `unavailable` while a publication of the
+  *    corpus is not in the current passage format, and a semantic or hybrid [[search]]'s `unauthorized` and
+  *    `unavailable`. [[tags]] refuses a malformed filter first.
   *  - '''Times.''' A start and a bound are compared as the microseconds [[SearchPolicy.microsecond]] gives each text:
   *    what PostgreSQL's `timestamptz` makes of it, which is the nearest microsecond except at half a microsecond, where
-  *    it is not the decimal rounding. A bound that [[SearchPolicy.validate]] admits and that rule does not place (one
-  *    outside its domain: a year other than `0001` to `9999`, an offset of 16 hours or more) cannot be compared: the
-  *    read fails, whatever its corpus, with `invalid` from a backend that refuses the bound itself, or with a
-  *    [[StorageFailure]] from one whose own statement fails on it. A ''stored'' start can be outside the domain as
-  *    well (an ingest admits every instant), and what it may do to a read depends on whose it is:
-  *     - ''The start a session of the reader's corpus is filtered by'' (its published revision's). A backend may
-  *       refuse a time-filtered read that has to compare it, as the in-memory index does (`projection`), or fail
-  *       it with a [[StorageFailure]] where its own statement fails on it. The port fixes no more of it.
-  *     - ''Any other stored start'': of a session outside the reader's corpus (another owner's that the reader may
-  *       not read, one with nothing published, one whose owner's indexing is off), or of a revision that is not the
-  *       published one. It is nothing of the reader's corpus, so no read may fail for it; otherwise one owner's
-  *       upload could take the time-filtered reads from every reader. PostgreSQL's `facets` and `tags` do fail for
-  *       it: a known deviation of [[PostgresSearch]], stated there and recorded with owner decision Q282, which
-  *       has it corrected in a slice of its own; it is not corrected yet. No other backend may share it. The
-  *       in-memory index is held to both halves by MemorySearchRulesTest: "a stored start outside the domain of
-  *       the port's time rule fails `projection` the time-filtered reads that compare it ..." (the reader's own
-  *       published session fails her reads; another reader, who may not read it, is answered) and "a stored start
-  *       outside the domain that is not of the reader's corpus fails no read ..." (the other kinds of the list
-  *       above).
+  *    it is not the decimal rounding. The texts that rule places are its ''domain'', [[SearchPolicy.places]]: an
+  *    instant's text with a year `0001` to `9999`, an offset under 16 hours and no second 60 with a fraction (owner
+  *    decision Q282). A bound outside the domain is `invalid` ([[SearchPolicy.validate]]) in every read, whatever the
+  *    sessions of its corpus hold; only the two refusals named under ''Filters'' precede it, so a request that can
+  *    never be valid may be answered by one of them while it applies. An ingest and an upload refuse a start outside
+  *    the domain, so a start stored since then is of the domain; a start stored before may be any instant's text. A
+  *    session whose stored start is outside the domain is, to a
+  *    filter, a session without a start: it passes neither `after` nor `before`, and every filter without a time
+  *    bound as any other session does. Its start is returned as it is stored. So no read fails for a stored start,
+  *    of the reader's corpus or of any other session, and nothing of an answer is ordered by one.
   *  - '''What a backend defines''' (owner decision Q254): which pieces a non-empty text matches (the lexical query
   *    language) and every score. So two backends may answer one text with different sessions in a different order.
   *    What follows holds for each of them.
@@ -129,16 +123,28 @@ object SearchPolicy {
   /** The fields of an instant's text that [[microsecond]] reads beside the instant: the year with its sign, the second,
     * the digits of the fraction and the hours of the offset. Every text `java.time.Instant.parse` accepts has this form. */
   private val instantFields = java.util.regex.Pattern.compile("([+-]?[0-9]{4,10})-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:([0-9]{2})(?:\\.([0-9]{0,9}))?(?:[Zz]|[+-]([0-9]{2}):[0-9]{2}(?::[0-9]{2})?)")
+  /** Whether the time rule places `text`: the ''domain'' of [[microsecond]], defined here once. It is the texts that
+    * `java.time.Instant.parse` reads (a date, `T`, a time with its seconds and at most nine digits of a fraction, then
+    * `Z` or an offset `+HH:MM` or `+HH:MM:SS`, the letters in either case), less those that PostgreSQL's cast to
+    * `timestamptz` refuses:
+    *
+    *  - a year not written as the four digits `0001` to `9999`: the year `0000`, and any year with a sign;
+    *  - an offset of 16 hours or more, in either direction;
+    *  - the second `60` with a fraction that [[microsecond]] takes to one microsecond or more.
+    *
+    * Every place where a time of a filter enters or is read asks this one predicate (owner decision Q282). A bound
+    * outside it is `invalid` ([[validate]]). An ingest and an upload refuse a start outside it `invalid`
+    * (UploadValidation.metadata), so every start stored from then on is one a filter compares. A start stored before,
+    * which may be any text `Instant.parse` reads, is no start to a filter when it is outside it ([[SearchIndex]],
+    * ''Times''). It stands beside the rule whose domain it is, in the policy every backend applies: a backend that
+    * computes the rule by other means (PostgreSQL: by its cast) has to place exactly these texts, and
+    * SearchRulesPostgresTest holds PostgreSQL to it over generated texts of every form. */
+  def places(text: String): Boolean = microsecond(text).isDefined
   /** Where a time filter places `text`, a bound or a session's stored `startedAt`: its microseconds since
     * 1970-01-01T00:00:00Z. The definition is what PostgreSQL's cast of the text to `timestamptz` computes (the two
     * sides of the comparison in PostgresSearch.filter), stated here so that any backend can compute it. None for a
-    * text outside the ''domain''.
+    * text outside the domain, [[places]].
     *
-    *  - '''Domain.''' The texts `java.time.Instant.parse` accepts (what [[validate]] and an ingest admit: a date, `T`,
-    *    a time with its seconds and at most nine digits of a fraction, then `Z` or an offset `+HH:MM` or `+HH:MM:SS`),
-    *    less those the cast refuses: a year not written as the four digits `0001` to `9999` (the year `0000`, any year
-    *    with a sign); an offset of 16 hours or more; the second `60` with a fraction that the rule below takes to one
-    *    microsecond or more.
     *  - '''The second.''' The date and the time of the text's own fields, less its offset. `24:00:00` is the start of
     *    the next day. The second `60`, which the JVM accepts as `23:59:60` only and reads as `23:59:59`, is the start
     *    of the next minute: `2026-02-03T23:59:60Z` is `2026-02-04T00:00:00Z`.
@@ -167,11 +173,14 @@ object SearchPolicy {
     }
   }
   /** Refuses a malformed filter (`invalid`): a project or a branch that is empty or longer than 256 characters, a time
-    * that is no ISO-8601 instant, more than 32 tags, a tag that is empty or longer than 128 characters. A time it
-    * admits may still be one that a time filter cannot compare ([[microsecond]]: outside the domain). */
+    * that is no ISO-8601 instant or that the time rule does not place ([[places]]: a filter compares every bound it
+    * admits), more than 32 tags, a tag that is empty or longer than 128 characters. */
   def validate(f: SearchFilter): Unit = {
     List(f.project,f.gitBranch).foreach(_.foreach(Check.text(_,256)))
-    List(f.after,f.before).foreach(_.foreach(s => Check(scala.util.Try(java.time.Instant.parse(s)).isSuccess,"invalid","invalid time filter")))
+    List(f.after,f.before).foreach(_.foreach { s =>
+      Check(scala.util.Try(java.time.Instant.parse(s)).isSuccess,"invalid","invalid time filter")
+      Check(places(s),"invalid","time filter out of range")
+    })
     Check(f.tags.size<=32,"invalid","tag filter limit")
     f.tags.foreach(Check.text(_,128))
   }
@@ -196,37 +205,27 @@ object SearchPolicy {
 private[chronicle] final case class SearchStatement(sql: String,args: List[Sql.Param],ann: Boolean=false)
 /** [[SearchIndex]] on PostgreSQL.
   *
-  * '''Time filters.''' Both sides of `after` and `before` are casts of a text to `timestamptz` (`filter`): the cast is
-  * the definition of [[SearchPolicy.microsecond]]. What a text outside that rule's domain does, as measured on
-  * PostgreSQL 18.7 through this adapter:
+  * '''Time filters.''' A bound is cast to `timestamptz`: the cast is the definition of [[SearchPolicy.microsecond]],
+  * and [[SearchPolicy.validate]] admits only a bound the cast reads. A stored start is compared through
+  * [[PostgresSearch.start]]: cast where the cast reads it, and no start where it does not, which is the port's rule
+  * for a start outside the domain ([[SearchIndex]], ''Times''). So no statement fails on a stored start, whichever
+  * rows its plan casts. That matters beyond a reader's own corpus: where the corpus relation of `facets` and `tags`
+  * (`facetCorpus`) is planned with the comparison as a filter of a scan of `ch_revision_info`, the start of every
+  * stored revision is cast, whoever owns it and whether or not it is published. Until owner decision Q282 the cast
+  * was unguarded there, and one stored start that it refuses failed every reader's time-filtered `facets` and tag
+  * catalog with the statement's failure.
   *
-  *  - A bound the cast refuses fails every read that carries it, in an empty database too, with a [[StorageFailure]]
-  *    of class `Fault` whose state is the cast's SQLSTATE: 22008 for the year `0000` and for a second 60 with a
-  *    fraction, 22009 for an offset of 16 hours or more, 22009 or 22007 for a year with a sign.
-  *  - A ''stored'' start the cast refuses fails, the same way, the statement that casts it, and only a statement
-  *    with a time bound casts one. Which rows a statement casts is the planner's choice. Measured on small tables:
-  *    `search` failed for a session of the reader's corpus that the filter's project did not exclude, in every mode;
-  *    `facets` and `tags` failed for a stored revision of ''any'' session that the filter's project did not exclude:
-  *    another owner's that the reader may not read, an unpublished head, a revision before or after the published one,
-  *    a session whose owner's indexing is off (not a purged one, whose revisions are gone).
-  *
-  * '''A known deviation from the port''' (owner decision Q282: to be corrected by a slice of its own; not corrected
-  * yet, and no statement changed for it). The port lets a time-filtered read fail for the start that a session of
-  * the reader's corpus is filtered by, and for no other stored start ([[SearchIndex]], ''Times''). `search` kept to
-  * that in every measurement.
-  * `facets` and `tags` do not: wherever their corpus relation (`facetCorpus`) is planned with the cast as a filter
-  * of a scan of `ch_revision_info`, every stored revision's start is cast, whoever owns it and whether or not it is
-  * published. An ingest admits such a start (UploadValidation.metadata admits what `java.time.Instant.parse`
-  * accepts), so while one such revision is stored, one owner's upload takes the time-filtered facets and tag catalog
-  * from every reader, those who may not read that session included. Reproduced for the year `0000`, a year with a
-  * sign, an offset of 17 hours and a second 60 with a fraction: through this adapter with tables of four sessions and
-  * of several hundred with statistics, and through the HTTP layer with four. The other owner's `facets` and `tags`
-  * under a time bound failed with a [[StorageFailure]] of class `Fault` (state 22008, 22009 or 22007), which her
-  * WebSocket and her MCP tool call answer as `unavailable`, "operation failed". Her reads without a time bound, her
-  * `facets` and `tags` under a project filter that the stored revision does not pass, and her `search` under a time
-  * bound answered. Which reads fail remains the planner's choice: on the larger tables a reader without a published
-  * session was answered under one bound and failed under two. No other backend may fail so, and the in-memory index
-  * does not (MemorySearchRulesTest). */
+  * Of the texts `java.time.Instant.parse` reads, the only ones an ingest has ever admitted as a start, the cast reads
+  * exactly [[SearchPolicy.places]]: SearchRulesPostgresTest holds the expression equal to the rule over generated
+  * texts of every form, and the filters to it over generated stored starts. */
+object PostgresSearch {
+  /** The start a time filter compares, in SQL, of the stored text `text` (an SQL expression): the `timestamptz` the
+    * cast makes of it where the cast reads it, else NULL, which passes no bound, as the start of a session without
+    * one passes none. `pg_input_is_valid` (PostgreSQL 16 and later; the service runs on 18) asks the cast's own input
+    * function whether it reads the text, so the two cannot disagree, and CASE fixes their order: the cast is not
+    * evaluated for a text it refuses. No stored value fails the expression, wherever a plan evaluates it. */
+  private[chronicle] def start(text: String): String = s"CASE WHEN pg_input_is_valid($text,'timestamptz') THEN ($text)::timestamptz END"
+}
 final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config,budget: SemanticLegBudget) extends SearchIndex {
   def this(db: Database,archive: PostgresArchive,config: Config) = this(db,archive,config,SemanticLegBudget.production)
   /** The filters of a relation with ch_sources `s`, the published revision's metadata `r.metadata` and the published
@@ -235,8 +234,9 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     SearchPolicy.validate(f)
     val b = List.newBuilder[String]; val p = List.newBuilder[Sql.Param]
     List(("project",f.project),("gitBranch",f.gitBranch)).foreach { case (key,v) => v.foreach { s => b += s"r.metadata->>'$key'=?"; p += s } }
-    f.after.foreach { s => b += "(r.metadata->>'startedAt')::timestamptz>=?::timestamptz"; p += s }
-    f.before.foreach { s => b += "(r.metadata->>'startedAt')::timestamptz<=?::timestamptz"; p += s }
+    val started=PostgresSearch.start("r.metadata->>'startedAt'")
+    f.after.foreach { s => b += s"$started>=?::timestamptz"; p += s }
+    f.before.foreach { s => b += s"$started<=?::timestamptz"; p += s }
     val generated=published.fold(s"ch_generations tagged_g CROSS JOIN LATERAL ${GenerationRows.tags("tagged_g.id","tagged_g.lineage","tagged_g.lineage_version")} tagged WHERE tagged_g.id=s.published AND")(g => s"${GenerationRows.tags(s"$g.id",s"$g.lineage",s"$g.lineage_version")} tagged WHERE")
     f.tags.foreach { s => b += s"((r.metadata->'tags') @> ?::jsonb OR EXISTS(SELECT 1 FROM $generated tagged.tag=?))"; val tag=io.circe.Json.arr(io.circe.Json.fromString(s)).noSpaces; p += tag; p += s }
     (b.result().map(" AND "+_).mkString,p.result())

@@ -128,7 +128,7 @@ let
   before = first: second: text:
     builtins.match ".*${first}.*${second}.*" text != null;
 in
-assert builtins.hashString "sha256" contexts.general == "ad252ea1add912e9e47cd32b78e3907e4b6cc2be46ee9abe6854210189afb707";
+assert builtins.hashString "sha256" contexts.general == "688b0adfe9df0bfbba2a572f6b6da210f3d769363105ca0fcb2453622724862d";
 assert general == contexts.general;
 assert lib.hasInfix "## Code navigation\n\nWhen CodeGraph is available, use `codegraph_explore` with an explicit absolute `projectPath`" (memory defaults);
 assert lib.hasInfix "When available, use `ast_grep_search` for syntax shapes" (memory defaults);
