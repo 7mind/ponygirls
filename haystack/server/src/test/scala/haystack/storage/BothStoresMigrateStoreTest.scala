@@ -278,6 +278,8 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(command(at, "migrate", both), (0, Nil, ""))
     at.database.transaction(c => Sql.update(c, "INSERT INTO schema_migrations(version) VALUES('9999-of-a-later-binary')")).unsafeRunSync()
     assertEquals(command(at, "migrate-store", both), (1, List(notCurrent), ""))
+    // Nor does going back take a ledger that holds a row this binary does not know: only an earlier build's is taken.
+    assertEquals(command(at, "revert-store", both), (1, List(notCurrent), ""))
     at.database.transaction(c => Sql.update(c, "DELETE FROM schema_migrations WHERE version='9999-of-a-later-binary'")).unsafeRunSync()
     val other = configuration(at, "other-project", None, port, set(_, "auth/activityProjectId", Json.fromString("another-project")))
     assertEquals(command(at, "migrate-store", other), (1, List(failure("source", "config", "StoreMigrationRefused", "activity namespace mismatch")), ""))
@@ -448,6 +450,8 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
   private val Dies = new IllegalStateException("the run of the case dies here")
   private val NoAccounts = Vector(0, 0, 0, 0, 0, 0)
   private val Complete = failure("target", "target-complete", "StoreMigrationRefused", "the target holds a completed migration: nothing was done")
+  private val TargetRetired = failure("target", "target-retired", "StoreMigrationRefused",
+    "the target was left for the store it was migrated from and takes no migration: if that store is still retired, finish going back with revert-store; empty the target store before a new migration")
 
   stores.test("a run that dies when it has retired the source and has not completed the target leaves both stores refused, each by serve and by migrate with a line that says why; the next run copies nothing, verifies again, retires nothing anew and completes; then the target starts, the source does not, and a run after it says that the target is complete") { at =>
     val port = freePort()
@@ -494,8 +498,8 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
       assertEquals(answers(first, cookie, issued), source)
       assertEquals(post(first, "/api/v1/get", Wire.encode(api.GetRequest.codecJson, api.GetRequest("p:since", None)))._1, 404)
     }
-    // A new migration needs an empty target, and the store that was left is not one.
-    assertEquals(command(at, "migrate-store", onPostgres), (1, List(failure("target", "target-not-empty", "StoreMigrationRefused", "the target holds rows that no migration of this source wrote: empty the target store and run again")), ""))
+    // A new migration needs an empty target, and the store that was left is told as what it is.
+    assertEquals(command(at, "migrate-store", onPostgres), (1, List(TargetRetired), ""))
     assertEquals(command(at, "revert-store", onPostgres), (1, List(failure("source", "source-not-retired", "StoreMigrationRefused", "the source is not retired: there is nothing to go back from, and nothing was done")), ""))
     assertEquals(command(at, "migrate", onPostgres), (0, Nil, ""))
   }
@@ -510,13 +514,15 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     ClickHouseEngine.resource(Engines.config(at.clickhouse, UnitLimits.production)).use { engine =>
       val target: StoreImport = ClickHouseStorage(engine, TransferSupport.policy, None, TransferSupport.indexing)
       // A run of the command's own going back that dies between its two steps.
-      new StoreReturn(source, cats.effect.Resource.pure(Some(target)), name(at.clickhouse), PieceBounds.production, _ => IO.unit, _ => IO.raiseError(Dies)).run.attempt.map(died => assert(died.isLeft))
+      new StoreReturn(source, cats.effect.Resource.pure(Some(target)), name(at.clickhouse), _ => IO.unit, _ => IO.raiseError(Dies)).run.attempt.map(died => assert(died.isLeft))
     }.unsafeRunSync()
     val gone = left(at)
     Vector("migrate", "serve").foreach { start =>
       assertEquals(command(at, start, onPostgres), (1, List(refused), ""))
       assertEquals(command(at, start, onClickHouse), (1, List(gone), ""))
     }
+    // Between the two steps of going back a migration is refused the target with the same line, which says how to go on.
+    assertEquals(command(at, "migrate-store", onPostgres), (1, List(TargetRetired), ""))
     assertEquals(command(at, "revert-store", onPostgres), (0, List("source retired", "target retired already", StoreReturn.Restored).map("haystack revert-store " + _), ""))
     assertEquals(command(at, "migrate", onPostgres), (0, Nil, ""))
     assertEquals(command(at, "migrate", onClickHouse), (1, List(gone), ""))
@@ -536,7 +542,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     val target = name(at.clickhouse, Some(proxy.uri))
     val refused = retired(at, target)
     assertEquals(command(at, "revert-store", onPostgres), (1, List(failure("source", "source-retired", "StoreMigrationRefused", s"the source was retired by a migration to $target, " +
-      "which is not the configured target with what the source holds: nothing was done; give the command that store, or go back with revert-store first")), ""))
+      "which is not the store of this file's section clickhouse: nothing was done; give the command the file that names that store")), ""))
     val away = List("haystack revert-store source retired", "haystack database-wait code=clickhouse-unreachable", "haystack revert-store target not reached code=clickhouse-unreachable")
     assertEquals(command(at, "revert-store", through), (1, away :+ failure("target", "target-unreachable", "StoreMigrationRefused",
       "the target was not reached, so it cannot be retired: nothing was done; run the command again when it can be reached, or with --target-unreachable, and then empty the target before it is ever started"), ""))
@@ -546,4 +552,57 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     // What the run said it left: the target, reached where it is, was not retired.
     assertEquals(layout(at.clickhouse), HaystackKinds.LayoutVersion.toString)
   }
+
+  /** The PostgreSQL store as a build before this one left it, by one step of its layout: after the arrangement this
+    * build is the later one. The ledger without this build's last migration, with what that migration made taken
+    * back (`migrate` applies it again); and the account tables at the version before this build's. */
+  private val Earlier: Vector[(String, Stores => Unit)] = Vector(
+    "the ledger short of the last migration" -> (at => at.database.transaction { c =>
+      Sql.update(c, "DELETE FROM schema_migrations WHERE version='0007-node-replay-retired'")
+      Sql.update(c, "ALTER TABLE write_requests DROP CONSTRAINT write_requests_current_digest_format_check")
+      Sql.update(c, "DELETE FROM haystack_contract_cutovers WHERE contract='haystack.replay/node-retired'")
+      ()
+    }.unsafeRunSync()),
+    "the account tables at the version before" -> (at => at.database.transaction(c => { Sql.update(c, "UPDATE ponygirls_account_schema SET version=1"); () }).unsafeRunSync()))
+  private val RetiredEarlier = failure("source", "source-retired", "TransferRefused",
+    "the source is retired, and laid out by an earlier build of this server: this binary does not go on from it; the store it was migrated to is the one to start, and the way back is revert-store")
+  /** A store that an earlier build retired, met by this build: the earlier build's run to its end or killed between
+    * its two last steps, then each arrangement of [[Earlier]] on the source and the earlier build's layout row on
+    * the target. */
+  private def laterBuild(at: Stores, killed: Boolean): Unit = {
+    val port = freePort()
+    val (source, _, _, _) = corpus(at, configuration(at, "postgresql", None, port))
+    val targets = Earlier.map(_ => new TestDatabase(OwnedServer.required))
+    try Earlier.zip(targets).foreach { case ((label, arrange), target) =>
+      val file = configuration(at, "earlier", None, port, set(_, "clickhouse/database", Json.fromString(target.name)))
+      val onTarget = configuration(at, "earlier-target", Some("clickhouse"), port, set(_, "clickhouse/database", Json.fromString(target.name)))
+      ClickHouseEngine.resource(Engines.config(target, UnitLimits.production)).use { engine =>
+        val storage = ClickHouseStorage(engine, TransferSupport.policy, None, TransferSupport.indexing)
+        new StoreMigration(source, storage, name(target), "agent-activity", PieceBounds.production, _ => IO.unit, step => IO.raiseWhen(killed && step == StoreMigration.Step.Retired)(Dies), IO.pure(false)).run.attempt
+          .map(run => assertEquals(run.isLeft, killed, label)) *>
+          // The target's layout row as the build before this one wrote it: its number, in the middle of the import or not.
+          engine.write(_.put(ponygirls.clickhouse.Row(HaystackKinds.Store, HaystackKinds.LayoutKey, HaystackKinds.PreviousLayout.toString + (if (killed) "/importing" else ""), ponygirls.clickhouse.Columns.empty)))
+      }.unsafeRunSync()
+      arrange(at)
+      val refused = retired(at, name(target))
+      val start = command(at, "migrate", file)
+      val onward = command(at, "migrate-store", file)
+      val back = command(at, "revert-store", file)
+      val clue = s"$label: migrate answered $start, migrate-store answered $onward"
+      // A start is refused as on every retired store, and the migration is not gone on with: both name the way back.
+      assertEquals(start, (1, List(refused), ""), clue)
+      assertEquals(back, (0, Reverted, ""), clue)
+      assertEquals(onward, (1, List(RetiredEarlier), ""), clue)
+      // The target was left by this build's mark, whatever number its layout row held.
+      assertEquals(layout(target), HaystackKinds.RetiredLayout)
+      // The source is taken back as the earlier build left it: migrate brings its layout up, and it starts.
+      assertEquals(command(at, "migrate", file), (0, Nil, ""), clue)
+      assertEquals(at.database.transaction(c => Sql.rows(c, "SELECT (SELECT count(*) FROM schema_migrations),(SELECT version FROM ponygirls_account_schema)")(r => r.getLong(1) -> r.getInt(2)).head).unsafeRunSync(), (7L, 2))
+      assertEquals(command(at, "migrate", onTarget), (1, List(left(at)), ""), clue)
+    } finally targets.foreach(_.close())
+  }
+
+  stores.test("a store that an earlier build migrated and retired, met by this build with the ledger short of its last migration or the account tables at the version before: after the completed cut-over a start is refused as on every retired store, migrate-store does not go on and names the way back, and revert-store leaves the target, whose layout row the earlier build wrote, and takes the source back; migrate then brings the source's layout up") { at => laterBuild(at, killed = false) }
+
+  stores.test("the same after the earlier build's run was killed between the source's retirement and the target's last unit: neither store starts, migrate-store names revert-store and not migrate, and revert-store leaves the target in the middle of its import and takes the source back") { at => laterBuild(at, killed = true) }
 }
