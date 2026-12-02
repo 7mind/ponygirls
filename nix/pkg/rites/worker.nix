@@ -8,7 +8,7 @@
 #
 # Consumed as:
 #   rites-worker = pkgs.callPackage ./nix/pkg/rites/worker.nix {
-#     pi-coding-agent = <the flake's pinned 1.4.0 package>;
+#     pi-coding-agent = <the flake's pinned 1.7.0 package>;
 #   };
 { lib, stdenvNoCC, nodejs, typescript, pi-coding-agent, bubblewrap
 , bash, git, ripgrep, fd, coreutils, findutils, gnugrep, cacert

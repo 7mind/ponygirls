@@ -106,7 +106,7 @@ final class ClickHouseKindsTest extends munit.FunSuite {
     }
     assertEquals(EpochRow.value(EpochRow.row(SecurityKey, 41L)), 41L)
     assertEquals(EpochRow.row(IndexingKey, 0L), Row("ch.epoch", "indexing", "", Columns.empty))
-    assertEquals(LayoutRow.row(LayoutVersion), Row("ch.layout", "chronicle", "1", Columns.empty.copy(n1 = 1L)))
+    assertEquals(LayoutRow.row(7), Row("ch.layout", "chronicle", "7", Columns.empty.copy(n1 = 7L)))
     assertEquals(LayoutRow.version(LayoutRow.row(LayoutVersion)), Some(LayoutVersion))
   }
   test("a user's change is one the security epoch counts when its login, its credential or whether it is enabled differs, and not otherwise") {
@@ -130,5 +130,82 @@ final class ClickHouseKindsTest extends munit.FunSuite {
     }
     List("", "01", "1/importing", "-1", "one", "1.0", " 1").foreach(body => assertEquals(LayoutRow.version(Row("ch.layout", "chronicle", body, Columns.empty)), None, body))
     assertEquals(LayoutRow.version(Row("ch.layout", "chronicle", "2", Columns.empty)), Some(2))
+  }
+  test("a caller's text within the bound of a component gives a key the engine takes whatever its characters, in every kind that has one text component; a longer text is no component of a key") {
+    // The characters a component writes longest: each `%` and each `/` as three.
+    val longest = List("x" * Keys.MaxText, "%" * (Keys.MaxText / 3), "/" * (Keys.MaxText / 3), "😀" * (Keys.MaxText / 2), "é" * Keys.MaxText)
+    assert(longest.forall(Keys.fits), "texts at the bound")
+    List("x" * (Keys.MaxText + 1), "%" * (Keys.MaxText / 3 + 1), "/" * (Keys.MaxText / 3 + 1)).foreach(text => assert(!Keys.fits(text), s"${text.take(3)}… of ${text.length}"))
+    val single = All.filter(kind => kind.parts.count { case KeyPart.Text(_) => true; case _ => false } == 1)
+    assert(List(User, Login, Target, SrcBy, JobBy, JobKey, Profile, Space).forall(single.contains), "the kinds an owner, a login and a profile key")
+    def other(part: KeyPart): KeyValue = part match {
+      case KeyPart.Id(_) => ids.last
+      case KeyPart.Number(_, digits) => numbers(digits).last
+      case KeyPart.Fixed(fixed) => fixed.maxBy(_.length)
+      // The one text beside an owner in a key of this slice is a digest of 64 characters.
+      case KeyPart.Text(_) => "f" * 64
+    }
+    for (kind <- single; text <- longest) {
+      val key = kind.key(kind.parts.map { case KeyPart.Text(_) => text; case part => other(part) }*)
+      assert(key.length <= Keys.AlwaysFits, s"${kind.name}: a key of ${key.length} characters")
+    }
+    // An owner with the digest of a source key: the one kind of this slice with a second text.
+    longest.foreach(owner => assert(Source.key(owner, "f" * 64).length <= Keys.AlwaysFits))
+    assertEquals((Keys.MaxText, Keys.AlwaysFits), (14000, 14563))
+  }
+  test("the rows of a source, a revision, a segment, a head's description, a receipt and a job are read back as the values they were written from, and the typed columns repeat what a statement selects by") {
+    import chronicle.api.{IngestReceipt, JobState}
+    import io.circe.Json
+    val (source, epoch, job) = (ids(3), ids(2), ids(1))
+    for (owner <- texts) {
+      val stored = StoredSource(source, owner, "f" * 64, 7, epoch, Some(job), tombstone = true)
+      assertEquals(SrcRow.value(SrcRow.row(stored)), stored)
+      assertEquals((SrcRow.row(stored).key, SrcRow.row(stored).columns), (source.toString, Columns.empty.copy(s1 = owner, n1 = 7L)))
+      assertEquals(SrcRow.value(SrcRow.row(stored.copy(published = None, tombstone = false))), stored.copy(published = None, tombstone = false))
+      val named = SourceRow.row(owner, "f" * 64, source)
+      assertEquals((named.key, named.body, SourceRow.source(named)), (Source.key(owner, "f" * 64), source.toString, source))
+      val described = HeadDescription(owner, source, 3, 12, Some("2026-01-01T00:00:00Z"), "a-stage")
+      assertEquals(SrcByRow.value(SrcByRow.row(described)), described)
+      assertEquals((SrcByRow.row(described).key, SrcByRow.row(described).columns), (SrcBy.key(owner, source), Columns.empty.copy(s1 = "a-stage", n1 = 3L)))
+      assertEquals(SrcByRow.value(SrcByRow.row(described.copy(last = None, metadataStage = ""))), described.copy(last = None, metadataStage = ""))
+      val kept = StoredJob(job, source, owner, 3, "profile/1", JobState.Running, 4L, epoch, 2, Some(1700000000123L), Some("model-http"), Some("Embedding"), 1, Some(3), 5L, 6L, 1700000000000L, bulk = true, 2)
+      List(kept, kept.copy(state = JobState.Queued, until = None, error = None, failureStage = None, total = None, bulk = false)).foreach { job =>
+        val List(byId, byOwner, bySource) = JobRows.rows(job)
+        assertEquals(List(byId, byOwner, bySource).map(_.body).distinct, List(JobRows.body(job)))
+        List(Job -> byId, JobBy -> byOwner, JobSrc -> bySource).foreach((kind, row) => assertEquals((row.kind, JobRows.value(kind, row.body)), (kind.name, job)))
+        assertEquals((byId.key, byId.columns), (job.id.toString, Columns.empty.copy(s1 = owner, s2 = source.toString, t1 = job.until.fold(0L)(_ * 1000L))))
+        assertEquals((byOwner.key, byOwner.columns), (JobBy.key(owner, job.id), Columns.empty.copy(n1 = JobRows.state(job.state), n2 = JobRows.cost(job))))
+        assertEquals((bySource.key, bySource.columns), (JobSrc.key(source, job.id), Columns.empty.copy(n1 = JobRows.state(job.state))))
+        val queued = JobRows.queue(job)
+        assertEquals((queued.key, queued.body, queued.columns), (job.id.toString, "", Columns.empty.copy(s1 = owner, s2 = "profile/1", n1 = JobRows.state(job.state), n2 = 3L,
+          t1 = job.until.fold(0L)(_ * 1000L), a1 = Vector(if (job.bulk) "bulk" else "fresh", "1700000000000"))))
+        assertEquals(job.info, chronicle.api.JobInfo(job.id, source, 3, job.state, 2, job.error, 1, job.total, job.failureStage.map(_ => chronicle.api.IndexingFailureStage.Embedding)))
+      }
+    }
+    val revision = StoredRevision(source, 12, job, epoch, 3, 40, 41, 12345L, 17L, List(StoredFile("a/b.jsonl", "f" * 64, 99L), StoredFile("", "0" * 64, 0L)), "ab" * 32, Some("cd" * 52),
+      Some("2026-01-01T00:00:01Z"), 321L, Json.obj("requestId" -> Json.fromString(job.toString), "digest" -> Json.fromString("\"quoted\"\n")))
+    List(revision, revision.copy(rawState = None, messageTime = None, files = Nil)).foreach { value =>
+      assertEquals(RevRow.value(RevRow.row(value)), value)
+      assertEquals((RevRow.row(value).key, RevRow.row(value).columns), (s"$source/0000000012", Columns.empty.copy(s1 = epoch.toString, n1 = 40L, n2 = 321L)))
+    }
+    val segment = StoredSegment(source, epoch, 11, 100, 20, List(RawRange(0, 1000L, 2000L), RawRange(1, 0L, 5L)), 30, 21, 44, Vector("m", "", "k", "f"))
+    assertEquals(SegRow.value(SegRow.row(segment)), segment)
+    assertEquals((SegRow.row(segment).key, SegRow.row(segment).columns), (s"$source/$epoch/0000000011", Columns.empty.copy(n1 = 100L, n2 = 20L, a1 = Vector("m", "", "k", "f"))))
+    intercept[IllegalArgumentException](SegRow.row(segment.copy(stages = Vector("m"))))
+    val receipt = IngestReceipt(ids(0), source, 12, job)
+    assertEquals(ReceiptRow.value(ReceiptRow.row("digest", receipt)), "digest" -> receipt)
+    assertEquals(ReceiptRow.row("digest", receipt).key, s"$source/${ids(0)}")
+    // What a description costs is the port's measure of its row: the stored members and the source's three.
+    assertEquals(RevRow.description(chronicle.ReadBudget.bytes(Json.obj("metadata" -> Json.obj(), "source" -> Json.fromString("s"), "completion" -> Json.fromString("Closed"), "redacted" -> Json.True)), "owner \"a\"", 12, Some(3)),
+      chronicle.ReadBudget.bytes(Json.obj("owner" -> Json.fromString("owner \"a\""), "revision" -> Json.fromInt(12), "indexed" -> Json.fromInt(3), "metadata" -> Json.obj(), "source" -> Json.fromString("s"),
+        "completion" -> Json.fromString("Closed"), "redacted" -> Json.True)))
+    val unreadable = List[() => Any](
+      () => SrcRow.value(Row("ch.src", "not-an-id", SrcRow.row(StoredSource(source, "a", "k", 1, epoch, None, false)).body, Columns.empty)),
+      () => RevRow.value(Row("ch.rev", s"$source/12", RevRow.row(revision).body, Columns.empty)),
+      () => RevRow.value(Row("ch.rev", s"$source/0000000012", "{}", Columns.empty)),
+      () => SegRow.value(SegRow.row(segment).copy(columns = Columns.empty.copy(a1 = Vector("one")))),
+      () => JobRows.value(Job, JobRows.body(StoredJob(job, source, "a", 1, "p", JobState.Queued, 0L, epoch, 0, None, None, None, 0, None, 0L, 0L, 0L, false, 0)).replace("Queued", "Waiting")),
+      () => ReceiptRow.value(Row("ch.receipt", "k", """{"digest":"d","receipt":{}}""", Columns.empty)))
+    unreadable.foreach(read => assertEquals(intercept[StorageFailure](read()).failureClass, StorageFailureClass.Fault))
   }
 }
