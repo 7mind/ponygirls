@@ -629,6 +629,16 @@ replica), like the pull signals.
   head without locking the room; that row lock fences a concurrent attach and makes a concurrent archive wait for it.
   It then reads, in one statement, the messages up to that head that its row accepts, their recipients and the count. History, roster and the room list are each one statement that also decides
   membership. What commits meanwhile is either all in a read or not.
+- **One storage composition.** Everything the server keeps is behind `storage.BlabberStorage`, which `Main` builds
+  once: the chat store of requests and the one of background work, the shared account storage with the identities
+  chat data retains, the installation of the declared directory with the rule on declared ids, the record of declared
+  ids, the index's units of work for the embedding worker, and `migrate`. Its one sentence beyond its members': what
+  must change together is one unit of work of the store (a message with its source in the index; a chat unit with its
+  judgement of the caller; an account unit with its reading of chat data; an installation with the record of declared
+  ids). `PostgresBlabberStorage` is one database for all of it (with `PostgresChatStore`, the only classes that name
+  JDBC outside `Main` and `Config`); `MemoryBlabberStorage`, in main code and for tests and experiments only, runs
+  every unit of its chat store and of its account storage under one lock, as a store with one writer does, so that a
+  chat unit reads the account rows and an account unit the chat state without a unit of the other store.
 - **The store behind a port.** The service, the routes and the live hub know the chat store as `ChatStore` only
   (`server/src/main/scala/blabber/storage/ChatStore.scala`), whose sentences name guarantees and no mechanism: a unit of
   work that may write (`transaction`), one that only reads (`read`, over a view without a write: history, the roster,
@@ -719,12 +729,17 @@ replica), like the pull signals.
 ## Accounts
 
 Unit U8: the shared account module (`shared/service-auth/README.md`, "What a new service passes") without code of
-Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Auth.scala` the configuration, and
-`auth/DeclaredIds.scala` Blabber's own rule on declared ids.
+Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring and the rule of a caller's standing,
+`auth/Auth.scala` the configuration, and `auth/DeclaredIds.scala` Blabber's own rule on declared ids. None of them
+names a store: the account storage, the record of declared ids and the account reads of a chat unit come from the
+storage composition (`storage.BlabberStorage`, "Behaviour of the server").
 
-- **The service.** `DeclarativeAccountService[BlabberAuth]` over the shared tables in Blabber's database
-  (`SharedAccountStorage`, retained names: the fingerprints and every account id in chat data, `ChatIdentityHistory`),
-  with `BearerSecretPasswords.Refused`, the installation `storage.checked(DeclaredIds.check)`, the indexing key
+- **The service.** `DeclarativeAccountService[BlabberAuth]` over the storage's accounts (`BlabberStorage.accounts`: on
+  PostgreSQL the shared tables in Blabber's database, `SharedAccountStorage`; retained names: the fingerprints and
+  every account id that chat data names, true exactly while a room, a participant, a message or a recipient row names
+  it, read in the account unit that asks),
+  with `BearerSecretPasswords.Refused`, the installation `DeclaredIds.installation(storage.declared)` (the rule
+  `DeclaredIds.check` in the storage's installing unit), the indexing key
   `IndexingService.Blabber` and `AccountLifecycle.Observed`. The shared tables are created by their own initialisers in
   `migrate`, after Blabber's ledger, by the database's role without superuser rights.
 - **Callers** of every route under `/api/v1/` through `ServiceCallers` with `RequestAmbiguity.OneHostAnyCookie` and
@@ -744,11 +759,14 @@ Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Aut
   the chat store's transaction that performs every protected effect or read, after its waits (the room's lock, every
   wake and the deadline of a pull, the query vector and every retry of search's page): `Caller.current` asks that
   transaction for the credential's standing and the account's role (`ChatTransaction.standing`: judged in the state of
-  the store the transaction reads and writes, whatever the store). The PostgreSQL store reads them on the transaction's
-  own connection (`SqlStanding`: the decision of the module's `identify`, composed from its connection-level reads
-  `AccountSql.browser`/`bearer`, `ImperativeAccountSql.directory`/`administrator`, because the module takes that
-  decision only in a transaction of its own); the in-memory store of the tests asks the account service inside its
-  transaction, and its transactions run one at a time.
+  the store the transaction reads and writes, whatever the store). The decision is written once, `auth.Standing`: that
+  of the module's `identify` (a configured token from the configuration alone, then the directory's issued tokens or
+  sessions, the administrator flag of a session only), over the module's account reads of one unit (`AccountReads`:
+  `directory`, `browser`, `bearer`, `administrator`), because the module takes that decision only in a unit of work of
+  its own. Each chat store gives it the account reads of its own unit: the PostgreSQL store those on the transaction's
+  own connection (`SharedAccountStorage.reads`, the statements of `AccountSql.browser`/`bearer` and
+  `ImperativeAccountSql.directory`/`administrator`); the in-memory store the account rows as they are, read under the
+  one lock of the in-memory composition, whose units run one at a time.
   The judgement comes after the last lock the transaction can wait for and before its first write: the rows an
   operation writes are locked first (`lockParticipants`, after the room's lock where it takes one), then the standing is
   read. Per operation: attach and join lock the caller's own participant; leave the person; detach and archive the
@@ -795,7 +813,10 @@ Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Aut
 - **A declared id names one principal** (design 4.3): installing a configuration is refused, with a named error and
   nothing written, when it declares an id that `declared_ids` records as removed, or an id new to the table that owns
   chat data, unless `auth.reinstatedIds` lists it (logged when it takes effect). An id that leaves the configuration is
-  recorded as removed. The in-memory account store of the tests has no such table: the rule is shown on PostgreSQL.
+  recorded as removed. The rule (`DeclaredIds.check`) names no table: it asks the record of the installing unit
+  (`auth.DeclaredIdRecords`: on PostgreSQL the table `declared_ids` on the installing connection, its rows locked; in
+  memory a map of the composition that is replaced when the installing unit ends), so the rule's reads, its refusal
+  and its writes are one unit of work with the shared check and the reconciliation.
 - **What the hub is told** (`AccountLifecycle.Observed`, after the commit, by credential and account id): a session a
   sign-out deleted or a sign-in, sign-up, redemption or recovery replaced, and a revoked issued token
   (`credentialEnded`): `LiveHub.endSession` closes that session's sockets with 4401; an account whose rights changed
@@ -886,7 +907,14 @@ account, a demotion and a promotion, reloads that remove a user and that fail, a
 `PostgresAccountRacesSuite` the caller's standing in the transaction that uses it (an administrator demoted or signed
 out while its archive waits for the room's lock, held by another transaction; during search's embedding wait and
 between the query vector and the page's transaction), behind barriers of the store and the scripted endpoint;
-`PostgresDeclaredIdsSuite` holds the binding of declared ids; `PostgresIndexingPreferenceSuite` the preference's cases
+three contracts of the storage composition run on the in-memory composition and on PostgreSQL, each through the
+routes over the storage `Main` builds: `StandingContract` (a unit's judgement of each kind of credential, each way it
+ends, the administrator's role, another authority under one secret, a reload between two judgements, a unit that judges
+where no second unit can begin, and sign-ups beside chat requests, many times), `DeclaredIdsContract` (the binding of
+declared ids: what the start and a reload record, a removed id and one that owns chat data refused unless reinstated,
+a refused installation and a refused step of the record leaving nothing, two installations at once) and
+`ChatIdentitiesContract` (each of the five places of chat data retains an id against a sign-up; what retention
+removed is free again; a room's creator stays); `PostgresIndexingPreferenceSuite` the preference's cases
 of ruling R48 (a pause keeps every row; from the change on nobody finds or counts; nothing of a paused account reaches
 the endpoint, also a request queued at the change, and an answer arriving after it is not accepted; a resume sends
 nothing again; no answer depends on a hidden message; a change waits for no room and no other account). The live hub's
