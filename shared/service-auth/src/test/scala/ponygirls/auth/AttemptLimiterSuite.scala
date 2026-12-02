@@ -79,54 +79,113 @@ final class AttemptLimiterSuite extends munit.FunSuite {
     assertEquals(limiter.reserveSignup("2001:db8:0:2::2").left.toOption, Some(AddressSignupWindow))
   }
 
+  private val failure = new IllegalStateException("synthetic failure")
+  /** `body` with a gate of its own and a signal that ends what `body` holds, given when `body` ends, however it ends. */
+  private def gated[A](gate: cats.effect.Resource[cats.effect.IO, CredentialGate])(body: (CredentialGate, cats.effect.Deferred[cats.effect.IO, Unit]) => cats.effect.IO[A]): A = {
+    import cats.effect.{Deferred, IO}
+    import cats.effect.unsafe.implicits.global
+    gate.use(made => Deferred[IO, Unit].flatMap(release => body(made, release).guarantee(release.complete(()).void))).unsafeRunSync()
+  }
   test("the credential gate's two bounds share no place: each runs as many as its places, lets as many wait as its queue holds and refuses the " +
       "rest, whatever the other holds; a work that fails and one that is cancelled give their places back; production's bounds are 2 and 16 each") {
-    import cats.effect.{Deferred, IO, Resource}
-    import cats.effect.unsafe.implicits.global
+    import cats.effect.{Deferred, IO}
     import cats.syntax.all.*
-    /** `count` works of `enter` that are held until `release`, each started once the one before it was admitted. */
-    def held(enter: IO[Unit] => IO[Option[Unit]], occupancy: IO[Int], count: Int, release: Deferred[IO, Unit]): IO[Unit] =
-      (1 to count).toVector.traverse_(n => enter(release.get).start *> IO.cede.whileM_(occupancy.map(_ < n)))
-    /** `body` with a gate of its own and a signal that ends what `body` holds, given when `body` ends, however it ends. */
-    def gated[A](gate: Resource[IO, CredentialGate])(body: (CredentialGate, Deferred[IO, Unit]) => IO[A]): A =
-      gate.use(made => Deferred[IO, Unit].flatMap(release => body(made, release).guarantee(release.complete(()).void))).unsafeRunSync()
+    /** `count` works that are held until `release`, the n-th entered by `enter(n)` once the one before it was counted:
+      * whether every one was counted, none having been refused. */
+    def held(enter: Int => IO[Unit] => IO[Option[Unit]], occupancy: IO[Int], count: Int, release: Deferred[IO, Unit]): IO[Boolean] =
+      (1 to count).toVector.traverse(n => enter(n)(release.get).start.flatMap(work => IO.race(work.joinWithNever, IO.cede.whileM_(occupancy.map(_ < n))).map(_.isRight)))
+        .map(_.forall(identity))
+    /** A work of a signed-in caller, of an account of its own. */
+    def of(gate: CredentialGate)(n: Int): IO[Unit] => IO[Option[Unit]] = gate.signedIn(s"account-$n")(_)
     val small = CredentialGate.resource(1, 1, 1, 1)
-    val failure = new IllegalStateException("synthetic failure")
     // The bound of callers without a session is full, one running and one waiting: the other bound has its places all the same.
     assertEquals(gated(small)((gate, release) => for {
-      _ <- held(gate.run, gate.occupancy, 2, release)
+      full <- held(_ => gate.run, gate.occupancy, 2, release)
       refused <- gate.run(IO.unit)
-      served <- gate.signedIn(IO.pure("derived"))
-    } yield (refused, served)), (None, Some("derived")))
+      served <- gate.signedIn("another")(IO.pure("derived"))
+    } yield (full, refused, served)), (true, None, Some("derived")))
     // And the reverse.
     assertEquals(gated(small)((gate, release) => for {
-      _ <- held(gate.signedIn, gate.signedInOccupancy, 1, release)
-      waiting <- gate.signedIn(IO.unit).start
-      _ <- IO.cede.whileM_(gate.signedInWaiting.map(_ < 1))
-      refused <- gate.signedIn(IO.unit)
+      full <- held(of(gate), gate.signedInOccupancy, 1, release)
+      waiting <- gate.signedIn("waiting")(IO.unit).start
+      _ <- IO.race(waiting.joinWithNever, IO.cede.whileM_(gate.signedInWaiting.map(_ < 1)))
+      refused <- gate.signedIn("refused")(IO.unit)
       served <- gate.run(IO.pure("signed in"))
       _ <- waiting.cancel
       afterCancel <- (gate.signedInOccupancy, gate.signedInWaiting).tupled
-    } yield (refused, served, afterCancel)), (None, Some("signed in"), (1, 0)))
+    } yield (full, refused, served, afterCancel)), (true, None, Some("signed in"), (1, 0)))
     // A work that fails gives its place back, and so does one that is cancelled while it runs.
     assertEquals(gated(small)((gate, _) => for {
-      failed <- gate.signedIn(IO.raiseError[String](failure)).attempt
+      failed <- gate.signedIn("failing")(IO.raiseError[String](failure)).attempt
       afterFailure <- gate.signedInOccupancy
       entered <- Deferred[IO, Unit]
-      running <- gate.signedIn(entered.complete(()) *> IO.never[Unit]).start
+      running <- gate.signedIn("cancelled")(entered.complete(()) *> IO.never[Unit]).start
       _ <- entered.get
       _ <- running.cancel
       afterCancel <- gate.signedInOccupancy
-      next <- gate.signedIn(IO.pure("derived"))
+      next <- gate.signedIn("next")(IO.pure("derived"))
     } yield (failed, afterFailure, afterCancel, next)), (Left(failure), 0, 0, Some("derived")))
     assertEquals((CredentialGate.Concurrency, CredentialGate.QueueLength, CredentialGate.SignedInConcurrency, CredentialGate.SignedInQueueLength), (2, 16, 2, 16))
-    // Production's gate: with two derivations of signed-in callers running and sixteen in its queue, the next is refused.
+    // Production's gate: with the derivations of eighteen accounts in it, two running and sixteen in its queue, the next is refused.
     assertEquals(gated(CredentialGate.resource)((gate, release) => for {
-      _ <- held(gate.signedIn, gate.signedInOccupancy, CredentialGate.SignedInConcurrency + CredentialGate.SignedInQueueLength, release)
-      _ <- IO.cede.whileM_(gate.signedInWaiting.map(_ != CredentialGate.SignedInQueueLength))
-      beyond <- gate.signedIn(IO.unit)
+      full <- held(of(gate), gate.signedInOccupancy, CredentialGate.SignedInConcurrency + CredentialGate.SignedInQueueLength, release)
+      waiting <- if (full) IO.cede.whileM_(gate.signedInWaiting.map(_ != CredentialGate.SignedInQueueLength)).as(true) else IO.pure(false)
+      beyond <- gate.signedIn("beyond")(IO.unit)
       other <- gate.run(IO.pure("served"))
-    } yield (beyond, other)), (None, Some("served")))
+    } yield (full, waiting, beyond, other)), (true, true, None, Some("served")))
+  }
+  test("each account has a share of the gate of signed-in callers: one derivation at a time and one waiting, a third refused at once without a " +
+      "place of the bound, whatever the bound has free; another account is not kept out; a work that fails, one that is cancelled and one the " +
+      "bound refuses give the share back, and an account without a request has no entry") {
+    import cats.effect.{Deferred, IO}
+    import cats.syntax.all.*
+    assertEquals(CredentialGate.SignedInWaitingPerAccount, 1)
+    /** Whether `account` came to have two requests in the gate, one of them waiting for its turn, before `work` ended. */
+    def waits(gate: CredentialGate, account: String, work: cats.effect.FiberIO[?]): IO[Boolean] =
+      IO.race(work.joinWithNever, IO.cede.whileM_(gate.signedInShare(account).map(_ != (2, 1)))).map(_.isRight)
+    assertEquals(gated(CredentialGate.resource)((gate, release) => for {
+      entered <- Deferred[IO, Unit]
+      first <- gate.signedIn("a")(entered.complete(()) *> release.get.as("first")).start
+      _ <- entered.get
+      second <- gate.signedIn("a")(IO.pure("second")).start
+      waiting <- waits(gate, "a", second)
+      // The second is counted by the bound and waits for none of its places: one of the two is free.
+      counted <- (gate.signedInOccupancy, gate.signedInWaiting, gate.signedInAccounts).tupled
+      third <- gate.signedIn("a")(IO.pure("third")).start
+      refused <- IO.race(third.joinWithNever, IO.cede.whileM_(gate.signedInOccupancy.map(_ < 3)))
+      // Another account's derivation is made in the place that is free; it does not come to wait for one.
+      another <- gate.signedIn("b")(IO.pure("derived")).start
+      other <- IO.race(another.joinWithNever, IO.cede.whileM_(gate.signedInWaiting.map(_ < 1))).map(_.left.toOption.flatten)
+      _ <- release.complete(())
+      served <- Vector(first, second).traverse(_.joinWithNever)
+      end <- (gate.signedInOccupancy, gate.signedInAccounts).tupled
+    } yield (waiting, counted, refused, other, served, end)),
+      (true, (2, 0, 1), Left(None), Some("derived"), Vector(Some("first"), Some("second")), (0, 0)))
+    // A work that fails leaves no entry.
+    assertEquals(gated(CredentialGate.resource)((gate, _) => for {
+      failed <- gate.signedIn("a")(IO.raiseError[String](failure)).attempt
+      after <- (gate.signedInShare("a"), gate.signedInAccounts, gate.signedInOccupancy).tupled
+    } yield (failed, after)), (Left(failure), ((0, 0), 0, 0)))
+    // A request cancelled while it waits for its account's turn leaves the share to the one that has it; cancelled in turn, that one leaves no entry.
+    assertEquals(gated(CredentialGate.resource)((gate, _) => for {
+      entered <- Deferred[IO, Unit]
+      running <- gate.signedIn("a")(entered.complete(()) *> IO.never[Unit]).start
+      _ <- entered.get
+      second <- gate.signedIn("a")(IO.unit).start
+      waiting <- waits(gate, "a", second)
+      _ <- second.cancel
+      afterWaiting <- (gate.signedInShare("a"), gate.signedInOccupancy).tupled
+      _ <- running.cancel
+      afterRunning <- (gate.signedInShare("a"), gate.signedInAccounts, gate.signedInOccupancy).tupled
+    } yield (waiting, afterWaiting, afterRunning)), (true, ((1, 0), 1), ((0, 0), 0, 0)))
+    // A request the bound refuses, its account's share having admitted it, leaves no entry of that account.
+    assertEquals(gated(CredentialGate.resource(1, 0, 1, 0))((gate, release) => for {
+      entered <- Deferred[IO, Unit]
+      _ <- gate.signedIn("a")(entered.complete(()) *> release.get).start
+      _ <- entered.get
+      refused <- gate.signedIn("b")(IO.unit)
+      after <- (gate.signedInShare("b"), gate.signedInAccounts, gate.signedInOccupancy).tupled
+    } yield (refused, after)), (None, ((0, 0), 1, 1)))
   }
 
   test("client address: the right-most forwarded element only behind a trusted peer, otherwise the socket peer") {
