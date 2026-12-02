@@ -74,7 +74,8 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
   /** The staged tables of this storage's index again (a storage opened with another profile than the one that
     * migrated has a table of its own for its vectors), then every current item, page by page
     * ([[ClickHouseItemRepository.initializeProjection]]): the items the index holds as they are projected are read
-    * and left, the others projected, at most [[ClickHouseItemRepository.ProjectionItems]] in a unit. */
+    * and left, the others projected, at most [[ClickHouseItemRepository.ProjectionItems]] in a unit. A store in the
+    * middle of an import is refused by the first page's unit, before it reads an item, as `migrate` refuses it. */
   def initializeProjection: IO[Unit] = engine.createTables(retrieval.tables) *> items.initializeProjection()
 
   /** One read of the store's own rows gives the head the export is of; every piece is then a unit that only reads
