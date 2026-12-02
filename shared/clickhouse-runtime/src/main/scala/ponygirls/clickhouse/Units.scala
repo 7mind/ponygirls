@@ -36,8 +36,8 @@ final case class Found(rows: Vector[Option[Row]], ranges: Vector[Vector[Row]])
   * what was asked. So it has this type of its own, which an adapter matches to read the same keys and ranges by
   * [[ReadView.get]] and [[ReadView.range]], or in smaller calls; nothing is wrong with the unit, whose snapshot the
   * call did not leave. What a caller got wrong (too many keys or ranges, a key that travels in more than the server
-  * takes, malformed text) is refused with an `IllegalArgumentException` that is not of this type. This type is itself an
-  * `IllegalArgumentException`, as the refusal was before it had a type: match it first.
+  * takes, malformed text) is refused with an `IllegalArgumentException` that is not of this type. This type is
+  * itself an `IllegalArgumentException`, as the refusal was before it had a type: match it first.
   *
   * @param measured what the rows found measure, by the engine's measure of a block (512 bytes a row and its text)
   * @param most the most that the rows of one call may measure
@@ -208,7 +208,8 @@ trait ReadView {
   def getAll(keys: Seq[(String, String)], ranges: Seq[KeyRange]): Found
   /** The rows of one stage of a staged table from ordinal `from` on, in ordinal order, at most `limit`. A staged row is
     * part of the unit's state only through a row of that state that names its stage (invariant I5): the caller passes
-    * stage ids it read from such rows and no others. */
+    * stage ids it read from such rows and no others. The namespace, the source and the stage travel as the kind and
+    * the key of [[get]] do, within the same limit. */
   def staged(table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[StagedRow]
   /** Runs the adapter's own `SELECT` at the unit's snapshot and reads each row of its answer by `decode`.
     *

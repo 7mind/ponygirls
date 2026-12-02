@@ -28,8 +28,9 @@ final class RequestLimitsSuite extends ServerSuite {
   private def counting(last: Int): SnapshotQuery = SnapshotQuery((0 until 8).map(index => s"(SELECT count() FROM t$index)").mkString("SELECT ", " + ", " AS rows"),
     (0 until 8).toList.map(index => SnapshotTable.under(s"t$index", "item", (0 until (if (index == 7) last else SnapshotTable.MaxPrefixes)).toList.map(prefix => f"p$prefix%03d/"))), Nil)
 
-  store.test("a request of 1 000 fields is sent and answered, alone and with a unit's own rows beside it; one field more is refused before anything is sent, as the caller's error that names the limit, and the unit goes on") { db =>
+  store.test("a request of 1 000 fields is sent and answered, alone and with a unit's own rows beside it; one field more is refused before anything is sent, as the caller's error that names the limit, and the unit goes on; the server refuses that field too") { db =>
     val wire = new RecordingWire(db.wire())
+    val asked = new java.util.concurrent.CopyOnWriteArrayList[WireRequest]
     /** The statement whose request has 1 000 fields, found from the request of the same statement with two prefixes in
       * its last table: what the server answers, the fields that went out, the refusal of one prefix more, what went
       * out for it, and the same read again. */
@@ -37,6 +38,7 @@ final class RequestLimitsSuite extends ServerSuite {
       unit.select(counting(2))(_.whole("rows"))
       val last = 2 + 1000 - wire.requests.last.query.size
       val answered = unit.select(counting(last))(_.whole("rows"))
+      asked.add(wire.requests.last)
       val (fields, sent) = (wire.requests.last.query.size, wire.requests.size)
       val refused = intercept[IllegalArgumentException](unit.select(counting(last + 1))(_.whole("rows"))).getMessage
       (answered, fields, refused, wire.requests.size - sent, unit.select(counting(last))(_.whole("rows")))
@@ -59,6 +61,9 @@ final class RequestLimitsSuite extends ServerSuite {
         assertEquals(read, (Vector(23L), 1000, refusal, 0, Vector(23L)))
         assertEquals(own, ((Vector(31L), 1000, refusal, 0, Vector(31L)), 17))
         assertEquals(after, Some("written after the refusal"))
+        // The limit is the server's: each of the two requests that it answered, with one parameter more, it refuses.
+        import scala.jdk.CollectionConverters.*
+        assertEquals(asked.asScala.toList.map(request => server(db, request.copy(query = request.query :+ ("param_more" -> "1")))), List((500, Some("1000")), (500, Some("1000"))))
       }
     })
   }

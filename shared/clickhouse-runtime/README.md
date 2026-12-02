@@ -292,9 +292,10 @@ Each number was found on 26.10.4.207 at the server's defaults, by a request at i
 beyond it that the server refused (`.local/storage-ports/evidence/engine-request-limits/probes/`, raw requests of the
 engine's shape), and `RequestLimitsSuite` holds each through the engine: the statement at the limit is sent and
 answered by the owned server, one byte or one field more is refused before anything goes out, and the same request
-with that byte, sent past the engine, is refused by the server (the rows beside a statement at a low value that the
-statement carries: a gibibyte was sent once, by the probe). The fields are counted alike whether the statement
-travels alone, beside rows or beside external data, whose parts are counted apart.
+with that byte or field, sent past the engine, is refused by the server (for the rows beside a statement, at a low
+value of the setting that the statement carries: rows of a gibibyte were sent once, by the probe). The fields are
+counted alike whether the statement travels alone, beside rows or beside external data, whose parts are counted
+apart.
 
 **Sizes are of what travels.** In a request's line a letter, a digit and `.`, `-`, `*`, `_` are a byte each and so is
 a space; every other byte of a text's UTF-8 form is three (`%XX`). A `String` parameter is escaped first, so a
