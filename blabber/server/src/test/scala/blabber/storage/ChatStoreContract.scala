@@ -259,6 +259,7 @@ abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
         "a room retained for no day" -> (_.lockOrCreateRoom("no-retention", 0, "alice", Start)),
         "an agent session without its description" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "", None, Some("pi:x1"), Accept.Room))),
         "an agent session without a session key" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "", Some(described), None, Accept.Room))),
+        "an agent session with neither" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "", None, None, Accept.Room))),
         "an agent session whose key is not its description's" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "", Some(described), Some("pi:other"), Accept.Room))),
         "an agent session with a display name" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "Carol", Some(described), Some("pi:x1"), Accept.Room))),
         "an agent session with the person's nick" -> (_.insertParticipant(carol(ParticipantKind.Agent, Syntax.PersonNick, "", Some(described), Some("pi:x1"), Accept.Room))),

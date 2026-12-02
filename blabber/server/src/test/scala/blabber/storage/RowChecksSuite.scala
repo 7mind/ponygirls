@@ -35,6 +35,7 @@ final class RowChecksSuite extends munit.FunSuite {
     val departures = Vector(
       "an agent session without its description" -> session.copy(agent = None),
       "an agent session without a session key" -> session.copy(sessionKey = None),
+      "an agent session with neither" -> session.copy(agent = None, sessionKey = None),
       "an agent session whose key is not its description's" -> session.copy(sessionKey = Some("pi:other")),
       "an agent session with a display name" -> session.copy(displayName = "Alice"),
       "an agent session with the person's nick" -> session.copy(nick = Syntax.PersonNick),
