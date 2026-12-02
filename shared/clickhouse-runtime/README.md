@@ -55,8 +55,8 @@ In the design's terms; the Scaladoc of each type says the same at the place of u
   the table syncs every part that an `INSERT` writes. At a power loss ("Power loss", an acceptance run on demand): no
   acknowledged unit was lost at any cut. Open there: a part written by a merge or a mutation is not synced, so after
   a minute or two of units a start can refuse a table until an operator acts, and a merged part's rows are on the
-  disk only when the kernel has written them back; and the deduplication window does not survive a power loss
-  (what fences a block across a start is `registered`) [10].
+  disk only when the kernel has written them back; and the deduplication window loses its last records, those the
+  kernel had not written back (what fences a block across a start is `registered`) [10].
 - **Fenced by the server** (I7): a block lands only if its writer registered with the running incarnation of the server,
   its opening read is not older than the bound (60 s), and no lease it relied on has ended.
 - **Staged rows** [5.7] are visible only through a committed unit that recorded their stage; a stage is recorded by at
@@ -747,7 +747,9 @@ on; the audits after those cuts passed. A disk with sectors of 4 096 bytes canno
 **Controls.** With the server killed in place of a cut the same workload passes (40 cycles). With the tables' sync
 settings forced off by the harness (`ALTER TABLE … MODIFY SETTING`, no option of the engine) cuts lose acknowledged
 units: both off, 150 units in 10 of 10 cuts; `fsync_part_directory` off and one submitter, the unit acknowledged last
-in 10 of 10; `fsync_after_insert` off, 150 in 10 of 10.
+in 10 of 10; `fsync_after_insert` off, 150 in 10 of 10. The audit has a control of its own (`audit-control`): after
+two cycles a mutation of the harness gives a row of a unit another text, a staged row likewise, and removes a row;
+the audit says each (the texts by the units read through an engine, the missing row as a unit in part).
 
 **Points of a cut**, with the tables as the engine makes them (run of 2026-12-02, 581 cuts: 356 with four submitters
 on two engines, 225 with one). One `INSERT` of a commit made 84 to 96 writes of the disk until its answer, a staged
@@ -776,15 +778,18 @@ so a cut armed at a write inside one is a cut at whatever else syncs then.
 **What it found** (`.local/storage-ports/evidence/engine-power-loss/verification.txt`; 26.10.4.207).
 
 - No acknowledged unit was lost and no unit was in part at any of the 581 cuts. The server started every time.
-- **The deduplication window does not survive a power loss.** Straight after each start, a row that no unit reads
-  was sent, by a writer registered then, under the token of the slot acknowledged last before the cut and of the two
-  below it: after a power cut none of 1 623 tokens was still in the window (the log's record is written and not
-  synced, as the design's 2.2 reads in the source; the server also logs `Error while loading MergeTree deduplication
-  log … Cannot parse input` for a log that ends in zero bytes, and goes on). After SIGKILL all 120 were. Tokens
-  recorded after a power loss were all there after a later SIGKILL (30 of 30). What keeps a block from landing
-  twice across a start is therefore the constraint `registered` alone, as the design's 5.2 says: each of the 326
-  blocks sent again as they were sent was refused by it (code 469), before deduplication is asked. A staged
-  `INSERT` that an intermediary delivers again after a power loss would land twice; the engine sends none again.
+- **The deduplication window loses its last records at a power loss**, those the kernel had not written back, as
+  the design's 5.3 says ("tokens recorded shortly before may be lost": the log's record is written and not synced,
+  2.2). Straight after each start, a row that no unit reads was sent, by a writer registered then, under the token
+  of the slot acknowledged last before the cut and of the two below it. In the two scenarios of the engine's own
+  tables, where a cut comes a few seconds after the start before it, none of 1 623 tokens was still in the window;
+  where a cut came after a wait of 31 s (the arrangement below, its cycle 8), one of three was. The server also logs
+  `Error while loading MergeTree deduplication log … Cannot parse input` for a log that ends in zero bytes, and goes
+  on. After SIGKILL all 120 tokens were in the window, and tokens recorded after a power loss were all there after a
+  later SIGKILL (30 of 30). What keeps a block from landing twice across a start is therefore the constraint
+  `registered` alone, as the design's 5.2 says: each of the 551 blocks sent again as they were sent was refused by it
+  (code 469), before deduplication is asked. A staged `INSERT` that an intermediary delivers again after a power
+  loss could land twice; the engine sends none again.
 - A part written by a merge or a mutation is not synced: `min_rows_to_fsync_after_merge` and
   `min_compressed_bytes_to_fsync_after_merge` are 0 on this version, and the engine's tables set neither. Its
   directory is (`fsync_part_directory`), so after a cut it is a directory of empty files; the server logs `Part … is
@@ -805,15 +810,20 @@ so a cut armed at a write inside one is a cut at whatever else syncs then.
   in three runs (medians of six) and 28 and 33, 26 and 27, 29 and 28 ms on the staged table. The change of
   `Tables.scala` is prepared in the evidence and not applied: it is a decision about the tables, and tables that
   exist need an `ALTER TABLE … MODIFY SETTING`. Until then the scenario `long` fails, which is finding 1 and no
-  defect of the run. The scenario `merged-parts-removed` is a negative control: its harness sets the two settings to
+  defect of the run, and the command exits 1 and names it (`power-loss: FAILED: long`). The scenario `merged-parts-removed` is a negative control: its harness sets the two settings to
   0 whatever the engine's tables say, so it stays one when they are corrected.
 
-**Time and host.** Two hours for the eleven scenarios on this host under load (a cycle of a cut 5 to 8 s; the two
-scenarios of the engine's own tables 38 and 30 minutes; sbt a minute for each). The host needs `/dev/fuse` and a
+**Time and host.** Two hours for the twelve scenarios on this host under load (a cycle of a cut 5 to 8 s; the two
+scenarios of the engine's own tables 38 and 30 minutes; sbt a minute for each). The command exits 1 when a scenario
+fails and names it in its last line. It does not start a scenario while the host's 1-minute load is 64 or more
+(`POWER_LOSS_MAX_LOAD`), and counts one as failed, unrun, after half an hour of that: at a load of 124 a mount of
+the disk took 151 s in place of 0.15 s and no unit was acknowledged within the test's 60 s, which is the host's
+failure and reads as the engine's. The host needs `/dev/fuse` and a
 setuid `fusermount3`; the disk is a sparse image of 16 GiB in `/dev/shm` when that exists (memory: about half a
 gigabyte of it is used), the kernel inside has 4 GiB. The file system process and the server end with the fixture
 however it ends; a fixture that is killed (SIGKILL, a shell that ends) leaves a dead mount and the image behind
-until the next run of the fixture removes them. The scenario of the engine's own tables takes a new database every
+until the next run of the fixture removes them, or by hand: `fusermount3 -u /dev/shm/ponygirls-power-loss-<x>/disk`
+and `rm -r /dev/shm/ponygirls-power-loss-<x>` for each such directory whose `owner.pid` names no living process. The scenario of the engine's own tables takes a new database every
 40 cycles: each cut takes back the merges of the kernel's last half minute, so cuts a few seconds apart leave a
 table with ever more parts (a cycle took 33 s after 100 cuts in one database). Deadlines: a start of the server
 120 s (the owned fixture's; measured 0.4 to 0.7 s), an armed cut 10 s (a commit takes 30 ms), the submitters'

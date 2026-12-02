@@ -26,7 +26,8 @@ import scala.util.Random
   * `acked`, `long` (`long:N-N`: after N units), `staged`, `merge-control`, `merge-staged`, `merged`, `removed`, `mutation`, `mutated`,
   * `start` (a second cut inside the server's start: at one of its `start-writes` writes or within `start-millis`),
   * `rekill` (a cut, units, then SIGKILL: what a later start has of the tokens recorded since), `race`;
-  * `measure=N` counts the writes of N commits, of staged `INSERT`s and of starts instead;
+  * `measure=N` counts the writes of N commits, of staged `INSERT`s and of starts instead; `tamper=1` changes the log
+  * after the cycles and requires the audit to say so (the audit's own negative control);
   * `submitters=N` (4 when not given: two on each engine);
   * `power=kill` ends the server with SIGKILL where the power would go (nothing is lost); `fsync` is `engine` (the
   * tables as the engine makes them), `none`, `files` (`fsync_after_insert` alone) or `directories`; `merges=synced`
@@ -593,6 +594,30 @@ object PowerLossAcceptance {
       true
     }
 
+    /** The audit's own negative control (`tamper=1`), after the cycles: by mutations of this harness a row of one unit
+      * gets another text, a staged row of one unit likewise, and a row of one unit is removed. The audits that follow
+      * must say each: the two texts by the units read through an engine, the missing row as a unit in part. */
+    private def tampered(): Boolean = {
+      val said = mutable.LinkedHashMap.empty[String, Boolean]
+      def audited(what: String, wanted: String): Unit = {
+        val (_, problems) = audit(what)
+        problems.take(3).foreach(line => say(s"  the audit says: $line"))
+        said.update(what, problems.exists(_.contains(wanted)))
+      }
+      val key = submitters.flatMap(_.live).head
+      fresh.add(key.takeWhile(_ != '/'))
+      ran(s"ALTER TABLE ${table("control")} UPDATE body = 'another text' WHERE kind = 'row' AND key = '$key' SETTINGS mutations_sync = 1")
+      audited("after a row of a unit got another text", "with another text")
+      val staged = wrote.asScala.toList.sortBy(_._1).collectFirst { case (id, written) if written.staged.nonEmpty && told.get(id) == Outcome.Committed => id }.get
+      fresh.add(staged)
+      ran(s"ALTER TABLE ${table(Chunks.name)} UPDATE body = 'another text' WHERE source = '$staged' AND ordinal = 0 SETTINGS mutations_sync = 1")
+      audited("after a staged row of a unit got another text", "are not the ones staged")
+      ran(s"ALTER TABLE ${table("control")} DELETE WHERE kind = 'row' AND key = '$key' SETTINGS mutations_sync = 1")
+      audited("after a row of a unit was removed", "a unit in part")
+      said.foreach((what, fired) => say(s"the audit $what: ${if (fired) "says so" else "DOES NOT SAY SO"}"))
+      said.values.forall(identity)
+    }
+
     /** What the sweeps are sized by: the writes of the disk that a commit's `INSERT`, a staged one and a start make. */
     private def measure(units: Int): Boolean = {
       val taps = Vector.fill(2)(new Tap(db.wire()))
@@ -644,7 +669,7 @@ object PowerLossAcceptance {
           renew()
         }
       }
-      if (findings.isEmpty && !expectLoss) try {
+      if (findings.isEmpty && !expectLoss && !options.contains("tamper")) try {
         val opened = engines(Vector.fill(2)(new Tap(db.wire())), Engines.Units)
         try { fault.set(null); val before = committed.get; (0 until 6).foreach(index => unit(submitters(index % count), opened(index % 2)._1)); awaitCommits(before + 2 - committed.get) }
         finally opened.foreach(_._2.unsafeRunSync())
@@ -659,7 +684,11 @@ object PowerLossAcceptance {
       say(s"armed cuts that came, by point (cuts, of which while the call they were armed for had not returned): ${if (inFlight.isEmpty) "none" else inFlight.map { case (point, (cuts, inside)) => s"$point $cuts, $inside" }.mkString("; ")}")
       say(s"parts detached in the test's database, by table and reason: ${if (detached.isEmpty) "none" else detached.map((key, parts) => s"$key: $parts").mkString("; ")}; most at one start: $mostDetached")
       serverLines.toList.sortBy(-_._2._1).take(12).foreach { case (_, (times, example)) => say(s"server log, $times times, e.g.: $example") }
-      if (expectLoss) {
+      if (options.contains("tamper")) {
+        val said = findings.isEmpty && tampered()
+        say(if (said) "audit control: the audit said each of the three changes that were made to the log" else "audit control FAILED: the audit did not say a change that was made to the log")
+        said
+      } else if (expectLoss) {
         say(if (lostUnits > 0) s"negative control: the cuts lost $lostUnits acknowledged units in $lostCycles of $cycles cycles" else "negative control FAILED: no acknowledged unit was lost: the mechanism does not test what these settings are for")
         lostUnits > 0
       } else {
