@@ -1,0 +1,12 @@
+name: independent-mutation-review
+description: >-
+  Check with a fixed list of single mutations that the tests of one change
+  would notice if a requirement its specification states stopped holding. Use
+  only when all hold: the change is production-facing, no human will read it
+  line by line, its tests run in seconds, and a specification says what the
+  code must do and refuse. Covers fixing the list before the run, the scripted
+  run, the positive control, the causes of a survivor, and what a survivor
+  counts as under the review bar. Not for test tooling, a change a human
+  reviews afterwards, slow or device-bound suites, ordering or timing
+  properties, or as the default review of every unit of a campaign. Grants no
+  merge, push, deploy or owner-decision authority.
