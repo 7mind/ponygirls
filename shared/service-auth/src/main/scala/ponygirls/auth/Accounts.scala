@@ -100,10 +100,10 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock, 
     * configuration manages it. */
   private def listed(row: StoredToken): AccountToken =
     AccountToken(row.id, row.name, if (row.managed) ConfiguredTokens.Source else Accounts.IssuedSource, Some(row.createdAt.toString), row.revoked, row.scopes)
-  /** Of the owner's revoked issued tokens the newest 100 stay, by creation time and then id;
+  /** Of the owner's revoked issued tokens the newest `AccountRules.revokedKept` stay, by creation time and then id;
     * a token that configuration manages is never removed here. */
   private def pruneRevoked(owner: String): Unit =
-    repository.tokens(owner).filter(row => row.revoked && !row.managed).sortBy(row => (row.createdAt, row.id)).dropRight(Accounts.maximumRetainedRevoked)
+    repository.tokens(owner).filter(row => row.revoked && !row.managed).sortBy(row => (row.createdAt, row.id)).dropRight(rules.revokedKept)
       .foreach(old => repository.deleteToken(old.id))
   private def sessionAuthority(users: Vector[AccountUser], session: AccountCredential): AccountUser = {
     check(session.browser, "forbidden")
@@ -274,6 +274,7 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock, 
 private[auth] object Accounts {
   /** Tokens of one owner that are not revoked, issued and managed by configuration together. */
   val maximumActiveTokens = 100
+  /** The standard of `AccountRules.revokedKept`. */
   val maximumRetainedRevoked = 100
   /** How the account protocol names the source of a token a request issued. */
   val IssuedSource = "issued"
