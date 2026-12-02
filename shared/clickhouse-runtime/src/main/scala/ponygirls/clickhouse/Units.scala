@@ -344,8 +344,8 @@ object UnitLimits {
   val MaxRows = 1048448
   val MaxBytes = 268402943L
   /** What the server's limit for a JSON object is above the engine's bound for a row's line: the digits of a slot,
-    * which the bound leaves out (twenty at the most), and what the server was seen to measure beyond a row's own
-    * bytes (two, for a row of two megabytes in a block; 26.10.4.207). */
+    * which the bound leaves out (twenty at the most), with spare. The server measured a block's row at exactly its
+    * bytes (26.10.4.207). */
   val RowJsonRoom = 64
   /** The server's default limit for a JSON object, 536 870 912 bytes, less [[RowJsonRoom]]: the engine sends the
     * server its own default. */
