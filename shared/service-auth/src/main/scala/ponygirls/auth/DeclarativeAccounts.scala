@@ -321,7 +321,9 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
   * The master switch of imperative accounts is so judged in the unit that writes (owner decision Q280): a session
   * whose account the switch suspended between the route's check and the unit is refused there, and the unit writes
   * nothing (`issue`, `revoke`, the units of a sign-in and of the imperative dispatcher; an indexing request whose
-  * configuration is no longer the one it was admitted under is `conflict`). Two operations read the configuration
+  * configuration is no longer the one it was admitted under is `conflict`). `issue` and `revoke`, whose route renews
+  * the session after them, judge the switch a second time when their write returned (owner decision Q299), so that
+  * a switch published off while the unit ran refuses it too. Two operations read the configuration
   * before their unit: `account`, which writes nothing, and `logout`, whose reply is its unit's own (the route does
   * not renew a session it ended), so that the reply and the rows agree either way.
   *
@@ -614,27 +616,46 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
       AccountView(user(directory(store, s), session.userId), s.configured.listed(session.userId) ++ store.tokens(session.userId))
     }
   }
+  /** The master switch judged a second time (owner decision Q299), by a unit that wrote for the session of `owner`
+    * after it had read the configuration: when the write has returned and before the unit ends. `users` is the
+    * directory the unit read. The master switch has no row: an imperative account it suspends keeps every row as it
+    * was, so nothing in the store tells a unit that the switch went off after its first read, while it waited for the
+    * owner's exclusion or made its statements. The judgement is of the configuration published now, read from memory
+    * (no statement of the store), and its refusal is the first judgement's, `InvalidCredentials`: raised through the
+    * unit's work, so nothing of the unit stays. It is made where the unit holds what its store gives it for the owner
+    * until its end: the owner's lock on PostgreSQL, the storage's monitor in memory (one unit at a time); on a store
+    * without locks (ClickHouse) the unit has written into its own view only, and ends without a block. A declared
+    * owner's standing has rows, the fingerprints, which the write judged under that exclusion. What stays: a switch
+    * published off after this judgement, so also after the commit and before the route renews the session. */
+  private def judgedAgain(users: Vector[AccountUser], owner: String): Unit =
+    if (users.exists(user => user.id == owner && user.origin == AccountOrigin.Imperative) && current().imperative.isEmpty)
+      refuse(AccountRefusal.InvalidCredentials)
   /** The configuration is read in the transaction, as the session's standing is (owner decision Q280): a reload
     * published while the request waited for it decides the issue. A session whose imperative account the master switch
     * suspended by then is `InvalidCredentials` there, and the unit ends without a row: read before the unit, the
     * earlier configuration let the token be committed for a request that the route, which renews the session under
-    * the current one, then refused. */
+    * the current one, then refused. The switch is judged again when the row was written (`judgedAgain`). */
   def issue(captured: Captured, name: String, requested: Vector[String], actor: Vector[String]): IO[AccountIssued] = storage.transaction { store =>
     val s = current()
     // Before the scopes: after the request body this is the only lookup of the session, and one that ended is refused as such.
     val session = browser(store, s, captured)
     if (requested != AccountScopes.Api) refuse(AccountRefusal.InvalidTokenScopes)
     AccountJson.requireActor(actor, session.userId)
-    store.issue(directory(store, s), session, name)
+    val users = directory(store, s)
+    val issued = store.issue(users, session, name)
+    judgedAgain(users, session.userId)
+    issued
   }
   /** The configuration is read in the transaction, as for `issue` and for the same reason: a revocation that is refused
-    * revokes nothing and tells the lifecycle nothing. */
+    * revokes nothing and tells the lifecycle nothing. The switch is judged again when the revocation was written. */
   def revoke(captured: Captured, id: String, actor: Vector[String]): IO[Unit] = committed { (store, record) =>
     val s = current()
     val session = browser(store, s, captured)
     AccountJson.requireActor(actor, session.userId)
     if (s.configured.listed(session.userId).exists(_.id == id)) refuse(AccountRefusal.ConfiguredTokenImmutable)
-    store.revoke(directory(store, s), session, id)
+    val users = directory(store, s)
+    store.revoke(users, session, id)
+    judgedAgain(users, session.userId)
     record.ended(id)
   }
 }
