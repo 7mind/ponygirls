@@ -52,8 +52,9 @@ object MemoryMonitor {
   *  - Password-hash cost is the same, not lower: a declared sign-in is verified with PBKDF2 at its full cost, whatever
   *    the store, and imperative accounts by the hasher their caller gives `PasswordDerivations`. As on every store,
   *    nothing is derived while a unit of work is open: the units take `Derived`.
-  *  - Installation. `SharedAccountStorage.checked` has no counterpart: a service's own rule on its declared ids runs in
-  *    one transaction of this storage with `AccountStore.installDeclared` (`DeclaredInstallation.Own`).
+  *  - Installation. [[checked]] is the counterpart of `SharedAccountStorage.checked`, without a handle of the unit: a
+  *    service's own rule runs in the installing unit and keeps what it writes in rows of the service's own, which the
+  *    lock of the service's composition keeps or undoes with the unit ([[MemoryMonitor]]).
   *  - Order, text and time, as the rows' own Scaladoc lists them: ids compared by code unit, strings and instants kept
   *    as given. */
 final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => IdentityHistory, monitor: MemoryMonitor) extends AccountStorage {
@@ -86,6 +87,15 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     IO.blocking(unit(rows.transaction(imperativeUsers.transaction(preferences.transaction(work(store))))))
   /** Alone, as a transaction is: every call answers from the rows as the last transaction that ended left them. */
   def read[A](work: AccountReads => A): IO[A] = IO.blocking(unit(work(reads)))
+  /** The installation of a declared directory with the service's own rule on what is being installed, as
+    * `SharedAccountStorage.checked` is on a connection. In one unit of work: the shared check against imperative
+    * accounts, then `check` with the configuration being installed, then the reconciliation. An error `check` raises
+    * refuses the installation, and no row of this storage keeps anything of it. What `check` itself writes is the
+    * service's: a service that keeps rows of its own with the installation gives this storage the lock of its
+    * composition ([[MemoryMonitor]]), in whose `unit` the whole installation runs and through which its failure
+    * passes, and keeps or undoes them there. */
+  def checked[S <: AccountSnapshot[S]](check: S => Unit): DeclaredInstallation[S] = DeclaredInstallation.Own(s =>
+    IO.blocking(unit(rows.transaction(imperativeUsers.transaction(preferences.transaction(store.installChecked(s.declared, s.users)(check(s))))))))
   /** The reads of the rows for a caller that holds the monitor: a unit of work of another store of the composition (a
     * service's unit that judges its caller) reads the account rows through it, as the units that ended left them,
     * without opening a unit of this storage and without waiting for one. Each call is refused for a caller that does
