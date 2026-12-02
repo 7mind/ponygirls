@@ -533,3 +533,276 @@ PostgreSQL's statements are unchanged by each; a trace shows it, as for S2-PB `[
    few ranges, because a room's sources are neighbours in the index's key order (`SearchSource`
    `[R BS/storage/ChatStore.scala:186-193]`). Until it exists a part is 8 messages (about 0.25 s of the queue).
    And the scope hint of section 5.
+
+## 3. The waiting pull and the live hints
+
+### 3.1 What wakes them today, and what that assumes
+
+- *A waiting pull* arms a signal of its room, reads, and when the read is empty waits for the signal or for its
+  deadline, then reads again; at the deadline it reads once more
+  `[R BS/application/ChatService.scala:338-353]`. The signal is `RoomSignals`, a map in the process: "a client that
+  misses one (another replica, a restart) catches up from the store by its cursor"
+  `[R BS/application/RoomSignals.scala:6-8]`. It is published after the commit of a unit that stored a message or
+  ended a participant, by the process that made the commit (`committed`, `:78`).
+- *The live hints.* After every commit that changed a room the same process tells its `CommitListener` the room and
+  a head `[R BS/application/CommitListener.scala:5-14]`; `LiveCommits` keeps the rooms told, the hub's dispatcher
+  reads their members and offers the batch to the sockets of this process, each of which authorises a hint by a
+  read of its own when it writes it `[R BS/http/LiveHub.scala:24-48, 52-57, 119-129]`.
+- *The assumption* is one serving process, and the product says so: "process-local, one replica"
+  `[R blabber/README.md:660-664]`, "The live sockets of this process (design 7.2; one replica)"
+  `[R BS/http/LiveHub.scala:52]`. A commit that another process made is signalled to nobody here: a pull that waits
+  learns of it at its deadline (`limits.pullMaxWaitMs`, 25 s in the example, 50 s at the most
+  `[R blabber/README.md:262-263]`), as it already does for a post whose commit answer was lost (`:708`), and a
+  dashboard learns of it with its next hint or request. The post limiter's counts are per process too (`:665-671`).
+  This is so on PostgreSQL now.
+
+### 3.2 What holds on the engine
+
+Nothing of 3.1 changes: the signals and the listener are above the port, and the adapter adds no wake of its own.
+A pull answers when its step's block is committed (2.3), so a wake costs the woken pull its reading unit and its
+share of a step: 39 ms and 50 to 140 ms here `[O 01 B, C]`, where PostgreSQL's whole pull is one transaction of
+four statements `[P 9.8]`.
+
+What the engine adds is the price of a second writer: nothing waits between processes, and of two units that read
+the same head one is refused `[E 46-49]`; two writers that both committed as fast as they could lost half their
+units to each other `[D 5.4]`. A serving process of Blabber writes almost without a pause once a few sessions wait
+(4.2), so a second serving process would refuse about every second unit of the first: posts answered `503` with
+`Retry-After: 1`, steps made again. `[I]`
+
+**What a deployment may run.**
+
+| Beside one `serve` on a database | On the engine |
+|---|---|
+| `check-config` | at any time: it reaches no store |
+| `migrate` | allowed: a few layout statements and one unit. A unit of the server that was open when it committed is refused once: a request is answered `503`, `Retry-After: 1`; a step, a report, a retention part are made again `[P 9.4]` |
+| `migrate-store` | only with the server stopped (7) |
+| a second `serve` (a stand-by that serves, a second replica behind the proxy) | not supported: its commits wake no pull and no socket of the first (3.1), its limits are its own, and each refuses the other's units |
+
+The Home Manager module runs one `…-blabber` unit `[R blabber/README.md:95-100]`, so the module's deployment is
+within this. Nothing in the store refuses a second `serve`; "one engine per process and database, enforced at
+wiring" is on the plan's list for production use of ClickHouse `[Plan 1180-1181]`. **Q-B1 asks the owner whether a
+second serving process must be supported** (Q279 answered it for Chronicle alone `[Plan 1242]`); what that would
+take is in the question.
+
+### 3.3 The admissions
+
+A commit of a room wakes every waiting pull of that room, and each reads once; on PostgreSQL the pool's queue is
+sized for it (`database.limits.maxQueued` "must hold a room's waiters" `[R blabber/README.md:267-271]`). The
+engine's production bounds are 8 reading units at once, 64 waiting, 30 s
+`[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:36-37]`, and Haystack's
+configuration takes them as they are `[R haystack/server/README.md:277-279]`. They do not hold Blabber's shape: a
+room may have 1 024 participants, every attached session and every socket holds a connection (`maxConnections`,
+`[R blabber/README.md:198-199]`), and beyond 64 waiting a read fails `admission-full`, which carries no class and
+is answered as an outage `[E 87]`. So Blabber builds its engine with a readers' admission of its own: as many
+waiting as `maxConnections`, and more than 8 at once. How many at once is S2-B2's to measure: 8 carry about 200
+reads of a pull a second at 39 ms a read `[O 01 B]`, 32 would carry 800 if the server answers 32 small statements
+at once as fast as one, which was not measured (10). The writers' admission can stay: pulls wait in the adapter's
+own queue (2.3), and a step is one unit whatever it holds.
+
+## 4. Write load and size
+
+### 4.1 What a statement costs here
+
+One connection, one statement after another, the host's 1-minute load 50 to 63, `control` of 6.6 million rows
+merged into one part, warm `[O 01]`. The engine design's figures are of its two runs `[D 5.9]`.
+
+| Statement | Here, median | `[D 5.9]` |
+|---|---|---|
+| the opening read | 4.3 to 6.6 ms | 5.2 / 7.3 ms |
+| a point read (the same at 1 and at 20 000 versions of the key: two granules read) | 6.5 to 11.4 ms `[O 01 A]` | 4.7 / 7.1 ms |
+| three rows in one statement | 18.0 ms `[O 01 B]` | not measured there; `[E 221]`: 2 keys 16 ms with the opening read |
+| a range of messages with a limit | 10 to 13 ms; 21 ms for a page of 256 `[O 01 D]` | a set read of 20 keys 4.6 / 7.3 ms |
+| the block (1 to 256 rows without a body) | 14.7 to 21.8 ms `[O 01 C]` | 8.6 to 18.8 ms |
+| the read-back | 4.1 to 5.1 ms | 3.8 to 6.6 ms |
+| a staged `INSERT`, synced | not measured here: 16 to 18 ms `[R shared/retrieval-clickhouse/README.md:101]` | 3.1 to 5.2 ms, before staged tables were synced |
+
+By these, and the table of 2.3 `[I]`: an attach 50 to 70 ms; a post 95 ms (5.5 the opening read, 25 the room and
+its participants, 7 the request row, 7 + 7 + 17 + 7 the index's `put`, 16 the block, 4.5 the read-back) and 115 ms
+for a caller whose credential is in the account rows; a read mark or a report 65 ms; a report's end 45 ms. The
+engine design measured a post of ten statements at 53 to 107 ms and assumed its reads `[D 5.9]`; this count, made
+from `ChatService.write`, has 8 to 13.
+
+### 4.2 The pull rate with batched acknowledgements
+
+Measured, the unit that writes N acknowledgements (2.3, step 3) `[O 01 C]`:
+
+| N | Participants of one room after another (neighbours in the key order) | Each of another room |
+|---|---|---|
+| 1 | 49 ms: 20 a second | |
+| 8 | 52 ms: 153 a second | 73 ms: 109 a second |
+| 32 | 58 ms: 556 a second | 130 ms: 246 a second |
+| 64 | 73 ms: 883 a second | 165 ms: 389 a second |
+| 128 | 99 ms: 1 294 a second | 261 ms: 490 a second |
+| 256 | 136 ms: 1 887 a second | |
+
+The opening read, the block and the read-back are 25 to 31 ms whatever N; the rest is the one statement that reads
+the participants: 22 ms for one, 0.3 ms more for each neighbour and 1.5 ms more for each participant of another
+room, which costs a granule of its own (8 192 rows read for each).
+
+**The formula.** A step lasts `T(N) = a + b·N`. Here `a` = 50 ms and `b` = 0.33 ms for neighbours, `a` = 61 ms and
+`b` = 1.57 ms for participants of different rooms. Let the adapter start a step `δ` after the one before ended
+(`δ` = 0: at once, which is what the test store does and what this design proposes), take at most `B` pulls, and
+have the share `s` of the queue that other units leave it.
+
+- With pulls arriving at the rate `λ`, a step holds `N = λ·(δ + a) / (s − λ·b)` of them.
+- The rate one process carries: `λ_max = s·B / (δ + a + b·B)`, and never more than `s / b`.
+- A pull waits for its acknowledgement between `T(N)` and `δ + 2·T(N)`.
+
+| | `B` = 64 | `B` = 256 | no cap (`s / b`) |
+|---|---|---|---|
+| neighbours, `δ` = 0, `s` = 1 | 900 a second | 1 900 | 3 000 |
+| different rooms, `δ` = 0, `s` = 1 | 400 | 550 | 640 |
+| neighbours, `δ` = 50 ms (the queue is free 41 % of the time at `B` = 64) | 530 | 1 380 | |
+
+One by one, as the engine runs a pull without the port's operation, it is 20 a second here and 26 to 45 in the
+engine design's runs `[D 5.9]`.
+
+**Before the acknowledgement, the read.** Each of those pulls first reads: 39 ms of one of the readers' places
+(3.3), and for a caller whose credential is in the account rows the route's admission and its check after the body
+are two reading units of the account storage more, 24 ms each `[R shared/service-auth-clickhouse/README.md:181]`,
+`[R BS/http/Http.scala:88-93]`. With 8 readers at once the reads bound the service at 80 to 200 pulls a second,
+below every figure of the table. `[I]`
+
+### 4.3 What a deployment asks of the queue
+
+*Acknowledgements.* A long poll reads when it arrives and at its deadline, and once for each commit of its room
+that wakes it `[R BS/application/ChatService.scala:345-353]`. With `S` sessions waiting, `w` the wait
+(`pullMaxWaitMs`), `p` waking commits a second and `W` pulls woken by one: `λ ≤ 2·S/w + 2·p·W` (a pull that gets
+the message answers and its next request reads at once; one that gets nothing reads once).
+
+*The rest.* A post 95 to 115 ms (4.1); a read mark and a report 65 ms at a person's pace, a report at most once for
+each third of the presence window, person and room `[R BS/application/ChatService.scala:437, 535]`; the reload of
+the accounts 4 or 5 statements every `authReloadMs`, about 30 ms: 3 % of the queue at the example's 1 s and 30 %
+at the least value the configuration admits, 100 ms `[R blabber/README.md:238-239]`, `[I]`.
+
+| | `S` | `p`, `W` | `λ` | Posts' share of the queue | Acknowledgements |
+|---|---|---|---|---|---|
+| A stack's own use | 30 | 0.2 a second, 10 | 6 a second | 2 % | one by one: 30 % of the queue |
+| A busy installation | 300 | 2 a second, 20 | 104 a second | 19 % | steps of about 6, back to back |
+| The configuration's bound of connections | 1 000 | 5 a second, 30 | 380 a second | 48 % | within 0.45 × 1 900 for neighbours, above 0.45 × 550 for different rooms: at the limit |
+
+So what bounds a busy deployment is the posts: about ten a second fill the queue alone, and a step waits behind
+each. Group commit (X3) lets posts, marks and steps share a block and its read-back; each post keeps its staged
+`INSERT` of 16 to 18 ms. Chronicle's units went from 30 to 577 a second with it `[CD 0]`; what Blabber's gain is
+was not measured.
+
+### 4.4 What grows with what, and collection
+
+| Row versions | One for each | What is garbage after it |
+|---|---|---|
+| `blabber.seen` | read of a pull that answers (in a step: one for each participant), read mark, report written and report's end | every version but the newest |
+| `blabber.head` | message | the same |
+| `blabber.message`, `blabber.request`, `blabber.due` | message; a tombstone each at its expiry | the version and its tombstone, once expired |
+| `blabber.participant` and its three index rows | attach, detach, join, leave, absence; tombstones at expiry | superseded versions; all, once expired |
+| the index's `retrieval.source` and job rows; its staged chunks and vectors | Chat message; a purge at its expiry; with an endpoint every claim, acceptance and publication | superseded versions; the staged rows of a purged source |
+| headers | writing unit that puts something: a step, a post, a mark | those below the collector's floor `[CD 3.2]` |
+
+**The acknowledged state is the term that matters.** A session that only waits writes 2 × 86 400 / 25 = 6 912
+versions a day at the example's wait; 100 sessions 0.7 million a day, 1 000 sessions 6.9 million. A point read does
+not feel them; every read of several participants does `[O 01 A]`:
+
+| Versions of each of a room's 64 participants | 1 | 1 000 | 7 000 (a day idle) | 20 000 |
+|---|---|---|---|---|
+| The room's range, `blabber.seen` (no body) | 9 ms | 17 ms | 65 ms | 132 ms |
+| The same with the whole participant in one row of 450 bytes | 9 ms | 65 ms | 306 ms | not run |
+| 64 keys in one statement (a step's read), `blabber.seen` | 20 ms | 37 ms | 167 ms | 486 ms |
+| The same, whole rows | 18 ms | 80 ms | 462 ms | not run |
+
+The room's range is what an attach, a post, a roster and the room list read; the 64 keys are a step that
+acknowledges a room's woken pulls. So:
+
+- the split of 2.2 is worth a factor of 4 to 5 and is not enough by itself;
+- with a pass a day (the period Q278 decided for purged bytes `[Plan 1240-1241]`) a post in a room of 64 sessions
+  costs 55 ms more by the evening than after the pass, and a step for that room 150 ms more; with a pass an hour
+  (about 290 versions) both stay within a few milliseconds of the collected state, which is the state parts B and
+  C of the experiment ran in (300 versions a participant). **Blabber asks for an hourly pass: Q-B2.**
+- Without collection at all the service slows by these amounts every day. S2-B can be built and verified without
+  X1 (the suites' stores are small); **production use cannot.**
+
+*What a pass costs.* Not measured here. The Chronicle design: a delete rewrites the parts that hold what it
+removes, 4 to 5 s a GiB `[CD 8, Q-C4]`. Blabber's messages are in the same table as the versions a pass removes,
+so a pass rewrites them too: half a gibibyte for a million messages of 300 bytes, a few seconds an hour. `[I]`
+
+*Retention against collection.* `expire` puts tombstones: from that unit on no read returns the message, its
+request id is free and its source is out of the index. The bytes of the body, in `control` and in the index's
+staged chunks, leave with the next pass, so up to the pass's period and its horizon (10 minutes proposed
+`[CD 3.2]`) after the expiry. PostgreSQL's files keep a deleted row until a vacuum too, but the module makes no
+backup of Blabber for this reason ("a dump would keep messages past their retention"
+`[R blabber/README.md:114-115]`): on this store a cold copy of the server's data directory taken between an expiry
+and the next pass keeps the text. It is part of Q-B2.
+
+### 4.5 The bounds
+
+The record left to S2-B "to measure that no route's unit nears a bound" `[Plan 1279-1281]`. By the table of 2.3
+`[I]`: the largest unit of a request is an archive of a room of 1 024 participants, about 1 030 rows against
+1 048 448; the heaviest is a post of one body of at most 1 MiB against 256 MiB; the longest a post or a step, 0.1
+to 0.3 s against 60 s. A batch of the projection at start is 256 messages (`SearchService.ProjectionBatch`):
+unchanged, five statements; with every message projected again, 256 staged `INSERT`s, 4.4 s by the retrieval
+adapter's figure and 5.6 to 7.7 s by Haystack's 22 to 30 ms an item
+`[R haystack/server/README.md:536-540]`. That is an eighth of the bound, so the constant can stay; S2-B3 measures
+a batch under load. A retention part is as large as the adapter is constructed with (2.8).
+
+## 5. Search
+
+**What `SearchIndex.scala` needs of the adapter** `[R BS/retrieval/SearchIndex.scala:21-43]`, and has:
+
+| Needed | `shared/retrieval-clickhouse` |
+|---|---|
+| one index of the namespace `blabber`, with the profile of the configured embedding space and the projection policy, or without one | `new ClickHouseRetrieval(namespace, profile, candidatesPerLeg, preferences)` `[R shared/retrieval-clickhouse/README.md:12]` |
+| account control by Blabber's key: a source's owner is its sender's account, whose preference every query, claim, acceptance and publication reads | `PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Blabber), …, indexing.defaultEnabled)`, as Haystack passes its own `[R haystack/server/src/main/scala/haystack/storage/clickhouse/ClickHouseStorage.scala:87-90]`; the rows are the account adapter's in the same `control` |
+| the semantic leg exact (`SemanticScan.Exact`) | exact by construction: no approximate index `[R shared/retrieval-clickhouse/README.md:124-127]` |
+| `put` and `purge` in the chat unit, `search` and `visible` in the reading unit | `index.on(view)`, `index.reads(view)` (`:13-14`) |
+| the worker's units | `index.units(engine)` (`:15`) |
+| the tables | `engine.createTables(index.tables)` in `migrate`, and again at start for a storage opened with another profile, as Haystack does `[R …/ClickHouseStorage.scala:78-80]` |
+
+**What changes for a caller (Q254: ranking and the lexical query language are the backend's).** The lexical rule
+is `words-v1`: a word is a run of letters and digits, folded; every word of the query must be in a chunk; no
+stemming, no stop words, no syntax; the score is a count `[R shared/retrieval-clickhouse/README.md:116-126]`.
+PostgreSQL's is English stemming and the `websearch` syntax. It is the rule of Blabber's in-memory index already
+`[R BS/storage/MemorySearchIndex.scala:9-12]`, and `SearchContract` asserts which messages are found and never
+their order (`:12-13`), so it runs on a ClickHouse leg as it is. Blabber's search has no cursor (a page is an
+offset and a limit `[R BS/application/SearchService.scala:10-11]`), so no cursor has to name the rule. Semantic
+and hybrid search answer by the exact scan on both stores.
+
+**The projection at start.** `reproject` visits every retained Chat message at every start
+`[R BS/application/SearchService.scala:144-158]`; on PostgreSQL it rewrites each, about ten statements a message
+`[R blabber/README.md:715-716]`. Through the port as it stands it would be the index's `put` for each message on
+this store: a point read for a message that changed nothing, so 100 000 messages 12 minutes at every start `[I]`.
+Haystack's start cost a statement for each item until S2-H4, which made it "cost what changed": the index is asked
+which of a page's projections it does not hold (`outstanding`: two ranges of keys for sources that are neighbours)
+and only those are written (`putAll`) `[R haystack/server/README.md:477-500]`. For Blabber:
+
+- the port's `indexSources` (2.8) gives the adapter the batch;
+- the adapter calls `outstanding` and then `putAll` for what it names. A room's sources are one run of the index's
+  keys, because `SearchSource` writes the room and then the sequence in digits whose base64url form orders as they
+  do `[R BS/storage/ChatStore.scala:186-193]`: two ranges a batch, where Haystack's items needed up to 45 for 25
+  pages `[R haystack/server/README.md:506-512]`;
+- a batch that changed nothing is five statements and no block: 100 000 messages in about 400 batches, 16 s `[I]`.
+  Haystack's pages grow to 1 000 items where nothing changes; Blabber's batch is the service's constant 256. Making
+  it the store's to give `[P 9.6]` would cut that to 5 s and is not needed first.
+- **A start that must project every message** (the first start after a migration, another `maxChunkBytes`, another
+  embedding space) costs a staged `INSERT`, synced, for each: 20 to 30 ms a message by Haystack's figures
+  `[R haystack/server/README.md:536-540]`, so 100 000 messages 35 to 50 minutes before the server binds `[I]`.
+  The lever is one staged `INSERT` for a batch's sources, which the engine's staging does not offer (a stage is of
+  one source `[E 21]`). Whether it is needed depends on the production store's size: Q-B5.
+
+**What no existing adapter was sized for.** Haystack's index holds a source for each item, thousands. Blabber's
+holds one for each Chat message. Two statements of the retrieval adapter read every source row of the namespace:
+
+- *A query.* The scope is evaluated "over the sources' rows at the unit's head": a table of the namespace's 1 030
+  sources cost 9 ms each time it was declared, 15 ms for the scope and 27 ms with the publications
+  `[R shared/retrieval-clickhouse/README.md:236-241]`. At 100 000 messages that is of the order of a second for
+  each query, at a million ten `[I]`. A query of Blabber names rooms, and a room's sources share a key prefix
+  (above). The engine design's P16 proposed exactly this hint and named Blabber; it is open `[D 6, the row P16]`.
+  **R1** adds it to the retrieval port: a query may give id prefixes that hold every source it may see; the
+  ClickHouse index declares its tables under them (128 prefixes a table `[E 170]`; a search covers at most 512
+  rooms `[R BS/application/SearchService.scala:162-164]`), the other two stores ignore it. Then a query costs what
+  its rooms hold, which for a member of large rooms is still a scan of their source rows: to be measured at
+  100 000 sources before S2-B3 is cut.
+- *The worker's poll.* With an embedding endpoint the worker claims every `pollIntervalMs` (500 ms in the
+  example); a claim is a writing unit whose statement reads every job and every source of the namespace, 26 ms at
+  1 030 sources `[R shared/retrieval-clickhouse/README.md:204-206]`: seconds of the writer queue at 100 000
+  sources, every half second `[I]`. Semantic search on this store at Blabber's size needs the claim to read a
+  queue of due jobs and not the namespace (`[CD 2.1, M8]` did this for Chronicle's own jobs). Without an endpoint
+  there is no worker and no poll (`embedding: null` is the example's and the module's default
+  `[R BS/Main.scala:112-116]`). **Q-B4.**
