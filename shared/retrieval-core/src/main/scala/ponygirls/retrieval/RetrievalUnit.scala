@@ -8,11 +8,17 @@ import scala.concurrent.duration.*
   * indexing preferences. `attempt` counts the claims of the job, this one included. */
 final case class WorkClaim(jobId: String,sourceId: String,version: String,epoch: Long,fence: Long,run: String,profile: String,chunks: List[InputChunk],attempt: Int,preferenceEpoch: Long = 0L)
 
+/** What is left to do of sources that a caller projects again as it holds them ([[RetrievalReads.outstanding]]).
+  * `projection`: the ids of the sources that `put` would change or refuse. `attribution`: the ids of the sources whose
+  * publication `backfillPublishedOwners` would ask the owners of. */
+final case class Outstanding(projection: Set[String],attribution: Set[String])
+
 /** The calls of [[RetrievalUnit]] that write nothing: what a unit of work that only reads may make of the index of one
   * namespace. [[RetrievalUnit]]'s Scaladoc is the contract of every call here too: scope, account-controlled indexing,
   * what keeps a claim current, order and refusals. Each call answers from one state of the index: every other unit of
   * work took effect in it as a whole or not at all, and every one that had ended when the call began did; in a unit
-  * that also writes, what that unit wrote before the call is part of the state. */
+  * that also writes, what that unit wrote before the call is part of the state. (`outstanding` gives less on a store
+  * whose unit of work reads each statement at a state of its own: its Scaladoc says what.) */
 trait RetrievalReads {
   /** The vectors accepted for chunks `firstOrdinal` until `firstOrdinal + count` of the current claim's job, by this
     * claim or an earlier one; None unless every one of them was accepted. */
@@ -47,6 +53,31 @@ trait RetrievalReads {
     * the publication (semantic, hybrid) still is the version and the publication the hit names. For the delivery of a
     * hit read in an earlier unit of work. */
   def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean
+  /** For a caller that projects again everything it holds, as a service does at its start: which of `sources` the
+    * index does not hold as `put` would leave them, and which have a publication to attribute. The caller then calls
+    * `put` (or `putAll`) and `backfillPublishedOwners` for these alone, in the unit of work that asked; for every
+    * other one of `sources` neither call would change anything, so a caller that leaves them out leaves the index as
+    * the calls for all of them would.
+    *
+    * `projection`: the ids of the sources that `put` would change or refuse in the state this call answers from. For
+    * a source that is not among them, `put(source)` in that state leaves everything the index holds as it is: the
+    * head with its version, its chunks, attributes, audience, eligibility, archive flag, expiry and owners, every
+    * job, and the currency of every claim. A source that `put` would refuse (`invalid`, `conflict`) is among them,
+    * and so is one the index does not hold: a refusal is `put`'s to raise, not this call's.
+    * `attribution`: in an account-controlled index, the ids of the sources that have a publication without owners:
+    * those for which `backfillPublishedOwners` calls `ownersForVersion`. Empty in an index without account control.
+    *
+    * Each of `sources` is asked for by itself, as if it were the only one projected, and its id is given once, else
+    * `invalid`.
+    *
+    * '''One state, and where it is not.''' On a store whose units of work are snapshots or run one at a time (the
+    * in-memory index, ClickHouse) the answer is from one state, as every call here. On a store whose unit of work
+    * reads each statement at a state of its own (PostgreSQL) the answer for a source is from one state only while
+    * no other unit of work writes that source: for a source that one writes while the call runs, the parts of the
+    * answer may be from before and from after that write. A caller there asks only while nothing else writes the
+    * sources it asks about. What the answer costs is each store's own: reads of many sources at a time (the
+    * in-memory index, ClickHouse) or statements for each source (PostgreSQL). */
+  def outstanding(sources: Seq[SourceProjection]): Outstanding
 }
 /** The retrieval index of one namespace inside one unit of work of its caller, whatever stores it. An index has at most
   * one profile (embedding space and corpus policy); without one it serves lexical queries only.
@@ -67,7 +98,7 @@ trait RetrievalReads {
   * stores' common vocabulary (`ponygirls.storage.StorageFailureClass`); they are no [[RetrievalError]].
   *
   * '''Units that only read.''' [[RetrievalReads]] holds the calls that write nothing: `accepted`, `requireCurrent`,
-  * `search` and both `visible`. A unit of work that makes no other call only reads; an index offers such units an
+  * `search`, both `visible` and `outstanding`. A unit of work that makes no other call only reads; an index offers such units an
   * entry of their own (`RetrievalStore.read`, [[MemoryRetrieval.read]]), whose view is [[RetrievalReads]] alone.
   *
   * '''Sources.''' A namespace holds one source per id. A source has a head (the version last projected: its chunks,
@@ -124,6 +155,10 @@ trait RetrievalUnit extends RetrievalReads {
     * within [[EpochSeconds]]' bounds, else `invalid`; the same version with other chunks, or in an account-controlled
     * index with other owners than the version already has, is a `conflict`. */
   def put(source: SourceProjection): Unit
+  /** `put` of each of `sources`, in their order, as one call: the heads, jobs and refusals of the calls made one after
+    * another, and nothing else. A store may read what the projections need together instead of source by source. The
+    * first refusal in the order of `sources` is the call's, and the unit is to be abandoned as after any failed call. */
+  def putAll(sources: Seq[SourceProjection]): Unit
   /** Account-controlled indexes only (nothing otherwise): attributes the source's publication when it has no owners,
     * as one written before the index was bound to preferences. `ownersForVersion` gets the version the publication was
     * built from and returns the accounts of exactly that version. A non-empty answer is stored once and never

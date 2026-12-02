@@ -15,7 +15,7 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-01 23:10 UTC, host clock)
+## State and how to resume (2026-12-02 00:55 UTC, host clock)
 
 - **Two histories exist; read this first.** On 2026-12-01 the owner asked for the local `main` to be rebased onto
   `origin/main` (`02d206d7`, six commits of another author in two pi-extension directories, which no local commit
@@ -29,51 +29,53 @@ until step 3.
   **Every commit id written in this document before 21:17 UTC on 2026-12-01 names the old history**; the statements
   about verification there are about the old trees, which differ from their images in those two directories only.
   The old commits stay reachable in this clone under `refs/backup/pre-rebase-20261201/` and the frozen branch.
-- **`main` is on the new history since 21:38 UTC**: `5437f56a` (was `4e4c4527`), moved by `git reset --keep` in the
-  clean main checkout after `scripts/verify all` (58 checks) and the seven checks that take the extension
-  directories had passed on that tree (owner's answer to Q276: "move asap, the other session will figure out").
-  It is 266 ahead of and 0 behind `origin/main`; nothing is pushed. The old head is
-  `refs/backup/pre-rebase-20261201/main`. Another session's branch `task/flake-upgrade-changes-only` still sits on
-  the old `main`; before it is merged it must be rebased
-  (`git rebase --autostash --onto main 4e4c4527 task/flake-upgrade-changes-only`), or the old history returns
-  beside the new one. Landings work as before: `land-storage-ports-2.sh` on a clean detached worktree of
-  `agent/storage-ports-2`'s head, which descends from `main`.
+- **`main` is on the new history, and the new history is published.** `main` was moved to `5437f56a` (was
+  `4e4c4527`) at 21:38 UTC on 2026-12-01 by `git reset --keep` in the clean main checkout, after `scripts/verify
+  all` and the seven checks that take the extension directories had passed on that tree (owner's answer to Q276).
+  Since then, not by this session: `origin/main` is `5437f56a` (pushed), so **the history must not be rewritten
+  again**; and `main` moved on to `029ee4eb` by three commits of another session (the flake-upgrade skill), which
+  the integration branch has merged. The old head is `refs/backup/pre-rebase-20261201/main`. Landings work as
+  before: `land-storage-ports-2.sh` on a clean detached worktree of `agent/storage-ports-2`'s head, which must
+  descend from `main` (merge `main` in first if it moved).
 - **The integration branch is `agent/storage-ports-2`** (worktree `.worktrees/wt-ponygirls-storage-ports-2`), on the
-  new history: the image of the old `agent/storage-ports` at `ae2c98df`, plus what was merged since. The old
-  `agent/storage-ports` is **frozen at `ae2c98df`** and must not move: three slices still run on the old history
-  (F8, S2-M, S2-H4) and their review gates measure against that name. When one of them delivers:
-  `python3 .local/storage-ports/rebase-20261201/transplant.py 8319b0a4bff2c14078366c2e0a169c554cfd1773
-  02d206d71c7c7fe9f0e953873b1d5a6dfccc1082 .local/storage-ports/rebase-20261201/map.tsv <its branch>` prints its
-  head's image; keep it with `git update-ref refs/rebase-20261201/<slug> <image>` and merge that into
-  `agent/storage-ports-2`. A follow-up task for such an agent runs on the new history: when its task has ended,
-  `git switch -C <branch>-2 <image>` in its worktree, and its gate names `agent/storage-ports-2`. New slices start
-  from `agent/storage-ports-2`. When the last old slice is carried over, the old branch, its worktree and
-  `refs/rebase-20261201/*` can go (keep `refs/backup/*` until the new history is pushed).
-- **Not on `main`, merged on the integration branch**, each reviewed: S2-PB and S2-PB2 with follow-ups (Blabber's
-  ports for a second store; the pull as a coarse operation), H3, F4 with follow-ups, S2-H3 with follow-up (the
-  managed ClickHouse provider), S2-H2a with follow-ups (Haystack's server selects its store), H4, S2-H2c (the native
-  executable on ClickHouse), H5 (the restart defect, Q274), S2-H2b with follow-up (the Nix module options), S2-CD
-  (Chronicle on the engine: design). `scripts/verify all` last passed on the old `cb077219` (all of these but
-  S2-H2b's follow-up and S2-CD); nothing on the new history has had a full run yet.
-- **S2-AP is approved** (the shared account port: no password derivation inside a unit of work; Q266), at old
-  `4a89e500`, image `refs/rebase-20261201/account-derivations` = `d772bba4`. It was built on the base of 12:17 UTC
-  and is **not merged**: the code added since (Haystack's `Main` path and suites, the provisioned ClickHouse lane,
-  Chronicle's `Auth`, Blabber) still uses the old signatures. A fresh slice, S2-AP2, merges it into the
-  integration branch, repairs and applies its review's advisories. The landing waits for it (the owner wants
-  Haystack on ClickHouse built on the corrected port).
-- **Running** (23:10 UTC): on the old history S2-M (review round 1 asked a revision at 22:30; repairing) and S2-H4
-  (building); on the new history S2-AP2 (the account port's merge and four advisories), X2+X4 (the engine:
-  several reads in one statement, a scope inside a unit), F6a (uploads behind `UploadStore`) and F8b (the
-  follow-up of F8's review). Ids are in the Log entries of 21:20, 21:35 and 21:55 UTC. F8 is merged (`e30d2404`),
-  H6 too (`b9b8e367`, the integration head).
-- **Verification state of the integration tree.** On `e30d2404` every member of `verify-all` passed but the two
-  unit-graph VM checks (`service-unit-graph-vm`, `hm-service-unit-graph-vm`), neither of which executed a case:
-  their 120 s boot bound expired on this host, which has no KVM (Log, 22:09 and 22:30 UTC). The owner had the
-  bound raised to 600 s (Q283; H6). The two checks are being built on `b9b8e367`, one at a time, each when the
-  1-minute load is below 24 (background task of the session; output `.local/storage-ports/vm-checks-b9b8e367-1/`).
-  They also depend on deadlines inside the guest (the provider's `initdb`, 60 s), so **VM checks need a quiet
-  host**: build them first with `.local/storage-ports/build-checks.sh` on the exact tree (usage in its header),
-  then run the verification or the landing, which reuses them.
+  new history. Every slice that ran on the old history has been carried over by
+  `.local/storage-ports/rebase-20261201/transplant.py` (usage: `transplant.py 8319b0a4bff2c14078366c2e0a169c554cfd1773
+  02d206d71c7c7fe9f0e953873b1d5a6dfccc1082 .local/storage-ports/rebase-20261201/map.tsv <branch>` prints the
+  head's image; it is idempotent); their images are kept under `refs/rebase-20261201/`. The old
+  `agent/storage-ports` is frozen at `ae2c98df` and nothing runs on it any more; it, its worktree
+  `.worktrees/wt-ponygirls-storage-ports` and `refs/rebase-20261201/*` can go once S2-M's image is merged (the
+  slice S2-M-merge does that); keep `refs/backup/*`. New slices start from `agent/storage-ports-2`, and their gates
+  name it.
+- **Not on `main`, merged on the integration branch** (head `6574cf68` before this document's commit), each
+  reviewed: S2-PB and S2-PB2 with follow-ups (Blabber's ports for a second store; the pull as a coarse operation),
+  H3, F4 with follow-ups, S2-H3 with follow-up (the managed ClickHouse provider), S2-H2a with follow-ups (Haystack's
+  server selects its store), H4, S2-H2c (the native executable on ClickHouse), H5 (the restart defect, Q274),
+  S2-H2b with follow-up (the Nix module options), S2-H4 (a start in time proportional to what changed), **S2-AP2
+  (the shared account port's change, Q266)**, X2+X4 (the engine's scope and several reads in one statement), F8
+  and F8b (Chronicle's search behind ports), F6a (uploads behind `UploadStore`), H6 (the VM checks' boot guard,
+  Q283), the designs S2-CD (Chronicle on the engine) and U0 (Chronicle's credential store on the shared library),
+  and `main`'s `029ee4eb`.
+- **The account port's change is merged**, so the condition for landing Haystack's store selection is met (the
+  owner wanted Haystack on ClickHouse built on the corrected port): **a landing of the integration head is the
+  next step** (see "Verification state").
+- **Running** (00:55 UTC), all on the new history: S2-M-merge (Haystack's migration tool brought onto the
+  integration branch; S2-M itself is approved, image `7b497eb6`), F8c (the start-time defect, Q282), S2-MD (Manure
+  on the engine: design), and the follow-ups of F6a, X2+X4 and S2-AP2. Ids are in the Log entries of 23:50, 00:05,
+  00:20, 00:25, 00:38, 00:40 and 00:44 UTC. Not started, held until the landing run is through so that the host is
+  quieter: G4 (Q280), L1 and C1 of U0 (Q281), X1 (Q278), B2, S2-PM.
+- **Verification state of the integration tree.** The last complete passing run is on the old history
+  (`cb077219`). On the new history: on `e30d2404` every member of `verify-all` passed but the two unit-graph VM
+  checks, whose 120 s boot bound expired on this host (no KVM); the owner had the bound raised to 600 s (Q283, H6)
+  and both passed on `b9b8e367` when built one at a time at a load below 24 (Log, 00:13 UTC). Nothing later has
+  had a complete run. **VM and Chromium checks need a quiet host**: build them first, one at a time, with
+  `.local/storage-ports/build-checks.sh WORKTREE HEAD OUTDIR CHECK...` (a load gate before each; usage in its
+  header) on a clean detached worktree of the exact commit; a verification or landing run on the same tree then
+  reuses them (a cache hit is valid evidence, `AGENTS.md`). The checks concerned: `service-unit-graph-vm`,
+  `hm-service-unit-graph-vm`, `clickhouse-unit-graph-vm`, `hm-clickhouse-unit-graph-vm`,
+  `clickhouse-unit-restart-policy-vm`, `haystack-clickhouse-vm`, and the browser checks `haystack-browser`,
+  `blabber-browser`, `chronicle-browser`, `account-web-browser`. A landing run for the head that holds this
+  document's commit was being prepared when this was written (a background task of the session; its output is
+  `.local/storage-ports/landing-<head>-1/`).
 - **Owner decisions pending**: none. Q282 is answered (option 1: correct the start-time defect now, slice F8c,
   after F8b has delivered), Q283 too (H6). Q281 is answered (the recommended
   set; the production counts are in the Log, 21:49 UTC: nothing blocks P6c and P6d). Answered today and to be
@@ -1025,6 +1027,147 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   sandbox (Q283's option 4, the owner's to give) or a decision about the provider's `initdb` deadline.
 - `.local/storage-ports/aggregate-members.py` lists the outputs an aggregate asks of its inputs (the earlier
   accounting in `verify-members-except.sh` also counted a toolchain input's unused outputs, such as bash's `dev`).
+- 2026-12-01 23:48 UTC: F8b merged at `1af45bd9` (tip `4fc1db7f`, approved, no advisories; main sources changed in
+  comments only). The reproduction of the start-time defect (evidence
+  `chronicle-search-followup/reproduction/`): on PostgreSQL, with one stored session of another owner whose start
+  is year 0000, a signed year, an offset of +17:00 or a second 60 with a fraction, every reader's time-filtered
+  `facets` and `tags` are `StorageFailure(Fault)` (SQL states 22007, 22008, 22009; WebSocket
+  `Error(unavailable, "operation failed")`; `/mcp` an `isError` result); `search` with a time filter and every
+  call without one answer; in memory every read of the other owner answers. 15 PostgreSQL-side mutations for
+  `SearchMaintenanceContract` and `IndexingReadPolicyContract`, each caught. The two uncaught mutations stay
+  uncaught, with reasons (retirement is invisible to every read by the port; the exact second semantic pass
+  repairs the first up to 20,000 visible pieces). The empty text "lists the sessions of the filtered corpus that
+  have a piece", with a contract case on both stores. Fast suites 76 suites, 830 cases; the complete PostgreSQL
+  runner 220 suites, 2,179 cases. Found, not changed: a PostgreSQL-only case with `exactScanChunks=0` would
+  catch the first-pass mutation.
+- 2026-12-01 23:50 UTC: **F8c started** (Q282): branch `agent/chronicle-start-time-domain`, worktree
+  `.worktrees/wt-ponygirls-chronicle-start-time-domain`, base `1af45bd9`, agent
+  `9cf65987-fd97-4242-8c3f-d8f52364647b`, task run `4607a2ce-1caf-4548-bb57-a17c5076ebd8`. The domain as one
+  predicate with differential evidence, entry refusals, reading statements total over stored values (no column,
+  no migration), bounds `invalid`, a contract on both stores, a read-only check script, the statement trace of
+  what changes on PostgreSQL.
+- 2026-12-02 00:05 UTC: F8c's first run was interrupted by the integrator and restarted with a corrected gate
+  (**task run now `849f3d60-0f3a-4755-a371-d75424dfd3b7`**, same agent, branch and conversation): the gate's
+  scope check had allowed `chronicle/` and the inventory only, and the check script needs one entry in
+  `nix/pkg/chronicle/source.nix` (the sandboxed source lists scripts one by one). Scope points settled with the
+  writer: the archive's and Activity's time bounds stay unchanged (they compare JVM instants against a number
+  computed at ingest; no statement casts a stored time); an upload attempt opened by an earlier server with such
+  a start is not refused at commit (it leaves a legacy revision that no read fails for and the script counts;
+  the script is to be run again an hour after the deployment).
+- 2026-12-01 23:51 UTC: the first of the two VM checks started building on `b9b8e367` after 50 minutes of waiting
+  for a 1-minute load below 24. S2-AP2 delivered its first candidate at 23:56 (in review); X2+X4 at 23:51 (in
+  review); F6a at 00:02 (in review); S2-M its second candidate at 00:03; S2-H4's first review round decided at
+  23:59.
+- 2026-12-02 00:15 UTC: **S2-H4 merged** at `8851eb2a` (old tip `7d48eb8e`, image `bbee9b20`; approved, one
+  round), and its review's two wording advisories applied by the integrator (`RetrievalReads.outstanding` says
+  what a store without snapshot units gives; which failure a start on ClickHouse meets first). A start on
+  ClickHouse: a page of items is one unit (two ranges for the items, the projections computed in the process,
+  the index asked what is left by `RetrievalReads.outstanding`, only that written by `RetrievalUnit.putAll`; both
+  on three stores, contract `ProjectedAgainTest` 8 cases a store); an unchanged page is 5 statements for up to
+  1,000 items and takes no slot; a unit projects at most 32 items; pages grow from 32 to 1,000 while nothing is
+  to do; `conflict-with-writer` halves the page, 20 times at most. Measured, ms an item (host load 25 to 178, no
+  quiet run): JVM unchanged 0.2 to 0.4 at 3,000 and 20,000 items (before 20 to 26; PostgreSQL 4 to 6); JVM all
+  changed 22 to 30 (before 59 to 65; PostgreSQL 6 to 10); **native to ready at 3,000 unchanged items 1.5 to 1.8 s
+  (before 71.9 s; PostgreSQL 15 to 18 s under that load)**; native all changed 99 to 115 s. What remains per
+  changed item is one synced staged INSERT (16 to 18 ms), which a multi-source stage in the engine would remove.
+  Suites: shared `jvm` 70 / 688, `retrieval-clickhouse` 13 / 93; Haystack 63 / 907 and 20 / 246. PostgreSQL traces
+  identical. Its author's `scripts/verify all` on the old history failed at `service-unit-graph-vm` (a case's
+  wait, load 79 to 145): the same host condition as Q283, not this slice. Found, not changed: natively an item
+  projects at 33 to 38 ms against the JVM's 22 to 25, unexamined.
+- 2026-12-02 00:25 UTC: **S2-MD started** (Manure on the engine: design, the port changes that are S2-PM's
+  specification, the mapping with the payload coupling, the root binding and migration, the migration tool, a
+  slice plan; documents only): branch `agent/manure-clickhouse-design`, worktree
+  `.worktrees/wt-ponygirls-manure-clickhouse-design`, base `e4c97aa2`, agent
+  `679c1b28-63cd-487b-b34d-e68e8556e749`, task run `161d47ac-c5f2-4c49-97e8-d1dd033a132a`.
+- 2026-12-02 00:20 UTC: **X2+X4 merged** at `ee62571b` (tip `8b0f3e34`, approved, one round; the whole build's
+  `Test/compile` passed on the merge before the integration branch was moved to it). `WriteView.attempt[A](work)`:
+  a scope whose puts, deletes, lease and recorded stages are dropped when `work` does not return; a unit with a
+  dropped scope sends byte for byte what it sends without it; scopes nest. `ReadView.getAll(keys, ranges)`: one
+  statement, one framed row always, own writes applied on the client; limits 1,024 keys, 128 ranges, 262,144
+  statement bytes, a sixth of the answer bound. Also `SnapshotTable.under(name, kind, prefixes)` and
+  `SnapshotQuery(…, within)`. `use_query_condition_cache` is not sent (it shapes no answer). Engine suites 176 to
+  227 cases. Measured (load 61 to 95): 6 keys 55 ms one by one, 24 ms in one; 8 keys and 2 ranges 111 against
+  38; 64 keys and 16 ranges 754 against 94. Left out: the numeric staged column (with X1). Where adapters could
+  use the scope (none changed): `UnitRows.verify` of the account adapter; Haystack's `initializeProjection`.
+  Follow-up running on the same branch (task run `2061aac9-ea62-49ee-a3ef-a62ad39d1528`, base `ee62571b`): a
+  `within` above the engine's bound refused; the settings scan run against the new statement shapes; the
+  answer-size refusal with a type of its own; a case at the documented bounds on the owned server; the existing
+  kill case of `RandomisedSuite` restored as it was, the additions in a second case.
+- 2026-12-02 00:09 UTC: `service-unit-graph-vm` built on `b9b8e367` with the 600 s guard: **exit 0** (442 s; load
+  19.8 at its start, 33.4 at its end). The Home Manager twin waits for a load below 24.
+- 2026-12-02 00:13 UTC: **both unit-graph VM checks passed on `b9b8e367`** with the 600 s guard, built one at a time
+  at a load below 24 (`vm-checks-b9b8e367-1/`): `service-unit-graph-vm` exit 0 in 442 s (load 19.8 to 33.4),
+  `hm-service-unit-graph-vm` exit 0 in 469 s (load 22.2 to 28.6). Their derivations are unchanged on the later
+  integration heads (they take module files, not the Scala code), so later runs reuse them.
+- 2026-12-02 00:30 UTC: observed: **`origin/main` is `5437f56a`**: the replanted `main` has been pushed (not by
+  me); the new history is published and must not be rewritten again. `main` moved on by three commits of the
+  other session (`029ee4eb`, the flake-upgrade skill, fast-forwards of branches it had rebased onto the new
+  history; the old history did not come back). Merged into the integration branch (`git merge --no-ff main`).
+- 2026-12-02 00:40 UTC: **F6a merged** at `50f7c916` (tip `367761a0`, approved, one round; the whole build's
+  `Test/compile` passed on the merge before the integration branch was moved to it). `UploadStore` (`limits`,
+  `open`, `status`, `appendPart`, `commit`, `abort`, each one atomic unit) with `PostgresUploads` (the SQL moved;
+  `PostgresArchive.ingest` and `PostgresMaintenance` compose its `admitIngest` and `sweep`) and `MemoryUploads`
+  inside `DummyArchive` (it commits through the head switch `ingest` uses); `Uploads` keeps the pure rules;
+  `Http` takes the port. Contract `UploadStoreContract` 26 cases a store; 4 upload cases of
+  `StorageMaintenanceContract` (13 a store); PostgreSQL-only with reasons: `UploadProtocolTest` 6,
+  `UploadBoundaryTest` 13. Mutations: 16 shared, 44 in memory, 43 on PostgreSQL, all killed. Trace 5,951 lines
+  identical. Fast suites 78 suites, 866 cases; complete PostgreSQL runner 223 / 2,243. Three sentences are
+  weaker than briefed, as PostgreSQL is (an `open` shares no lock with a purge; an ended lease found by `open` or
+  `ingest` is recorded only if that unit takes effect; a part that cannot renew records nothing). A purge calls
+  `MemoryUploads.purged(owner, key)`. `RawStore` (F6b) needs the credential port, `raw` off `PostgresArchive`, and
+  byte windows over a revision's file. Follow-up running on the same branch (task run
+  `3c474919-107f-4be7-9d95-62ad151c951c`, base `50f7c916`; its author is at 74% of its context): the suite's
+  2-minute bound removed, the purge paragraph by precedence with a PostgreSQL-only case for the two tombstone
+  checks, the admission rule as PostgreSQL keeps it, three amendments for the ClickHouse design's 2.4 recorded
+  in the inventory, a probe of a NUL in a declaration's display string (by reading: PostgreSQL's jsonb refuses
+  it, so such an `open` fails as a store failure; not changed, the owner's decision if confirmed).
+- 2026-12-02 00:38 UTC: **S2-M approved** after two rounds (old tip `988f6213`, image `7b497eb6`, ref
+  `refs/rebase-20261201/haystack-migrate-store`), **not merged**: a trial merge into the integration branch has
+  one textual conflict (`ClickHouseItemRepository.scala`: S2-H4 rewrote a page of `initializeProjection`, S2-M
+  added before it the refusal of a store with an unfinished import) and behind it a conflict of two guarantees
+  (S2-M's read adds a statement to a start; S2-H4's case in `ClickHouseItemsTest` pins the statements of a
+  start); and nobody has run an import followed by a start on the combined code. A fresh slice does the merge:
+  **S2-M-merge**, branch `agent/haystack-migrate-store-merge`, worktree
+  `.worktrees/wt-ponygirls-haystack-migrate-store-merge`, base `50f7c916`, agent
+  `d01a2508-c54c-4611-b69c-983b0ab3abe4`, task run `73d0b741-6658-4340-af84-16252642d3c2`. It also applies S2-M's
+  last review (a contract case for a revision whose author no recorded write names; a target written during the
+  read-back reported as its own refusal; the README's piece durations), repeats the PostgreSQL trace and the
+  measurement, and adapts `AccountTransferSupport.Ports` if S2-AP2 is merged before it delivers (else S2-AP2
+  adapts it: whichever of the two delivers second).
+  What S2-M built (its report; evidence `haystack-migrate-store/`): ports `StoreExport` and `StoreImport` with
+  neutral records; export on PostgreSQL (one REPEATABLE READ READ ONLY transaction), memory and ClickHouse;
+  import on ClickHouse and memory with the marker (layout row `2/importing` and `haystack.store/import`);
+  `StoreMigration` (copy, verify, complete, resume); `AccountTransfer` in the account library on rows; the
+  command `migrate-store` (a signal prints `haystack migrate-store stopping after the unit in progress`;
+  refusals `interrupted`, `verification-failed`, `source-changed`, `accounts-not-carried`); contracts: export on
+  3 stores, import on 2, migration on 6 pairs; `BothStoresSuites` (`haystack/scripts/test-both-stores.sh`; checks
+  `haystack-both-stores-jvm` 2 suites 10 cases, `haystack-migrate-store-native` 1 case); 24 mutations caught.
+  Round 1's blocker: the ClickHouse export could end while items of the store's last page were still to come
+  (corrected, pinned on three stores). Suites on its tip: shared 70 / 679, accounts-clickhouse 13 / 168,
+  Haystack 69 / 948 and 25 / 264.
+- 2026-12-02 00:44 UTC: **S2-AP2 approved and merged** at `6574cf68` (tip `824fc2e4`, one round; no textual
+  conflict with what had been merged since its base; the whole build's `Test/compile` and Chronicle's fast suites,
+  78 suites, passed on the merge before the integration branch was moved to it). **The shared account port's
+  change (Q266) is on the integration branch.** Its report: the merge of S2-AP's image had one conflict
+  (`FailingStorage.scala`, an argument order); nothing else had to change, because code added since reaches the
+  account port only through `AccountStorage.transaction`/`read`. The guard: test sources `UnitsOpen` and
+  `DerivationsOutsideUnits` (a case that derives on a thread running a unit's work fails); S2-AP's whole
+  `AccountPlaneContract` (65 cases) on Haystack's memory, PostgreSQL and ClickHouse storages; every `ChatSuite`
+  case of Blabber under the guard on three legs; the provisioned lane's two sign-ins. A2 (a password refused
+  between the two units: 401, one derivation, two units; fails under its mutation on three stores), A4
+  (`PostgresSignInExclusionSuite`, two connections), A5 (the table of changed assertions in
+  `shared/service-auth/README.md`), A1 (the operations probe equal line for line). PostgreSQL per service
+  (`account-derivations-merge/pg-services/`): the only added units end `ROLLBACK` and repeat the start of the
+  deciding unit: Haystack +60 declared sign-ins, Manure +161, Blabber +118, Chronicle's configured sign-in
+  unchanged (it is Chronicle's own, U0 moves it). Suites on its tip: shared jvm 70 / 733, accounts-clickhouse
+  10 / 184, Haystack 65 / 1,037 and 21 / 301, Manure 34 / 507, Blabber 38 / 970, Chronicle 71 / 760 and 210 / 2,063.
+  Its follow-up runs on the same branch (task run `f0c2ad4e-1da7-469f-b904-7f4283319307`, base `6574cf68`): the
+  guard through `UnitsOpen.hasher` in fixtures with a faster hasher, units asserted beside derivations in three
+  cases, the leg suites under the guard mutation, README sentences (Blabber; Manure's first sign-in after a
+  changed configuration reconciles in a unit that is rolled back and done again).
+  **To put to the owner with Manure's design questions:** whether Manure's `Auth.current` should reconcile only
+  in the deciding unit (a change of PostgreSQL's statements for a sign-in).
+
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 

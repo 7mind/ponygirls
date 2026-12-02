@@ -15,7 +15,7 @@ import ponygirls.auth.http4s.AccountReplies
 import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
 
-final class Http(config: Config,auth: Auth,app: Application,archive: SessionArchive,mcp: Mcp,logger: logstage.IzLogger,webRoot: Http.WebRoot,protocol: VersionedWire,rpc: BrowserRpc,controls: BrowserControlAdmission,liveness: Http.SocketLiveness,snapshots: SnapshotAdmission,uploads: Uploads,raw: RawStream) {
+final class Http(config: Config,auth: Auth,app: Application,archive: SessionArchive,mcp: Mcp,logger: logstage.IzLogger,webRoot: Http.WebRoot,protocol: VersionedWire,rpc: BrowserRpc,controls: BrowserControlAdmission,liveness: Http.SocketLiveness,snapshots: SnapshotAdmission,uploads: UploadStore,raw: RawStream) {
   private val socketQueueCapacity = 32
   private val retryableCloseCode = 1013
   private val normalCloseCode = 1000
@@ -137,14 +137,16 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     }
   }.map(AccountReplies.unavailableRetryAfter)
   /** The legacy `POST /api/login`, in both modes, after its boundary checks: in its slot the body, then the verification in
-    * the account plane's gate, then the response. Its request cannot carry a TOTP code. */
+    * the account plane's gate, then the response. Its request cannot carry a TOTP code. A sign-in that used up its
+    * password derivations (`Auth.DerivationsUsedUp`) is answered as a full gate is: nothing of it was written, and the
+    * client may send it again. */
   private def legacyLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = {
     val address=clientAddress(r)
     def rejected(code: String,detail: String): Response[IO] = failure(DomainError(code,detail))
     signIn(address,plane,rejected("rate-limited","too many login attempts")) { attempt =>
       boundedBody(r,math.min(config.maxBodyBytes,Http.loginBodyBytes)).flatMap { raw =>
         val request=Wire.decode(LoginRequest.codecJson,Wire.parse(raw))
-        plane.gate.run(IO.blocking(auth.legacyLogin(attempt,request,presentedSession(r)))).flatMap {
+        plane.gate.run(IO.blocking(auth.legacyLogin(attempt,request,presentedSession(r)))).recover { case _: Auth.DerivationsUsedUp => None }.flatMap {
           case None => IO.pure(Http.SignInAnswer(retryAfter(rejected("unavailable","login capacity exhausted"),ImperativeAccountApi.UnavailableRetryAfterSeconds),false))
           case Some(LoginOutcome.Established((response,secret))) =>
             IO.pure(Http.SignInAnswer(json(Status.Ok,Wire.encode(LoginResponse.codecJson,response)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds)),true))
@@ -245,7 +247,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     case r @ POST -> Root / "api" / "ingest" / "uploads" / UUIDVar(id) / "parts" => handle {
       ingestBearer(r).flatMap { i =>
         def accept(maximum: Int): IO[UploadState] = boundedBytes(r,maximum).flatMap { bytes =>
-          IO.blocking(uploads.part(i.user.id,id,Wire.decode(UploadPart.codecJson,Wire.parse(new String(bytes,java.nio.charset.StandardCharsets.UTF_8))),bytes.length.toLong))
+          IO.blocking(uploads.appendPart(i.user.id,id,Wire.decode(UploadPart.codecJson,Wire.parse(new String(bytes,java.nio.charset.StandardCharsets.UTF_8))),bytes.length.toLong))
         }
         r.contentLength.filter(_>UploadPolicy.maxPartBytes) match {
           // A large part (one record) announces its length and is admitted like a large ingest before its body is read.

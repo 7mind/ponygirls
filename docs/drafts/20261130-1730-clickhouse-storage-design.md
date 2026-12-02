@@ -778,13 +778,13 @@ sentence as it stands; none had to be weakened further:
 | P2 | `AccountSessions.lockOwners`: of two units that name a common owner one takes effect after the other, or one fails `conflict-with-writer` | Kept, and coarser: it holds for every two units that write, whatever they name. The method takes nothing and reads nothing: a unit reads one state from its opening read on |
 | P3 | `AccountStorage.read`: a unit that only reads | `ClickHouseEngine.read`: every call of the unit answers from one state (the port lets a store do so), and it waits for no writer |
 | P17 | The directory lock of the account repositories, `AccountStore.installDeclared`, `IndexingPreferences.lock` | As P2. A unit of another adapter that read a preference and commits after a change of it is refused: what `IndexingPreferenceSql.lockRead` is for on PostgreSQL |
-| P19 | A unit lasts at most the store's bound: `unit-too-long` | 60 s from the opening read. A declared sign-in holds its unit, and with it the queue of the process, for one password derivation (measured in the module's README); no account operation is near the bound |
+| P19 | A unit lasts at most the store's bound: `unit-too-long` | 60 s from the opening read. No account operation is near the bound. Until slice S2-AP a sign-in held its unit, and with it the queue of the process, for one password derivation; since then (decision Q266, 2026-12-01) no unit of the account storage contains one: a sign-in is two short units with the derivation between them (measured in the module's README) |
 | P20 | A unit changes at most the store's bound: `unit-too-large` | One block. The largest account unit is a reconciliation: three row versions for each session or token it ends |
 
 P7 concerns no account row: the account rows hold `java.time.Instant`s, kept as given. Not sentences, and new with
 the adapter: after a restart of the server the first unit of each process that writes fails `store-unavailable`
 (the engine's step 5), so one sign-in of each process is answered `503`; and every writing unit of a process waits for
-the one before it, a sign-in's password derivation included (5.4, 5.9).
+the one before it (5.4, 5.9); a sign-in's password derivation is no longer part of a unit (slice S2-AP, decision Q266: `PasswordDerivations` of `shared/service-auth` makes it between two units).
 
 ### 6.4 Haystack's ports on the engine (slice S2-H1, 2026-12-01)
 

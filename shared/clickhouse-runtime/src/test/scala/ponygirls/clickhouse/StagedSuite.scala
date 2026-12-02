@@ -171,4 +171,44 @@ final class StagedSuite extends ServerSuite {
       }
     })
   }
+
+  store.test("a scope that staged rows and recorded their stage is dropped: the unit reads and commits the rest, the stage is abandoned, and its rows stay in the table under a stage nothing names") { db =>
+    final class Refusal(val seen: Vector[StagedRow]) extends RuntimeException("refused by the operation")
+    def named(unit: ReadView): Vector[StagedRow] = unit.get("head", "source").fold(Vector.empty[StagedRow])(head => unit.staged(Chunks, "ns", "source", head.body, 0, 1000))
+    run(engine(db, db.wire()).use { engine =>
+      for {
+        first <- engine.staging { staging => val stage = staging.open(Chunks, "ns", "source"); stage.insert((0 until 3).map(chunk)); stage }
+        _ <- engine.write(unit => unit.put(row("head", "source", unit.record(first))))
+        own <- engine.write { unit =>
+          val before = named(unit)
+          val dropped = unit.staging.open(Chunks, "ns", "source")
+          // Inside the scope the unit's own head names the stage, and the unit reads the stage's rows through it.
+          val refusal = intercept[Refusal](unit.attempt {
+            dropped.insert((0 until 5).map(chunk))
+            unit.put(row("head", "source", unit.record(dropped)))
+            throw new Refusal(named(unit))
+          })
+          val after = named(unit)
+          intercept[IllegalArgumentException](unit.record(dropped))
+          intercept[IllegalArgumentException](dropped.insert((5 until 6).map(chunk)))
+          // A stage that the dropped scope only opened and filled is open as before, and one recorded in a kept scope is recorded.
+          val opened = intercept[Refusal](unit.attempt { val stage = unit.staging.open(Chunks, "ns", "other"); stage.insert((0 until 4).map(chunk)); unit.put(row("note", "a", stage.id)); throw new Refusal(Vector.empty) })
+          val kept = unit.staging.open(Chunks, "ns", "source")
+          unit.attempt { kept.insert((0 until 2).map(chunk)); unit.put(row("head", "source", unit.record(kept))) }
+          unit.put(row("note", "b", "the rest"))
+          (before.size, refusal.seen.size, after.size, named(unit).size, opened.seen.size, dropped.id, kept.id)
+        }
+        seen <- visible(engine, "source")
+        notes <- engine.read(_.range(KeyRange("note", "", None, 10, reverse = false)).map(found => found.key -> found.body))
+        later <- engine.write { unit => intercept[IllegalArgumentException](unit.record(first)); unit.head }
+      } yield {
+        val (before, inside, after, afterKept, _, dropped, kept) = own
+        assertEquals((before, inside, after, afterKept), (3, 5, 3, 2))
+        assertEquals((seen, notes, later), ((0 until 2).map(chunk).toVector, Vector("b" -> "the rest"), 2L))
+        val landed = count(db, Chunks)
+        assertEquals((landed(first.id), landed(dropped), landed(kept), landed.values.sum), (3L, 5L, 2L, 14L), "the rows of the dropped scope's stages stay in the table")
+        assertEquals(db.rows(s"SELECT count() AS rows FROM control WHERE body = '$dropped'").map(_.whole("rows")), Vector(0L), "no row names the abandoned stage")
+      }
+    })
+  }
 }

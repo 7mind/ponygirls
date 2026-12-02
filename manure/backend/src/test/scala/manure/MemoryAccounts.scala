@@ -1,6 +1,6 @@
 package manure
 
-import ponygirls.auth.{AccountCredential,AccountFailure,AccountIssued,AccountLogin,AccountOrigin,AccountSession,AccountSessions,AccountToken,AccountUser,DeclaredDirectory,IdentityHistory,IndexingChoice,IndexingPolicy,IndexingPreference,IndexingPreferences,ImperativeAccounts,ImperativeSettings,MemoryImperativeUsers,Password,PasswordHasher}
+import ponygirls.auth.{AccountCredential,AccountFailure,AccountIssued,AccountLogin,AccountOrigin,AccountSession,AccountSessions,AccountToken,AccountUser,DeclaredDirectory,Derived,IdentityHistory,IndexingChoice,IndexingPolicy,IndexingPreference,IndexingPreferences,ImperativeAccounts,ImperativeSettings,MemoryImperativeUsers}
 
 /** A browser session (`metadata` empty) or an issued token. `passwordHash` is the password hash its owner had when a
   * session was established: the session lives only while the owner still has it. */
@@ -47,9 +47,12 @@ private[manure] final class MemoryAuthTxn(initial: MemoryAccountState,imperative
       else if users.exists(u => u.id == row.credential.userId && eligible(u)) then Some(row)
       else Some(row.copy(metadata=row.metadata.map(_.copy(revoked=true))))
     })
-  private def login(users: Vector[AccountUser],login: String,password: String): AccountSession =
+  /** Nothing is verified here: `derived` holds whether `password` is the password of the hash of the user the login
+    * selects. Without that result the question ends the unit of work `DerivationRequired`, and the store keeps none of
+    * the unit's changes. */
+  private def login(users: Vector[AccountUser],login: String,password: String,derived: Derived): AccountSession =
     val matches = users.filter(u => u.origin == AccountOrigin.Declarative && u.enabled && u.userType == "human" && u.login.contains(login) &&
-      u.passwordHash.exists(Password.verify(password.toCharArray,_)))
+      u.passwordHash.exists(derived.signIn(password,_)))
     require(matches.size == 1,"unauthorized")
     establish(matches.head)
   private def establish(user: AccountUser): AccountSession =
@@ -58,8 +61,8 @@ private[manure] final class MemoryAuthTxn(initial: MemoryAccountState,imperative
     val credential = AccountCredential(user.id,user.userType,"session-" + java.util.UUID.randomUUID().toString,SecretCodec.sha256(secret),true)
     state = state.copy(rows=state.rows :+ MemoryAccountRow(credential,None,user.passwordHash))
     AccountSession(credential,secret)
-  def loginReplacing(users: Vector[AccountUser],loginName: String,password: String,previous: Option[String]): AccountLogin =
-    val session = login(users,loginName,password)
+  def loginReplacing(users: Vector[AccountUser],loginName: String,password: String,derived: Derived,previous: Option[String]): AccountLogin =
+    val session = login(users,loginName,password,derived)
     val replaced = previous.flatMap { secret =>
       val prior = browser(users,secret)
       prior.foreach(_ => logout(users,secret))
@@ -95,14 +98,14 @@ private[manure] final class MemoryAuthTxn(initial: MemoryAccountState,imperative
       if r.credential.userId == session.userId && r.credential.tokenId == id then r.copy(metadata=r.metadata.map(_.copy(revoked=true))) else r
     })
   def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] =
-    imperative(settings,declared,PasswordHasher.Pbkdf2,java.time.Clock.systemUTC()).directory
+    imperative(settings,declared,Derived.none,java.time.Clock.systemUTC()).directory
   def installDeclared(declared: DeclaredDirectory)(reconcile: => Unit): Unit =
     directory(None,declared)
     reconcile
-  def imperative(settings: Option[ImperativeSettings],declared: DeclaredDirectory,hasher: PasswordHasher,clock: java.time.Clock): ImperativeAccounts =
+  def imperative(settings: Option[ImperativeSettings],declared: DeclaredDirectory,derived: Derived,clock: java.time.Clock): ImperativeAccounts =
     val history = new IdentityHistory:
       def retained(username: String): Boolean = state.fingerprints(username) || creators(username)
-    imperativeUsers.accounts(settings,declared,new MemorySessions(() => directory(settings,declared)),history,hasher,clock)
+    imperativeUsers.accounts(settings,declared,new MemorySessions(() => directory(settings,declared)),history,derived,clock)
   def indexingPreferences(policy: IndexingPolicy): IndexingPreferences = new IndexingPreferences:
     def lock(owner: String): Unit = ()
     def get(owner: String): IndexingPreference = state.indexing.getOrElse(owner,IndexingPreference.inherited)

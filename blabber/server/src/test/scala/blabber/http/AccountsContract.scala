@@ -14,7 +14,7 @@ import io.circe.Json
 import org.http4s.{Header, Method, Request}
 import org.http4s.websocket.WebSocketFrame
 import org.typelevel.ci.CIString
-import ponygirls.auth.{ConnectionTransactions, SharedAccountStorage, Totp}
+import ponygirls.auth.{ConnectionTransactions, SharedAccountStorage, Totp, UnitsOpen}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig}
 import ponygirls.runtime.JdbcDatabase
 import scala.concurrent.duration.*
@@ -440,6 +440,19 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
   }
 
   // ---- passwords ----
+
+  // No password is verified while a unit of work of the account storage is open (owner decision Q266): the assertion
+  // of the account module's contract (`AccountPlaneContract`), through Blabber's routes and on each of its stores. The
+  // fixture has signed its sessions in and nothing else runs beside the sign-ins of this case.
+  check("a sign-in makes its one password derivation while no unit of work of the account storage is open: the right password, a wrong one, a login nobody has, and a configured token's secret, which is refused as a password") { f =>
+    import cats.effect.unsafe.implicits.global
+    def signing(what: String, login: String, password: String, status: Int): IO[Unit] =
+      UnitsOpen.outsideIO(what, derivations = 1)(f.routes.login(login, password)).map { (reply, cookie) =>
+        assert(reply.status == status && cookie.nonEmpty == (status == 200), s"$what: ${reply.status} ${reply.code}, a cookie: ${cookie.nonEmpty}")
+      }
+    signing("the right password", "alice", Accounts.password("alice"), 200) *> signing("a wrong password", "alice", "a synthetic wrong password", 401) *>
+      signing("a login nobody has", "nobody", Accounts.password("alice"), 401) *> signing("a configured token's secret", "alice", Accounts.Bob, 401)
+  }
 
   check("a bearer secret is refused as a password at sign-in as a wrong password is: a configured token, also a disabled account's, and a live issued token") { f =>
     val routes = f.routes

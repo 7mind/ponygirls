@@ -157,6 +157,8 @@ object FaultProxy {
   def stampRead(call: WireCall): Boolean = call.text.startsWith("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp")
   /** A point read at a snapshot. */
   def pointRead(call: WireCall): Boolean = call.text.startsWith("SELECT seq, key, deleted")
+  /** Several reads in one statement at a snapshot (ReadView.getAll). */
+  def allRead(call: WireCall): Boolean = call.text.startsWith("SELECT weight, arrayMap(r -> r.1, kept) AS kinds")
   /** What an intermediary that is not ClickHouse answers. */
   val Foreign = "<html><body>It works</body></html>"
 }

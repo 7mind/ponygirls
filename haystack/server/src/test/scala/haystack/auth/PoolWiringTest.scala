@@ -48,7 +48,7 @@ class PoolWiringTest extends ContractSuite {
       _ <- storage.initializeProjection
       _ <- repository.commit(TestSupport.op("p:pool"),TestSupport.Bot,TestSupport.Now)
       hub <- LiveHub.create
-      http=new Http(()=>auth,new ItemService(repository,(_,_)=>IO.unit),hub,None,retrieval,new AccountService(storage.accounts,()=>auth,imperative))
+      http=new Http(()=>auth,new ItemService(repository,(_,_)=>IO.unit),hub,None,retrieval,new AccountService(ponygirls.auth.UnitsOpen.counted(storage.accounts),()=>auth,imperative))
       ws <- WebSocketBuilder2[IO]
       get=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/get")).withEntity("""{"key":"p:pool","revision":null}""")
         .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+AliceToken),Header.Raw(CIString("Content-Type"),"application/json"))

@@ -15,6 +15,7 @@ class ClickHousePurgeTest extends PurgeTest with OnClickHouse {
     assertEquals(clickhouse.rowsOf(f.namespace, id), Vector.empty)
   }
 }
+class ClickHouseProjectedAgainTest extends ProjectedAgainTest with OnClickHouse
 class ClickHouseIndexingPreferenceGateTest extends IndexingPreferenceGateTest with OnClickHouse {
   /** What a query by words can reach in the table the text index is over: for each source the chunks an index without
     * account control reads, which for a parked head are those of the head before it. */

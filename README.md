@@ -692,10 +692,13 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
     by hand; nothing of the unselected store is waited for or read.
   - Selecting a store moves no data: a start on a new store starts empty (the
     migration tool is not built yet).
-  - **A start takes time that grows with the store.** On ClickHouse the
-    server visits every item before it listens: about 24 ms an item, 71.9 s
-    at 3 000 items against 11.4 s on PostgreSQL (`haystack/server/README.md`,
-    "The native executable"). `migrate` does not grow with the store (about
+  - **A start takes time that grows with what it has to project.** The
+    server visits every item before it listens. On ClickHouse an item whose
+    projection the index holds costs a share of a page's reads, 1.5 to 1.8 s
+    for a store of 3 000 items against 11.4 s on PostgreSQL; an item it has to
+    project, as every item after an import or under a corpus policy of
+    another name, costs 22 to 38 ms (`haystack/server/README.md`,
+    "The projection at a start"). `migrate` does not grow with the store (about
     0.13 s), so the migrate unit, a oneshot with a start bound of 180 s here
     and none on NixOS, is not concerned. The server's unit sets no `Type=`
     in either module family and has no readiness protocol: by systemd's

@@ -20,10 +20,13 @@ engine.staging[A](work: Staging => A): IO[A]                       // staging ou
 engine.faulted: IO[Unit]                                           // ends once the engine met its fault: the service stops
 view.head; view.stamp                                              // the snapshot: the head and the server's clock
 view.get(kind, key): Option[Row]; view.range(KeyRange(kind, prefix, beyond, limit, reverse)): Vector[Row]
+view.getAll(keys: Seq[(kind, key)], ranges: Seq[KeyRange]): Found(rows: Vector[Option[Row]], ranges: Vector[Vector[Row]])
 view.staged(table, namespace, source, stage, from, limit): Vector[StagedRow]
 view.select(SnapshotQuery(text, tables: List[SnapshotTable(name, kind, prefix)], parameters))(decode: Record => A): Vector[A]
+SnapshotTable.under(name, kind, prefixes); SnapshotQuery(text, tables, parameters, within = Some(5.seconds))
 view.put(Row(kind, key, body, Columns(s1, s2, n1, n2, t1, a1, a2))); view.delete(kind, key)
 view.relyOnLease(until); view.record(stage): String; view.staging.open(table, namespace, source): Stage
+view.attempt(work: => A): A                                        // a scope inside a writing unit: dropped unless work returns
 stage.insert(rows: Seq[StagedRow]); stage.rows; stage.id
 StagedTable(name, columns: List[StagedColumn])                     // Text, SearchableText, Vector(dimension)
 ClickHouseWait.await(endpoint, bound, report: String => Unit): Unit // a start's bounded wait for the server
@@ -52,6 +55,14 @@ In the design's terms; the Scaladoc of each type says the same at the place of u
   its opening read is not older than the bound (60 s), and no lease it relied on has ended.
 - **Staged rows** [5.7] are visible only through a committed unit that recorded their stage; a stage is recorded by at
   most one unit and only if every `INSERT` under it was acknowledged (I5).
+- **A scope inside a unit** (`view.attempt(work)`; X4 of the Chronicle design's section 7) is for an operation that
+  tries a mutation and answers a refusal without failing its unit. `work` runs once, at the call. When it returns,
+  what it wrote is the unit's like any other write. When it does not return (whatever it throws, which is passed on),
+  the unit is as it was when the scope began: its puts and deletes with their versions and their order, and the
+  earliest lease it relies on. Inside the scope a read sees the unit's writes and the scope's own. A unit with a
+  dropped scope reads, and sends in its one block, what the same unit sends without the scope, byte for byte, and the
+  scope's writes do not count for the unit's bounds. Scopes nest. A scope is no unit: nothing is committed when it
+  ends, and a read that failed inside it fails the unit, kept or dropped.
 
 What it does not guarantee: nothing waits between processes (the later commit is refused); a unit can fail although its
 `work` succeeded; after `outcome-unknown` the caller does not learn the outcome from that call.
@@ -98,6 +109,16 @@ code its store gives (`RetrievalStore.failureCode`, `StartFailure`); they never 
   beside the classes' codes, as `PostgresRetrieval.units` names its own kinds. Without that the engine's own failures
   are logged as `internal`.
 
+### What a dropped scope leaves
+
+Nothing in `control`. In the staged tables, every row that was inserted inside the scope: a staged `INSERT` is sent
+when it is made and is not taken back. A stage that the scope recorded is abandoned with it: it takes no more rows and
+no unit records it again, the same unit included. The put that would have named the stage is dropped with the scope,
+so no row of any state names it, and no reader that keeps I5 (stage ids are taken from rows of the state) reads its
+rows; `view.staged` and an adapter's statement would read them for a caller that passed the id all the same, as they
+read the rows of any stage nothing names. They stay in the table until collection removes the rows of stages that
+nothing names [5.8], which is not built. A stage that the scope opened and did not record is open as before.
+
 ## A start's wait for the server
 
 `ClickHouseWait.await(endpoint, bound, report)` is for a service on this engine what `DatabaseWait.await` is for one
@@ -143,12 +164,70 @@ parameters (`snapshot_…`) beside the adapter's.
 - Limits: the deadline is enforced through the declared tables, so each must be read (the engine checks only that the
   name occurs in the text); a declared table reads every version of its kind under its prefix, whatever the statement
   filters; the statement carries its own `LIMIT`; a `Record` is read inside `decode`.
+- A table of several prefixes (`SnapshotTable.under(name, kind, prefixes)`; the Chronicle design's M9) is one table:
+  the rows of the kind under any of its prefixes, a key once, read in one pass with a term on the primary key for
+  each prefix, where a table for each prefix is a read each. At most 128 prefixes.
+- A time bound of its own (`SnapshotQuery(…, within = Some(bound))`, whole milliseconds, an hour at the most): the
+  statement travels with that bound as its `max_execution_time` in place of every statement's 20 s, the server ends it
+  once it ran that long, and the read then fails `unit-too-long`, which ends the unit as a read after the snapshot's
+  deadline does (observed on 26.10.4.207: HTTP 408 with code 159, after 1.00 s and 0.50 s for bounds of 1 s and
+  0.5 s). It is the server's bound: the client waits for the answer as for any statement. A statement without a
+  bound of its own that the server ends at 20 s fails `store-unavailable`, as before.
 - Fails `unit-too-long` after the deadline and `store-unavailable` otherwise, with the server's exception code when the
   server refused the text (62 for a syntax error). Either ends the unit: it will not commit.
 - Is answered as it is written, as the engine's own statements are ("Settings it relies on"): no profile and no session
   leaves out, reorders or reshapes its rows, or answers an aggregate over nothing without its row or with a `NULL`. A
   statement that depends on another setting of SQL's meaning (`join_use_nulls`, `union_default_mode`) names it in a
   `SETTINGS` clause of its own.
+
+## Several reads in one statement
+
+`view.getAll(keys, ranges)` reads every key as `get` reads it and every range as `range` reads it, in the unit's state
+and in one statement (X2 of the Chronicle design's section 7, its 4.4): `Found(keys.map(get), ranges.map(range))`, with
+a writing unit's own puts and deletes applied as the two apply them. A unit that compares six rows before it writes is
+then four statements whatever it compares: the opening read, the reads, the block, the read-back.
+
+- **One pass.** The statement reads `control` once, by a condition on its primary key: the keys as one set of
+  `(kind, key)` tuples, each range as a term `kind = … AND startsWith(key, …)` with its bound. It takes the newest
+  version of each key at the snapshot, leaves out the deleted ones, and returns the rows of the keys and, of each
+  range, its first rows in its order. A range costs a read of every version under its prefix, whatever its limit, as
+  a declared table does.
+- **The unit's own writes** are applied on this side of the wire: a key the unit wrote is not asked (a call whose keys
+  are all the unit's own, and that asks no range, sends nothing); of a range the server is asked as many rows as its
+  limit and the unit's own writes inside it, each of which can take one committed row out of the range, and the unit's
+  puts and deletes are then laid over them in the order of the keys' UTF-8 bytes, the server's order.
+- **Framing.** The answer is one row whatever was found (an aggregate without a key): `weight` and ten arrays of one
+  length. A key that is absent is told by that row not holding it, never by a row that is missing. No row, more than
+  one, a body cut short, a row of another statement, a key that was not asked for, one key with two values, and rows
+  that do not measure what `weight` says are no answer: the read fails `store-unavailable`, and the unit with it.
+  No tuple leaves the statement, so no setting of how a tuple is written shapes the answer.
+- **Bounds** (`ReadLimits`). One call asks at most 1 024 keys and 128 ranges; its statement travels in at most
+  262 144 bytes (its text, and the kinds, keys, prefixes and bounds as the request line holds them: the server's
+  default `max_query_size`, a quarter of its default bound for a request line); and the rows its statement returns
+  measure at most a sixth of the engine's answer bound (`EngineConfig.maxAnswerBytes`; the measure is a block's, 512
+  bytes a row and its text in UTF-8; a sixth, because JSON may write a byte as six: 10.6 MiB in production). Beyond a
+  bound the call is refused with an `IllegalArgumentException` that names it, the first three before anything is
+  sent; the fourth is told by the answer itself, whose row then holds the weight and no rows. A refusal is no failed
+  read: the unit goes on and reads in smaller calls.
+- **Fails** as `get` and `range` do: `unit-too-long` after the snapshot's deadline, `store-unavailable` otherwise.
+
+What it costs against the same reads one by one, through the engine, in reading units (a temporary suite of slice
+X2, kept with its output under `.local/storage-ports/evidence/engine-reads-and-scopes/`; the nixpkgs server
+26.10.4.207, `control` of 263 964 rows in one part, 150 units of each shape, every unit with keys and ranges of its
+own so that no statement is sent twice, the two ways in alternating order; "rows" is what the server says it read):
+
+| Reads of a unit | Statements: one by one / in one | Rows the server read, median | One by one, ms, p50 (p90) | In one statement, ms, p50 (p90) |
+|---|---|---|---|---|
+| 2 keys | 2 / 1 | 32 518 / 16 259 | 16.3 (29.1) | 16.1 (22.2) |
+| 6 keys | 6 / 1 | 97 376 / 48 415 | 55.0 (71.5) | 23.8 (31.3) |
+| 6 keys and a range of 10 rows | 7 / 1 | 108 688 / 55 815 | 62.0 (96.2) | 25.4 (35.8) |
+| 8 keys and 2 ranges | 10 / 1 | 149 185 / 75 624 | 111.4 (146.7) | 37.8 (50.3) |
+| 64 keys and 16 ranges | 80 / 1 | 1 188 451 / 232 005 | 754.0 (1 055.2) | 94.4 (126.2) |
+
+The host's 1-minute load was 61 when the run began, 56 to 60 during the first four shapes and rose to 95 during the
+last: the figures show the order of the gain and no more. Two keys cost what two key reads cost; from six rows on the
+one statement takes less than half the time, and it reads about half the rows (a key read took two granules here,
+the one statement one for each key).
 
 ## The commit protocol
 
@@ -205,7 +284,7 @@ Readings of the text where it leaves a choice, each the more cautious one:
 | `fsync_after_insert = 1`, `fsync_part_directory = 1` | staged tables | a durable `control` row must not name staged rows a power loss could take: the design's 5.1 corrected (its "Corrections from the implementation") |
 | `async_insert = 0` | every statement | the default is 1 in this version [2.1] |
 | `wait_end_of_query = 1` | every statement | the status then tells of an error late in a statement [2.8]; observed here: 500 with the exception code, and without it 200 with a broken body |
-| `max_execution_time` (20 s) | every statement | a statement the client gave up is not stopped by that [2.8] |
+| `max_execution_time` (20 s) | every statement | a statement the client gave up is not stopped by that [2.8]. An adapter's statement with a bound of its own sends that bound instead, once |
 | `query_id`, a fresh one | every statement | an answer counts as the server's only if it names the statement's query id in `X-ClickHouse-Query-Id`. Measured [E20]: each sent under an id of its own, the engine's 26 kinds of statement (`CREATE TABLE`, `INSERT`, `SELECT`, an adapter's under `readonly = 2`) and its three refusals by a constraint were answered under that id in each of five framings: as the engine sends them; with `send_progress_in_http_headers` off and on; with `wait_end_of_query` off, progress headers off and on. So were four statements on one kept connection. A refusal arrives as 500 with code 469, and as 200 with the code in a header when progress headers are on. A proxy's own 200, and the answer to another statement, name no such id |
 | `timeout_overflow_mode`, `read_overflow_mode`, `result_overflow_mode`, `group_by_overflow_mode`, `sort_overflow_mode`, `set_overflow_mode`, `join_overflow_mode`, `transfer_overflow_mode`, `distinct_overflow_mode`, and the two `…_leaf` modes, all `throw` | every statement | with `break` (or `any`) a statement that reaches a limit answers 200 with a part of its result, or none, which would read as a smaller state; sent explicitly so that no profile of the server decides it |
 | `use_query_cache = 0`, `run_query_in_background = 0` | every statement | an answer is made for this statement, after it ran: with the first a slot was read as it had been read before a block landed in it; with the second an `INSERT` was answered 200 before it was written, and a refused one 200 as well [E21] |
@@ -216,6 +295,7 @@ Readings of the text where it leaves a choice, each the more cautious one:
 | `insert_deduplication_token = slot-<k>`, `insert_deduplicate = 1`, `deduplicate_insert = enable` | the commit | one block per slot [2.2, 5.2 step 3]. On 26.10 `deduplicate_insert` decides before `insert_deduplicate` is asked: with `disable` in a session, two units' blocks landed under one slot's token [E21] |
 | `max_insert_block_size = 1048449`, `max_insert_block_size_bytes = 0`, `min_insert_block_size_rows = 1048449`, `min_insert_block_size_bytes = 268402944`, `use_strict_insert_block_limits = 0` | the commit | one body is one block (I1) [2.1]: the thresholds a unit's bounds are taken from. With smaller ones in a session a unit of 40 row versions came in 40 blocks [E21] |
 | `max_threads = 1`, `max_insert_threads = 1` | the commit, a staged `INSERT`, point reads | thread counts derived from the cores cost milliseconds per small statement [2.7]; 8 to 14 ms per staged `INSERT` on 128 cores [E19] |
+| `max_threads = 1` | several reads in one statement | as a point read: the statement is for the rows a unit compares, not for a scan |
 | `insert_deduplication_token = <stage>/<n>`, `insert_deduplicate = 1`, `deduplicate_insert = enable` | a staged `INSERT` | a token of its own [5.2 step 2, 5.7]; a staged `INSERT` delivered twice landed twice with `deduplicate_insert = disable` in a session [E21] |
 
 ### What a profile or a session of the server can change
@@ -245,6 +325,18 @@ Examined and not sent:
 - `filter`: a wrapping `WHERE` over every `SELECT`. No parameter of a request replaces a profile's (the server joins
   them by AND, and an empty one is refused); only a `SETTINGS` clause inside the statement does, which the engine does
   not write into an adapter's text. See "What remains".
+- `use_query_condition_cache`, on by default in this version: for a part and a condition the server remembers the
+  granules that hold no matching row and skips them in later statements with that condition. By the rule above it
+  does not travel: it shapes no answer and no write. A part never changes, so what a condition did not match in a
+  part it never matches there; the condition's constants are part of what is remembered (a statement's parameters are
+  constants by then: the same statement with another key or another head is another condition); and a condition
+  whose set comes from a subquery, from external data or from a scalar subquery is not remembered at all. Observed
+  on 26.10.4.207 with the setting on and off, the answers equal (`…/evidence/engine-reads-and-scopes/probes/`,
+  slice X2): a parameter and a tuple list of parameters each left one entry in `system.query_condition_cache` per
+  value and answered the next value rightly; a set from a table that then changed, a set from external data that
+  then changed, a scalar subquery and `has` over a scalar subquery's array left none. What it changes is what a
+  repeated statement costs, which is why a measurement must not repeat a statement (the Chronicle design's section
+  1). It will have to be looked at again with collection [5.8], when rows of a part are deleted in place.
 - `send_progress_in_http_headers`, and `http_wait_end_of_query`, the server's own switch for the `wait_end_of_query`
   the engine sends: they change how an answer is sent, not what it says. With progress headers the server sends a
   refusal under status 200 with the exception code in a header, which the client reads as the refusal it is, and it
@@ -289,7 +381,8 @@ Facts about ClickHouse 26.10.4.207 that the code depends on and the design does 
   required; the read-back and the slot reads of the close and of the restart exit select `groupArray(commit_id)`, one
   row whatever the slot holds, so an empty slot is a row with no id; a page of the chain is one row of two arrays, so
   "no header" is a row with empty arrays; the registration, the commit and a staged `INSERT` read nothing and are
-  acknowledged by a 200 with an empty body. Zero rows, or more than one, on a framed read is `Answer.Unreadable`: the
+  acknowledged by a 200 with an empty body; several reads in one statement are one row of arrays, so "no such key" is
+  a row that does not hold it. Zero rows, or more than one, on a framed read is `Answer.Unreadable`: the
   statement is asked again (a slot, the stamp) or the unit fails `store-unavailable` before its block is sent (the
   opening read, the chain). Before this a 200 with `Content-Length: 0` on the read-back of a block that had landed made
   the writer send the block again for the next slot, and two headers named one `prev`. The server's own causes of a
@@ -384,7 +477,25 @@ commit, reads with and without rows and a refused unit under the two settings of
 leaves to the profile (progress headers, `http_wait_end_of_query`): each answer is read as the server's.
 `run_query_in_background` is not among them (no session can set it; experiment 21 sets it in a user's profile).
 `RandomisedSuite` is experiment 11 of the design: two writers that share only the table, a reader, five kills; bounded
-by counts of committed units and of kills.
+by counts of committed units and of kills. In one unit of three a writer first makes a transfer inside a scope that is
+dropped, and half of the transfers are made inside a scope that is kept: the audit finds no row and no delete of a
+dropped scope in the log.
+
+Several reads in one statement: `UnitMachineSuite` holds the statement's text and parameters, what a unit's own writes
+change of them, every way an answer can fail to be the one row, and the bounds; `EngineSuite` holds the reads equal to
+the same reads one by one, with and without a unit's own writes, the snapshot and its deadline, and the answer bound
+with text that JSON writes six times as long; `FaultSuite` forges the answer through the proxy (an empty 200, a 200
+without the query id, a body cut short, rows of another statement); `ProfileSuite` reads so under each setting the
+engine pins and each it leaves to the profile; `RandomisedSuite` makes the reads of its writers and its reader both
+ways under the kills, and has a second case without kills: 40 units of puts and deletes over keys whose bytes, code
+units and prefixes order differently, some inside scopes kept or dropped, with random keys and ranges read both ways
+before, inside and after each unit's writes and by a reader at each head, and the log held equal to a model.
+
+A scope inside a unit: `UnitMachineSuite` holds the statements of a unit with a dropped scope equal, byte for byte, to
+those of the same unit without it, and the order of a kept scope's rows; `EngineSuite` the rows the log holds
+afterwards, the unit's reads before, inside and after a kept and a dropped scope, the bounds and the lease;
+`StagedSuite` what a dropped scope leaves in a staged table; `FaultSuite` a commit in doubt, a lost answer and a lost
+slot of a unit with a dropped scope.
 
 The runner keeps the log of every local run, failed ones too, under `shared/clickhouse-runtime/target/validation-runs/`.
 One failed run there is of a case's first arrangement and not of the engine: `20261130T212256Z.okPHuu`, `FaultSuite`
@@ -398,11 +509,16 @@ Since `f763a051` the case makes the repeat wait in the proxy until the server is
 
 - Deletion and collection [5.8]: a logical delete is a version with `deleted = 1`; nothing is ever removed, neither
   superseded versions nor staged rows that nothing names.
-- Lease renewals outside the log [5.6], validation of read sets instead of refusal [5.4], several units in one block,
-  several point reads in one statement [5.9].
-- Canned reads other than a key, a key range and one stage. Everything else (a filter, an order, an aggregate or a
-  join over the typed columns, a lexical or semantic query over staged rows) is an adapter's own statement through
-  `select`; the engine writes none of them.
+- Lease renewals outside the log [5.6], validation of read sets instead of refusal [5.4], several units in one block
+  (X3 of the Chronicle design's section 7; collection is its X1).
+- A numeric column of a staged table (a part of X2 of the Chronicle design's section 7, its 2.3): it adds a case to
+  `StagedValue`, which the retrieval adapter matches exhaustively in two places, so it belongs to a slice that may
+  touch that adapter. Until then a number is staged as its digits in a text column and read through `toUInt64` in the
+  adapter's statement. A tokenizer of the adapter's choice for a text column's index is not built either (the owner's
+  decision on the literal search is pending).
+- Canned reads other than a key, a key range, several of both in one statement, and one stage. Everything else (a
+  filter, an order, an aggregate or a join over the typed columns, a lexical or semantic query over staged rows) is
+  an adapter's own statement through `select`; the engine writes none of them.
 - Layout changes and their version [P5], a store epoch [P6], a replicated cluster [5.10], ClickHouse Cloud.
 - Logging and metrics. A commit in doubt, a used-up token, a void header and an answer that did not name its query id
   are not reported anywhere but in the answers of the units; what was thrown after a block was sent is told as
@@ -419,8 +535,16 @@ For the adapter slices:
 - A lease is an instant of the server's clock in milliseconds, compared with `view.stamp` and passed to
   `relyOnLease`; `lease-ended` is the retrieval port's `stale-claim`.
 - Which failure an adapter passes on and which it turns into its port's own: "What an adapter does with them".
-- A `Stage` is recorded by one unit, whatever becomes of that unit: after a failed unit the rows are staged again under
-  a new stage.
+- A `Stage` is recorded by one unit, whatever becomes of that unit, and of the scope of the unit that recorded it:
+  after a failed unit, and after a dropped scope, the rows are staged again under a new stage.
+- No adapter uses `view.attempt` or `view.getAll` yet (slices X4 and X2 changed none). Where a scope fits what is
+  there: the account adapter keeps the first refusal of a row store and fails the whole unit once its work has
+  returned (`UnitRows.verify`), because what the refused call had written could not be dropped; Haystack's start-up
+  projection runs 32 items in one unit (`ClickHouseItemRepository.initializeProjection`), and one item whose
+  projection fails ends the unit of all of them; the retrieval port's publication is a savepoint on PostgreSQL
+  (`PostgresRetrieval`), and a row change checked before it is written here. Chronicle's `OwnerMutations.attempt` is
+  the first user planned. Where the reads fit: every unit that compares several rows before it writes (the account
+  adapter's row stores, the retrieval adapter's claim checks, Haystack's item commit).
 - `OwnedServer`, `TestDatabase`, `FaultProxy` and `Script` are test sources of this module: an adapter's module needs a
   test-to-test dependency on it to use them.
 - The check `clickhouse-runtime-jvm` is a member of `verify-haystack` (Haystack's ClickHouse storage is built on the
