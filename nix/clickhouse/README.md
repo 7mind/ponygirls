@@ -337,7 +337,8 @@ The provider's script prints one line on failure, a fixed reason without a value
 - `haystack-migrate-store-vm`: the cut-over of a deployment from the managed PostgreSQL to this provider through
   Haystack's NixOS module (`haystack/server/README.md`, "Through the Nix modules"): the key added by an activation
   beside a serving PostgreSQL deployment, the migration's unit as the key's restricted user, and the server on the
-  key afterwards.
+  key afterwards; then the way back, after which the key's database is a store that was left and takes no server
+  until it is emptied.
 - `clickhouse-unit-graph-vm`, `hm-clickhouse-unit-graph-vm`: the exported modules' units under real systemd in an owned
   VM, system and user, with explicitly synthetic consumers (the provider's own lifecycle, apart from any service): boot, the
   loaded credential read in its actual unit (NixOS), a consumer's restart, the server's restart, its kill and automatic
