@@ -42,12 +42,22 @@ trait RetrievalReads {
     * best, as many as the window, and fuses both ranks. `total` counts the sources among these candidates
     * ([[CountScope.CandidateWindow]], `rankingLimit` the most it can be); `offset` is below `rankingLimit`. `pending`
     * counts the sources in scope whose head has no publication under the profile yet. Hits carry the version,
-    * publication id, profile and embedding space they were built from, never the head's. */
+    * publication id, profile and embedding space they were built from, never the head's.
+    *
+    * '''A query that gives id prefixes''' ([[RetrievalQuery.under]]). The prefixes are a hint and never a filter of
+    * their own. When they hold every source in the query's scope, the query answers exactly what the same query
+    * without them answers, on every store: the same hits, count and `pending`. When they do not, it answers what the
+    * query without them would answer if some of the sources in its scope that lie under none of the prefixes were not
+    * in the index: which of them, all, some or none, is the store's and is not specified; a source in its scope under
+    * one of the prefixes is never left out, and no source outside its scope is ever found. A store may read only
+    * what lies under the prefixes (ClickHouse, where they fit its statement) or ignore them (the in-memory index,
+    * PostgreSQL). At most [[IdPrefixes.Max]] prefixes: more is no [[IdPrefixes]]. */
   def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage
   /** Whether the source is in the query's scope now and, in an account-controlled index, could be found in the query's
     * mode: for a lexical query when each owner of the head allows indexing, for a semantic or hybrid query when it has
     * a publication under the profile whose owners each allow it. `invalid` for a `now` outside [[EpochSeconds]]'
-    * bounds, here and for a hit. */
+    * bounds, here and for a hit. The query's id prefixes ([[RetrievalQuery.under]]) take no part, here and for a
+    * hit: the answer is that of the same query without them, whether the source lies under them or not. */
   def visible(query: RetrievalQuery,id: String): Boolean
   /** As `visible` for the hit's source and, in an account-controlled index, for the hit itself: the head (lexical) or
     * the publication (semantic, hybrid) still is the version and the publication the hit names. For the delivery of a
@@ -68,7 +78,7 @@ trait RetrievalReads {
     * those for which `backfillPublishedOwners` calls `ownersForVersion`. Empty in an index without account control.
     *
     * Each of `sources` is asked for by itself, as if it were the only one projected, and its id is given once, else
-    * `invalid`.
+    * `invalid`. The call takes no query, and so no id prefixes: it reads the sources it is given.
     *
     * '''One state, and where it is not.''' On a store whose units of work are snapshots or run one at a time (the
     * in-memory index, ClickHouse) the answer is from one state, as every call here. On a store whose unit of work
@@ -173,6 +183,11 @@ trait RetrievalUnit extends RetrievalReads {
     * of it stays current and nothing binds a later projection of the id to the earlier content: the same version with
     * other chunks is a new source. Nothing for an unknown id; repeating it changes nothing. */
   def purge(id: String): Unit
+  /** `purge` of each of `ids`, in their order, as one call: what the calls made one after another delete, and nothing
+    * else. A store may read what the purges need together instead of source by source. An id given twice is purged
+    * once and an unknown id is nothing, as for `purge`. The first refusal in the order of `ids` is the call's, and the
+    * unit is to be abandoned as after any failed call. */
+  def purgeAll(ids: Seq[String]): Unit
   /** Claims the due job of the first source by id, for `leaseSeconds` (1 to [[RetrievalUnit.MaxLeaseSeconds]], else
     * `invalid`) from now on the store's clock; None when no job is due or the index has no profile. A job is due
     * when it is queued and its earliest retry is not after `now` (read to the nearest microsecond), or when it was

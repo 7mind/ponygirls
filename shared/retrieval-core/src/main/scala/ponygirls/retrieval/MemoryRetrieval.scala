@@ -25,6 +25,7 @@ trait IndexingAllowance {
   * policy), or an account-controlled index over rows written by one that was not. `candidatesPerLeg`: the candidate
   * window of a leg of a semantic or hybrid query. `indexing`: the accounts' preferences; None for an index that is
   * not account-controlled. `clock`: the store's clock, which measures leases and the expiry of a claimed source.
+  * A query's id prefixes (`RetrievalQuery.under`) are ignored: every query reads every source of the namespace.
   *
   * Where it differs from PostgreSQL, and what therefore stays in the PostgreSQL-only suites:
   *  - Words. A chunk matches a text when each word of the text (runs of letters and digits, compared without case) is
@@ -158,6 +159,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
       encodable(id)
       rows=Namespace(rows.sources-id,rows.jobs.filterNot((_,job) => job.source==id),rows.generations.filterNot((_,generation) => generation.source==id),rows.chunks-id)
     }
+    def purgeAll(ids: Seq[String]): Unit = ids.foreach(purge)
     def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = {
       lease(leaseSeconds)
       val at=clock()
