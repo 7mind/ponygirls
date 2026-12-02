@@ -12,10 +12,6 @@ import scala.concurrent.duration.Deadline
 private[clickhouse] trait UnbuiltPorts extends SessionArchive with SessionReads {
   private def later(what: String, slice: String): Nothing = throw new NotBuilt(what, slice)
   // Jobs: claims, renewals, progress, checkpoints, the annotation ledger, failure records and holds (A2).
-  def defer(claim: Claim, totalWindows: Int): Boolean = later("SessionArchive.defer", "A2")
-  def renew(claim: Claim, leaseSeconds: Int): Boolean = later("SessionArchive.renew", "A2")
-  def authorizeModelDispatch(claim: Claim): Unit = later("SessionArchive.authorizeModelDispatch", "A2")
-  def progress(claim: Claim, completedWindows: Int, totalWindows: Int): Boolean = later("SessionArchive.progress", "A2")
   def fail(claim: Claim, code: String): Unit = later("SessionArchive.fail", "A2")
   def fail(claim: Claim, code: String, stage: IndexingStage): Unit = later("SessionArchive.fail", "A2")
   def holdTransient(claim: Claim, stage: Option[IndexingStage], deadline: Deadline): TransientOutcome = later("SessionArchive.holdTransient", "A2")
