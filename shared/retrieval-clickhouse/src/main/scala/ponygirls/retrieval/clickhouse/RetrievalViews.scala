@@ -86,6 +86,33 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     wanted.iterator.flatMap(key => found.get(key).map(key -> _)).toMap
   }
   protected def acceptedPrefix(key: String): String = key + "/"
+  /** The keys of the rows of `retrieval.accepted` of the sources under `keys`, by source, in the unit's state: read as
+    * [[held]] reads rows, by ranges of keys with a limit and never source by source. A read asks for
+    * [[RetrievalViews.RowsPerRead]] rows from the first source that is not answered yet on, or from the last row read
+    * of a source that has more. The rows of a source are neighbours, since no source's key with `/` after it begins
+    * another's; so a read answers every source whose rows lie before its last row, and every source when it returned
+    * fewer rows than it asked for. A read also returns the rows of other sources that lie among those asked for:
+    * they are left out here. */
+  protected def acceptedOf(keys: Iterable[String]): Map[String, Vector[String]] = {
+    val wanted = keys.toVector.distinct.map(acceptedPrefix).sorted
+    val read = Vector.newBuilder[String]
+    var next = 0
+    var beyond = Option.empty[String]
+    while (next < wanted.size) {
+      val rows = view.range(KeyRange(Names.Accepted, statements.prefix, Some(beyond.getOrElse(statements.before(wanted(next)))), RetrievalViews.RowsPerRead, reverse = false))
+      read ++= rows.iterator.map(_.key)
+      if (rows.size < RetrievalViews.RowsPerRead) next = wanted.size
+      else {
+        val last = rows.last.key
+        // The sources whose rows lie before the last row are answered; the source of the last row may have more.
+        next = wanted.indexWhere(prefix => prefix > last || last.startsWith(prefix), next) match { case -1 => wanted.size; case unanswered => unanswered }
+        beyond = Option.when(next < wanted.size && last.startsWith(wanted(next)))(last)
+      }
+    }
+    val asked = wanted.toSet
+    // A row's key is its source's key, `/`, the job and the stage: neither of the first two holds a `/` after the namespace's.
+    read.result().groupBy(key => key.substring(0, key.indexOf('/', statements.prefix.length) + 1)).collect { case (prefix, found) if asked(prefix) => prefix.dropRight(1) -> found }
+  }
   protected def acceptedKey(key: String, job: String, stage: String): String = s"$key/$job/$stage"
   /** What the job's `accept` calls added, by this claim or an earlier one. */
   protected def accepted(key: String, job: JobRow): Vector[AcceptedRow] = rows(Names.Accepted, acceptedPrefix(key) + job.id + "/").map(AcceptedRow.of)
@@ -240,7 +267,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       // A text without a word matches no chunk; an empty text matches every chunk, with score 0.
       if (query.text.nonEmpty && needles.isEmpty) RetrievalPage(Nil, 0L, CountScope.ExactMatches, None, 0L)
       else {
-        val (statement, decode) = statements.lexical(scope, Option.when(query.text.nonEmpty)(needles), query.offset, query.limit)
+        // The sources' rows are read under the query's id prefixes where it gives some that fit the statement.
+        val (statement, decode) = statements.lexical(scope, Option.when(query.text.nonEmpty)(needles), query.offset, query.limit, statements.beginnings(query.under, kinds = 1))
         val page = statements.answer(view.select(statement)(decode))
         RetrievalPage(page.hits.toList.map { found =>
           val head = Bodies.parse(Names.Source, found.named)
@@ -252,7 +280,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       val wanted = Singles.of(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)), configured.space.dimensions)
       val needles = words
       val hybrid = query.mode == RetrievalMode.Hybrid
-      val (statement, decode) = statements.ranked(scope, wanted.toList, hybrid, if (hybrid) needles else Vector.empty, query.offset, query.limit)
+      // The sources' rows and the publications, two kinds, are read under the query's id prefixes.
+      val (statement, decode) = statements.ranked(scope, wanted.toList, hybrid, if (hybrid) needles else Vector.empty, query.offset, query.limit, statements.beginnings(query.under, kinds = 2))
       val page = statements.answer(view.select(statement)(decode))
       RetrievalPage(page.hits.toList.map { found =>
         val named = PublicationRow.named(found.named)
@@ -439,6 +468,25 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     val key = keyOf(id)
     List(Names.Source, Names.Job, Names.Publication).foreach(kind => if (view.get(kind, key).nonEmpty) view.delete(kind, key))
     deleteAccepted(key)
+  }
+
+  /** `purge` of each, with what the purges read of the store read together: the sources' rows, their jobs and their
+    * publications by ranges of keys ([[held]]), and the rows of their jobs' accepted vectors the same way
+    * ([[acceptedOf]]). Sources that no other row lies between cost four ranges for each
+    * [[RetrievalViews.RowsPerRead]] of them, where `purge` of one costs three point reads and a range; a source that
+    * other rows separate from the one before it costs one range more of a kind at the most. What a range returns of a
+    * source that is not named is not deleted. An id given twice is one source. */
+  def purgeAll(ids: Seq[String]): Unit = {
+    ids.foreach(encodable)
+    val keys = ids.map(keyOf).distinct
+    if (keys.nonEmpty) {
+      val rows = List(Names.Source, Names.Job, Names.Publication).map(kind => kind -> held(kind, keys))
+      val accepted = acceptedOf(keys)
+      keys.foreach { key =>
+        rows.foreach((kind, found) => if (found.contains(key)) view.delete(kind, key))
+        accepted.getOrElse(key, Vector.empty).foreach(view.delete(Names.Accepted, _))
+      }
+    }
   }
 
   def claim(leaseSeconds: Int, now: Instant): Option[WorkClaim] = {
