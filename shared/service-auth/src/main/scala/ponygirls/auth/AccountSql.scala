@@ -16,9 +16,9 @@ object AccountSql extends AccountSqlOperations(AccountRules.standard) {
     * configuration manages it, a session's end. An older binary names its columns in every insert and reads by name:
     * it ignores them, and the rows it writes get the standard values (`{api}`, false, no end) by the defaults. */
   private val Added = Vector(
+    ("ponygirls_account_sessions", "expires_at", "ADD COLUMN expires_at timestamptz"),
     ("ponygirls_account_tokens", "scopes", "ADD COLUMN scopes text[] NOT NULL DEFAULT '{api}'"),
-    ("ponygirls_account_tokens", "managed", "ADD COLUMN managed boolean NOT NULL DEFAULT false"),
-    ("ponygirls_account_sessions", "expires_at", "ADD COLUMN expires_at timestamptz"))
+    ("ponygirls_account_tokens", "managed", "ADD COLUMN managed boolean NOT NULL DEFAULT false"))
   /** Which of the added columns the tables have, each as `table.column`: one read of the catalog, which takes no
     * lock on the tables. */
   private[auth] def addedColumns(c: Connection): Set[String] = Sql.rows(c, """SELECT t.name || '.' || a.attname FROM (VALUES ('ponygirls_account_tokens'), ('ponygirls_account_sessions')) AS t(name)
@@ -29,8 +29,22 @@ object AccountSql extends AccountSqlOperations(AccountRules.standard) {
   /** Idempotent. The tables of account schema 2, and the columns added to them since: each `ALTER TABLE` runs only
     * when the catalog does not have its column (a change of the catalog with a constant default, without a rewrite of
     * the table, which holds the table exclusively until the caller's transaction ends), so a start that finds the
-    * columns reads the catalog and takes no lock on the tables. The schema's version stays 2: older binaries keep
-    * starting on a database this has touched. */
+    * columns reads the catalog and takes no lock on the tables for it. The schema's version stays 2: older binaries
+    * keep starting on a database this has touched.
+    *
+    * '''The order of its locks.''' The catalog's read and the `ALTER TABLE` come before the two
+    * `CREATE INDEX IF NOT EXISTS`: PostgreSQL takes `SHARE` on the table for such a statement before it looks for
+    * the index and keeps it until the transaction ends, and an `ALTER TABLE` behind it would upgrade that lock. A unit
+    * of a serving process that has read the table and then writes it would wait behind the `SHARE` while the `ALTER`
+    * waits for the unit: a deadlock, which PostgreSQL ends by failing one of the two. Asked first, `ACCESS EXCLUSIVE`
+    * waits while the transaction holds nothing on the table, and PostgreSQL lets the unit that read the table through
+    * to its write. The sessions' table is altered before the tokens', the order in which the account units reach
+    * them (a session is read before the tokens it issues, revokes or lists; the core ends an account's sessions
+    * before its tokens). What remains: a unit that holds the tokens' table and then needs the sessions' (a sign-in
+    * whose password is first looked up as a bearer's secret, `BearerSecretPasswords.Refused`) while this transaction
+    * has altered the sessions' table and waits for the tokens'. PostgreSQL ends one of the two after its
+    * `deadlock_timeout`: the first start of a release that adds a column is made with no other process of the service
+    * serving, or a request or the start itself may fail once and is made again. */
   def initialize(c: Connection): Unit = {
     Sql.exec(c, "SELECT pg_advisory_xact_lock(71393723)")
     Sql.exec(c, "CREATE TABLE IF NOT EXISTS ponygirls_account_schema(version integer PRIMARY KEY CHECK(version>0))")
@@ -41,17 +55,18 @@ object AccountSql extends AccountSqlOperations(AccountRules.standard) {
     Sql.exec(c, """CREATE TABLE IF NOT EXISTS ponygirls_account_sessions(
       id text NOT NULL UNIQUE, owner text NOT NULL, digest text PRIMARY KEY CHECK(digest ~ '^[0-9a-f]{64}$'),
       password_identity text NOT NULL CHECK(password_identity ~ '^[0-9a-f]{64}$'))""")
-    Sql.exec(c, "CREATE INDEX IF NOT EXISTS ponygirls_account_session_owner ON ponygirls_account_sessions(owner)")
     Sql.exec(c, """CREATE TABLE IF NOT EXISTS ponygirls_account_tokens(
       id text PRIMARY KEY, owner text NOT NULL, digest text NOT NULL UNIQUE CHECK(digest ~ '^[0-9a-f]{64}$'),
       name text NOT NULL, created_at timestamptz NOT NULL, revoked boolean NOT NULL DEFAULT false)""")
-    Sql.exec(c, "CREATE INDEX IF NOT EXISTS ponygirls_account_token_owner ON ponygirls_account_tokens(owner)")
     val held = addedColumns(c)
-    // One statement for each table that lacks a column, the tokens' first: none when the catalog has them all.
+    // One statement for each table that lacks a column, the sessions' first: none when the catalog has them all.
     Added.map(_._1).distinct.foreach { table =>
       val missing = Added.collect { case (`table`, column, clause) if !held(s"$table.$column") => clause }
       if (missing.nonEmpty) Sql.exec(c, s"ALTER TABLE $table " + missing.mkString(", "))
     }
+    // The indexes last: each of these takes SHARE on its table and keeps it, whether or not the index exists.
+    Sql.exec(c, "CREATE INDEX IF NOT EXISTS ponygirls_account_session_owner ON ponygirls_account_sessions(owner)")
+    Sql.exec(c, "CREATE INDEX IF NOT EXISTS ponygirls_account_token_owner ON ponygirls_account_tokens(owner)")
     if (versions == Vector(1)) Sql.exec(c, "UPDATE ponygirls_account_schema SET version=? WHERE version=1", schemaVersion)
     else Sql.exec(c, "INSERT INTO ponygirls_account_schema(version) VALUES(?) ON CONFLICT DO NOTHING", schemaVersion)
   }
