@@ -7,7 +7,7 @@ import * as sdk from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai';
 import { checkpoints, historyText } from '../src/report.ts';
 import { COMMENT_RESPONSE_TYPE, COMMENT_TYPE, COMMENTS_TYPE, commentRecord, savedComments, undeliveredComments } from '../src/comments.ts';
-import { BUILT_IN_QUESTIONS, FileQuestionStore } from '../src/questions.ts';
+import { BUILT_IN_QUESTIONS, FileQuestionStore, SessionQuestionStore } from '../src/questions.ts';
 import { INQUIRY_TYPE, STATE_TYPE, stateOnBranch } from '../src/state.ts';
 import { readMemory, textDigest } from '../src/memory-core.ts';
 import { EDIT_TYPE, currentSet } from '../src/current.ts';
@@ -525,6 +525,16 @@ test('real Pi without a questions file asks the built-in question that ships swi
   await f.session.prompt('/cuckoo inquire now'); await f.session.waitForIdle();
   assert.match(checkpoints(f.manager.getBranch())[1].error, /answers/);
   assert.equal(existsSync(file), false, 'asking never creates the file');
+  // Switched off for the session: the switch is in the session file, the next inquiry is the base one.
+  await f.session.prompt('/cuckoo questions off limit');
+  assert.equal(f.notifications.at(-1)[0], `Cuckoo: standing question limit switched off in the session scope; it is off · session: ${limit.question}`);
+  assert.equal(existsSync(file), false);
+  const reopened = sdk.SessionManager.open(f.manager.getSessionFile());
+  assert.deepEqual(new SessionQuestionStore({ appendEntry() { assert.fail('a read does not write'); } }, reopened).read(), { questions: [], enabled: { limit: false } });
+  f.replies.push({ text: report, tokens: 20300 });
+  await f.session.prompt('/cuckoo inquire now'); await f.session.waitForIdle();
+  assert.doesNotMatch(JSON.stringify(f.contexts.at(-1).messages.at(-1)), /Standing questions as JSON/);
+  assert.equal(checkpoints(f.manager.getBranch())[2].error, null); assert.equal(checkpoints(f.manager.getBranch())[2].report.answers, null);
   assert.equal(f.replies.length, 0); assert.deepEqual(f.errors, []);
 });
 
