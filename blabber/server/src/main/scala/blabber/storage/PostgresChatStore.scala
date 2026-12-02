@@ -360,6 +360,8 @@ object PostgresChatStore {
       }
     }
     def indexSource(source: SourceProjection): Unit = index.put(c, source)
+    // The statements of `indexSource` for each source, in the order given: this index is asked nothing beforehand.
+    def indexSources(sources: Vector[SourceProjection]): Unit = sources.foreach(indexSource)
     def purgeSource(id: String): Unit = index.purge(c, id)
     def absent(room: String, seenBefore: Instant, at: Instant): Int =
       update(c, "UPDATE participants SET state='left',left_at=? WHERE room_id=? AND state='active' AND GREATEST(last_seen_at,active_since)<?", at, room, seenBefore)
