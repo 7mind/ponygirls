@@ -70,6 +70,9 @@ object HaystackKinds {
     * `initializeProjection` say that it was left, and for which store: the origin its import's row names) nor an
     * earlier one (to which it is a layout it does not know). Nothing writes the number again: the store is emptied. */
   val RetiredLayout: String = LayoutVersion.toString + "/retired"
+  /** Whether a layout's row is of a store that was left, by this build or by one of another layout number: such a
+    * store stays left for every build, which neither starts on it nor goes on with its import. */
+  def retiredLayout(body: String): Boolean = body.matches("[0-9]{1,9}/retired")
 }
 
 private[clickhouse] object Keys {
