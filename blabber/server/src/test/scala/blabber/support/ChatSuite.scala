@@ -10,14 +10,16 @@ import scala.concurrent.duration.*
   * alike. The routes' fixture counts the units (`blabber.http.Routes.over`). */
 abstract class ChatSuite extends munit.FunSuite with ponygirls.auth.DerivationsOutsideUnits {
   import cats.effect.unsafe.implicits.global
-  private val RunBound = 60.seconds
-  override val munitTimeout: Duration = RunBound + 30.seconds
+  /** How long one case of the suite may run: a value of the leg the suite runs on (owner decision Q297), stated by the
+    * leg with its cost. A suite of a leg gives its leg's; every other suite has [[ChatSuite.Bound]]. */
+  protected def bound: FiniteDuration = ChatSuite.Bound
+  override def munitTimeout: Duration = bound + 30.seconds
   /** How long [[eventually]] polls before it reports that the state was never reached. */
   private val EventuallyBound = 30.seconds
 
   /** A test body blocks its thread, which munit's own timeout cannot interrupt: a program that never ends fails here. */
   def run[A](program: IO[A]): A =
-    program.timeoutTo(RunBound, IO.raiseError(new AssertionError(s"the test did not end within $RunBound"))).unsafeRunSync()
+    program.timeoutTo(bound, IO.raiseError(new AssertionError(s"the test did not end within $bound"))).unsafeRunSync()
   /** A refusal with `code` and without a reason (ruling R27: a reason only where the contract lists one). */
   def expectFault[A](program: IO[A], code: FaultCode): IO[Fault] = refusal(program, code, None)
   /** A refusal with `code` and `reason`. */
@@ -32,4 +34,9 @@ abstract class ChatSuite extends munit.FunSuite with ponygirls.auth.DerivationsO
     def poll: IO[Unit] = condition.flatMap(reached => if (reached) IO.unit else IO.sleep(2.millis) *> poll)
     poll.timeoutTo(EventuallyBound, IO.raiseError(new AssertionError("never reached: " + what)))
   }
+}
+object ChatSuite {
+  /** The bound of a case on the in-memory store, behind the store that writes later and on PostgreSQL, and of every
+    * suite that runs on one store or on none. */
+  val Bound: FiniteDuration = 60.seconds
 }

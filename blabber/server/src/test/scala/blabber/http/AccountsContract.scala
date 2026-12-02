@@ -28,6 +28,8 @@ final class AccountsFixture(val routes: Routes, val hooks: HookedStore, val acco
   * caller's check on the chat transaction's connection). */
 trait AccountsWorld {
   def label: String
+  /** How long one case on this leg may run (owner decision Q297). */
+  def bound: scala.concurrent.duration.FiniteDuration = blabber.support.ChatSuite.Bound
   def fixture(live: LiveLimits, told: Boolean): Resource[IO, AccountsFixture]
 }
 /** The in-memory chat store and the shared module's in-memory account store. `store`: the chat store the routes get,
@@ -66,6 +68,19 @@ object PostgresAccountsWorld extends AccountsWorld {
   }
 }
 
+/** One owned ClickHouse database for the chat rows and the accounts: the account adapter's rows, Blabber's record of
+  * declared ids in the installing unit, the caller judged from the account rows of the chat unit's view. */
+object ClickHouseAccountsWorld extends AccountsWorld {
+  val label = "clickhouse"
+  override val bound: scala.concurrent.duration.FiniteDuration = blabber.support.ClickHouseAdapter.bound
+  def fixture(live: LiveLimits, told: Boolean): Resource[IO, AccountsFixture] = blabber.support.ClickHouseAdapter.database.flatMap { database =>
+    blabber.support.ClickHouseAdapter.engine(database).flatMap { engine =>
+      Routes.over(Fixtures.limits, chat => new HookedStore(chat), live, blabber.support.ClickHouseAdapter.backend(engine), told, SearchSetup.lexical, None)
+        .map((routes, hooks) => new AccountsFixture(routes, hooks, blabber.support.ClickHouseAdapter.accountRows(engine)))
+    }
+  }
+}
+
 /** Accounts in the server (unit U8) over HTTP, written once and run on both account stores: every route, the live
   * upgrade and the account plane's routes against every kind of caller, the administrator's power on a browser session
   * only, bearer secrets refused as passwords, the login guard's `Retry-After`, and what a revocation, a sign-out, a
@@ -74,6 +89,8 @@ object PostgresAccountsWorld extends AccountsWorld {
   * behind barriers, never by polling. No assertion shows a body, a cookie or a credential: replies print their status
   * only, and the clues are fixed text, routes and codes. */
 abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = world.bound
   private def check(name: String, told: Boolean = true)(body: AccountsFixture => IO[Unit]): Unit =
     test(s"$name [${world.label}]") { run(world.fixture(Fixtures.live, told).use(body)) }
   /** The reply of `what` is 200; on failure its status and code, nothing else. */
@@ -779,3 +796,4 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
 final class MemoryAccountsSuite extends AccountsContract(MemoryAccountsWorld)
 final class PostgresAccountsSuite extends AccountsContract(PostgresAccountsWorld)
 final class BatchingAccountsSuite extends AccountsContract(BatchingAccountsWorld)
+final class ClickHouseAccountsSuite extends AccountsContract(ClickHouseAccountsWorld)
