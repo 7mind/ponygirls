@@ -485,9 +485,10 @@ has no `-by` row.
 `retrieval_vectors_<dimensions>` hold the chunks of the artifacts' names, paths and tags and their vectors
 `[R shared/retrieval-clickhouse/README.md:65-73]`. A manifest stays a row of `control`: it is at most one request
 long (`max_request_body_bytes`, 4 MiB by default `[R Config.scala:158]`), it must be whole or absent with its head,
-and one read returns it (16 ms for a row of 1 MiB fetched whole `[C 6, experiment 05 B]`). The limits check of 2.5
-also refuses a `max_request_body_bytes` above a quarter of the engine's answer bound (64 MiB
-`[C 6, experiment 05 B]`). `[I]`
+and one read returns it (16 ms for a row of 1 MiB fetched whole
+`[R docs/drafts/20261201-1717-chronicle-clickhouse-design/results/05_large_rows.txt:11]`). The limits check of 2.5 also
+refuses a `max_request_body_bytes` above a quarter of the engine's answer bound, 64 MiB
+`[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:36-37]`. `[I]`
 
 ### 3.3 The catalogue, the admission and the creator check as statements
 
@@ -627,3 +628,138 @@ whose file work, if it had any, is the same when made again.
 | A unit's reads follow every earlier unit's writes | the advisory lock under read committed | one state a unit; the queue; the slot |
 | A query delivers no hit of another version | the confirmation of each hit in the unit `[R Search.scala:156-160]` | the same calls, all of one state |
 | Durable when the answer is given | `COMMIT` | the synced part and the read-back; power loss not tested |
+
+## 4. The search
+
+**What `SearchStore` promises, and what it leaves to the store (Q254
+`[R docs/drafts/20261130-1135-storage-ports-plan.md:1047-1049]`).** Fixed by the port and by `SearchProjection`, the
+same on every store `[R Search.scala:74-130]`:
+
+- identities: one source an artifact id; the version is the SHA-256 of the artifact's wire form, its manifest's
+  paths and its expiry's bits; the audience is one principal for all managers; the owner is the creator;
+- stored data: the chunks (the name, each manifest path, each tag, the hostname, the project path, with their
+  provenance), the exact attributes (visibility, kind, creator, a key for each tag, hostname, project path), the
+  expiry as an exact number, and the snapshot of each projected version, which is what a hit of that version shows;
+- limits: a text of at most 4 096 characters, a page of at most `max_list_limit` hits, no cursor (a query with one
+  is refused) `[R Search.scala:140]`; scope (expiry at the query's instant, audience, filters, the owners' indexing
+  preferences) before every count and limit; `pending` for an artifact in scope whose vectors are not published;
+- delivery: a hit is delivered only after `visible` confirmed it and its snapshot was read in the same unit
+  `[R Search.scala:30-35]`.
+
+Backend-defined: the lexical query language, ranking, scores and the order of equal scores. The contract suites
+assert which artifacts are found, with what pinned metadata and counts, never a score
+`[R manure/backend/README.md:284-285]`.
+
+**Manure's search becomes rows of the shared retrieval adapter, and one kind of its own.** It is the shared
+retrieval port already, on both stores `[R PostgresSearch.scala:12-13]` `[R manure/backend/src/test/scala/manure/MemoryMetadata.scala:97-101]`.
+On the engine: `ClickHouseRetrieval("manure", profile, CandidatesPerLeg, Some(PreferenceRows(…)))` bound to the
+account adapter's preference rows of `IndexingService.Manure` by `IndexingPreferenceLayout`, as Haystack binds its
+own `[R shared/service-auth-clickhouse/README.md:119-134]`; `index.on(view)` inside the units of `Metadata` and
+`index.reads(view)` inside a query's `[R shared/retrieval-clickhouse/README.md:10-18]`; `SearchStore.indexing` is
+`index.units(engine)`. The snapshots are `manure.search-version` (3.2). Nothing else is Manure's own.
+
+**What a user of a ClickHouse deployment finds different** (allowed by Q254, to be said in the README):
+
+- The lexical rule is `words-v1`: every word of the text must be in a chunk, a word is a run of letters and digits,
+  no stemming, no query syntax `[R shared/retrieval-clickhouse/README.md:114-128]`. It is the in-memory index's rule,
+  on which `SearchContract` passes today, so its nine cases need no change `[I]`. PostgreSQL's English stemming and
+  `websearch` syntax are not there: `reports` does not find `report`.
+- The semantic leg is an exact scan of the vectors in scope `[R shared/retrieval-clickhouse/README.md:129-132]`.
+  **Manure's scope is the worst case for it**: every manager searches one audience, so a query without a filter
+  scans every vector of the index, and every manifest path is a chunk with a vector, up to 10 000 an artifact
+  `[R Search.scala:16-17, 94-98]`. At 0.5 to 1.4 s a GiB of vectors `[D 0]`, 250 000 paths of 1 024 dimensions are
+  a second a query; PostgreSQL walks an approximate index there. Question Q-M5.
+
+**Start-up's `reproject`** is the store's own operation `[R Search.scala:40-44]`. On PostgreSQL it is a transaction
+for each 1 000 artifacts that writes every match column and tag row again and calls `put` for each artifact
+`[R PostgresSearch.scala:53-67]`. On the engine it must cost what changed, as Haystack's start does since S2-H4
+`[R shared/retrieval-clickhouse/README.md:79-110]`: for a page of heads, the listed rows read by one range and
+written only where they differ, the snapshots by one range, and the index through `outstanding` and `putAll`, which
+read the sources' rows by ranges and stage nothing for a head that is projected as it is. A step is a bounded
+number of artifacts and of their chunks (Haystack: 32 items and 8 MiB a unit `[D 6.4]`). `backfillPublishedOwners`
+is called for each ready artifact today `[R Search.scala:122]`; what it costs on this store was not read (section
+11).
+
+**Cost of a query**: two units that only read; in the second, the index's statement, then for each hit `visible`
+and the snapshot's point read. Haystack measured a lexical query of 10 hits at 333 ms on this store against 12 ms
+on PostgreSQL, most of it the delivery check hit by hit `[R haystack/server/README.md:364-365]`
+`[R docs/drafts/20261130-1135-storage-ports-plan.md:1040-1041]`. Manure's has the same shape. `[I]`
+
+## 5. The root binding and the root migration on ClickHouse
+
+### 5.1 What stays outside the store
+
+The claim on the payload root, the root lease, the marker file, the Kubernetes authority and the verification of
+the root against the store's observation are file and API work of the process and do not change
+`[R RootOwnership.scala:22-60]` `[R RootIdentityMigration.scala:84-108]`. The store's part is three rows of
+`manure.root` (3.2) and the units of 3.4. A start goes through `Main.startup` as on PostgreSQL: observe, verify the
+root outside the store, lay out, adopt and compare in one unit `[R Main.scala:108-151]`.
+
+### 5.2 The fence that replaces the client sample (P6)
+
+**What the sample is for.** Each unit of the root commands first requires that PostgreSQL shows no other client
+backend of this database `[R PostgresRootSql.scala:29-30]`. On one kernel the claim on the root already excludes a
+second process of the service; the sample is what notices a server that runs elsewhere on the same store, as a pod
+that was not yet stopped on the node the volume came from (the cases "explicit migration handles a prior-node legacy
+binding", "the commands refuse while another client of the store is connected"
+`[R manure/backend/src/test/scala/manure/RootMigrationContract.scala:128, 387]`). It is one sample: it keeps nobody
+out afterwards, and it does not see a session of another role `[R RootBindingStore.scala:80-85]`.
+
+**What ClickHouse can show a service's user** `[O 01 C]`: not the running statements (`system.processes` is refused
+with code 497); no query or session log on the server the suites own; the writers registered in `incarnation`, but
+those are every writer since the server started, alive or dead. There is nothing to sample.
+
+**The fence.** A process remembers what its start accepted: the binding's bytes and the receipt (its plan's hash
+and status, or none), which `initialize` compared `[R Main.scala:146-150]`. Every unit of `Metadata` and of
+`SearchStore.indexing` that may write reads `manure.root`'s two rows in its own state and compares. If they are not
+what the start accepted, the unit fails `root-binding-changed`, writes nothing, and the process ends
+(`manure failure stage=serve code=root-binding-changed`), as it ends on `store-fault`; its next start goes through
+the whole verification. Because a writing unit lands only in the slot after the head it read (I6), nothing can be
+committed under the old binding once the migration's first unit, which writes the receipt, has landed: observed
+with the engine's statements for a writer that read the binding, lost the slot to the change, and for one that
+opened after it `[O 01 E]`.
+
+| | The sample (PostgreSQL, memory) | The fence (ClickHouse) |
+|---|---|---|
+| A server that runs elsewhere and is idle while the command runs | the command is refused, `migration-active-clients`; the operator stops the server | the command passes; the server fails its next writing unit and ends |
+| A server that connects after the sample | not noticed; it goes on under the binding it verified at its start | refused at its next writing unit, whenever that is |
+| A session of another account | not seen `[R PostgresRootBinding.scala:40-43]` | refused if it writes through this storage; an administrator's own statement is seen by nothing on either store |
+| Cost | one statement a unit of the commands | one point read in each writing unit (5 to 8 ms `[D 5.9]`), none once the unit's reads are one statement (X2) |
+| Not enforced in the mode `unsafe-off` | the mode ignores a stored binding `[R RootOwnership.scala:58]` | the same: no fence |
+
+Units that only read are not fenced: a root-identity migration changes the binding's form and never the root it
+names (`legacy.inode == observed.inode` is required of a plan `[R RootMigrationPlan.scala:15]`), so a reader
+serves the right bytes either way. `[I]`
+
+The two contract cases that hold the sample (`RootBindingContract` "every unit of work refuses while another client
+of the store is connected…" and the case of `RootMigrationContract` above
+`[R manure/backend/src/test/scala/manure/RootBindingContract.scala:256]`) stay cases of the stores that sample; the
+ClickHouse leg gets the fence's cases in their place (S2-M1). An alternative that keeps the sample's shape, presence
+rows with a lease, and one that moves the fence into the server, a store epoch as a fourth `CHECK`, are options of
+Q-M1; the second was tried as far as its statements go `[O 01 D]`.
+
+### 5.3 The store's name and number
+
+`RootMigrationDatabase` records the address, the account, and "the name and the number the store has for itself",
+so that a plan made for one store is stale on another `[R RootBindingStore.scala:68-72]`. On ClickHouse: the
+configured URL and user; the database's name; and the number of `manure.store`'s row, 63 bits drawn when `migrate`
+first lays the store out, as the in-memory store draws its own.
+
+ClickHouse has a number of its own for a database, and a service's user can read it: the row of its own database
+in `system.databases` and no other, with a UUID that stayed through a kill and a start of the server and was
+another for a database dropped and created under the same name `[O 01 A]` `[O 01 B]`. The row is preferred because
+it needs no system table and no particular database engine, and a cold copy of the server's directory carries it
+as it carries the UUID. Either keeps the sentence. `[I]`
+
+### 5.4 What the on-demand checks will need
+
+- `manure-portable-root` (the root authority and the root binding; a guest that runs the native executable with an
+  owned PostgreSQL `[R nix/tests/manure-portable-root.nix:1, 34]`): a second lane in which the probe's
+  configuration names ClickHouse and the guest starts the server of `with-owned-clickhouse.py`. The probe's steps
+  through the commands are the same; its step for another client changes with Q-M1. The guest's store image gains
+  the ClickHouse package.
+- `manure-vm` (the modules, the nginx and TLS edge, the Home Manager client): a variant with the managed provider
+  (`ponygirls.serviceClickhouse`) and `storage = "clickhouse"`, as `haystack-clickhouse-vm` is for Haystack
+  `[R docs/drafts/20261130-1135-storage-ports-plan.md:186]`.
+- Both are VM checks with deadlines inside the guest and need a quiet host
+  `[R docs/drafts/20261130-1135-storage-ports-plan.md:59-67]`.
