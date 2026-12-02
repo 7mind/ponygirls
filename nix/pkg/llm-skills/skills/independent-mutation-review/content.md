@@ -89,5 +89,4 @@ sample of the stated requirements, not coverage.
 
 ## Boundaries
 
-- The recipe rests on one task with one build tool; the causes in §4 on two
-  cases in one session.
+- The recipe rests on one task with one build tool.
