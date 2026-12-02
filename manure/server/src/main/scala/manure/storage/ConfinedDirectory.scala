@@ -271,8 +271,10 @@ final class ConfinedDirectory private (
     * must revalidate metadata under their process/DB exclusion before invoking.
     * Enumeration and each removed tree are independently bounded; overflow is
     * an explicit failure, never a claim that the pass completed.
-    * Each entry is looked up once in the set of the retained names ([[RawName]]),
-    * so the pass holds this monitor for a time linear in the entries and the names.
+    * Each entry is looked up once in a hash set of the retained names ([[RawName]]):
+    * while the names' hash codes differ, as those of artifact ids do, the pass holds
+    * this monitor for a time linear in the entries and the names. Names with one hash
+    * code share a bucket and are compared one by one: at worst the scan this replaced.
     */
   def cleanupChildren(name: RelativeName, keep: Set[String], maxEntries: Int, maxDepth: Int): Int = synchronized {
     require(maxEntries > 0 && maxDepth > 0, "positive cleanup bounds required")
