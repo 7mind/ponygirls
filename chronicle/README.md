@@ -174,8 +174,9 @@ only store a deployment can run on until the design's slice A7. Its code names n
 or SQL of PostgreSQL.
 
 ```scala
-ClickHouseEngine.resource(EngineConfig.production(Endpoint(uri, database, user, passwordFile)))   // one for a process and a database
-new ClickHouseStorage(engine, config, catalog, runtime, limits)   // ArchiveLifecycle & AccessEpochs & SessionArchive & SessionReads, as far as built
+val engineConfig = EngineConfig.production(Endpoint(uri, database, user, passwordFile))
+ClickHouseEngine.resource(engineConfig)                                                    // one for a process and a database
+new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineConfig))   // ArchiveLifecycle & AccessEpochs & SessionArchive & SessionReads, as far as built
 ```
 
 **What exists.**
@@ -332,8 +333,21 @@ now in 640 to 1 252 bytes, whoever asks; `ClickHouseSessionReadsTest`).
 
 **Bounds.** A revision's messages, raw files and fragments are staged rows; the block of an ingest holds the
 revision's row, with the envelope (the request without messages and files) and the files' paths, and a dozen small
-rows. The storage keeps no row that a read of its engine could not return (`StorageLimits`, which the wiring gives
-the engine's answer bound):
+rows. The storage keeps no row that a read of its engine could not return (`StorageLimits`).
+
+**The limits are the engine's, and a wiring states them.** `ClickHouseStorage` takes its limits without a default,
+and there is no constant of production's: a wiring makes them by `StorageLimits.of(engineConfig)`, from the one
+`EngineConfig` it opens the engine with (the design's slice A7; the suites' fixture does so). That takes the
+engine's answer bound (`maxAnswerBytes`) and the most the engine lets a statement's own time bound be (how long its
+server lets a statement run, or its client's wait less a second, whichever is less: 20 s in production), and adds
+the ports' two bounds, the 5 seconds of an admitted read's statement and the server's bound of a staged row. Limits
+whose admitted statement is bounded beyond the engine's are refused where they are stated, an
+`IllegalArgumentException`: the engine refuses such a statement where a unit runs it, so every admitted read failed.
+What cannot be checked is that the configuration given is the engine's own, since the engine does not tell an
+adapter its configuration (an accessor would remove the second copy). With the answer bound of an engine that
+accepts more, the storage keeps a revision whose row no read of its engine returns: the description of that
+revision and every later ingest of its source fail `Unavailable`, each time (`ClickHouseIngestTest`, on an engine
+of 1 MiB answers: under its own limits the request is refused `UnitTooLarge`; under production's it is kept).
 
 - **A revision's row** measures at most a sixth of the engine's answer bound, by the engine's measure of a row (512
   bytes and its text in UTF-8): 11 184 725 bytes in production, where an answer is 64 MiB. That is what the engine

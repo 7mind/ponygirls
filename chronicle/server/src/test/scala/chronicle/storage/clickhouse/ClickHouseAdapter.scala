@@ -6,7 +6,7 @@ import chronicle.api.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.{Clock, Instant}
 import java.util.UUID
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, FaultProxy, OwnedServer, ReadView, RecordingWire, SnapshotQuery, TestDatabase, UnitLimits, Wire, WireAnswer, WireRequest}
+import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, FaultProxy, OwnedServer, ReadView, RecordingWire, SnapshotQuery, TestDatabase, UnitLimits, Wire, WireAnswer, WireRequest}
 import scala.concurrent.duration.FiniteDuration
 
 /** A database of its own on the ClickHouse server the runner owns (`nix/tests/with-owned-clickhouse.py`, started by
@@ -34,11 +34,20 @@ final class ClickHouseFixture extends AutoCloseable {
     val wire = new AnsweredWire(db.wire())
     opened(Engines.over(db, Engines.Units, wire)) -> wire
   }
-  /** An engine whose client accepts answers of `answerBytes` at the most, where production's accepts 64 MiB. */
-  def answering(answerBytes: Long): ClickHouseEngine = opened(ClickHouseEngine.resource(Engines.config(db, Engines.Units).copy(maxAnswerBytes = answerBytes)))
-  /** A storage over `engine`, as a server configured with `config` has it. */
-  def storage(engine: ClickHouseEngine, config: Config): ClickHouseStorage = storage(engine, config, StorageLimits.production)
-  /** The same with these limits in the place of production's. */
+  /** An engine opened with the suites' configuration as `change` made it, with the limits of a storage on that engine. */
+  def configured(change: EngineConfig => EngineConfig): (ClickHouseEngine, StorageLimits) = {
+    val config = change(Engines.config(db, Engines.Units))
+    // The limits first: a configuration that a storage has no limits on opens no engine.
+    val limits = StorageLimits.of(config)
+    opened(ClickHouseEngine.resource(config)) -> limits
+  }
+  /** The limits of a storage on an engine of the suites' configuration, stated from that configuration as a wiring
+    * states them: every engine this fixture opens has its answer bound and its bounds of a statement, which are
+    * production's, but one that [[configured]] opened with others. */
+  val limits: StorageLimits = StorageLimits.of(Engines.config(db, Engines.Units))
+  /** A storage over `engine`, an engine of the suites' configuration, as a server configured with `config` has it. */
+  def storage(engine: ClickHouseEngine, config: Config): ClickHouseStorage = storage(engine, config, limits)
+  /** The same with these limits: another bound of the ports', or the limits of an engine of another configuration. */
   def storage(engine: ClickHouseEngine, config: Config, limits: StorageLimits): ClickHouseStorage = new ClickHouseStorage(engine, config, IndexProfileCatalog.current(config), global, limits)
   def storage(engine: ClickHouseEngine): ClickHouseStorage = storage(engine, ClickHouseFixture.config)
   /** A storage over an engine of its own. */
