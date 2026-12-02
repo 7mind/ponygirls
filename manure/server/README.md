@@ -97,7 +97,7 @@ or actual static native process. The probe exits **0** only after every scenario
 passes; there is no old `REFUSED`/exit-2 gate. It exposes no server routes and uses
 synthetic temporary storage (plus read-only `/dev/null` type rejection).
 
-The 42 active, specified/regression-origin scenarios cover literal Unicode and
+The 43 active, specified/regression-origin scenarios cover literal Unicode and
 malformed-input policy, IO/EOF/ranges/size/truncate, fsync/mkdir/rename, safe existing read/write
 and readonly handles, symlink roots/ancestors/parents/leaves, root replacement,
 pinned file lifetime, no release on failed root close, raw invalid-UTF8 cleanup and
@@ -106,13 +106,14 @@ actual FIFO/device rejection, cross-process contention and forced-death release,
 two-direction Python-stdlib claim interoperability through inode rename,
 and the root lease's two kinds.
 The lease scenarios run threads of their own and assert nothing by letting time pass: a thread hands over through a
-latch, and "it waits" is the thread's state, read (blocked at a monitor, or waiting without a bound). The 30 seconds a
-hand-over is waited for only end a scenario whose lease is wrong with a failure, where it would hang otherwise; the
-scenario's threads are daemons. For both kinds: the claim retained without an open file, a body's second entry, and
-one more while a `close` waits for the body. For the shared kind: a second body beside the first, a body entered and
-ended while the directory's monitor is held (what every directory operation holds), `close` after every body in
-progress, a root replaced under a body that is inside. For the exclusive kind: a second body, a body beside a held
-directory operation, and another thread's directory operation beside a body, each observed to wait.
+latch, and "it waits" is the thread's state, read (blocked at a monitor, or waiting without a bound). The 9 seconds a
+hand-over is waited for only end a scenario whose lease is wrong with a failure, where it would hang otherwise: each
+scenario runs on a daemon thread that its case waits 27 seconds for, so a lease that blocks anything fails that case
+and the cases after it run. For both kinds: the claim retained without an open file, a body's second entry and one
+more while a `close` waits for the body, a root replaced under a body that is inside. For the shared kind: a second
+body beside the first, a body entered and ended while the directory's monitor is held (what every directory operation
+holds), `close` after every body in progress. For the exclusive kind: a second body, a body beside a held directory
+operation, and another thread's directory operation beside a body, each observed to wait.
 Special-file tests execute in killable children with 15-second deadlines; readiness
 output and process waits are bounded. These are controlled real-OS
 **Behavioral-Active × Blackbox/Effectual × Good-Communication** contracts, not fake
