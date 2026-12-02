@@ -3,7 +3,7 @@ package haystack.storage
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
-import haystack.domain.QualifiedId
+import haystack.domain.{Fault, ItemMetadata, QualifiedId}
 import haystack.query.{Search, SearchInput, SearchSort}
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import haystack.storage.ClickHouseStorageAdapter.{Observed, Store}
@@ -354,8 +354,12 @@ final class ClickHouseItemsTest extends ContractSuite {
     * opening read, the weights, the items (one more is asked for where no weight says that none follows). */
   private def read(rows: Int, weights: Int, items: Int): Vector[String] =
     Vector(Observed.Opening, Observed.range(HaystackKinds.Weight, rows + 1), Observed.range(HaystackKinds.Item, if (weights > items) items else items + 1))
+  /** The unit of a start's first page: after its opening read it reads the store's layout row by its key, which
+    * says whether an import of the store has not ended ([[StoreImport]]), and then its page. No other unit of a start
+    * reads that row. */
+  private def first(page: Vector[String]): Vector[String] = page.head +: Observed.key(HaystackKinds.Store) +: page.tail
 
-  test("a start on a store whose items the index holds as they are projected sends five statements for a page and none for an item, and writes nothing: a page is 32 items, then twice as many as the page before, each read by ranges of keys with a limit; no unit commits and nothing is staged") {
+  test("a start on a store whose items the index holds as they are projected sends one statement for the start, five for a page and none for an item, and writes nothing: the first page's unit reads the store's layout row, by which a store in the middle of an import is refused; a page is 32 items, then twice as many as the page before, each read by ranges of keys with a limit; no unit commits and nothing is staged") {
     run(ClickHouseStorageAdapter.processes(1).use { case (db, stores) =>
       val (store, wire) = stores.head
       // Pages of 32 and of 64 items, and the 4 that are left for a page of up to 128.
@@ -371,10 +375,11 @@ final class ClickHouseItemsTest extends ContractSuite {
         sent <- IO(wire.sent.drop(before._2))
         counts <- IO(wire.counts.zip(before._1).map(_ - _))
         after <- (heads(db), slot(db), written(db, at)).tupled
-        // The tables of the engine and of a lexical index, each made where it is not there; then the three pages.
-        _ = assertEquals(sent, Vector.fill(4)(Observed.Created) ++ read(32, 33, 32) ++ asked(32) ++ read(64, 65, 64) ++ asked(64) ++ read(128, 4, 4) ++ asked(4))
-        _ = assertEquals(sent.size, 4 + 5 * 3, "five statements for each of three pages")
-        _ = assertEquals(counts, Vector(4 + 5 * 3, 3, 0, 3), "statements, units opened, blocks, units that ended without one")
+        // The tables of the engine and of a lexical index, each made where it is not there; then the three pages, of
+        // which the first reads the store's layout row before its items and the other two do not.
+        _ = assertEquals(sent, Vector.fill(4)(Observed.Created) ++ first(read(32, 33, 32)) ++ asked(32) ++ read(64, 65, 64) ++ asked(64) ++ read(128, 4, 4) ++ asked(4))
+        _ = assertEquals(sent.size, 4 + 1 + 5 * 3, "one statement for the start and five for each of three pages")
+        _ = assertEquals(counts, Vector(4 + 1 + 5 * 3, 3, 0, 3), "statements, units opened, blocks, units that ended without one")
         _ = assertEquals(wire.readsOf(Set(SourceRows, PublicationRows, JobRows)).drop(before._3).map(_._2), Vector(32L, 32L, 64L, 64L, 4L, 4L).map(Observed.Read.Range(_)))
         _ = assertEquals(after, (held, at, Vector.empty))
         _ = assertEquals(held.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(1)).toMap)
@@ -527,6 +532,67 @@ final class ClickHouseItemsTest extends ContractSuite {
         _ = assertEquals(after.view.filterKeys(left._1.keySet).toMap, left._1, "what the interrupted start projected is not projected again")
         hits <- Vector(1, 32, 33, 64, 65, count).traverse(i => found(storage, s"word$i"))
         _ = assertEquals(hits, Vector(1, 32, 33, 64, 65, count).map(i => List(ordered(i))))
+        settled <- slot(db)
+        _ <- storage.initializeProjection
+        _ <- (heads(db), slot(db)).tupled.map(assertEquals(_, (after, settled)))
+      } yield ()
+    })
+  }
+
+  /** Revision `number` of item `i` as an import brings it: the text a commit would have kept, the item's creation by
+    * `alice` and, of a revision after the first, `bot` as its author. */
+  private def imported(i: Int, number: Long, current: Boolean, title: String): RevisionSnapshot =
+    RevisionSnapshot(QualifiedId.decodeKey(ordered(i)), number, op(document = doc(title = title)).documentCanonical,
+      ItemMetadata(Now, "alice", Now.plusSeconds(number), if (number == 1L) "alice" else "bot"), "token-" + number, current)
+
+  test("the first start after an import, which leaves the index empty: while the import is unfinished a start is refused by its first unit, which has read the layout's row and no item; after its last unit a start whose process ends between two pages leaves the first page projected, and the next start, which the completed import's layout row does not refuse, reads that row once, finds the first page as it is and projects the rest; every imported item is projected once, under its current revision") {
+    run(ClickHouseStorageAdapter.processes(3).use { case (db, stores) =>
+      val ((importing, _), (first, dying), (second, wire)) = (stores(0), stores(1), stores(2))
+      val count = 70
+      // Every tenth item has two revisions: the import brings both, and a start projects the current one.
+      val revised = (10 to count by 10).toVector
+      val records = (1 to count).toVector.flatMap(i =>
+        if (revised.contains(i)) Vector(imported(i, 1L, false, s"word$i"), imported(i, 2L, true, s"word$i revised")) else Vector(imported(i, 1L, true, s"word$i")))
+      val target = importing.target(Policy, None, IndexingPolicy.defaults)
+      val storage = second.open(Policy, None, IndexingPolicy.defaults)
+      for {
+        _ <- target.beginImport(Activity, ImportSource("store-of-the-case", "content-of-the-case"), "start")
+        _ <- target.importRevisions(1L, records, "after the revisions")
+        // A server in the middle of the import: `migrate` is refused, and the projection too, by its first unit: the
+        // tables, then two statements, and nothing of an item.
+        unfinished <- storage.migrate(Activity).attempt
+        before <- IO(wire.sent.size)
+        refused <- storage.initializeProjection.attempt
+        _ = assertEquals((unfinished, refused), (Left(Fault("config", StoreImport.UnfinishedText)), Left(Fault("config", StoreImport.UnfinishedText))))
+        _ = assertEquals(wire.sent.drop(before), Vector.fill(4)(Observed.Created) ++ Vector(Observed.Opening, Observed.key(HaystackKinds.Store)))
+        _ <- target.completeImport(1L)
+        // The import wrote nothing of the index: no source has a row, and nothing is staged.
+        _ <- (heads(db), chunks(db)).tupled.map(assertEquals(_, (Map.empty[String, (String, String)], 0L)))
+        at <- slot(db)
+        // The first start: `migrate` finds the layout, the first page's unit commits, and the process is gone when
+        // the second page's unit opens.
+        opened = new java.util.concurrent.atomic.AtomicInteger
+        _ <- IO(dying.cut(request => Observed.name(request) == Observed.Opening && opened.incrementAndGet() == 3))
+        starting = first.open(Policy, None, IndexingPolicy.defaults)
+        ended <- (starting.migrate(Activity) *> starting.initializeProjection).attempt
+        _ = assertEquals(ended.left.map(Engines.storeCode), Left(Some("store-unavailable")))
+        left <- (heads(db), written(db, at)).tupled
+        _ = assertEquals((left._1.keySet, left._2), ((1 to 32).map(ordered).toSet, (1 to 32).toVector.map(i => SourceRows -> sourceKey(ordered(i))).sorted))
+        // Another process: the next start.
+        _ <- storage.migrate(Activity)
+        counted <- IO((wire.counts, wire.sent.size))
+        _ <- storage.initializeProjection
+        sent <- IO(wire.sent.drop(counted._2))
+        counts <- IO(wire.counts.zip(counted._1).map(_ - _))
+        after <- heads(db)
+        // The layout's row of the completed import is read by the first page's unit, once, and refuses nothing.
+        _ = assertEquals((sent.take(6), sent.count(_ == Observed.key(HaystackKinds.Store))), (Vector.fill(4)(Observed.Created) ++ Vector(Observed.Opening, Observed.key(HaystackKinds.Store)), 1))
+        // The page of 32 is held; then 32 and 6 items are projected, in two units.
+        _ = assertEquals((counts(1), counts(2), sent.count(_ == Observed.Staged)), (3, 2, count - 32))
+        _ = assertEquals(after.view.mapValues(_._1).toMap, (1 to count).map(i => ordered(i) -> version(if (revised.contains(i)) 2 else 1)).toMap)
+        _ = assertEquals(after.view.filterKeys(left._1.keySet).toMap, left._1, "what the interrupted start projected is not projected again")
+        hits <- (Vector(1, 32, 33, 64, 65, count).map(i => s"word$i") :+ "revised").traverse(found(storage, _))
+        _ = assertEquals(hits.map(_.toSet), Vector(1, 32, 33, 64, 65, count).map(i => Set(ordered(i))) :+ revised.map(ordered).toSet)
         settled <- slot(db)
         _ <- storage.initializeProjection
         _ <- (heads(db), slot(db)).tupled.map(assertEquals(_, (after, settled)))

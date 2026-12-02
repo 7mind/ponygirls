@@ -15,6 +15,8 @@ final case class MigrationRefused(version: String, reason: String) extends Runti
 object Migrations {
   private val NodeReplayRetired = "0007-node-replay-retired"
   private val versions = Vector("0001-initial", "0002-search", "0003-tags", "0004-scala-current", "0005-exact-numeric-query", "0006-tag-completion", NodeReplayRetired)
+  /** The migrations of a database this binary reads without changing its layout: all of these, and no other. */
+  private[postgres] def current: Set[String] = versions.toSet
   /** The constraint of 0007 would refuse such a row too, but only as a generic database failure with no count. */
   private def refuseNodeReplayRows(c: Connection): Unit = {
     val others = Sql.rows(c,"SELECT count(*) FROM write_requests WHERE digest_format IS DISTINCT FROM ?",Seq(OperationDigest.Format))(_.getLong(1)).head

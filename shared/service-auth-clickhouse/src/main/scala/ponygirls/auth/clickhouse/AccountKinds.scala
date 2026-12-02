@@ -40,4 +40,6 @@ object AccountKinds {
     * row's typed columns, which a statement of another adapter reads too ([[IndexingPreferenceLayout]]); its body is
     * empty. */
   val IndexingPreference = "account.indexing-preference"
+  /** Every kind of this adapter: a store that holds no row of them holds nothing of the accounts. */
+  val All: Vector[String] = Vector(Layout, User, Session, SessionId, SessionOwner, Token, TokenId, TokenOwner, ImperativeUser, Enrollment, IndexingPreference)
 }

@@ -1,6 +1,7 @@
 # Full JVM suites as exact-input checks (Tier F): each runs its suite runner on an owned PostgreSQL cluster in the sandbox
 # (clickhouse-runtime-jvm, service-auth-clickhouse-jvm, retrieval-clickhouse-jvm and haystack-clickhouse-jvm: on an owned
-# ClickHouse server; haystack-clickhouse-provisioned-jvm: on one the managed provider made).
+# ClickHouse server; haystack-clickhouse-provisioned-jvm: on one the managed provider made; haystack-both-stores-jvm: on
+# an owned cluster and an owned ClickHouse server together).
 { pkgs, squishLib }:
 let
   sources = pkgs.callPackage ../pkg/chronicle/source.nix { };
@@ -60,6 +61,16 @@ in {
     source = sources.haystackClickhouseJvmTests;
     nativeBuildInputs = [ ];
     runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash haystack/scripts/test-clickhouse.sh";
+    reports = [ "haystack/server/target/test-reports" ];
+  };
+  # Haystack's migration from PostgreSQL to ClickHouse (the configuration BothStoresSuites of haystackServer): the
+  # migration's contract on that pair of stores and `haystack-server migrate-store` as Main runs it, against a
+  # PostgreSQL cluster and a ClickHouse server the runner owns in one run.
+  haystack-both-stores-jvm = suite {
+    name = "haystack-both-stores-jvm";
+    source = sources.haystackBothStoresJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash haystack/scripts/test-both-stores.sh";
     reports = [ "haystack/server/target/test-reports" ];
   };
   # The provisioned lane: the storage engine and Haystack's storage as the restricted user of a database that the managed
