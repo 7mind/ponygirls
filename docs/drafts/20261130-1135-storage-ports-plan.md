@@ -15,8 +15,32 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-02 09:31 UTC, host clock)
+## State and how to resume (2026-12-02 10:01 UTC, host clock)
 
+- **Update 2026-12-02 10:01 UTC (read this first; the bullets below are older).** `main` is `455be7d1`.
+  The integration branch `agent/storage-ports-2` (head `c0a6bf6d` before this document's commit) holds
+  beyond it, each reviewed: C1 with C1-2, X2c, B2 with B2-merge, R1, **A0 (Chronicle's storage skeleton on
+  the engine)** and the README notice of the isolation defect. **A fifth landing of this head is being
+  prepared** (so that the notice reaches `main`; Log). **The security finding of 2026-12-02 (read the Log
+  entry of 09:50 UTC first): the managed ClickHouse provider that is on `main` does not isolate the
+  services of one server; Q309 asks the owner where the boundary goes and supersedes Q308.** **Approved
+  and not merged, each with a follow-up running before its merge:** S2-M2 (S2-M2-2: the interlock during
+  an automatic restart), L1 (L1-2: the initialiser's lock order), S2-PB3 (S2-PB3-2: a start's memory on
+  PostgreSQL). **Running** (ids in the Log entries of 06:19, 06:39, 06:46, 07:51, 09:23, 09:26, 09:50 and
+  09:56 UTC): S2-PC1 and A1 (Chronicle), X5 (power loss), X6 (the independent review's findings), X1a-E
+  (the engine's collection without a grant; the provider's README and a tripwire case), S2-M2-2, L1-2,
+  S2-PB3-2. Kept open for a follow-up once their question is answered: H7's agent (Q292) and G4's
+  (Q299). **To start next:** X3 (group commit) only after X6 and X1a-E are merged; L2 after L1-2; A2
+  after A1 and S2-PC1; S2-B1 after S2-PB3-2 and Q297; the provider's rework and X1b after Q309.
+  **Owner decisions pending (18):** **Q309 (the boundary between services on ClickHouse; Q308 is
+  superseded by it)**; Q292 and Q310 (two defects of existing Chronicle tests); Q293 to Q297 (Blabber);
+  Q299; Q300 to Q306 (Manure); Q307. **Still to be asked,** each when its slice has the facts: a
+  server-side fence for the slot, the bound on a commit in doubt and the server's clock (X6's
+  `options.md`); what holds Haystack's server stopped between a completed migration and the cut-over
+  (S2-M2-2); older engines on a collected store (X1b); the export's catalog read (with C2a); Blabber's
+  Q-B2, Q-B6, Q-B8, Q-B9; Chronicle's Q-C6 to Q-C8; a canonical token id at revocation (C2b). **Known
+  test defects, not re-run when a landing fails only there:** `TransientPublicationTest` at line 81
+  (Q292); `ActivitySnapshotDifferentialTest` with two rows of `classes` swapped (Q310).
 - **Update 2026-12-02 09:31 UTC (read this first; the bullets below are older).** `main` is `455be7d1`.
   The integration branch `agent/storage-ports-2` (head `f8e6ac43` before this document's commit) holds
   beyond it C1 with C1-2, X2c, B2 with B2-merge and R1. **A security finding stopped part of X1a: the
@@ -2039,15 +2063,114 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   because under P3 the schema's version does not tell an older database: a third trace difference beyond the
   two the design's 5.2 names, in the migration tool only. **For C2b:** token rows cannot be read or written in
   a deadline-bound transaction (`GuardedConnection` refuses the three array calls); no caller does today.
+- 2026-12-02 09:41 UTC: **the integrator checked whether the grants that are on `main` (five privileges, no
+  ALTER) are open to the same class**, by scripts of his own on the owned server
+  (`.local/storage-ports/evidence/engine-collection/integrator-check/five_privileges.py`,
+  `five_privileges_2.py`, `revoke_views.py`, with outputs). **By the user's own statements nothing of another
+  key came back.** Refused at CREATE: a TTL with a subquery (an error, code 393, not an access refusal), a
+  `DEFAULT`/`MATERIALIZED`/`ALIAS` with a `SELECT` (116), `SQL SECURITY NONE` and a foreign `DEFINER` (497).
+  Evaluated with the user's own access: a view over `merge()`, `CREATE TABLE … AS SELECT`, a `CHECK` with a
+  subquery at the user's own insert. Refused directly: another key's table, `joinGet` of its Join table,
+  `file()`, `mergeTreeIndex`, `system.errors`, `system.processes`, `ALTER DELETE`/`UPDATE`, `OPTIMIZE`.
+  **But a key's user can define what is evaluated with the access of whoever inserts into its tables:** a
+  materialized view over its own `control` whose `SELECT` reads `merge()` holds the other key's value after
+  an insert by the administrator, and the user reads it; a `CHECK` over `merge()` refuses the administrator's
+  insert of the other key's value. The user makes views with `CREATE TABLE` alone, and `REVOKE CREATE VIEW`
+  changes nothing. Nothing on the integration branch inserts into a key's database as another identity
+  (`provider.py` sends no insert; the migration tool runs as the key's user; to be confirmed by X1a-E). **The
+  rule that follows, for the provider's README and for Q308's answer: no identity but the key's own user ever
+  inserts into, or runs a mutation on, a key's database, and a collector identity must be able to read nothing
+  beyond that one key's database** (so "the administrator runs the deletes" is not an option; Q308's option 1
+  is a user per key). Not run yet (given to X1a-E's author as leads, with the stop condition): expressions
+  without a subquery that the server evaluates later by itself (`joinGet` of another key's Join table in a
+  TTL expression, a projection, a skip index, a key), forced by background merges.
+- 2026-12-02 09:50 UTC: **a hole in what is on `main`: the managed ClickHouse provider does not isolate the keys
+  of one server.** Found by X1a-E's author while testing the assumption behind Q308, on the provider's written
+  configuration with provisioned users (`.local/storage-ports/evidence/engine-collection/round6/
+  ttl_cross_key_read.py`, `.txt`), and **reproduced by the integrator with a script of his own**
+  (`…/integrator-check/ttl_five_privileges.py`, `.txt`). As a key's user with SELECT, INSERT and CREATE TABLE
+  on its own database and nothing else, with no statement by anyone else: a table whose `TTL … DELETE WHERE b
+  IN (SELECT name FROM system.tables)` loses, 0.3 s after an insert of guesses, the guess that is the name of
+  a table only another key has; with `CREATE TABLE every AS merge(REGEXP('.'), '^control$')` in between the
+  same gives another key's row values, and a prefix match walks a value character by character. The server's
+  background merge evaluates the condition with its own access. Directly the user is refused (403/497), which
+  is all the provider's checks had asserted. No grant of the provider closes it (`CREATE TABLE` is what it
+  needs, and the engine asks for that privilege at every start). **Exposure:** the provider and Haystack's
+  ClickHouse option are on `main` since the third landing; no deployment on them is known to this session.
+  **Done at once:** the defect is stated at the head of `nix/clickhouse/README.md` and in the root README on
+  the integration branch (`20137a6a`, documentation only; it lands with the next landing): put on one server
+  only services that may read each other's data. Nothing was reported to ClickHouse (the owner's call; a
+  private report to their security contact would be the channel). **Q309 asked** (pending; it supersedes
+  Q308, which stays in the list only because the integrator does not dismiss his own questions): the server as
+  the boundary (a server for each service; then Q278's grant is safe as decided; recommended), a serving user
+  with SELECT and INSERT only plus a second identity that creates tables and collects, or no isolation.
+  Facts gathered for it by the integrator: one idle server holds 245 MiB resident of which 135 MiB are shared
+  between servers of one binary (`idle_memory.txt`); with SELECT and INSERT alone every CREATE, ALTER and
+  DELETE is refused, `INSERT … SELECT FROM merge()` is evaluated as the user, and the engine's `CREATE TABLE
+  IF NOT EXISTS` at every start is refused (`select_insert_only.txt`). **X1a-E goes on** with the provider's
+  grants exactly as on the integration branch (none added, none removed), the README in three parts (what the
+  server refuses directly; what a key's user can make it do; the operator's rule), a sandbox case that asserts
+  the open form as open (a tripwire for a change of the server's version), the experiment for Q309's second
+  option, and its engine items. **Lesson for the plan's rules:** the provider's isolation was asserted by
+  refusals of direct statements only; a boundary is tested by trying to cross it by every indirect path, and by
+  a reviewer of another model family: the third reviewer of X1a suspected the class, and two authors and the
+  integrator each found a further form within an hour once they looked.
+- 2026-12-02 09:44 UTC: **S2-PB3 approved, not merged** (Blabber's ports as the adapter needs them; tip
+  `d466852b`, one round). `Decided.written(unit, judge, since)` takes `PullRule.Since` (`Unknown`,
+  `OnlyAcknowledgements`, `Written`); `seen` always gets `Decided.reach`, min(cursor, the answer's head); the
+  test store's second mode is `BatchingPullStore.marking`; `indexSources` is one call a batch;
+  `storage.RowChecks` carries the in-memory store's row checks (46 refusals identical before and after).
+  PostgreSQL: 15 suites of about 195,000 statements a run, no shape lost. 52 mutations, 50 fail a case (no
+  case for: the mark taken after the read; `expire` not counted). Runs: 48 suites / 1,048 cases;
+  `scripts/verify blabber` passed (6 built, 6 reused). **Its review found a change of PostgreSQL's behaviour
+  that no trace shows: a start's unit now builds a whole batch of up to 256 projections before the one call,
+  where one was alive at a time, so a start over large retained bodies can exhaust a heap that sufficed.**
+  **S2-PB3-2 started** before the merge (same agent `2a4693f4-…`, task run
+  `e4fc7022-c32e-447f-8630-c7743b61a7c9`): the batch handed over in parts bounded by the bodies' bytes, within
+  the same unit and with the same statements; `RowChecks`' three gaps against PostgreSQL's schema named or
+  closed; one sentence on `Unknown`. For Blabber's design (amended at the merge): a production adapter must
+  not pass `Unknown` (it cannot see a write that preserves every value); the credential case cannot stay
+  unchanged in the second mode; an adapter over `outstanding` keeps the last projection of an id.
+- 2026-12-02 09:51 UTC: **A0 merged** (Chronicle's storage on the engine, the skeleton; tip `5ae8acb3`, approved in
+  one round; merge `f94bc0fe`; recorded at 09:56 UTC). `chronicle.storage.clickhouse`: `ClickHouseStorage(engine,
+  runtime)`, `ChronicleKinds` (all 49 kinds of the design's 2.2), `ChronicleTables`, `ChronicleRows`; layout
+  number 1. It differs from the design: a text in a key is escaped; the security epoch advances by one for each
+  changed user; a start whose declaration the store holds writes nothing; the first phase has no jobs, tokens,
+  sessions or imperative accounts yet. Costs: `security()` and `indexing()` one reading unit of 2 statements; a
+  start 17 statements on an empty store, 14 laid out, 16 with a changed user. Two engines: the start that
+  commits second fails `conflict-with-writer`, leaves nothing and works when made again. The fixture's third
+  leg (`ClickHouseAdapter`, a database a case): `AccessEpochsContract` 8 / 8 / 1 and
+  `ArchiveLifecycleContract` 9 / 9 / 1 (memory / PostgreSQL / ClickHouse); the other 15 cases wait for content
+  (A1), jobs (A2), publications (A3) or accounts (A5). The lane `chronicle/scripts/test-clickhouse.sh` and the
+  check `chronicle-clickhouse-jvm` (4 suites / 21 cases) are in `verify-chronicle` and `verify-all`; the
+  existing lanes run what they ran (78 / 880 and 226 / 2,303). Three mutations fail. **The review's first
+  advisory is applied by the integrator** (`c0a6bf6d`): the declared keys of `ch.att` and `ch.partial` leave
+  out the run and `ch.cohort` the owner, by which both existing stores key those rows; the three are marked as
+  not settled in `ChronicleKinds.scala`, and the Chronicle design gains section 11 (amendments from A0 and
+  from the engine slices, binding). Its second advisory (`scripts/verify all` for the root `build.sbt`
+  change) is covered by the next landing run. **Q310 asked** (pending): the author's build of
+  `chronicle-backend-full` failed once in an existing case, `ActivitySnapshotDifferentialTest`, which
+  compares as ordered lists the rows of a statement without `ORDER BY` (`ActivityQueueSql.classes`; the
+  product reads them into a map); until answered a landing run that fails only there with two rows of
+  `classes` swapped is known, recorded and not re-run.
+- 2026-12-02 09:56 UTC: **A1 started** on `c0a6bf6d` (Chronicle on the engine: `ingest` with staged content,
+  `SessionReads` without chunks, `ReadBudget` with stored costs, `ClaimedMessages`; their contract suites on
+  three legs): branch `agent/chronicle-clickhouse-ingest`, worktree
+  `.worktrees/wt-ponygirls-chronicle-clickhouse-ingest`, agent `b6e5f426-4519-42a8-a3a5-550bb10506c6`, task run
+  `a3c14742-413e-4566-a055-e8adc2f7d73f`. It writes its staged tables so that X1a-E's declaration (what names
+  a stage) is a local change.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
 - Deletion and collection of old log rows and versions (design 5.8): without it the log, the start-up chain check
   and every credential check grow without bound, the last one driven by unauthenticated sign-in attempts.
-  **The engine's collection is built (X1a) and is being delivered without the grant of Q278, which was found
-  unsafe on 2026-12-02: with `ALTER DELETE` on its own database a service's user reads every other service's
-  data on the same server (Log, 09:23 UTC). Who runs a pass is the owner's decision Q308; until it is answered
-  and built, nothing collects.**
+  **The engine's collection is built (X1a) and is being delivered without any grant. Who runs a pass follows
+  from the owner's decision Q309; until it is answered and built, nothing collects.**
+- **Isolation between the services of one ClickHouse server: there is none today** (found 2026-12-02; Log,
+  09:50 UTC; `nix/clickhouse/README.md`, its head). With the five privileges a service's user has, it reads
+  another service's rows through a table's TTL condition, which the server's merge evaluates with its own
+  access. The owner's decision Q309 (a server for each service, recommended; a serving user without
+  `CREATE TABLE`; or none) and its slice come before any deployment that puts two services on one server.
 - Sign-in verification outside the writer queue (Q266).
 - A power-loss test (slice X5, running since 2026-12-02 06:39 UTC), with merged and mutated parts: the tables
   sync inserted parts and set nothing for merged ones.

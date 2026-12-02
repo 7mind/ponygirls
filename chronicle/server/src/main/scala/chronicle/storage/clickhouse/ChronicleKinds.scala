@@ -164,6 +164,10 @@ object ChronicleKinds {
     "ch_index_checkpoints", "A2")
   val CkHash: Kind = kind("ckhash", List(Id("source"), Text("profile"), Text("content hash"), Id("run")), "→ ckpt", "", "the reuse of a checkpoint", "A2")
   val CkRef: Kind = kind("ckref", List(Id("job"), Id("run"), Text("stage"), window, Number("part", 10)), "→ ckpt of another run", "", "ch_index_checkpoint_refs", "A2")
+  // NOT REVIEWED AS A LAYOUT (A0's review; the design's section 11): both existing stores also key the ledger and the
+  // kept parts by the RUN (migrations/015: job, run, retry epoch, window, attempt), and a rebuild gives a job a new run
+  // without advancing its retry epoch. A2 puts the run into `att` and `partial` (and the retry epoch into `partial`), or
+  // states what its unit does instead, before it fills them.
   val Att: Kind = kind("att", List(Id("job"), Number("epoch", 19), window, Number("attempt", 10)), "the ledger's record of one authorization", "",
     "ch_annotation_attempts", "A2")
   val Partial: Kind = kind("partial", List(Id("job"), window), "the kept parts (their value staged), the chain marker", "",
@@ -190,6 +194,9 @@ object ChronicleKinds {
 
   // Rebuilds and collectors.
   val Reindex: Kind = kind("reindex", List(Text("owner"), Id("request")), "target profile, selection hash, result", "", "ch_reindex_requests", "A5")
+  // NOT REVIEWED AS A LAYOUT (A0's review; the design's section 11): PostgreSQL keys a member by (owner, request, source);
+  // without the owner one owner's request prefix lists another owner's members under an equal client-chosen request id.
+  // A5 puts the owner into the key or states what its unit does instead.
   val Cohort: Kind = kind("cohort", List(Id("request"), Id("source")), "revision, job, run, target epoch, generations", "", "ch_reindex_members", "A5")
   val Collector: Kind = kind("collector", List(Text("owner"), Text("collector id")), "the report, received at", "n1 sequence", "ch_collector_progress", "A4a")
 
