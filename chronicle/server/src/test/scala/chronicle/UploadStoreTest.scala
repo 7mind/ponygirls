@@ -644,7 +644,12 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(uploads.commit("a",id).revision,1)
   }}
 
-  test("an open that starts an attempt and a commit are admitted as an ingest of their owner is: unavailable while the owner's target is no profile the store can index for, and the attempt stays Open") { store { s =>
+  // The target here is no registered profile, which is refused whatever the owner's indexing. The other half of the rule
+  // (a registered profile that the deployment does not execute is refused only while the owner's indexing is on; a parked
+  // owner's open and commit are admitted and its job queued under the retained target) is held on PostgreSQL alone, by
+  // OwnerIndexingJobsTest ("a parked owner archives new snapshots and uploads despite an unexecutable retained target"),
+  // until the in-memory archive can represent a registered profile that is not executed.
+  test("an open that starts an attempt and a commit are admitted as an ingest of their owner is: unavailable while the owner's target is no registered profile, and the attempt stays Open") { store { s =>
     val uploads=s.uploads(s.config,UploadPolicy.production); val archive=s.archive
     val (identity,_)=ingested(s)
     val id=uploads.open("a",declaration(identity,1,head++answer,Some(head))).uploadId
