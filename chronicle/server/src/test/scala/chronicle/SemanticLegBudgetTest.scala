@@ -94,6 +94,21 @@ class SemanticLegBudgetTest extends munit.FunSuite {
     assertEquals(s.search(exhausted).search("a",semantic(SearchMode.Semantic,Some("rare")),Some(query)).total,3)
   }
 
+  test("Blackbox-GoodCommunication: under a scope a semantic leg depends on no vector scan and no budget: where the unscoped and the filtered search fail unavailable, a scope answers, semantic and hybrid") {
+    val s=shared; val index=s.search(SemanticLegBudget(1,0,1,64,5000))
+    // No exact fallback and no wider pass: a leg that the first scan does not fill fails, the narrow filter's too.
+    unavailable(index.search("a",semantic(SearchMode.Semantic,None),Some(query)))
+    unavailable(index.search("a",semantic(SearchMode.Semantic,Some("rare")),Some(query)))
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
+      val one=index.search("a",semantic(mode,None),SessionScope(List(s.rare.head),Nil),Some(query),ReadBudget.unrestricted)
+      assertEquals((one.hits.map(_.session.id),one.total,one.countScope),(List(s.rare.head),1,SearchCountScope.CandidateWindow),mode.toString)
+      val every=index.search("a",semantic(mode,None),SessionScope(s.rare++s.main,Nil),Some(query),ReadBudget.unrestricted)
+      assertEquals((every.hits.map(_.session.id).toSet,every.total),((s.rare++s.main).toSet,13),mode.toString)
+      val filtered=index.search("a",semantic(mode,Some("rare")),SessionScope(s.rare++s.main,Nil),Some(query),ReadBudget.unrestricted)
+      assertEquals((filtered.hits.map(_.session.id).toSet,filtered.total),(s.rare.toSet,3),mode.toString)
+    }
+  }
+
   test("Blackbox-GoodCommunication: disabled nearest rows do not count toward Search or Archive exact fallback budgets") {
     val s=shared
     val group=UUID.randomUUID()
