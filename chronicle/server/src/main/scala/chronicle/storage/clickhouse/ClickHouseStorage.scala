@@ -2,12 +2,13 @@ package chronicle.storage.clickhouse
 
 import cats.effect.IO
 import cats.effect.unsafe.IORuntime
-import chronicle.{AccessEpochs, ArchiveDeclaration, ArchiveLifecycle, Check, ClaimOrderReseed, Config, DeclaredUser, DomainError, IndexProfile, IndexProfileCatalog, JsonUtf8Size,
-  OwnerTarget, ReadBudget, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, Wire}
+import chronicle.{AccessEpochs, AnnotationPartial, AnnotationReservation, ArchiveDeclaration, ArchiveLifecycle, Check, CheckpointKey, Claim, ClaimLane, ClaimOrderReseed, ClaimOutcome,
+  ClaimScope, Config, DeclaredUser, DomainError, IndexProfile, IndexProfileCatalog, IndexingStage, JsonUtf8Size, LargeJobs, OwnerTarget, PartialLoad, ProviderFailure, ProviderOutcome,
+  ReadBudget, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, TransientOutcome, WindowWork, Wire}
 import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, SourceIdentity, StatusResult}
 import io.circe.Json
 import java.util.UUID
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, KeyRange, ReadLimits, ReadView, Row, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, KeyRange, ReadLimits, ReadView, Row, Staging, WriteView}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailureClass as UnitFailure
 import scala.collection.mutable
@@ -127,6 +128,64 @@ private[clickhouse] object Users {
   }
 }
 
+/** The names of the units that the operations of a claimed job make, as [[UnitSeam]] is told them: a claim's unit of
+  * its own that ends superseded jobs, the unit of its take, and one for each operation of a claim that writes. */
+private[clickhouse] object Units {
+  val Supersede = "supersede"
+  val Claim = "claim"
+  val Renew = "renew"
+  val Progress = "progress"
+  val Defer = "defer"
+  val Fail = "fail"
+  val HoldTransient = "holdTransient"
+  val HoldProvider = "holdProvider"
+  val ReserveAnnotation = "reserveAnnotation"
+  val RejectAnnotation = "rejectAnnotation"
+  val DiscardPartial = "discardPartial"
+  val ContinueAnnotation = "continueAnnotation"
+  val AcceptAnnotation = "acceptAnnotation"
+  val Checkpoint = "checkpoint"
+  val WindowWork = "windowWork"
+  val DiscardCheckpoints = "discardCheckpoints"
+}
+/** A case's place around the units of a claimed job's operations (tests; production's changes nothing). `unit` is
+  * given the work of the unit that an operation is about to make, under the operation's name ([[Units]]), and
+  * answers the work the unit runs in its place: a case holds a unit after its opening read, or fails it before its
+  * block. `left` runs when that unit has ended and before the operation answers: a case fails an operation whose
+  * unit took effect. */
+trait UnitSeam {
+  def unit[A](name: String, work: WriteView => A): WriteView => A
+  def left(name: String): Unit
+}
+object UnitSeam {
+  val none: UnitSeam = new UnitSeam {
+    def unit[A](name: String, work: WriteView => A): WriteView => A = work
+    def left(name: String): Unit = ()
+  }
+}
+
+/** What the parts of the storage that are written beside its class ask of it: its units, and what it knows of its
+  * deployment. */
+private[clickhouse] trait StorageUnits {
+  def knownProfiles: Set[String]
+  /** Every owner's indexing as a unit finds it: until an owner can choose (slice A5), the configuration's, in epoch 0. */
+  private[clickhouse] def ownersIndexing: Ingest.Indexing
+  /** A unit that only reads. */
+  private[clickhouse] def reading[A](work: ReadView => A): A
+  /** The unit of an operation of a claimed job, under the operation's name ([[Units]]): a unit that may write, which
+    * a case can stand around ([[UnitSeam]]). */
+  private[clickhouse] def unit[A](name: String)(work: WriteView => A): A
+  /** A try of a failure's record within `deadline`, the unit of [[unit]] under `name`. One that could not begin before
+    * the deadline is refused, and nothing of it exists (`Unavailable`). One that the deadline cut is withdrawn if its
+    * unit still waited for its turn; a unit that ran when the deadline passed runs on to its end, and the caller is
+    * told `OutcomeUnknown`: the record may be written, and the same call made again finds it or writes it. */
+  private[clickhouse] def within[A](deadline: Deadline, name: String)(work: WriteView => A): A
+  /** Staging outside any unit and outside the writers' queue. */
+  private[clickhouse] def staging[A](work: Staging => A): A
+  /** What a claim of `revision` reads of its messages (`ClaimedMessages`), for `owner`'s source. */
+  private[clickhouse] def claimedMessages(owner: String, revision: StoredRevision): StagedMessages
+}
+
 /** Chronicle's storage in one database of a ClickHouse server, on one engine (`shared/clickhouse-runtime`): the one
   * object that is to implement every storage port of Chronicle, as the in-memory archive does, over the kinds of
   * [[ChronicleKinds]] in the database's `control` table and the staged tables of [[ChronicleTables]]. So far (slices A0
@@ -170,18 +229,32 @@ private[clickhouse] object Users {
   * @param config the limits of a request (`SnapshotValidation`) and the default of an owner's indexing
   * @param catalog the profiles this deployment executes
   * @param limits what the storage has to know of `engine` and of the ports' bounds ([[StorageLimits]]) */
-final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits = StorageLimits.production)
-  extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts {
+final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits = StorageLimits.production,
+  seam: UnitSeam = UnitSeam.none) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts {
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
-  /** A unit of this storage that only reads, for what is package-private until its port is built. */
+  /** A unit of this storage that only reads. */
   private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(work))
   /** A unit of this storage that may write. */
   private[clickhouse] def writing[A](work: WriteView => A): A = run(engine.write(work))
+  private[clickhouse] def unit[A](name: String)(work: WriteView => A): A = {
+    val answer = run(engine.write(seam.unit(name, work)))
+    seam.left(name)
+    answer
+  }
+  private[clickhouse] def within[A](deadline: Deadline, name: String)(work: WriteView => A): A = {
+    def cut(failureClass: StorageFailureClass, text: String): StorageFailure = StorageFailure(failureClass, Some("deadline"), new java.util.concurrent.TimeoutException(text))
+    if (deadline.isOverdue()) throw cut(StorageFailureClass.Unavailable, "the deadline of a try had passed before the try began")
+    val answer = run(engine.write(seam.unit(name, work)).timeoutTo(deadline.timeLeft, IO.raiseError(cut(StorageFailureClass.OutcomeUnknown, "a try was cut at its deadline"))))
+    seam.left(name)
+    answer
+  }
+  private[clickhouse] def staging[A](work: Staging => A): A = run(engine.staging(work))
 
   // SessionArchive: ingest.
   val knownProfiles: Set[String] = catalog.knownProfiles
   /** Every owner's indexing until an owner can choose (slice A5). */
   private val owners = Ingest.Indexing(config.indexingPolicy.defaultEnabled, 0L)
+  private[clickhouse] def ownersIndexing: Ingest.Indexing = owners
   def ingest(owner: String, request: IngestRequest): IngestReceipt = ingest(owner, request, request)
   /** `request` stored as its source's next revision, once `judged` passes the rules of a request: the same request,
     * but for a case's ingest of a start that only an earlier release admitted (`ContractStore.ingestLegacy`). */
@@ -304,8 +377,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       StatusResult(jobs.map(_.job.getOrElse(Stored.broken(ChronicleKinds.JobBy)).info).toList, total) -> epoch
     }
   }
-  /** What a claim of `revision` reads of its messages (`ClaimedMessages`), for `owner`'s source: the claim itself is
-    * A2's. */
+  /** What a claim of `revision` reads of its messages (`ClaimedMessages`), for `owner`'s source. */
   private[clickhouse] def claimedMessages(owner: String, revision: StoredRevision): StagedMessages = new StagedMessages(this, Content.Held(owner, revision))
 
   // AccessEpochs. Each reading is a unit that only reads: the opening read and the counter's key, two statements; a
