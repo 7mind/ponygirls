@@ -23,12 +23,14 @@ until step 3.
   had moved during its run. The integration branch `agent/storage-ports-2` (head `e5a999ef` before this
   document's commit, `main` merged in) holds, reviewed and merged and not on `main`: C1 with C1-2, X2c, B2
   with B2-merge, R1, A0, S2-PC1, L1 with L1-2, H7-2, and the README notice of the provider's isolation
-  defect. **The sixth landing attempt:** the VM and browser checks are being pre-built on `e5a999ef` (a
-  background task; worktree `.worktrees/wt-ponygirls-landing-e5a999ef`; output
-  `.local/storage-ports/landing-e5a999ef-1-prebuild/`; it waits for a 1-minute load below 32, which the
-  host has not had for an hour). Then: merge `main` if it moved; run
-  `.local/storage-ports/land-storage-ports-2.sh WORKTREE HEAD OUTDIR`; if it ends "NOT LANDED: main moved",
-  merge `main` and run it again at once (the Nix checks are reused where their inputs did not change).
+  defect. **The sixth landing attempt runs since 12:52 UTC** (noted 12:58 UTC) on `e907de14` (`main` at
+  `851a2bb0` merged in): `land-storage-ports-2.sh`, a background task of the session; worktree
+  `.worktrees/wt-ponygirls-landing-e907de146`; output `.local/storage-ports/landing-e907de14-1/`; its
+  last line is `LANDED: …` or `NOT LANDED: …` (check `git rev-parse main`). No pre-build was needed: a
+  dry run showed every VM and browser check of that tree already built. If it ends "NOT LANDED: main
+  moved": merge `main` into the integration branch, make a clean detached worktree of the new head, and
+  run the script again at once (the Nix checks are reused where their inputs did not change). If it
+  fails in a check: diagnose, do not re-run.
   **Running, with agent and task-run ids** (worktrees `.worktrees/wt-ponygirls-<slug>`, evidence
   `.local/storage-ports/evidence/<slug>/`; last `wait_agent` cursor 65579):
   - X1a-E-2, slug `engine-collection` (**collection and X6 brought into one tree**, with the advisories of
@@ -2622,6 +2624,17 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   statements; a forced reproduction first; one commit, one file) as a new task of H7's agent
   `b4369893-e411-43da-a5e8-8b37990733e6`, task run `52e3cdbd-ee95-4276-ac32-c5ac7057eeae`, same worktree and
   branch; evidence `.local/storage-ports/evidence/chronicle-activity-differential-order/`.
+- 2026-12-02 12:53 UTC: `main` had moved once more (to `851a2bb0` at 12:39 UTC: four commits of
+  `llm-skills`, by another session); merged into the integration branch at `e907de14` without conflict. **The
+  pre-build is not needed for this tree**: a dry run of each of the ten VM and browser checks on `e907de14`
+  shows no derivation left to build (their outputs are in the store: the same exact inputs were built before,
+  by the earlier pre-builds and by slices' own verification runs). The second pre-build task, which had waited
+  23 minutes for a load below 32 without building anything, was ended. **The sixth landing attempt was started
+  on `e907de14`** (`land-storage-ports-2.sh` with `LOAD_WAIT_SECONDS=14400`: it waits for a 1-minute load
+  below 64; a clean detached worktree `.worktrees/wt-ponygirls-landing-e907de146`; output
+  `.local/storage-ports/landing-e907de14-1/`). Left to build there by a dry run: the JVM suites whose inputs
+  L1, S2-PC1 and H7-2 changed (`chronicle-backend-full`, `haystack-jvm`, `haystack-clickhouse-jvm`,
+  `chronicle-clickhouse-jvm`, `clickhouse-runtime-jvm` and their like).
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
