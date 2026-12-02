@@ -34,8 +34,9 @@ let
   accountGuardTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/UnitsOpen.scala"
     "shared/service-auth/src/test/scala/ponygirls/auth/Pbkdf2Probe.scala" ];
   # The account module's test sources, which Haystack's suites take whole (sbt test->test dependency): the guard of
-  # the password derivations (no derivation while a unit of work of the account storage is open) and the account
-  # plane's contract, which they run on each of Haystack's stores.
+  # the password derivations (no derivation while a unit of work of the account storage is open), the account
+  # plane's contract, which they run on each of Haystack's stores, and the corpus of account rows that the suites of
+  # the migration carry (AccountTransferSupport).
   serviceAuthTests = [ "shared/service-auth/src/test" ];
   # Web assets the JVM HTTP suites serve from MANURE_SOURCE_ROOT.
   manureServedAssets = [ "manure/web/dashboard/index.html" "manure/web/dashboard/favicon.svg" "manure/web/dashboard/current"
@@ -90,7 +91,7 @@ in {
   haystackServer = backendSource "haystack-native-source" (common ++ shared ++ [ "haystack/generated/scala" "haystack/models" "haystack/server/src/main" "haystack/migrations" ]);
   manureServer = backendSource "manure-native-source" (common ++ shared ++ [ "manure/generated/scala" "manure/models" "manure/migration/schema.sql" "manure/backend/src/main" "manure/migrations" "manure/server/src/main" "manure/server/native-image" ]);
   haystackTests = backendSource "haystack-native-tests-source" (common ++ shared ++ [ "haystack/generated/scala" "haystack/migrations" "haystack/tests" "haystack/server/tests-current"
-    "haystack/scripts/test-current.sh" "haystack/scripts/register-generated.mjs" "scripts/junit-gate.py"
+    "haystack/scripts/test-current.sh" "haystack/scripts/test-migrate-store-native.sh" "haystack/scripts/register-generated.mjs" "scripts/junit-gate.py"
     "haystack/docs/scala-config.example.json" "haystack/generated/typescript" "haystack/package.json" "haystack/package-lock.json" "haystack/web/package.json" "haystack/server/package.json" ]);
   # The server's test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures
   # (sbt test->test): they compile here and run in haystack-clickhouse-jvm.
@@ -102,6 +103,10 @@ in {
   haystackClickhouseJvmTests = backendSource "haystack-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ serviceAuthTests ++ [
     "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
     "haystack/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
+  # The migration from PostgreSQL to ClickHouse: the same test sources, its runner and the ClickHouse fixture it starts.
+  haystackBothStoresJvmTests = backendSource "haystack-both-stores-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ serviceAuthTests ++ [
+    "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
+    "haystack/scripts/test-both-stores.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
   # The provisioned lane: the same test sources, its runner, the fixture and the provider's script that the fixture runs.
   haystackClickhouseProvisionedJvmTests = backendSource "haystack-clickhouse-provisioned-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ serviceAuthTests ++ [
     "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"

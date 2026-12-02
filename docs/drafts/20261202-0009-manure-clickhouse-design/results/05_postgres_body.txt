@@ -1,0 +1,54 @@
+server 18.7, fsync on, data on ext4; load 21.97 29.37 37.44
+10000 artifacts (a manifest of 2 KiB and one grant each), 64 uploads of 12 receipts
+
+A. a file request's unit, one client
+number of clients: 1
+number of transactions per client: 3000
+number of transactions actually processed: 3000/3000
+latency average = 0.887 ms
+tps = 1127.790718 (without initial connection time)
+statement latencies in milliseconds and failures:
+         0.000           0 \set n random(1, 10000)
+         0.039           0 BEGIN;
+         0.054           0 SELECT pg_advisory_xact_lock(714159263);
+         0.059           0 SELECT * FROM ponygirls_account_users;
+         0.148           0 SELECT * FROM manure.artifacts WHERE id=convert_to(md5(CAST(:n AS text)),'UTF8') FOR UPDATE;
+         0.097           0 SELECT * FROM manure.content_grants WHERE grant_hash=convert_to(md5('g'||CAST(:n AS text)),'UTF8') FOR UPDATE;
+         0.488           0 COMMIT;
+
+B. a chunk's unit, one client
+number of clients: 1
+number of transactions per client: 1500
+number of transactions actually processed: 1500/1500
+latency average = 1.328 ms
+tps = 752.927382 (without initial connection time)
+statement latencies in milliseconds and failures:
+         0.000           0 \set n random(1, 64)
+         0.000           0 \set o random(13, 2000000000)
+         0.039           0 BEGIN;
+         0.056           0 SELECT pg_advisory_xact_lock(714159263);
+         0.060           0 SELECT * FROM ponygirls_account_users;
+         0.154           0 SELECT * FROM manure.artifacts WHERE id=convert_to(md5(CAST(:n AS text)),'UTF8') FOR UPDATE;
+         0.134           0 SELECT * FROM manure.receipts WHERE artifact_id=convert_to(md5(CAST(:n AS text)),'UTF8') AND path='file' ORDER BY "offset";
+         0.114           0 INSERT INTO manure.receipts(artifact_id,path,"offset",length,sha256) VALUES(convert_to(md5(CAST(:n AS text)),'UTF8'),'file',:o,
+         0.151           0 UPDATE manure.artifacts SET last_activity_at_value=last_activity_at_value+1,manifest_json=manifest_json||'' WHERE id=convert_to
+         0.124           0 SELECT * FROM manure.receipts WHERE artifact_id=convert_to(md5(CAST(:n AS text)),'UTF8') AND path='file' ORDER BY "offset";
+         0.496           0 COMMIT;
+
+C. a file request's unit, 8 clients (the metadata lock admits one transaction at a time)
+number of clients: 8
+number of transactions per client: 1000
+number of transactions actually processed: 8000/8000
+latency average = 10.202 ms
+tps = 784.138601 (without initial connection time)
+statement latencies in milliseconds and failures:
+         0.001           0 \set n random(1, 10000)
+         0.050           0 BEGIN;
+         8.929           0 SELECT pg_advisory_xact_lock(714159263);
+         0.133           0 SELECT * FROM ponygirls_account_users;
+         0.262           0 SELECT * FROM manure.artifacts WHERE id=convert_to(md5(CAST(:n AS text)),'UTF8') FOR UPDATE;
+         0.150           0 SELECT * FROM manure.content_grants WHERE grant_hash=convert_to(md5('g'||CAST(:n AS text)),'UTF8') FOR UPDATE;
+         0.671           0 COMMIT;
+
+load at the end 31.70 31.02 37.85
+exit 0

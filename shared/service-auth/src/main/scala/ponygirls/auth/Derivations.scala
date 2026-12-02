@@ -147,8 +147,10 @@ object Derived {
   * more than that. An operation that would need another (the material changed under it each time) fails
   * `AccountFailure("unavailable")`: nothing of it was written, and the caller may send it again.
   *
-  * A caller that bounds concurrent derivations (the credential gate) brackets the call: the units of the operation and
-  * its derivations are then inside the bracket together. */
+  * A caller that bounds its operations as wholes (the credential gate's `run`, for callers without a session) brackets
+  * the call: the units of the operation and its derivations are then inside the bracket together. A caller that
+  * bounds the derivations alone (the gate's `signedIn`, for callers with a session) passes the bound to
+  * `derivingWithin`: each derivation is then made inside it, and no unit of work is. */
 final class PasswordDerivations private[auth] (hasher: PasswordHasher, declared: PasswordHasher) {
   def this(hasher: PasswordHasher) = this(hasher, PasswordHasher.Pbkdf2)
   import PasswordDerivations.{Maximum, Unavailable}
@@ -169,9 +171,17 @@ final class PasswordDerivations private[auth] (hasher: PasswordHasher, declared:
     }
 
   /** One operation whose units of work are effects: see the class. The derivations run on the blocking pool. */
-  def deriving[A](unit: Derived => IO[A]): IO[A] = {
+  def deriving[A](unit: Derived => IO[A]): IO[A] = derivingWithin(_.map(Some(_)))(unit)
+  /** [[deriving]] with each derivation made inside `bound`, which brackets that derivation and nothing else: the unit
+    * that asked for it has ended, and the next begins when `bound` has returned. A derivation that `bound` turns away
+    * (`None`) was not made, and the operation fails `AccountFailure("unavailable")`, as one that would need more than
+    * [[PasswordDerivations.Maximum]] does: nothing of it was written, and the caller may send it again. An operation
+    * that used up its derivations asks `bound` for no place. */
+  def derivingWithin[A](bound: IO[Derived] => IO[Option[Derived]])(unit: Derived => IO[A]): IO[A] = {
     def attempt(derived: Derived): IO[A] = IO.defer(unit(derived)).recoverWith {
-      case required: DerivationRequired => IO.blocking(next(derived, required)).flatMap(attempt)
+      case required: DerivationRequired =>
+        val made = if (derived.made >= Maximum) IO.raiseError[Option[Derived]](AccountFailure(Unavailable)) else bound(IO.blocking(next(derived, required)))
+        made.flatMap(_.fold(IO.raiseError[A](AccountFailure(Unavailable)))(attempt))
     }
     attempt(Derived.none)
   }
