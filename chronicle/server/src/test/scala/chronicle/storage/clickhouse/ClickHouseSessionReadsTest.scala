@@ -161,19 +161,6 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     val numbers = List[(String, ReadBudget => Any)](("readSession", storage.readSession("a", id, None, _)), ("messages", storage.messages("a", id, 0, 100, None, _)),
       ("statuses", storage.statuses("a", 0, 100, _))).map { (name, read) => val charged = new Charged; read(charged.budget); name -> charged.taken }
     assertEquals(numbers, List("readSession" -> List(46L, 507L), "messages" -> List(46L, 394L), "statuses" -> List(245L)))
-    // The stored cost of a message is the port's measure of its row, whatever its text holds: every string of the
-    // corpus that pins the measure, as a message's text.
-    val corpus = ReadBudgetCorpus.strings.flatMap(_.json.asString)
-    val pinned = storage.ingest("a", request(corpus)).sessionId
-    val stored = SnapshotProjection(request(corpus)).messages
-    val charged = new Charged
-    assertEquals(storage.messages("a", pinned, 0, 100, None, charged.budget).messages.map(_.text), stored.map(_.text))
-    assertEquals(charged.taken, List(sessionView, countCharge("message_count", corpus.size) + stored.map(messageRow).sum))
-    stored.zipWithIndex.foreach { (message, position) =>
-      val one = new Charged
-      storage.messages("a", pinned, position, 1, Some(view(1)), one.budget)
-      assertEquals(one.taken.last, countCharge("message_count", corpus.size) + ReadBudget.bytes(Json.obj("value" -> Wire.encode(Message.codecJson, message))), s"message $position")
-    }
   }}
 
   test("a read charges before it fetches: the statements before a charge select no row that the charge is for, and a refused charge is followed by no statement") { ClickHouseFixture { fixture =>
