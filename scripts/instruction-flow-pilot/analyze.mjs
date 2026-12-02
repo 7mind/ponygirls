@@ -27,7 +27,9 @@ console.log('## Runs and instrument\n');
 for (const { arm, results } of arms) {
   const profiles = new Set(results.filter(result => result.profile !== undefined).map(result => `${result.profile.systemSha256.slice(0, 12)} ${result.profile.toolsSha256.slice(0, 12)} ${result.profile.effort} ${result.profile.requestModel}`));
   console.log(`- ${arm}: ${results.length} runs; completed ${count(results, result => result.status === 'completed')}, failed ${count(results, result => result.status === 'failed')}, without a result ${count(results, result => result.status === 'no-result')}; system/tools/effort/model: ${[...profiles].join(' | ')}; answered by: ${[...new Set(results.flatMap(result => result.respondingModels ?? []))].join(', ')}`);
-  const labels = [...new Set(results.map(item => item.label))];
+  // Sorted: this line does not depend on the order in which the labels of an arm are given (the arms' columns follow
+  // the order of the labels: give arm A's first, as the glob of the kept copies does).
+  const labels = [...new Set(results.map(item => item.label))].sort();
   if (labels.length > 1) console.log(`  - by label: ${labels.map(name => `${name} ${count(results, item => item.label === name)} (completed ${count(results, item => item.label === name && item.status === 'completed')})`).join(', ')}`);
   for (const result of results.filter(item => item.status !== 'completed')) console.log(`  - ${result.label} ${result.id}: ${result.status}: ${result.errors.join('; ').slice(0, 200)}`);
   for (const scenario of scenarios) console.log(`  - ${scenario}: completed ${count(results, item => item.scenario === scenario && item.status === 'completed')}, cut off by the bound ${count(results, item => item.scenario === scenario && item.status === 'completed' && item.ended === 'bound')}, simulator requests repeated ${results.filter(item => item.scenario === scenario).reduce((sum, item) => sum + (item.simulatorFaults ?? []).length, 0)}`);
