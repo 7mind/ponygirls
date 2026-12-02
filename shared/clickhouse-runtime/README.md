@@ -302,6 +302,15 @@ a space; every other byte of a text's UTF-8 form is three (`%XX`). A `String` pa
 backslash is six bytes and a tab, a line break or a NUL four. A kind, key, prefix or bound of 21 845 bytes always
 fits a field; one of ASCII letters and digits fits up to 131 072; a euro sign is nine bytes and an emoji twelve.
 
+**What no read could name is not written.** A row under a kind or a key beyond the bound of a field could be
+written, since a block's rows are the body of its request; but no `get`, no `getAll` and no range beyond that key
+could ask for it, and a caller that pages a range by its last key could not step past it. So every member that takes
+a kind or a key to write refuses one that travels in more than 131 072 bytes, by the measure of a read's field and
+under the same limit's name, with an `IllegalArgumentException` where it is called, like a malformed row: `put` (the
+row's kind and key) and `delete`, inside a scope as outside one; and `Staging.open` for a stage's namespace and
+source, which a staged read names (a stage's id is the engine's own, as are a slot's key and the names of the
+tables beside a statement). Nothing else of the engine takes a kind or a key to write.
+
 **Where the server reads a limit, and why the engine sends none of them.** The four limits on the line are the
 server's own, of its default profile, which is its configuration: the server reads a request's line before it knows
 the user or any setting. With each of the four at another value in the request itself, in a session, in the user's
@@ -666,7 +675,10 @@ line is at the bound and reads it back, has a row one byte beyond and one of twi
 `unit-too-large` with no block sent and the next writing unit committing, and the same for a unit's own row beside a
 range read and beside an adapter's statement; without the bound the first case shows the resending (81 blocks in
 the unit's 2 s, `outcome-unknown`, no writing unit after it). `ProfileSuite` lowers the server's limit in a session
-below a row; `UnitMachineSuite` holds production's numbers and which statements carry the limit.
+below a row; `UnitMachineSuite` holds production's numbers and which statements carry the limit. A kind or a key that no read
+could name: `UnitMachineSuite` holds each member's refusal and the 14 563 characters; `RequestLimitsSuite` writes a
+key at the bound, reads it by `get` and `getAll`, and pages the kind past it by `beyond` (with the refusal taken
+out, the row under a key one byte longer is written and the paging ends in the refusal of that bound).
 
 A scope inside a unit: `UnitMachineSuite` holds the statements of a unit with a dropped scope equal, byte for byte, to
 those of the same unit without it, and the order of a kept scope's rows; `EngineSuite` the rows the log holds
@@ -708,7 +720,18 @@ For the adapter slices:
 - One engine per process and database: two engines are two writers and conflict as two processes do.
 - The database must exist. `createTables` is repeatable and not atomic (P5).
 - A kind is any name but `commit`; a key is non-empty well-formed text; keys order by their UTF-8 bytes; a unit writes
-  one version per kind and key.
+  one version per kind and key. A kind and a key are ones that a read can name: each travels in at most 131 072 bytes
+  as a field of a read's request, and `put` and `delete` refuse a longer one. **A kind or a key of 14 563 characters
+  always fits**, whatever its characters (the worst is a character of three UTF-8 bytes, nine bytes in a request's
+  line); one of ASCII letters and digits fits up to 131 072 ("What one request may hold").
+- The keys of the adapters that exist are far from that bound by their own limits, but for one. The account adapter's
+  keys are a user's id (128 characters by the account plane's rule), digests and ids the service makes, and an
+  owner's digest with one of them. Haystack's item keys are two components of at most 1 024 bytes each, written as at
+  most 3 072 characters. The retrieval adapter's key is the base64 of a source's id, four bytes for three, and
+  neither the adapter nor the retrieval port bounds an id: one of 98 000 bytes would be refused at `put` now, with
+  the `IllegalArgumentException` of a malformed row, where before it was written and could not be asked for.
+  Haystack's ids, which are what reaches the adapter today, are item keys. A bound of the port for a source's id is
+  not built.
 - A lease is an instant of the server's clock in milliseconds, compared with `view.stamp` and passed to
   `relyOnLease`; `lease-ended` is the retrieval port's `stale-claim`.
 - Which failure an adapter passes on and which it turns into its port's own: "What an adapter does with them".

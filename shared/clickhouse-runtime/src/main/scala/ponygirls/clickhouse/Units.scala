@@ -170,8 +170,8 @@ trait ReadView {
   def stamp: Long
   /** The row of `kind` with `key` in the unit's state. The kind and the key are fields of the statement's request,
     * of which the server takes 131 072 bytes each as they travel ([[RequestLimits]]): a longer one is refused with an
-    * `IllegalArgumentException` before anything is sent, and the unit goes on. (A row can be written under such a
-    * key, since a block's rows are the body of its request; it is then read by a range or a declared table.) */
+    * `IllegalArgumentException` before anything is sent, and the unit goes on. No row is under such a kind or key:
+    * [[WriteView.put]] refuses it by the same measure. */
   def get(kind: String, key: String): Option[Row]
   /** The rows of a range in the unit's state, in key order. Its kind, its prefix and its bound travel as the kind and
     * the key of [[get]] do, within the same limit. */
@@ -260,9 +260,16 @@ trait ReadView {
   * ([[UnitLimits.rowJson]]: `unit-too-large`), and the unit's duration from the opening read (`unit-too-long`).
   */
 trait WriteView extends ReadView {
-  /** A new version of the row. A unit writes one version per kind and key: the last write wins. */
+  /** A new version of the row. A unit writes one version per kind and key: the last write wins.
+    *
+    * The kind and the key are ones that a read can name: as the value of a field of a read's request each travels in
+    * at most 131 072 bytes ([[RequestLimits.valueBytes]], the measure and the limit of [[ReadView.get]]). A longer
+    * one is refused here with an `IllegalArgumentException` that names the limit, like a malformed row: a row under
+    * it could be written, since a block's rows are the body of its request, but no `get`, no `getAll` and no range
+    * beyond it could ask for it, and a caller that pages a range by its last key could not step past it. A kind or a
+    * key of 14 563 characters always passes (a character travels in nine bytes at the most). */
   def put(row: Row): Unit
-  /** The row is absent from now on. */
+  /** The row is absent from now on. Its kind and its key are bounded as those of [[put]]. */
   def delete(kind: String, key: String): Unit
   /** The unit relies on a lease that ends at `until` (milliseconds since the epoch, the server's clock): the server
     * refuses the unit's block once the earliest such instant has passed (`lease-ended`). */
@@ -551,6 +558,8 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
   def failure: Option[RuntimeException] = first
   /** A statement beside which the unit's own rows travel. A row of them beyond the bound of a row is the unit's
     * failure, `unit-too-large`, here where its line is built: nothing is sent, and the unit does not commit. */
+  /** A kind or a key that the unit writes is one a read can name ([[RequestLimits.nameable]]). */
+  def nameable(what: String, text: String): Unit = client.requests.nameable(what, text)
   private def beside(statement: => Statement): Statement =
     try statement catch { case large: ponygirls.storage.StorageFailure => if (first.isEmpty) first = Some(large); throw large }
 
@@ -711,12 +720,16 @@ private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging
   def put(row: Row): Unit = {
     mine()
     row.validate()
+    reads.nameable("kind", row.kind)
+    reads.nameable("key", row.key)
     write(Change.Put(row))
   }
   def delete(kind: String, key: String): Unit = {
     mine()
     Rows.requireName(kind)
     Rows.requireText(key)
+    reads.nameable("kind", kind)
+    reads.nameable("key", key)
     write(Change.Delete(kind, key))
   }
   def relyOnLease(until: Long): Unit = {
