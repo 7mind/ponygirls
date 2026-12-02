@@ -17,6 +17,20 @@ object CheckConfigProbe:
   */
 final class CheckConfigSuite extends FunSuite:
   private val maximumChildOutputBytes = 16 * 1024
+  /** How long a case waits for one child to end, in seconds: 30, where it was 2 (decided by the owner, decision Q320).
+    * The subject of the wait is that the child ends at all. A child that opened one of the FIFOs would never end: they
+    * have no writer. Whatever else the suite's comment names fails at once and is caught by the exit code and the
+    * output, not by this wait: a file that does not exist, and the loopback port where nothing listens. So the wait
+    * need not be near a child's own time, which is 1 to 1.5 s in a run that passes and was 1.8 to 2.4 s at a 1-minute
+    * load of 120 to 130. At 2 s the first case, which starts 17 children, failed in three of five runs on one commit
+    * (loads up to 144).
+    *
+    * While the suite keeps munit's default of 30 s for a case, it is munit that reports a hung child, not the assertion
+    * on this wait: the case's 30 s begin before any child's, so the case fails as "test timed out after 30 seconds".
+    * Measured with a `check-config` that opens the token's `hashFile`: the case fails that way after 30 s; under a
+    * longer bound of the case it fails at the assertion, with the assertion's message, after 30 s. The same default
+    * holds the 17 children together (22 s at 1.3 s a child), so it also fails a case whose children take 1.8 s each. */
+  private val maximumChildSeconds = 30L
 
   test("check-config validates current config without referenced credential or external IO") {
     val directory=Files.createTempDirectory("manure-check-config-")
@@ -51,7 +65,7 @@ final class CheckConfigSuite extends FunSuite:
         builder.environment().clear()
         val child=builder.start()
         try
-          assert(child.waitFor(2,TimeUnit.SECONDS),"check-config touched a blocking reference or external endpoint")
+          assert(child.waitFor(maximumChildSeconds,TimeUnit.SECONDS),"check-config touched a blocking reference or external endpoint")
           val outputBytes=Using.resource(child.getInputStream)(_.readNBytes(maximumChildOutputBytes+1))
           assert(outputBytes.length<=maximumChildOutputBytes,"check-config child output bound exceeded")
           val output=Exact.string(outputBytes)
