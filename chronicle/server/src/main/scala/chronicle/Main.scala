@@ -26,7 +26,7 @@ object Main extends IOApp {
       }.as(ExitCode.Success)
     case List("reseed-claim-order",path) =>
       stage("config",IO.blocking(Config.load(path))).flatMap { config =>
-        awaitDatabase(config) *> command(config).use(archive => stage("reseed-claim-order",IO.blocking(archive.lifecycle.reseedClaimOrder()).flatMap(seeded => IO.println(seeded.line))))
+        awaitDatabase(config) *> command(config).use(archive => reseed(archive.lifecycle,StoreUnits.Repeats.production).flatMap(seeded => IO.println(seeded.line)))
       }.as(ExitCode.Success)
     case List(mode,path) if mode=="serve" || mode=="serve-standby" =>
       stage("config",IO.blocking { val config=Config.load(path); listener(config); config }).flatMap { config =>
@@ -52,15 +52,36 @@ object Main extends IOApp {
   private val known: StartFailure.Known = {
     case refused: DomainError if refused.code=="migration-required" || refused.code=="config" => (refused.code,refused.detail)
     case other: DomainError => (other.code,other.code)
+    // A failure of a class that only a second store raises, classified by its adapter: the class's code in the stores'
+    // common vocabulary, as the line names a failure of the common type. What PostgreSQL raises is named as before, by
+    // the failure of the runtime it carries.
+    case failure: StorageFailure if StorageFailureClass.beyondPostgres(failure.failureClass) && StorageFailure.code(failure).nonEmpty =>
+      (StorageFailure.code(failure).get,StorageFailure.code(failure).get)
+  }
+  /** The one line of a failed start or command: its stage and the code of its cause. */
+  private[chronicle] def failureLine(error: Throwable): String = {
+    val (name,port,cause) = unstage(error)
+    StartFailure.line("chronicle",name,StartFailure.classify(cause,known),port)
   }
   private def failure(error: Throwable): IO[ExitCode] = {
-    val (name,port,cause) = unstage(error)
-    IO.blocking { unobserved.settle(Some(cause)); System.err.println(StartFailure.line("chronicle",name,StartFailure.classify(cause,known),port)) }.as(ExitCode.Error)
+    val (_,_,cause) = unstage(error)
+    IO.blocking { unobserved.settle(Some(cause)); System.err.println(failureLine(error)) }.as(ExitCode.Error)
   }
   /** IOApp's default prints the stack trace of a failure no fiber observed; one sanitized `background` line instead. */
   private val unobserved = new StartFailure.Unobserved(error => System.err.println(StartFailure.line("chronicle","background",StartFailure.classify(error,known),None)))
   override protected def reportFailure(error: Throwable): IO[Unit] = IO.blocking(unobserved.report(error))
-  private def start(lifecycle: ArchiveLifecycle,declaration: ArchiveDeclaration,report: String => Unit): IO[Unit] = stage("migrate",IO.blocking(lifecycle.start(declaration,report)))
+  private def start(lifecycle: ArchiveLifecycle,declaration: ArchiveDeclaration,report: String => Unit): IO[Unit] = start(lifecycle,declaration,report,StoreUnits.Repeats.production)
+  /** The stage `migrate`: the archive's start. A start whose unit the store refused because another writer committed
+    * first (another process's start, or a serving process, on a store that cannot make the later of two wait) is made
+    * again at once, a bounded number of times (StoreUnits): a refused unit left nothing, every unit of a start is
+    * idempotent, and a start repeated completes what the one before left (ArchiveLifecycle); `report` receives the
+    * lines of the start that succeeded alone. A start still refused, and one that fails otherwise, ends the process
+    * with its one line; the next start does the rest. PostgreSQL refuses no unit so: there a start runs once. */
+  private[chronicle] def start(lifecycle: ArchiveLifecycle,declaration: ArchiveDeclaration,report: String => Unit,repeats: StoreUnits.Repeats): IO[Unit] =
+    stage("migrate",StoreUnits.unrefused(repeats)(IO.blocking(lifecycle.start(declaration,report))))
+  /** The stage `reseed-claim-order`: one unit, made again as a start's is when the store refused it for another writer. */
+  private[chronicle] def reseed(lifecycle: ArchiveLifecycle,repeats: StoreUnits.Repeats): IO[ClaimOrderReseed] =
+    stage("reseed-claim-order",StoreUnits.unrefused(repeats)(IO.blocking(lifecycle.reseedClaimOrder())))
   /** A one-shot command's archive (`migrate`, `reseed-claim-order`), opened in the stage `database` and closed with the
     * command: the wiring of a process without the graph. */
   private def command(config: Config): cats.effect.Resource[IO,PostgresLifecycle.Command] =

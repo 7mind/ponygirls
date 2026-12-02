@@ -66,7 +66,9 @@ final class PostgresFailuresTest extends munit.FunSuite {
       JdbcFailure("deadline-unsupported",None) -> Fault)
     expected.foreach((error,failureClass) => assertEquals(PostgresFailures.classify(error),failureClass,named(error)))
     assertEquals(leftover,JdbcFailure("leftover-staging",Some("55P03")))
-    assertEquals(failures.map(PostgresFailures.classify).toSet,StorageFailureClass.values.toSet,"every class has a failure of the runtime")
+    // PostgreSQL raises every class but the two that only a second store raises: no failure of the runtime is of either.
+    assertEquals(failures.map(PostgresFailures.classify).toSet,StorageFailureClass.values.toSet--StorageFailureClass.beyondPostgres,"every class has a failure of the runtime, but the two that only a second store raises")
+    assertEquals(StorageFailureClass.beyondPostgres,Set(ConflictWithWriter,UnitTooLarge))
   }
   test("a job's attempt is not charged for exactly the failures that were transient before the vocabulary") {
     assertEquals(Worker.transientClasses,Set(Unavailable,Overloaded,DeadlineExceeded,LeftoverStaging))

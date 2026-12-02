@@ -8,7 +8,8 @@ import java.time.Instant
 import java.util.Base64
 
 /** One stored row of the account library, as a store gives it to a migration and takes it from one: a fingerprint of
-  * the declared directory (a tombstone among them), a browser session, an issued token (revoked ones among them), an
+  * the declared directory (a tombstone among them), a browser session (with its end, when it has one), a token (issued
+  * or managed by configuration, revoked ones among them, with its scopes in their order), an
   * imperative user with its failure counters and its sealed second factor, a pending enrollment, or an indexing
   * preference of one service's account. It holds exactly what the stored row holds, digests and password hashes among
   * it, and nothing a store derives from a row.
@@ -50,10 +51,11 @@ object AccountRecord {
     private[auth] def parts: List[Json] = List(text(row.id), text(row.identity), Json.fromBoolean(row.enabled))
   }
   private[auth] final class Session(val row: StoredSession) extends AccountRecord(Sessions) {
-    private[auth] def parts: List[Json] = List(text(row.id), text(row.owner), text(row.digest), text(row.passwordIdentity))
+    private[auth] def parts: List[Json] = List(text(row.id), text(row.owner), text(row.digest), text(row.passwordIdentity), optional(row.expiresAt)(time))
   }
   private[auth] final class Token(val row: StoredToken) extends AccountRecord(Tokens) {
-    private[auth] def parts: List[Json] = List(text(row.id), text(row.owner), text(row.digest), text(row.name), time(row.createdAt), Json.fromBoolean(row.revoked))
+    private[auth] def parts: List[Json] = List(text(row.id), text(row.owner), text(row.digest), text(row.name), time(row.createdAt), Json.fromBoolean(row.revoked),
+      Json.arr(row.scopes.map(text)*), Json.fromBoolean(row.managed))
   }
   private[auth] final class Imperative(val row: StoredImperativeUser) extends AccountRecord(ImperativeUsers) {
     private[auth] def parts: List[Json] = List(text(row.id), text(row.status.text), text(row.email), text(row.passwordHash), text(row.totp.keyId), bytes(row.totp.nonce),
@@ -167,12 +169,15 @@ private[auth] final class RepositoryAccountImport(rows: AccountRepository, imper
 object AccountExportSql {
   import ImperativeStatements.{instant, query, text}
   /** Whether the tables are laid out as this code reads them: the three schemas of `AccountSql`,
-    * `ImperativeAccountSql` and `IndexingPreferenceSql`, each at this code's version, nothing created or changed. */
+    * `ImperativeAccountSql` and `IndexingPreferenceSql`, each at this code's version, and the columns `AccountSql`
+    * added to the account tables without a new version (a token's scopes and `managed`, a session's end: a database
+    * that an older binary initialised last has account schema 2 and not these columns, and is not current until a
+    * current binary has started on it). Nothing is created or changed. */
   def current(c: Connection): Boolean = {
     def held(table: String): Boolean = query(c, "SELECT to_regclass(?) IS NOT NULL", text(table))(_.getBoolean(1)).head
     def versions(table: String): Vector[Int] = query(c, s"SELECT version FROM $table ORDER BY version")(_.getInt(1))
     Vector("ponygirls_account_schema", "ponygirls_imperative_schema", "ponygirls_indexing_preferences").forall(held) &&
-      versions("ponygirls_account_schema") == Vector(2) && versions("ponygirls_imperative_schema") == Vector(1)
+      versions("ponygirls_account_schema") == Vector(2) && versions("ponygirls_imperative_schema") == Vector(1) && AccountSql.columnsCurrent(c)
   }
   private def required(value: Option[Instant]): Instant = value.getOrElse(throw AccountFailure("unavailable"))
   private def decoded[A](values: Array[A], label: A => String, stored: String): A = values.find(label(_) == stored).getOrElse(throw AccountFailure("unavailable"))
@@ -194,10 +199,9 @@ object AccountExportSql {
     def counter(r: java.sql.ResultSet, path: FailurePath): FailureCounter = FailureCounter(r.getInt(s"${path.text}_failures"), instant(r, s"${path.text}_failed_at"))
     val found: Vector[(String, AccountRecord)] = AccountRecord.Kinds(kind) match {
       case AccountRecord.Fingerprints => range("ponygirls_account_users", "id")(r => new AccountRecord.Fingerprint(StoredUser(r.getString("id"), r.getString("identity"), r.getBoolean("enabled"))))
-      case AccountRecord.Sessions => range("ponygirls_account_sessions", "digest")(r =>
-        new AccountRecord.Session(StoredSession(r.getString("id"), r.getString("owner"), r.getString("digest"), r.getString("password_identity"))))
-      case AccountRecord.Tokens => range("ponygirls_account_tokens", "id")(r =>
-        new AccountRecord.Token(StoredToken(r.getString("id"), r.getString("owner"), r.getString("digest"), r.getString("name"), r.getTimestamp("created_at").toInstant, r.getBoolean("revoked"))))
+      // A session and a token by the reader of the row store itself: every column, as `PostgresAccounts` reads it.
+      case AccountRecord.Sessions => range("ponygirls_account_sessions", "digest")(r => new AccountRecord.Session(PostgresAccounts.session(r)))
+      case AccountRecord.Tokens => range("ponygirls_account_tokens", "id")(r => new AccountRecord.Token(PostgresAccounts.token(r)))
       case AccountRecord.ImperativeUsers => range("ponygirls_imperative_users", "id")(r => new AccountRecord.Imperative(StoredImperativeUser(r.getString("id"),
         decoded(AccountStatus.values, _.text, r.getString("status")), r.getString("email"), r.getString("password_hash"),
         SealedTotp(r.getString("totp_key_id"), r.getBytes("totp_nonce"), r.getBytes("totp_secret")), r.getLong("totp_last_step"), r.getBoolean("totp_required"), r.getBoolean("admin"),
