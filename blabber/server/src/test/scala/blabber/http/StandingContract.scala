@@ -10,6 +10,7 @@ import io.circe.Json
 import org.http4s.Method
 import ponygirls.auth.{Captured, Identified}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig}
+import scala.concurrent.duration.*
 
 /** The caller's standing as a unit of work of the chat store judges it ([[blabber.storage.ChatReads.standing]]),
   * through the storage composition `Main` builds and the product's rule (`blabber.auth.Standing`), written once and run
@@ -208,6 +209,58 @@ abstract class StandingContract(leg: StorageLeg) extends ChatSuite {
         _ <- routes.browser("join", "bob", api.JoinRequest.codecJson, api.JoinRequest(Room, "", None)).map(ok("join"))
         _ <- routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest(Room, true)).map(ok("archive"))
       } yield ()
+    })
+  }
+
+  /** How many sign-ups run beside the chat requests. */
+  private val SignUps = 12
+  /** How long the sign-ups and the chat requests may take together before the case reports that they wait for each
+    * other: units that wait for each other never end, so only how long a failure takes depends on it. */
+  private val Together = 30.seconds
+
+  // A chat unit reads account rows (it judges a caller whose credential is a row) and an account unit reads chat data
+  // (a sign-up asks whether chat data names its name). Where each store had a lock of its own, the two would take the
+  // locks in both orders. The routes are released behind the case when it fails: units that wait for each other would
+  // keep a release waiting too.
+  test(s"sign-ups and chat requests at once, many times, wait for no unit of each other: every sign-up is answered by what chat data names, every chat request is served [${leg.label}]") {
+    run(leg.backend.flatMap(Routes.create(Fixtures.limits, identity, Fixtures.live, _, told = true)).allocated.flatMap { (routes, release) =>
+      val history = routes.call("history", _: String, api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 10, false))
+      /** Requests of one kind, one after the other, until the sign-ups are done: how many, and the statuses other than 200. */
+      def requests(done: IO[Boolean], request: IO[Reply], count: Int, refused: Vector[Int]): IO[(Int, Vector[Int])] = done.flatMap {
+        case true => IO.pure((count, refused))
+        case false => request.flatMap(reply => requests(done, request, count + 1, if (reply.status == 200) refused else refused :+ reply.status))
+      }
+      val together = for {
+        _ <- routes.reload(Accounts.imperative(Accounts.config(Accounts.users))).map(result => assert(result.isRight, "the configuration with imperative accounts is installed"))
+        // Chat data names `taken`: a room it created, made through the chat store.
+        _ <- routes.storage.chat.transaction(_.lockOrCreateRoom("r-taken", 30, "taken", Fixtures.Start)).void
+        alice <- routes.session("alice")
+        (_, secret) <- issue(routes, alice)
+        _ <- routes.attach(secret, "pi:i1", "issued", room = Room).map(ok("attach"))
+        done <- IO.ref(false)
+        // Each sign-up is two units of work of the accounts; the second asks whether chat data names the name.
+        signUps = (1 to SignUps).toVector.traverse { n =>
+          val name = if (n % 2 == 0) "taken" else s"fresh$n"
+          routes.signUp(name, s"198.51.100.$n").map(reply => (name, reply.status, reply.code))
+        }.guarantee(done.set(true))
+        // Chat units that judge an issued token: one that writes (a pull) and one that only reads (history).
+        running <- (signUps, requests(done.get, routes.pull(secret, "pi:i1", after = 0, room = Room), 0, Vector.empty),
+          requests(done.get, history(secret), 0, Vector.empty)).parTupled.start
+        ended <- IO.race(running.joinWithNever, IO.sleep(Together))
+        (answers, pulls, histories) <- ended match {
+          case Left(results) => IO.pure(results)
+          case Right(_) => running.cancel.start *> IO.raiseError(new AssertionError(
+            s"sign-ups beside chat requests did not end within $Together: a unit of the accounts and a unit of the chat wait for each other"))
+        }
+        expected = (1 to SignUps).toVector.map(n => if (n % 2 == 0) ("taken", 409, Some("username-unavailable")) else (s"fresh$n", 200, None))
+        _ = assertEquals(answers, expected)
+        _ = assertEquals((pulls._2, histories._2), (Vector.empty[Int], Vector.empty[Int]), "every chat request beside the sign-ups was served")
+        _ = assert(pulls._1 >= SignUps && histories._1 >= SignUps, s"${pulls._1} pulls and ${histories._1} history reads ran beside $SignUps sign-ups")
+      } yield ()
+      together.attempt.flatMap {
+        case Right(_) => release
+        case Left(failure) => release.start *> IO.raiseError(failure)
+      }
     })
   }
 }
