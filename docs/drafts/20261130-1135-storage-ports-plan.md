@@ -24,7 +24,8 @@ until step 3.
   review), H7 (Q287 answered: merge its commit when its reproduction is confirmed and reviewed), F6a-2. To start
   next: F6c (Q288, to F6a-2's agent when it has delivered), X2b (the four advisories of X2+X4's follow-up, Log
   01:35), then X1 (collection, Q278) and X3 (group commit, Q277), G4 (Q280), L1 and C1 (Q281), S2-M2 after
-  S2-M-merge. No owner decision is pending.
+  S2-M-merge. No owner decision is pending. **Later update, 02:00 UTC:** S2-AP2's follow-up is merged
+  (`a045b581`); G4, X2b and X1a are started (Log, 02:00 UTC, with ids); X3 follows X1a on the same core.
 
 - **Two histories exist; read this first.** On 2026-12-01 the owner asked for the local `main` to be rebased onto
   `origin/main` (`02d206d7`, six commits of another author in two pi-extension directories, which no local commit
@@ -1258,6 +1259,41 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   and several reads in one statement; the harness corrections; the designs for Chronicle on the engine and for
   Chronicle's accounts on the shared library. On the integration branch beyond `main` (13 commits): the
   follow-ups of F6a and of X2+X4, and plan commits.
+- 2026-12-02 01:55 UTC: **S2-AP2's follow-up merged** (tip `ab40e278`, approved, one round; tests, READMEs and
+  evidence only; `Test/compile` passed on the merge). Haystack's `AccountHttpContract.seam` passes its
+  `FastHasher` through `UnitsOpen.hasher` (with the imperative core made to derive inside its unit 5 of 9 cases
+  fail on each of three legs; without the hook 0 of 9); the three derivation-count cases of
+  `AccountPlaneContract` assert units too (2 per admitted wrong password, 0 for a refused, turned-away or
+  second-use attempt); the README says why Blabber's legs carry the guard and one case (its PostgreSQL
+  composition under the whole contract was judged not small and not attempted) and records Manure's double
+  reconciliation. Suites: shared 72 / 749, accounts-clickhouse 10 / 184, Haystack 65 / 1,037 and 21 / 311.
+  Left by its review, none blocking: the guard covers the suites built on `ContractSuite` and `ChatSuite` only
+  (the contract's own legs are held by their unit counts; Manure's suites are not under it): say so when the
+  README paragraph is next edited; the changed guard has not run on Blabber's runner or the provisioned lane
+  (the next landing's `blabber-jvm` and `haystack-clickhouse-provisioned-jvm` cover it).
+  **For the owner, with Manure's design (S2-MD):** Manure's first declared sign-in after a changed configuration
+  reconciles the directory (locks, upserts, session deletions, token revocation and pruning) in a unit that is
+  then rolled back and done again. Proposal: no reconciliation in the unit that holds no derivation
+  (`manure.Accounts.signIn`), 10 statements instead of 11 for a declared sign-in; a sign-in that needs a second
+  derivation would still reconcile in its middle unit; the cleaner form splits verification from `establish` in
+  the shared module. A change of PostgreSQL's statements, so the owner's decision.
+- 2026-12-02 02:00 UTC: started on `a045b581` (the integration head after S2-AP2's follow-up):
+  **G4** (Q280: the token issue judges the master switch inside its unit; a second gate for the derivations of
+  signed-in users): branch `agent/account-switch-and-gate`, worktree
+  `.worktrees/wt-ponygirls-account-switch-and-gate`, agent `3ff35816-4c1e-4d44-9b64-ee564cf571d7`, task run
+  `c860515b-f070-4555-bf87-cfa81edbcac8`;
+  **X2b** (the engine refuses a request the server would refuse: the 1,000-field limit counted for every
+  statement, the size limits found by running, a `within` strictly below the client's wait, the scan's
+  nothing-found variants): branch `agent/engine-request-limits`, worktree
+  `.worktrees/wt-ponygirls-engine-request-limits`, agent `d067d2fd-e34f-48d5-9474-691c66f216bc`, task run
+  `b2f3127a-46ed-469d-bc8c-22b631a083f1`;
+  **X1a** (collection in the engine and the provider's two grants, Q278; the services' daily pass and operator
+  command are X1b): branch `agent/engine-collection`, worktree `.worktrees/wt-ponygirls-engine-collection`, agent
+  `eea1db9c-ed39-4b6f-b824-2aa4641f8d8b`, task run `39dd77bb-63bd-4a44-bbf0-9636f32ab37e` (queued behind the
+  session's agent capacity when started).
+- Still running: S2-M-merge `d01a2508-…` / `73d0b741-…`; F8c `9cf65987-…` / `849f3d60-…`; S2-MD `679c1b28-…` /
+  `161d47ac-…` (review round 2); S2-BD `5e877462-…` / `9b239dd0-…` (in review); H7 `b4369893-…` / `f9415d88-…`;
+  F6a-2 `18bc46d3-…` / `d533869a-…`. Last `wait_agent` cursor about 49431.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
