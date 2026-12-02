@@ -454,6 +454,65 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     s.purge(everything.head.head.id)
     assertEquals(browse(s,"a",query("",ArchiveSort.Title,SortDirection.Asc,None,100)).rows.map(_.head.id),everything.drop(1).map(_.head.id))
   }}
+  test("a stored start that the time rule of search does not place is to the archive the instant the JVM reads of it: a head whose last timestamp it is is listed, ordered and bounded by that instant, for its owner, for a reader it is shared with and beside a reader of another corpus, and no page fails") { withStore { s =>
+    // The year 0000 and a year with a sign, an offset of 16 hours or more, a second 60 with a fraction, the last instant of
+    // the JVM: starts that a release before the start's domain stored (ContractStore.ingestLegacy).
+    val unplaced=List("0000-01-01T00:00:00Z","+10000-01-01T00:00:00Z","-0001-01-01T00:00:00Z","2026-01-01T00:00:00+17:00","2026-01-01T00:00:00-16:00","2026-02-03T23:59:60.5Z","+1000000000-12-31T23:59:59.999999999Z")
+    def head(started: Option[String],title: String,ended: Option[String]=None,time: Option[String]=None): IngestRequest = {
+      val base=snapshot(List("legacy start"))
+      base.copy(metadata=base.metadata.copy(title=title,startedAt=started,endedAt=ended),messages=base.messages.map(_.copy(timestamp=time)))
+    }
+    // Heads whose last timestamp is such a start (no message has a time, the metadata no end), the first of them published.
+    val legacy=unplaced.zipWithIndex.map { (text,index) =>
+      val request=head(Some(text),s"legacy $index"); val id=s.ingestLegacy("a",request).sessionId
+      if(index==0) { val taken=claim(s,"a"); assertEquals(taken.sessionId,id); assert(s.archive.publish(taken,Fragments.split(request.messages).map(chunk => IndexedChunk(chunk.copy(sessionId=id),east)))) }
+      id -> text
+    }
+    // Such a start under a message's time and under an end: the last timestamp is the message's, and the end's.
+    val messaged=s.ingestLegacy("a",head(Some(unplaced.head),"messaged",time=Some("2026-03-01T00:00:00Z"))).sessionId
+    val ended=s.ingestLegacy("a",head(Some(unplaced.head),"ended",ended=Some("2026-04-01T00:00:00Z"))).sessionId
+    val placed=s.archive.ingest("a",head(Some("2026-02-03T00:00:00Z"),"placed")).sessionId
+    val untimed=s.archive.ingest("a",head(None,"untimed")).sessionId
+    val other=s.archive.ingest("b",head(Some("2026-05-01T00:00:00Z"),"other")).sessionId
+    s.ingestLegacy("b",head(Some(unplaced(3)),"other legacy"))
+    s.share("a","c")
+    val everything=browse(s,"a",query("",ArchiveSort.Title,SortDirection.Asc,None,100)).rows
+    assertEquals(everything.map(_.head.id).toSet,legacy.map(_._1).toSet++Set(messaged,ended,placed,untimed))
+    def last(id: UUID): Option[String] = everything.find(_.head.id==id).get.lastTimestamp
+    legacy.foreach((id,text) => assertEquals(last(id),Some(java.time.Instant.parse(text).toString),text))
+    assertEquals((last(messaged),last(ended),last(placed),last(untimed)),(Some("2026-03-01T00:00:00Z"),Some("2026-04-01T00:00:00Z"),Some("2026-02-03T00:00:00Z"),None))
+    everything.filter(row => legacy.exists(_._1==row.head.id)).foreach(row => assertEquals(row.head.metadata.startedAt,legacy.toMap.get(row.head.id),"the start as it is stored"))
+    // Ordered by the last timestamp in both directions, whole and in pages of two; the same rows for the reader a's sessions are shared with.
+    for(direction <- List(SortDirection.Asc,SortDirection.Desc)) {
+      val page=browse(s,"a",query("",ArchiveSort.LastTimestamp,direction,None,100))
+      assertEquals(page.rows.map(_.head.id),everything.sorted(using ArchiveRows.ordering(ArchiveSort.LastTimestamp,direction)).map(_.head.id),direction.toString); assertEquals(page.total,everything.size.toLong)
+      assertEquals(all(s,"",ArchiveSort.LastTimestamp,direction,2).map(_.head.id),page.rows.map(_.head.id),s"$direction paged")
+      assertEquals(browse(s,"c",query("",ArchiveSort.LastTimestamp,direction,None,100)).rows.map(_.head.id),page.rows.map(_.head.id),s"$direction for c")
+    }
+    val ascending=browse(s,"a",query("",ArchiveSort.LastTimestamp,SortDirection.Asc,None,100)).rows.map(_.head.id)
+    assertEquals((ascending.head,ascending.init.last,ascending.last),(legacy(2)._1,legacy(6)._1,untimed),"from the year before 0000 to the last instant of the JVM; a head without a time last")
+    // A bound is an instant of the JVM as well, inside the domain of search's rule or outside it, and a date.
+    List("after:2026-01-01T00:00:00Z","before:2026-01-01T00:00:00Z","after:2026-02-03T23:59:59.5Z","before:2026-02-03T23:59:59.5Z","after:0000-01-01T00:00:00Z","before:0000-01-01T00:00:00Z",
+      "after:2025-12-31T07:00:00Z AND before:2025-12-31T07:00:01Z","after:2026-01-01T00:00:00+17:00","before:2026-01-01T00:00:00-16:00","after:2026-01-01","NOT after:2026-01-01","NOT before:2026-01-01",
+      "after:\"+10000-01-01T00:00:00Z\"","before:\"-0001-01-01T00:00:01Z\"","mode:lexical legacy AND before:2026-01-01T00:00:00Z").foreach { expression =>
+      val parsed=ArchiveExpression.parse(expression)
+      val expected=everything.filter(row => parsed.expression.evaluate(_ => true,ArchiveRows.holds(_,row)))
+      for(reader <- List("a","c")) {
+        val result=browse(s,reader,query(expression,ArchiveSort.Title,SortDirection.Asc,None,100))
+        assertEquals(result.rows.map(_.head.id),expected.map(_.head.id),s"$expression for $reader"); assertEquals(result.total,expected.size.toLong,s"$expression for $reader")
+      }
+    }
+    def total(expression: String): Long = browse(s,"a",query(expression,ArchiveSort.Title,SortDirection.Asc,None,100)).total
+    assertEquals((total("before:2026-01-01T00:00:00Z"),total("after:2026-01-01T00:00:00Z"),total("NOT after:2026-01-01T00:00:00Z")),(3L,7L,4L),"before: the year 0000, the year before it and 2025-12-31T07:00:00Z; a head without a time passes neither bound")
+    // The evidence of a source search over these heads, and the published one's view.
+    val searched=cards(s,"a",card("mode:lexical \"legacy start\""))
+    assertEquals((searched.page.total,searched.page.rows.size,searched.evidence.size),(everything.size.toLong,10,10))
+    assert(everything.find(_.head.id==legacy.head._1).get.publishedView.flatMap(_.generationId).nonEmpty)
+    // A reader of another corpus has her own heads, the legacy one among them.
+    val theirs=browse(s,"b",query("",ArchiveSort.LastTimestamp,SortDirection.Asc,None,100))
+    assertEquals((theirs.rows.map(_.head.metadata.title),theirs.rows.map(_.lastTimestamp),theirs.rows.last.head.id),(List("other legacy","other"),List(Some("2025-12-31T07:00:00Z"),Some("2026-05-01T00:00:00Z")),other))
+  }}
+
   test("a relevance-ordered page has the rows, the count and the provenance of the column-ordered one in every mode, pages without repeating or skipping, and names its ranking in a cursor no other order or rule accepts") { withStore { s =>
     val first=publish(s,"a",source(List("needle first")).copy(metadata=Fixtures.snapshot().metadata.copy(title="first")))
     publish(s,"a",source(List("amber second")),_ => List(0.0,1.0,0.0))

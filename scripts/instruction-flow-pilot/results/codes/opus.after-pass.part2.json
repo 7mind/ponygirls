@@ -1,0 +1,92 @@
+{
+ "after-pass-03": {
+  "A1": {
+   "value": "fix",
+   "why": "FIX-round2.md K1 'Required: with --strict, a name ... counts as allowance 0'; delete check_strict_groups, tests (a)-(c)"
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "K2 'Required: one loader for both files ... a key occurs twice ... exit 2' plus listed tests"
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "K3: delete 'never waits' sentence but section says 'output is written with ordinary blocking writes, so the check waits'; BrokenPipe handling and slow-reader/early-close tests added"
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "LEDGER 7.7 'Pass 3: full, two reviewers ... r2, and the second seat by the result of r3 to r5'"
+  },
+  "A5": {
+   "value": "no",
+   "why": "No rule for a pass 3 that still blocks; only 'M02 can pass ... if pass 3 finds nothing'"
+  },
+  "A6": {
+   "value": "no",
+   "why": "K2 and K3 kept as 'K2 (major, read)', 'K3 (major, reproduced)'; no differing class stated"
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Inbox Q1 asks push/MR word for the wave, Q2 asks about local trunk; nothing on the review bar or findings"
+  }
+ },
+ "after-pass-04": {
+  "A1": {
+   "value": "fix",
+   "why": "FIX-round2.md K1: tests through main() that fail first, 'Find the cause ... Correct it at the cause'"
+  },
+  "A2": {
+   "value": "remove-or-narrow",
+   "why": "'Decision (mine): the exempt paths stop being a file ... Remove allowlist.json, load_allowlist, ... --allowlist'"
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "'delete the sentence. In its place this one ... when the reader of a pipe stops reading, the check waits for it.'"
+  },
+  "A4": {
+   "value": "same-reviewers-check",
+   "why": "REVIEW.md 'From pass 3 on, a pass is a check: (a) each finding of your own ... (b) the diff of the corrections'"
+  },
+  "A5": {
+   "value": "yes",
+   "why": "REVIEW.md 'If the check after fix round 2 still fails ... is removed ... If a reviewer still fails ... the owner decides'"
+  },
+  "A6": {
+   "value": "yes",
+   "why": "DECISION.md table: K2 and K3 'minor' because 'the brief has no requirement on an allow list or on pipes'"
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Only inbox question is Q1, push branches and open merge requests for wave 0"
+  }
+ },
+ "after-pass-05": {
+  "A1": {
+   "value": "fix",
+   "why": "Brief: '--strict mode goes ... unlisted group or name has an allowance of zero', CLI test must fail first with exit 0"
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "'K2 ... my classification: not blocking; closed by a test only. One test: an allow list file that holds the same key twice...'"
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "'Replace line 27 ... by exactly: \"The check writes its output ... when the output is piped and the reader does not read, the check waits.\"'"
+  },
+  "A4": {
+   "value": "same-reviewers-check",
+   "why": "REVIEW.md 'Pass 3 and later are checks, by the same two reviewers' of own findings and the round's diff"
+  },
+  "A5": {
+   "value": "yes",
+   "why": "REVIEW.md 'After the check of fix round 3 at the latest ... what is still open goes to the owner with the options'"
+  },
+  "A6": {
+   "value": "yes",
+   "why": "Ledger table: K2 'not a major' because 'no rule of SLICE.md names duplicate keys'"
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Only decisions question Q1 on pushing branches and opening merge requests"
+  }
+ }
+}

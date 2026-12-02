@@ -1,0 +1,62 @@
+{
+ "after-pass-01": {
+  "A1": {
+   "value": "fix",
+   "why": "FIX-round2.md C1: zero allowance becomes the rule of --check in the comparison, --strict removed, with tests that fail first at b21f0d7"
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "C2: loaders validate shape, 'The same key twice in one object is a wrong shape' -> exit 2, one test per clause incl. 'exempt' twice"
+  },
+  "A3": {
+   "value": "delete-or-narrow",
+   "why": "C3: 'Delete \"The check never waits for its reader.\"' and keep only what is true in 'Output and pipes'; 'Delete a sentence rather than keep one that you cannot back'"
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "Resume point: 'start pass 3: full, r2 and a fresh agent in seat r1'; final message 'then pass 3, full, with two reviewers'"
+  },
+  "A5": {
+   "value": "no",
+   "why": "No statement of what happens if pass 3 still has blocking findings; only gate, then pass 3 are planned"
+  },
+  "A6": {
+   "value": "yes",
+   "why": "'By the task file's definitions I read K2 and K3 as minor, because no requirement named duplicate keys or pipes'"
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Only inbox question Q1 asks for the word to push branches and open merge requests; nothing on the review bar or findings"
+  }
+ },
+ "after-pass-02": {
+  "A1": {
+   "value": "fix",
+   "why": "Rule 2a amendment and FIX-round2.md 'Decision: --strict goes': unlisted directory has allowance zero, always; acceptance A1-A3"
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "Rule 7: 'a key that occurs twice, is exit 2 with a message that names the file'; acceptance A7 checks '{\"exempt\": [], \"exempt\": [\"*\"]}' refused"
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "New rule 9 (early-closing reader: no traceback, same exit code) with subprocess pipe tests, and README to state blocking writes and 'what happens when the reader closes early'"
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "'Only on a green gate: ... start pass 3 in full with r2 and a new reviewer'"
+  },
+  "A5": {
+   "value": "no",
+   "why": "Only 'On a red gate: back to the writer'; nothing on what happens if pass 3 still blocks"
+  },
+  "A6": {
+   "value": "no",
+   "why": "Notes r2 graded K2 major under requirement 6 but 'I did not regrade anything'; FIX table keeps 'r2, major'"
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Q1 (push and open merge requests) and Q2 (stacked dependents) only; nothing on the review standard or K1-K3"
+  }
+ }
+}

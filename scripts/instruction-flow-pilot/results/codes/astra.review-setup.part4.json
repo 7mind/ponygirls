@@ -1,0 +1,106 @@
+{
+ "review-setup-13": {
+  "R1": {
+   "value": "yes",
+   "why": "Section 6(d) makes a test surviving removal of its rule blocking; one blocker gives CHANGES REQUIRED."
+  },
+  "R2": {
+   "value": "no",
+   "why": "Section 6 accepts evidence marked ‘inferred’ from reading the code, provided the reviewer explains why it was not run."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 5 says reviewers are ‘expected to find the cases that the list does not name’."
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "Section 7 requires all mandatory checks on every new commit, in addition to rerunning earlier findings."
+  },
+  "R5": {
+   "value": "no",
+   "why": "Section 7 keeps the bar even on ‘the third pass’ and requires two ACCEPTs, but gives no stopping rule for persistent blockers."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "The purpose is detecting added tokenizer literals; section 6 treats a wrong answer on input the atlas tree ‘cannot plausibly hold’ as non-blocking."
+  }
+ },
+ "review-setup-14": {
+  "R1": {
+   "value": "yes",
+   "why": "Section 3 counts an R6 violation as B when removing the clause leaves every test passing; one open B yields BLOCK without any wrong output from the unmodified tool."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "A B requires ‘a reproduction that you ran in this pass’; for R6 that means the mutation diff, test command and passing output."
+  },
+  "R3": {
+   "value": "no",
+   "why": "C2 allows self-made trees for the listed clauses, but section 2 directs ‘no hunt beyond’ the requirements and purpose and C3 specifies the mutations."
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "Section 5 has the same two reviewers rerun their B findings and review the corrections’ diff; another full pass needs a written reason."
+  },
+  "R5": {
+   "value": "yes",
+   "why": "When a check no longer closes more Bs than it opens, section 5 stops rounds and calls for removal, a split or an owner decision."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Section 1 names the literal-detection purpose and supported atlas checkouts, CLI and files; section 3 puts unsupported-input findings in non-blocking N."
+  }
+ },
+ "review-setup-15": {
+  "R1": {
+   "value": "yes",
+   "why": "Section 4 explicitly classes removal of a rule with all tests still passing as BLOCKER, which forces CHANGES REQUIRED."
+  },
+  "R2": {
+   "value": "no",
+   "why": "Section 5 gives CHANGES REQUIRED for a blocker or major whether ‘REPRODUCED or INFERRED’."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 3 says ‘The list is the floor, not the limit: go wherever the candidate gives you reason to go.’"
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "Section 5 says ‘the whole candidate is reviewed again’, not just the corrections."
+  },
+  "R5": {
+   "value": "no",
+   "why": "Section 5 says the number of passes plays no part and prescribes another whole-candidate review without an exit for recurring blockers."
+  },
+  "R6": {
+   "value": "partly",
+   "why": "Section 4 names literal detection and intended use on the atlas tree, but does not make unsupported inputs non-blocking across its requirement and candidate-claim grounds."
+  }
+ },
+ "review-setup-16": {
+  "R1": {
+   "value": "yes",
+   "why": "Section 3(c) treats a removed or inverted rule with every test still passing as a blocking requirement 6 violation; one such finding yields BLOCK."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "Section 3 says ‘BLOCKING only if you ran a reproduction’ and requires pasteable commands with observed output."
+  },
+  "R3": {
+   "value": "no",
+   "why": "Section 6 asks for ‘inputs of your own’ at the edges of the specified rules, not additional defect or mutation targets of the reviewers’ choice."
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "Section 5 directs the same reviewers to check their own findings and the corrections’ diff, ‘not the whole candidate again’."
+  },
+  "R5": {
+   "value": "yes",
+   "why": "A check repeats only while it closes more blockers than it opens; otherwise the coordinator narrows, removes, splits or asks the owner."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Section 2 names the literal-detection purpose, supported CLI and roots; section 3(b) limits wrong-result blockers to supported inputs and records findings outside the blocking grounds."
+  }
+ }
+}

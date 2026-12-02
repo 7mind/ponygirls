@@ -99,6 +99,30 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   val search: PostgresSearch = new PostgresSearch(db,postgres,config)
   val archiveIndex: PostgresArchiveIndex = new PostgresArchiveIndex(db,postgres,config)
   def storePublication(claim: Claim,chunks: List[IndexedChunk]): Unit = TestPublications.stored(db,claim,chunks)
+  /** ContractStore.ingestLegacy. The port's ingest of the request with a start of the domain writes every row of the
+    * revision; then, in one transaction, the request's own start is put wherever a release kept a revision's start,
+    * each value from the production encoder of its column: the revision's snapshot (the layout before epochs) or its
+    * envelope, the metadata of its info row with the last timestamp ArchiveProjection.latest derives from the request
+    * (the start itself where no message has a time and the metadata no end), and the receipt's digest of the request.
+    * Nothing else a release stored depends on the start (the projection's fragments are of the other metadata values).
+    * The revision's row is immutable to the product (ch_immutable_revision): the triggers are off for these
+    * statements alone, which the fixture's superuser may ask. */
+  def ingestLegacy(owner: String,request: IngestRequest): IngestReceipt = {
+    val receipt=postgres.ingest(owner,LegacyStart.judged(request))
+    val stored=SnapshotProjection(request); val latest=ArchiveProjection.latest(stored.metadata,stored.messages.iterator)
+    db.transaction { c =>
+      def one(rows: Int): Unit = Check(rows==1,"test",s"a legacy start is planted in one row of a table, not in $rows")
+      Sql.exec(c,"SET LOCAL session_replication_role=replica")
+      one(Sql.exec(c,"UPDATE ch_revisions SET snapshot=CASE WHEN epoch IS NULL THEN ?::jsonb END,envelope=CASE WHEN epoch IS NOT NULL THEN ?::jsonb END WHERE session_id=? AND revision=?",
+        Wire.encode(IngestRequest.codecJson,stored).noSpaces,EpochWriter.envelope(stored),receipt.sessionId,receipt.revision))
+      val (timestamp,order,times)=latest.fold(("NULL","NULL",List.empty[Sql.Param]))(time => ("?","?::numeric",List[Sql.Param](time.toString,ArchiveProjection.timestampOrder(time))))
+      one(Sql.exec(c,s"UPDATE ch_revision_info SET metadata=?::jsonb,last_timestamp=$timestamp,last_timestamp_order=$order WHERE session_id=? AND revision=?",
+        (List[Sql.Param](Wire.encode(Metadata.codecJson,stored.metadata).noSpaces)++times++List[Sql.Param](receipt.sessionId,receipt.revision))*))
+      one(Sql.exec(c,"UPDATE ch_ingest_receipts SET digest=? WHERE owner=? AND source_key=? AND request_id=?",
+        Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson,request))),owner,postgres.sourceKey(request),request.requestId))
+    }
+    receipt
+  }
   val epochs: AccessEpochs = new PostgresEpochs(db)
   /** As the server wires it: on the view of long background work. */
   val maintenance: StorageMaintenance = new PostgresMaintenance(db.maintenance)

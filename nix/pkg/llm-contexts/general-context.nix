@@ -2,7 +2,7 @@
   preamble = ''
     # Project Guidelines
 
-    **Tradeoff:** These guidelines bias toward caution over speed. For trivial tasks, use judgment.
+    **Tradeoff:** These guidelines bias toward caution where an error is costly to reverse: external writes, shared state, production, published claims. For local, reversible work, waiting and re-checking are costs to weigh. For trivial tasks, use judgment.
   '';
 
   sections = [
@@ -24,7 +24,7 @@
         {
           rule = "evidence-discipline";
           text = ''
-            **Epistemic discipline:** Keep your model of the system accountable to evidence. Distinguish observed state, inferred state, intended state, and unknown state. Plans, documentation, prior conclusions, and agent reports do not by themselves establish current state; preserve their provenance and uncertainty when using or summarizing them. Before acting on a material assumption, check it when evidence is missing, stale, or conflicting. After acting, verify the postcondition at the level you intend to claim. When evidence contradicts your model, revise the model and revisit dependent conclusions. Reuse evidence while it remains applicable; a failed or incomplete check leaves uncertainty.
+            **Epistemic discipline:** Keep your model of the system accountable to evidence. Distinguish observed state, inferred state, intended state, and unknown state. Plans, documentation, prior conclusions, and agent reports do not by themselves establish current state; preserve their provenance and uncertainty when using or summarizing them. Before acting on a material assumption, check it when evidence is missing, stale, or conflicting. After acting, verify the postcondition at the level you intend to claim. When evidence contradicts your model, revise the model and revisit dependent conclusions. Reuse evidence while it remains applicable; a failed or incomplete check leaves uncertainty. Rules have provenance too: a rule in a plan or brief that an agent wrote is that agent's convention unless it quotes the owner or the repository. Label conventions, yours and inherited, as such; keep them out of the scope of permission requests; and revise them, with a note to the owner, when they become what limits the work.
 
           '';
         }
@@ -161,7 +161,7 @@
         {
           rule = "clarification";
           text = ''
-            - **Ask questions**: Ask before proceeding when missing or contradictory requirements would materially change scope, behavior, risk, or acceptance criteria. Otherwise state the assumption and continue.
+            - **Decide, ask, or pre-agree**: Ask before proceeding when missing or contradictory requirements would materially change scope, behavior, risk, or acceptance criteria, or when the action needs authority you lack; say what waits on the answer and what you do meanwhile. Otherwise decide: state the assumption or the choice so the owner can strike it, and continue; a reversible choice inside your authority is yours to make. On the second question of one kind, ask for the rule that covers the kind. Ask about a foreseeable branch before you reach it.
           '';
         }
         {
@@ -290,6 +290,13 @@
           rule = "success-criteria";
           text = ''
             Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
+          '';
+        }
+        {
+          rule = "delivery-flow";
+          text = ''
+
+            **Name the limit.** In work that spans days or many units, every status report names the one thing that limits delivery now (a review loop, a human action, a rule, capacity, an upstream change), since when, and what would lift it. When it has been the same for a working day, put options to the owner without being asked, including changes to rules, with what each day of delay costs. Within your authority to publish, expose finished units to external review at once (stacked or draft while a parent is unlanded) instead of polishing what waits; where you lack that authority, ask for it once for the series. File every action that only a human can take (a merge, an approval request, a message) as a request of its own, in the decision inbox where one exists, with what it blocks.
           '';
         }
       ];
