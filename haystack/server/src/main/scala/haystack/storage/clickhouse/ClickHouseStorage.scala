@@ -3,11 +3,12 @@ package haystack.storage.clickhouse
 import cats.effect.IO
 import haystack.domain.{Fault, QualifiedId}
 import haystack.retrieval.ProjectionPolicy
-import haystack.storage.HaystackStorage
+import haystack.storage.{ExportView, HaystackStorage, ImportProgress, ImportSource, ImportState, PieceBounds, RecordedWrite, RevisionSnapshot, StoreExport, StoreImport,
+  TransferRefusal, TransferRefused}
 import java.time.Clock
-import ponygirls.auth.{AccountStorage, IdentityHistory, IndexingPolicy, IndexingService}
-import ponygirls.auth.clickhouse.{ClickHouseAccountStorage, ClickHouseAccounts, IndexingPreferenceLayout}
-import ponygirls.clickhouse.{ClickHouseEngine, Columns, ReadView, Row, WriteView}
+import ponygirls.auth.{AccountRecord, AccountStorage, IdentityHistory, IndexingPolicy, IndexingService}
+import ponygirls.auth.clickhouse.{AccountKinds, ClickHouseAccountStorage, ClickHouseAccounts, IndexingPreferenceLayout}
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, KeyRange, ReadView, Row, WriteView}
 import ponygirls.retrieval.{RetrievalProfile, RetrievalStore}
 import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval, PreferenceRows}
 
@@ -52,7 +53,8 @@ private final class HaystackIdentityHistory(view: ReadView, fingerprints: Identi
   * `retrieval`: the index of the database that commits project into under `policy`. `indexing`: the policy that binds
   * the free-text atoms of the item search to the accounts' preferences; none leaves them unbound. `clock` stamps the
   * creation time of an issued token. */
-final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy, retrieval: ClickHouseRetrieval, indexing: Option[IndexingPolicy], clock: Clock) extends HaystackStorage {
+final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy, retrieval: ClickHouseRetrieval, indexing: Option[IndexingPolicy], clock: Clock)
+    extends HaystackStorage with StoreExport with StoreImport {
   val items: ClickHouseItemRepository = new ClickHouseItemRepository(engine, Some(new ClickHouseProjection(policy, retrieval)), indexing, ClickHouseItemRepository.PageBytes)
   val accounts: AccountStorage = new ClickHouseAccountStorage(engine, clock, (view, fingerprints) => new HaystackIdentityHistory(view, fingerprints))
   val index: RetrievalStore = retrieval.units(engine)
@@ -72,8 +74,66 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
   /** The staged tables of this storage's index again (a storage opened with another profile than the one that
     * migrated has a table of its own for its vectors), then every current item, page by page
     * ([[ClickHouseItemRepository.initializeProjection]]): the items the index holds as they are projected are read
-    * and left, the others projected, at most [[ClickHouseItemRepository.ProjectionItems]] in a unit. */
+    * and left, the others projected, at most [[ClickHouseItemRepository.ProjectionItems]] in a unit. A store in the
+    * middle of an import is refused by the first page's unit, before it reads an item, as `migrate` refuses it. */
   def initializeProjection: IO[Unit] = engine.createTables(retrieval.tables) *> items.initializeProjection()
+
+  /** One read of the store's own rows gives the head the export is of; every piece is then a unit that only reads
+    * and fails unless it opened at that head ([[ClickHouseExport]]). A store in the middle of an import is exported
+    * as any other: what it holds so far. */
+  def exporting[A](bounds: PieceBounds)(work: ExportView => IO[A]): IO[A] = engine.read { view =>
+    def notCurrent(): Nothing = throw TransferRefused(TransferRefusal.SourceNotCurrent)
+    if (!view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).exists(row => row.body == HaystackKinds.LayoutVersion.toString || row.body == HaystackKinds.ImportingLayout)) notCurrent()
+    view.head -> view.get(HaystackKinds.Store, HaystackKinds.ActivityKey).fold(notCurrent())(_.body)
+  }.flatMap((head, activity) => work(new ClickHouseExport(engine, bounds, ClickHouseItemRepository.PageBytes, activity, head)))
+
+  /** The engine's tables and the staged tables of the index, where they do not exist yet, then one unit that only
+    * reads: the store's import row says in which state an import is; without one, a store is empty when no kind of
+    * Haystack's, of the accounts or of the index has a row. */
+  def importState: IO[ImportState] = engine.createTables(retrieval.tables) *> engine.read { view =>
+    ImportMarker.read(view) match {
+      case Some(marker) => if (marker.complete) ImportState.Complete(marker.source) else ImportState.Unfinished(marker.source, marker.progress)
+      case None => if (ClickHouseStorage.holdsNothing(view)) ImportState.Empty else ImportState.Occupied
+    }
+  }
+  /** One unit: the store holds nothing, or the unit is refused; then the layout's row as a store in the middle of an
+    * import has it, the activity project, the layout of the account kinds and the import's row. */
+  def beginImport(activityProjectId: String, source: ImportSource, resume: String): IO[Unit] =
+    IO(QualifiedId.encodeComponent(activityProjectId)) *> engine.createTables(retrieval.tables) *> engine.write { view =>
+      if (!ClickHouseStorage.holdsNothing(view)) throw TransferRefused(TransferRefusal.TargetOccupied)
+      view.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, HaystackKinds.ImportingLayout, Columns.empty))
+      view.put(Row(HaystackKinds.Store, HaystackKinds.ActivityKey, activityProjectId, Columns.empty))
+      ClickHouseAccounts.initialize(view)
+      view.put(ImportMarker(complete = false, source, ImportProgress(0L, resume), None, "").row)
+    }
+  /** One unit of an import: the import's row is read at the unit's head, the piece is the next one or the unit is
+    * refused, and the rows of the piece and the import's row with the new progress are one block. */
+  private def piece(sequence: Long, resume: String)(take: (WriteView, ImportMarker) => ImportMarker): IO[Unit] = engine.write { view =>
+    val marker = ImportMarker.unfinished(view)
+    if (sequence != marker.progress.sequence + 1) throw TransferRefused(TransferRefusal.OutOfOrder)
+    view.put(take(view, marker).copy(progress = ImportProgress(sequence, resume)).row)
+  }
+  def importRevisions(sequence: Long, records: Vector[RevisionSnapshot], resume: String): IO[Unit] = piece(sequence, resume) { (view, marker) =>
+    val (open, high) = items.restore(view, records, marker.open, marker.high)
+    marker.copy(open = open, high = high)
+  }
+  def importWrites(sequence: Long, records: Vector[RecordedWrite], resume: String): IO[Unit] = piece(sequence, resume) { (view, marker) =>
+    items.restoreWrites(view, records)
+    marker
+  }
+  /** The account adapter's import over the unit's view: its rows and the import's row are one block. */
+  def importAccounts(sequence: Long, records: Vector[AccountRecord], resume: String): IO[Unit] = piece(sequence, resume) { (view, marker) =>
+    TransferRefused.accounts(ClickHouseAccounts.imported(view, records))
+    marker
+  }
+  /** The last unit of an import: the layout's row gets its number and the import's row says that it ended, together. */
+  def completeImport(sequence: Long): IO[Unit] = engine.write { view =>
+    val marker = ImportMarker.unfinished(view)
+    if (sequence != marker.progress.sequence) throw TransferRefused(TransferRefusal.OutOfOrder)
+    if (marker.open.nonEmpty) throw TransferRefused(TransferRefusal.BrokenChain)
+    view.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, HaystackKinds.LayoutVersion.toString, Columns.empty))
+    view.put(marker.copy(complete = true).row)
+  }
 }
 object ClickHouseStorage {
   /** The storage as a server opens it: the account-controlled index of Haystack's namespace, bound to the preference
@@ -92,6 +152,12 @@ object ClickHouseStorage {
   private def settled(view: WriteView, key: String, value: String, refusal: String): Unit = view.get(HaystackKinds.Store, key) match {
     case None => view.put(Row(HaystackKinds.Store, key, value, Columns.empty))
     case Some(row) if row.body == value => ()
+    // A store in the middle of an import: its layout's row says so, to this binary in words.
+    case Some(row) if key == HaystackKinds.LayoutKey && row.body == HaystackKinds.ImportingLayout => throw Fault("config", StoreImport.UnfinishedText)
     case Some(_) => throw Fault("config", refusal)
   }
+  /** Whether the unit's state has no row of a kind of Haystack's, of the accounts or of the index: one bounded read for
+    * each kind. */
+  private def holdsNothing(view: ReadView): Boolean =
+    (HaystackKinds.All ++ AccountKinds.All ++ ClickHouseRetrieval.Kinds).forall(kind => view.range(KeyRange(kind, "", None, 1, reverse = false)).isEmpty)
 }
