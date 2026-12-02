@@ -10,9 +10,17 @@ Not production code. Each script runs against the ClickHouse server that `nix/te
       python3 docs/drafts/20261202-0009-manure-clickhouse-design/02_catalogue.py
     python3 nix/tests/with-owned-clickhouse.py --child-timeout-seconds=900 \
       python3 docs/drafts/20261202-0009-manure-clickhouse-design/03_sweep.py
+    python3 nix/tests/with-owned-clickhouse.py --child-timeout-seconds=540 \
+      python3 docs/drafts/20261202-0009-manure-clickhouse-design/04_root_monitor.py
 
-All import `../20261201-1717-chronicle-clickhouse-design/lab.py` (the engine's statements, settings and tables over
-one kept connection), reused unchanged. The raw outputs end with the wrapper's `exit 0`.
+These import `../20261201-1717-chronicle-clickhouse-design/lab.py` (the engine's statements, settings and tables over
+one kept connection), reused unchanged; experiment 04 gives each of its threads a connection of its own. The raw
+outputs end with the wrapper's `exit 0`.
+
+Experiment 05 runs against a PostgreSQL that the script itself creates in a private directory (`initdb`, a socket in
+that directory and no TCP port) and removes at its end, with `pgbench`, from the same shell:
+
+    bash docs/drafts/20261202-0009-manure-clickhouse-design/05_postgres_body.sh
 
 `check_citations.py`: run from the repository root; checks that every `[R path:line]` of the design names a file
 that has those lines.
