@@ -57,6 +57,31 @@ user request for a different review scope overrides this default.
 > substantive findings, say so; do not invent work or request changes solely for
 > nits. An explicit user request for a different review scope overrides this default.
 
+Before the first pass, also fix and write into the rubric what blocks and how
+the review ends:
+
+- **Bar.** Name the change's purpose and the inputs it supports. A finding
+  blocks only with a reproduction showing that the change breaks something
+  that works, gives a wrong result on a supported input, violates a stated
+  requirement, or exposes credentials or data. Other findings are recorded and
+  do not block.
+- **Rounds.** One full pass, then corrections and a check by the same
+  reviewers of their own findings and the corrections' diff. Repeat that step
+  only while it closes more blocking findings than it introduces. Another full
+  pass needs a stated reason.
+- **Exit.** Decide beforehand what happens when a check still blocks without
+  converging: narrow or remove what the finding attacks, split the affected
+  part off, or ask the owner. Never an open-ended further round, and never by
+  waiving a wrong result, a security finding or a data finding.
+- **Corrections subtract.** Fix the defect or delete the claim. A new
+  mechanism or a new general claim is new review surface.
+- **Depth follows the cost of an error.** More for production-facing changes
+  that no human will read; less for test tooling and for changes a human
+  reviews afterwards.
+- **You apply the bar.** Classify each finding against it, record your reason
+  where you differ from the reviewer, and report the differences. Ask the
+  owner about the bar, not about each finding.
+
 ## Skills & slash commands
 - Skills are progressive disclosure: only names + descriptions sit in
   context. When a task matches one, read its full SKILL.md before acting —
