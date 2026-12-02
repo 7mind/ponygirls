@@ -348,6 +348,20 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
       result(handOver)
       failed()
     def interrupt(): Unit = thread.interrupt()
+    /** Interrupts the thread and returns once the thread has taken the interrupt in its wait and waits again: its
+      * interrupt status, which this call set, is clear, as only a wait that throws makes it, and its state is
+      * `WAITING`. Read, as in `waits`: until then a notification could still let that wait return with the
+      * interrupt pending.
+      */
+    def interruptedInItsWait(): Unit =
+      thread.interrupt()
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(handOver)
+      while thread.isInterrupted || thread.getState != Thread.State.WAITING do
+        if thread.getState == Thread.State.TERMINATED then
+          failed()
+          throw new AssertionError(s"ended where it had to wait: $label")
+        assert(System.nanoTime() < deadline, s"not interrupted in its wait: $label")
+        Thread.`yield`()
     /** The thread waits for another one: blocked at a monitor, or waiting for a signal without a bound (a hand-over
       * of the scenario's own is a wait with one, and is not taken for it).
       */
@@ -726,7 +740,9 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
           events.add(if Thread.interrupted() then "the close returned, its interrupt kept" else "the close returned")
         }
         close.waits()
-        close.interrupt()
+        // The body stays inside until the close's wait has thrown: let go at once, its notification could let
+        // that wait return with the interrupt pending, and a close has nothing to restore then.
+        close.interruptedInItsWait()
         release.countDown()
         body.ended()
         reached(restores, "the close restores its interrupt")
@@ -762,7 +778,8 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
           assertEquals(intercept[UnsupportedOperationException](lease.close()).getMessage, "interrupt")
         }
         close.waits()
-        close.interrupt()
+        // As above: the body is let go only when the close's wait has thrown.
+        close.interruptedInItsWait()
         release.countDown()
         body.ended()
         close.ended()
