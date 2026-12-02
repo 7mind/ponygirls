@@ -31,7 +31,9 @@ enum UploadPoint {
   * PostgreSQL's column does. PostgreSQL keeps those rows past the committed counts of an epoch
   * (`ch_epochs.tail_upload`), where the next writer of the source writes, so there that writer removes them first;
   * nothing a port answers tells when they went (UploadStore, ''What is kept''), and this archive leaves them to its
-  * sweep. */
+  * sweep. That is this archive's own way, the least it has to do, and it is not held to it: the port lets a store
+  * remove them when the attempt ends, and no case asserts that an ended attempt still holds them here before the
+  * sweep (StorageMaintenanceContract asserts that none is left after it). */
 final class MemoryUploads(archive: MemoryUploads.Archive) {
   import MemoryUploads.*
   /** One accepted part: its stored messages and its raw lines. */
