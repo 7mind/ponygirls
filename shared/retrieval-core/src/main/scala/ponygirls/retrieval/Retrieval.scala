@@ -142,7 +142,36 @@ object Principals {
   }
   def one(value: String): Principals = of(Set(value))
 }
-final case class RetrievalQuery(principals: Principals,text: String,mode: RetrievalMode,filters: Vector[AttributeFilter],includeArchived: Boolean,offset: Int,limit: Int,now: EpochSeconds)
+/** Beginnings of source ids, which a query gives as a hint of where its scope lies ([[RetrievalQuery.under]]): a source
+  * lies under them when its id begins with one of them. Non-empty and bounded: at most [[IdPrefixes.Max]] beginnings,
+  * each a non-empty text that can be encoded as UTF-8; there is no value meaning "every source" (a query without a
+  * hint gives none). Not a case class: no mirror, `apply` or `copy` skips `of`. */
+final class IdPrefixes private (val values: Set[String]) {
+  /** Whether the source of this id lies under the prefixes. */
+  def holds(id: String): Boolean = values.exists(id.startsWith)
+  override def equals(other: Any): Boolean = other match {
+    case that: IdPrefixes => values==that.values
+    case _ => false
+  }
+  override def hashCode: Int = values.hashCode
+  override def toString: String = s"IdPrefixes($values)"
+}
+object IdPrefixes {
+  /** Blabber's largest query: 512 rooms, the beginning of a room's source ids for each. */
+  val Max = 512
+  /** `invalid` unless there are 1 to [[Max]] of them, each non-empty and encodable as UTF-8. */
+  def of(values: Set[String]): IdPrefixes = {
+    RetrievalChecks(values.nonEmpty && values.size<=Max && values.forall(value => value.nonEmpty && UTF_8.newEncoder().canEncode(value)),"invalid","invalid retrieval id prefixes")
+    new IdPrefixes(values)
+  }
+  def one(value: String): IdPrefixes = of(Set(value))
+}
+/** One query of an index. `under`: where the query's scope lies, as a hint for a store that can read less with it, and
+  * never a filter of its own. It changes nothing of what the query may see: a caller gives it only when it knows that
+  * every source in the query's scope lies under one of the prefixes (the sources of the rooms a query's principals
+  * name, where a service begins a source's id with its room). [[RetrievalReads.search]] states what a query with a
+  * hint answers, also when the hint is not true. */
+final case class RetrievalQuery(principals: Principals,text: String,mode: RetrievalMode,filters: Vector[AttributeFilter],includeArchived: Boolean,offset: Int,limit: Int,now: EpochSeconds,under: Option[IdPrefixes] = None)
 final case class RetrievalHit(id: String,version: String,generation: String,profile: Option[String],embeddingSpace: Option[String],chunk: InputChunk,score: Double)
 /** `pending`: sources in the query's scope whose current head has no publication under the active profile; 0 for lexical. */
 final case class RetrievalPage(hits: List[RetrievalHit],total: Long,countScope: CountScope,rankingLimit: Option[Int],pending: Long)
