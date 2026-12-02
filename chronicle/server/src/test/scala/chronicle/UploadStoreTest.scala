@@ -313,6 +313,107 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(archive.ingest("a",direct).revision,2,"the ingest's receipt stands")
   }}
 
+  // The display strings of a declaration: the ones its check holds to scalar Unicode and no more (UploadValidation.
+  // metadata), which are the ones a direct ingest stores after its projection (SnapshotProjection: a U+0000 as six
+  // characters, a backslash and `u0000`). Each with the way to set it.
+  private val nul="\u0000"
+  private val displayStrings: List[(String,(Metadata,String) => Metadata)] = List(
+    "title" -> ((m,value) => m.copy(title=value)),"producer" -> ((m,value) => m.copy(producer=value)),"project" -> ((m,value) => m.copy(project=Some(value))),
+    "gitRemote" -> ((m,value) => m.copy(gitRemote=Some(value))),"gitBranch" -> ((m,value) => m.copy(gitBranch=Some(value))),"gitCommit" -> ((m,value) => m.copy(gitCommit=Some(value))),
+    "model" -> ((m,value) => m.copy(model=Some(value))),"a tag" -> ((m,value) => m.copy(tags=List("first",value))))
+  /** What `reader` reads of a session's envelope through SessionReads. */
+  private def envelope(s: ContractStore,reader: String,id: UUID): (Metadata,SourceIdentity,Completion,Boolean) = {
+    val info=s.reader.session(reader,id)
+    (info.metadata,info.source,info.completion,info.redacted)
+  }
+  /** `head` as the first revision of a new source under `metadata`, by an upload of owner a and by a direct ingest of
+    * owner b: what each reads of its session's envelope. */
+  private def bothPaths(s: ContractStore,uploads: UploadStore,metadata: Metadata): ((Metadata,SourceIdentity,Completion,Boolean),(Metadata,SourceIdentity,Completion,Boolean)) = {
+    val identity=source()
+    val opened=uploads.open("a",declaration(identity,0,head,None).copy(metadata=metadata))
+    assertEquals((opened.phase,opened.receivedParts),(UploadPhase.Open,0))
+    send(uploads,"a",opened.uploadId,part(0,head))
+    val uploadedId=uploads.commit("a",opened.uploadId).sessionId
+    val ingestedId=s.archive.ingest("b",request(identity,0,head).copy(metadata=metadata)).sessionId
+    (envelope(s,"a",uploadedId),envelope(s,"b",ingestedId))
+  }
+
+  test("a U+0000 in a display string of a declaration is taken as a direct ingest takes it, in each of them (title, producer, project, the git fields, model, a tag) and in all of them at their bounds: the open starts an attempt, and the committed session reads as the ingest of the same session reads, the U+0000 as six characters") { store { s =>
+    val uploads=s.uploads(s.config,UploadPolicy.production)
+    val plain=Fixtures.snapshot().metadata
+    displayStrings.foreach { (name,set) =>
+      val (uploadedSession,ingestedSession)=bothPaths(s,uploads,set(plain,s"$name with $nul inside"))
+      assertEquals(uploadedSession,ingestedSession,name)
+      assertEquals(uploadedSession._1,set(plain,s"$name with \\u0000 inside"),s"$name: as it is stored")
+    }
+    // Every one at once, as long as a declaration may carry it and all of it U+0000: what the projection lengthens most.
+    val longest=nul*UploadPolicy.maxDeclarationFieldBytes
+    val tags=List.fill(32)(nul*21)
+    val full=displayStrings.init.foldLeft(plain)((m,field) => field._2(m,longest)).copy(tags=tags)
+    val (uploadedSession,ingestedSession)=bothPaths(s,uploads,full)
+    assertEquals(uploadedSession,ingestedSession)
+    assertEquals((uploadedSession._1.title,uploadedSession._1.tags),("\\u0000"*UploadPolicy.maxDeclarationFieldBytes,List.fill(32)("\\u0000"*21)))
+  }}
+
+  test("an intent is bound to its declaration as it is stored: one that differs from it only by a U+0000 where the other has the six characters stored for it is the same declaration, and one that differs once both are stored is another, while the attempt is live, once it has ended and once it is committed") { store { s =>
+    val uploads=s.uploads(s.config,UploadPolicy.production)
+    val identity=source()
+    val requestId=UUID.randomUUID()
+    def declared(title: String,tag: String): UploadOpen = { val open=declaration(identity,0,head,None,requestId); open.copy(metadata=open.metadata.copy(title=title,tags=List(tag))) }
+    val raw=declared(s"a${nul}b",s"t$nul")
+    // What a store keeps of `raw`, sent as a declaration of its own, and one of each string that is the other's form.
+    val literal=declared("a\\u0000b","t\\u0000")
+    val mixed=declared(s"a${nul}b","t\\u0000")
+    val others=List(declared(s"a${nul}c",s"t$nul"),declared(s"a${nul}b",s"u$nul"),declared("a\\u0000 b","t\\u0000"),declared(s"a$nul${nul}b",s"t$nul"))
+    def refused(): List[String] = others.map(open => code(uploads.open("a",open)))
+    val first=uploads.open("a",raw)
+    assertEquals(still(uploads.open("a",raw)),still(first),"the declaration itself answers its attempt")
+    assertEquals(List(literal,mixed).map(open => uploads.open("a",open).uploadId),List.fill(2)(first.uploadId),"the same declaration once it is stored")
+    assertEquals(refused(),List.fill(4)("conflict"),"another declaration once it is stored, while the attempt is live")
+    assertEquals(s.liveUploads("a"),1)
+    uploads.abort("a",first.uploadId)
+    assertEquals(refused(),List.fill(4)("conflict"),"an ended attempt binds its intent")
+    // A new attempt of the intent, opened by the other form of its declaration.
+    val second=uploads.open("a",literal)
+    assertEquals((second.uploadId==first.uploadId,second.phase,s.uploadRecord(second.uploadId).map(_.attempt)),(false,UploadPhase.Open,Some(2)))
+    assertEquals(List(raw,mixed).map(open => uploads.open("a",open).uploadId),List.fill(2)(second.uploadId))
+    send(uploads,"a",second.uploadId,part(0,head))
+    val receipt=uploads.commit("a",second.uploadId)
+    assertEquals(List(raw,literal,mixed).map { open => val state=uploads.open("a",open); (state.uploadId,state.phase,state.receipt) },List.fill(3)((second.uploadId,UploadPhase.Committed,Some(receipt))))
+    assertEquals(refused(),List.fill(4)("conflict"),"a committed intent")
+    assertEquals((envelope(s,"a",receipt.sessionId)._1.title,envelope(s,"a",receipt.sessionId)._1.tags),("a\\u0000b",List("t\\u0000")))
+  }}
+
+  test("nothing else that the check of a declaration passes is refused by a store: the other control characters, noncharacters, astral characters, quotes and backslashes in every display string, each string at its byte bound, the declared sizes at the store's limits; and where the check refuses a U+0000, a direct ingest refuses it too") { store { s =>
+    val uploads=s.uploads(s.config,UploadPolicy.production)
+    val plain=Fixtures.snapshot().metadata
+    // Every character below U+0020 but U+0000, DEL, the C1 controls, the line and paragraph separators, a byte order
+    // mark, noncharacters, the last code point, and what JSON and SQL escape.
+    val controls=((1 to 0x1f)++(0x7f to 0x9f)).map(_.toChar).mkString+"\u2028\u2029\ufeff\ufffe\uffff"+new String(Character.toChars(0x10ffff))+new String(Character.toChars(0x1f40e))+"\"'\\ \\u0000 \\\\ %_"
+    val edges=displayStrings.init.foldLeft(plain)((m,field) => field._2(m,controls)).copy(tags=List(controls.take(60),controls.drop(60)))
+    val (uploadedEdges,ingestedEdges)=bothPaths(s,uploads,edges)
+    assertEquals(uploadedEdges,ingestedEdges)
+    assertEquals(uploadedEdges._1,edges,"kept as they were declared")
+    // Each string at the bound of a declaration's strings, in characters of one, two, three and four UTF-8 bytes.
+    List("x","λ","€",new String(Character.toChars(0x1f40e))).foreach { character =>
+      val longest=character*(UploadPolicy.maxDeclarationFieldBytes/character.getBytes(UTF_8).length)
+      val bounded=displayStrings.init.foldLeft(plain)((m,field) => field._2(m,longest)).copy(workdir=Some(longest),tags=List.fill(32)(character*(128/character.length)))
+      val (uploadedBounded,ingestedBounded)=bothPaths(s,uploads,bounded)
+      assertEquals(uploadedBounded,ingestedBounded,character)
+      assertEquals(uploadedBounded._1,bounded,character)
+    }
+    // The declared sizes at the limits of the store's configuration, and the head a source may still take.
+    val largest=declaration(source(),0,head,None).copy(rawBytes=UploadPolicy.maxRawBytes(s.config),messageCount=s.config.maxMessages)
+    assertEquals(uploads.open("a",largest).phase,UploadPhase.Open)
+    // Where a U+0000 is refused by the check, it is refused on both paths, `invalid`.
+    val open=declaration(source(),0,head,None)
+    val direct=request(source(),0,head)
+    assertEquals(List(code(uploads.open("a",open.copy(metadata=plain.copy(workdir=Some(s"/work$nul"))))),code(s.archive.ingest("a",direct.copy(metadata=plain.copy(workdir=Some(s"/work$nul"))))),
+      code(uploads.open("a",open.copy(source=open.source.copy(producerSessionId=s"session$nul")))),code(s.archive.ingest("a",direct.copy(source=direct.source.copy(producerSessionId=s"session$nul")))),
+      code(uploads.open("a",open.copy(rawPath=s"session$nul.jsonl")))),List.fill(5)("invalid"))
+    assertEquals(s.liveUploads("a"),1,"the refused declarations started nothing")
+  }}
+
   test("a source has one live attempt: another intent's open and an ingest are upload-busy while it is live, and neither once it ended or its lease ended; an attempt whose lease ended is recorded Expired only by a unit that takes effect") { store { s =>
     val lease=10.minutes
     val uploads=s.uploads(s.config,UploadPolicy(lease,UploadPolicy.production.liveAttemptsPerOwner)); val archive=s.archive
