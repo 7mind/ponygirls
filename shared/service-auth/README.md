@@ -337,7 +337,9 @@ memory, PostgreSQL and ClickHouse.
 
 The in-memory storage's `exported`, `holdsNothing` and `imported` are units of work under the lock of its other units,
 which is the monitor it was given (`MemoryMonitor`): `MemoryToMemoryAccountTransferSuite` holds two cases of its own
-for that, each with a unit held open by latches while the three are asked from other threads. Behind an open
+for that, each with a unit held open by latches while the three are asked from other threads, and a third of one
+thread: an import asked inside an open transaction of the storage is refused there (`nested transaction`), and no
+row of its piece is kept. Behind an open
 transaction of the storage the export and the emptiness wait and are then of the rows as it left them, and an import
 waits and is then one transaction after it (refused as a second row under the key that transaction stored); behind a
 unit of a composition's lock that is none of the storage's all three wait. A member that took the object's own
