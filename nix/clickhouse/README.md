@@ -315,11 +315,15 @@ The provider's script prints one line on failure, a fixed reason without a value
   the native server and the real ClickHouse server in one VM: the units' order at boot, the API with a token, a
   server that does not answer for a while, its unit's restart and its kill, and a boot whose first start attempt of
   the server fails.
+- `haystack-migrate-store-vm`: the cut-over of a deployment from the managed PostgreSQL to this provider through
+  Haystack's NixOS module (`haystack/server/README.md`, "Through the Nix modules"): the key added by an activation
+  beside a serving PostgreSQL deployment, the migration's unit as the key's restricted user, and the server on the
+  key afterwards.
 - `clickhouse-unit-graph-vm`, `hm-clickhouse-unit-graph-vm`: the exported modules' units under real systemd in an owned
   VM, system and user, with explicitly synthetic consumers (the provider's own lifecycle, apart from any service): boot, the
   loaded credential read in its actual unit (NixOS), a consumer's restart, the server's restart, its kill and automatic
   restart, manual stop and start, a replaced password (NixOS), a key added and taken out by a configuration switch
   without a restart of anything else, a state root without its marker.
 
-All are members of `verify-all`, beside the PostgreSQL provider's; the provisioned lane is also a member of
-`verify-haystack`.
+All are members of `verify-all`, beside the PostgreSQL provider's; the provisioned lane and the cut-over are also
+members of `verify-haystack`.

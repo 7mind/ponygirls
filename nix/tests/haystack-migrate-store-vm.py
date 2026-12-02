@@ -189,15 +189,15 @@ assert show(HAYSTACK, 'ActiveState') == 'inactive'
 milestone('a-start-on-the-completed-target-ends-target-complete')
 
 # (c) The generation with storage = "clickhouse". Its activation runs set-up on ClickHouse and starts the server, with
-# no start by hand. It does not start the migration's unit, whose file changed and which is failed (its last run was
-# the refusal), and it ends with status 4 for that one failed unit.
-runs, invocation = lines(), show(MIGRATION, 'InvocationID')
+# no start by hand. It does not start the migration's unit, whose file changed and which was failed (its last run was
+# the refusal); it forgets that state, as it does of every failed unit.
+runs, starts = lines(), manager('Starting Haystack store migration')
 started = time.monotonic()
-status, output = host.execute(base + '/specialisation/on-clickhouse/bin/switch-to-configuration test 2>&1')
-assert status == 4 and 'warning: the following units failed: ' + MIGRATION + '\n' in output, (status, output)
+host.succeed(base + '/specialisation/on-clickhouse/bin/switch-to-configuration test')
 serving(CLICKHOUSE + [SETUP, HAYSTACK])
 observed('the-activation-that-selects-clickhouse', seconds=round(time.monotonic() - started))
-assert lines() == runs and show(MIGRATION, 'InvocationID') == invocation and invocation != '' and ' migrate-store ' in show(MIGRATION, 'ExecStart')
+assert lines() == runs and manager('Starting Haystack store migration') == starts == 3 and show(MIGRATION, 'ActiveState') == 'inactive', (starts, ended())
+assert ' -Xmx256m migrate-store ' in show(MIGRATION, 'ExecStart')
 rendered = configuration()
 assert rendered['storage'] == 'clickhouse' and 'database' in rendered, sorted(rendered)
 assert loaded(HAYSTACK) == ['clickhouse-password', 'haystack-hash-e2e-vm', 'haystack-password-alice'] == loaded(SETUP), loaded(HAYSTACK)
