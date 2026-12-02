@@ -20,6 +20,8 @@ enum StoreMigrationRefusal(val code: String, val text: String) {
   case AnswersDiffer extends StoreMigrationRefusal("verification-failed", "the target does not answer as the source does: the migration is not completed; empty the target store and run again")
   case SourceChanged extends StoreMigrationRefusal("source-changed",
     "the source was written during the run: the migration is not completed; stop every server of the source, empty the target store and run again")
+  case TargetChanged extends StoreMigrationRefusal("target-changed",
+    "the target was written while the run read it back: the migration is not completed; stop whatever else writes the target store and run the command again")
   case Interrupted extends StoreMigrationRefusal("interrupted", "interrupted: run the command again to go on")
 }
 final case class StoreMigrationRefused(refusal: StoreMigrationRefusal) extends RuntimeException(refusal.code)
@@ -38,9 +40,12 @@ final case class StoreMigrationRefused(refusal: StoreMigrationRefusal) extends R
   *  3. `copy`. Piece by piece, in the kinds' order (revisions, recorded writes, account rows), each piece one unit of
   *     the target that also records where to go on.
   *  4. `verify`, with the source's export closed. The target is read through its own export, and holds the content
-  *     counted in step 1, kind by kind, or the run fails. Then the answers of the two stores' `items` are compared:
-  *     all current items, and of each item its history and every revision, and the four sets of observed values
-  *     (the account rows are compared by their content alone: what a session or a token answers needs its secret).
+  *     counted in step 1, kind by kind, or the run fails. A target whose export fails as written to while it is
+  *     open (another writer committed between two pieces of the read-back) fails the run as that, `TargetChanged`:
+  *     nothing was compared, and the next run reads the target back anew. Then the answers of the two stores'
+  *     `items` are compared: all current items, and of each item its history and every revision, and the four sets
+  *     of observed values (the account rows are compared by their content alone: what a session or a token answers
+  *     needs its secret).
   *     Last, the source is exported and counted once more: content other than the first is a source that was written
   *     during the run, which fails it (answers that differ are told as that too, when it is the reason).
   *  5. `complete`. The target's last unit of the import.
@@ -134,7 +139,8 @@ final class StoreMigration(source: HaystackStorage & StoreExport, target: Haysta
     // What the source holds now, outside the export the copy read: anything written since is seen here.
     val unchanged = source.exporting(bounds)(view => content(view).map(_ -> view.origin)).map(_ == (carried, origin))
     stage("verify", for {
-      held <- target.exporting(bounds)(content)
+      // The target's own export says "written during the export" of the target: here that is not the source.
+      held <- target.exporting(bounds)(content).adaptError { case TransferRefused(TransferRefusal.SourceChanged) => StoreMigrationRefused(StoreMigrationRefusal.TargetChanged) }
       _ <- if (held == carried) report("verify content " + held.counts) else report("verify content differs in " + carried.differing(held).mkString(",")) *> refuse(StoreMigrationRefusal.ContentDiffers)
       // Answers that differ are the target's fault only if the source still holds what was carried.
       _ <- answers.recoverWith { case StoreMigrationRefused(StoreMigrationRefusal.AnswersDiffer) =>
