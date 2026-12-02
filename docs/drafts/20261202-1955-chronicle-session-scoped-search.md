@@ -166,17 +166,33 @@ archive (a pasted log, a shared screen). Every hit and every `get_session` answe
 names only sessions the caller may read. Cases on both stores: `SearchIndexContract` "a producer's session id names
 the reader's own sessions …", `ArchiveIndexContract` "producerSessions: …".
 
-### 5.7 The exact leg, measured
+### 5.7 The scoped search, measured, and what the cases' corpora were
 
-`measure/scope-and-lookup.txt`: a table of `ch_search_chunks`' columns with its session index, vectors of 1024
-dimensions (the example configuration's), 100 sessions of 1,000 pieces each (a transcript of some megabytes; 547 MB),
-warm, the statement's ranking part without the join that authorizes each piece's session: 1 session 28 to 31 ms, 20
-sessions (20,000 pieces, the bound of the existing exact pass) 184 to 189 ms, **100 sessions (100,000 pieces) 0.80 to
-0.92 s**. Linear, about 9 ms per thousand pieces. The configured statement deadline (30 s in the example) is reached
-near three million pieces. When it ends the ranking the caller gets `unavailable`, "semantic candidates incomplete:
-the pieces of the scope's sessions could not be ranked within the statement deadline; name fewer sessions or use
-lexical mode" (`SemanticLeg.scoped`, held by `SemanticLegBudgetTest`): the statement returns the whole window or
-nothing.
+`PostgresSearch`'s own scoped search, end to end (the resolution, the statement with its authorization and
+published-revision joins, the page read), through the test adapter on an owned cluster (`review-1/
+ScopeLatencyProbe.scala.txt`, `05-scope-latency.log`): one owner, **100 sessions of 1,000 pieces, vectors of 1024
+dimensions** (`ch_search_chunks` 100,000 rows, 817 MB), a text that every piece matches, medians of five warm runs at
+a load of 60 to 93:
+
+| Scope | Semantic | Hybrid | Lexical |
+|---|---|---|---|
+| 1 session, 1,000 pieces | 30 ms | 63 ms | 25 ms |
+| 20 sessions, 20,000 pieces (the bound of the existing exact pass) | 280 ms | 523 ms | 223 ms |
+| 100 sessions, 100,000 pieces | 1.35 s | 6.0 s | 0.87 s |
+
+Linear in the pieces. Hybrid is the costly one where the text matches every piece of the scope: its lexical leg ranks
+them all. The configured statement deadline (30 s in the example) ends a ranking that is too slow; the caller then
+gets `unavailable`, "semantic candidates incomplete: the pieces of the scope's sessions could not be ranked within
+the statement deadline; name fewer sessions or use lexical mode" (`SemanticLeg.scoped`, held by
+`SemanticLegBudgetTest`): the statement returns the whole window or nothing. (`measure/scope-and-lookup.txt`, part A,
+is an earlier figure of a hand-written ranking statement without the joins: 0.80 to 0.92 s at 100 sessions; the table
+above replaces it.)
+
+The cases' corpora, all at 3 dimensions: `SearchIndexContract` "under a scope a semantic leg is complete …", both
+stores: one owner, a session of 1,001 stored pieces at the query's vector (one above a leg's bound) and a session of
+3 pieces away from it. `SemanticLegBudgetTest`'s scope case, PostgreSQL: 630 pieces, 400 of another owner nearest to
+the query and 230 of the reader in 13 sessions, under budgets (1, 0, 1) that fail the reader's unscoped and filtered
+searches. No contract case holds more than 1,004 pieces: scale is the probe's, not a case's.
 
 ## 6. Options weighed
 
