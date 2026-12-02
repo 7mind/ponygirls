@@ -171,7 +171,9 @@ instants kept as given; password-hash cost unchanged, since the derivations are 
 
 | Type | Implements | Use |
 |---|---|---|
-| `MemoryAccountStorage(clock)`, `(clock, history)` | `AccountStorage` | What a service's suites run their account layer on: the module's own logic over the three types below. `history` adds the service's retained identities, as `SharedAccountStorage`'s does; `preference(service, owner)` gives an in-memory index the preference the last finished transaction left. Users today: the suites of Blabber and Haystack |
+| `MemoryAccountStorage(clock)`, `(clock, history)`, `(clock, history, monitor)` | `AccountStorage` | What a service's suites run their account layer on: the module's own logic over the three types below. `history` adds the service's retained identities, as `SharedAccountStorage`'s does; `preference(service, owner)` gives an in-memory index the preference the last finished transaction left. `checked(check)` is the installation with a service's own rule in the installing unit, the counterpart of `SharedAccountStorage.checked` without a handle of the unit: the shared check, the rule, the reconciliation, one unit; a rule that throws refuses it and no row of the storage keeps anything of it. Every unit of work, the export, the emptiness and an import among them, runs under `monitor`. Users today: the suites of Blabber and Haystack, and Blabber's in-memory storage composition (`blabber.storage.MemoryBlabberStorage`) |
+| `MemoryMonitor` (`unit`, `held`; `MemoryMonitor.alone()`) | The lock of an in-memory composition of stores | A service that composes `MemoryAccountStorage` with in-memory stores of its own gives all of them one lock: every unit of work of every store runs inside `unit`, one at a time, so that a unit of one store reads the rows of another as the units that ended left them, and none waits for a unit of another store while it holds what that one needs. What the composition keeps of its own rows in a unit (what a rule writes in `checked`) it keeps or undoes in `unit`, with the unit. Without it the storage has a lock of its own. User today: `MemoryBlabberStorage` |
+| `MemoryAccountStorage.held` | `AccountReads` for a caller that holds the monitor | A unit of work of another store of the composition (a chat unit that judges its caller) reads the account rows through it as the units that ended left them, without a unit of the storage and without waiting for one; each call is refused for a caller that does not hold the monitor. User today: `MemoryBlabberStorage`, for `blabber.auth.Standing` |
 | `MemoryImperativeUsers` | `ImperativeUserRepository` | `accounts(...)` is the imperative core over it with the service's own `AccountSessions` and `IdentityHistory`, what `ImperativeAccountSql.accounts` is on a connection; `transaction` undoes a unit that throws. Users today: Manure's in-memory accounts |
 | `MemoryIndexingPreferences` | `IndexingPreferences` (`store(service, policy)`) | For a service whose in-memory store has a unit of work of its own; `transaction` undoes a unit that throws |
 | `MemoryAccounts` (`private[auth]`) | `AccountRepository` | The rows under `MemoryAccountStorage` and under the module's suites |
@@ -205,7 +207,7 @@ each takes a `java.sql.Connection` or builds SQL text.
 | `ImperativeAccountSql` | The imperative tables' schema, and on a connection the imperative core (`accounts`), the merged directory, the administrator flag and the installation of the declared directory |
 | `IndexingPreferenceSql` | The preference table's schema, `store` on a connection, owner keys, the SQL forms of eligibility and epoch for a service's own queries, the shared lock of a reader |
 | `SharedAccountSessions` | `AccountSessions` and `IdentityHistory` over the shared tables on a connection, with the service's owner-key mapping |
-| `SharedAccountStorage` | `AccountStorage` over the shared tables; `checked` runs a service's own installation rule on the installing connection |
+| `SharedAccountStorage` | `AccountStorage` over the shared tables; `checked` runs a service's own installation rule on the installing connection. `reads(connection)` is `AccountReads` on a connection whose transaction the caller runs: for a transaction of the service's own on the database of the shared tables that reads the accounts beside its own rows, with the statements of a unit of work that only reads; it commits, rolls back and closes nothing. User today: Blabber's `PostgresChatStore`, whose chat transactions judge their caller on their own connection (`blabber.auth.Standing`) |
 | `ConnectionTransactions` | The service's transactions as functions of a connection; `jdbc(database)` over a `JdbcDatabase` |
 | `PostgresAccounts`, `PostgresImperativeUsers`, `ImperativeStatements`, `SqlValue` (`private[auth]`) | The repositories and the statement helpers behind the types above |
 
@@ -257,6 +259,14 @@ through `PasswordDerivations`, so a derivation is made between two units and nev
 Q266), and it holds the corpus's test hasher, which no unit sees. Those units and the hasher's calls are told to the
 guard (`UnitsOpen`): Haystack's suites of the migration run their cases under it (`DerivationsOutsideUnits`), on
 memory, PostgreSQL and ClickHouse.
+
+The in-memory storage's `exported`, `holdsNothing` and `imported` are units of work under the lock of its other units,
+which is the monitor it was given (`MemoryMonitor`): `MemoryToMemoryAccountTransferSuite` holds two cases of its own
+for that, each with a unit held open by latches while the three are asked from other threads. Behind an open
+transaction of the storage the export and the emptiness wait and are then of the rows as it left them, and an import
+waits and is then one transaction after it (refused as a second row under the key that transaction stored); behind a
+unit of a composition's lock that is none of the storage's all three wait. A member that took the object's own
+monitor would answer beside the open unit: the cases of one thread do not show it.
 
 ## Session and token guarantees
 
@@ -408,7 +418,10 @@ Three more choices of the service, without defaults:
   the reconciliation. `Own`: the service's installation, for example
   `SharedAccountStorage.checked(check)`, which runs the service's own rule on its declared
   ids on the installing connection, under the directory lock, after the shared check and
-  before the reconciliation, so that a refused installation writes nothing.
+  before the reconciliation, so that a refused installation writes nothing. Each storage has
+  its `checked`, with the handle of its unit: a connection (`SharedAccountStorage`), the
+  unit's view (`ClickHouseAccountStorage`), none in memory (`MemoryAccountStorage`, whose
+  rule keeps its own rows under the composition's lock).
 - `AccountLifecycle`. `Unobserved`: nothing is told and nothing read for it.
   `Observed(credentialEnded, accountChanged, log)`: `credentialEnded(id)` for the session
   (`session-<uuid>`) a sign-out deleted or a sign-in, sign-up, redemption or recovery
@@ -475,11 +488,13 @@ Blabber's accounts unit uses the module without code of its own for these mechan
 choices, by its contract (`blabber/models/current.baboon`) and design (§4):
 
 ```scala
-val storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
-val service = new DeclarativeAccountService[BlabberAuth](storage, () => current, runtime, IndexingService.Blabber,
-  indexingPolicy, BearerSecretPasswords.Refused, storage.checked[BlabberAuth](DeclaredIds.check),
+val published = new PublishedAuth(auth)  // what every decision and every caller is judged against
+// Everything Blabber keeps, behind one composition (blabber.storage.BlabberStorage); here its PostgreSQL side.
+val storage: BlabberStorage = PostgresBlabberStorage(database, projection, space, indexingPolicy, new Standing(() => published.current))
+val service = new DeclarativeAccountService[BlabberAuth](storage.accounts, () => published.current, runtime, IndexingService.Blabber,
+  indexingPolicy, BearerSecretPasswords.Refused, new DeclaredIds(log).installation(storage.declared),
   AccountLifecycle.Observed(credentialEnded = hub.endSession, accountChanged = hub.accountChanged, log = line => log(line)))  // ids, not secrets
-val reload = service.reloaded(load, result => IO(published.set(result)))  // published first, told afterwards
+val reload = service.reloaded(load, result => IO(published.publish(result)))  // published first, told afterwards
 val plane = new AccountPlane[BlabberAuth](service, AccountPlaneSettings(/* its responses, codes, statuses, audit */
   endSession = _ => IO.unit,  // keyed by the session secret; Blabber's hub is told by credential id above
   /* ... */))
@@ -497,6 +512,23 @@ Declared users load with `DeclaredIdRules.Blabber`. `CallerRefused(ActorMismatch
 `CredentialKindNotServed` its `forbidden`. Its reload loop publishes a failed reload as
 Haystack's does (the supplier then throws the failure, and every decision fails closed);
 `reloaded` publishes through the function it is given, before it tells.
+
+What Blabber composes with the accounts is its storage's (`blabber.storage.BlabberStorage`), on each store by this
+module's member for that store:
+
+- **`storage.accounts`**, with the identities chat data retains behind `history`: on PostgreSQL a
+  `SharedAccountStorage` whose history reads the chat tables on the account transaction's connection; in memory a
+  `MemoryAccountStorage` under the lock of the composition (`MemoryMonitor`), whose history reads the chat state
+  directly, the account unit holding that lock.
+- **`storage.declared(check)`**, the installation with Blabber's rule on declared ids (`DeclaredIds.check`, which asks
+  the record of the installing unit and names no store): `SharedAccountStorage.checked` with the table `declared_ids`
+  on the installing connection; `MemoryAccountStorage.checked` with a map of the composition that is replaced when
+  the installing unit ends.
+- **A chat unit's judgement of its caller** (`blabber.auth.Standing`, the decision of `identify` over `AccountReads`
+  of the unit that asks): the reads of `SharedAccountStorage.reads(connection)` on the chat transaction's connection;
+  in memory `MemoryAccountStorage.held`, read by the chat unit that holds the composition's lock. On ClickHouse the
+  same three are `ClickHouseAccountStorage`'s `history` over the unit's view, its `checked`, and
+  `ClickHouseAccounts.reading(view, clock)`.
 
 **Sign-in window** (fix 1). One window of password sign-in attempts per client: 10 a
 minute (`RequestsPerAddress`, `RequestWindow`; the count is a constructor parameter of
@@ -866,7 +898,7 @@ The same contracts run a third time on an owned ClickHouse server, in the suites
 | `ImperativeAccountContract` | `ImperativeUserRepository` under the imperative core | `MemoryImperativeUsers`, `MemoryAccounts` | `PostgresImperativeUsers`, `PostgresAccounts` | `ImperativeRows`, `AccountRows` |
 | `IndexingPreferencesContract` | `IndexingPreferences` | `MemoryIndexingPreferences` | `IndexingPreferenceSql.store` | `PreferenceRows` |
 | `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` | `ClickHouseAccountStorage` |
-| `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes, and no call of a unit takes a password hasher (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage` | `SharedAccountStorage`, a connection for each unit of work | `ClickHouseAccountStorage`, units side by side |
+| `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes, and no call of a unit takes a password hasher (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage`; and of its own: each unit is one unit of a composition's lock and lets what the work throws pass through it, `held` answers as a reading unit and refuses a caller without the lock, `checked` runs the rule once, in the lock, before the reconciliation, and a refused one leaves the directory as it was | `SharedAccountStorage`, a connection for each unit of work; and of its own: `reads(connection)` reads what its owner's transaction wrote before it commits, ends nothing, and equals a reading unit afterwards | `ClickHouseAccountStorage`, units side by side |
 
 The master switch published off when a unit begins (Q280, A) is held by `AccountPlaneContract` on the three stores, by
 a step of the observed store that publishes the configuration when the unit of the given number begins: a token issue
@@ -935,7 +967,8 @@ Haystack runs this contract on the account storage of each of its stores as a se
 layout). A fixture whose runtime has a hasher that is not PBKDF2 passes it through `UnitsOpen.hasher`, or the guard
 sees none of its derivations (Haystack's `AccountHttpContract` does). Blabber's three legs carry the guard for every
 case and one case of their own (a sign-in through Blabber's routes makes its one derivation with no unit of work
-open), and not this contract: on them the account storage is this module's own, `MemoryAccountStorage` on the
+open), and not this contract: on them the account storage is this module's own as Blabber's storage composition
+builds it (`BlabberStorage.accounts`), `MemoryAccountStorage` under the composition's lock on the
 in-memory and the batching leg and `SharedAccountStorage` on PostgreSQL, which the contract's own legs run on, and the
 wrappers that make the legs differ (the store that writes later, the store that fails) are around the chat store,
 which no sign-in enters. What Blabber composes of its own on PostgreSQL, the pool with a connection for each unit and
