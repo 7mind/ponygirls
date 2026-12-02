@@ -165,7 +165,7 @@ final class SnapshotQuerySuite extends ServerSuite {
       ", sources AS " + state(1, committed(1)) + " SELECT count() AS c FROM mine, sources WHERE n1 > {least:Int64} FORMAT JSONEachRow")
     assertEquals(statement.parameters, List("least" -> Parameter.Whole(3), "snapshot_kind_0" -> Parameter.Text("job"), "snapshot_prefix_0" -> Parameter.Text("t/"),
       "snapshot_kind_1" -> Parameter.Text("source"), "snapshot_prefix_1" -> Parameter.Text(""), "snapshot_head" -> Parameter.Whole(7), "snapshot_deadline" -> Parameter.Whole(61000)))
-    assertEquals(statement.settings, List("readonly" -> "2"))
+    assertEquals(statement.settings, List("readonly" -> "2", "input_format_json_max_object_size" -> "536870912"))
     val Payload.Tables(List(external)) = statement.payload: @unchecked
     assertEquals((external.name, external.structure, new String(external.lines, java.nio.charset.StandardCharsets.UTF_8).linesIterator.size), ("snapshot_own_0", Rows.OverlayStructure, 2))
   }
