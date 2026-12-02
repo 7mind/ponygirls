@@ -49,6 +49,23 @@ Cleanup, unlike the string API, keeps `readdir` names as raw bytes throughout, s
 invalid-UTF8 children can be removed without lossy conversion. Root dot components
 are rejected before any normalization.
 
+### The orphan pass
+
+`cleanupChildren(directory, keep, maxEntries, maxDepth)` removes from one directory every entry whose name is not
+kept, with its tree, and syncs the directory if it removed anything. It enumerates the directory once: more than
+`maxEntries` entries is a failure before anything is removed, and each removed tree has the same bounds of its own.
+The kept names are encoded once (strict UTF-8: a name with a NUL or a lone surrogate fails the pass before it
+removes anything) into a set of raw names, and each entry's `readdir` bytes are looked up in it. Two names are equal
+exactly when their bytes are (`Arrays.equals`; the hash is `Arrays.hashCode` of the same bytes and never decides
+alone). No name is decoded, so an entry that is not valid UTF-8 equals no kept name and is removed. The scenarios
+pin this: a kept name's prefixes, extensions and last-byte neighbours, invalid-UTF8 entries beside the kept names a
+decoder would make of them, names with one hash code, a kept name given twice, kept names no entry has, and none.
+The pass holds the directory's monitor from its validation to its sync, and every other operation on the root waits
+for it. While few kept names share a hash code, that time is linear in the directory's entries and in the kept
+names, plus the removals. Artifact ids are random: two of them can share a hash code (there are 2^32 of those),
+but only by chance. Kept names that share one hash code share a bucket of the set and are compared one by one: at
+worst the scan of every kept name for every entry that the pass made before.
+
 ### Handle lifetime
 
 Root operations are serialized. File operations and close are serialized per file.
@@ -77,11 +94,11 @@ or actual static native process. The probe exits **0** only after every scenario
 passes; there is no old `REFUSED`/exit-2 gate. It exposes no server routes and uses
 synthetic temporary storage (plus read-only `/dev/null` type rejection).
 
-The 26 active, specified/regression-origin scenarios cover literal Unicode and
+The 37 active, specified/regression-origin scenarios cover literal Unicode and
 malformed-input policy, IO/EOF/ranges/size/truncate, fsync/mkdir/rename, safe existing read/write
 and readonly handles, symlink roots/ancestors/parents/leaves, root replacement,
 pinned file lifetime, no release on failed root close, raw invalid-UTF8 cleanup and
-root rejection, exact/exceeded cleanup bounds and a 1500-level tree, close idempotence, sanitized errors,
+root rejection, exact/exceeded cleanup bounds and a 1500-level tree, the orphan pass's kept names and entry bound, close idempotence, sanitized errors,
 actual FIFO/device rejection, cross-process contention and forced-death release,
 and two-direction Python-stdlib claim interoperability through inode rename.
 Special-file tests execute in killable children with 15-second deadlines; readiness
@@ -122,6 +139,24 @@ ownership, with no recursion or catch-and-ignore workaround. Child readiness sca
 bounded output for its exact marker instead of failing on JVM warning output. JVM
 runs do **not** establish static-native acceptance, power-cut consistency or live
 deployment; the native leg is below.
+
+The orphan pass compared every entry of the directory with one kept name after another: a time square in the
+number of artifacts, spent inside the directory's monitor. It looks each entry up in a set of the kept names'
+bytes instead ("The orphan pass" above). The pass was measured before and after, through `ConfinedDirectory` and
+the bridge on the JVM, over a directory in the shape of `live/` on ext4, with a program that is not kept in the
+tree. The best of three passes, and at 650,001 entries the range of two passes, on 2026-12-02 at a 1-minute load
+of 49 to 64 on 128 processors:
+
+| Entries of the directory | Before | After |
+|---|---|---|
+| 10,000, all kept | 310 ms | 13 ms |
+| 31,623, all kept | 2.97 s | 40 ms |
+| 100,000, all kept | 33.0 s | 140 ms |
+| 650,001, all kept (the service's bound) | not measured | 0.6 to 1.4 s |
+| 10,000, half of them removed | 508 ms | 238 ms |
+
+Of the 140 ms at 100,000 entries the enumeration alone is about 50 ms; each removed tree of a directory and a
+file costs about 45 µs.
 
 ## Integrated native acceptance
 
