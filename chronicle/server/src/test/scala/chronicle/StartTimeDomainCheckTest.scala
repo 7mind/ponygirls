@@ -44,15 +44,17 @@ final class StartTimeDomainCheckTest extends munit.FunSuite {
       assert(store.archive.publish(claim,List(IndexedChunk(Fragments.split(claim.messages.decoded).head.copy(sessionId=receipt.sessionId),List(1.0,0.0,0.0)))))
     }
     // Inside the domain: a published session, one without a start, and a second 60 that the rule places. Outside it,
-    // as the earlier releases stored them: the year 0000 (published, as an owner's publications are made before her
-    // other ingests here: a claim takes the job that waits longest), and a year of each sign.
+    // as the earlier releases stored them: the year 0000 (published; an owner's publications are made before her
+    // other ingests here, since a claim takes the job that waits longest), and a year of each sign.
     published("a",store.archive.ingest("a",request(Some("2026-02-03T00:00:00Z"))))
     published("a",store.ingestLegacy("a",request(Some("0000-01-01T00:00:00Z"))))
+    // An offset of 16 hours behind, published, and then replaced by a placed head: the publication stays the first
+    // revision's, so the published revision and the head of this source differ in what the script counts.
+    val replaced=request(Some("2026-01-01T00:00:00-16:00")); published("b",store.ingestLegacy("b",replaced)); store.archive.ingest("b",request(Some("2026-03-01T00:00:00Z"),Some(replaced)))
     store.archive.ingest("a",request(None)); store.archive.ingest("a",request(Some("2026-02-03T23:59:60Z")))
     store.ingestLegacy("a",request(Some("+10000-01-01T00:00:00Z"))); store.ingestLegacy("b",request(Some("-0001-01-01T00:00:00Z")))
-    // Offsets of 16 hours or more; the second of them is a revision that a placed head replaced.
+    // An offset of 17 hours, a head.
     store.ingestLegacy("a",request(Some("2026-01-01T00:00:00+17:00")))
-    val replaced=request(Some("2026-01-01T00:00:00-16:00")); store.ingestLegacy("b",replaced); store.archive.ingest("b",request(Some("2026-03-01T00:00:00Z"),Some(replaced)))
     // A second 60 with a fraction, published; and a text of two kinds, counted under the first (the year).
     published("c",store.ingestLegacy("c",request(Some("2026-02-03T23:59:60.5Z"))))
     store.ingestLegacy("c",request(Some("0000-01-01T00:00:00+17:00")))
@@ -76,9 +78,9 @@ final class StartTimeDomainCheckTest extends munit.FunSuite {
       "STD.revisions.outside.year"->"4","STD.revisions.outside.offset"->"2","STD.revisions.outside.second_60"->"1","STD.revisions.outside.other"->"2",
       "STD.heads"->"12","STD.heads.with_start"->"11","STD.heads.outside"->"8",
       "STD.heads.outside.year"->"4","STD.heads.outside.offset"->"1","STD.heads.outside.second_60"->"1","STD.heads.outside.other"->"2",
-      "STD.published"->"3","STD.published.with_start"->"3","STD.published.outside"->"2",
-      "STD.published.outside.year"->"1","STD.published.outside.offset"->"0","STD.published.outside.second_60"->"1","STD.published.outside.other"->"0",
-      "STD.owners.outside"->"3","STD.owners.outside.heads"->"3","STD.owners.outside.published"->"2",
+      "STD.published"->"4","STD.published.with_start"->"4","STD.published.outside"->"3",
+      "STD.published.outside.year"->"1","STD.published.outside.offset"->"1","STD.published.outside.second_60"->"1","STD.published.outside.other"->"0",
+      "STD.owners.outside"->"3","STD.owners.outside.heads"->"3","STD.owners.outside.published"->"3",
       "STD.uploads.open.outside"->"1","STD.info.revisions.second_60_placed"->"1"))
     // Counts only: no id of a session or an upload, no owner and no stored start.
     val printed=ran.lines.mkString("\n")
