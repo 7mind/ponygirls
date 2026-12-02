@@ -27,8 +27,10 @@ final class PostgresUploads(db: Database,config: Config,policy: UploadPolicy) ex
   import PostgresUploads.*
   def limits: UploadLimits = UploadPolicy.limits(config)
 
-  def open(owner: String,open: UploadOpen): UploadState = {
-    Uploads.declared(open,config)
+  def open(owner: String,declared: UploadOpen): UploadState = {
+    Uploads.declared(declared,config)
+    // From here on the declaration is the one that is kept and compared: `jsonb` holds no U+0000.
+    val open=Uploads.stored(declared)
     val key=Uploads.sourceKey(open.source)
     val digest=Uploads.declarationDigest(open)
     db.transaction { c =>
