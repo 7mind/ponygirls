@@ -1,6 +1,6 @@
 # Full JVM suites as exact-input checks (Tier F): each runs its suite runner on an owned PostgreSQL cluster in the sandbox
-# (clickhouse-runtime-jvm, service-auth-clickhouse-jvm, retrieval-clickhouse-jvm and haystack-clickhouse-jvm: on an owned
-# ClickHouse server; haystack-clickhouse-provisioned-jvm: on one the managed provider made; haystack-both-stores-jvm: on
+# (clickhouse-runtime-jvm, service-auth-clickhouse-jvm, retrieval-clickhouse-jvm, haystack-clickhouse-jvm and
+# chronicle-clickhouse-jvm: on an owned ClickHouse server; haystack-clickhouse-provisioned-jvm: on one the managed provider made; haystack-both-stores-jvm: on
 # an owned cluster and an owned ClickHouse server together).
 { pkgs, squishLib }:
 let
@@ -44,6 +44,16 @@ in {
     source = sources.backendTests;
     nativeBuildInputs = [ ];
     runner = "bash chronicle/scripts/test-postgres.sh";
+    reports = [ "chronicle/target/test-reports" ];
+  };
+  # Chronicle's storage on ClickHouse: the ClickHouse legs of the server's contract suites and what only that store has
+  # (the configuration ClickHouseSuites of chronicleServer), against a ClickHouse server the runner owns, as
+  # clickhouse-runtime-jvm owns one. The in-memory and PostgreSQL legs of the same suites are chronicle-backend-full.
+  chronicle-clickhouse-jvm = suite {
+    name = "chronicle-clickhouse-jvm";
+    source = sources.chronicleClickhouseJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash chronicle/scripts/test-clickhouse.sh";
     reports = [ "chronicle/target/test-reports" ];
   };
   haystack-jvm = suite {
