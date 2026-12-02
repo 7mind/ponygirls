@@ -311,10 +311,13 @@ export class StandingQuestions {
       effective: visible.filter(item => item.enabled).map(({ id, question, scope }) => ({ id, question, scope })) };
   }
 
+  /** The layers as stored, without the check that ids are unique across them. */
+  private stored(ctx: QuestionContext): QuestionLayers {
+    return { global: this.global.read(), project: ctx.isProjectTrusted() ? this.store(ctx, 'project').read() : EMPTY_LAYER, session: this.sessionStore(ctx).read() };
+  }
+
   read(ctx: QuestionContext): QuestionSnapshot {
-    const projectTrusted = ctx.isProjectTrusted();
-    return this.snapshot(ctx, { global: this.global.read(), project: projectTrusted ? this.store(ctx, 'project').read() : EMPTY_LAYER,
-      session: this.sessionStore(ctx).read() }, projectTrusted);
+    return this.snapshot(ctx, this.stored(ctx), ctx.isProjectTrusted());
   }
 
   /** An id of the stored form that neither a visible question nor `reserved` uses. */
@@ -333,17 +336,25 @@ export class StandingQuestions {
    */
   apply(ctx: QuestionContext, scope: QuestionScope, changes: readonly QuestionChange[]): QuestionSnapshot {
     const store = this.store(ctx, scope);
-    const before = this.read(ctx);
-    const changed = applyQuestionChanges(store.read(), scope, changes);
-    const layers = { ...before.layers, [scope]: changed };
-    const seen = new Set(resolveQuestions(this.builtIn, layers, scope).map(item => item.id));
+    const layers = this.changed(ctx, scope, changes);
+    // Ids are checked on the result: while one id is in two layers, only the change that removes it there is saved.
+    const next = this.snapshot(ctx, layers, ctx.isProjectTrusted());
+    store.write(next.layers[scope]);
+    return next;
+  }
+
+  /** The stored layers with `changes` applied to the layer of `scope`; ids are not checked across layers. */
+  private changed(ctx: QuestionContext, scope: QuestionScope, changes: readonly QuestionChange[]): QuestionLayers {
+    const stored = this.stored(ctx);
+    const changed = applyQuestionChanges(stored[scope], scope, changes);
+    const seen = new Set(resolveQuestions(this.builtIn, { ...stored, [scope]: changed }, scope).map(item => item.id));
     for (const change of changes) {
       if (change.kind === 'switch' && change.enabled !== null && !seen.has(change.id)) throw new Error(`No standing question that the ${scope} scope can switch has id ${change.id}`);
     }
-    const kept = Object.fromEntries(Object.entries(changed.enabled).filter(([id]) => seen.has(id)));
-    const next = this.snapshot(ctx, { ...layers, [scope]: { questions: changed.questions, enabled: kept } }, before.projectTrusted);
-    store.write(next.layers[scope]);
-    return next;
+    // An untrusted project's questions exist and cannot be read: the session's switches of ids it cannot see are kept then.
+    const unreadable = scope === 'session' && !ctx.isProjectTrusted();
+    const kept = Object.fromEntries(Object.entries(changed.enabled).filter(([id]) => unreadable || seen.has(id)));
+    return { ...stored, [scope]: { questions: changed.questions, enabled: kept } };
   }
 
   add(ctx: QuestionContext, scope: QuestionScope, text: string): AskedQuestion {
@@ -353,14 +364,18 @@ export class StandingQuestions {
     return { id, question, scope };
   }
 
-  /** Remove by id; a null scope searches every readable layer. */
+  /**
+   * Remove by id; a null scope searches every readable layer. A removal is saved also while an id is in two layers,
+   * because it is what repairs that; the next read checks what is left.
+   */
   remove(ctx: QuestionContext, scope: QuestionScope | null, id: string): AskedQuestion {
     for (const candidate of QUESTION_SCOPES) {
       if (scope !== null && scope !== candidate) continue;
       if (scope === null && candidate === 'project' && !ctx.isProjectTrusted()) continue;
-      const found = this.store(ctx, candidate).read().questions.find(item => item.id === id);
+      const store = this.store(ctx, candidate);
+      const found = store.read().questions.find(item => item.id === id);
       if (found === undefined) continue;
-      this.apply(ctx, candidate, [{ kind: 'remove', id }]);
+      store.write(this.changed(ctx, candidate, [{ kind: 'remove', id }])[candidate]);
       return { ...found, scope: candidate };
     }
     if (this.builtIn.some(item => item.id === id)) throw new Error(`Standing question ${id} is built in; it can be switched off, not removed`);

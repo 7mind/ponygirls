@@ -227,16 +227,17 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
       ctx.ui.notify(terminalText(`Cuckoo: added ${added.scope} standing question ${added.id}: ${added.question}`), 'info'); return;
     }
     /** The id the command names, or in a terminal the one the user picks among `candidates`; null when there is nothing to pick or the user cancels. */
-    const chosenId = async (title: string, candidates: readonly VisibleQuestion[]): Promise<string | null> => {
+    const chosenId = async (title: string, among: () => readonly VisibleQuestion[]): Promise<string | null> => {
       if (argument !== '') return argument;
       if (!interactive) throw new Error(QUESTIONS_USAGE);
+      const candidates = among();
       if (candidates.length === 0) { ctx.ui.notify(`Cuckoo: no standing questions to ${verb === 'remove' ? 'remove' : 'switch'}`, 'info'); return null; }
       const labels = candidates.map(item => terminalText(`${item.id} (${item.scope}): ${item.question}`));
       const chosen = await ctx.ui.select(title, labels);
       return chosen === undefined ? null : candidates[labels.indexOf(chosen)].id;
     };
     if (verb === 'remove' && !/\s/.test(argument)) {
-      const id = await chosenId('Remove Cuckoo standing question', standing.read(ctx).visible.filter(item => item.scope !== 'built-in' && (scope === null || item.scope === scope)));
+      const id = await chosenId('Remove Cuckoo standing question', () => standing.read(ctx).visible.filter(item => item.scope !== 'built-in' && (scope === null || item.scope === scope)));
       if (id === null) return;
       const removed = standing.remove(ctx, scope, id);
       refresh(ctx);
@@ -244,8 +245,10 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
     }
     if ((verb === 'on' || verb === 'off' || verb === 'inherit') && !/\s/.test(argument)) {
       const target = scope === null ? 'session' : scope;
-      const snapshot = standing.read(ctx);
-      const id = await chosenId(`Switch a Cuckoo standing question ${verb === 'inherit' ? 'back to inherit' : verb} in the ${target} scope`, resolveQuestions(snapshot.builtIn, snapshot.layers, target));
+      const id = await chosenId(`Switch a Cuckoo standing question ${verb === 'inherit' ? 'back to inherit' : verb} in the ${target} scope`, () => {
+        const snapshot = standing.read(ctx);
+        return resolveQuestions(snapshot.builtIn, snapshot.layers, target);
+      });
       if (id === null) return;
       const now = standing.switch(ctx, target, id, verb === 'inherit' ? null : verb === 'on');
       refresh(ctx);
