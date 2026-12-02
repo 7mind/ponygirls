@@ -6,7 +6,7 @@ import io.circe.Json
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
-import ponygirls.storage.{StorageFailure as CommonFailure,StorageFailureClass as CommonClass}
+import ponygirls.storage.StorageFailure as CommonFailure
 import scala.concurrent.duration.Deadline
 
 /** An operation of a storage port that a case makes its store fail (StoreFailureContract): one name for each
