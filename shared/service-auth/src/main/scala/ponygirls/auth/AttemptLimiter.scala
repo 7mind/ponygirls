@@ -133,27 +133,61 @@ object AttemptLimiter {
   }
 }
 
-/** Global bound on PBKDF2 work of unauthenticated account endpoints (design §4.7): `concurrency` running
-  * operations and at most `queueLength` waiting; anything beyond is refused, and the caller answers `503`.
-  * A waiting operation has no deadline of its own: cancelling it (a request timeout) frees its place at once.
+/** The two global bounds on PBKDF2 work (design §4.7; owner decision Q280). Each has places of its own and takes none
+  * of the other's: a flood of sign-ins leaves the derivations of signed-in callers their places, and the reverse.
+  *
+  *  - [[run]] bounds the account operations of callers without a session (password sign-in in both modes, sign-up,
+  *    redemption, recovery): `Concurrency` running operations and at most `QueueLength` waiting. Its bracket is the
+  *    whole operation, the units of work and the derivations between them.
+  *  - [[signedIn]] bounds the password derivations that callers with a session cause (the proof of the current
+  *    password, the hash of a new one): `SignedInConcurrency` derivations at once and at most `SignedInQueueLength`
+  *    waiting. Its bracket is one derivation and nothing else: no unit of work of the account storage is open, or
+  *    waited for, while a place is held or waited for, so a store that is slow holds no place.
+  *
+  * Anything beyond a bound is refused, and the caller answers `503`. A waiting operation has no deadline of its own:
+  * cancelling it (a request timeout) frees its place at once. The waiting are served in the order they began to wait.
   */
-final class CredentialGate private (running: Semaphore[IO], admitted: Ref[IO, Int], capacity: Int) {
+final class CredentialGate private (signIns: CredentialGate.Bound, signedInCallers: CredentialGate.Bound) {
   /** `None` when the gate refused the work; failures of the work itself are propagated unchanged. */
-  def run[A](work: IO[A]): IO[Option[A]] =
-    Resource.make(admitted.modify(count => if (count >= capacity) (count, false) else (count + 1, true)))(entered =>
-      if (entered) admitted.update(_ - 1) else IO.unit).use(entered => if (entered) running.permit.use(_ => work.map(Some(_))) else IO.pure(None))
+  def run[A](work: IO[A]): IO[Option[A]] = signIns.run(work)
+  /** One password derivation of a caller who is signed in; `derivation` is the derivation alone. `None` when the bound
+    * refused it, and it was not made. A failure of the derivation is propagated unchanged; its place is given back
+    * when it returned, failed or, cancelled, came to its end. */
+  def signedIn[A](derivation: IO[A]): IO[Option[A]] = signedInCallers.run(derivation)
   /** Running plus waiting operations. */
-  private[auth] def occupancy: IO[Int] = admitted.get
+  private[auth] def occupancy: IO[Int] = signIns.occupancy
+  /** Running plus waiting derivations of signed-in callers. */
+  private[auth] def signedInOccupancy: IO[Int] = signedInCallers.occupancy
+  /** The derivations of signed-in callers that wait in the queue for a place. */
+  private[auth] def signedInWaiting: IO[Int] = signedInCallers.waiting
 }
 object CredentialGate {
   val Concurrency = 2
   val QueueLength = 16
+  /** The derivations of signed-in callers that run at once and that wait: the sign-in gate's numbers, for a unit that
+    * is the same, one derivation of about 140 ms on one core. With nothing but derivations inside the bracket, the last
+    * of a full queue waits for eight derivations before its own. */
+  val SignedInConcurrency = 2
+  val SignedInQueueLength = 16
+  /** One bound: `running` has the places, `admitted` counts the running and the waiting, at most `capacity`. */
+  private final class Bound(running: Semaphore[IO], admitted: Ref[IO, Int], capacity: Int) {
+    def run[A](work: IO[A]): IO[Option[A]] =
+      Resource.make(admitted.modify(count => if (count >= capacity) (count, false) else (count + 1, true)))(entered =>
+        if (entered) admitted.update(_ - 1) else IO.unit).use(entered => if (entered) running.permit.use(_ => work.map(Some(_))) else IO.pure(None))
+    def occupancy: IO[Int] = admitted.get
+    /** The semaphore's count is negative by the places waited for. */
+    def waiting: IO[Int] = running.count.map(count => math.max(0L, -count).toInt)
+  }
+  private def bound(concurrency: Int, queueLength: Int): IO[Bound] =
+    Semaphore[IO](concurrency.toLong).product(Ref.of[IO, Int](0)).map((running, admitted) => new Bound(running, admitted, concurrency + queueLength))
   def resource: Resource[IO, CredentialGate] = resource(Concurrency, QueueLength)
-  private[auth] def resource(concurrency: Int, queueLength: Int): Resource[IO, CredentialGate] = {
-    require(concurrency > 0 && queueLength >= 0, "invalid gate bounds")
-    Resource.eval(Semaphore[IO](concurrency.toLong).product(Ref.of[IO, Int](0))).map { (running, admitted) =>
-      new CredentialGate(running, admitted, concurrency + queueLength)
-    }
+  /** With these bounds for callers without a session, for tests of a saturated gate. */
+  private[auth] def resource(concurrency: Int, queueLength: Int): Resource[IO, CredentialGate] =
+    resource(concurrency, queueLength, SignedInConcurrency, SignedInQueueLength)
+  /** With both bounds given. */
+  private[auth] def resource(concurrency: Int, queueLength: Int, signedInConcurrency: Int, signedInQueueLength: Int): Resource[IO, CredentialGate] = {
+    require(concurrency > 0 && queueLength >= 0 && signedInConcurrency > 0 && signedInQueueLength >= 0, "invalid gate bounds")
+    Resource.eval(bound(concurrency, queueLength).product(bound(signedInConcurrency, signedInQueueLength))).map((signIns, signedIn) => new CredentialGate(signIns, signedIn))
   }
 }
 

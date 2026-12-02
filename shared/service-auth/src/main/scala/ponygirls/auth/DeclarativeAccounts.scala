@@ -11,9 +11,11 @@ import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
 import scala.util.Using
 
 /** Long-lived parts of the accounts: the in-memory windows (the per-client sign-in window among them) and the
-  * credential gate, which every password sign-in passes with imperative accounts on or off; the shared dispatcher over
-  * them; the clock of the imperative core; and the password derivations, which hold the service's hasher and make every
-  * derivation outside the units of work of the account storage (`PasswordDerivations`). */
+  * credential gate, which every password sign-in passes with imperative accounts on or off and whose second bound the
+  * derivations of signed-in callers pass (`CredentialGate`: one object, so a service that has the one has the other);
+  * the shared dispatcher over them; the clock of the imperative core; and the password derivations, which hold the
+  * service's hasher and make every derivation outside the units of work of the account storage
+  * (`PasswordDerivations`). */
 final class ImperativeRuntime private (val api: ImperativeAccountApi, private[auth] val limiter: AttemptLimiter, private[auth] val gate: CredentialGate,
   val clock: Clock, private[auth] val derivations: PasswordDerivations)
 object ImperativeRuntime {
