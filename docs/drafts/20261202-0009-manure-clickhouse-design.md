@@ -255,7 +255,7 @@ classes, so the slice adds no path; it pins the paths by cases that fail a unit 
 | The account plane | `503` with the protocol's `Retry-After` `[R Http.scala:155-157]` | the same |
 | Operations of several units (`finish`, `delete`, a sweep's deletion) | a unit that fails leaves the state its crash window defines: `publishing` is recovered by the next `finish` or start, a deleted row's trees by `cleanupOrphans` (section 3.5) | the same; nothing is made again in place |
 | The sweeper | the pass ends, the next one starts after `sweep_interval_s` `[R Main.scala:166]` | the same |
-| Start-up | the start ends with one line naming the stage and a code `[R Main.scala:54-63]` | the same; the code is the class's (`StartFailure` knows the four since S2-P). `conflict-with-writer` in `schema` or in the unit of the binding means another process started at the same moment: the supervisor's next start finds the work done (P18) |
+| Start-up | the start ends with one line naming the stage and a code `[R Main.scala:54-63]` | the same; the code is the class's (`StartFailure` knows the four since S2-P). `conflict-with-writer` in `schema` or in the unit of the binding means another process started at the same moment: the supervisor's next start finds the work done (P18). One exception: an upload whose repair fails `unit-too-long` is passed by and the start goes on (2.6) |
 | The indexing worker | the shared `IndexingWorker` | as S2-P left it: a refused unit of a claimed job is made again at once `[R docs/drafts/20261130-2100-ports-for-second-store.md:42-58]` |
 | The root commands | replayed by the operator with the same plan | the same: every state a unit can have left accepts the plan `[R RootBindingStore.scala:95-97]` |
 
@@ -523,7 +523,9 @@ read again `[R RootMigrationPlan.scala:36, 58-60]`.
   "a session or an issued token is judged against the directory presented with it"
   `[R manure/backend/src/test/scala/manure/AccountsContract.scala:157, 182, 202]`), a unit that was moved to `read`
   is preceded by one transaction of two statements (the advisory lock, the read of the fingerprints), after which
-  the transaction that was there follows unchanged. (The traces of slice E2 were lost with its worktree
+  the transaction that was there follows unchanged. Where the cleaner and the sweep's pages call `ids`, the trace
+  has the statement that `artifacts` had there, with the same text. No transaction is added by the operations in
+  parts: PostgreSQL answers `false` to each. (The traces of slice E2 were lost with its worktree
   `[R docs/drafts/20261130-1135-storage-ports-plan.md:1185]`; this slice keeps its own under the evidence
   directory.)
 - **Cases on both stores** that fail if the split is wrong: a credential whose file changed is refused in a `read`
@@ -885,13 +887,12 @@ Units that only read are not fenced: a root-identity migration changes the bindi
 names (`legacy.inode == observed.inode` is required of a plan `[R RootMigrationPlan.scala:15]`), so a reader
 serves the right bytes either way. `[I]`
 
-The two contract cases that hold the sample (`RootBindingContract` "every unit of work refuses while another client
-of the store is connected…" and the case of `RootMigrationContract` above
+The two contract cases that hold the sample (`RootBindingContract` "every unit of work refuses while another client of
+the store is connected…" and the case of `RootMigrationContract` above
 `[R manure/backend/src/test/scala/manure/RootBindingContract.scala:256]`) stay cases of the stores that sample; the
-ClickHouse leg gets the fence's cases in their place (at the level of a unit in S2-M2, of a started service in
-S2-M3). An alternative that keeps the sample's shape, presence
-rows with a lease, and one that moves the fence into the server, a store epoch as a fourth `CHECK`, are options of
-Q-M1; the second was tried as far as its statements go `[O 01 D]`.
+ClickHouse leg gets the fence's cases in their place (at the level of a unit in S2-M2, of a started service in S2-M3).
+An alternative that keeps the sample's shape, presence rows with a lease, and one that moves the fence into the server,
+a store epoch as a fourth `CHECK`, are options of Q-M1; the second was tried as far as its statements go `[O 01 D]`.
 
 ### 5.3 The store's name and number
 
@@ -1141,7 +1142,8 @@ true as it was on the source, and the first start's `reconcile` deals with it as
 reads every byte of the root; it finds damage that is older than the migration and is not needed for the proof
 (question Q-M4).
 
-**Refusals beyond Haystack's** (each one line, exit 1, nothing written):
+**Refusals beyond Haystack's** (each one line and exit 1; one that comes before the first piece writes nothing, a
+later one leaves the target in the middle of its migration, for the next run to go on from):
 
 | Code | When |
 |---|---|
@@ -1163,14 +1165,17 @@ previous system generation gets the earlier binary with its PostgreSQL configura
 something that a build from before this tool refuses, before it recovers anything. A row that only this binary
 knows would not be.
 
-The migration ledger is that. Every build's start brings the schema up, in the stage `schema`, before the unit of
-the binding, the accounts and `reconcile` `[R Main.scala:138-153]`, and the ledger refuses a recorded history that
-is not a prefix of the build's own, `migration-history-mismatch`
+The migration ledger is that. Every build's start brings the schema up, in the stage `schema`, before the unit of the
+binding, the accounts and `reconcile` `[R Main.scala:138-153]`, and the ledger refuses a recorded history that is not a
+prefix of the build's own, `migration-history-mismatch`
 `[R shared/service-runtime/src/main/scala/ponygirls/runtime/Migration.scala:34-35]` `[R RootBindingStore.scala:37-38]`.
-The tool's one write to the source is a row of that ledger in Manure's namespace, with a version above every
-migration a build will carry and, as its checksum, the digest of the target's identity and of the carried content.
-From then on `serve` and `migrate` of every build end at `schema`, before any effect on the payload root, and a
-PostgreSQL start gains no statement. This binary, when it meets the mismatch, reads the ledger once more and says
+The tool's one write to the source is a row of that ledger in Manure's namespace, with a version above every migration a
+build will carry and, as its checksum, the digest of the target's identity and of the carried content. From then on
+`serve` and `migrate` of every build end at `schema`, before any effect on the payload root, and a PostgreSQL start
+gains no statement. "Every build" was read in this repository's history, not run: the ledger's comparison is in the
+oldest commit of `Migration.scala` (`e30a1784`, 2026-11-03), and the schema is brought up before recovery in the oldest
+commit of the backend's `Main.scala` (`57493cfc`, the same day, lines 72 and 74) and in every later one looked at
+(`4ef47e15`, 2026-11-23, lines 138 to 156). This binary, when it meets the mismatch, reads the ledger once more and says
 why (`config`: "this store was migrated; its payload root belongs to the store it names").
 
 The last steps, in this order: the verification; the client sample once more and, in the same transaction, the
@@ -1246,6 +1251,8 @@ modules, S2-M6 for a deployment that has data.
   range read grows with every artifact ever deleted, and the chunks of every replaced projection stay
   `[R shared/clickhouse-runtime/README.md:399-400]`.
 - X3 (group commit, decided by Q277): no slice of Manure waits for it; whether Manure's uploads use it is Q-M2.
+  Whenever it lands, the storage's rule must be in place with it: the units of `Artifacts` are submitted alone, and
+  a member that is given back is failed, not run again (N1).
 - X4 (a scope inside a unit): not needed. The one unit of Manure that reports a failure and commits (`finish`'s
   repair) returns the failure as a value `[R Artifacts.scala:206-215]`.
 - New and small, inside S2-M1: `engine.laidOut` (M-5). If Q-M7 is answered (b): a read of every version of one
