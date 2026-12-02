@@ -76,6 +76,39 @@ A head projected while an owner refuses is parked: its chunks go to `retrieval_p
 table the text index is over gets no row of it. Once every owner allows, queries by words find it there by a scan; its
 publication, or the next projection of the same version, copies its chunks to `retrieval_chunks` under a new stage.
 
+## Sources projected again
+
+`outstanding(sources)` and `putAll(sources)` are for a caller that holds many sources and projects them again, as
+Haystack does at every start. On this store a read of a row costs a statement whatever it returns, so both read the
+rows of many sources together, by ranges of keys with a limit, and never one by one.
+
+- **How the rows of a set of sources are read** (`RetrievalViews.held`). The keys of the sources are put in key
+  order, which is the order of the ids' base64url form. A read asks for the rows from the first key that is not
+  answered yet on, as many as keys are not answered and 1 000 at the most (`RowsPerRead`); it answers every key up to
+  the last row it returned, and every key when it returned fewer rows than it asked for. Sources that no other
+  source of the namespace lies between are read by one statement for each 1 000 of them; a source that others
+  separate from the one before it costs one statement more at the most. A caller whose own order is another one
+  (Haystack's items order by their qualified ids, not by the base64url form) asks for runs that the index holds in
+  a few pieces: 11 ranges of the sources for the 8 pages of 3 000 items whose ids end in digits, and 45 for the 25 pages of 20 000 were measured there.
+- **`outstanding`** reads the sources' rows so, makes `put`'s own checks over them (`projecting`, the code `put`
+  runs), and reads the publications of the sources that have a row the same way, in an account-controlled index.
+  The owners' preferences are read only where a head that is kept is parked, in one statement for all such heads.
+  For sources the index holds as they are projected: two ranges of keys in an account-controlled index, one
+  otherwise, whatever their number up to 1 000.
+- **`putAll`** reads the sources' rows so, then for the new heads the owners' preferences in one statement (1 000
+  owners a statement, `OwnersPerStatement`) and the jobs they replace by ranges of keys. What is left for each new
+  head is the statement that stages its chunks, synced as every staged `INSERT` is (16 to 18 ms at the median here), and,
+  where the index has a profile and the source had a head, one range of the rows of its earlier job's accepted
+  vectors. A call that names a source twice is made source by source, as `put` of each.
+- **`put`** of one source is as it was: a point read of the source, a statement over the owners' preferences for a
+  new head, the staged `INSERT`, a point read of the job. It runs the same checks and the same writes as the two
+  calls above (`projecting`, `write`).
+
+Measured through Haystack's start (`haystack/server/README.md`, "The projection at a start"): of 3 000 sources of 7
+chunks each, a unit that projects 32 items again sends ten statements beside its 32 staged `INSERT`s, five of them
+the index's (two ranges for `outstanding`; a range of the sources, the owners' preferences and a range of the jobs
+for `putAll`).
+
 ## Search rules of this store
 
 The port leaves the lexical query language and ranking to the store (owner decision Q254); these are this store's.
@@ -146,7 +179,8 @@ JSON body.
   source's job.
 - **What travels as a parameter travels in the request line** (`http_max_uri_size`, 1 MiB by default): a source id (the
   engine's point reads have the same bound), the words of a query, its vector, the terms of its principals and
-  filters (44 characters each, whatever the labels' length).
+  filters (44 characters each, whatever the labels' length), the keys of the owners one statement of `putAll` or
+  `outstanding` asks the preferences of (1 000 at the most, 64 characters each with the account adapter's keys).
 - **One answer is bounded** by the engine's answer bound (64 MiB in production): a page of hits with its chunks, a page
   of 500 chunks of a claim.
 - **`accepted` of a claim of another profile's job** is `unavailable` ("no profile for the claim"), as `accept` is in
@@ -228,7 +262,7 @@ they fail without its environment.
 
 - **The contract suites on three stores.** The abstract suites of the index (`RetrievalContractTest`,
   `PublicationFenceTest`, `PurgeTest`, `IndexingPreferenceGateTest`, `IndexingWorkerTest`, `AuthorizedCandidateTest`,
-  `SemanticWindowTest`) and what they ask of a store (`Backend`, `IndexFixture`, `FailingStore`) are test sources of
+  `SemanticWindowTest`, `ProjectedAgainTest`) and what they ask of a store (`Backend`, `IndexFixture`, `FailingStore`) are test sources of
   `shared/model-http` (`ponygirls.retrieval.contract`). `shared/retrieval-postgres` runs them on the in-memory index
   and on PostgreSQL (`Memory…`, `Postgres…` classes, with the PostgreSQL-only cases), this module on ClickHouse
   (`ClickHouse…` classes): the same cases, none left out or changed. `ClickHouseBackend` gives each suite one engine
@@ -246,6 +280,13 @@ they fail without its environment.
   unread until its publication; a claim across a kill of the server; the worker's acceptance refused by a second
   engine's commit and made again; another adapter's row under the same key, and a namespace whose name begins with
   another's.
+- **Sources projected again** (`ClickHouseProjectedAgainSuite`, two cases, beside the contract's
+  `ProjectedAgainTest`): the statements of a unit, read on the engine's wire. `outstanding` of 120 held sources is
+  the unit's opening read, one range of the sources' rows and one of the publications'; sources at both ends of the
+  namespace cost one range more; no source costs a statement of its own. `putAll` of 40 new heads is one range of
+  the sources' rows, one statement over the owners' preferences and 40 staged `INSERT`s; of 40 heads that are kept,
+  the one range and no block; of 40 new versions, the jobs' range and for each head its staged `INSERT` and the
+  range of its earlier job's accepted rows.
 - **The search rules** (`ClickHouseSearchSuite`): `words-v1` and the ranking of a corpus held against the in-memory
   index query by query (hits, totals, `pending`, scores); texts of 63 to 409 words, by words and in a hybrid query,
   held against it the same way; account control over preference rows of both shapes. `RetrievalStatementsTest` reads
@@ -267,6 +308,7 @@ Wall time of the contract suites on ClickHouse (the forked test JVM's own figure
 | `PublicationFenceTest` | 16 | 6.7 s | |
 | `PurgeTest` | 3 | 6.0 s | |
 | `SemanticWindowTest` | 1 | 1.1 s | |
+| `ProjectedAgainTest` | 8 | | 7.1 s |
 
 The same suites take 0.1 to 9 s on the in-memory index and 1 to 14 s on PostgreSQL (the worker's cases wait for real
 leases on every store).
@@ -280,6 +322,12 @@ leases on every store).
   space, and an index reads only publications of its own profile.
 - One vector scan for a hybrid query (it reads the candidates' vectors a second time), and a claim that does not read
   every job of the namespace.
+- One staged `INSERT` for the new heads of a unit. The engine stages under a stage of one source, so each new head
+  of `putAll` costs a synced statement of its own, 16 to 18 ms here and four fifths of what a unit of 32 new heads takes.
+  It needs a stage that holds rows of several sources (the engine's `Staging`; the heads would name one stage, each
+  with its own source, and a collector would have to tell a stage's rows apart by source), or staging outside the
+  unit by several statements at once (the design's 5.7, which the engine offers, and a port call that stages before
+  the unit that records).
 - A service wired to it: Haystack's storage composes it with its items (`haystack/server/README.md`), but the
   configuration that selects the store and the native image are not built (slice S2-H2). No native image was built
   with this module; it uses no reflection.

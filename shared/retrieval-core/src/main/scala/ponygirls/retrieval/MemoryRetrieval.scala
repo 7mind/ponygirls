@@ -116,6 +116,18 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
         rows=rows.copy(sources=rows.sources.updated(source.id,head),jobs=profile.fold(superseded)(p => superseded.updated(newId(),Job.queued(source.id,head.epoch,p.id))))
       } else rows=rows.copy(sources=rows.sources.updated(source.id,if(projected.headParked && allowed(owners)) projected.materialized else projected))
     }
+    def putAll(sources: Seq[SourceProjection]): Unit = sources.foreach(put)
+    /** The port's sentence taken literally: each source is projected over rows of its own that are then dropped, and
+      * it is outstanding when that projection is refused or leaves other rows than it found. */
+    def outstanding(sources: Seq[SourceProjection]): Outstanding = {
+      RetrievalChecks(sources.map(_.id).distinct.size==sources.size,"invalid","a source is asked for once")
+      val projection=sources.filter { source =>
+        val alone=new View(rows)
+        try { alone.put(source); alone.rows!=rows } catch { case _: RetrievalError => true }
+      }
+      val attribution=if(!controlsIndexing) Nil else sources.filter(source => rows.sources.get(source.id).flatMap(_.published).flatMap(rows.generations.get).exists(_.owners.isEmpty))
+      Outstanding(projection.map(_.id).toSet,attribution.map(_.id).toSet)
+    }
     def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = if(controlsIndexing) {
       encodable(id)
       for {

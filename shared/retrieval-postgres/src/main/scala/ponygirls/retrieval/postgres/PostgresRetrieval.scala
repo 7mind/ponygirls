@@ -171,6 +171,39 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       profile.foreach(p => enqueue(c,id,epoch,p.id))
     } else if(old._7 && lockedPreferenceEpoch(c,id,owners).isDefined) materializeParked(c,id)
   }
+  def putAll(c: Connection,sources: Seq[SourceProjection]): Unit = sources.foreach(put(c,_))
+  /** Whether `put(source)` would leave the index as it is: the checks of `put` in its order, against the rows as this
+    * transaction reads them, without a lock and without a write. A refusal of `put` is "no". */
+  private def settled(c: Connection,source: SourceProjection): Boolean = try {
+    RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
+    RetrievalChecks(source.attributes.map(_.key).distinct.size==source.attributes.size,"invalid","duplicate projection attribute")
+    source.expiresAt.foreach(EpochSeconds.check)
+    val id=key(source.id); val version=key(source.version); val digest=inputDigest(source.chunks); val target=profile.fold("")(_.id)
+    val owners=if(controlsIndexing) encodedOwners(source.owners) else ""
+    val allowance=indexing.fold("true")(_ => if(owners.isEmpty) "false" else allowed("owner_keys"))
+    one(c,s"""SELECT version,input_digest,target_profile,epoch,head_generation,array_to_string(owner_keys,','),head_parked,eligible,archived,
+      expires_at IS NOT DISTINCT FROM NULLIF(?,'')::numeric,$allowance FROM pony_retrieval_sources WHERE namespace=? AND id=?""",source.expiresAt.fold("")(_.value.bigDecimal.toPlainString),ns,id) { r =>
+      (r.getString(1),r.getString(2),r.getString(3),r.getLong(4),r.getString(5),r.getString(6),r.getBoolean(7),r.getBoolean(8),r.getBoolean(9),r.getBoolean(10),r.getBoolean(11))
+    }.exists { (heldVersion,heldDigest,heldTarget,epoch,generation,heldOwners,parked,eligible,archived,sameExpiry,allows) =>
+      RetrievalChecks(heldVersion!=version || heldDigest==digest,"conflict","source version reused with different retrieval content")
+      RetrievalChecks(!controlsIndexing || heldVersion!=version || heldOwners.isEmpty || heldOwners==owners,"conflict","source version reused with different indexing owners")
+      val changed=heldVersion!=version || heldTarget!=target || epoch==0L || generation.isEmpty
+      val attributes=rows(c,"SELECT key,value FROM pony_retrieval_attributes WHERE namespace=? AND source_id=?",ns,id)(r => r.getString(1) -> r.getBytes(2).toVector).toSet
+      val audience=rows(c,"SELECT principal FROM pony_retrieval_audience WHERE namespace=? AND source_id=?",ns,id)(_.getString(1)).toSet
+      !changed && eligible==source.eligible && archived==source.archived && sameExpiry && heldOwners==owners &&
+        attributes==source.attributes.map(a => a.key.value -> bytes(a.value.value).toVector).toSet && audience==source.audience.map(key) && !(parked && allows)
+    }
+  } catch { case _: RetrievalError => false }
+  def outstanding(c: Connection,sources: Seq[SourceProjection]): Outstanding = {
+    transaction(c)
+    RetrievalChecks(sources.map(_.id).distinct.size==sources.size,"invalid","a source is asked for once")
+    val projection=sources.filterNot(settled(c,_))
+    val attribution=if(!controlsIndexing) Nil else sources.filter { source =>
+      UTF_8.newEncoder().canEncode(source.id) && one(c,"""SELECT 1 FROM pony_retrieval_sources s JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published
+        WHERE s.namespace=? AND s.id=? AND cardinality(g.owner_keys)=0""",ns,key(source.id))(_ => true).nonEmpty
+    }
+    Outstanding(projection.map(_.id).toSet,attribution.map(_.id).toSet)
+  }
   /** One-time reattribution of the current legacy publication from its exact indexed version.
     * Unknown attribution remains hidden; if there is no outstanding replacement, schedule one for the head. */
   def backfillPublishedOwners(c: Connection,id: String)(ownersForVersion: String => Set[String]): Unit = {
@@ -453,10 +486,12 @@ private class ReadView(index: PostgresRetrieval,c: Connection) extends Retrieval
   def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = index.search(c,query,vector)
   def visible(query: RetrievalQuery,id: String): Boolean = index.visible(c,query,id)
   def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = index.visible(c,query,hit)
+  def outstanding(sources: Seq[SourceProjection]): Outstanding = index.outstanding(c,sources)
 }
 /** The whole index on `c`: the reads and the calls that write. */
 private final class UnitView(index: PostgresRetrieval,c: Connection) extends ReadView(index,c) with RetrievalUnit {
   def put(source: SourceProjection): Unit = index.put(c,source)
+  def putAll(sources: Seq[SourceProjection]): Unit = index.putAll(c,sources)
   def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = index.backfillPublishedOwners(c,id)(ownersForVersion)
   def remove(id: String): Unit = index.remove(c,id)
   def purge(id: String): Unit = index.purge(c,id)
