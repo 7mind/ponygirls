@@ -150,6 +150,18 @@ class SemanticLegBudgetTest extends munit.FunSuite {
     }
   }
 
+  test("Effectual-GoodCommunication: a scope's exact ranking that the statement deadline ends is unavailable with its own words, never a partial window; one that ends in time is returned") {
+    val s=shared
+    val refused=intercept[DomainError](s.db.transaction { c =>
+      Sql.exec(c,"SET LOCAL statement_timeout = '100ms'")
+      SemanticLeg.scoped(Sql.one(c,"SELECT 1 FROM pg_sleep(1)")(_.getLong(1)).get)
+    })
+    assertEquals((refused.code,refused.detail),("unavailable",SemanticLeg.scopeDeadlineDetail))
+    assertEquals(s.db.transaction(c => SemanticLeg.scoped(Sql.one(c,"SELECT 7")(_.getLong(1)).get)),7L)
+    // Any other failure of the ranking stays what it is.
+    assertEquals(intercept[DomainError](SemanticLeg.scoped(throw DomainError("projection","other"))).code,"projection")
+  }
+
   test("Blackbox-GoodCommunication: every leg of the second execution is checked, also one that was full in the first") {
     // Two Archive operands: the second is short and run again; the rerun repeats every operand, and the first, full
     // before, comes back short (entries published between the executions): the request fails, never partial membership.
