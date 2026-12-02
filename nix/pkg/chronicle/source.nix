@@ -49,11 +49,12 @@ let
     # StagedGenerationTest the streamed publication's, WindowReuseTest the window reuse's, GenerationLineageTest the lineage's,
     # TransientPublicationTest the transient failures', AnnotationContinuationTest the continuations' and their counts,
     # ClaimOrderMigrationTest the claim order's, StartTimeDomainCheckTest the count of stored start times outside the
-    # domain of search's time rule.
+    # domain of search's time rule, SharedCredentialsCheckTest the count of what the credential store's move will find.
     "chronicle/scripts/check-legacy-free.sql" "chronicle/scripts/down-024-epoch-layout.sql" "chronicle/scripts/down-025-uploads.sql"
     "chronicle/scripts/down-026-staged-generations.sql" "chronicle/scripts/down-027-window-reuse.sql" "chronicle/scripts/down-028-generation-lineage.sql"
     "chronicle/scripts/down-029-transient-failures.sql" "chronicle/scripts/down-031-annotation-partials.sql" "chronicle/scripts/down-033-claim-order.sql"
-    "chronicle/scripts/annotation-counts.sql" "chronicle/scripts/check-start-time-domain.sql" ];
+    "chronicle/scripts/annotation-counts.sql" "chronicle/scripts/check-start-time-domain.sql"
+    "chronicle/scripts/check-shared-credentials.sql" ];
   sharedModuleTests = [ "shared/lossless-json/src/test"
     "shared/service-runtime/src/test" "shared/service-auth/src/test" "shared/model-http/src/test"
     "shared/retrieval-core/src/test" "shared/retrieval-postgres/src/test" ];
