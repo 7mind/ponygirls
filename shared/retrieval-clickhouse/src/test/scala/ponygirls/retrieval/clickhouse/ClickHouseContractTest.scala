@@ -5,7 +5,10 @@ import ponygirls.retrieval.contract.*
 // The contract suites of the retrieval index (`ponygirls.retrieval.contract`, the test sources of `shared/model-http`) on
 // ClickHouse: every case that runs on the in-memory index and on PostgreSQL (`shared/retrieval-postgres`) runs here.
 
-class ClickHouseRetrievalContractTest extends RetrievalContractTest with ManyUnits
+class ClickHouseRetrievalContractTest extends RetrievalContractTest with ManyUnits {
+  // The sources' rows are declared under the beginnings of keys of a query's id prefixes (`RetrievalStatements.beginnings`).
+  protected def readsUnderIdPrefixes: Boolean = true
+}
 class ClickHousePublicationFenceTest extends PublicationFenceTest with OnClickHouse
 class ClickHouseIndexingWorkerTest extends IndexingWorkerTest with OnClickHouse
 class ClickHousePurgeTest extends PurgeTest with OnClickHouse {
