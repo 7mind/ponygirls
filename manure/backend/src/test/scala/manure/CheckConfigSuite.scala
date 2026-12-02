@@ -5,6 +5,7 @@ import io.circe.Json
 import java.nio.file.{Files,Path}
 import java.util.concurrent.TimeUnit
 import ponygirls.auth.IndexingPolicy
+import scala.concurrent.duration.{Duration,DurationInt,FiniteDuration}
 import scala.util.Using
 import munit.FunSuite
 
@@ -17,23 +18,39 @@ object CheckConfigProbe:
   */
 final class CheckConfigSuite extends FunSuite:
   private val maximumChildOutputBytes = 16 * 1024
-  /** How long a case waits for one child to end, in seconds: 30, where it was 2 (decided by the owner, decision Q320).
-    * The subject of the wait is that the child ends at all. A child that opened one of the FIFOs would never end: they
-    * have no writer. Whatever else the suite's comment names fails at once and is caught by the exit code and the
-    * output, not by this wait: a file that does not exist, and the loopback port where nothing listens. So the wait
-    * need not be near a child's own time, which is 1 to 1.5 s in a run that passes and was 1.8 to 2.4 s at a 1-minute
-    * load of 120 to 130. At 2 s the first case, which starts 17 children, failed in three of five runs on one commit
-    * (loads up to 144).
+  /** How long the first case waits for one child to end, in seconds: 30, where it was 2 (decided by the owner, decision
+    * Q320). The subject of the wait is that the child ends at all. A child that opened one of the FIFOs would never
+    * end: they have no writer. Whatever else the suite's comment names fails at once and is caught by the exit code
+    * and the output, not by this wait: a file that does not exist, and the loopback port where nothing listens. So the
+    * wait need not be near a child's own time, which is 1 to 1.5 s in a run that passes and was 1.84 to 2.36 s at a
+    * 1-minute load of 120 to 130. At 2 s the case failed in three of five runs on one commit (loads up to 144).
     *
-    * While the suite keeps munit's default of 30 s for a case, it is munit that reports a hung child, not the assertion
-    * on this wait: the case's 30 s begin before any child's, so the case fails as "test timed out after 30 seconds".
-    * Measured with a `check-config` that opens the token's `hashFile`: the case fails that way after 30 s; under a
-    * longer bound of the case it fails at the assertion, with the assertion's message, after 30 s. The same default
-    * holds the 17 children together, 22 to 24 s at 1.3 to 1.4 s a child, so it also fails a case whose children take
-    * 1.8 s each. */
+    * The assertion on this wait reports a hung child, with its own message, 30 s after the child's start (measured
+    * with a `check-config` that opens the token's `hashFile`). [[childrenCaseBound]] is what lets it. */
   private val maximumChildSeconds = 30L
+  /** The bound of the first case, and of that case alone: 5 minutes, where munit's default is 30 s (decided by the
+    * owner, decision Q324). The case holds 17 children and must outlast a child's [[maximumChildSeconds]], so that the
+    * assertion with its message reports a hung child: under the default, whose 30 s begin before any child's, munit
+    * reported one instead, as "test timed out after 30 seconds". Children of 1.76 s each would also exceed the
+    * default, and at a load of 120 to 130 they are slower than that. This bound covers children of up to 17 s each;
+    * the slowest observed took 2.4 s, at a load of 130. Measured: the case takes 19.5 to 24.4 s (22.0 s at a load of
+    * 94 falling to 72). The suite's other cases load a configuration in process and keep munit's default. */
+  private val childrenCaseBound: FiniteDuration = 5.minutes
+  /** Marks the case whose bound is [[childrenCaseBound]]. An object, so that it is there when a case is registered,
+    * wherever the cases stand in this class. */
+  private object Children extends munit.Tag("Children")
+  /** The bound of the case whose body this thread is starting, where that is not munit's default. */
+  private val startingBound = new ThreadLocal[Duration]
+  /** munit (1.3.6) has a bound for a suite, not for a case, but asks for it each time a case starts:
+    * `BaseFunSuite.test` puts a call of `munitTimeout` before a case's body, on the thread that starts the body. The
+    * transform below sets [[startingBound]] around that start for the tagged case alone, so every other case is asked
+    * about with nothing set and keeps munit's default. Of these members only the tag is read while the class is
+    * constructed. */
+  override def munitTimeout: Duration = Option(startingBound.get).getOrElse(super.munitTimeout)
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+ new TestTransform("the bound of the case that starts children",test =>
+    if test.tags(Children) then test.withBody(() => { startingBound.set(childrenCaseBound); try test.body() finally startingBound.remove() }) else test)
 
-  test("check-config validates current config without referenced credential or external IO") {
+  test("check-config validates current config without referenced credential or external IO".tag(Children)) {
     val directory=Files.createTempDirectory("manure-check-config-")
     val fifo=directory.resolve("credential-fifo")
     val mkfifo=new ProcessBuilder("mkfifo",fifo.toString).start()
