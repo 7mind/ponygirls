@@ -225,10 +225,13 @@ abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
 
   check("expire, called until it answers that nothing more is left, deletes what it names and nothing else; its answers count what was deleted, and one that says more has deleted something")(expires)
 
-  check("a store that deletes one row a call keeps the same: it is asked once for each row, and each answer but the last says more") { plain =>
-    val store = new RowByRowExpiryStore(plain)
-    // Three messages and a participant, then the call that finds nothing.
-    expires(store).map(_ => assertEquals(store.calls.get, 5))
+  test(s"a store that deletes one row a call keeps the same: it is asked once for each row, and each answer but the last says more [${adapter.label}]") {
+    // The store that deletes in parts where the adapter puts it: under the adapter's own store where that is one
+    // around another, so that the units of the case reach the leg's store first.
+    run(adapter.around(new RowByRowExpiryStore(_)).use { (store, partial) =>
+      // Three messages and a participant, then the call that finds nothing.
+      expires(store).map(_ => assertEquals(partial.calls.get, 5))
+    })
   }
 
   check("a unit that the store refused for another writer, as too long or as too large leaves nothing: no room, participant, message, row of the index or acknowledgement") { plain =>
