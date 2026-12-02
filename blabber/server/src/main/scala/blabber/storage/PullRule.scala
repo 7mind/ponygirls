@@ -116,24 +116,78 @@ object PullRule {
   def asUnit(transaction: (ChatTransaction => Pending) => IO[Pending])(pull: SessionPull, judgement: CallerStanding => Unit): IO[Option[Pending]] =
     transaction(unit => PullRule.pull(within(unit, judgement), pull).getOrElse(throw new Empty)).map(Option(_)).recover { case _: Empty => None }
 
+  /** What a store that writes a pull's acknowledgement in a later state than the answer's knows, when it records the
+    * pull ([[Decided.written]]), of the pull's participant between the two states. */
+  enum Since {
+    /** Nothing: the rule compares what the unit that writes reads with what the answer's state had. The answer stands
+      * where the participant of the session is as that state had it in everything but what acknowledgements write
+      * ([[Acknowledgement.alone]]) and the head of its room is that state's; otherwise the pull is decided again. The
+      * head is asked because one write of a participant moves no value of it, a session that attaches again as it is
+      * at the instant of its last attach: where a message was stored before such an attach, the head tells it. Where
+      * none was, nothing does, and the pull then stands although its participant was written in between: what it read
+      * of its participant and of the room is what that attach left, but its caller was judged before the attach and
+      * is not judged again, which is less than [[ChatStore.pull]] asks ("One step"). And every message stored between
+      * the answer and the acknowledgement makes the pull be decided again, which is more than it asks. A store that
+      * can tell says what it knows. */
+    case Unknown
+    /** The store vouches that since the answer's state no unit of work has written the participant otherwise than by
+      * an acknowledgement: no attach of its session, also none that moved no value of it, no detach, no archive, no
+      * absence sweep, no deletion by retention. The answer stands whatever the head of the room has become. */
+    case OnlyAcknowledgements
+    /** A unit of work has written the participant otherwise than by an acknowledgement since the answer's state, or
+      * the store cannot say that none has (the participant is gone, or the session's participant is another one):
+      * the pull is decided again. */
+    case Written
+  }
+
   /** A pull decided in one state of the store, the answer's, and not yet recorded: what it read there (`found`, its
-    * participant as that state had it; `answer`, with that state's head) and the acknowledgement it decided. The
-    * store writes it later, in a unit of work of its own making and with whatever else that unit writes, by
-    * [[written]], and the pull has ended only when that unit has. */
+    * participant as that state had it; `answer`, with that state's head) and the acknowledgement it decided, with the
+    * cursor as the pull asked it. The store writes it later, in a unit of work of its own making and with whatever
+    * else that unit writes, by [[written]], and the pull has ended only when that unit has. */
   final case class Decided(pull: SessionPull, found: Participant, answer: Pending, acknowledgement: Acknowledgement) {
+    /** How far the acknowledgement reaches as the answer's state decided it: the smaller of the pull's cursor and that
+      * state's head ([[Acknowledgement.reach]]). This, and never the cursor, is what a later unit of work writes:
+      * [[ChatTransaction.seen]] bounds what it is given by the head of the unit that writes, and where a message was
+      * stored since the answer's state a cursor beyond the answer's head would be recorded up to that message, which
+      * the pull neither returned nor passed. A head only grows, so the reach is never beyond the head of the unit that
+      * writes, and `seen` records the larger of what the participant has there and the reach. */
+    def reach: Int = Acknowledgement.reach[Acknowledgement.Read](acknowledgement.after, answer.head)
+
     /** Records the pull in `unit`, the unit of work that writes its acknowledgement, so that the pull is one step for
-      * its participant ([[ChatStore.pull]]). Where the participant is as the answer's state had it in everything but
-      * what acknowledgements write, and the head of its room is that state's, the pull as it was decided is the pull
-      * this unit would decide: the acknowledgement is written and the answer stands. Otherwise a unit of work named
-      * the participant or stored a message since (a session that attaches again as it is changes nothing of its
-      * participant, so the head is asked too): the pull is decided again, here, as one unit of work decides it, with
-      * the judgement of its caller asked again. The outcome: the answer; nothing, when the participant is not active
-      * (any more), and then nothing was written; or what the judgement threw, and then nothing of this pull was
-      * written either and `unit` goes on with what else it writes. */
-    def written(unit: ChatTransaction, judgement: CallerStanding => Unit): Either[Throwable, Option[Pending]] = {
-      val now = unit.participantBySession(pull.room, pull.owner, pull.sessionKey)
-      if (now.exists(Acknowledgement.alone(found, _)) && unit.room(pull.room).exists(_.lastSeq == answer.head))
-        Right(unit.seen(acknowledgement.participant, acknowledgement.after, acknowledgement.at, acknowledgement.activity).map(_ => answer))
+      * its participant ([[ChatStore.pull]]). `since`: what the store knows of the participant between the answer's
+      * state and this unit ([[Since]]).
+      *
+      * '''Where the answer stands''' (the store vouches for the participant, or the rule's comparison finds it and
+      * the head as the answer's state had them), the acknowledgement is written as that state decided it:
+      * [[ChatTransaction.seen]] is given [[reach]], in every form, with the pull's sight and activity. Nothing later
+      * than the answer's state enters it: not the head of this unit, where a message was stored since.
+      *
+      * '''Otherwise the pull is decided again''', here, as one unit of work decides it ([[PullRule.pull]] over
+      * [[within]]): its participant, the head and the messages as this unit has them, and the judgement of its
+      * caller asked again.
+      *
+      * '''The outcome:''' the answer, the earlier one or the one decided here; nothing, when the participant is not
+      * active (any more), and then nothing was written; or what the judgement threw, and then nothing of this pull
+      * was written either and `unit` goes on with what else it writes.
+      *
+      * '''What `unit` must be:''' a unit of work whose reads of the participant and of the room and whose write of
+      * the acknowledgement take effect as of one state, or that fails `conflict-with-writer`: the unit of a store that
+      * orders its units where it writes (one writer at a time, or a unit that is refused when another wrote first).
+      * The unit of a store that excludes by a lock is that only once it has named the participant
+      * ([[ChatTransaction.lockParticipants]]), which this does not do before it reads: such a store runs a pull as one
+      * unit of work ([[asUnit]]).
+      *
+      * '''A unit made again.''' A store that makes the unit that writes again, after it was refused for another
+      * writer, calls this again for every pull in the new unit: what an earlier call returned is void with its unit,
+      * and the judgement may be asked once in each call. */
+    def written(unit: ChatTransaction, judgement: CallerStanding => Unit, since: Since): Either[Throwable, Option[Pending]] = {
+      val stands = since match {
+        case Since.OnlyAcknowledgements => true
+        case Since.Written => false
+        case Since.Unknown =>
+          unit.participantBySession(pull.room, pull.owner, pull.sessionKey).exists(Acknowledgement.alone(found, _)) && unit.room(pull.room).exists(_.lastSeq == answer.head)
+      }
+      if (stands) Right(unit.seen(acknowledgement.participant, reach, acknowledgement.at, acknowledgement.activity).map(_ => answer))
       else {
         var refused = Option.empty[Throwable]
         val asked: CallerStanding => Unit = standing => try judgement(standing) catch { case NonFatal(error) => refused = Some(error); throw error }
