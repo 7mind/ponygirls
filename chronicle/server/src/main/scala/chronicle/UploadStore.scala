@@ -23,9 +23,11 @@ import java.util.UUID
   *
   * '''Owners.''' Every operation is its owner's: one for an owner that is not enabled is refused `unauthorized`; an
   * attempt of another owner, one the store does not keep and one it has forgotten are the same answer, `not-found`.
-  * An `open` that starts an attempt, and a `commit`, are admitted as an `ingest` of their owner is
-  * ([[SessionArchive.ingest]]): refused `unavailable` while the owner's target profile is one that the store cannot
-  * queue a job for.
+  * An `open` that starts an attempt, and a `commit`, are admitted by their owner's target profile, as an `ingest` of
+  * the owner is ([[SessionArchive.ingest]]): the target must be a registered profile (`unavailable` otherwise), and,
+  * while the owner's indexing is on, one that this deployment executes (`unavailable` otherwise). An owner whose
+  * indexing is off is admitted under a registered target that the deployment does not execute: the revision is
+  * stored and its job queued under that retained target.
   *
   * '''One live attempt of a source, a bounded number of an owner.''' A source has at most one live attempt, and an
   * owner at most `UploadPolicy.liveAttemptsPerOwner` of them, at every moment: an `open` that would start a second
