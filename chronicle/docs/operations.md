@@ -438,11 +438,17 @@ and Blabber use (`ponygirls_account_users`, `ponygirls_account_sessions`, `ponyg
 - **Rollback.** The previous release starts on a database that has the tables and ignores them. Nothing is to be removed.
 - **What the moves will find.** `psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/check-shared-credentials.sql` counts
   the sessions and tokens that the moves carry and those they do not, and the users whose id or login the shared
-  library's rule refuses (read-only; counts only: no id, login, owner, name or hash; its header names every line). Run
-  it before the release that moves the sessions and again before the one that moves the tokens.
+  library's rule refuses (read-only; counts only: no id, login, owner, name or hash; its header names every line).
+  - Run it before the release that moves the sessions: every count, of which that release needs the users' and
+    `sessions.not_carried`.
+  - Run it again once that release has started and before the one that moves the tokens. `ch_sessions` is then the view
+    which the move left under the name, and the one line `sessions.moved|1` stands for the session counts (the sessions
+    are rows of the shared table by then, which `shared.sessions` counts). The tokens, receipts and users are counted
+    as before: that release needs `tokens.not_carriable`, and its refusal of a start names this run's `mode=list`.
+  - After both moves the run is refused (`refused-missing-objects`): nothing is left to count.
   - `tokens.not_carriable` is to be 0: the release that moves the tokens refuses its start while a token row cannot be
-    carried (a name, scopes, a creation time or a hash that the shared tables do not take; no row that the server wrote
-    is one). `-v mode=list` prints, beside the same counts, one line `CSC.list.token|<id>` for each such row, and
+    carried (a name, scopes, a creation time or a hash that the shared tables do not take, or the text `OperateJobs`
+    among its scopes, which only a hand-written row has; no row that the server wrote is one). `-v mode=list` prints, beside the same counts, one line `CSC.list.token|<id>` for each such row, and
     nothing else of it. The remedy is to remove the listed rows by id with the server stopped (`DELETE FROM ch_tokens
     WHERE id='<id>'`): those tokens stop working, and the receipts of job operations that name one keep its id.
   - `sessions.not_carried` counts the sessions that end with the move: those past their end and those of disabled
