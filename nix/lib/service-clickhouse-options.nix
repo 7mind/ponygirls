@@ -164,7 +164,8 @@ rec {
         option changes neither `storage` nor the store ${server} serves on. The two never run at once. A start of
         ${unit} is refused while ${server} runs or waits for an automatic restart, and ${server} is not started
         while ${unit} runs: a start by hand or by an activation is refused, an automatic restart is skipped. Of two
-        starts asked for together one is refused or skipped, whichever the service manager takes up second; a
+        starts asked for together one is refused or skipped (in the check's run the migration ran and the server
+        was skipped); a
         server whose start was skipped stays down until it is started. (Each unit has a runtime directory that the
         other tests, the server's kept over its restarts; ${unit} also asks the service manager for the server's
         state before its command.) The unit ends with the command's exit status and its lines are in the journal; started again after

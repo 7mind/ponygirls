@@ -1181,8 +1181,8 @@ nix build .#checks.x86_64-linux.hm-haystack-migrate-store-unit-graph-vm   # the 
   user, with a stand-in for the executable and for the stores' readiness units (its graph, no store): nothing starts
   it; the two refusals; the unit refused while the server waits for its automatic restart after a failed exit, and
   the server back alone; that restart skipped while the migration's directory is there; the unit refused by its
-  question to the manager for a server whose directory was taken away; both units started in one request, of which
-  one runs; the server's directory left behind by a restart whose start does not come, the refusal then, and the
+  question to the manager for a server whose directory was taken away; both units started in one request, never
+  both; the server's directory left behind by a restart whose start does not come, the refusal then, and the
   start and stop that take it away; a start brings up both readiness units first; the command's exit status; a
   start after a failure; a restart of a readiness unit and a switch that changes its file start nothing, and a
   switch leaves a running one as it is; the heap bound before the command. That a switch does not start a unit
