@@ -1,14 +1,12 @@
 package blabber.http
 
 import blabber.api
-import blabber.auth.{ChatIdentityHistory, DeclaredIds}
-import blabber.retrieval.SearchIndex
-import blabber.storage.PostgresChatStore
+import blabber.storage.PostgresBlabberStorage
 import blabber.domain.{Caller, Participant}
 import blabber.support.{ChatSuite, Fixtures, HeldLock, HookedStore, PostgresAdapter, ScriptedEmbedding, SearchSetup}
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
-import ponygirls.auth.{ConnectionTransactions, IndexingPolicy, SharedAccountStorage}
+import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.CandidatePolicy
 import ponygirls.runtime.JdbcDatabase
 
@@ -18,14 +16,12 @@ import ponygirls.runtime.JdbcDatabase
   * the transaction that reads the page, is refused, and nothing is archived or read. Barriers, never polling: the store
   * says when the archive reached the lock, the scripted endpoint runs a step during the embedding wait. */
 final class PostgresAccountRacesSuite extends ChatSuite {
-  private val index = SearchIndex.create(Fixtures.Projection, Some(ScriptedEmbedding.space), IndexingPolicy.defaults)
+  private val index = PostgresBlabberStorage.index(Fixtures.Projection, Some(ScriptedEmbedding.space), IndexingPolicy.defaults)
   private final class Raced(val routes: Routes, val hooks: HookedStore, val database: JdbcDatabase, val embedding: ScriptedEmbedding)
   private def check(name: String)(body: Raced => IO[Unit]): Unit = test(name)(run((for {
-    database <- PostgresAdapter.database(PostgresAdapter.config).evalTap(SearchIndex.initialize(_, index))
-    storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
+    database <- PostgresAdapter.database(PostgresAdapter.config).evalTap(PostgresAdapter.registered(index))
     embedding = new ScriptedEmbedding
-    (routes, hooks) <- Routes.over(Fixtures.limits, accounts => new HookedStore(new PostgresChatStore(database, index, accounts.sqlStanding)), Fixtures.live,
-      _ => AccountBackend(storage, new DeclaredIds(_ => IO.unit).installation(storage)), told = true,
+    (routes, hooks) <- Routes.over(Fixtures.limits, chat => new HookedStore(chat), Fixtures.live, Backend.postgres(database, index), told = true,
       SearchSetup(Some(embedding.client), CandidatePolicy.candidatesPerLeg, Fixtures.Projection), None)
   } yield new Raced(routes, hooks, database, embedding)).use(body)))
 

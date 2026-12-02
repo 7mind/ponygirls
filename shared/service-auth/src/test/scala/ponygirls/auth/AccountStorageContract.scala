@@ -14,11 +14,11 @@ abstract class AccountStorageContract extends munit.FunSuite {
   /** A storage over empty stores, whose units of work run side by side where the store lets them. */
   protected def withStorage(body: AccountStorage => Unit): Unit
 
-  private val SyntheticPassword = "synthetic-storage-password-not-a-secret"
-  private lazy val users = Vector(AccountUser("alice", "human", "Alice", Some("alice"), Some(Password.hash(SyntheticPassword.toCharArray)), true, AccountOrigin.Declarative))
-  private lazy val declared = DeclaredDirectory(users, Set.empty)
+  protected val SyntheticPassword = "synthetic-storage-password-not-a-secret"
+  protected lazy val users = Vector(AccountUser("alice", "human", "Alice", Some("alice"), Some(Password.hash(SyntheticPassword.toCharArray)), true, AccountOrigin.Declarative))
+  protected lazy val declared = DeclaredDirectory(users, Set.empty)
   /** The check of the password, made before the unit of work that signs in. */
-  private lazy val verified: Derived = DerivedBefore.signIn(SyntheticPassword, users.flatMap(_.passwordHash)*)
+  protected lazy val verified: Derived = DerivedBefore.signIn(SyntheticPassword, users.flatMap(_.passwordHash)*)
   override def beforeAll(): Unit = {
     super.beforeAll()
     verified
@@ -86,6 +86,95 @@ abstract class AccountStorageContract extends munit.FunSuite {
 
 final class MemoryAccountStorageSuite extends AccountStorageContract {
   protected def withStorage(body: AccountStorage => Unit): Unit = body(new MemoryAccountStorage(Clock.systemUTC()))
+
+  /** A composition's lock that counts the units it ran and those whose work threw. */
+  private final class Counting extends MemoryMonitor {
+    val entered = new java.util.concurrent.atomic.AtomicInteger(0)
+    val thrown = new java.util.concurrent.atomic.AtomicInteger(0)
+    def unit[A](work: => A): A = synchronized {
+      entered.incrementAndGet()
+      try work catch { case failure: Throwable => thrown.incrementAndGet(); throw failure }
+    }
+    def held: Boolean = Thread.holdsLock(this)
+  }
+
+  test("a storage that a composition gives its lock runs each unit of work, and each read of a preference, as one unit of that lock; what the work throws passes through it") {
+    val monitor = new Counting
+    val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, monitor)
+    storage.transaction(_.installDeclared(declared, users)).unsafeRunSync()
+    assertEquals((monitor.entered.get, monitor.thrown.get), (1, 0))
+    assertEquals(storage.read(_.directory(None, declared).map(_.id)).unsafeRunSync(), Vector("alice"))
+    assertEquals((monitor.entered.get, monitor.thrown.get), (2, 0))
+    storage.preference(IndexingService.Blabber, "alice")
+    assertEquals((monitor.entered.get, monitor.thrown.get), (3, 0))
+    val refused = new IllegalStateException("refused by the work")
+    assertEquals(storage.transaction[Unit](_ => throw refused).attempt.unsafeRunSync(), Left(refused))
+    assertEquals(storage.read[Unit](_ => throw refused).attempt.unsafeRunSync(), Left(refused))
+    assertEquals((monitor.entered.get, monitor.thrown.get), (5, 2))
+  }
+
+  /** The configuration of an installation, as a service's own snapshot gives it. */
+  private final case class Installing(users: Vector[AccountUser], declared: DeclaredDirectory) extends AccountSnapshot[Installing] {
+    def imperative: Option[ImperativeSettings] = None
+    def configured: boundary.ConfiguredTokens = fail("an installation reads no configured token")
+    def unchangedIn(current: Installing): Boolean = current eq this
+  }
+  test("checked installs with the service's rule in one unit of the composition's lock: the rule runs once, with what is being installed, before the reconciliation; a rule that refuses leaves the directory as it was, and its failure passes through the lock") {
+    val monitor = new Counting
+    val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, monitor)
+    val bob = AccountUser("bob", "human", "Bob", Some("bob"), users.head.passwordHash, true, AccountOrigin.Declarative)
+    val refused = new IllegalStateException("refused by the service's rule")
+    /** Alice's session, once she has one. */
+    val signedIn = new java.util.concurrent.atomic.AtomicReference(Option.empty[AccountSession])
+    /** What the rule saw: the configuration, whether it ran inside the lock, and whether Alice's session was live in the
+      * rows as they were then, which the reconciliation of an installation without her ends. */
+    val seen = new java.util.concurrent.atomic.AtomicReference(Vector.empty[(Vector[String], Boolean, Option[Boolean])])
+    def install(installing: Installing, refuse: Boolean): Either[Throwable, Unit] = (storage.checked[Installing] { s =>
+      seen.updateAndGet(_ :+ ((s.users.map(_.id), monitor.held, signedIn.get.map(session => storage.held.browser(users, session.secret).nonEmpty))))
+      if (refuse) throw refused
+    } match {
+      case DeclaredInstallation.Own(install) => install(installing)
+      case DeclaredInstallation.Reconciled => fail("the in-memory storage's checked installation is its own")
+    }).attempt.unsafeRunSync()
+    assertEquals(install(Installing(users, declared), refuse = false), Right(()))
+    assertEquals((monitor.entered.get, monitor.thrown.get), (1, 0))
+    val session = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None).session).unsafeRunSync()
+    signedIn.set(Some(session))
+    val units = monitor.entered.get
+    // An installation that would end Alice's session (she is no longer declared), refused by the rule.
+    assertEquals(install(Installing(Vector(bob), DeclaredDirectory(Vector(bob), Set.empty)), refuse = true), Left(refused))
+    assertEquals((monitor.entered.get, monitor.thrown.get), (units + 1, 1))
+    assertEquals(storage.read(_.browser(users, session.secret)).unsafeRunSync(), Some(session.credential), "a refused installation ended a session")
+    // The same installation with a rule that passes takes effect: the rule ran before the reconciliation ended the session.
+    assertEquals(install(Installing(Vector(bob), DeclaredDirectory(Vector(bob), Set.empty)), refuse = false), Right(()))
+    assertEquals(storage.read(_.browser(users, session.secret)).unsafeRunSync(), None)
+    assertEquals(seen.get, Vector((Vector("alice"), true, None), (Vector("bob"), true, Some(true)), (Vector("bob"), true, Some(true))))
+  }
+
+  test("the account rows for a caller that holds the lock: what a unit of work that only reads answers, without a unit of the storage; a caller that does not hold it is refused") {
+    val monitor = new Counting
+    val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, monitor)
+    val session = storage.transaction { store =>
+      store.installDeclared(declared, users)
+      store.loginReplacing(users, "alice", SyntheticPassword, verified, None).session
+    }.unsafeRunSync()
+    def all(view: AccountReads) = (view.browser(users, session.secret), view.bearer(users, session.secret), view.tokens("alice"),
+      view.directory(None, declared).map(_.id), view.administrator(None, declared, "alice"), view.activeImperativeUsers())
+    val expected = storage.read(all).unsafeRunSync()
+    assertEquals(expected._1, Some(session.credential))
+    val units = monitor.entered.get
+    // Inside a unit of the composition that is none of the storage's: the rows as the units that ended left them.
+    assertEquals(monitor.unit(all(storage.held)), expected)
+    assertEquals(monitor.entered.get, units + 1, "the reads opened no unit of their own")
+    val calls = List[(String, AccountReads => Any)]("browser" -> (_.browser(users, session.secret)), "bearer" -> (_.bearer(users, session.secret)),
+      "tokens" -> (_.tokens("alice")), "directory" -> (_.directory(None, declared)), "administrator" -> (_.administrator(None, declared, "alice")),
+      "activeImperativeUsers" -> (_.activeImperativeUsers()))
+    calls.foreach { (name, call) =>
+      val failure = intercept[IllegalStateException](call(storage.held))
+      assert(failure.getMessage.contains("does not hold the storage's monitor"), name)
+    }
+    assertEquals(monitor.entered.get, units + 1)
+  }
 }
 
 /** The shared PostgreSQL tables through `SharedAccountStorage`, a connection of its own for each unit of work, so that
@@ -118,5 +207,28 @@ final class PostgresAccountStorageSuite extends AccountStorageContract {
       def transaction[A](work: Connection => A): IO[A] = IO.blocking(committed(work))
     }
     try body(new SharedAccountStorage(transactions, (_, fingerprints) => fingerprints)) finally empty()
+  }
+
+  test("the reads on a connection are those of a unit of work that only reads, in the transaction of the connection's owner: they read what it wrote before it commits, and another connection reads none of it") {
+    withStorage {
+      case shared: SharedAccountStorage =>
+        def all(view: AccountReads, secret: String) = (view.browser(users, secret), view.bearer(users, secret), view.tokens("alice"),
+          view.directory(None, declared).map(_.id), view.administrator(None, declared, "alice"), view.activeImperativeUsers())
+        Using.resource(connect()) { owner =>
+          // The owner's transaction installs and signs in, and does not commit.
+          ImperativeAccountSql.installDeclared(owner, declared)(AccountSql.reconcile(owner, users))
+          val session = AccountSql.loginReplacing(owner, users, "alice", SyntheticPassword, verified, None).session
+          assertEquals(all(shared.reads(owner), session.secret), (Some(session.credential), None, Vector.empty, Vector("alice"), false, 0))
+          assertEquals(committed(other => shared.reads(other).browser(users, session.secret)), None)
+          assertEquals(shared.read(_.browser(users, session.secret)).unsafeRunSync(), None)
+          // Nothing was committed, rolled back or closed by the reads: the owner still decides.
+          assert(!owner.isClosed && !owner.getAutoCommit)
+          owner.commit()
+          // Committed, it is what a unit of work that only reads answers, call by call.
+          assertEquals(committed(other => all(shared.reads(other), session.secret)), shared.read(all(_, session.secret)).unsafeRunSync())
+          assertEquals(shared.read(_.browser(users, session.secret)).unsafeRunSync(), Some(session.credential))
+        }
+      case other => fail(s"the PostgreSQL suite's storage is SharedAccountStorage, not ${other.getClass.getName}")
+    }
   }
 }

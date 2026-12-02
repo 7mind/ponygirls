@@ -4,8 +4,13 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.*
 import java.time.Instant
 
-class MemoryRetrievalContractTest extends RetrievalContractTest with OnMemory
+class MemoryRetrievalContractTest extends RetrievalContractTest with OnMemory {
+  // The in-memory index ignores a query's id prefixes.
+  protected def readsUnderIdPrefixes: Boolean = false
+}
 class PostgresRetrievalContractTest extends RetrievalContractTest with OnPostgres {
+  // PostgreSQL ignores a query's id prefixes: the statement of a query is the same with them.
+  protected def readsUnderIdPrefixes: Boolean = false
   // PostgreSQL only: rewrites the rows of the profile registry to the retired v1 form.
   test("BG: a publication under a retired v1 registry row is never served and is declared pending until the source is projected again and re-embedded") {
     import ControlledFixtures.*
