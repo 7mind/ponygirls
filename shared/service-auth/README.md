@@ -111,9 +111,11 @@ writing units run one at a time, every other write of the service, for every att
   one for every other operation, and one more each time the material changed under it (for a sign-in: its hash was
   replaced; no lock that starts or ends, and no change of whether its password is a refused bearer secret). An operation
   that would need a fifth fails `AccountFailure("unavailable")`: `503` with `Retry-After`, nothing written.
-- **Gate and windows.** Where the credential gate brackets an operation it brackets all of it, its units and the
-  derivations between them, so it still bounds the derivations that run at once. The per-client sign-in window is
-  taken before the first unit and settled by the reply, as before.
+- **Gate and windows.** Where the credential gate brackets an operation (a caller without a session: sign-in,
+  sign-up, redemption, recovery) it brackets all of it, its units and the derivations between them, so it still bounds
+  the derivations that run at once. The derivations of a caller with a session are made in the gate's second bound,
+  one at a time for the derivation alone ("The gate of signed-in callers"). The per-client sign-in window is taken
+  before the first unit and settled by the reply, as before.
 
 What an operation costs now. A unit that ends for want of a derivation has made the reads of its operation up to that
 point and taken the locks they take on PostgreSQL, and nothing of it is kept: it is rolled back. With the two
@@ -336,6 +338,29 @@ reload succeeds. An observed lifecycle is told of what a unit ended only when th
 known to have committed (its effect succeeded, or `afterCommit` says so): after an unknown
 outcome nothing is told.
 
+The master switch in the unit that writes (owner decision Q280). A request is routed under the
+configuration current when the route read it, and decided under the one its unit of work reads.
+A session whose imperative account the master switch (`accounts.enable`) suspended between the
+route's check and that unit is refused there, and a refused request has written nothing:
+
+| Operation, the switch published off when its deciding unit begins | Answer | Written |
+|---|---|---|
+| token issue (`issue`), token revocation (`revoke`) | `401 unauthorized`, no secret | nothing: the configuration is read in the transaction. Before Q280 it was read before it, the row (or the revocation) was committed under the earlier configuration, and the route, which renews the session under the current one, answered `401`: a token nobody was sent, listed and counted against the limit once the switch was on again |
+| sign-in of an imperative account | `401 unauthorized`, no cookie | nothing: the core's unit declines, and the declared sign-in it hands the attempt to selects nobody |
+| sign-up, recovery, redemption, every authenticated imperative operation | `404 not-found` | nothing (the core's `whenOn`; the contract holds a sign-up, a recovery and a change of e-mail) |
+| an indexing request | `409 conflict` | nothing: the unit finds that the configuration is not the one the request was admitted under |
+| sign-out (`logout`) | `200` and the cleared cookie | the session is deleted: the configuration is the one read before the unit, and the route does not renew a session it ended, so reply and rows agree. A sign-out sent after the switch went off is `401` and keeps the session |
+
+The account read (`account`) reads the configuration before its unit too, and writes nothing.
+
+What stays, found by the review of this correction and with the owner as Q299: `issue` and `revoke` read the
+configuration once, as the first statement of their unit. A switch published off after that read is not seen by
+the unit: while it waits for the owner's lock, during its remaining statements, or between its commit and the
+route's renewal of the session (`AccountPlane.authed(renew = true)`), which reads the configuration again and
+answers `401`. The row is then committed (or the revocation applied) and the reply is the refusal without the
+secret, as before the correction, in a narrower window. The contract's cases publish the switch as the unit
+begins and do not reach it.
+
 `AccountReplies.write` (package `ponygirls.auth.http4s`) writes a dispatcher reply after its transaction committed, for a
 service that keeps its own account boundary: status and body through the service's responder, `Retry-After`, the
 security events, then the cookie effect; what ends with a replaced session is built only for a new session. Users today:
@@ -512,6 +537,54 @@ imperative accounts off, the declared login runs in the same `CredentialGate` as
 dispatcher's password work (a full gate is `503` with `Retry-After`
 `ImperativeAccountApi.UnavailableRetryAfterSeconds`).
 
+**The gate of signed-in callers** (owner decision Q280). A caller with a session causes password derivations too:
+
+| Operation | Derivations |
+|---|---|
+| password change (`POST /profile/password`) | the proof of the current password, then the hash of the new one |
+| replacement of the second factor's secret (`POST /profile/totp`) | the proof of the current password |
+| administrator flag (`POST /admin/users/{username}/admin`), reset (`POST /admin/users/{username}/reset`), indexing override (`POST /admin/indexing`) | a fresh proof of the acting administrator's password |
+
+No other authenticated endpoint derives. Until Q266 such a derivation was made inside the caller's unit of work, so one
+account's requests derived one after another under its owner's lock; since Q266 it is made between two units, where no
+lock orders it, and N requests of one session derived at once, about 140 ms of a core each, bounded by nothing but the
+service's general request limit (the row's failure counter stops none of them: it is counted in the deciding units,
+after the derivations). `CredentialGate` therefore has a second bound, `signedIn`, and the dispatcher makes every
+derivation of an authenticated endpoint inside it (`ImperativeAccountApi.signedInUnit`,
+`PasswordDerivations.derivingWithin`):
+
+- **Its own places.** 2 derivations at once and 16 waiting (`SignedInConcurrency`, `SignedInQueueLength`), the numbers
+  of the gate of callers without a session, for a unit that is the same, one derivation. The two bounds share nothing:
+  with the sign-in gate full, a signed-in caller's proof is derived and answered at once, and with this gate full a
+  sign-in is. Together they let the account requests of a process make four derivations at once. The indexing
+  override, which before ran in the sign-in gate as a whole, is a signed-in caller's operation and derives here.
+- **What is inside.** One derivation, nothing else. The unit that asked for it has ended (`DerivationRequired` rolled
+  it back) and the next begins after the place was given back. So while a request holds a place, or waits for one, it
+  has no unit of work open, no connection and no lock of the store; and while a unit waits for the store (a
+  connection, a lock) its request holds no place: a slow store cannot keep the derivations of other callers out. The
+  sign-in gate differs (the first item under "Recorded, not built"). A password change takes a place twice, once for
+  each derivation, with a unit of work between them.
+- **A full gate.** A derivation waits its turn, in the order it came, while the queue has room; with nothing but
+  derivations inside, the last of a full queue waits for eight derivations before its own. One beyond the queue is not
+  made: the operation fails `unavailable`, the plane answers `503` with `Retry-After`
+  (`ImperativeAccountApi.UnavailableRetryAfterSeconds`), the reply these endpoints already give when an operation used
+  up its derivations or the store failed, and nothing of it is written: every unit so far ended for want of a
+  derivation and was rolled back, and a declared administrator's slot of the proof window is given back. A waiting
+  request has no deadline of its own and leaves the queue when it is cancelled.
+- **Given back on every path.** When the derivation returned, when it threw, and when its request was cancelled: at
+  once if it waited, and when the derivation that was being made ended if it derived (a derivation is not
+  interrupted, so the place is taken exactly as long as the core is).
+- **One gate object.** A service constructs `CredentialGate.resource` once and passes it to `ImperativeAccountApi`
+  (`ImperativeRuntime.resource` does both for Haystack and Blabber; Manure's and Chronicle's wiring construct it where
+  they did): the second bound comes with it, on the path the first one took, and no service wires it.
+
+Recorded: the bound is of the process, not of an account, so one session that floods these endpoints can fill the
+queue and have other callers' proofs answered `503` for as long as it keeps it full (a request that succeeds, such
+as a second factor replaced with the right password, counts nothing). Nothing per caller bounds that session on
+these routes: the dispatcher's paths (`AccountPlane.imperative`, `indexing`) do not pass the service's admission of
+authenticated requests (`settings.admitted`, which only the five endpoints behind `authed` call). A share for each
+account is with the owner as Q299.
+
 Recorded, not built (fix 1):
 
 - The credential gate is held across the whole sign-in: its two transactions, their
@@ -526,18 +599,6 @@ Recorded, not built (fix 1):
   40000 ms. So with a slow database or an exhausted pool, sign-ins hold the gate's two
   places for up to about ten seconds before their transaction starts, the next sixteen
   wait, and the rest answer `503`.
-- Password derivations caused by a caller with a session run outside the gate (and,
-  as every derivation, outside the units of work): a
-  password change (`POST /profile/password`: the current password's check and the new
-  hash), replacing the second factor's secret (`POST /profile/totp`: the current
-  password's check), setting the administrator flag (`POST /admin/users/{username}/admin`)
-  and issuing a reset (`POST /admin/users/{username}/reset`), both a fresh proof of the
-  actor's password. Since Q266 they are made between units of work, so N concurrent
-  `POST /profile/password` of one session all pass their first unit and derive at once;
-  before, the owner's lock ran them one at a time. The row's failure counter stops none
-  of them: it is counted in the deciding units, after the derivations. A declared
-  administrator's proofs stay bounded by the proof window, whose slot is taken before
-  the first unit. Not decided, not built.
 - A window is identified by its start instant, so a slot is given back to another window
   of the same client if, and only if, the clock returns to exactly that instant after
   the first window was purged; the effect is one more attempt for that client.
@@ -772,7 +833,10 @@ when it established a session; a signup returns it unless it succeeded and a pro
 unless it failed, also when the request is cancelled. PBKDF2 work of
 login (in both modes), signup, redemption and recovery runs through 2 slots with a
 queue of 16, beyond which the answer is `503`; a waiting request leaves the queue when it is
-cancelled (for example by the server's request timeout). Every map is
+cancelled (for example by the server's request timeout). The derivations of callers with a
+session (password change, replacement of the second factor's secret, administrator flag,
+reset, indexing override) run through 2 slots and a queue of 16 of their own, one
+derivation at a time, with the same `503` beyond ("The gate of signed-in callers"). Every map is
 bounded; a new key that does not fit is refused. `ClientAddress.resolve` takes
 the right-most `X-Forwarded-For` element only from a trusted peer, otherwise the
 socket peer.
@@ -803,6 +867,29 @@ The same contracts run a third time on an owned ClickHouse server, in the suites
 | `IndexingPreferencesContract` | `IndexingPreferences` | `MemoryIndexingPreferences` | `IndexingPreferenceSql.store` | `PreferenceRows` |
 | `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` | `ClickHouseAccountStorage` |
 | `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes, and no call of a unit takes a password hasher (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage` | `SharedAccountStorage`, a connection for each unit of work | `ClickHouseAccountStorage`, units side by side |
+
+The master switch published off when a unit begins (Q280, A) is held by `AccountPlaneContract` on the three stores, by
+a step of the observed store that publishes the configuration when the unit of the given number begins: a token issue
+and a revocation whose transaction begins so are `401`, and once the switch is on again the store has no row of the
+issue (the account read lists none, none counts against the limit) and the token of the revocation is listed as it was
+and authenticates; a third case holds the table's other rows, each at the unit that decides (for a sign-in, a sign-up
+and a recovery the one after the derivation) with the writes of imperative user rows counted, and of the sign-out only
+that its reply and the session agree.
+
+The gate of signed-in callers (Q280, B) is held by four cases of `AccountPlaneContract` on the three stores, with
+derivations held back inside the hasher (`Paced`, which also counts the derivations being made at once) and the gate's
+own counts read where a case has to know that a request waits (a state, not a time). While the proofs of two password
+changes of one session are held, a third is `503` with `Retry-After` at no derivation, two units of work (the read of
+its session, the unit that asked) and no write, and so are the four other operations that derive; before the gate the
+case failed on the three stores, a third proof having been derived beside the two (four at once). With one place and a
+queue of two, two changes wait while no unit of work is open, a fourth is `503`, and the freed place goes to the one
+that waited longest. With one place in each bound, a held sign-in turns a second sign-in away while a change is
+derived and answered, and a held change turns a second change away while a sign-in is served. The place is free after
+a derivation that throws, after a waiting request was cancelled, once a cancelled derivation ended, and while the
+store holds back the unit that decides, during which another change is derived and decided. `AttemptLimiterSuite`
+holds the gate by itself: two bounds without a shared place, each one's queue and refusal, a failed and a cancelled
+work, production's numbers. The cases of "derive … with no unit of work open" below hold, through the gate, that each
+of these operations still derives as often as its row says and never inside a unit.
 
 The derivations (Q266) are held by `AccountPlaneContract`, on the three stores. PBKDF2 itself is observed
 (`Pbkdf2Probe`: a security provider registered in front of the JDK's reports each computation) against a count of the
@@ -873,6 +960,13 @@ unit of work, or the statements of the unit, that ends for want of a derivation.
 | Chronicle `AccountHttpCharacterisationTest`, transactions and statements of each operation | sign-up `(1, 11)`, in-service sign-in `(1, 3)`, wrong password `(1, 3)` | `(2, 11)`, `(2, 5)`, `(2, 5)` | the sign-up's first transaction sends no statement (it asks for the hash first), the sign-in's sends two (the owner's lock, the row); the configured sign-in stays `(1, 3)` |
 | Manure `AccountHttpContract`, transactions of each request (both stores) | declared sign-in `(200, 1)`, with imperative accounts on `(200, 1)` | `(200, 2)`, `(200, 2)` | the transaction that ends for want of the verification |
 | Manure `AccountHttpContract`, statements of each request (PostgreSQL) | declared sign-in `(200, 7)`, with imperative accounts on `(200, 7)` | `(200, 11)`, `(200, 11)` | the four statements of the transaction that is rolled back (the reset of its connection, the metadata lock, the reads of the fingerprints and of the imperative users) |
+
+Changed with Q280, one existing case, by the decision's second part: the indexing override is a signed-in caller's
+operation and no longer runs in the gate of callers without a session.
+
+| Suite and case | Before | Now |
+|---|---|---|
+| `ImperativeAccountApiSuite`, "a saturated credential gate answers 503 with Retry-After; a signup cancelled while queued returns both signup slots", whose name now adds "the indexing override of a signed-in administrator, whose proof passes the gate of signed-in callers, is served meanwhile" | with the gate saturated (a sign-in held, a sign-up waiting) the request beyond its queue was the indexing override: `503 unavailable`, `Retry-After` 5; units of work entered in the case: 2 | the request beyond the queue is a second sign-in, asserted as the override was (`503 unavailable`, `Retry-After` 5); the override is `200` at two units of work; units of work entered in the case: 4 (the override's two and the admitted sign-in's two). The sign-up's two slots given back and the admitted sign-in's `401` are asserted as before |
 
 PostgreSQL only, each for the reason its source states: `AccountRaceSuite` (one connection waits for a lock another
 holds; what the waiter then decides; no deadlock), `PostgresSignInExclusionSuite` (what the owner's lock gives a

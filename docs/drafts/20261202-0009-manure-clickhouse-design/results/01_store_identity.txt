@@ -1,0 +1,39 @@
+server 26.10.4.207 load ['65.92', '36.14', '36.18']
+
+A. the name and number of a database, as the restricted user reads them
+  as the administrator: passes: {"name":"ponygirls_md_a_4b61093bcd694921","engine":"Atomic","uuid":"e4ece06b-614b-438b-88d6-0be7077f70e3"}
+{"name":"ponygirls_md_o_eef901783e5b4d80","engine":"Atomic","uuid":"678575f1-6e8f-440a-8fed-10964f67b776"}
+  as the restricted user, system.databases, its own row: passes: {"name":"ponygirls_md_a_4b61093bcd694921","engine":"Atomic","uuid":"e4ece06b-614b-438b-88d6-0be7077f70e3"}
+  as the restricted user, system.databases, every row it is shown: passes: {"names":["ponygirls_md_a_4b61093bcd694921"]}
+  as the restricted user, the uuid of control in system.tables: passes: {"name":"control","uuid":"f86d6cbe-b797-4243-87eb-98fabe242e48"}
+  as the restricted user, serverUUID(): passes: {"server":"db9e30f2-21f6-4570-a06b-3451633a01f0"}
+
+B. the number through a restart, and of a database created apart under the same name
+  before the kill e4ece06b-614b-438b-88d6-0be7077f70e3, after the start e4ece06b-614b-438b-88d6-0be7077f70e3: the same
+  dropped and created under the same name: 1e8e78d4-c90f-4507-b966-d9a6adaba8b4: another
+
+C. what the restricted user sees of other clients
+  system.processes: refused 403/497 Code: 497. DB::Exception: md_a15fd9f42c: Not enough privileges. To execute this query, it's necessary to have the grant 
+  system.query_log: refused 404/60 Code: 60. DB::Exception: Unknown table expression identifier 'system.query_log'. In scope SELECT count() AS statements F
+  system.session_log: refused 404/60 Code: 60. DB::Exception: Unknown table expression identifier 'system.session_log'. In scope SELECT count() AS sessions F
+  the registrations of writers (incarnation), which are those since the server started: passes: {"registered":1}
+  whether one writer is registered (joinGet): passes: {"ok":1}
+
+D. a store epoch as a fourth CHECK (a persistent Join table that a later row replaces)
+  before any epoch row, a block that names epoch 0: passes: 
+  epoch 1 stored; a block that names 1: passes: 
+  epoch raised to 2; a block that names 1: refused 500/469 Code: 469. DB::Exception: Constraint `current` for table ponygirls_md_a_4b61093bcd694921.fenced (a12aeea6-902e-43fc-b38a
+  a block that names 2: passes: 
+  the same as the restricted user, a block that names 1: refused 500/469 Code: 469. DB::Exception: Constraint `current` for table ponygirls_md_a_4b61093bcd694921.fenced (a12aeea6-902e-43fc-b38a
+  the same as the restricted user, a block that names 2: passes: 
+  the restricted user raises the epoch itself (it holds INSERT): passes: 
+  after a kill and a start, the epoch read by joinGet: passes: {"value":3}
+  rows that landed: passes: {"seqs":[1,2,4,6]}
+
+E. the binding as a row: a writer that read it before its change, and one that opens after it
+  writer B read the binding "legacy" at head 1; its block for slot 2 was answered 200; the slot holds 1 commit, B's: False
+  rows of B that exist: passes: {"n":0}
+  a unit that opens now reads the binding "portable" at head 2
+
+load at the end ['65.92', '36.14', '36.18']
+exit 0

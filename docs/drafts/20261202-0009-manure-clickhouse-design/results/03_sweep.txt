@@ -1,0 +1,19 @@
+server 26.10.4.207 load ['34.12', '39.75', '43.06']
+
+A. the ids that may be due, against a model
+  now=1764633600.0: expired 173, uploading 125, answered 259 of 600
+  now=1764633600.0000002: expired 259, uploading 125, answered 332 of 600
+  now=1764633599.9999998: expired 94, uploading 125, answered 202 of 600
+  now=1764633900.0: expired 330, uploading 125, answered 391 of 600
+  now=1764720000.0: expired 420, uploading 125, answered 461 of 600
+  now=1764633599.0: expired 0, uploading 125, answered 125 of 600
+  now=2764633600.0: expired 420, uploading 125, answered 461 of 600
+  14 walks (7 instants, pages of 7 and of 1 000) at head 2: 0 differ from the model
+
+B. cost; load ['33.63', '39.55', '42.97']
+  1000 artifacts: the statement of the ids that may be due 11 ms (90th 14), 10 answered in its first page; a unit for one stored artifact (opening read, the binding, the head; no block) 17.5 ms (90th 21.5), so a pass of one such unit an artifact 18 s; load 32.46
+  10000 artifacts: the statement of the ids that may be due 38 ms (90th 43), 100 answered in its first page; a unit for one stored artifact (opening read, the binding, the head; no block) 18.2 ms (90th 22.1), so a pass of one such unit an artifact 182 s; load 30.98
+  100000 artifacts: the statement of the ids that may be due 97 ms (90th 120), 1000 answered in its first page; a unit for one stored artifact (opening read, the binding, the head; no block) 22.4 ms (90th 32.2), so a pass of one such unit an artifact 2244 s; load 30.10
+
+load at the end ['30.10', '38.48', '42.57']
+exit 0
