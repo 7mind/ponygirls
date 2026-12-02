@@ -173,31 +173,44 @@ object ChronicleKinds {
   val Part: Kind = kind("part", List(Id("upload"), Number("ordinal", 10)), "digest, counts, pending parents", "s1 stage", "ch_upload_parts, ch_upload_parents", "A6")
 
   // Jobs, checkpoints and the annotation ledger.
+  /** A job as the store keeps it, with its retry epoch (the budget epoch of its annotation ledger) and whether it has
+    * rows under [[Partial]]. `jobby` and `jobsrc` hold the same body. Written through one place, `JobRows`, by every
+    * unit that changes a job: a head switch, a claim, each operation of a claim, a start. */
   val Job: Kind = kind("job", List(Id("job")),
-    "source, revision, profile, state, fence, run, attempts, lease, hold, error, stage, window counts, indexing and target epoch, order values",
+    "source, revision, profile, state, fence, run, attempts, lease, hold, error, stage, window counts, indexing and target epoch, order values, retry epoch",
     "s1 owner, s2 source, t1 end of lease or hold", "ch_jobs", "A1, A2")
-  // An ingest queues a job and ends the unfinished ones of older revisions (slice A1), so it writes the five kinds of a
-  // job, through one place (`JobRows`): `job`, `jobby` and `jobsrc` hold one body, the job as the store keeps it. What
-  // `jobq` holds for the claim's statement is A2's to settle with that statement.
   val JobKey: Kind = kind("jobkey", List(Id("source"), revision, Text("profile")), "→ job", "", "one job per source, revision and profile", "A1, A2")
+  /** What a claim's statement selects by: one row for each job that is Queued or Running, written and deleted with the
+    * job's rows. `a1`: the source, the class (`bulk`, `fresh`, or the empty text of a job without one), since when it
+    * waits (milliseconds, or the empty text), its window count (the empty text: none), its attempts, its indexing
+    * epoch, and the name of its owner and profile as a claim asks for them, each as text. */
   val JobQ: Kind = kind("jobq", List(Id("job")), "none; present while the job is Queued or Running",
-    "s1 owner, s2 profile, n1 state; n2 revision; t1 due; a1 class and waiting time", "what ClaimOrder selects by", "A1, A2")
+    "s1 owner, s2 profile, n1 state, n2 revision, t1 end of lease or hold (0: none), a1 source, class, waiting since, window count, attempts, indexing epoch, owner and profile",
+    "what ClaimOrder selects by", "A1, A2")
   val JobBy: Kind = kind("jobby", List(Text("owner"), Id("job")), "the job, as ch.job holds it: what statuses and Activity show of it",
-    "n1 state, n2 what its row costs a status page", "their joins", "A1, A2")
+    "n1 state, n2 what its row costs a status page, a1 what it costs shown parked, its indexing epoch", "their joins", "A1, A2")
   val JobSrc: Kind = kind("jobsrc", List(Id("source"), Id("job")), "the job, as ch.job holds it: what a head switch and a purge find of a source's jobs", "n1 state",
     "their joins", "A1, A2")
-  val Ckpt: Kind = kind("ckpt", List(Id("job"), Id("run"), Text("stage"), window, Number("part", 10)), "input hash; the stage of its value", "s1 content hash",
-    "ch_index_checkpoints", "A2")
-  val CkHash: Kind = kind("ckhash", List(Id("source"), Text("profile"), Text("content hash"), Id("run")), "→ ckpt", "", "the reuse of a checkpoint", "A2")
-  val CkRef: Kind = kind("ckref", List(Id("job"), Id("run"), Text("stage"), window, Number("part", 10)), "→ ckpt of another run", "", "ch_index_checkpoint_refs", "A2")
-  // NOT REVIEWED AS A LAYOUT (A0's review; the design's section 11): both existing stores also key the ledger and the
-  // kept parts by the RUN (migrations/015: job, run, retry epoch, window, attempt), and a rebuild gives a job a new run
-  // without advancing its retry epoch. A2 puts the run into `att` and `partial` (and the retry epoch into `partial`), or
-  // states what its unit does instead, before it fills them.
-  val Att: Kind = kind("att", List(Id("job"), Number("epoch", 19), window, Number("attempt", 10)), "the ledger's record of one authorization", "",
+  /** A run's accepted work at its coordinates. Put once and never changed (it is compared, not written, by a repeat);
+    * deleted by `discardCheckpoints`. Its value is staged in `ch_values` under the stage that `s1` names. */
+  val Ckpt: Kind = kind("ckpt", List(Id("job"), Id("run"), Text("stage"), window, Number("part", 10)), "input hash, output hash, the rows of its staged value",
+    "s1 the stage of its value, s2 content hash", "ch_index_checkpoints", "A2")
+  /** Which checkpoints a source's runs accepted for a content hash, for the reuse of `windowWork`: one row for each
+    * checkpoint that has a content hash, put and deleted with it. The design's key ended at the run; a run can accept
+    * the same content at two coordinates, and a discard removes one of them, so the key names the checkpoint. */
+  val CkHash: Kind = kind("ckhash", List(Id("source"), Text("profile"), Text("content hash"), Id("job"), Id("run"), window, Number("part", 10)),
+    "the revision of the job, the stage, the output hash", "", "the reuse of a checkpoint", "A2")
+  val CkRef: Kind = kind("ckref", List(Id("job"), Id("run"), Text("stage"), window, Number("part", 10)), "input hash; → ckpt of another run, with the output hash it held", "",
+    "ch_index_checkpoint_refs", "A2")
+  /** The ledger of a window's annotation calls and the window's kept parts, keyed as both other stores key them: by
+    * job, run, retry epoch and window (the design's keys left the run out; its section 11, "From A0"). A rebuild gives a
+    * job a new run without advancing its retry epoch, and the new run starts an empty ledger: its prefix is its own.
+    * `partial` is one row for a window's chain marker and its partial answer, whose kept parts are staged in
+    * `ch_values` under the stage that `s1` names (the empty text: no partial). */
+  val Att: Kind = kind("att", List(Id("job"), Id("run"), Number("epoch", 19), window, Number("attempt", 10)), "the ledger's record of one authorization", "",
     "ch_annotation_attempts", "A2")
-  val Partial: Kind = kind("partial", List(Id("job"), window), "the kept parts (their value staged), the chain marker", "",
-    "ch_annotation_partials, ch_annotation_active_chains", "A2")
+  val Partial: Kind = kind("partial", List(Id("job"), Id("run"), Number("epoch", 19), window), "the partial answer (its kept parts staged), the chain marker",
+    "s1 the stage of its kept parts", "ch_annotation_partials, ch_annotation_active_chains", "A2")
 
   // Publication, generations and retirement.
   val SGen: Kind = kind("sgen", List(Id("job"), Id("run")),
@@ -238,7 +251,7 @@ object ChronicleKinds {
     * out in it and refuses a store of any other number (`ClickHouseStorage.start`). Until a configuration can select
     * this store (the design's slice A7) no store of an earlier number has to be carried on: a slice that changes what
     * an existing kind or table holds raises the number, and this code then refuses what it wrote before. */
-  val LayoutVersion = 2
+  val LayoutVersion = 3
 }
 
 /** Chronicle's staged tables (the design's section 2.3): bulk rows that a row of `control` names by its stage. Each has
@@ -286,8 +299,9 @@ object ChronicleTables {
   val Context: StagedTable = StagedTable("ch_context", List(Text("value")))
   /** The pieces a search answers with. Ordinal: the piece's ordinal. `words` its folded words, under the text index. */
   val Pieces: StagedTable = StagedTable("ch_pieces", List(Text("value"), SearchableText("words"), Text("cost")))
-  /** Accepted checkpoint values and kept partial answers, as text. Ordinal: the part. Named by a `ch.ckpt` or a
-    * `ch.partial` row. */
+  /** Accepted checkpoint values and kept partial answers, as text. Ordinal: the number of the row in its stage, a
+    * value's text cut into rows of at most `Work.ValueRowChars` characters. Stages named by `s1` of `ch.ckpt` and by
+    * `s1` of `ch.partial` (`StageNames.s1` of both, when the engine's collection lands). */
   val Values: StagedTable = StagedTable("ch_values", List(Text("value")))
   /** The vectors of the pieces of an embedding space of `dimension` dimensions, in the stage of their pieces. Ordinal:
     * the piece's ordinal. No vector index: the semantic search is an exact scan of one owner's vectors. */
