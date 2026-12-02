@@ -11,6 +11,8 @@ through it in the unit that writes the item; Haystack's server selects that stor
 import ponygirls.retrieval.clickhouse.*
 val index = new ClickHouseRetrieval(namespace, profile: Option[RetrievalProfile], candidatesPerLeg, preferences: Option[PreferenceRows])
 index.tables: List[StagedTable]                      // for engine.createTables(...): repeatable
+index.migrate(engine): IO[Unit]                      // the namespace's rows at this binary's layout: repeatable, at every start
+index.migrate(view: WriteView, beyond): Option[String] // one unit of the same, inside a unit of the caller
 index.on(view: WriteView): RetrievalUnit             // inside the caller's unit of work
 index.reads(view: ReadView): RetrievalReads          // inside a unit of the caller that only reads
 index.units(engine): RetrievalStore                  // unit, read, failureCode: for code with units of its own (the worker)
@@ -55,7 +57,9 @@ as the port orders ids. An adapter that shares the table takes another beginning
 | Kind | Key after the namespace | Body (JSON) | Typed columns |
 |---|---|---|---|
 | `retrieval.source` | `<id>` | `version`, `digest` (of the chunks), `target` (profile), `generation` (of the head), `count`, `indexed`, `indexedCount` | `s1` the stage of the head's chunks; `s2` the expiry as text that orders as the number; `n1` bits: 1 eligible, 2 archived, 4 parked; `n2` epoch; `a1` scope terms: `p` + digest of an audience label, `f` + digest of `key=value` of an attribute; `a2` the owners' keys |
-| `retrieval.job` | `<id>` | `id`, `run`, `fence`, `attempts`, `lease` (ms, server clock), `retry` (µs, caller's clock), `preference` | `s1` profile; `s2` `queued`, `running`, `complete`, `superseded`; `n1` the instant from which it is due, in µs (a queued job's retry, a running job's lease); `n2` epoch |
+| `retrieval.job` | `<id>` | `id`, `run`, `fence`, `attempts`, `lease` (ms, server clock), `retry` (µs, caller's clock), `preference`, `queue` (where the job's row of the queue is, or `null`) | `s1` profile; `s2` `queued`, `running`, `complete`, `superseded`; `n1` the instant from which it is due, in µs (a queued job's retry, a running job's lease); `n2` epoch |
+| `retrieval.due` | `<profile>/<48 binary digits>/<id>` | empty | `s1` `queued` or `running`; `s2` the source's expiry; `n1` the job's `n1`; `n2` the fence of the owners' preferences a running job was claimed under; `a2` the source's owners' keys |
+| `retrieval.layout` | nothing: the namespace alone, without the `/` | the layout's number | none |
 | `retrieval.accepted` | `<id>/<job>/<stage>` | `stage`, `ordinals`, `digests`: what one `accept` added | none |
 | `retrieval.publication` | `<id>` | `id`, `version`, `space` | `s1` the stage of its chunks; `s2` profile; `n1` chunks; `a1` the stages of its vectors; `a2` the keys of the owners of its version |
 
@@ -76,6 +80,89 @@ in the forms above:
 A head projected while an owner refuses is parked: its chunks go to `retrieval_parked`, which has no index, and the
 table the text index is over gets no row of it. Once every owner allows, queries by words find it there by a scan; its
 publication, or the next projection of the same version, copies its chunks to `retrieval_chunks` under a new stage.
+
+## The queue of the jobs that can be claimed
+
+A claim reads the queue, `retrieval.due`, and neither the jobs nor the sources of the namespace (slice R2, owner
+decision Q295). `ClickHouseQueueSuite` holds what follows.
+
+- **What has a row.** A job, while it is unfinished (queued or claimed), is the job of its source's head, and its
+  source is eligible and targets the job's profile: what no passing of time and no account's preference changes.
+  The row holds what the claim's statement decides by: the job's state, the instant from which it is due (a
+  returned job's retry on the caller's clock, a claimed job's lease on the server's), the fence a claimed job was
+  taken under, and its source's expiry and owners. Whether the job is due is then the statement's to say, at each
+  claim: by the two clocks, the expiry, and the owners' preferences, which it reads beside the queue.
+- **Written with the job, never after it.** Every writer of a job's row writes it through one function
+  (`RetrievalWrites.settle`), which puts, changes or deletes the job's row of the queue in the same unit, and so
+  does every writer of what the row holds of the source:
+
+  | Call | The job's row | Its row of the queue |
+  |---|---|---|
+  | `put`, `putAll`: a new head, with a profile | the earlier job's row replaced by a queued job's | the earlier job's deleted; the new job's put, if the source is eligible |
+  | the same, in an index without a profile | an unfinished job superseded | deleted |
+  | `put`, `putAll`: a head that is kept, with another eligibility, expiry or owners | written again, unchanged but for where its row is | deleted (no longer eligible), put (eligible again), or changed in place |
+  | `backfillPublishedOwners` that queues a rebuild | the complete job's row replaced by a queued job's | put |
+  | `claim` | running: fence, attempt, lease, the preferences' fence | changed in place |
+  | `renew` | the lease | changed in place |
+  | `accept` | not written (the unit relies on the lease) | not written |
+  | `publish` | complete | deleted |
+  | `fail` | queued, with its retry time | changed in place |
+  | `remove` | superseded | deleted |
+  | `purge`, `purgeAll` | deleted | deleted |
+
+  An owner's preference is the account adapter's row and changes nothing here: a job whose owner refuses keeps its
+  row, and the statement passes it over while the preference stands.
+- **The order is the port's.** The statement takes, of the rows whose jobs are due, the one of the first source by
+  id (`argMinIf` by the id's base64url form, which ends the key): whatever made a job due, and whenever. A queue
+  ordered by the time from which a job is due would not keep that sentence: the contract claims sources projected
+  in units of their own in the order of their ids, and a returned job whose back-off is over before a job that was
+  queued earlier (`RetrievalContractTest`, two cases, on three stores).
+- **What the key's digits are for.** They are the head of the unit that put the row (`view.head`), not a time. A
+  row is put under the head of its unit, changed in place while it is there, and deleted; a deleted key is never
+  written again. Units commit in the order of their heads, so a row put later has a greater key, and the least key
+  a reader once found stays below every row put afterwards. The index's object keeps that bound in memory
+  (`floor`), from what a unit of `index.units(engine)` found once it has ended well, and a claim declares the
+  queue's table from it on: under at most 49 beginnings of keys, which cover the heads from the bound on and no
+  other. So a claim reads the rows of the jobs that are unfinished now, and not those of every job that was ever
+  finished, which stay in `control` until the engine collects. A new object (a start of the process) reads the
+  whole queue once. A unit that failed moves nothing: it may have read its own deletes.
+- **What a claim sends**: the unit's opening read, the statement over the queue (and over the owners' preferences
+  in an account-controlled index), the job's row and its source's in one read (`getAll`), the chunks of the head,
+  the block, its read-back. **A poll that finds nothing due** sends the opening read and the statement, and no
+  block: it takes no slot of the log. The same at 10 and at 10 000 jobs in the queue, and whatever the namespace
+  holds beside them. The first claim of an object also reads the namespace's layout row, and where there is none,
+  every job of the namespace once (below).
+- **What it still costs.** The statement reads every row of the queue from the bound on: its cost grows with the
+  jobs that are unfinished, and not with the sources (a claim beside 10 000 queued jobs was measured: below). A job that stays unfinished and cannot be claimed (its owner refuses, its source expired and
+  was not purged) keeps the bound at its row, and the rows that were deleted after it are read again at each claim
+  until the engine collects them or the job is finished. A poll is still a unit that may write, and waits in the
+  process's queue of writers: the port's `claim` is a call inside a unit that its caller opened
+  (`RetrievalStore.unit`), which runs its work once, so the index cannot look at a snapshot first and open a
+  writing unit only for a job that is due. What it holds the queue for is in "Measured".
+
+### The layout, and a store that an earlier binary wrote
+
+The index's rows have a layout with a number, `ClickHouseRetrieval.Layout`: 2. Layout 1 was the four kinds without
+the queue, and no row recorded it. A job of layout 1 is known by its body, which does not have the field `queue`.
+
+- **`index.migrate(engine)`**, at every start of a service, after `createTables`: where the namespace's layout row
+  (`retrieval.layout`) has the number 2, one read. Otherwise it reads the namespace's jobs in units of 1 000,
+  gives each unfinished job of layout 1 its row of the queue from its own row and its source's (a queued job, a
+  claimed one, one returned with a back-off; a finished or superseded job needs none and is left as it is), and
+  writes the layout row in the last unit: 2 000 row versions a unit at the most. Interrupted, it begins again and
+  passes over the jobs that have their rows. `index.migrate(view, beyond)` is one such unit inside a unit of the
+  caller, for a service that records a layout of its own in it, as Haystack does.
+- **A start without it, on a namespace of layout 1.** Queries, projections and the units of a held claim work as
+  before (a claim that a worker of the earlier binary held stays current until its lease ends). The first claim of
+  the index's object reads the layout row, finds none, reads the namespace's jobs once and is refused: `config`,
+  "the retrieval index holds jobs of an earlier layout, which no claim would find: run migrate with this binary
+  first". So is every claim after it, and nothing is claimed. A namespace that this binary began has no layout row
+  either, until `migrate` is asked: its first claim reads its jobs once, finds none of layout 1 and goes on.
+- **A later layout.** A layout row with another number refuses `migrate` and every claim (`config`).
+- **An earlier binary on a store of layout 2** knows no layout row of the index, and would write jobs without
+  their rows of the queue, which no claim finds. A service keeps it out by a layout number of its own: Haystack's
+  is 3 with this layout of the index (`HaystackKinds.LayoutVersion`), and a Haystack binary of layout 2 refuses
+  such a store at its start.
 
 ## Sources projected again
 
@@ -262,9 +349,10 @@ JSON body.
   the engine's answer bound fails its claim each time, and because the first due source by id is always tried first,
   every job behind it waits: no size-aware paging is built. Haystack bounds a chunk (`maxChunkBytes`), which keeps a
   page far below the bound.
-- **A worker's poll is a unit that writes.** `claim` holds the process's queue of writing units while its statement
-  reads every job and every source of the namespace (26 ms at 1 030 sources, growing with the rows and their
-  history), also when nothing is due.
+- **A worker's poll is a unit that may write**, and holds the process's queue of writing units for its opening
+  read and one statement over the queue of the jobs that can be claimed: 36 ms at 100 000 sources and 28 ms at
+  1 000, where it was 319 ms and 39 ms while a poll read every job and every source of the namespace ("The
+  worker's units, and what a poll reads").
 
 ## Measured
 
@@ -299,9 +387,9 @@ load 20 to 47): the statement is nearly all of it (lexical 54 ms, semantic 88 ms
 the unit 5 ms). A read of `control` costs 4 to 5 ms whatever it returns, and a table of the unit's state of 1 030
 keys 9 ms each time it is declared: the sources in scope cost 15 ms, with their publications 27 ms. The exact scan of
 the 9.6 MB of vectors is about 25 ms, the chunks of a page of 10 another 15 ms. A hybrid query reads the vectors
-twice and fuses about a thousand candidates. The claim's statement is 26 ms at this size and reads every job and
-every source of the namespace. All of these grow with the namespace's rows and, until the engine collects, with
-their history.
+twice and fuses about a thousand candidates. The claim's statement was 26 ms at this size while it read every job
+and every source of the namespace; it reads the queue now ("The worker's units, and what a poll reads"). All of
+the others grow with the namespace's rows and, until the engine collects, with their history.
 
 How much of a unit is `fsync`: the two heaviest contract cases with the owned server's data on a tmpfs
 (`TMPDIR=/dev/shm/...` for the unchanged runner; engine and table settings unchanged) took 31.5 s and 22.3 s against
@@ -352,6 +440,52 @@ statements:
   each query at 100 000 sources from the 9 ms that a table of 1 030 keys cost here; the whole query of a member of
   three rooms without prefixes is 0.16 s.
 
+### The worker's units, and what a poll reads
+
+By `scripts/measure-queue.sh 1000 30` and `scripts/measure-queue.sh 100000 30 10000` (`MeasureQueue` in the test
+sources), 2026-12-02, the same server and host, through `index.units(engine)` with the engine's production bounds;
+an index with a profile of 768 dimensions and without account control. The program waits while the host's 1-minute
+load is 64 or more (twenty minutes at the most); the load was 59 to 64 when each line of the larger run was taken
+and 61 to 80 for the smaller. One host at one time, not a benchmark.
+
+The corpus: sources that were all embedded before, each with the rows and the history that a projection, a claim,
+an acceptance and a publication leave in `control` (its row, three versions of its job's row, three of its row of
+the queue, of which the last is the delete, an accepted row and a publication), written by the index's own row
+types in units of 2 000 sources a step: at 100 000 sources, 300 000 versions of job rows and as many of the queue,
+none of them a row of the queue that is left. Each measurement then puts 30 sources of three chunks of 150 words
+through the index. "Before" is the statement a claim sent until the queue, over every job and every source of the
+namespace, on the same store: in a unit of its own as a poll was, and with the write of the job's row and the read
+of the chunks as a claim was. Median / 90th percentile of 30 units, each from before it is asked for until it has
+ended, which with no other writer is how long it holds the writers' queue:
+
+| Unit | 1 000 sources | 100 000 sources | Statements | Rows the server read at 100 000 |
+|---|---|---|---|---|
+| a poll that finds nothing due, before | 39 / 54 ms | 319 / 419 ms | 2 | 525 014 |
+| a poll that finds nothing due | 28 / 35 ms | 36 / 48 ms | 2 | 32 760 to 55 682 |
+| a claim, before | 82 / 115 ms | 368 / 454 ms | 5 | 514 782 to 514 948 |
+| a claim | 98 / 115 ms | 123 / 144 ms | 6 | 112 559 to 112 774 |
+| an acceptance of three vectors | 88 / 133 ms | 107 / 136 ms | 7 | about 120 000 |
+| a publication | 69 / 90 ms | 84 / 101 ms | 6 | 119 526 to 128 213 |
+| claim, acceptance and publication together | 254 / 337 ms | 314 / 365 ms | 19 | |
+| a claim beside 10 000 queued jobs (sources without chunks) | | 124 / 257 ms | 5 | 87 246 to 190 587 |
+| the first poll of an index's object | 116 ms | 449 ms | 4 | 699 710 |
+
+- **A poll no longer grows with the namespace.** At 100 000 sources it holds the writers' queue for 36 ms where it
+  held it for 319 ms: with the worker's poll each 500 ms, 7 % of the queue where it was 64 %. What is left is the
+  unit's opening read and a statement that reads a few granules of `control` (8 192 rows each) whatever the queue
+  holds: the table is declared under beginnings of keys, and the server reads the granules they touch.
+- **A claim** is one read more than it was (the job's row and its source's by key, after the statement names
+  them), which costs about 15 ms at 1 000 sources, and a third of what it was at 100 000. The acceptance and the
+  publication are as before but for one row version more in a publication's block; their reads by key cost more in
+  the larger table (107 against 88 ms, 84 against 69), as every read of `control` does.
+- **Beside 10 000 queued jobs** a claim's statement reads their rows and takes the first by id: the same median,
+  and a 90th percentile of a quarter of a second. That is the cost that grows with the queue.
+- **The first poll of an object** (a start of the process) reads the namespace's layout row and, in a namespace
+  without one as here, every job once, and the whole queue with its history: half a second at 100 000 sources,
+  once. In a namespace that `migrate` has recorded, the read of the jobs is not made.
+- The design of Blabber on the engine expected "seconds" for a poll at this size, from the 26 ms at 1 030 sources;
+  it was a third of a second.
+
 `purgeAll` of 256 sources that are neighbours (the first 256 of a room of 1 000) against `purge` of each of 256
 such sources, each in one unit that writes, in turn on rooms of one size (eight turns; load 21 to 59 when a turn began):
 
@@ -377,6 +511,7 @@ shared/scripts/test.sh retrieval-clickhouse                       # the same run
 nix build .#checks.x86_64-linux.retrieval-clickhouse-jvm          # the check, a member of verify-haystack and verify-all
 shared/retrieval-clickhouse/scripts/measure.sh 768 1000 3 150 50  # the first measurement above
 shared/retrieval-clickhouse/scripts/measure-scope.sh 100000 20 30 # the second: three quarters of an hour of loading
+shared/retrieval-clickhouse/scripts/measure-queue.sh 100000 30    # the worker's units, and what a poll reads
 ```
 
 The suites never start a server: the runner owns one (`nix/tests/with-owned-clickhouse.py`, the engine's fixture) and
@@ -402,6 +537,16 @@ they fail without its environment.
   unread until its publication; a claim across a kill of the server; the worker's acceptance refused by a second
   engine's commit and made again; another adapter's row under the same key, and a namespace whose name begins with
   another's.
+- **The queue** (`ClickHouseQueueSuite`, eight cases): a walk over every writer of a job's row, with and without
+  account control, that after each step reads the namespace's jobs, sources and queue at one state and holds the
+  queue to be exactly what the jobs imply, with the rows the step names and none below the bound the index reads
+  from; the statements of a claim and of a poll at 10 and at 10 000 jobs, read on the engine's wire; the bound, the
+  beginnings of keys a claim declares from it, and a failed unit that moves nothing; two engines that claim the
+  same job at once (one commits, the other is refused `conflict-with-writer` and, made again, takes the next
+  job); a claim whose unit ends `outcome-unknown` after its block landed (the server killed), made again by a
+  second engine; a namespace as layout 1 left it, refused, migrated over two units and after an interruption, and
+  claimed in the port's order. The same check of the queue runs after every case of the contract suites on this
+  store (`OnClickHouse.afterEach`), over every namespace the case opened.
 - **Sources projected again** (`ClickHouseProjectedAgainSuite`, two cases, beside the contract's
   `ProjectedAgainTest`): the statements of a unit, read on the engine's wire. `outstanding` of 120 held sources is
   the unit's opening read, one range of the sources' rows and one of the publications'; sources at both ends of the
@@ -458,8 +603,10 @@ leases on every store).
 - A query whose cost does not grow with the sources in its scope: 2 s at 50 000 of them ("An index with a source
   for each message of a chat"). A query's id prefixes narrow what is read of the sources' rows and of the
   publications, not what the statement does with the rows in scope.
-- One vector scan for a hybrid query (it reads the candidates' vectors a second time), and a claim that does not read
-  every job of the namespace.
+- One vector scan for a hybrid query (it reads the candidates' vectors a second time).
+- A poll outside the writers' queue. It needs the port: a call of the store that looks for a due job at a snapshot
+  and opens a unit that writes only for one, or a read that says whether a job is due, which the worker asks
+  before it claims. And a bound that a job which cannot be claimed does not hold back (the queue's last item).
 - One staged `INSERT` for the new heads of a unit. The engine stages under a stage of one source, so each new head
   of `putAll` costs a synced statement of its own, 16 to 18 ms here and four fifths of what a unit of 32 new heads takes.
   It needs a stage that holds rows of several sources (the engine's `Staging`; the heads would name one stage, each
