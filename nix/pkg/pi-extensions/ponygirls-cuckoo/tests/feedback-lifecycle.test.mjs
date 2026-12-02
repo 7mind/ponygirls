@@ -21,13 +21,15 @@ const rules = [{ id: null, rule: 'Show mockups first', source: 'user', scope: 'T
 const plainReport = JSON.stringify({ objectives: [objective], rules });
 const TAB = '\t', ENTER = '\r', ESCAPE = '\x1b', DOWN = '\x1b[B';
 
-function fixture(t) {
+const fixture = t => fixtureWith(t, []);
+/** `builtIn` is the catalog of standing questions that this extension instance ships. */
+function fixtureWith(t, builtIn) {
   const cwd = mkdtempSync(join(tmpdir(), 'cuckoo-feedback-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const manager = SessionManager.inMemory(); const handlers = new Map(); const commands = new Map(); const notifications = []; const views = []; const sent = []; const woken = [];
-  let tokens = 20000; let idle = true; let trusted = false; let questions = []; let questionFault = null; const inputs = []; const selections = [];
+  let tokens = 20000; let idle = true; let trusted = false; let questions = []; let switches = {}; let questionFault = null; const inputs = []; const selections = [];
   const preferences = { path: 'memory:cuckoo', read: () => ({ enabled: false, policy: { kind: 'relative', value: 15 } }), write() { assert.fail('preference write not expected'); } };
-  const questionStore = { place: 'memory:questions', read: () => { if (questionFault !== null) throw questionFault; return { questions, enabled: {} }; }, write: value => { questions = [...value.questions]; } };
+  const questionStore = { place: 'memory:questions', read: () => { if (questionFault !== null) throw questionFault; return { questions, enabled: switches }; }, write: value => { questions = [...value.questions]; switches = { ...value.enabled }; } };
   const pi = {
     registerTool() {}, getActiveTools: () => [], setActiveTools() {}, registerShortcut() {},
     on: (name, fn) => handlers.set(name, fn), registerCommand: (name, command) => commands.set(name, command),
@@ -56,7 +58,7 @@ function fixture(t) {
         const view = { closed: false }; views.push(view);
         view.component = factory({ terminal: { rows: 40 }, requestRender() {} }, theme, { matches: (key, action) => key === ESCAPE && action === 'tui.select.cancel' }, () => { view.closed = true; resolve(); });
       }) } };
-  registerCuckoo(pi, preferences, questionStore, [], inertNetworkServices()); handlers.get('session_start')({}, ctx);
+  registerCuckoo(pi, preferences, questionStore, builtIn, inertNetworkServices()); handlers.get('session_start')({}, ctx);
   const command = value => commands.get('cuckoo').handler(value, ctx);
   function boundary(message, overrides) {
     const messageEntryId = manager.appendMessage(message);
@@ -94,7 +96,7 @@ function fixture(t) {
   return { cwd, manager, ctx, handlers, sent, woken, notifications, views, command, boundary, comment, checkpointed, deliveries,
     completions: prefix => commands.get('cuckoo').getArgumentCompletions(prefix),
     tokens: value => { tokens = value; }, idle: value => { idle = value; }, trust: value => { trusted = value; },
-    questions: () => questions, breakQuestions: error => { questionFault = error; }, inputs, selections };
+    questions: () => questions, switches: () => switches, breakQuestions: error => { questionFault = error; }, inputs, selections };
 }
 
 // Specified Behavioral-Active / Blackbox-Group: public extension events and commands over the real in-memory session tree.
@@ -126,9 +128,9 @@ test('questions commands add, list and remove durable questions without touching
     assert.equal(f.questions().length, before, invalid);
   }
   assert.equal(stateOnBranch(f.manager.getBranch()), null);
-  assert.deepEqual(f.completions('questions ').map(item => item.label), ['list', 'add', 'remove']);
+  assert.deepEqual(f.completions('questions ').map(item => item.label), ['list', 'add', 'remove', 'on', 'off', 'inherit']);
   assert.ok(f.completions('que').some(item => item.label === 'questions'));
-  assert.deepEqual(f.completions('project questions ').map(item => item.label), ['list', 'add', 'remove']);
+  assert.deepEqual(f.completions('project questions ').map(item => item.label), ['list', 'add', 'remove', 'on', 'off', 'inherit']);
   assert.equal(f.completions('questions add '), null, 'question text is user input, not a preset');
 });
 
@@ -158,6 +160,78 @@ test('questions without a further word opens the pane in a terminal and prints t
   assert.match(f.notifications.at(-1)[0], /^Cuckoo standing questions: 0 of 1 asked at every checkpoint\n  q-\w+ \(global, off · session\): Asked everywhere\?\n/);
 });
 
+test('on, off and inherit switch a question for the session unless a scope word names another layer; the next inquiry asks what is on', async t => {
+  const f = fixtureWith(t, [{ id: 'limit', enabled: true, question: 'What limits delivery?' }, { id: 'review-loop', enabled: false, question: 'Which review pass is it?' }]);
+  f.ctx.mode = 'rpc';
+  const said = () => f.notifications.at(-1)[0];
+  const sessionLayer = () => f.manager.getBranch().findLast(entry => entry.type === 'custom' && entry.customType === 'cuckoo.questions').data;
+  // The built-in question that ships switched on is asked; the one that ships switched off is not.
+  f.boundary(assistant('work')); await f.command('inquire now');
+  assert.deepEqual(stateOnBranch(f.manager.getBranch()).pending.questions, [{ id: 'limit', question: 'What limits delivery?', scope: 'built-in' }]);
+  f.boundary(assistant(JSON.stringify({ objectives: [objective], rules, answers: [{ id: 'limit', answer: 'Nothing limits it.' }] })));
+  assert.equal(checkpoints(f.manager.getBranch())[0].error, null);
+
+  await f.command('questions off limit');
+  assert.equal(said(), 'Cuckoo: standing question limit switched off in the session scope; it is off · session: What limits delivery?');
+  await f.command('questions on review-loop');
+  assert.equal(said(), 'Cuckoo: standing question review-loop switched on in the session scope; it is on · session: Which review pass is it?');
+  assert.deepEqual(sessionLayer(), { version: 1, sessionId: f.manager.getSessionId(), questions: [], enabled: { limit: false, 'review-loop': true } });
+  assert.deepEqual(f.switches(), {}, 'the global layer is not written');
+  await f.command('default questions add Asked everywhere?');
+  await f.command('session questions add Asked only here?');
+  assert.match(said(), /^Cuckoo: added session standing question q-\w+: Asked only here\?$/);
+  const here = sessionLayer().questions[0].id, everywhere = f.questions()[0].id;
+  await f.command('questions');
+  assert.equal(said(), [
+    'Cuckoo standing questions: 3 of 4 asked at every checkpoint',
+    '  limit (built-in, off · session): What limits delivery?',
+    '  review-loop (built-in, on · session): Which review pass is it?',
+    `  ${everywhere} (global, on · global): Asked everywhere?`,
+    `  ${here} (session, on · session): Asked only here?`,
+    'Global: memory:questions',
+    `Project: ${join(f.cwd, CONFIG_DIR_NAME, 'cuckoo-questions.json')} (ignored: untrusted project)`,
+    'Session: the records of this session',
+  ].join('\n'));
+  await f.command('inquire now');
+  assert.deepEqual(stateOnBranch(f.manager.getBranch()).pending.questions.map(item => [item.id, item.scope]), [['review-loop', 'built-in'], [everywhere, 'global'], [here, 'session']]);
+  f.boundary(assistant(JSON.stringify({ objectives: [objective], rules, answers: [here, everywhere, 'review-loop'].map(id => ({ id, answer: `Answer to ${id}.` })) })));
+  assert.deepEqual(checkpoints(f.manager.getBranch())[1].report.answers.map(item => item.scope), ['built-in', 'global', 'session']);
+
+  await f.command('default questions off limit'); assert.deepEqual(f.switches(), { limit: false });
+  assert.equal(said(), 'Cuckoo: standing question limit switched off in the global scope; it is off · session: What limits delivery?');
+  await f.command('questions inherit limit');
+  assert.equal(said(), 'Cuckoo: the session scope inherits standing question limit; it is off · global: What limits delivery?');
+  await f.command('default questions inherit limit'); assert.deepEqual(f.switches(), {});
+  assert.equal(said(), 'Cuckoo: the global scope inherits standing question limit; it is on · default: What limits delivery?');
+  await f.command(`session questions off ${everywhere}`);
+  assert.match(said(), /switched off in the session scope; it is off · session: Asked everywhere\?$/);
+  f.trust(true);
+  await f.command('project questions on limit');
+  assert.deepEqual(JSON.parse(readFileSync(join(f.cwd, CONFIG_DIR_NAME, 'cuckoo-questions.json'), 'utf8')), { version: 2, questions: [], enabled: { limit: true } });
+  f.trust(false);
+  const state = JSON.stringify([f.switches(), f.questions(), sessionLayer()]);
+  for (const [invalid, reason] of [['questions on', /Usage: /], ['questions off two words', /Usage: /], ['questions inherit', /Usage: /], ['questions switch limit', /Usage: /],
+    ['questions on q-unknown', /No standing question that the session scope can switch has id q-unknown/], [`default questions off ${here}`, /No standing question that the global scope can switch/],
+    ['project questions off limit', /trusted project/], ['questions remove limit', /built in; it can be switched off, not removed/], [`default questions remove ${here}`, /No global standing question/]]) {
+    await f.command(invalid);
+    assert.equal(f.notifications.at(-1)[1], 'error', invalid); assert.match(said(), /^Cuckoo questions: /, invalid); assert.match(said(), reason, invalid);
+    assert.equal(JSON.stringify([f.switches(), f.questions(), sessionLayer()]), state, invalid);
+  }
+  // Without a scope word remove finds the question in the session's records too.
+  await f.command(`questions remove ${here}`);
+  assert.equal(said(), `Cuckoo: removed session standing question ${here}: Asked only here?`);
+  assert.deepEqual(sessionLayer().questions, []);
+  assert.deepEqual(f.completions('session ').map(item => item.label), ['questions']);
+  assert.deepEqual(f.completions('session questions ').map(item => item.label), ['list', 'add', 'remove', 'on', 'off', 'inherit']);
+  assert.equal(f.completions('questions off '), null, 'an id is user input, not a preset');
+  assert.ok(f.completions('se').some(item => item.label === 'session'));
+  // In a terminal a switch without an id asks which question, among those its scope can see.
+  f.ctx.mode = 'tui';
+  f.selections.push(undefined); await f.command('questions off'); assert.deepEqual(sessionLayer().enabled, { 'review-loop': true, [everywhere]: false });
+  f.selections.push('review-loop'); await f.command('questions off');
+  assert.equal(said(), 'Cuckoo: standing question review-loop switched off in the session scope; it is off · session: Which review pass is it?');
+});
+
 test('interactive add and remove prompt for the missing argument; cancelling changes nothing', async t => {
   const f = fixture(t);
   f.inputs.push(undefined); await f.command('questions add'); assert.equal(f.questions().length, 0);
@@ -169,7 +243,7 @@ test('interactive add and remove prompt for the missing argument; cancelling cha
   f.selections.push('Typed into the dialog?'); await f.command('questions remove');
   assert.deepEqual(f.questions().map(item => item.question), ['Second one?']);
   f.ctx.mode = 'rpc';
-  await f.command('questions add'); assert.equal(f.notifications.at(-1)[1], 'error'); assert.match(f.notifications.at(-1)[0], /Usage: \/cuckoo \[default\|project\] questions/);
+  await f.command('questions add'); assert.equal(f.notifications.at(-1)[1], 'error'); assert.match(f.notifications.at(-1)[0], /Usage: \/cuckoo \[session\|project\|default\] questions \[list \| add TEXT \| remove ID \| on ID \| off ID \| inherit ID\]$/);
   await f.command('questions remove'); assert.equal(f.notifications.at(-1)[1], 'error');
   assert.equal(f.questions().length, 1);
 });

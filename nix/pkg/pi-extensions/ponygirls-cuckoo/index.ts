@@ -19,7 +19,7 @@ import { REPORT_TYPE, cancelledCheckpoint, capturedCheckpoint, checkpointRequest
 import { EMPTY_SET, currentSet, inquiryRecord, knownIds, nextNumbers, unnumberedCompleted, type CurrentSet } from './src/current.ts';
 import { createUpdateTool } from './src/update.ts';
 import { COMMENT_RESPONSE, COMMENT_RESPONSE_TYPE, COMMENT_TYPE, commentDelivery, commentRecord, savedComments, undeliveredComments, type CommentDelivery } from './src/comments.ts';
-import { BUILT_IN_QUESTIONS, FileQuestionStore, QUESTIONS_FILE, SessionQuestionStore, StandingQuestions, questionsText, type AskedQuestion, type BuiltInQuestion, type QuestionScope, type QuestionStore } from './src/questions.ts';
+import { BUILT_IN_QUESTIONS, FileQuestionStore, QUESTIONS_FILE, SessionQuestionStore, StandingQuestions, questionsText, resolveQuestions, type AskedQuestion, type BuiltInQuestion, type QuestionScope, type QuestionStore, type VisibleQuestion } from './src/questions.ts';
 import { RECALL_TOOL, RECALL_NOTICE, CURRENT_NOTICE, MODEL_GUIDANCE, DEFAULT_LIST_ITEMS, MAX_LIST_ITEMS, DEFAULT_READ_CHARS, MAX_READ_CHARS, MAX_RESPONSE_BYTES, recallRounds, type RecallRequest } from './src/recall.ts';
 import { INQUIRY_TYPE, RESUME, RESUME_TYPE, STATE_TYPE, closedInquiryText, inquiryDue, inquiryText, observe, stateOnBranch, type State } from './src/state.ts';
 import { CuckooView, REPORTS_SHORTCUT, type CommentHost } from './src/view.ts';
@@ -28,7 +28,7 @@ import { QuestionsController, type QuestionsHost } from './src/questions-control
 import { CuckooQuestionsView } from './src/questions-view.ts';
 import { reportContent, terminalText, type CuckooContent } from './src/presentation.ts';
 
-const QUESTIONS_USAGE = 'Usage: /cuckoo [default|project] questions [list | add TEXT | remove ID]';
+const QUESTIONS_USAGE = 'Usage: /cuckoo [session|project|default] questions [list | add TEXT | remove ID | on ID | off ID | inherit ID]';
 
 export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, questions: QuestionStore, builtInQuestions: readonly BuiltInQuestion[],
   networkServices: CuckooNetworkServices, display = { showJson: false }): void {
@@ -226,20 +226,31 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
       refresh(ctx);
       ctx.ui.notify(terminalText(`Cuckoo: added ${added.scope} standing question ${added.id}: ${added.question}`), 'info'); return;
     }
+    /** The id the command names, or in a terminal the one the user picks among `candidates`; null when there is nothing to pick or the user cancels. */
+    const chosenId = async (title: string, candidates: readonly VisibleQuestion[]): Promise<string | null> => {
+      if (argument !== '') return argument;
+      if (!interactive) throw new Error(QUESTIONS_USAGE);
+      if (candidates.length === 0) { ctx.ui.notify(`Cuckoo: no standing questions to ${verb === 'remove' ? 'remove' : 'switch'}`, 'info'); return null; }
+      const labels = candidates.map(item => terminalText(`${item.id} (${item.scope}): ${item.question}`));
+      const chosen = await ctx.ui.select(title, labels);
+      return chosen === undefined ? null : candidates[labels.indexOf(chosen)].id;
+    };
     if (verb === 'remove' && !/\s/.test(argument)) {
-      let id = argument;
-      if (id === '') {
-        if (!interactive) throw new Error(QUESTIONS_USAGE);
-        const candidates = standing.read(ctx).visible.filter(item => item.scope !== 'built-in' && (scope === null || item.scope === scope));
-        if (candidates.length === 0) { ctx.ui.notify('Cuckoo: no standing questions to remove', 'info'); return; }
-        const labels = candidates.map(item => terminalText(`${item.id} (${item.scope}): ${item.question}`));
-        const chosen = await ctx.ui.select('Remove Cuckoo standing question', labels);
-        if (chosen === undefined) return;
-        id = candidates[labels.indexOf(chosen)].id;
-      }
+      const id = await chosenId('Remove Cuckoo standing question', standing.read(ctx).visible.filter(item => item.scope !== 'built-in' && (scope === null || item.scope === scope)));
+      if (id === null) return;
       const removed = standing.remove(ctx, scope, id);
       refresh(ctx);
       ctx.ui.notify(terminalText(`Cuckoo: removed ${removed.scope} standing question ${removed.id}: ${removed.question}`), 'info'); return;
+    }
+    if ((verb === 'on' || verb === 'off' || verb === 'inherit') && !/\s/.test(argument)) {
+      const target = scope === null ? 'session' : scope;
+      const snapshot = standing.read(ctx);
+      const id = await chosenId(`Switch a Cuckoo standing question ${verb === 'inherit' ? 'back to inherit' : verb} in the ${target} scope`, resolveQuestions(snapshot.builtIn, snapshot.layers, target));
+      if (id === null) return;
+      const now = standing.switch(ctx, target, id, verb === 'inherit' ? null : verb === 'on');
+      refresh(ctx);
+      const done = verb === 'inherit' ? `the ${target} scope inherits standing question ${now.id}` : `standing question ${now.id} switched ${verb} in the ${target} scope`;
+      ctx.ui.notify(terminalText(`Cuckoo: ${done}; it is ${now.enabled ? 'on' : 'off'} · ${now.origin}: ${now.question}`), 'info'); return;
     }
     throw new Error(QUESTIONS_USAGE);
   }
@@ -292,9 +303,9 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
           catch (error) { ctx.ui.notify(terminalText(`Cuckoo ${workflow.name}: ${String(error)}`), 'error'); }
           return;
         }
-        const questionWords = /^(?:(default|project)\s+)?questions(?:\s+(.*))?$/s.exec(trimmed);
+        const questionWords = /^(?:(session|default|project)\s+)?questions(?:\s+(.*))?$/s.exec(trimmed);
         if (questionWords !== null) {
-          const target: QuestionScope | null = questionWords[1] === 'project' ? 'project' : questionWords[1] === 'default' ? 'global' : null;
+          const target: QuestionScope | null = questionWords[1] === 'project' ? 'project' : questionWords[1] === 'session' ? 'session' : questionWords[1] === 'default' ? 'global' : null;
           try { await questionsCommand(ctx, target, questionWords[2] === undefined ? '' : questionWords[2].trim()); }
           catch (error) { ctx.ui.notify(terminalText(`Cuckoo questions: ${String(error)}`), 'error'); }
           return;
