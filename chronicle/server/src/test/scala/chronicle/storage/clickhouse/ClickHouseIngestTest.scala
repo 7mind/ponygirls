@@ -141,7 +141,7 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     assertEquals(named(fixture), stages(fixture), "every staged row is under a stage that a row names, and every named stage holds rows")
     // The job: Queued, of the owner's target, with the row a claim selects by.
     val job = jobOf(storage, receipt.jobId)
-    assertEquals(job.copy(run = id, waitingSince = 0L), StoredJob(receipt.jobId, id, "a", 1, profile, JobState.Queued, 0L, id, 0, None, None, None, 0, None, 0L, 0L, 0L, bulk = false, 0))
+    assertEquals(job.copy(run = id, waitingSince = Some(0L)), StoredJob(receipt.jobId, id, "a", 1, profile, JobState.Queued, 0L, id, 0, None, None, None, 0, None, 0L, 0L, Some(0L), bulk = Some(false), 0))
     assertEquals(state(fixture)("ch.jobkey" -> s"$id/0000000001/$profile")._1, receipt.jobId.toString)
     assertEquals(List("ch.jobby" -> s"a/${receipt.jobId}", "ch.jobsrc" -> s"$id/${receipt.jobId}").map(state(fixture)(_)._1).distinct, List(JobRows.body(job)))
     assertEquals(state(fixture)("ch.receipt" -> s"$id/${request.requestId}")._1, Json.obj("digest" -> Json.fromString(Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson, request)))),
@@ -282,14 +282,14 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     val first = storage.ingest("a", request); val id = first.sessionId
     val queued = jobOf(storage, first.jobId)
     // The first job waits since long ago, as bulk work.
-    storage.writing(JobRows.queued(_, queued.copy(waitingSince = 1000L, bulk = true)))
+    storage.writing(JobRows.queued(_, queued.copy(waitingSince = Some(1000L), bulk = Some(true))))
     val second = storage.ingest("a", again(request, 1))
     val superseded = jobOf(storage, first.jobId)
-    assertEquals(superseded, queued.copy(waitingSince = 1000L, bulk = true, state = JobState.Failed, error = Some(Jobs.supersededRevision), fence = queued.fence + 1))
+    assertEquals(superseded, queued.copy(waitingSince = Some(1000L), bulk = Some(true), state = JobState.Failed, error = Some(Jobs.supersededRevision), fence = queued.fence + 1))
     assert(deleted(fixture)("ch.jobq" -> first.jobId.toString) && state(fixture).contains("ch.jobq" -> second.jobId.toString))
     assertEquals(List("ch.job" -> first.jobId.toString, "ch.jobby" -> s"a/${first.jobId}", "ch.jobsrc" -> s"$id/${first.jobId}").map(state(fixture)(_)._1).distinct, List(JobRows.body(superseded)))
     val next = jobOf(storage, second.jobId)
-    assertEquals((next.revision, next.state, next.waitingSince, next.bulk, next.fence), (2, JobState.Queued, 1000L, true, 0L))
+    assertEquals((next.revision, next.state, next.waitingSince, next.bulk, next.fence), (2, JobState.Queued, Some(1000L), Some(true), 0L))
     // Running under a lease that has not ended, as a claim leaves a job (slice A2): kept; its successor waits from now, as fresh work.
     val now = storage.reading(_.stamp)
     val leased = next.copy(state = JobState.Running, fence = 1L, attempts = 1, until = Some(now + 300000L))
@@ -297,7 +297,7 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     val third = storage.ingest("a", again(request, 2))
     assertEquals(jobOf(storage, second.jobId), leased)
     val fresh = jobOf(storage, third.jobId)
-    assert(fresh.waitingSince >= now && !fresh.bulk, fresh.toString)
+    assert(fresh.waitingSince.exists(_ >= now) && fresh.bulk.contains(false), fresh.toString)
     // The lease ended: superseded by the next head; and the Queued third with it, whose place in the order the fourth takes.
     storage.writing { view => val ended = leased.copy(until = Some(now - 1L)); JobRows.rows(ended).foreach(view.put); view.put(JobRows.queue(ended)) }
     val untouched = (jobOf(storage, first.jobId), state(fixture)("ch.job" -> first.jobId.toString)._2)

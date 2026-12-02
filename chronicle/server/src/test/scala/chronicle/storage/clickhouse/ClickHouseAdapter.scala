@@ -123,8 +123,7 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
     def instant(milliseconds: Long): Instant = Instant.ofEpochMilli(milliseconds)
     QueueSnapshot(instant(view.stamp), jobs.toList.map { job =>
       val source = sources(job.source)
-      QueueSnapshot.Row(ClaimRule.Job(job.id, job.source, job.revision, job.profile, job.state, job.attempts, job.until.map(instant), job.indexingEpoch, job.total,
-        Some(instant(job.waitingSince)), Some(job.bulk)), source.owner, source.head, source.tombstone)
+      QueueSnapshot.Row(job.ruled, source.owner, source.head, source.tombstone)
     }, owners.toMap)
   }
   def disable(user: String): Unit = storage.writing(Users.enable(_, user, false))
