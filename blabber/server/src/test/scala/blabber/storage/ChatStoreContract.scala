@@ -162,6 +162,37 @@ abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
     } yield ()
   }
 
+  check("indexSources stores the projection of each of its sources as indexSource of each in their order does: every one of them is found, of two projections of one source the later is the one the index holds, no source is a call that changes nothing, and nothing of a unit whose work threw is kept") { store =>
+    /** What the index finds of the room for each of the three words. */
+    def words: IO[(Long, Long, Long)] = store.read(t => (found(t, MainRoom, "harbour"), found(t, MainRoom, "quay"), found(t, MainRoom, "lantern")))
+    for {
+      alice <- agent(store, MainRoom, "alice", "pi:a1", "api")
+      // Three messages stored without a projection, each with the projection it would have.
+      sources <- store.transaction { t => (1 to 3).toVector.map { n =>
+        val room = t.lockRoom(MainRoom).getOrElse(fail("the room is absent"))
+        val message = chat(MainRoom, room.lastSeq + 1, alice, s"harbour $n", Start)
+        t.appendMessage(message, Some("request-" + message.seq), Vector.empty)
+        (room, message, MessageProjection.of(Projection, room, message))
+      } }
+      none <- words
+      thrown <- store.transaction { t => t.indexSources(sources.map(_._3)); throw new IllegalStateException("the work fails") }.attempt
+      dropped <- words
+      _ <- store.transaction(_.indexSources(Vector.empty))
+      nothing <- words
+      _ = assertEquals((none, thrown.isLeft, dropped, nothing), ((0L, 0L, 0L), true, (0L, 0L, 0L), (0L, 0L, 0L)))
+      _ <- store.transaction(_.indexSources(sources.map(_._3)))
+      all <- words
+      _ = assertEquals(all, (3L, 0L, 0L))
+      // The first message projected twice in one call, under two further versions (another chunk size is another
+      // version of a source) and with other words: what the index holds of it is what the later of the two says.
+      (room, first, _) = sources.head
+      again = Vector(4096 -> "quay first", 2048 -> "lantern second").map((chunk, body) => MessageProjection.of(blabber.retrieval.ProjectionPolicy(chunk), room, first.copy(body = body)))
+      _ <- store.transaction(_.indexSources(again))
+      later <- words
+      _ = assertEquals(later, (2L, 0L, 1L))
+    } yield ()
+  }
+
   /** Retention of one room through `store`: three messages and a participant that are due, a message and a participant
     * that are not. `expire` is called in units of work of its own until it answers that nothing more is left: a store
     * may delete all of it in one call or a part in each. */
@@ -194,10 +225,97 @@ abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
 
   check("expire, called until it answers that nothing more is left, deletes what it names and nothing else; its answers count what was deleted, and one that says more has deleted something")(expires)
 
-  check("a store that deletes one row a call keeps the same: it is asked once for each row, and each answer but the last says more") { plain =>
-    val store = new RowByRowExpiryStore(plain)
-    // Three messages and a participant, then the call that finds nothing.
-    expires(store).map(_ => assertEquals(store.calls.get, 5))
+  test(s"a store that deletes one row a call keeps the same: it is asked once for each row, and each answer but the last says more [${adapter.label}]") {
+    // The store that deletes in parts where the adapter puts it: under the adapter's own store where that is one
+    // around another, so that the units of the case reach the leg's store first.
+    run(adapter.around(new RowByRowExpiryStore(_)).use { (store, partial) =>
+      // Three messages and a participant, then the call that finds nothing.
+      expires(store).map(_ => assertEquals(partial.calls.get, 5))
+    })
+  }
+
+  check("a store refuses, by throwing, a write whose row breaks an invariant of the row itself, and nothing of the refused unit of work exists: a room out of shape, a participant whose columns do not match its kind, a message whose columns do not match its kind, a recipient named twice") { store =>
+    val described = agentOf("pi:x1")
+    def carol(kind: ParticipantKind, nick: String, displayName: String, agent: Option[AgentInfo], sessionKey: Option[String], accept: Accept): NewParticipant =
+      NewParticipant(MainRoom, "carol", nick, kind, displayName, agent, sessionKey, "", accept, 0, None, Start)
+    /** Appends `message` at the head the unit finds. */
+    def appended(message: Message, requestId: Option[String])(t: ChatTransaction): Unit = {
+      val found = t.lockRoom(MainRoom).getOrElse(fail("the room is absent"))
+      t.appendMessage(message.copy(seq = found.lastSeq + 1), requestId, Vector.empty)
+    }
+    for {
+      alice <- agent(store, MainRoom, "alice", "pi:a1", "api")
+      bob <- store.transaction(_.insertParticipant(NewParticipant(MainRoom, "bob", Syntax.PersonNick, ParticipantKind.Human, "Bob", None, None, "", Accept.Room, 0, None, Start)))
+      _ <- store.transaction(append(_, MainRoom, alice, "harbour kept", Start))
+      everything = (state(store, MainRoom, "harbour"), store.read(t => (t.roomIds, t.room(MainRoom).map(_.topic)))).tupled
+      before <- everything
+      said = chat(MainRoom, 0, alice, "harbour refused", Start)
+      spoken = Message(MainRoom, 0, MessageKind.Chat, bob.owner, Some(Sender(bob.id, bob.handle.text, bob.kind)), None, None, Vector.empty, "harbour refused", None, Start)
+      archived = Message(MainRoom, 0, MessageKind.System, "root", None, None, Some(SystemEvent.Archived), Vector.empty, "", None, Start)
+      topic = Message(MainRoom, 0, MessageKind.System, alice.owner, Some(Sender(alice.id, alice.handle.text, alice.kind)), alice.agent, Some(SystemEvent.Topic), Vector.empty, "harbour", None, Start)
+      toBob = Recipient(bob.id, bob.owner, bob.handle.text)
+      writes = Vector[(String, ChatTransaction => Any)](
+        "a room whose id is out of shape" -> (_.lockOrCreateRoom("Not A Room", RetentionDays, "alice", Start)),
+        "a room retained for no day" -> (_.lockOrCreateRoom("no-retention", 0, "alice", Start)),
+        "an agent session without its description" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "", None, Some("pi:x1"), Accept.Room))),
+        "an agent session without a session key" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "", Some(described), None, Accept.Room))),
+        "an agent session with neither" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "", None, None, Accept.Room))),
+        "an agent session whose key is not its description's" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "", Some(described), Some("pi:other"), Accept.Room))),
+        "an agent session with a display name" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "Carol", Some(described), Some("pi:x1"), Accept.Room))),
+        "an agent session with the person's nick" -> (_.insertParticipant(carol(ParticipantKind.Agent, Syntax.PersonNick, "", Some(described), Some("pi:x1"), Accept.Room))),
+        "a person with an agent's description" -> (_.insertParticipant(carol(ParticipantKind.Human, Syntax.PersonNick, "Carol", Some(described), None, Accept.Room))),
+        "a person with a session key" -> (_.insertParticipant(carol(ParticipantKind.Human, Syntax.PersonNick, "Carol", None, Some("pi:x1"), Accept.Room))),
+        "a person with another nick" -> (_.insertParticipant(carol(ParticipantKind.Human, "carol", "Carol", None, None, Accept.Room))),
+        "a person that accepts its own account alone" -> (_.insertParticipant(carol(ParticipantKind.Human, Syntax.PersonNick, "Carol", None, None, Accept.Own))),
+        "a person with an activity" -> (_.seen(bob.id, 0, Start, Some(Activity.Busy))),
+        "a Chat message without a sender" -> appended(said.copy(sender = None, agent = None), Some("refused-1")),
+        "a Chat message with an event" -> appended(said.copy(event = Some(SystemEvent.Topic)), Some("refused-2")),
+        "an agent session's message without its description" -> appended(said.copy(agent = None), Some("refused-3")),
+        "a person's message with an agent's description" -> appended(spoken.copy(agent = Some(described)), Some("refused-4")),
+        "a System message without an event" -> appended(archived.copy(event = None), None),
+        "a System message with a recipient" -> appended(archived.copy(to = Vector(toBob)), None),
+        "a System message that replies" -> appended(archived.copy(replyTo = Some(1)), None),
+        "an archive's message with a sender" -> appended(topic.copy(event = Some(SystemEvent.Archived), body = ""), None),
+        "an archive's message with a body" -> appended(archived.copy(body = "harbour"), None),
+        "a topic's message without a sender" -> appended(topic.copy(sender = None, agent = None), None),
+        "a message that names a recipient twice" -> appended(said.copy(to = Vector(toBob, toBob)), Some("refused-5")))
+      // Each in a unit of work of its own, which first changes the room's topic: what the store refused.
+      refused <- writes.traverse { (what, write) =>
+        store.transaction { t => t.lockRoom(MainRoom); t.setTopic(MainRoom, "refused"); write(t); () }.attempt.map(outcome => what -> outcome.isLeft)
+      }
+      _ = assertEquals(refused.filterNot(_._2).map(_._1), Vector.empty[String], "writes that the store did not refuse")
+      after <- everything
+      _ = assertEquals(after, before)
+      // The rows as they should be are kept: the checks refuse the departures, not the kinds.
+      _ <- store.transaction { t =>
+        t.insertParticipant(carol(ParticipantKind.Agent, "worker", "", Some(described), Some("pi:x1"), Accept.Room))
+        Vector(said.copy(to = Vector(toBob)) -> Some("kept-1"), spoken -> Some("kept-2"), topic -> None, archived -> None).foreach((message, requestId) => appended(message, requestId)(t))
+      }
+      kept <- store.read(t => (t.participants(MainRoom).map(_.handle.text), t.room(MainRoom).map(_.lastSeq)))
+      _ = assertEquals(kept, (Vector("alice/api", "bob/human", "carol/worker"), Some(5)))
+    } yield ()
+  }
+
+  check("a store refuses, by throwing, an agent session inserted with an acknowledged sequence below zero and a System message that carries a request id, and nothing of either unit of work exists; with the sequence at zero and without the request id each is kept") { store =>
+    val session = NewParticipant(MainRoom, "carol", "worker", ParticipantKind.Agent, "", Some(agentOf("pi:x1")), Some("pi:x1"), "", Accept.Room, -1, None, Start)
+    val archived = Message(MainRoom, 0, MessageKind.System, "root", None, None, Some(SystemEvent.Archived), Vector.empty, "", None, Start)
+    def appended(requestId: Option[String])(t: ChatTransaction): Unit = {
+      val found = t.lockRoom(MainRoom).getOrElse(fail("the room is absent"))
+      t.appendMessage(archived.copy(seq = found.lastSeq + 1), requestId, Vector.empty)
+    }
+    for {
+      alice <- agent(store, MainRoom, "alice", "pi:a1", "api")
+      _ <- store.transaction(append(_, MainRoom, alice, "harbour kept", Start))
+      everything = (state(store, MainRoom, "harbour"), store.read(_.room(MainRoom).map(_.topic))).tupled
+      before <- everything
+      below <- store.transaction { t => t.lockRoom(MainRoom); t.setTopic(MainRoom, "refused"); t.insertParticipant(session); () }.attempt
+      requested <- store.transaction { t => t.setTopic(MainRoom, "refused"); appended(Some("refused-1"))(t) }.attempt
+      after <- everything
+      _ = assertEquals((below.isLeft, requested.isLeft, after), (true, true, before))
+      _ <- store.transaction { t => t.insertParticipant(session.copy(ackedSeq = 0)); appended(None)(t) }
+      kept <- store.read(t => (t.participants(MainRoom).map(p => (p.handle.text, p.ackedSeq)), t.room(MainRoom).map(_.lastSeq)))
+      _ = assertEquals(kept, (Vector(("alice/api", 0), ("carol/worker", 0)), Some(2)))
+    } yield ()
   }
 
   check("a unit that the store refused for another writer, as too long or as too large leaves nothing: no room, participant, message, row of the index or acknowledgement") { plain =>
