@@ -17,6 +17,16 @@ until step 3.
 
 ## State and how to resume (2026-12-02 00:55 UTC, host clock)
 
+- **Update 2026-12-02 01:45 UTC (read this first): `main` is `291d7e19`**, landed at 01:41 UTC (Log). Where the
+  bullets below say that something is "not on `main`" or that a landing run is in progress, that is over: all of
+  it is on `main` except the follow-ups of F6a and of X2+X4 (merged on the integration branch at `eaa75d2c` and
+  `8ff09e3a`). Running now: S2-M-merge, F8c, S2-MD and S2-BD (designs, in review), S2-AP2's follow-up (in
+  review), H7 (Q287 answered: merge its commit when its reproduction is confirmed and reviewed), F6a-2. To start
+  next: F6c (Q288, to F6a-2's agent when it has delivered), X2b (the four advisories of X2+X4's follow-up, Log
+  01:35), then X1 (collection, Q278) and X3 (group commit, Q277), G4 (Q280), L1 and C1 (Q281), S2-M2 after
+  S2-M-merge. No owner decision is pending. **Later update, 02:00 UTC:** S2-AP2's follow-up is merged
+  (`a045b581`); G4, X2b and X1a are started (Log, 02:00 UTC, with ids); X3 follows X1a on the same core.
+
 - **Two histories exist; read this first.** On 2026-12-01 the owner asked for the local `main` to be rebased onto
   `origin/main` (`02d206d7`, six commits of another author in two pi-extension directories, which no local commit
   touched). The local history has merges that were resolved by hand, so it was not replayed by `git rebase` but
@@ -1168,6 +1178,122 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   **To put to the owner with Manure's design questions:** whether Manure's `Auth.current` should reconcile only
   in the deciding unit (a change of PostgreSQL's statements for a sign-in).
 
+- 2026-12-02 00:56 UTC: **a landing run of the integration head `291d7e19` was started** (background task
+  `bgt-374ccdd97e3a9e18` of the session; clean detached worktree `.worktrees/wt-ponygirls-land-291d7e19`): first
+  `build-checks.sh` builds the VM and browser checks one at a time, each at a load below 32
+  (`landing-291d7e19-1-prebuild/`), then `land-storage-ports-2.sh` (verify all, restart acceptance POOL, native
+  indexing recovery; `landing-291d7e19-1/`), which fast-forwards `main` only if all pass and `main` is still an
+  ancestor. 30 of the 69 members were not yet built on that tree.
+- 2026-12-02 01:00 UTC: **S2-BD started** (Blabber on the engine: design; B2's and S2-B's specification, the
+  waiting pull and live hints across processes, the migration tool, a slice plan; documents only): branch
+  `agent/blabber-clickhouse-design`, worktree `.worktrees/wt-ponygirls-blabber-clickhouse-design`, base `291d7e19`,
+  agent `5e877462-1388-4bb4-b0c5-25852244e1b0`, task run `9b239dd0-7d34-4010-87e9-dd66188885ba`.
+- 2026-12-02 01:25 UTC: **F6a's follow-up merged** at `eaa75d2c` (tip `2ea8c2ba`, approved, one round; the whole
+  build's `Test/compile` passed on the merge; main sources changed in Scaladoc only). The suite's own 2-minute
+  bound removed; Purge worded by precedence, with a PostgreSQL-only case in `UploadBoundaryTest` (an `open` held
+  at its owner's upload lock while a purge commits: a part is `gone`, the commit `content-mismatch` and recorded
+  Failed, `gone` only when the attempt holds the declared content); the admission rule as PostgreSQL keeps it;
+  the three amendments for the ClickHouse design's 2.4 in the inventory; eager removal of an ended attempt's
+  parts is no guarantee of the port (asserted after a pass; the takeover before a pass is a PostgreSQL-only
+  case); **a NUL in a declaration's display string confirmed**: `Uploads.declared` accepts it, PostgreSQL's
+  `open` fails `StorageFailure(Fault)` SQLSTATE 22P05 and starts no attempt, the route answers 500
+  `{"code":"unavailable"}` (a collector retries without end), the in-memory store accepts it, a direct `ingest`
+  of the same title is accepted (200). Not changed: with the owner as **Q288** (pending; recommended: the upload
+  accepts what ingest accepts). Its complete PostgreSQL run had one failure outside the branch:
+  `TransientPublicationTest`, "A3 parallel", line 235, at a load of 148; alone 16 of 16.
+- **Q287** (pending): that case samples a flickering state twice (`waiting` is a `def`; a backend in the
+  trigger's `pg_sleep` loop shows `PgSleep` only while it sleeps). Recommended: the assertion uses the
+  observation that ended the wait. Slice **H7** forces the mechanism and prepares that correction, unmerged
+  until the answer: branch `agent/chronicle-a3-parallel-sample`, worktree
+  `.worktrees/wt-ponygirls-chronicle-a3-parallel-sample`, base `eaa75d2c`, agent
+  `b4369893-e411-43da-a5e8-8b37990733e6`, task run `f9415d88-358c-46d6-b575-39777b30f538`. **A landing run can
+  meet this case** (`chronicle-backend-full`); if it fails there and only there, that is this defect: do not
+  re-run before Q287 is answered and H7 merged.
+- **F6a-2** started (four advisories of the follow-up's review: the inventory beside a purge; `upload-busy`
+  precedes the tombstone for an `open` and an `ingest`; two comparisons restored; the maintenance contract's
+  case restated to what the port guarantees): branch `agent/chronicle-uploads-review2`, worktree
+  `.worktrees/wt-ponygirls-chronicle-uploads-review2`, base `eaa75d2c`, agent
+  `18bc46d3-a897-4422-89ba-df04c11e4d12`, task run `d533869a-40c2-41af-befc-1af5521f3fe1`.
+- Decision ids: other sessions took Q284 to Q286; mine are Q287 and Q288.
+- 2026-12-02 01:35 UTC: **X2+X4's follow-up merged** at `8ff09e3a` (tip `65c222fa`, approved, one round; the whole
+  build's `Test/compile` passed on the merge). A `within` above the engine's statement bound is refused before
+  anything is sent; the settings scan run against the new reads (1,692 settings at 2,930 values against 6
+  statement shapes, 17,565 statements, on 26.10.4.207: only `filter` changes an answer, which was known; nothing
+  new is sent); `AnswerTooLarge(measured, most)`, a subtype of `IllegalArgumentException`; **`getAll` is bounded
+  at 256 keys and 64 ranges**: the server refuses the earlier 1,024 with 128 (HTTP 500 "Too many form fields":
+  a request takes 1,000 fields, `http_max_fields`); the kill case of `RandomisedSuite` byte for byte as at
+  `a0823f7b` (14.2 s), the additions in a second kill case (21.6 s). Engine suites 13 suites, 238 cases; 21
+  requests byte-identical to `a0823f7b`.
+  **Left by its review, to be done as slice X2b before X1 builds on the engine** (not started: the landing run
+  has the host): (1) the scan has no variant that finds nothing (experiment 21 paired each read with one; the two
+  settings it found for aggregates changed only those): add reads that find nothing, reads whose rows exceed
+  `most`, a table of several prefixes over no row, and build the own-rows request at the replay's head; (2) a
+  `within` equal to the client's wait, when the wait is the smaller bound, fails `store-unavailable`, not
+  `unit-too-long`: require it strictly below, or say so; (3) the server's limit is on a request's fields, so
+  count fields where a statement is built or sent and refuse above 1,000 before sending, for an adapter's own
+  statement too (eight declared tables of 128 prefixes are 1,071 fields and fail `store-unavailable` today),
+  and amend the Chronicle design's 4.5 (a group of 512 keys needs two calls at 256); (4) the statement bound of
+  262,144 bytes was never sent to a server, and the server lists `http_max_field_value_size = 131072`: send a
+  call near the bound made of several long keys and one with a single parameter above 131,072 bytes; if
+  refused, bound a parameter's size where the statement is built (`get`, `range`, `select` too).
+- 2026-12-02 01:45 UTC: **Q287 answered, option 1**: the assertion of "A3 parallel" uses the observation that ended
+  its wait (one sample); H7's prepared commit is merged once its forced reproduction confirms the mechanism and
+  its review passes. **Q288 answered, option 1**: the upload protocol accepts what direct ingest accepts: the
+  declaration is stored in a form that holds a NUL in a display string (the projection ingest applies, used for
+  the binding comparison too), with a contract case on both stores; the in-memory store follows. Slice **F6c**,
+  to be given to F6a-2's agent when F6a-2 has delivered (the same files).
+- 2026-12-02 01:32 UTC: the landing run's `scripts/verify all` passed on `291d7e19` (exit 0; 26 member checks
+  built, 41 reused); its restart acceptance started at 01:32:58.
+- 2026-12-02 01:41 UTC: **LANDED: `main` `029ee4eb` -> `291d7e19`** (`land-storage-ports-2.sh` on a clean detached
+  worktree, after the VM and browser checks had been built one at a time at a load below 32): `scripts/verify
+  all` exit 0 (26 member checks built, 41 reused): `chronicle-backend-full` 223 suites, 2,245 cases; `haystack-jvm`
+  65 / 1,037; `haystack-clickhouse-jvm` 21 / 311; both native Haystack lanes 42; `shared-jvm` 72 / 749;
+  `service-auth-clickhouse-jvm` 10 / 184; `clickhouse-runtime-jvm` 13 / 227; `retrieval-clickhouse-jvm` 13 / 93;
+  `blabber-jvm` 38 / 970; `haystack-clickhouse-vm` built in 718 s. Restart acceptance POOL: cases 1, 2, 2b, 3a,
+  3b, 4, 5, 6 PASS (457 s). Native indexing recovery exit 0. Logs `.local/storage-ports/landing-291d7e19-1/` and
+  `landing-291d7e19-1-prebuild/`. `main` is 269 commits ahead of `origin/main` (`5437f56a`); not pushed by me.
+  On `main` now: the account port without derivations inside a unit (Q266); Haystack selecting its store by
+  configuration, its native lane on ClickHouse, the module options, the managed ClickHouse provider, a start
+  that costs what changed, the canonical projection (Q274); Blabber's ports for a second store and its coarse
+  pull (Q271); Chronicle's epochs, maintenance, lifecycle, search and uploads behind ports; the engine's scope
+  and several reads in one statement; the harness corrections; the designs for Chronicle on the engine and for
+  Chronicle's accounts on the shared library. On the integration branch beyond `main` (13 commits): the
+  follow-ups of F6a and of X2+X4, and plan commits.
+- 2026-12-02 01:55 UTC: **S2-AP2's follow-up merged** (tip `ab40e278`, approved, one round; tests, READMEs and
+  evidence only; `Test/compile` passed on the merge). Haystack's `AccountHttpContract.seam` passes its
+  `FastHasher` through `UnitsOpen.hasher` (with the imperative core made to derive inside its unit 5 of 9 cases
+  fail on each of three legs; without the hook 0 of 9); the three derivation-count cases of
+  `AccountPlaneContract` assert units too (2 per admitted wrong password, 0 for a refused, turned-away or
+  second-use attempt); the README says why Blabber's legs carry the guard and one case (its PostgreSQL
+  composition under the whole contract was judged not small and not attempted) and records Manure's double
+  reconciliation. Suites: shared 72 / 749, accounts-clickhouse 10 / 184, Haystack 65 / 1,037 and 21 / 311.
+  Left by its review, none blocking: the guard covers the suites built on `ContractSuite` and `ChatSuite` only
+  (the contract's own legs are held by their unit counts; Manure's suites are not under it): say so when the
+  README paragraph is next edited; the changed guard has not run on Blabber's runner or the provisioned lane
+  (the next landing's `blabber-jvm` and `haystack-clickhouse-provisioned-jvm` cover it).
+  **For the owner, with Manure's design (S2-MD):** Manure's first declared sign-in after a changed configuration
+  reconciles the directory (locks, upserts, session deletions, token revocation and pruning) in a unit that is
+  then rolled back and done again. Proposal: no reconciliation in the unit that holds no derivation
+  (`manure.Accounts.signIn`), 10 statements instead of 11 for a declared sign-in; a sign-in that needs a second
+  derivation would still reconcile in its middle unit; the cleaner form splits verification from `establish` in
+  the shared module. A change of PostgreSQL's statements, so the owner's decision.
+- 2026-12-02 02:00 UTC: started on `a045b581` (the integration head after S2-AP2's follow-up):
+  **G4** (Q280: the token issue judges the master switch inside its unit; a second gate for the derivations of
+  signed-in users): branch `agent/account-switch-and-gate`, worktree
+  `.worktrees/wt-ponygirls-account-switch-and-gate`, agent `3ff35816-4c1e-4d44-9b64-ee564cf571d7`, task run
+  `c860515b-f070-4555-bf87-cfa81edbcac8`;
+  **X2b** (the engine refuses a request the server would refuse: the 1,000-field limit counted for every
+  statement, the size limits found by running, a `within` strictly below the client's wait, the scan's
+  nothing-found variants): branch `agent/engine-request-limits`, worktree
+  `.worktrees/wt-ponygirls-engine-request-limits`, agent `d067d2fd-e34f-48d5-9474-691c66f216bc`, task run
+  `b2f3127a-46ed-469d-bc8c-22b631a083f1`;
+  **X1a** (collection in the engine and the provider's two grants, Q278; the services' daily pass and operator
+  command are X1b): branch `agent/engine-collection`, worktree `.worktrees/wt-ponygirls-engine-collection`, agent
+  `eea1db9c-ed39-4b6f-b824-2aa4641f8d8b`, task run `39dd77bb-63bd-4a44-bbf0-9636f32ab37e` (queued behind the
+  session's agent capacity when started).
+- Still running: S2-M-merge `d01a2508-…` / `73d0b741-…`; F8c `9cf65987-…` / `849f3d60-…`; S2-MD `679c1b28-…` /
+  `161d47ac-…` (review round 2); S2-BD `5e877462-…` / `9b239dd0-…` (in review); H7 `b4369893-…` / `f9415d88-…`;
+  F6a-2 `18bc46d3-…` / `d533869a-…`. Last `wait_agent` cursor about 49431.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 

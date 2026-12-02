@@ -820,8 +820,8 @@ final class UnitMachineSuite extends munit.FunSuite {
     assertEquals((twice.script.commits.size, twice.script.finished), (1, true))
   }
 
-  test("what one call of several reads may ask and be answered: 1 024 keys, 128 ranges, a statement of 262 144 bytes, rows that measure a sixth of the answer bound; beyond each it is refused and the unit goes on") {
-    assertEquals(ReadLimits.of(EngineConfig.ProductionAnswerBytes), ReadLimits(1024, 128, 262144, (64L * 1024 * 1024 - 512) / 6))
+  test("what one call of several reads may ask and be answered: 256 keys, 64 ranges, a statement of 262 144 bytes, rows that measure a sixth of the answer bound; beyond each it is refused and the unit goes on") {
+    assertEquals(ReadLimits.of(EngineConfig.ProductionAnswerBytes), ReadLimits(256, 64, 262144, (64L * 1024 * 1024 - 512) / 6))
     val b = bench()
     begin(b, 0)
       // The three bounds of what is asked are refused before a statement is sent: the first statement is the one at the bounds.
@@ -830,20 +830,20 @@ final class UnitMachineSuite extends munit.FunSuite {
       .step { case Sent.Other(_) => rows(frame(Nil, weight = Some(Most + 1))) }
       .step { case Sent.Other(_) => rows(frame(List(("item", "a", "1")))) }
       .step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
-    val keys = (1 to 1025).map(index => "item" -> s"k$index")
-    val ranges = (1 to 129).map(index => all("item", s"p$index/"))
+    val keys = (1 to 257).map(index => "item" -> s"k$index")
+    val ranges = (1 to 65).map(index => all("item", s"p$index/"))
     // A character of four bytes in UTF-8 travels in twelve: ten keys of 2 000 such characters are within the bound, eleven beyond it.
     val long = (1 to 11).map(index => "item" -> ("😀" * 2000 + index))
     assertEquals(b.unit { unit =>
       val refusals = List(() => unit.getAll(keys, Nil), () => unit.getAll(Nil, ranges), () => unit.getAll(long, Nil)).map(call => intercept[IllegalArgumentException](call()).getMessage)
-      unit.getAll(keys.take(1024), ranges.take(128))
+      unit.getAll(keys.take(256), ranges.take(64))
       unit.getAll(long.take(10), Nil)
       val large = intercept[IllegalArgumentException](unit.getAll(List("item" -> "a"), Nil)).getMessage
       // The unit goes on: it reads again and commits.
       val again = unit.getAll(List("item" -> "a"), Nil).rows.map(_.map(_.body))
       unit.put(row("item", "b", "written after the refusals"))
       (refusals, large, again)
-    }, Right((List("requirement failed: getAll: more than 1024 keys", "requirement failed: getAll: more than 128 ranges", "requirement failed: getAll: the statement is longer than 262144 bytes"),
+    }, Right((List("requirement failed: getAll: more than 256 keys", "requirement failed: getAll: more than 64 ranges", "requirement failed: getAll: the statement is longer than 262144 bytes"),
       s"getAll: the rows found measure ${Most + 1} bytes, more than $Most", Vector(Some("1")))))
     ended(b)
     // Malformed text and an unbounded range are refused as for a key and a range read; nothing is sent.
@@ -874,5 +874,36 @@ final class UnitMachineSuite extends munit.FunSuite {
     val text = new String(plain.script.requests.last.body, java.nio.charset.StandardCharsets.UTF_8)
     assert(text.contains("WHERE kind = {snapshot_kind_0:String} AND (startsWith(key, {snapshot_prefix_0:String}) OR startsWith(key, {snapshot_prefix_0_1:String})) AND seq <= {snapshot_head:UInt64}"), text)
     assert(text.contains("WHERE kind = {snapshot_kind_1:String} AND startsWith(key, {snapshot_prefix_1:String}) AND seq <= {snapshot_head:UInt64}"), text)
+  }
+
+  test("a statement's own time bound above the engine's bound for a statement is refused where the unit runs it: nothing is sent and the unit goes on; at the engine's bound it travels") {
+    val counted = SnapshotQuery("SELECT count() AS n FROM items", List(SnapshotTable("items", "item", "")), Nil)
+    // The bench's engine lets a statement run 20 s and its client waits 25 s, as production's.
+    val b = bench()
+    begin(b, 0).step { case Sent.Other(_) => rows("""{"n":"2"}""") }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit { unit =>
+      val refused = List(20001.millis, 25.seconds, 26.seconds, 1.hour).map(bound => intercept[IllegalArgumentException](unit.select(counted.copy(within = Some(bound)))(_.whole("n"))).getMessage)
+      val atTheBound = unit.select(counted.copy(within = Some(20.seconds)))(_.whole("n"))
+      unit.put(row("item", "a", "written after the refusals"))
+      (refused.distinct, atTheBound)
+    }, Right((List("requirement failed: a statement's own bound is at most the engine's bound for a statement, 20 s"), Vector(2L))))
+    ended(b)
+    assertEquals(b.script.requests.size, 5, "a registration, the opening read, the one statement at the bound, the block and its read-back")
+    assertEquals(b.script.requests(2).query.filter(_._1 == "max_execution_time"), List("max_execution_time" -> "20.000"))
+    // The bound is the configured one: an engine whose statements may run 3 s refuses 4 s and takes 3 s; and one whose
+    // client waits 5 s for an answer, less than its server lets a statement run, refuses 6 s and takes 5 s.
+    List(StatementLimits(3, 25.seconds) -> 3, StatementLimits(20, 5.seconds) -> 5).foreach { (limits, most) =>
+      val script = new Script
+      script.step { case Sent.Open => opened(0, Stamp0) }.step { case Sent.Other(_) => rows("""{"n":"0"}""") }
+      var asked = 0
+      val client = new ClickHouseClient(script, "db", limits, () => { asked += 1; s"query-$asked" })
+      val reader = new Reader(client, Limits, new ManualPace, new Staging(client, () => "stage"), new FaultLatch)
+      assertEquals(reader.run { unit =>
+        val refused = intercept[IllegalArgumentException](unit.select(counted.copy(within = Some((most + 1).seconds)))(_.whole("n"))).getMessage
+        refused -> unit.select(counted.copy(within = Some(most.seconds)))(_.whole("n"))
+      }, s"requirement failed: a statement's own bound is at most the engine's bound for a statement, $most s" -> Vector(0L))
+      assert(script.finished, script.problems)
+      assertEquals(script.requests.last.query.filter(_._1 == "max_execution_time"), List("max_execution_time" -> s"$most.000"))
+    }
   }
 }

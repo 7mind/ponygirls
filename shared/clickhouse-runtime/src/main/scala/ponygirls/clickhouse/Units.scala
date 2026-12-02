@@ -30,8 +30,25 @@ final case class KeyRange(kind: String, prefix: String, beyond: Option[String], 
   * of each range asked, its rows in the range's order. */
 final case class Found(rows: Vector[Option[Row]], ranges: Vector[Vector[Row]])
 
-/** What one [[ReadView.getAll]] may ask and be answered. Beyond any of them the call is refused with an
-  * `IllegalArgumentException` that names the bound; nothing is wrong with the unit, which may read otherwise.
+/** One [[ReadView.getAll]] found rows that measure more than one call may be answered ([[ReadLimits.answerBytes]]).
+  *
+  * Of the bounds of a call it is the one a caller cannot keep by itself: it depends on what the store holds, not on
+  * what was asked. So it has this type of its own, which an adapter matches to read the same keys and ranges by
+  * [[ReadView.get]] and [[ReadView.range]], or in smaller calls; nothing is wrong with the unit, whose snapshot the
+  * call did not leave. What a caller got wrong (too many keys or ranges, a statement too long, malformed text) is
+  * refused with an `IllegalArgumentException` that is not of this type. This type is itself an
+  * `IllegalArgumentException`, as the refusal was before it had a type: match it first.
+  *
+  * @param measured what the rows found measure, by the engine's measure of a block (512 bytes a row and its text)
+  * @param most the most that the rows of one call may measure
+  */
+final class AnswerTooLarge private[clickhouse] (val measured: Long, val most: Long)
+  extends IllegalArgumentException(s"getAll: the rows found measure $measured bytes, more than $most")
+
+/** What one [[ReadView.getAll]] may ask and be answered. Beyond one of the three bounds of what is asked the call is
+  * refused with an `IllegalArgumentException` that names the bound, before anything is sent: the caller asked too
+  * much. Beyond the fourth, which depends on the rows the store holds, it is refused with [[AnswerTooLarge]]. Either
+  * way nothing is wrong with the unit, which may read otherwise.
   *
   * @param keys the keys of one call
   * @param ranges the ranges of one call
@@ -41,10 +58,20 @@ final case class Found(rows: Vector[Option[Row]], ranges: Vector[Vector[Row]])
   */
 final case class ReadLimits(keys: Int, ranges: Int, statementBytes: Int, answerBytes: Long)
 object ReadLimits {
-  /** A group of 64 units that each compare eight rows and read two ranges (the Chronicle design's 4.1 and 4.5) asks
-    * 512 keys and 128 ranges. */
-  val MaxKeys = 1024
-  val MaxRanges = 128
+  /** What the server takes of one call. A request of ClickHouse's HTTP interface has 1 000 fields at the most (its
+    * `http_max_fields`, at its default; observed on 26.10.4.207: a statement of 1 000 fields is answered, one of
+    * 1 001 is refused with HTTP 500, "Too many form fields", before any of it is read). A call's statement travels in
+    * the 37 fields of every such statement of the engine (its settings and its query id), three of the snapshot and
+    * the bound, and its parameters: one for each kind among the keys, one for each key, and three for each range, or
+    * four when it has a bound. 256 keys and 64 ranges are 808 fields at the most (every key of a kind of its own,
+    * every range beyond a key), which leaves room for what the engine may come to send with every statement.
+    *
+    * The first form of these bounds, 1 024 keys and 128 ranges, had not been sent to a server. Sent, that call is
+    * refused: it has 1 449 fields. A group of 32 units that each compare eight rows and read two ranges (the Chronicle
+    * design's 4.1 and 4.5) asks 256 keys and 64 ranges; a larger group reads in several calls, or needs keys that
+    * travel otherwise than as a parameter each. */
+  val MaxKeys = 256
+  val MaxRanges = 64
   /** ClickHouse's default `max_query_size`, the text the server's parser takes; a request line of that size is a
     * quarter of the server's default bound for one (`http_max_uri_size`). */
   val MaxStatementBytes = 262144
@@ -68,10 +95,13 @@ final case class SnapshotTable(name: String, kind: String, prefix: String, also:
     require(name.matches(Endpoint.Identifier) && !name.startsWith(SnapshotQuery.Reserved) && !SnapshotQuery.Tables.contains(name), "invalid snapshot table name")
     Rows.requireName(kind)
     prefixes.foreach(Rows.requireText)
-    require(prefixes.size <= ReadLimits.MaxRanges, s"more than ${ReadLimits.MaxRanges} prefixes")
+    require(prefixes.size <= SnapshotTable.MaxPrefixes, s"more than ${SnapshotTable.MaxPrefixes} prefixes")
   }
 }
 object SnapshotTable {
+  /** The prefixes of one table: each is a parameter of the statement, of which a request holds 1 000 at the most with
+    * everything else it carries ([[ReadLimits.MaxKeys]]). */
+  val MaxPrefixes = 128
   /** The table of the rows of `kind` whose keys start with one of `prefixes`, of which there is at least one. */
   def under(name: String, kind: String, prefixes: List[String]): SnapshotTable = {
     require(prefixes.nonEmpty, "a snapshot table has a prefix")
@@ -84,10 +114,19 @@ object SnapshotTable {
   * through `tables`, by their names, and takes its values through `parameters` (`{name:Type}` in the text; names that
   * start with `snapshot_` are the engine's). See [[ReadView.select]] for what it may assume and must not do.
   *
-  * `within` is a bound of its own for this statement, in whole milliseconds and at most an hour: the server ends the
-  * statement once it has run that long, and the read then fails `unit-too-long`, as a read after the snapshot's
-  * deadline does (it ends the unit). Without it the statement has the bound of every statement of the engine, after
-  * which it fails `store-unavailable`. */
+  * `within` is a bound of its own for this statement, in whole milliseconds: the server ends the statement once it has
+  * run that long, and the read then fails `unit-too-long`, as a read after the snapshot's deadline does (it ends the
+  * unit). Without it the statement has the bound of every statement of the engine, after which it fails
+  * `store-unavailable`.
+  *
+  * It is at most the engine's bound for every statement (`StatementLimits.serverSeconds`, 20 s in production): a bound
+  * of its own ends a statement earlier, it never lets one run longer. A larger one is refused with an
+  * `IllegalArgumentException` where the unit runs the statement ([[ReadView.select]]), before anything is sent, and the
+  * unit goes on. The reason is the client's wait, which is every statement's (`StatementLimits.deadline`, 25 s in
+  * production, above the engine's bound and not far): a statement that the server let run longer would be given up by
+  * the client first, as `store-unavailable` and not as the `unit-too-long` promised here, and would run on at the
+  * server. For the same reason it is no longer than that wait, in an engine whose client waits less than its server
+  * lets a statement run. */
 final case class SnapshotQuery(text: String, tables: List[SnapshotTable], parameters: List[(String, Parameter)], within: Option[FiniteDuration] = None) {
   private[clickhouse] def validate(): Unit = {
     within.foreach(bound => require(bound >= 1.milli && bound <= 1.hour && bound.toMicros % 1000 == 0, "invalid statement bound"))
@@ -141,12 +180,14 @@ trait ReadView {
     * answer: the read fails `store-unavailable` and the unit with it, as for every read answered otherwise than by the
     * server's answer to its statement.
     *
-    * Bounds ([[ReadLimits]]). A call asks at most 1 024 keys and 128 ranges, its statement travels in at most
+    * Bounds ([[ReadLimits]]). A call asks at most 256 keys and 64 ranges, its statement travels in at most
     * 262 144 bytes, and the rows its statement returns measure at most a sixth of the engine's answer bound (512 bytes
     * a row and its text): the rows of the keys the unit did not write itself and, of each range, its first rows, as
-    * many as its limit and the unit's own writes inside it. A call beyond one of them is refused with an
-    * `IllegalArgumentException` that names it, the first three before anything is sent. Such a refusal is no failed
-    * read: the unit may go on and read in smaller calls.
+    * many as its limit and the unit's own writes inside it. A call beyond one of the first three is refused with an
+    * `IllegalArgumentException` that names it, before anything is sent: the caller asked too much. A call whose rows
+    * measure too much is refused with [[AnswerTooLarge]], a type of its own, because it depends on what the store
+    * holds and a caller cannot know it beforehand: an adapter matches that type and reads the same keys and ranges by
+    * [[get]] and [[range]]. Neither refusal is a failed read: the unit goes on.
     *
     * Failures. Those of [[get]] and [[range]]: `unit-too-long` after the snapshot's deadline, `store-unavailable`
     * otherwise; each ends the unit. */
@@ -178,7 +219,8 @@ trait ReadView {
     * and not afterwards.
     *
     * Failures. `unit-too-long` after the snapshot's deadline, and when the statement ran for the bound it was given
-    * ([[SnapshotQuery.within]]). `store-unavailable` when the server or the network
+    * ([[SnapshotQuery.within]]; a bound above the engine's bound for every statement is refused here with an
+    * `IllegalArgumentException`, before anything is sent). `store-unavailable` when the server or the network
     * failed, when a row could not be read by `decode` ([[UnreadableAnswer]]), and when the server refused the statement
     * (then with the server's exception code, for example 62 for a syntax error: that is the adapter's fault, reported
     * the same way). Each of these ends the unit: it will not commit. What `decode` throws of its own is passed on. */
@@ -494,8 +536,8 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
     * one of `ranges`), a key with one value however often it is held, and that measure what the row says they
     * measure. Anything else is no answer ([[Answer.Unreadable]]), in particular no row at all: absence is told by the
     * one row, never by its lack.
-    * @throws IllegalArgumentException when the statement or the rows found are beyond the bounds of one call; the read
-    *   has not failed then */
+    * @throws IllegalArgumentException when the statement is beyond the bound of one call, and as [[AnswerTooLarge]]
+    *   when the rows found are; the read has not failed then */
   def all(keys: Vector[(String, String)], ranges: Vector[(KeyRange, Long)]): Map[(String, String), Row] = {
     val statement = Statements.all(at, keys, ranges, limits.answerBytes)
     require(Statements.travelled(statement) <= limits.statementBytes, s"getAll: the statement is longer than ${limits.statementBytes} bytes")
@@ -514,8 +556,7 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
       weight -> byKey
     }
     answers match {
-      case Vector((weight, _)) if weight > limits.answerBytes =>
-        throw new IllegalArgumentException(s"getAll: the rows found measure $weight bytes, more than ${limits.answerBytes}")
+      case Vector((weight, _)) if weight > limits.answerBytes => throw new AnswerTooLarge(weight, limits.answerBytes)
       case Vector((_, found)) => found
       // One row is the answer, also when nothing was found: none, or several, is no answer.
       case _ => failed(Answer.Unreadable)
@@ -524,8 +565,12 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
   private def row(kind: String, record: Record): Row = Row(kind, record.text("key"), record.text("body"), Columns(record.text("s1"), record.text("s2"),
     record.whole("n1"), record.whole("n2"), record.whole("t1"), record.texts("a1"), record.texts("a2")))
 
-  def select[A](query: SnapshotQuery, own: String => Vector[Change])(decode: Record => A): Vector[A] =
+  def select[A](query: SnapshotQuery, own: String => Vector[Change])(decode: Record => A): Vector[A] = {
+    // A bound of its own ends a statement earlier than the engine ends every statement, never later: the client waits
+    // for this statement as for any other, and would give up one that the server let run longer.
+    query.within.foreach(bound => require(bound <= client.bound, s"a statement's own bound is at most the engine's bound for a statement, ${client.bound.toSeconds} s"))
     rows(Statements.select(at, query, own), bounded = query.within.nonEmpty)(record => try decode(record) finally record.close())
+  }
   def point(kind: String, key: String): Option[Row] =
     rows(Statements.point(at, kind, key))(record => (record.whole("deleted"), row(kind, record))).headOption.collect { case (0, found) => found }
   def range(range: KeyRange, own: Vector[Change]): Vector[Row] = rows(Statements.range(at, range, own))(row(range.kind, _))
