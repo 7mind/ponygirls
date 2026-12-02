@@ -14,7 +14,7 @@
       flake = false;
     };
     crawl4ai = {
-      url = "github:unclecode/crawl4ai/v0.9.5";
+      url = "github:unclecode/crawl4ai/v0.9.6";
       flake = false;
     };
     openai-codex-plugin = {
@@ -211,7 +211,7 @@
             }).config;
             evalPi = evalPiWithModules [ ];
             evalWorktree = piExtra: evalPi piExtra { };
-            historianDefaultModel = { provider = "openai-codex"; id = (import ./nix/lib/pi-catalog.nix).latestCodexSolModel (pkgs.callPackage ./nix/pkg/pi-coding-agent/package.nix { }); thinking = "medium"; };
+            historianDefaultModel = { provider = "openai-codex"; id = (import ./nix/lib/pi-catalog.nix).latestCodexSolModel; thinking = "medium"; };
             historianOptions = { journalRoot = "/srv/pi-journals"; model = { provider = "fixture"; id = "custom"; thinking = "high"; }; };
             historianConfigured = evalPi { } historianOptions;
             historianUnconfigured = evalPi { } { model = null; };
