@@ -294,7 +294,8 @@ lazy val chronicleTestGrouping: Option[TestGrouping] = sys.env.get("CHRONICLE_TE
 lazy val chronicleTestGroupingSettings: Seq[Setting[?]] = chronicleTestGrouping.toSeq.flatMap { grouping =>
   Seq(
     Test / testGrouping := Def.uncached {
-      val tests = (Test / definedTests).value
+      // The suites of ClickHouseSuites are no suites of Test (its filter): they take no place in a group either.
+      val tests = (Test / definedTests).value.filterNot(test => onClickHouse(test.name))
       val fork = (Test / forkOptions).value
       val log = streams.value.log
       TestGroups.assign(tests, chronicleIsolatedSuites, grouping.databases.size, grouping.seed).zipWithIndex.map { case (group, i) =>
