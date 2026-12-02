@@ -855,6 +855,14 @@ final class UnitMachineSuite extends munit.FunSuite {
     ended(b)
   }
 
+  test("the two bounds of a call of several reads are held against the fields the server takes of one request: the largest call, every key of a kind of its own and every range beyond a key, is a request of 808 fields, counted on the request itself") {
+    val b = bench()
+    b.script.step { case Sent.Open => opened(7, Stamp0) }.step { case Sent.Other(_) => rows(frame(Nil)) }
+    b.reader.run(_.getAll((1 to 256).map(index => s"kind$index" -> "key"), (1 to 64).map(index => KeyRange("item", s"p$index/", Some(s"p$index/a"), 1, reverse = index % 2 == 0))))
+    ended(b)
+    assertEquals((b.script.requests.last.query.size, ReadLimits.LargestCallFields, RequestLimits.server.fields), (808, 808, 1000))
+  }
+
   test("a statement's own time bound travels as its max_execution_time, once, and only its end at that bound is the unit's unit-too-long; a table of several prefixes is one term for each") {
     val counted = SnapshotQuery("SELECT count() AS n FROM items", List(SnapshotTable.under("items", "item", List("p/", "q/")), SnapshotTable("heads", "head", "h/")), Nil)
     def read(query: SnapshotQuery, reply: Reply): (Bench, Either[String, Vector[Long]]) = {
