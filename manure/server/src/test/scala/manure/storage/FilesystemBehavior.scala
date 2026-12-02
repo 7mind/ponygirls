@@ -361,6 +361,15 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
     override def hashCode: Int = hash
     override def equals(other: Any): Boolean = other.isInstanceOf[Alike]
   private def alike(label: String)(work: => Unit): Actor = new Actor(label, () => work, new Alike(_, _))
+  /** A closer's thread with an `interrupt` of its own: when the thread calls it on itself, as a close does that
+    * restores an interrupt, it first does what the scenario gives it.
+    */
+  private final class Restoring(work: Runnable, label: String, restore: () => Unit) extends Thread(work, label):
+    override def interrupt(): Unit =
+      if Thread.currentThread() eq this then restore()
+      super.interrupt()
+  private def restoring(label: String, restore: () => Unit)(work: => Unit): Actor =
+    new Actor(label, () => work, new Restoring(_, _, restore))
   /** A scenario of the lease runs on a thread of its own, which its case waits for with a bound longer than any
     * wait inside it: whatever a wrong lease blocks, and wherever, the case fails and the cases after it run.
     */
@@ -681,6 +690,75 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
         closes(exclusive)
         directory.close()
       finally refused.countDown()
+    }
+  }
+
+  leaseTest("shared lease: an interrupted close restores the interrupt after it has given the count back and left the lease: a thread whose interrupt needs the directory's monitor does not hold a body's entry") {
+    fixture { temp =>
+      val directory = ConfinedDirectory.open(temp, bridge)
+      val exclusive = directory.lease()
+      val shared = directory.lease(RootLeaseKind.Shared)
+      val events = new ConcurrentLinkedQueue[String]
+      val inside, release, restores, exclusiveInside = new CountDownLatch(1)
+      try
+        val body = actor("the body of the shared lease")(shared.run { inside.countDown(); held(release, "the body is let go") })
+        reached(inside, "the body is inside")
+        // The closer's own interrupt waits until a body of the exclusive lease holds the directory's monitor,
+        // then asks for a directory operation.
+        val close = restoring("the close", () => {
+          restores.countDown()
+          held(exclusiveInside, "a body of the exclusive lease is inside")
+          directory.forceRootDirectory()
+          events.add("the closer's interrupt had the directory")
+        }) {
+          shared.close()
+          events.add(if Thread.interrupted() then "the close returned, its interrupt kept" else "the close returned")
+        }
+        close.waits()
+        close.interrupt()
+        release.countDown()
+        body.ended()
+        reached(restores, "the close restores its interrupt")
+        // Inside the directory's monitor, this body asks the shared lease for an entry. A closer that restored
+        // its interrupt with the lease's monitor held would wait for this body, which would wait for it.
+        actor("the body of the exclusive lease") {
+          exclusive.run {
+            exclusiveInside.countDown()
+            intercept[ClosedChannelException](shared.run(events.add("a body of the closed lease was entered")))
+            events.add("the body of the exclusive lease ended")
+          }
+        }.ended()
+        close.ended()
+        assertEquals(events.asScala.toVector, Vector("the body of the exclusive lease ended",
+          "the closer's interrupt had the directory", "the close returned, its interrupt kept"))
+        closes(exclusive)
+        directory.close()
+      finally
+        release.countDown()
+        exclusiveInside.countDown()
+    }
+  }
+
+  leaseTest("shared lease: an interrupted close whose thread's interrupt throws has closed the lease and given the count back all the same") {
+    fixture { temp =>
+      val directory = ConfinedDirectory.open(temp, bridge)
+      val lease = directory.lease(RootLeaseKind.Shared)
+      val inside, release = new CountDownLatch(1)
+      try
+        val body = actor("the body")(lease.run { inside.countDown(); held(release, "the body is let go") })
+        reached(inside, "the body is inside")
+        val close = restoring("the close", () => throw new UnsupportedOperationException("interrupt")) {
+          assertEquals(intercept[UnsupportedOperationException](lease.close()).getMessage, "interrupt")
+        }
+        close.waits()
+        close.interrupt()
+        release.countDown()
+        body.ended()
+        close.ended()
+        intercept[ClosedChannelException](lease.run(1))
+        // The count is back: the directory closes. Left with the closer's failure, it would refuse for ever.
+        directory.close()
+      finally release.countDown()
     }
   }
 
