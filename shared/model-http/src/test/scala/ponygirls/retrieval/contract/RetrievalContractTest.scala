@@ -456,17 +456,17 @@ abstract class RetrievalContractTest extends BackendSuite {
     assertEquals(store.read(_.outstanding(sources)),Outstanding(Set.empty,Set.empty))
     val ordered=longestIds.sortBy(id => Base64.getUrlEncoder.withoutPadding.encodeToString(id.getBytes(UTF_8)))
     val t0=Instant.parse("2030-01-01T00:00:00Z")
-    // The calls of a worker with a claim, each in a unit of its own.
-    val first=store.unit(_.claim(60,t0)).get
+    // The calls of a worker with a claim, each in a unit of its own. The leases are long: no step of the case waits for one.
+    val first=store.unit(_.claim(600,t0)).get
     assertEquals(first.sourceId,ordered.head)
     store.read(_.requireCurrent(first))
     assertEquals(store.read(_.accepted(first,0,1)),None)
-    store.unit(_.renew(first,120))
+    store.unit(_.renew(first,1200))
     store.unit(_.accept(first,0,List(vector)))
     assertEquals(store.read(_.accepted(first,0,1)),Some(List(vector)))
     // Returned, the job is claimed again once its back-off is over, before the others as its id is, and keeps its vector.
     assertEquals(store.unit(_.fail(first,t0)),Some(t0.plusSeconds(2)))
-    val claims=Iterator.continually(store.unit(_.claim(60,t0.plusSeconds(2)))).takeWhile(_.nonEmpty).flatten.toList
+    val claims=Iterator.continually(store.unit(_.claim(600,t0.plusSeconds(2)))).takeWhile(_.nonEmpty).flatten.toList
     assertEquals(claims.map(claim => (claim.sourceId,claim.attempt)),ordered.zip(List(2,1,1,1)))
     claims.foreach { claim => store.unit { unit => if(claim.sourceId!=first.sourceId) unit.accept(claim,0,List(vector)); unit.publish(claim) } }
     modes.foreach { mode =>
@@ -517,7 +517,8 @@ abstract class RetrievalContractTest extends BackendSuite {
     val (published,claimed)=(source("published","alpha",Set("reader")),source("claimed","alpha",Set("reader")))
     store.put(published); store.publishAll()
     store.put(claimed)
-    val claim=store.claim().get
+    // The longest lease: the claim is current at the end of the case however long the refused calls take.
+    val claim=store.unit(_.claim(RetrievalUnit.MaxLeaseSeconds,Instant.now())).get
     store.unit(_.accept(claim,0,List(vector)))
     val hit=store.search(query(RetrievalMode.Semantic)).hits.head
     /** What a caller sees of the index: what every mode finds and what is still to be embedded, the vector of the held claim, and what is left to project of the two sources. */
