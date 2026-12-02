@@ -23,11 +23,14 @@ import scala.util.Random
   *
   * Arguments: `name=value` pairs. `scenario` names the report; `seed`; `cuts` is a list of `point:count` or
   * `point:from-to` (a cut at each of that many writes of the disk after the point): `random`, `insert`, `readback`,
-  * `acked`, `long` (`long:N-N`: after N units), `staged`, `merge-control`, `merge-staged`, `merged`, `removed`, `mutation`, `mutated`, `start`, `race`;
+  * `acked`, `long` (`long:N-N`: after N units), `staged`, `merge-control`, `merge-staged`, `merged`, `removed`, `mutation`, `mutated`,
+  * `start` (a second cut inside the server's start: at one of its `start-writes` writes or within `start-millis`),
+  * `rekill` (a cut, units, then SIGKILL: what a later start has of the tokens recorded since), `race`;
+  * `measure=N` counts the writes of N commits, of staged `INSERT`s and of starts instead;
   * `submitters=N` (4 when not given: two on each engine);
   * `power=kill` ends the server with SIGKILL where the power would go (nothing is lost); `fsync` is `engine` (the
   * tables as the engine makes them), `none`, `files` (`fsync_after_insert` alone) or `directories`; `merges=synced`
-  * sets the two thresholds of a merged part's sync to 1; `old-parts=N` sets `old_parts_lifetime` and `broken-parts=N`
+  * sets the two thresholds of a merged part's sync to 1 and `merges=unsynced` to 0, whatever the engine's tables say; `old-parts=N` sets `old_parts_lifetime` and `broken-parts=N`
   * `max_suspicious_broken_parts`; `expect=loss` is a negative control: the run fails unless acknowledged units are
   * lost. `renew=N` goes on in a new database after every N cycles: a cut takes back the merges of the kernel's last
   * half minute, so cuts a few seconds apart leave a table with ever more parts and the units ever slower (33 s a
@@ -83,7 +86,8 @@ object PowerLossAcceptance {
     var next = 1
     val live = mutable.ArrayBuffer.empty[String]
   }
-  private final case class Written(rows: List[String], deleted: Option[String])
+  /** What a unit wrote, by the hashes of its texts: its own rows by key, and the rows it staged by ordinal. */
+  private final case class Written(rows: List[(String, Int)], deleted: Option[String], staged: Vector[Int])
   private final case class Manifest(from: Int, to: Int, amount: Long, rows: Int, deleted: Option[String], stage: Option[(String, Int)])
   private object Manifest {
     def read(text: String): Manifest = text.split(' ') match {
@@ -126,6 +130,16 @@ object PowerLossAcceptance {
     private var (cycles, cutsFired, lostUnits, lostCycles, tokensProbed, tokensLost, resent, resentRefused, slotGaps) = (0, 0, 0, 0, 0, 0, 0, 0, 0L)
     private val inDoubt = new AtomicInteger
     private var mostDetached = 0L
+    private val wrote = new ConcurrentHashMap[String, Written]
+    private val fresh = new java.util.concurrent.ConcurrentLinkedQueue[String]
+    private val sampler = new Random(seed + 7)
+    /** By point: the tokens probed after a start and how many of them were still in the window. */
+    private val window = mutable.LinkedHashMap.empty[String, (Int, Int)]
+    /** By point: the armed cuts that came, and how many of them while the call they were armed for had not returned. */
+    private val inFlight = mutable.LinkedHashMap.empty[String, (Int, Int)]
+    private var operator = Option.empty[String]
+    private val startWrites = options.getOrElse("start-writes", "4").toInt
+    private val startMillis = options.getOrElse("start-millis", "400").toInt
     private val points = mutable.LinkedHashMap.empty[String, Int]
 
     private def say(line: String): Unit = { println(s"power-loss[$scenario]: $line"); lines += line }
@@ -149,7 +163,10 @@ object PowerLossAcceptance {
         case "none" => List("fsync_after_insert = 0", "fsync_part_directory = 0")
         case "files" => List("fsync_part_directory = 0")
         case "directories" => List("fsync_after_insert = 0")
-      }) ++ (if (options.get("merges").contains("synced")) List("min_rows_to_fsync_after_merge = 1", "min_compressed_bytes_to_fsync_after_merge = 1") else Nil) ++
+      }) ++ options.get("merges").toList.flatMap { merges =>
+        val threshold = if (merges == "synced") 1 else 0
+        List(s"min_rows_to_fsync_after_merge = $threshold", s"min_compressed_bytes_to_fsync_after_merge = $threshold")
+      } ++
         options.get("old-parts").map(seconds => s"old_parts_lifetime = ${seconds.toInt}").toList ++
         options.get("broken-parts").map(parts => s"max_suspicious_broken_parts = ${parts.toInt}").toList
       if (forced.nonEmpty) List("control", Chunks.name).foreach(name => db.command(s"ALTER TABLE $name MODIFY SETTING ${forced.mkString(", ")}"))
@@ -169,6 +186,7 @@ object PowerLossAcceptance {
       val id = s"u${submitter.index}-${submitter.next}"
       submitter.next += 1
       val choice = submitter.choice
+      var made: Written = null
       val outcome = engine.write { view =>
         val held = view.range(KeyRange("acct", "", None, Accounts + 1, reverse = false)).map(found => found.key.toInt -> found.body.toLong).toMap
         val List(from, to) = choice.shuffle((0 until Accounts).toList).take(2)
@@ -177,31 +195,36 @@ object PowerLossAcceptance {
         else {
           view.put(Engines.row("acct", from.toString, (held(from) - amount).toString))
           view.put(Engines.row("acct", to.toString, (held(to) + amount).toString))
-          val own = List.tabulate(choice.nextInt(7))(index => s"$id/$index")
-          own.foreach(key => view.put(Engines.row("row", key, text(choice, choice.between(10, 2000)))))
+          val own = List.tabulate(choice.nextInt(7))(index => s"$id/$index" -> text(choice, choice.between(10, 2000)))
+          own.foreach((key, body) => view.put(Engines.row("row", key, body)))
           val deleted = Option.when(submitter.live.nonEmpty && choice.nextInt(3) == 0)(submitter.live(choice.nextInt(submitter.live.size)))
           deleted.foreach(view.delete("row", _))
           if (choice.nextInt(4) == 0) view.put(Engines.row("scratch", id, "to be deleted by a mutation"))
+          var bodies = Vector.empty[String]
           val stage = Option.when(choice.nextInt(3) == 0) {
             val opened = view.staging.open(Chunks, "power", id)
             val count = choice.between(1, 9)
-            (0 until count).grouped(4).foreach(batch => opened.insert(batch.map(ordinal => StagedRow(ordinal.toLong, List(StagedValue.Text(text(choice, choice.between(10, 3000))))))))
+            bodies = Vector.fill(count)(text(choice, choice.between(10, 3000)))
+            bodies.zipWithIndex.grouped(4).foreach(batch => opened.insert(batch.map((body, ordinal) => StagedRow(ordinal.toLong, List(StagedValue.Text(body))))))
             view.record(opened) -> count
           }
           view.put(Engines.row("unit", id, s"$from $to $amount ${own.size} ${deleted.getOrElse("-")} ${stage.fold("- 0")((name, count) => s"$name $count")}"))
-          Some(Written(own, deleted))
+          made = Written(own.map((key, body) => key -> body.hashCode), deleted, bodies.map(_.hashCode))
+          Some(made)
         }
       }.attempt.unsafeRunSync()
       outcome match {
         case Right(Some(written)) =>
           told.put(id, Outcome.Committed)
-          submitter.live ++= written.rows
+          wrote.put(id, written)
+          fresh.add(id)
+          submitter.live ++= written.rows.map(_._1)
           written.deleted.foreach(submitter.live -= _)
           committed.incrementAndGet()
           val act = afterAcknowledgement.getAndSet(null)
           if (act != null) act(id)
         case Right(None) => ()
-        case Left(StorageFailure(StorageFailureClass.OutcomeUnknown, _)) => told.put(id, Outcome.Unknown); inDoubt.incrementAndGet()
+        case Left(StorageFailure(StorageFailureClass.OutcomeUnknown, _)) => told.put(id, Outcome.Unknown); inDoubt.incrementAndGet(); if (made != null) wrote.put(id, made)
         case Left(_: StorageFailure) => told.put(id, Outcome.Absent)
         case Left(failure: ClickHouseFailure) if failure.kind != ClickHouseFailure.Kind.Fault =>
           told.put(id, Outcome.Absent)
@@ -241,16 +264,23 @@ object PowerLossAcceptance {
     /** Makes the cut of one cycle and says what it was. */
     private def power(point: String, after: Int, taps: Vector[Tap]): String = {
       val reached = new CountDownLatch(1)
+      /** Counts an armed cut that came, and whether the call it was armed for had not returned then. */
+      def came(settled: String, flying: Boolean): String = {
+        if (settled.startsWith("fired")) inFlight.updateWith(point)(seen => Some(seen.fold((1, if (flying) 1 else 0))((cuts, inside) => (cuts + 1, inside + (if (flying) 1 else 0)))))
+        settled
+      }
       def atInsert(place: AtomicReference[WireRequest => WireAnswer], torn: Int): String = {
-        place.set { request => arm(after, torn); reached.countDown(); taps(0).inner.send(request) }
+        val state = new AtomicReference[String]("in flight")
+        place.set { request => arm(after, torn); reached.countDown(); val answer = taps(0).inner.send(request); state.set(s"answered ${answer.status}"); answer }
         await(reached)
-        s"armed at write $after after the INSERT was sent" + (if (torn > 0) s", torn after $torn bytes" else "") + ": " + settle()
+        val settled = settle()
+        s"armed at write $after after the INSERT was sent" + (if (torn > 0) s", torn after $torn bytes" else "") + s" (the INSERT when the power went: ${state.get}): " + came(settled, state.get == "in flight")
       }
       def replaced(name: String, statement: String, mode: String): String = mode match {
         case "during" =>
           arm(after, 0)
-          try { direct(statement); () } catch { case _: Throwable => () }
-          s"armed at write $after after `$statement` was sent: " + settle()
+          val returned = try direct(statement) catch { case _: Throwable => false }
+          s"armed at write $after after `$statement` was sent (the statement when the power went: ${if (returned) "had returned" else "in flight"}): " + came(settle(), !returned)
         case "done" =>
           val sources = parts(name, active = true)
           ran(statement)
@@ -288,16 +318,18 @@ object PowerLossAcceptance {
         case "race" =>
           // The first attempt is sent and runs in the server; the engine is told that its answer was lost and repeats
           // the block at once: the repeat is answered while the first attempt may still be syncing its part.
+          val state = new AtomicReference[String]("in flight")
           taps(0).commit.set { request =>
             arm(after, 0)
-            val first = new Thread(() => try { taps(0).inner.send(request); () } catch { case _: Throwable => () })
+            val first = new Thread(() => try { val answer = taps(0).inner.send(request); state.set(s"answered ${answer.status}") } catch { case _: Throwable => () })
             first.setDaemon(true)
             first.start()
             reached.countDown()
             throw WireLost(WireLost.Reason.Connection)
           }
           await(reached)
-          s"armed at write $after after a commit's first INSERT was sent and its repeat followed: " + settle()
+          val settled = settle()
+          s"armed at write $after after a commit's first INSERT was sent and its repeat followed (the first INSERT when the power went: ${state.get}): " + came(settled, state.get == "in flight")
         case "merge-control" | "merge" => replaced("control", s"OPTIMIZE TABLE ${table("control")} FINAL", "during")
         case "merge-staged" => replaced(Chunks.name, s"OPTIMIZE TABLE ${table(Chunks.name)} FINAL", "during")
         case "merged" => val name = if (random.nextBoolean()) "control" else Chunks.name; replaced(name, s"OPTIMIZE TABLE ${table(name)} FINAL", "done")
@@ -305,10 +337,27 @@ object PowerLossAcceptance {
         case "mutation" => replaced("control", s"ALTER TABLE ${table("control")} DELETE WHERE kind = 'scratch' SETTINGS mutations_sync = 1", "during")
         case "mutated" => replaced("control", s"ALTER TABLE ${table("control")} DELETE WHERE kind = 'scratch' SETTINGS mutations_sync = 1", if (options.contains("old-parts")) "removed" else "done")
         case "start" =>
+          // A start makes few writes of the disk before it answers (`measure`): half of these cuts come at one of
+          // them, half at a time inside the start.
           val first = cut()
-          arm(after, 0)
-          val started = switch.ask("start")
-          s"$first; then armed at write $after of the server's start (the start: ${started.fold(_ => "ended", _ => "answered")}): " + settle()
+          if (random.nextBoolean()) {
+            val write = random.between(1, startWrites + 1)
+            arm(write, 0)
+            val started = switch.ask("start")
+            s"$first; then armed at write $write of the server's start (the start when the power went: ${started.fold(_ => "had not answered", _ => "had answered")}): " + came(settle(), started.isLeft)
+          } else {
+            val millis = random.between(1, startMillis)
+            val answer = switch.done(s"start-cut $millis")
+            cutsFired += 1
+            s"$first; then the power cut $millis ms into the server's start (${if (answer.contains("answered=0")) "it had not said that it was ready" else "it had said that it was ready"}): " + came("fired " + answer, answer.contains("answered=0"))
+          }
+        case "rekill" =>
+          // What a later start, after no loss, has of the tokens that were recorded since a power loss.
+          val first = cut()
+          start()
+          awaitCommits(5)
+          switch.done("kill")
+          s"$first; the server started, five more units committed, and the server was killed, nothing lost"
       }
     }
 
@@ -320,7 +369,20 @@ object PowerLossAcceptance {
         case Right(answer) => starts = answer.split(' ').collectFirst { case field if field.startsWith("starts=") => field.drop(7).toLong }.getOrElse(starts)
       }
       val log = logs.resolve(s"server.$starts.log")
-      if (Files.exists(log)) Files.readAllLines(log).asScala.foreach { line =>
+      // A table that the start refused: what the server said, then what its message tells an operator to do, so that
+      // the audit can say what is there afterwards.
+      val attached = try { rows("SELECT count() AS rows FROM control"); rows(s"SELECT count() AS rows FROM ${Chunks.name}"); true } catch { case _: AssertionError => false }
+      if (!attached) {
+        val refusal = (if (Files.exists(log)) Files.readAllLines(log).asScala.toList else Nil).filter(_.contains("Suspiciously many")).map(_.replaceFirst("^.*?(Suspiciously many \\([^)]*\\)).*?(Cannot attach table `[^`]*`.`[a-z_]*`).*$", "$1 … $2").replaceAll("ponygirls_test_[0-9a-f]+", "<db>").take(200)).distinct
+        switch.done("kill")
+        switch.done("force-restore")
+        switch.ask("start") match {
+          case Left(reason) => throw new Finding(s"the server did not attach the tables (${refusal.mkString("; ")}) and does not start with flags/force_restore_data: $reason")
+          case Right(answer) => starts = answer.split(' ').collectFirst { case field if field.startsWith("starts=") => field.drop(7).toLong }.getOrElse(starts)
+        }
+        operator = Some(s"a start that needed an operator: ${if (refusal.isEmpty) "a table was not attached" else refusal.mkString("; ")}; started again with flags/force_restore_data, and the audit above is of that start")
+      }
+      if (Files.exists(logs.resolve(s"server.$starts.log"))) Files.readAllLines(logs.resolve(s"server.$starts.log")).asScala.foreach { line =>
         if ((line.contains("<Error>") || line.contains("<Warning>")) && !line.contains("Integrity check of the executable") && line.matches(".*(?i)(broken|detach|suspicious|corrupt|temporary director|unexpected|checksum|cannot|no columns|doesn't exist).*")) {
           val message = line.replaceFirst("^.*?<(Error|Warning)> ", "<$1> ")
           val shape = message.replaceAll("[0-9a-f]{8}-[0-9a-f-]{27}", "<uuid>").replaceAll("ponygirls_test_[0-9a-f]+", "<db>").replaceAll("/store/[0-9a-f]{3}/", "/store/<x>/").replaceAll("[0-9]+", "N").take(150)
@@ -377,38 +439,75 @@ object PowerLossAcceptance {
       present.foreach { case (id, manifest) => manifest.stage.foreach { (stage, count) =>
         if (!staged.get((id, stage)).contains((count.toLong, count.toLong, count - 1L))) problems += s"unit $id names stage $stage of $count rows; the table holds ${staged.get((id, stage))}"
       } }
-      say(s"  audit $where: ${slots.size} slots, head ${links.lastOption.fold(0L)(_.slot)}, ${present.size} units there, told committed ${answered.count(_._2 == Outcome.Committed)}, not committed ${answered.count(_._2 == Outcome.Absent)}, " +
+      // The same units through a reading unit of an engine: those acknowledged since the last audit and twenty earlier
+      // ones. Their own rows by key, with the texts they were written with, and the rows of their stages by ordinal.
+      val recent = Iterator.continually(fresh.poll()).takeWhile(_ != null).toList
+      val asked = (recent ++ sampler.shuffle(present.keys.toList).take(20)).distinct.filter(id => present.contains(id) && wrote.containsKey(id))
+      if (asked.nonEmpty && problems.isEmpty && lost.isEmpty) {
+        val (reader, release) = ClickHouseEngine.over(new Tap(db.wire()), Engines.config(db, Engines.Units), Pace.system).allocated.unsafeRunSync()
+        try asked.foreach { id =>
+          val (written, manifest) = (wrote.get(id), present(id))
+          problems ++= reader.read { view =>
+            val found = mutable.ArrayBuffer.empty[String]
+            if (view.get("unit", id).isEmpty) found += s"unit $id: an engine does not read its row"
+            if (written.rows.nonEmpty) view.getAll(written.rows.map((key, _) => "row" -> key), Nil).rows.zip(written.rows).foreach {
+              case (Some(row), (_, hash)) => if (row.body.hashCode != hash) found += s"unit $id: an engine reads row ${row.key} with another text"
+              case (None, (key, _)) => if (!deleted(key)) found += s"unit $id: an engine does not read row $key and no unit deleted it"
+            }
+            manifest.stage.foreach { (stage, count) =>
+              val staged = view.staged(Chunks, "power", id, stage, 0, count + 1)
+              if (staged.map(_.ordinal) != Vector.range(0L, count.toLong) || staged.flatMap(_.values.collect { case StagedValue.Text(body) => body.hashCode }) != written.staged)
+                found += s"unit $id: the rows of stage $stage that an engine reads are not the ones staged"
+            }
+            found.toList
+          }.unsafeRunSync()
+        } catch { case failure: ClickHouseFailure => problems += s"an engine could not read the units: $failure" } finally release.unsafeRunSync()
+      }
+      say(s"  audit $where: ${asked.size} units read through an engine; ${slots.size} slots, head ${links.lastOption.fold(0L)(_.slot)}, ${present.size} units there, told committed ${answered.count(_._2 == Outcome.Committed)}, not committed ${answered.count(_._2 == Outcome.Absent)}, " +
         s"unknown ${answered.count(_._2 == Outcome.Unknown)}; lost ${lost.size}; other problems ${problems.size}")
       (lost, problems.toList)
     }
 
-    /** What the deduplication window is after the start: a block of one row that no unit reads, under the token of each
-      * of the last slots, by a writer registered now; and the last block the first engine saw acknowledged before the
-      * cut, sent again as it was sent, with the session id of the incarnation that is gone. */
-    private def tokens(before: Option[WireRequest]): Unit = {
+    private def sent(statement: Statement): Unit = {
+      def attempt(left: Int): Unit = db.direct.execute(statement) match {
+        case Answer.Done(_) => ()
+        case other => if (left > 0) { Thread.sleep(200); attempt(left - 1) } else throw new AssertionError(s"the statement did not run: $other")
+      }
+      attempt(3)
+    }
+    private def slotOf(request: WireRequest): Option[Long] = request.query.collectFirst { case ("insert_deduplication_token", token) if token.startsWith("slot-") => token.drop(5).toLong }
+
+    /** What the deduplication window is after a start, asked straight after it: a block of one row that no unit reads,
+      * by a writer registered now, under the token of the slot that was acknowledged last before the server went away
+      * and of the two slots below it. A token that is still in the window drops the row. The last block the first
+      * engine saw acknowledged is also sent again as it was sent: that one carries the session id of the incarnation
+      * that is gone and is refused by the constraint `registered`, before deduplication is asked. */
+    private def tokens(point: String, before: Vector[Option[WireRequest]]): String = {
       val writer = "probe-" + java.util.UUID.randomUUID()
-      ServerSuite.done(db.direct.execute(Statements.register(writer)))
-      val last = rows("SELECT seq, toUnixTimestamp64Milli(now64(3)) AS now FROM control WHERE kind = 'commit' ORDER BY seq DESC LIMIT 3")
-      last.foreach { found =>
-        val (slot, now) = (found.whole("seq"), found.whole("now"))
+      sent(Statements.register(writer))
+      val slots = before.flatten.flatMap(slotOf).maxOption.toList.flatMap(top => (top - 2 to top).filter(_ >= 1))
+      val kept = slots.count { slot =>
+        val now = rows("SELECT toUnixTimestamp64Milli(now64(3)) AS now").head.whole("now")
         val key = s"$cycles-$slot"
         val line = s"""{"seq":$slot,"kind":"probe","key":"$key","commit_id":"probe","writer":"$writer","issued_at":"${now / 1000}.${"%03d".format(now % 1000)}","valid_until":"9999999999.000"}""" + "\n"
-        ServerSuite.done(db.direct.execute(Statements.commit(slot, line.getBytes(StandardCharsets.UTF_8))))
-        tokensProbed += 1
-        if (rows(s"SELECT count() AS rows FROM control WHERE kind = 'probe' AND key = '$key'").head.whole("rows") != 0) tokensLost += 1
+        sent(Statements.commit(slot, line.getBytes(StandardCharsets.UTF_8)))
+        rows(s"SELECT count() AS rows FROM control WHERE kind = 'probe' AND key = '$key'").head.whole("rows") == 0
       }
-      before.foreach { request =>
+      window.updateWith(point)(seen => Some(seen.fold((slots.size, kept))((probed, held) => (probed + slots.size, held + kept))))
+      before.headOption.flatten.foreach { request =>
         val answer = db.wire().send(request)
         resent += 1
         if (answer.status != 200 && answer.exceptionCode.contains("469") && new String(answer.body, StandardCharsets.UTF_8).contains(ControlTable.Registered)) resentRefused += 1
         else say(s"  a block sent again after the start was answered ${answer.status} ${answer.exceptionCode}")
       }
+      if (slots.isEmpty) "no block was acknowledged before" else s"of the tokens of slots ${slots.head} to ${slots.last}, $kept of ${slots.size} were still in the window after the start"
     }
 
     private def cycle(point: String, after: Int): Unit = {
       cycles += 1
       points.updateWith(point)(count => Some(count.getOrElse(0) + 1))
       fault.set(null)
+      operator = None
       val taps = Vector.fill(2)(new Tap(db.wire()))
       val units = if (point == "race") Engines.Units.copy(repeatPause = 5.millis) else Engines.Units
       val opened = try engines(taps, units) catch { case failure: Throwable => throw new Finding(s"the engine does not open: $failure") }
@@ -428,15 +527,15 @@ object PowerLossAcceptance {
         thread
       }
       val before = committed.get
-      var sentBefore = Option.empty[WireRequest]
       var failed = Option.empty[Finding]
       val described = try {
         val what = power(point, after, taps)
-        sentBefore = taps(0).acknowledged
+        val before = taps.map(_.acknowledged)
         start()
+        val probed = tokens(point, before)
         // The units that follow the start: a failure here is judged with the audit, which says what the log lost.
         try awaitCommits(2) catch { case found: Finding => failed = Some(found) }
-        what
+        s"$what; $probed"
       } finally {
         stop.set(true)
         threads.foreach(_.join(JoinBound.toMillis))
@@ -446,7 +545,7 @@ object PowerLossAcceptance {
       }
       say(s"cycle $cycles, $point: $described; ${committed.get - before} units committed in the cycle")
       val (lost, found) = audit(s"after cycle $cycles")
-      val problems = found ++ Option(fault.get).map(failure => s"an engine failed: $failure") ++ failed.map(_.getMessage)
+      val problems = found ++ Option(fault.get).map(failure => s"an engine failed: $failure") ++ failed.map(_.getMessage) ++ operator
       if (lost.nonEmpty || problems.nonEmpty) {
         lostUnits += lost.size
         lostCycles += 1
@@ -454,7 +553,6 @@ object PowerLossAcceptance {
         val kept = if (expectLoss) "nothing (a negative control)" else switch.ask(s"keep $scenario-seed$seed-cycle$cycles").merge
         throw new Finding(s"cycle $cycles ($point, write $after): ${lost.size} acknowledged units lost, ${problems.size} other problems; kept: $kept")
       }
-      if (!killOnly) tokens(sentBefore)
     }
 
     /** After a loss in a negative control the log is not one the model can go on with: a new database. */
@@ -491,7 +589,32 @@ object PowerLossAcceptance {
       true
     }
 
-    def all(): Boolean = options.get("cost").map(rounds => cost(rounds.toInt)).getOrElse {
+    /** What the sweeps are sized by: the writes of the disk that a commit's `INSERT`, a staged one and a start make. */
+    private def measure(units: Int): Boolean = {
+      val taps = Vector.fill(2)(new Tap(db.wire()))
+      val opened = engines(taps, Engines.Units)
+      prepare()
+      opened.head._1.write(view => (0 until Accounts).foreach(account => view.put(Engines.row("acct", account.toString, Start.toString)))).unsafeRunSync()
+      def events(): Long = switch.done("counters").split(' ').collectFirst { case field if field.startsWith("events=") => field.drop(7).toLong }.get
+      val taken = mutable.LinkedHashMap("a commit's INSERT" -> mutable.ArrayBuffer.empty[Long], "a staged INSERT" -> mutable.ArrayBuffer.empty[Long])
+      def counted(name: String)(request: WireRequest): WireAnswer = { val before = events(); val answer = taps(0).inner.send(request); taken(name) += events() - before; answer }
+      (1 to units).foreach { _ =>
+        taps(0).commit.set(counted("a commit's INSERT"))
+        taps(0).staged.set(counted("a staged INSERT"))
+        unit(submitters(0), opened(0)._1)
+      }
+      opened.foreach(_._2.unsafeRunSync())
+      taken.foreach { (name, all) => if (all.nonEmpty) say(s"$name, one submitter: writes of the disk until its answer: median ${all.sorted.apply(all.size / 2)}, least ${all.min}, most ${all.max} over ${all.size}") }
+      val starts = (1 to 5).map { _ =>
+        switch.done("kill")
+        val answer = switch.done("start").split(' ').map(_.split('=')).collect { case Array(name, value) => name -> value }.toMap
+        answer("writes") -> answer("seconds")
+      }
+      say(s"a start of the server after SIGKILL: writes of the disk until it answered: ${starts.map(_._1).mkString(", ")}; seconds: ${starts.map(_._2).mkString(", ")}")
+      true
+    }
+
+    def all(): Boolean = options.get("cost").map(rounds => cost(rounds.toInt)).orElse(options.get("measure").map(units => measure(units.toInt))).getOrElse {
       val plan = options.getOrElse("cuts", "random:10").split(',').toList.flatMap { item =>
         item.split(':') match {
           case Array(point, range) if range.contains('-') => val Array(from, to) = range.split('-').map(_.toInt); (from to to).map(point -> _)
@@ -526,7 +649,9 @@ object PowerLossAcceptance {
       } catch { case found: Finding => findings ::= found.getMessage; say(s"FINDING: ${found.getMessage}") }
       say(s"${cycles} cycles in ${(System.nanoTime - started) / 1000000000L} s: ${points.map((point, count) => s"$point $count").mkString(", ")}; cuts made $cutsFired; cycles with a finding $lostCycles; acknowledged units lost $lostUnits; " +
         s"units told `outcome-unknown` ${inDoubt.get}; gaps in the slot numbers at the end $slotGaps")
-      if (!killOnly) say(s"tokens of the last slots probed after a start: $tokensProbed, of which no longer in the window: $tokensLost; acknowledged blocks sent again as they were: $resent, refused `registered`: $resentRefused")
+      say(s"tokens of the slot acknowledged last before the server went away and of the two below it, asked straight after the start, by point (asked, still in the window): ${window.map { case (point, (probed, held)) => s"$point $probed, $held" }.mkString("; ")}")
+      say(s"blocks acknowledged before the server went away and sent again as they were sent: $resent, refused by the constraint `registered` (deduplication is not asked): $resentRefused")
+      say(s"armed cuts that came, by point (cuts, of which while the call they were armed for had not returned): ${if (inFlight.isEmpty) "none" else inFlight.map { case (point, (cuts, inside)) => s"$point $cuts, $inside" }.mkString("; ")}")
       say(s"parts detached in the test's database, by table and reason: ${if (detached.isEmpty) "none" else detached.map((key, parts) => s"$key: $parts").mkString("; ")}; most at one start: $mostDetached")
       serverLines.toList.sortBy(-_._2._1).take(12).foreach { case (_, (times, example)) => say(s"server log, $times times, e.g.: $example") }
       if (expectLoss) {
