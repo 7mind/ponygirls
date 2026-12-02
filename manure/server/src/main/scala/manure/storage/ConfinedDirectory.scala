@@ -271,17 +271,22 @@ final class ConfinedDirectory private (
     * must revalidate metadata under their process/DB exclusion before invoking.
     * Enumeration and each removed tree are independently bounded; overflow is
     * an explicit failure, never a claim that the pass completed.
+    * Each entry is looked up once in a hash set of the retained names ([[RawName]]):
+    * while the names' hash codes differ, as those of artifact ids do, the pass holds
+    * this monitor for a time linear in the entries and the names. Names with one hash
+    * code share a bucket and are compared one by one: at worst the scan this replaced.
     */
   def cleanupChildren(name: RelativeName, keep: Set[String], maxEntries: Int, maxDepth: Int): Int = synchronized {
     require(maxEntries > 0 && maxDepth > 0, "positive cleanup bounds required")
     checked()
-    val retained = keep.toVector.map(PosixErrors.utf8)
+    val retained = new java.util.HashSet[RawName]
+    keep.foreach(kept => retained.add(new RawName(PosixErrors.utf8(kept))))
     withComponents(name.components) { parent =>
       val entries = call(bridge.entries(parent, maxEntries + 1))
       if entries.length > maxEntries then throw new IOException("cleanup bound exceeded")
       var removed = 0
       entries.foreach { leaf =>
-        if !retained.exists(java.util.Arrays.equals(_, leaf)) then
+        if !retained.contains(new RawName(leaf)) then
           removeEntry(parent, leaf, maxEntries, maxDepth)
           removed += 1
       }
@@ -476,6 +481,19 @@ final class ConfinedFile private[storage] (
       try PosixErrors.call(bridge.close(fd))
       finally released() // Linux close consumes the fd even when reporting an error.
   }
+
+/** One entry name as `readdir` gives it, as an element of a set: its raw bytes, never decoded.
+  * Two are equal exactly when their bytes are (`Arrays.equals`, the comparison the orphan pass
+  * made against one retained name after another), and the hash is `Arrays.hashCode` of the same
+  * bytes, so equal names hash alike and a hash alone never makes two names equal. A name that is
+  * not valid UTF-8 therefore equals no name that a string encodes to.
+  * The array is wrapped, not copied: nothing writes it afterwards.
+  */
+private[storage] final class RawName(private val bytes: Array[Byte]):
+  override def hashCode: Int = java.util.Arrays.hashCode(bytes)
+  override def equals(other: Any): Boolean = other match
+    case that: RawName => java.util.Arrays.equals(bytes, that.bytes)
+    case _ => false
 
 private[storage] object PosixErrors:
   def utf8(value: String): Array[Byte] =
