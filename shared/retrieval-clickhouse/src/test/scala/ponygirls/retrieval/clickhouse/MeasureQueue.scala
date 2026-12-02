@@ -3,6 +3,7 @@ package ponygirls.retrieval.clickhouse
 import cats.effect.unsafe.implicits.global
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
+import ponygirls.auth.{IndexingChoice, IndexingPolicy}
 import ponygirls.clickhouse.{Columns, Engines, OwnedServer, Parameter, Record, Row, SnapshotQuery, SnapshotTable, TestDatabase, Wire, WireAnswer, WireRequest}
 import ponygirls.retrieval.*
 import scala.jdk.CollectionConverters.*
@@ -81,7 +82,152 @@ object MeasureQueue {
         record.texts("source_terms"), record.texts("source_owners")))))
   }
 
-  def main(args: Array[String]): Unit = {
+  def main(args: Array[String]): Unit = if (args.headOption.contains("pinned")) pinned(args(1).toInt, args(2).toInt) else units(args)
+
+  /** The second section (`measure-queue.sh pinned SOURCES ROUNDS`): a poll that finds nothing due, and a claim, in
+    * queues that hold jobs which are unfinished and cannot be claimed. Such a job's row stays in the queue, and the
+    * bound an index reads the queue from ([[ClickHouseRetrieval.floor]]) stays at the oldest of them: every row of
+    * the queue put after it is read at each poll, with every version it has, until the engine collects.
+    *
+    * Six namespaces of one database, each with an index's object of its own, written as the first section writes its
+    * corpus. (a) One job that cannot be claimed, put first, then `sources` sources with the history of a
+    * projection, a claim, an acceptance and a publication each: once the job of a source that expired long before
+    * the claim's time and was not purged, measured after half of the history and after all of it; once, in an
+    * account-controlled index, the job of a head whose owner refuses. (b) The same history with a hundredth and a
+    * tenth as many jobs of expired sources put evenly through it, a part before each 2 000 finished sources. (c) No
+    * history: a tenth of `sources` and `sources` jobs of expired sources and nothing else, one version of each row,
+    * which is what a queue holds of them once the engine has collected. (d) A claim of a source of three chunks,
+    * `rounds` of them, in (a) and in the larger (c). */
+  private def pinned(sources: Int, rounds: Int): Unit = {
+    val policy = IndexingPolicy.defaults
+    val random = new Random(20261204L)
+    val db = new TestDatabase(OwnedServer.required)
+    val wire = new Observed(db.wire())
+    val (engine, release) = Engines.over(db, Engines.Units, wire).allocated.unsafeRunSync()
+    try {
+      def plain(namespace: String): ClickHouseRetrieval = new ClickHouseRetrieval(namespace, Some(profile), ClickHouseRetrieval.CandidatesPerLeg, None)
+      def controlled(namespace: String): ClickHouseRetrieval = new ClickHouseRetrieval(namespace, Some(profile), ClickHouseRetrieval.CandidatesPerLeg, Some(TestPreferences.rows(policy)))
+      engine.createTables(plain("tables").tables).unsafeRunSync()
+      engine.write(TestPreferences.choose(_, policy, "ann", IndexingChoice.Disable)).unsafeRunSync()
+      val (ann, bob) = (Vector(Names.digest("ann")), Vector(Names.digest("bob")))
+      val past = Moment.code(EpochSeconds(BigDecimal(1000)))
+      val terms = Vector(SourceRow.principal("r:measured"))
+      def ids(room: String, count: Int): Vector[String] = Vector.tabulate(count)(n => f"$room${n / 1000}%04d:${n % 1000}%06d")
+      /** Jobs that are queued and cannot be claimed while `source` is as it is: for each id the source's row, its job's and the job's row of the queue. */
+      def stuck(index: ClickHouseRetrieval, named: Seq[String], source: SourceRow): Unit = named.grouped(Batch).foreach { group =>
+        engine.write { view =>
+          group.foreach { id =>
+            val key = index.statements.key(Names.base64(id))
+            val job = JobRow.queued(s"job-$id", s"run-$id", source.epoch, profile.id).copy(queue = Some(view.head))
+            view.put(source.row(key))
+            view.put(job.row(key))
+            view.put(DueRow.of(job, source).get.row(index.statements.queued(profile.id, view.head, Names.base64(id))))
+          }
+        }.unsafeRunSync()
+      }
+      /** Sources that were embedded: the rows and the versions a projection, a claim, an acceptance and a publication leave, in a unit for each step. */
+      def finished(index: ClickHouseRetrieval, named: Seq[String], owners: Vector[String]): Unit = named.grouped(Batch).foreach { group =>
+        def key(id: String): String = index.statements.key(Names.base64(id))
+        def job(id: String): JobRow = JobRow.queued(s"job-$id", s"run-$id", 1L, profile.id)
+        val head = engine.write { view =>
+          group.foreach { id =>
+            val staged = Some(Staged(s"stage-$id", 1))
+            val source = SourceRow("version-1", "digest", profile.id, 1L, "generation", eligible = true, archived = false, "", owners, parked = false, terms, staged, staged)
+            val queued = job(id).copy(queue = Some(view.head))
+            view.put(source.row(key(id)))
+            view.put(queued.row(key(id)))
+            view.put(DueRow.of(queued, source).get.row(index.statements.queued(profile.id, view.head, Names.base64(id))))
+          }
+          view.head
+        }.unsafeRunSync()
+        engine.write { view =>
+          group.foreach { id =>
+            val running = job(id).copy(queue = Some(head), state = JobState.Running, attempts = 1, fence = 1L, preference = Some(0L), lease = Some(view.stamp + 30000L))
+            view.put(running.row(key(id)))
+            view.put(DueRow(running.state, running.instant, 0L, "", owners).row(index.statements.queued(profile.id, head, Names.base64(id))))
+          }
+        }.unsafeRunSync()
+        engine.write { view =>
+          group.foreach { id =>
+            view.put(AcceptedRow(s"vectors-$id", Vector(0 -> ("d" * 64))).row(s"${key(id)}/job-$id/vectors-$id"))
+            view.put(PublicationRow(s"publication-$id", "version-1", profile.id, profile.space.id, owners, Some(Staged(s"stage-$id", 1)), Vector(s"vectors-$id")).row(key(id)))
+            view.put(job(id).copy(state = JobState.Complete, attempts = 1, fence = 1L, preference = Some(0L)).row(key(id)))
+            view.delete(Names.Due, index.statements.queued(profile.id, head, Names.base64(id)))
+          }
+        }.unsafeRunSync()
+      }
+      def expired(owners: Vector[String]): SourceRow =
+        SourceRow("version-1", "digest", profile.id, 1L, "generation", eligible = true, archived = false, past, owners, parked = false, terms, None, None)
+      def timed[A](unit: => A): (A, Double, Int, Long) = {
+        val (from, began) = (wire.size, System.nanoTime())
+        val result = unit
+        val elapsed = (System.nanoTime() - began) / 1e6
+        val (sent, read) = wire.since(from)
+        (result, elapsed, sent, read)
+      }
+      def report(what: String, measured: Seq[(Any, Double, Int, Long)]): Unit = {
+        val median = at(measured.map(_._2).sorted, 0.5)
+        println(f"$what%-92s ${shown(measured.map(_._2))}%-22s ${median / 5}%5.1f %% of the writers' queue at a poll each 500 ms; statements ${measured.map(_._3).distinct.sorted.mkString("/")}%-4s rows read ${measured.map(_._4).min}%d to ${measured.map(_._4).max}%d (median ${at(measured.map(_._4.toDouble).sorted, 0.5).toLong}%d); load ${load()}")
+      }
+      /** The polls of one object: the first, which reads the whole queue, and then `rounds` of them. Returns the median of the rows read. */
+      def polls(what: String, store: RetrievalStore): Long = {
+        def poll(): Unit = assert(store.unit(_.claim(30, now)).unsafeRunSync().isEmpty)
+        poll()
+        calm()
+        val measured = List.fill(rounds)(timed(poll()))
+        report(what, measured)
+        at(measured.map(_._4.toDouble).sorted, 0.5).toLong
+      }
+      def claims(what: String, store: RetrievalStore, room: String, owners: Set[String]): Unit = {
+        val text = () => List.fill(150)(f"w${random.nextInt(2000)}%04d").mkString(" ")
+        (0 until rounds).foreach { n =>
+          store.unit(_.put(SourceProjection(f"$room:new$n%04d", "version-1", List.tabulate(3)(chunk => InputChunk(s"chunk-$chunk", text(), provenance)), Vector.empty, Set("r:measured"),
+            eligible = true, archived = false, None, owners))).unsafeRunSync()
+        }
+        calm()
+        report(what, List.fill(rounds)(timed(assert(store.unit(_.claim(30, now)).unsafeRunSync().nonEmpty))))
+      }
+      println(s"pinned: $sources finished sources in each history, $rounds rounds; server ${OwnedServer.required.uri}; load ${load()}")
+
+      val one = plain("expired-first")
+      stuck(one, Vector("a-stuck"), expired(Vector.empty))
+      val all = ids("room", sources)
+      finished(one, all.take(sources / 2), Vector.empty)
+      val half = polls(s"(a) a poll: one job of an expired source, ${sources / 2} sources finished after it", one.units(engine))
+      finished(one, all.drop(sources / 2), Vector.empty)
+      val whole = polls(s"(a) a poll: one job of an expired source, $sources sources finished after it", one.units(engine))
+      println(f"    rows read for each source finished after the oldest unfinished job: ${(whole - half).toDouble / (sources - sources / 2)}%.2f (from the two lines above)")
+      claims("(d) a claim in that queue", one.units(engine), "room0000", Set.empty)
+
+      val refused = controlled("refusing-first")
+      stuck(refused, Vector("a-stuck"), SourceRow("version-1", "digest", profile.id, 1L, "generation", eligible = true, archived = false, "", ann, parked = true, terms, None, None))
+      finished(refused, all, bob)
+      polls(s"(a) a poll: one job of a head whose owner refuses, $sources sources finished after it", refused.units(engine))
+      claims("(d) a claim in that queue", refused.units(engine), "room0000", Set("bob"))
+
+      List(sources / 100, sources / 10).foreach { jobs =>
+        val spread = plain(s"spread-$jobs")
+        val waiting = ids("stuck", jobs).grouped(math.max(1, jobs * Batch / sources)).toVector
+        all.grouped(Batch).zipWithIndex.foreach { (group, part) =>
+          waiting.lift(part).foreach(stuck(spread, _, expired(Vector.empty)))
+          finished(spread, group, Vector.empty)
+        }
+        polls(s"(b) a poll: $jobs jobs of expired sources put evenly through the history of $sources finished sources", spread.units(engine))
+      }
+
+      List(sources / 10, sources).foreach { jobs =>
+        val live = plain(s"live-$jobs")
+        stuck(live, ids("stuck", jobs), expired(Vector.empty))
+        polls(s"(c) a poll: $jobs jobs of expired sources and nothing else, one version of each row", live.units(engine))
+        if (jobs == sources) claims("(d) a claim in that queue", live.units(engine), "stuck0000", Set.empty)
+      }
+    } finally {
+      release.unsafeRunSync()
+      db.close()
+    }
+  }
+
+  private def units(args: Array[String]): Unit = {
     val List(sources, rounds) = args.toList.take(2).map(_.toInt)
     val backlog = args.lift(2).fold(0)(_.toInt)
     val random = new Random(20261203L)
