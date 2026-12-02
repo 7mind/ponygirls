@@ -343,4 +343,80 @@ abstract class RetrievalContractTest extends BackendSuite {
     assertEquals(store.search(query(RetrievalMode.Lexical).copy(now=justBelow)).hits.map(_.id),List("kept"))
     assert(!store.visible(query(RetrievalMode.Lexical),"refused"))
   }
+
+  /** Whether the store reads only the sources under a query's id prefixes, where they fit what it sends for the query
+    * (ClickHouse), or ignores the prefixes (the in-memory index, PostgreSQL): what decides which sources of its scope
+    * a query leaves out whose prefixes do not hold all of them. Either keeps the port's sentence for such a query. */
+  protected def readsUnderIdPrefixes: Boolean
+  /** Sources whose ids begin with their room: of rooms one, two and three, three published sources each; of rooms one
+    * and two a source that is not published; in room one a source of another audience, in room two an archived one. */
+  private final class Rooms(val index: IndexUnderTest) {
+    private def message(room: Int,n: Int,audience: String): SourceProjection = source(s"room$room:$n",s"alpha message $n of room $room",Set(audience))
+    index.unit(_.putAll((for(room <- List(1,2,3); n <- 1 to 3) yield message(room,n,s"r:$room")):+message(1,8,"r:other"):+message(2,9,"r:2").copy(archived=true)))
+    index.unit { unit =>
+      Iterator.continually(unit.claim(60,Instant.now())).takeWhile(_.nonEmpty).flatten.foreach { claim => unit.accept(claim,0,List(vector)); unit.publish(claim) }
+    }
+    index.unit(_.putAll(List(message(1,4,"r:1"),message(2,4,"r:2"))))
+    /** The query of a member of the rooms. */
+    def member(mode: RetrievalMode,rooms: Int*): RetrievalQuery = query(mode).copy(principals=Principals.of(rooms.map(room => s"r:$room").toSet))
+    /** The beginnings of the ids of the rooms' sources: six bytes each. */
+    def prefixes(rooms: Int*): IdPrefixes = IdPrefixes.of(rooms.map(room => s"room$room:").toSet)
+  }
+  /** A hit without its score, which in a hybrid query is a rank among the candidates. */
+  private def found(page: RetrievalPage): List[(String,String,String,InputChunk)] = page.hits.map(hit => (hit.id,hit.version,hit.generation,hit.chunk))
+
+  test("Blackbox: a query that gives id prefixes which hold every source in its scope answers what the same query without them answers, in every mode: the beginnings of its rooms' ids, more prefixes than it needs, prefixes that hold each other and sources outside its scope; with archived sources, an offset, a filter and another text; and a source is visible as without them") {
+    val rooms=new Rooms(fresh())
+    val hints=List(rooms.prefixes(1,2),IdPrefixes.of(Set("room1:","room2:","room3:","nothing-begins-so")),IdPrefixes.one("room"),IdPrefixes.of(Set("room1:","room1:1","room2","room2:")))
+    val variations=List[RetrievalQuery => RetrievalQuery](identity,_.copy(includeArchived=true),_.copy(offset=2,limit=3),
+      _.copy(text="alpha 2",filters=Vector(AttributeFilter.Equal(field,AttributeValue("controlled")))))
+    for(mode <- modes; (vary,variation) <- variations.zipWithIndex) {
+      val plain=vary(rooms.member(mode,1,2))
+      val expected=rooms.index.search(plain)
+      hints.foreach(hint => assertEquals(rooms.index.search(plain.copy(under=Some(hint))),expected,s"$mode $variation $hint"))
+    }
+    // What the query finds without prefixes: by words every head of the two rooms, by vectors every publication, and the two heads without one are pending.
+    assertEquals(modes.map { mode => val page=rooms.index.search(rooms.member(mode,1,2)); (page.total,page.pending) },List((8L,0L),(6L,2L),(6L,2L)))
+    val ids=List("room1:1","room1:4","room1:8","room2:1","room2:9","room3:1","room4:1")
+    modes.foreach { mode =>
+      val plain=rooms.member(mode,1,2)
+      val seen=rooms.index.read(view => ids.map(view.visible(plain,_)))
+      hints.foreach(hint => assertEquals(rooms.index.read(view => ids.map(view.visible(plain.copy(under=Some(hint)),_))),seen,s"$mode $hint"))
+    }
+  }
+
+  test("Blackbox: a query whose id prefixes do not hold every source in its scope finds every source of its scope under them as without them, and none outside its scope: a store that reads under the prefixes leaves out the sources under none of them and counts what it read, a store that ignores them answers as without them; a source is visible whether it lies under them or not") {
+    val rooms=new Rooms(fresh())
+    // Rooms one and two are in the query's scope; the sources of room two lie under no prefix.
+    val hint=rooms.prefixes(1)
+    modes.foreach { mode =>
+      val plain=rooms.member(mode,1,2)
+      val (whole,hinted)=(rooms.index.search(plain),rooms.index.search(plain.copy(under=Some(hint))))
+      val under=found(whole).filter(hit => hint.holds(hit._1))
+      // The port's sentence, on every store.
+      assert(found(hinted).forall(found(whole).contains),s"$mode: ${found(hinted).map(_._1)}")
+      assertEquals(found(hinted).filter(hit => hint.holds(hit._1)),under,mode)
+      assert(hinted.total<=whole.total && hinted.pending<=whole.pending,s"$mode: $hinted")
+      // Which sources are left out is the store's.
+      if(readsUnderIdPrefixes) {
+        assertEquals(found(hinted),under,mode)
+        assertEquals((hinted.total,hinted.pending,hinted.countScope,hinted.rankingLimit),(under.size.toLong,if(mode==RetrievalMode.Lexical) 0L else 1L,whole.countScope,whole.rankingLimit),mode)
+      } else assertEquals(hinted,whole,mode)
+      val ids=List("room1:1","room1:4","room2:1","room2:4","room1:8","room2:9","room3:1")
+      assertEquals(rooms.index.read(view => ids.map(view.visible(plain.copy(under=Some(hint)),_))),rooms.index.read(view => ids.map(view.visible(plain,_))),mode)
+    }
+    val lexical=rooms.member(RetrievalMode.Lexical,1,2).copy(under=Some(hint))
+    assertEquals(rooms.index.read(view => List("room1:1","room2:1","room2:4","room1:8","room3:1").map(view.visible(lexical,_))),List(true,true,true,false,false))
+  }
+
+  test("Blackbox: a query that gives as many id prefixes as the port takes answers what the same query without them answers when they hold its scope, in every mode; more prefixes are invalid") {
+    val rooms=new Rooms(fresh())
+    val most=IdPrefixes.of(rooms.prefixes(1,2).values++(1 to IdPrefixes.Max-2).map(room => f"elsewhere-$room%03d:"))
+    assertEquals((most.values.size,IdPrefixes.Max),(512,512))
+    modes.foreach { mode =>
+      val plain=rooms.member(mode,1,2)
+      assertEquals(rooms.index.search(plain.copy(under=Some(most))),rooms.index.search(plain),mode)
+    }
+    assertEquals(intercept[RetrievalError](IdPrefixes.of(most.values+"one-too-many:")).code,"invalid")
+  }
 }

@@ -267,7 +267,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       // A text without a word matches no chunk; an empty text matches every chunk, with score 0.
       if (query.text.nonEmpty && needles.isEmpty) RetrievalPage(Nil, 0L, CountScope.ExactMatches, None, 0L)
       else {
-        val (statement, decode) = statements.lexical(scope, Option.when(query.text.nonEmpty)(needles), query.offset, query.limit)
+        // The sources' rows are read under the query's id prefixes where it gives some that fit the statement.
+        val (statement, decode) = statements.lexical(scope, Option.when(query.text.nonEmpty)(needles), query.offset, query.limit, statements.beginnings(query.under, kinds = 1))
         val page = statements.answer(view.select(statement)(decode))
         RetrievalPage(page.hits.toList.map { found =>
           val head = Bodies.parse(Names.Source, found.named)
@@ -279,7 +280,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       val wanted = Singles.of(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)), configured.space.dimensions)
       val needles = words
       val hybrid = query.mode == RetrievalMode.Hybrid
-      val (statement, decode) = statements.ranked(scope, wanted.toList, hybrid, if (hybrid) needles else Vector.empty, query.offset, query.limit)
+      // The sources' rows and the publications, two kinds, are read under the query's id prefixes.
+      val (statement, decode) = statements.ranked(scope, wanted.toList, hybrid, if (hybrid) needles else Vector.empty, query.offset, query.limit, statements.beginnings(query.under, kinds = 2))
       val page = statements.answer(view.select(statement)(decode))
       RetrievalPage(page.hits.toList.map { found =>
         val named = PublicationRow.named(found.named)
