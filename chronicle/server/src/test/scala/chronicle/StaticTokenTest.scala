@@ -65,6 +65,69 @@ class StaticTokenTest extends munit.FunSuite {
     assertEquals(auth.bearer(issued.secret.get).user.id,"a")
     db.close()
   }
+  /** The runner's database started with the fixture's configuration and without sessions, tokens and receipts, for one case;
+    * started with that configuration again afterwards, whatever the case declared. */
+  private def started(run: (Config,Database) => Unit): Unit = {
+    if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped") }
+    val c=Fixtures.config(); val db=new Database(c,IndexProfileCatalog.current(c)); db.initialize()
+    try { db.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations,ch_sessions CASCADE"); () }); run(c,db) } finally { try db.initialize() finally db.close() }
+  }
+  // Pinned before the credential store's move (slice C1; row 3 of section 3 of its design). A token is judged by `NOT t.revoked
+  // AND u.enabled` (Auth.bearer) and by nothing else, and no statement of a start touches the tokens of a user it disables
+  // (PostgresLifecycle.start: `UPDATE ch_users SET enabled=false`, then each declared user written with its declared state;
+  // StaticTokens.reconcile writes the configured rows whatever their owner's state). So a token is kept, refused while its
+  // owner's row is disabled, and works again once a start declares the owner enabled. A changed password hash, which ends the
+  // owner's sessions (PersistentBrowserSessionTest), ends no token.
+  test("a configured owner's tokens, issued and configured, are refused while a start has the owner disabled or no longer declared, and work again as they were after a start that declares the owner enabled; a changed password hash keeps them") { started { (c,db) =>
+    val configuredSecret=Wire.secret(); val t=token("b",configuredSecret); val managed=c.copy(staticTokens=List(t)); managed.validate()
+    Fixtures.initialize(managed); val auth=new Auth(db,managed)
+    def session(): Identity = auth.browser(Fixtures.signIn(auth,LoginRequest("b","synthetic"))._2)
+    val issued=auth.mutate(session(),ClientEnvelope(UUID.randomUUID(),Operation.MintToken("issued",List(Scope.Read,Scope.Raw)))).asInstanceOf[Result.Token].result
+    /** What the issued and the configured secret authenticate as (the owner, the token's id, its scopes), or the refusal's code. */
+    def bearers: List[Either[String,(String,Option[UUID],List[Scope])]] = List(issued.secret.get,configuredSecret).map { secret =>
+      try { val identity=auth.bearer(secret); Right((identity.user.id,identity.token.map(_.id),identity.user.scopes)) } catch { case refusal: DomainError => Left(refusal.code) }
+    }
+    def listed: List[ListedToken] = auth.tokens(session()).tokens
+    val working=List(Right(("b",Some(issued.token.id),List(Scope.Read,Scope.Raw))),Right(("b",Some(t.id),List(Scope.Ingest))))
+    val refused=List(Left("unauthorized"),Left("unauthorized"))
+    assertEquals(bearers,working)
+    val before=listed
+    assertEquals(before.map(token => (token.info.id,token.source,token.info.revoked)),List((t.id,TokenSource.StaticConfig,false),(issued.token.id,TokenSource.Issued,false)))
+    def declared(change: UserConfig => UserConfig): Config = managed.copy(users=managed.users.map(user => if(user.id=="b") change(user) else user))
+    // Declared disabled: both are refused. Declared enabled again: both are as they were, in the list too.
+    Fixtures.initialize(declared(_.copy(enabled=false)))
+    assertEquals(bearers,refused)
+    Fixtures.initialize(managed)
+    assertEquals(bearers,working); assertEquals(listed,before)
+    // No longer declared (a configured token cannot name such an owner, so that declaration has none and the start removes
+    // the configured row): the issued token is refused, and is as it was once the owner is declared again.
+    Fixtures.initialize(c.copy(users=c.users.filterNot(_.id=="b")))
+    assertEquals(bearers,refused)
+    Fixtures.initialize(managed)
+    assertEquals(bearers,working); assertEquals(listed.filter(_.source==TokenSource.Issued),before.filter(_.source==TokenSource.Issued))
+    // Another password hash for the owner: the tokens stay.
+    val changed=Files.createTempFile("chronicle-static-",".hash"); Files.writeString(changed,Password.hash("another synthetic".toCharArray))
+    Fixtures.initialize(declared(_.copy(passwordHashFile=changed.toString)))
+    assertEquals(bearers,working)
+  }}
+  // Pinned before the credential store's move (slice C1). No operation of the server revokes a configured token (the case
+  // above: `forbidden`), so only a row written by other means is marked so. A start writes every configured row again as
+  // active, with the creation time it had (StaticTokens.reconcile: `INSERT INTO ch_tokens(...) ... ON CONFLICT(id) DO UPDATE
+  // SET hash=excluded.hash,info=excluded.info,revoked=false,operate_jobs=excluded.operate_jobs`).
+  test("a configured token whose row is marked revoked is refused and listed revoked, and is active again after a start, with its id, source and creation time") { started { (c,db) =>
+    val secret=Wire.secret(); val t=token("a",secret); val managed=c.copy(staticTokens=List(t)); managed.validate()
+    Fixtures.initialize(managed); val auth=new Auth(db,managed)
+    val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
+    def listed: ListedToken = auth.tokens(owner).tokens match { case List(token) => token; case other => fail(s"one token was to be listed, not ${other.size}") }
+    val before=listed
+    assertEquals((before.info.id,before.source,before.info.revoked,auth.bearer(secret).token.map(_.id)),(t.id,TokenSource.StaticConfig,false,Some(t.id)))
+    assertEquals(db.transaction(x => Sql.exec(x,"UPDATE ch_tokens SET revoked=true WHERE id=?",t.id)),1)
+    assertEquals(intercept[DomainError](auth.bearer(secret)).code,"unauthorized")
+    assertEquals(listed,before.copy(info=before.info.copy(revoked=true)))
+    Fixtures.initialize(managed)
+    assertEquals(auth.bearer(secret).token.map(_.id),Some(t.id))
+    assertEquals(listed,before)
+  }}
   test("R-f S10: configured OperateJobs passes one scope parser, and configuration alone grants and clears it") {
     def configured(scopes: String): Option[StaticTokenConfig] =
       Wire.parse(s"""{"id":"${UUID.randomUUID()}","userId":"a","name":"operator","scopes":$scopes,"tokenFile":"/run/token"}""").as[StaticTokenConfig](using Config.given_Decoder_StaticTokenConfig).toOption
