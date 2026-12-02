@@ -99,6 +99,33 @@ final class ClickHouseStorageSuite extends ChatSuite {
     })
   }
 
+  test("what PostgreSQL's unique keys refuse, a read at the unit's head refuses here, and nothing of the refused unit exists: a second participant of a room, an owner and a session key; a second person of a room and an owner; a second active holder of a handle; a second message of a sender and a request id; a sequence that is not the head plus one; a sender that is a participant of another room") {
+    run(one().use { (_, storage) =>
+      def refused(work: ChatTransaction => Any): IO[Option[String]] = storage.chat.transaction { unit => work(unit); () }.attempt.map(_.left.toOption.map(_.getMessage))
+      val person = NewParticipant(MainRoom, "alice", Syntax.PersonNick, ParticipantKind.Human, "Alice", None, None, "", Accept.Room, 0, None, Start)
+      for {
+        alice <- storage.chat.transaction(session(_, "alice", "pi:a1"))
+        elsewhere <- storage.chat.transaction(session(_, "bob", "pi:b1", room = "another-room"))
+        _ <- storage.chat.transaction(append(_, alice, "stored once", "r1"))
+        _ <- storage.chat.transaction(_.insertParticipant(person))
+        answers <- Vector[ChatTransaction => Any](
+          unit => session(unit, "alice", "pi:a1"),
+          // A person that has left holds no handle, and is still the one person of its owner in the room.
+          unit => { unit.leave(unit.person(MainRoom, "alice").getOrElse(fail("the person is absent")).id, Start.plusSeconds(1)); unit.insertParticipant(person) },
+          // The handle alice/pi-a1 is held by the active session pi:a1.
+          _.insertParticipant(NewParticipant(MainRoom, "alice", "pi-a1", ParticipantKind.Agent, "", Some(agentOf("pi:a2")), Some("pi:a2"), "", Accept.Room, 0, None, Start)),
+          unit => append(unit, alice, "under a request id that is taken", "r1"),
+          unit => unit.appendMessage(Message(MainRoom, 5, MessageKind.Chat, "alice", Some(Sender(alice.id, alice.handle.text, alice.kind)), alice.agent, None, Vector.empty,
+            "beyond the head", None, Start), Some("r5"), Vector.empty),
+          unit => append(unit, elsewhere.copy(room = MainRoom), "from a participant of another room", "r6")).traverse(refused)
+        _ = assertEquals(answers, Vector("session key taken", "second person", "active handle taken", "request id taken", "sequence is not the head plus one",
+          "participant of another room").map(invariant => Option("store invariant: " + invariant)))
+        left <- storage.chat.read(view => (view.participants(MainRoom).map(p => p.nick -> p.active), view.room(MainRoom).map(_.lastSeq), view.postByRequest(alice.id, "r1").map(_.message.body), view.postByRequest(alice.id, "r5")))
+        _ = assertEquals(left, (Vector("pi-a1" -> true, Syntax.PersonNick -> true), Some(1), Some("stored once"), None))
+      } yield ()
+    })
+  }
+
   test("two processes create one room on the same state: one creates it with its participant, the other fails conflict-with-writer and nothing of it exists; made again it finds the room, and its participant gets the next id") {
     run(two.use { (_, first, second) =>
       def attach(storage: ClickHouseBlabberStorage, owner: String)(gate: Gate): IO[Participant] = storage.chat.transaction { unit =>
