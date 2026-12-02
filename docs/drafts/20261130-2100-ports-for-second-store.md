@@ -1625,18 +1625,39 @@ below):
 
 **Found and not changed.**
 
-- **Two more lines name a storage failure the same way and not its class**: `window failed … code=…
-  exceptionClass=… origin=…` (an annotation or embedding stage's failure, logged before the job's line, which now
-  names the code) and `search row retirement left to maintenance … exceptionClass=… sqlState=…` (a retirement still
-  refused after its repeats). The slice was four lines.
-- **`chronicle/docs/operations.md` describes `job held` and `job failed` without the field.** It is outside this
+- **For the slice that gives the ClickHouse storage its jobs (A2) or selects it (A7): one spelling of a class's
+  code.** On the ClickHouse storage as built, `Failures.ofStore` classifies `unit-too-long` and `outcome-unknown`
+  itself, with the engine's code as the state, and passes the two other classes on as the common type. So on that
+  store the worker's four lines will read `sqlState=unit-too-long` or `sqlState=outcome-unknown` without
+  `storageCode`, while `conflict-with-writer` and `unit-too-large` read `storageCode=…`. Both name the code. That
+  slice chooses one spelling: the adapter passes all four on as the common type, or the lines give the field to
+  every failure of a common class that no PostgreSQL adapter raised (which needs a way to tell whose
+  `DeadlineExceeded` it is).
+- **`window failed`, the retirement line and `chronicle/docs/operations.md` do not carry the field.** `window failed
+  … code=… exceptionClass=… origin=…` (an annotation or embedding stage's failure, logged before the job's line,
+  which now names the code) and `search row retirement left to maintenance … exceptionClass=… sqlState=…` (a
+  retirement still refused after its repeats) name a storage failure as the four lines did: the slice was four
+  lines. `chronicle/docs/operations.md` describes `job held` and `job failed` without the field; it is outside this
   slice's files, and no store that raises the classes can be selected yet: for the slice that selects one (A7).
   `scripts/restart-acceptance.py` parses the two lines to their end; they are PostgreSQL's there, and unchanged.
-- **The ClickHouse storage's `Failures.ofStore` classifies `unit-too-long` and `outcome-unknown` itself**, with the
-  engine's code as the state, and passes on the other two as the common type. So on that store two classes are named
-  in `sqlState=` (`sqlState=unit-too-long`) and two in `storageCode=`. Both name the code; one spelling would be
-  the adapter's to choose (all four passed on as the common type) or the lines' (a code for every common class that
-  no PostgreSQL adapter raised, which needs a way to tell whose `DeadlineExceeded` it is).
 - **The reservation after a kept prefix** (`reserveAnnotation(…,prefix=true)`) goes through the one wrapper of the
   two other reservations and is made, unrefused, by the new cases that keep a prefix; no case refuses that one call
   (the failing store arms the next call of an operation, which is the window's first reservation).
+
+**On the integration branch with slice A1 (S2-PC1-3, 2026-12-02).** A1 gave `StoreFailureContract` a third leg, on
+Chronicle's ClickHouse storage, which has the content alone, and made each case name the parts of the store it
+needs (`on(StorePart…)`): a case is a case of the stores that have them. The cases of this section name theirs by
+what each does:
+
+| Cases | Parts | Why |
+|---|---|---|
+| The nine of the sites: the lanes' claim (both forms), the deferral, a kept answer's write, the rejection after a kept prefix, the renewal between two asks, the two discards, a provider hold's record | `Content`, `Jobs`, `Publications` | each ingests a source, claims its job and runs an attempt, whose first unit asks for the publication's parent; all but the deferral complete a publication, and each reads the job, its ledger or the queue's row |
+| The four of the lines that run an attempt: PostgreSQL's classes; `job failed`; `job held` and the last hold; `job failure not recorded` | `Content`, `Jobs`, `Publications`, `Accounts` | the same, and the owner's purge of each job's source between two arrangements |
+| `job claim failed` | none | the claim that the failing store fails is not asked of the store under it: the case needs a store that starts |
+
+Cases of the contract by leg, before the slice and now: in memory 19 and 33, PostgreSQL 19 and 33, ClickHouse 2 and
+3 (a start that is not made again, the production bound, and now the claim's line). No arrangement, no assertion
+and no source of the product changed with the merge. **Found and not changed:** the contract's case of a maintenance
+pass purges a source and reads what the purge left (`purge`, `leftBehind`: slice A5 on that storage) and names
+`Content`, `Jobs` and `Publications` only; it becomes a case of the ClickHouse leg with A3 and needs `Accounts`
+then.
