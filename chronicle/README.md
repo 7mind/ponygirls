@@ -318,9 +318,9 @@ of a row, 512 MiB as a JSON object (a message's value and fold travel in one row
 
 **Two processes.** An engine is a writer; a second process is a second engine. Nothing waits between them: of two
 units that read the same head, the one that commits second fails with the engine's `conflict-with-writer`
-(`ponygirls.storage.StorageFailure`), nothing of it exists, and made again it reads what the other wrote
-(`ArchiveLifecycle`: "a store that cannot make the later of two wait fails it with the store's
-`conflict-with-writer`"). So a start, and so an ingest: one that loses leaves no source, no revision, no job, no
+(`ponygirls.storage.StorageFailure`, Chronicle's class `ConflictWithWriter`), nothing of it exists, and made again
+it reads what the other wrote (`ArchiveLifecycle`: "a store that cannot make the later of two wait fails it with the
+store's `conflict-with-writer`"). So a start, and so an ingest: one that loses leaves no source, no revision, no job, no
 moved epoch, and its staged rows under stages that no row names; made again it stages anew. A unit that has nothing
 to put cannot fail so, and a read never does: it answers of its snapshot, a page read across an ingest of its source
 is of one revision.
@@ -328,8 +328,10 @@ is of one revision.
 **Failures of the store** reach a caller as `chronicle.StorageFailure` with the engine's code as its state:
 `store-unavailable` and the admission's two as `Unavailable`, `outcome-unknown` as `OutcomeUnknown`,
 `unit-too-long` as `DeadlineExceeded`, `runtime-closed` as `Closed`. `conflict-with-writer` and `unit-too-large` are
-passed on as the engine raised them, because Chronicle's classes have none for them yet, and so is `store-fault`,
-after which a service stops. An ingest whose commit was in doubt at its unit's deadline is `OutcomeUnknown`: the
+passed on as the engine raised them, the stores' common type, which every caller takes for Chronicle's classes
+`ConflictWithWriter` and `UnitTooLarge` (`StorageFailure.classOf`): a route makes a refused ingest again inside the
+request, a bounded number of times (`StoreUnits`), and answers a unit too large 413 `too-large`. `store-fault` is
+passed on too, and a service stops after it. An ingest whose commit was in doubt at its unit's deadline is `OutcomeUnknown`: the
 revision is whole or absent, and the request made again answers the first receipt or stores it. One whose server
 died after its rows were staged and before its block is `Unavailable`, and nothing of it exists.
 
@@ -356,8 +358,11 @@ parts of the archive it needs beside a store's start, users and epochs (`StorePa
 accounts, Find) and is a case of the backends that have them; this store has the content, so its legs run, with the
 assertions of the other two legs: 1 of the 8 cases of `AccessEpochsContract` and 1 of the 9 of
 `ArchiveLifecycleContract`, 5 of the 10 of `ArchiveContract` (those of an ingest alone), 3 of the 34 of
-`SessionReadsContract` and both of `SessionReadsBoundaryContract`; the others arrange a claim, a publication, a
-share or a search. What only this store has: `ClickHouseKindsTest` (the declaration and the codecs, without a
+`SessionReadsContract`, both of `SessionReadsBoundaryContract` and 2 of the 19 of `StoreFailureContract` (a start
+that its store fails; the bound of the repeats); the others arrange a claim, a publication, a share or a search.
+`StoreFailureHttpContract` has no leg here: its routes are built on PostgreSQL's `Auth` (until the credential
+store, A5), and six of its seven routes are the uploads' and the collectors' (A6, A4a); what the route's repeat does
+with an ingest that lost to another writer is held at the port (`ClickHouseIngestTest`, by `StoreUnits`). What only this store has: `ClickHouseKindsTest` (the declaration and the codecs, without a
 server), `ClickHouseStartTest` (the layout written and refused, refused starts, the readings on a store no start
 prepared, two engines), `ClickHouseIngestTest` (the block and the staged rows, epochs, the refusals and the repeat,
 the jobs of a head switch, a second writer, an answer lost at the commit and the server killed before the block,
