@@ -2,20 +2,22 @@
 # Inner loop: runs Haystack test parts with their existing runners, concurrently where they share no state. Run inside
 # `nix develop .#chronicle` after `npm ci` in haystack and haystack/cli. It is for iteration, not evidence: full
 # verification is `scripts/verify haystack`. `native`, `clickhouse-native` and `browser` run against the native ELF built
-# from this tree (`nix build .#haystack.nativeArtifact`: new files must be tracked, `git add -N`); `browser` uses the
+# from this tree (`nix build .#haystack.nativeArtifact`: new files must be tracked, `git add -N`), as does
+# `migrate-store-native` (the command migrate-store on an owned PostgreSQL cluster and an owned ClickHouse server); `browser` uses the
 # Chromium and nginx of the flake's pinned nixpkgs. `native` is the transport suite on PostgreSQL, `clickhouse-native`
 # the same suite with servers whose configuration selects ClickHouse, on a ClickHouse server the runner owns. `jvm` runs
 # the server's suites on memory and PostgreSQL, `clickhouse` their ClickHouse legs and the suites of the ClickHouse
 # storage, against a ClickHouse server the runner owns, `provisioned` the storage as the restricted user of a database
-# the managed ClickHouse provider made (nix/clickhouse). Without arguments every part runs.
+# the managed ClickHouse provider made (nix/clickhouse), `both-stores` the migration from PostgreSQL to ClickHouse,
+# against a cluster and a server the runner owns. Without arguments every part runs.
 set -euo pipefail
-usage='Usage: haystack/scripts/test.sh [jvm|clickhouse|provisioned|native|clickhouse-native|web|browser|cli]...'
-all_parts=(jvm clickhouse provisioned native clickhouse-native web browser cli)
+usage='Usage: haystack/scripts/test.sh [jvm|clickhouse|provisioned|both-stores|native|clickhouse-native|migrate-store-native|web|browser|cli]...'
+all_parts=(jvm clickhouse provisioned both-stores native clickhouse-native migrate-store-native web browser cli)
 # `browser` reinstalls haystack/node_modules (npm ci --offline), which `native`, `clickhouse-native` and `web` read: they
 # run in sequence.
-node_parts=(browser native clickhouse-native web)
+node_parts=(browser native clickhouse-native migrate-store-native web)
 # The sbt parts share one build (and haystack/server/target/test-reports): they run in sequence.
-sbt_parts=(jvm clickhouse provisioned)
+sbt_parts=(jvm clickhouse provisioned both-stores)
 cd "$(dirname "$0")/../.."
 
 # The server's suites on memory and on an owned PostgreSQL cluster (the runner of the haystack-jvm check).
@@ -25,6 +27,8 @@ part_clickhouse() { bash haystack/scripts/test-clickhouse.sh; }
 # The engine and the storage as a key's restricted user, on a server the managed provider's script started and
 # provisioned (the runner of haystack-clickhouse-provisioned-jvm).
 part_provisioned() { bash haystack/scripts/test-clickhouse-provisioned.sh; }
+# The migration from PostgreSQL to ClickHouse on an owned cluster and an owned server (the runner of haystack-both-stores-jvm).
+part_both-stores() { bash haystack/scripts/test-both-stores.sh; }
 part_native() {
   HAYSTACK_ARTIFACT_KIND=native HAYSTACK_SERVER_ARTIFACT_FILE="$server" HAYSTACK_SERVER_COMMAND="$server" \
     bash haystack/scripts/test-current.sh
@@ -34,6 +38,9 @@ part_clickhouse-native() {
   HAYSTACK_TEST_STORAGE=clickhouse HAYSTACK_ARTIFACT_KIND=native HAYSTACK_SERVER_ARTIFACT_FILE="$server" \
     HAYSTACK_SERVER_COMMAND="$server" bash haystack/scripts/test-current.sh
 }
+# `migrate-store` as the same ELF runs it, on an owned PostgreSQL cluster and an owned ClickHouse server (the runner of
+# haystack-migrate-store-native).
+part_migrate-store-native() { HAYSTACK_SERVER_COMMAND="$server" bash haystack/scripts/test-migrate-store-native.sh; }
 part_web() { cd haystack/web && npm run typecheck && npm test; }
 part_browser() {
   HAYSTACK_ARTIFACT_KIND=native HAYSTACK_SERVER_ARTIFACT_FILE="$server" HAYSTACK_SERVER_COMMAND="$server" \
@@ -48,7 +55,7 @@ for part in "${parts[@]}"; do
   if ! contains "$part" "${all_parts[@]}" || contains "$part" "${checked[@]}"; then echo "$usage" >&2; exit 2; fi
   checked+=("$part")
 done
-if contains native "${parts[@]}" || contains clickhouse-native "${parts[@]}" || contains browser "${parts[@]}"; then
+if contains native "${parts[@]}" || contains clickhouse-native "${parts[@]}" || contains migrate-store-native "${parts[@]}" || contains browser "${parts[@]}"; then
   server="$(nix build --no-link --print-out-paths .#haystack.nativeArtifact)/libexec/haystack-server"
 fi
 if contains browser "${parts[@]}"; then
