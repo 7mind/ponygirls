@@ -164,7 +164,9 @@ parameters (`snapshot_…`) beside the adapter's.
   `view.stamp`. It cannot write: the statement runs with `readonly = 2`.
 - Limits: the deadline is enforced through the declared tables, so each must be read (the engine checks only that the
   name occurs in the text); a declared table reads every version of its kind under its prefix, whatever the statement
-  filters; the statement carries its own `LIMIT`; a `Record` is read inside `decode`.
+  filters; the statement carries its own `LIMIT`; a `Record` is read inside `decode`. The statement is one request:
+  each of its parameters and each kind and prefix of its tables is a field of it, and one that the server would not
+  take is refused with an `IllegalArgumentException` before anything is sent ("What one request may hold").
 - A table of several prefixes (`SnapshotTable.under(name, kind, prefixes)`; the Chronicle design's M9) is one table:
   the rows of the kind under any of its prefixes, a key once, read in one pass with a term on the primary key for
   each prefix, where a table for each prefix is a read each. At most 128 prefixes.
@@ -218,17 +220,18 @@ then four statements whatever it compares: the opening read, the reads, the bloc
   then holds the weight and no rows, and an adapter that matches the type reads the same keys and ranges by `get` and
   `range`, or in smaller calls. (The type is an `IllegalArgumentException` too, as the refusal was before it had one:
   match it first.) Neither refusal is a failed read: the unit goes on.
-- **Why 256 keys and 64 ranges.** A request of ClickHouse's HTTP interface has 1 000 fields at the most
-  (`http_max_fields`, at its default; observed on 26.10.4.207: a statement of 1 000 fields is answered, one of 1 001
-  is refused with HTTP 500, "Too many form fields", before any of it is read, which the engine could only tell as
-  `store-unavailable`). A call's statement travels in the 37 fields of every such statement of the engine (its
-  settings and its query id), three of the snapshot and the bound, and its parameters: one for each kind among the
-  keys, one for each key, three for each range, four when it has a bound. The largest call, every key of a kind of
-  its own and every range beyond a key, is 808 fields, which leaves room for what the engine may come to send with
-  every statement; `EngineSuite` sends that call to the owned server and holds it equal to the same reads one by one.
-  The first form of the bound, 1 024 keys and 128 ranges, had not been sent to a server; sent, it is refused (1 449
-  fields). A larger read is several calls; more in one call needs keys that travel otherwise than as a parameter
-  each. An adapter's own statement meets the same limit with its parameters and its tables' prefixes.
+- **Why 256 keys and 64 ranges.** The server's limit is on the fields of a request, 1 000, and the engine keeps it
+  for every statement ("What one request may hold"). The two numbers are what a caller can count before it calls,
+  and they are held against that limit by the count itself: a call's request has the 37 fields of every such
+  statement of the engine (its settings and its query id), three of the snapshot and the bound, and its parameters:
+  one for each kind among the keys, one for each key, three for each range, four when it has a bound. The largest
+  call, every key of a kind of its own and every range beyond a key, is 808 fields (`ReadLimits.LargestCallFields`:
+  counted on the statement the engine builds for that call, as the client counts the fields of every request, so
+  that it follows whatever the engine comes to send with every statement; were it more than the server takes, no
+  engine would start). `EngineSuite` sends that call to the owned server and holds it equal to the same reads one
+  by one. The first form of the bound, 1 024 keys and 128 ranges, had not been sent to a server; sent, it is refused
+  (1 449 fields). A larger read is several calls; more in one call needs keys that travel otherwise than as a
+  parameter each.
 - **Fails** as `get` and `range` do: `unit-too-long` after the snapshot's deadline, `store-unavailable` otherwise.
 
 What it costs against the same reads one by one, through the engine, in reading units (a temporary suite of slice
@@ -248,6 +251,36 @@ The host's 1-minute load was 61 when the run began, 56 to 60 during the first fo
 last: the figures show the order of the gain and no more. Two keys cost what two key reads cost; from six rows on the
 one statement takes less than half the time, and it reads about half the rows (a key read took two granules here,
 the one statement one for each key).
+
+## What one request may hold
+
+A statement is one request of ClickHouse's HTTP interface. The line of the request holds a field for the statement's
+query id, for each setting and for each parameter, and beside rows or external data also for the statement and for
+each table's structure and format. The server takes a request within limits that it applies before it reads the
+statement. The engine applies the same limits where a statement becomes a request (`ClickHouseClient`, the one place
+every statement passes, the engine's own and an adapter's), and refuses a statement beyond one with an
+`IllegalArgumentException` that names the limit, before anything is sent: the caller asked too much, a read so
+refused has not failed, and its unit goes on. Sent, such a request is answered by an error of the server, which the
+engine can only tell as `store-unavailable`: the failure of a store that may take the same statement later, and one
+that ends the unit.
+
+| Limit (`RequestLimits`) | The server takes | Beyond it the server answers | What can reach it |
+|---|---|---|---|
+| the fields of a request's line | 1 000 (`http_max_fields`) | HTTP 500, code 1000, "Too many form fields" | an adapter's own statement, by its parameters and its tables' kinds and prefixes (eight tables of 128 prefixes are 1 071 fields). Several reads in one statement stay below it by their own bounds (808); every other statement of the engine has a number that no caller changes (47 for a commit, whose rows are the body) |
+
+Observed on 26.10.4.207, at the server's defaults (`.local/storage-ports/evidence/engine-request-limits/probes/`):
+a request of 1 000 fields is answered and one of 1 001 refused, whether the statement travels alone, beside rows or
+beside external data; the parts of a multipart body are counted apart.
+
+The limit is the server's own, of its default profile, which is its configuration: the server reads a request's line
+before it knows the user or any setting. So the engine cannot send it: with `http_max_fields` at another value in the
+request itself, in a session, in the user's settings and in a settings profile granted to the user, the limit stayed
+where it was; a server started from a configuration whose default profile holds 45 takes 45 fields and refuses 46.
+A server whose configuration lowers the limit refuses requests that the engine sends, as `store-unavailable` for
+every unit (the managed provider's default profile is empty: `nix/clickhouse/README.md`).
+
+`RequestLimitsSuite` sends an adapter's statement of 1 000 fields to the owned server, alone and with a unit's own
+rows, and shows that nothing goes out for one of 1 001; `ClientSuite` holds the count for each form of a request.
 
 ## The commit protocol
 
@@ -501,8 +534,9 @@ The suites never start a server. `nix/tests/with-owned-clickhouse.py COMMAND…`
 
 Suites (munit): `WireSuite`, `ClientSuite`, `EncodingSuite`, `UnitMachineSuite` (the protocol's every branch against
 scripted answers and a clock the test moves) run without a server. `OwnedServerSuite`, `ClientServerSuite`,
-`EngineSuite`, `FaultSuite`, `StagedSuite`, `SnapshotQuerySuite`, `ProfileSuite` and `RandomisedSuite` need the owned
-server, in a database of their own per case, and fail without the fixture's environment. Before the suites the runner
+`EngineSuite`, `FaultSuite`, `StagedSuite`, `SnapshotQuerySuite`, `ProfileSuite`, `RequestLimitsSuite` and
+`RandomisedSuite` need the owned server, in a database of their own per case, and fail without the fixture's
+environment. Before the suites the runner
 runs `nix/tests/with-owned-clickhouse-test.py`, the test of the fixture's own interlock (the native server's process
 group is signalled only while its leader is unreaped).
 

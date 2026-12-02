@@ -149,6 +149,21 @@ final class ClientSuite extends munit.FunSuite {
     intercept[ArithmeticException](answering("{\"x\":0}\n").rows(select)(row => 1 / row.whole("x")))
   }
 
+  test("a request has at most 1 000 fields, the most the server takes: a statement at the limit is sent, and one field more is refused before the wire sees it, alone, with rows and with external data") {
+    def lines(text: String): Array[Byte] = text.getBytes(StandardCharsets.UTF_8)
+    def numbered(count: Int): List[(String, Parameter)] = List.tabulate(count)(index => s"p$index" -> Parameter.Whole(index.toLong))
+    // What a payload adds to the request line: nothing; the statement; the statement and two fields for each table.
+    List[(Payload, Int)](Payload.Alone -> 0, Payload.Rows(lines("{}\n")) -> 1, Payload.Tables(List(ExternalTable("own", "x UInt8", lines("{\"x\":1}\n")))) -> 3).foreach { (payload, own) =>
+      val wire = new ScriptedWire(_ => answer(200, None, ""))
+      val most = 1000 - Common.size - own
+      assertEquals(client(wire).execute(Statement("SELECT 1", numbered(most), Nil, payload)), Answer.Done(Vector.empty))
+      val refused = intercept[IllegalArgumentException](client(wire).execute(Statement("SELECT 1", numbered(most + 1), Nil, payload)))
+      assertEquals(refused.getMessage, "requirement failed: a request of 1001 fields: the server takes 1000 (http_max_fields)")
+      assertEquals(wire.requests.map(_.query.size), List(1000), "the refused statement reached the wire")
+    }
+    assertEquals(RequestLimits.server.fields, 1000)
+  }
+
   test("statement limits and names outside their ranges are refused") {
     intercept[IllegalArgumentException](StatementLimits(0, 1.second).validate())
     intercept[IllegalArgumentException](StatementLimits(1, Duration.Zero).validate())

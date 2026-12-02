@@ -58,20 +58,28 @@ final class AnswerTooLarge private[clickhouse] (val measured: Long, val most: Lo
   */
 final case class ReadLimits(keys: Int, ranges: Int, statementBytes: Int, answerBytes: Long)
 object ReadLimits {
-  /** What the server takes of one call. A request of ClickHouse's HTTP interface has 1 000 fields at the most (its
-    * `http_max_fields`, at its default; observed on 26.10.4.207: a statement of 1 000 fields is answered, one of
-    * 1 001 is refused with HTTP 500, "Too many form fields", before any of it is read). A call's statement travels in
-    * the 37 fields of every such statement of the engine (its settings and its query id), three of the snapshot and
-    * the bound, and its parameters: one for each kind among the keys, one for each key, and three for each range, or
-    * four when it has a bound. 256 keys and 64 ranges are 808 fields at the most (every key of a kind of its own,
-    * every range beyond a key), which leaves room for what the engine may come to send with every statement.
+  /** What one call may ask: 256 keys and 64 ranges, which a group of 32 units that each compare eight rows and read
+    * two ranges asks (the Chronicle design's 4.1 and 4.5); a larger group reads in several calls, or needs keys that
+    * travel otherwise than as a parameter each.
+    *
+    * The server's limit is on the fields of a request ([[RequestLimits.fields]], 1 000), which every statement keeps;
+    * the two numbers are what a caller can count beforehand, and they are held against that limit by the count itself
+    * ([[LargestCallFields]]). A call's request has the fields of every such statement of the engine (its settings and
+    * its query id), three for the snapshot and the bound, and its parameters: one for each kind among the keys, one
+    * for each key, and three for each range, or four when it has a bound.
     *
     * The first form of these bounds, 1 024 keys and 128 ranges, had not been sent to a server. Sent, that call is
-    * refused: it has 1 449 fields. A group of 32 units that each compare eight rows and read two ranges (the Chronicle
-    * design's 4.1 and 4.5) asks 256 keys and 64 ranges; a larger group reads in several calls, or needs keys that
-    * travel otherwise than as a parameter each. */
+    * refused: it has 1 449 fields. */
   val MaxKeys = 256
   val MaxRanges = 64
+  /** The fields of the request of a call at the two bounds in its largest form, every key of a kind of its own and
+    * every range beyond a key: 808 today. Counted on the statement the engine builds for that call, as the client
+    * counts the fields of every request it sends, so that it follows whatever the engine comes to send with every
+    * statement; were it more than the server takes, the two bounds would promise a call that is then refused, and
+    * no engine starts. */
+  private[clickhouse] val LargestCallFields: Int = ClickHouseClient.fields(Statements.all(Snapshot(0, 0, 0, 0),
+    Vector.tabulate(MaxKeys)(index => s"kind$index" -> "key"), Vector.fill(MaxRanges)(KeyRange("kind", "", Some("key"), 1, reverse = false) -> 1L), 0))
+  require(LargestCallFields <= RequestLimits.server.fields, s"a call of $MaxKeys keys and $MaxRanges ranges is a request of $LargestCallFields fields: the server takes ${RequestLimits.server.fields}")
   /** ClickHouse's default `max_query_size`, the text the server's parser takes; a request line of that size is a
     * quarter of the server's default bound for one (`http_max_uri_size`). */
   val MaxStatementBytes = 262144
@@ -99,8 +107,10 @@ final case class SnapshotTable(name: String, kind: String, prefix: String, also:
   }
 }
 object SnapshotTable {
-  /** The prefixes of one table: each is a parameter of the statement, of which a request holds 1 000 at the most with
-    * everything else it carries ([[ReadLimits.MaxKeys]]). */
+  /** The prefixes of one table. Each is a parameter of the statement and so a field of its request, of which the
+    * server takes 1 000 with everything else the request carries ([[RequestLimits.fields]]): a statement whose
+    * tables' prefixes and own parameters are more than that is refused where the unit runs it
+    * ([[ReadView.select]]). */
   val MaxPrefixes = 128
   /** The table of the rows of `kind` whose keys start with one of `prefixes`, of which there is at least one. */
   def under(name: String, kind: String, prefixes: List[String]): SnapshotTable = {
@@ -216,7 +226,10 @@ trait ReadView {
     * (the engine checks only that its name occurs in the text). A declared table costs a read of every version of its
     * kind under its prefix, whatever the statement then filters (design 5.5); only the prefix narrows it. The answer is
     * bounded by the engine's answer bound: the statement carries its own `LIMIT`. A [[Record]] is read inside `decode`
-    * and not afterwards.
+    * and not afterwards. The statement is one request, which the server takes within its limits ([[RequestLimits]]):
+    * its parameters and its tables' kinds and prefixes are a field each, beside those the engine sends with every
+    * statement. One beyond a limit is refused here with an `IllegalArgumentException` that names the limit, before
+    * anything is sent, and the unit goes on: the caller asked too much.
     *
     * Failures. `unit-too-long` after the snapshot's deadline, and when the statement ran for the bound it was given
     * ([[SnapshotQuery.within]]; a bound above the engine's bound for every statement is refused here with an

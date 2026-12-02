@@ -58,6 +58,37 @@ final case class StatementLimits(serverSeconds: Int, deadline: FiniteDuration) {
   }
 }
 
+/** What the server takes of one request of its HTTP interface. A statement of the engine is one request, and the line
+  * of that request holds a field for the statement's query id, for each setting and for each parameter, and beside
+  * rows or external data also for the statement itself and for each table's structure and format: so what a caller
+  * passes (the keys of a read, the prefixes of a declared table, the parameters of its own statement) decides whether
+  * the server takes the request.
+  *
+  * A statement beyond a limit is refused where it would be sent ([[ClickHouseClient]]), before anything is sent, with
+  * an `IllegalArgumentException` that names the limit: its caller asked too much. Sent, the server would refuse it
+  * before reading any of it, which the engine could only tell as `store-unavailable`, the failure of a store that may
+  * take the same statement later. A read so refused has not failed: its unit goes on.
+  *
+  * The limits are the server's, of its default profile (its configuration): it reads a request's line before it knows
+  * the user or any setting, so no setting that travels with a statement, no session and no profile of the user moves
+  * them (observed on 26.10.4.207 with each of the four; a server whose configuration lowers one refuses requests that
+  * the engine sends, as `store-unavailable`). The engine therefore sends none of them.
+  *
+  * @param fields the fields of a request's line (`http_max_fields`, at its default). Observed on 26.10.4.207: a
+  *   request of 1 000 fields is answered, one of 1 001 is refused with HTTP 500 and exception code 1000, "Too many
+  *   form fields". The parts of a multipart body (a unit's own rows beside a read) are counted apart
+  */
+final case class RequestLimits(fields: Int) {
+  /** @throws IllegalArgumentException when the server would refuse the request, naming the limit */
+  private[clickhouse] def admit(request: WireRequest): Unit =
+    require(request.query.size <= fields, s"a request of ${request.query.size} fields: the server takes $fields (http_max_fields)")
+}
+object RequestLimits {
+  /** The limits of ClickHouse 26.10.4.207 at its defaults, which are those of a server whose default profile sets
+    * none of them (the managed provider's is empty). */
+  val server: RequestLimits = RequestLimits(1000)
+}
+
 /** What became of a statement. `A` is what its rows were read as.
   *
   * Only an answer that names the query id the client sent with the statement says anything of the statement
@@ -176,12 +207,17 @@ object Record {
   *
   * Every statement travels under a query id of its own (`ids`: a fresh one at each call, never one of a statement that
   * may still run), and only an answer that names it counts as the server's answer to the statement ([[Answer]]).
+  *
+  * A statement whose request the server would not take ([[RequestLimits]]) is not sent: [[command]] and [[rows]] throw
+  * an `IllegalArgumentException` that names the limit, as they do for a statement that is malformed. Every statement
+  * passes this one place, the engine's own and an adapter's alike; the engine's own statements other than a unit's
+  * reads have a line that does not depend on what a caller passes (a block's rows are the body, not fields), so only
+  * a read is ever refused so.
   */
 final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimits, ids: () => String) {
   require(database.matches(Endpoint.Identifier), "invalid database name")
   limits.validate()
-  private val common = List("database" -> database, "wait_end_of_query" -> "1", "max_execution_time" -> limits.serverSeconds.toString, "async_insert" -> "0") ++
-    ClickHouseClient.OverflowModes.map(_ -> "throw") ++ ClickHouseClient.AsWritten
+  private val common = ClickHouseClient.every(database, limits)
 
   /** The most a statement's own bound may be: how long the server lets every statement of this client run
     * (`max_execution_time`), and no longer than the client waits for an answer. */
@@ -199,29 +235,48 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
   /** `within` replaces the client's deadline for this statement. */
   def rows[A](statement: Statement, within: FiniteDuration)(decode: Record => A): Answer[A] = send(statement, within)(Record.lines(_).map(decode))
 
+  /** @throws IllegalArgumentException when the server would refuse the statement's request ([[RequestLimits]]): it is
+    *   not sent */
   private def send[A](statement: Statement, within: FiniteDuration)(read: String => Vector[A]): Answer[A] = {
     val id = ids()
-    // A setting that the statement sends itself (its own time bound) is not sent a second time with every statement's.
-    val shared = if (statement.settings.exists((name, _) => ClickHouseClient.Bound == name)) common.filterNot(_._1 == ClickHouseClient.Bound) else common
-    val query = ("query_id" -> id) :: shared ++ statement.settings ++ statement.parameters.map((name, value) => ("param_" + name, Parameter.encode(value)))
-    val request = statement.payload match {
-      case Payload.Alone => WireRequest(query, statement.text.getBytes(StandardCharsets.UTF_8), None, within)
-      case Payload.Rows(lines) => WireRequest(("query" -> statement.text) :: query, lines, None, within)
-      case Payload.Tables(tables) =>
-        require(tables.nonEmpty && tables.forall(_.name.matches(Endpoint.Identifier)), "invalid external table")
-        val parts = tables.map { table =>
-          s"--${ClickHouseClient.Boundary}\r\nContent-Disposition: form-data; name=\"${table.name}\"; filename=\"${table.name}\"\r\n\r\n".getBytes(StandardCharsets.UTF_8) ++
-            table.lines ++ "\r\n".getBytes(StandardCharsets.UTF_8)
-        }
-        val body = parts.reduce(_ ++ _) ++ s"--${ClickHouseClient.Boundary}--\r\n".getBytes(StandardCharsets.UTF_8)
-        val named = tables.flatMap(table => List(table.name + "_structure" -> table.structure, table.name + "_format" -> "JSONEachRow"))
-        WireRequest(("query" -> statement.text) :: named ++ query, body, Some("multipart/form-data; boundary=" + ClickHouseClient.Boundary), within)
-    }
+    val request = ClickHouseClient.request(common, statement, id, within)
+    // What the server would refuse is not sent: the caller asked too much, and is told so by the limit's name.
+    RequestLimits.server.admit(request)
     val answer = try wire.send(request) catch { case lost: WireLost => return Answer.Lost(lost.reason) }
     Answer.of(answer, id)(read)
   }
 }
 object ClickHouseClient {
+  /** What travels with every statement of a client: its database, its bounds, and the settings that no profile of the
+    * server may decide. */
+  private def every(database: String, limits: StatementLimits): List[(String, String)] =
+    List("database" -> database, "wait_end_of_query" -> "1", "max_execution_time" -> limits.serverSeconds.toString, "async_insert" -> "0") ++ OverflowModes.map(_ -> "throw") ++ AsWritten
+
+  /** The request of a statement sent under the query id `id`: in its line the id, `common`, the statement's own settings
+    * and its parameters, and beside rows or external data the statement itself and each table's structure and format. */
+  private def request(common: List[(String, String)], statement: Statement, id: String, within: FiniteDuration): WireRequest = {
+    // A setting that the statement sends itself (its own time bound) is not sent a second time with every statement's.
+    val shared = if (statement.settings.exists((name, _) => Bound == name)) common.filterNot(_._1 == Bound) else common
+    val query = ("query_id" -> id) :: shared ++ statement.settings ++ statement.parameters.map((name, value) => ("param_" + name, Parameter.encode(value)))
+    statement.payload match {
+      case Payload.Alone => WireRequest(query, statement.text.getBytes(StandardCharsets.UTF_8), None, within)
+      case Payload.Rows(lines) => WireRequest(("query" -> statement.text) :: query, lines, None, within)
+      case Payload.Tables(tables) =>
+        require(tables.nonEmpty && tables.forall(_.name.matches(Endpoint.Identifier)), "invalid external table")
+        val parts = tables.map { table =>
+          s"--$Boundary\r\nContent-Disposition: form-data; name=\"${table.name}\"; filename=\"${table.name}\"\r\n\r\n".getBytes(StandardCharsets.UTF_8) ++
+            table.lines ++ "\r\n".getBytes(StandardCharsets.UTF_8)
+        }
+        val body = parts.reduce(_ ++ _) ++ s"--$Boundary--\r\n".getBytes(StandardCharsets.UTF_8)
+        val named = tables.flatMap(table => List(table.name + "_structure" -> table.structure, table.name + "_format" -> "JSONEachRow"))
+        WireRequest(("query" -> statement.text) :: named ++ query, body, Some("multipart/form-data; boundary=" + Boundary), within)
+    }
+  }
+
+  /** The fields of the line of a statement's request, whichever client sends it: the number the server's limit is on
+    * ([[RequestLimits.fields]]), counted on the request itself. */
+  private[clickhouse] def fields(statement: Statement): Int = request(every("database", StatementLimits(1, 1.second)), statement, "", 1.second).query.size
+
   /** The settings that say what happens at a limit. With `break` (or `any`) the server stops there and answers 200 with
     * what it has: a result cut short or empty, which would read as a smaller state. Sent as `throw` with every statement. */
   val OverflowModes: List[String] = List("timeout_overflow_mode", "timeout_overflow_mode_leaf", "read_overflow_mode", "read_overflow_mode_leaf",
