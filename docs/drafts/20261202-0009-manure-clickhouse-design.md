@@ -181,3 +181,239 @@ No port trait names a `java.sql` type `[R Metadata.scala:16-49]` `[R Search.scal
    in memory by hand; the library's own port (`AccountStore`) has neither `reconcile` alone nor `live`
    `[R shared/service-auth/src/main/scala/ponygirls/auth/DeclarativeAccounts.scala:126-155]`
    `[R shared/service-auth/src/main/scala/ponygirls/auth/Accounts.scala:89, 179]`.
+
+## 2. The port changes for a second store (the specification of slice S2-PM)
+
+Rule of the slice, as for S2-P and S2-PB `[R docs/drafts/20261130-2100-ports-for-second-store.md:9-10]`: a sentence may
+become weaker than PostgreSQL gives and never stronger; PostgreSQL's SQL, transactions, log lines and answers do not
+change (2.8 says what a trace must show). No ClickHouse code. The rows of the engine design's section 6 that name a
+port of Manure are P1, P2, P3, P4, P5, P6, P13, P18, P19 and P20 `[R docs/drafts/20261130-1730-clickhouse-storage-design.md:695-716]`;
+P10 holds as for every port; P7 was settled for Manure's values by S2-P
+`[R docs/drafts/20261130-2100-ports-for-second-store.md:139-143]`; P17's sentences are the account library's and were
+restated there.
+
+### 2.1 The store's failures, and what each caller does (P1)
+
+**Sentence, for `Metadata`, `SearchStore`, `RootBindingStore` and `RootMigrationStore`, in S2-P's words**: a unit
+fails with what `work` threw, and then nothing of it exists; a store may bound how long a unit lasts and how much it
+changes (`unit-too-long`, `unit-too-large`) and may fail a unit because another writer committed first
+(`conflict-with-writer`): nothing of such a unit exists; any other failure of the store leaves the outcome unknown,
+the whole unit or nothing; `outcome-unknown` is the code of a store that knows it could not tell. Before:
+`Metadata` is silent on a store that fails `[R Metadata.scala:8-14]`; `SearchStore` says "durable together when its
+effect succeeds, or not at all" `[R Search.scala:24-25]`, which PostgreSQL does not give when a `COMMIT` loses its
+answer `[R docs/drafts/20261130-2100-ports-for-second-store.md:109]`; `RootMigrationStore` already says that a failed
+commit leaves the outcome unknown and the command is replayed `[R RootBindingStore.scala:95-97]`. PostgreSQL and the
+memory store raise none of the classes. The engine passes its four classes through; `store-unavailable` has no
+class and is taken for an unknown outcome `[R shared/clickhouse-runtime/README.md:79-99]`.
+
+`StorageWiring.failure` (which failures are the store's own, for the start line's stage) becomes the wiring's answer
+for the selected store: `JdbcFailure` as today, and for the engine `StorageFailure`, `ClickHouseFailure` and
+`RuntimeFailure` `[R plugins/ManurePlugin.scala:42]`.
+
+Every caller of Manure already has one path for a failure of the store, and it is the right one for all four
+classes, so the slice adds no path; it pins the paths by cases that fail a unit with each class, as S2-P did.
+
+| Caller | Today, for any failure that is no refusal | The four classes |
+|---|---|---|
+| The routes (`Http.failure`) | `503` `unavailable`, `Retry-After: 5` `[R Http.scala:129-135]` | the same for all four. `unit-too-large` is not given a final answer: no request can reach the bound once the limits are checked at start (2.5), so it says that a bound is wrong, as in Blabber `[R docs/drafts/20261130-2100-ports-for-second-store.md:371-373]` |
+| The account plane | `503` with the protocol's `Retry-After` `[R Http.scala:155-157]` | the same |
+| Operations of several units (`finish`, `delete`, a sweep's deletion) | a unit that fails leaves the state its crash window defines: `publishing` is recovered by the next `finish` or start, a deleted row's trees by `cleanupOrphans` (section 3.5) | the same; nothing is made again in place |
+| The sweeper | the pass ends, the next one starts after `sweep_interval_s` `[R Main.scala:166]` | the same |
+| Start-up | the start ends with one line naming the stage and a code `[R Main.scala:54-63]` | the same; the code is the class's (`StartFailure` knows the four since S2-P). `conflict-with-writer` in `schema` or in the unit of the binding means another process started at the same moment: the supervisor's next start finds the work done (P18) |
+| The indexing worker | the shared `IndexingWorker` | as S2-P left it: a refused unit of a claimed job is made again at once `[R docs/drafts/20261130-2100-ports-for-second-store.md:42-58]` |
+| The root commands | replayed by the operator with the same plan | the same: every state a unit can have left accepts the plan `[R RootBindingStore.scala:95-97]` |
+
+What a client makes again after `503`, and why each is safe on a store that says `outcome-unknown` more often than
+PostgreSQL loses a `COMMIT`'s answer (read in `Artifacts`; nothing changes):
+
+| Operation sent again | If the first one did commit |
+|---|---|
+| `init` | a second artifact with another id; the first stays an upload nobody continues and leaves with `incomplete_session_ttl_s`, its reservation with it `[R Artifacts.scala:55-56, 262]` |
+| `putChunk` | the receipt exists with the same length and hash: acknowledged again without a write `[R Artifacts.scala:155-161]` |
+| `finish` | `ready` answers the artifact; `publishing` is recovered and answered `state-conflict` once `[R Artifacts.scala:199-201]` |
+| `delete` | `not-found` |
+| `patch`, `rotate`, `unlock`, `redeem`, a token issue | the change is made twice or the secret of the first answer is lost: a second password or grant is issued, the first ends by rotation, trim or expiry |
+
+### 2.2 Units of work that only read (P3)
+
+**Why Manure's reads are writes today.** Every credential check goes through `Auth.current`, which first reconciles
+the stored fingerprints of the declared directory with the hash files as they are now, so that a rotated or removed
+file ends its sessions before they are honoured `[R Auth.scala:53-55, 93-96]`. Unchanged, the reconciliation is one
+read (`SELECT * FROM ponygirls_account_users`) and nothing else
+`[R shared/service-auth/src/main/scala/ponygirls/auth/Accounts.scala:89-96]`
+`[R shared/service-auth/src/main/scala/ponygirls/auth/AccountSql.scala:55]`; changed, it writes. So no unit that
+checks a credential is provably a read, which is every unit but a public file's.
+
+**The entries.**
+
+```scala
+trait Metadata:
+  def transaction[A](body: MetadataTxn => A): IO[A]
+  def read[A](body: MetadataReads => A): IO[A]
+trait MetadataReads:              // accounts: AuthReads; artifact, artifacts, catalogue, externalPassword, reservation,
+                                  // sessions, receipts, oneTime, content
+trait MetadataTxn extends MetadataReads   // accounts: AuthTxn; every call that writes
+trait AuthReads:                  // reconciled, directory, browser, bearer, live, tokens
+trait AuthTxn extends AuthReads   // initialize, reconcile, installDeclared, imperative, indexingPreferences,
+                                  // loginReplacing, logout, issue, revoke
+trait SearchStore:
+  def transaction[A](body: SearchTxn => A): IO[A]
+  def read[A](body: SearchReads => A): IO[A]
+trait SearchReads:                // accounts: AuthReads; index: RetrievalReads; snapshot, snapshots
+trait SearchTxn extends SearchReads       // index: RetrievalUnit; keepSnapshot, replaceSnapshot
+```
+
+`AuthReads.reconciled(users): Boolean`: whether the stored fingerprints are those of `users`. In a view of a unit
+that may write it brings them there first and answers true (it is `reconcile`). `Auth.current` asks it in both kinds
+of unit and raises `DirectoryChanged` on false; the callers' one helper runs the same work again as a `transaction`,
+where it cannot be false. `work` still runs once in each unit, and a credential is checked before any file is
+opened `[R Artifacts.scala:343-345]`, so nothing is left behind by the first run.
+
+**What `read` promises** (the wording of `AccountStorage.read` and `ChatStore.read`
+`[R shared/service-auth/src/main/scala/ponygirls/auth/DeclarativeAccounts.scala:180-185]`): a unit that only reads
+sees what units that ended wrote and nothing of any other; each call answers from one state; a store may answer
+every call of the unit from one state and need not; where the store can, it waits for no unit that writes; it
+leaves nothing behind, so after any failure it may be run again.
+
+| Store | `read` | `reconciled` in a read |
+|---|---|---|
+| PostgreSQL | the transaction it was: the root lease, the advisory lock, then the same statements, over an object that has no call that writes | the one `SELECT` that `reconcile` begins with, compared in the process: a new function of the account library beside `reconcile` (`unchanged` is already its first step) |
+| Memory | under the store's lock, over the data as they are `[R manure/backend/src/test/scala/manure/MemoryMetadata.scala:63-71]` | the same comparison |
+| ClickHouse | `ClickHouseEngine.read`: one state for the unit, no wait for the queue `[R shared/clickhouse-runtime/README.md:47-48]` | one range read of `account.user` |
+
+**Moved to `read`**: `Accounts.bearer`, `browser`, `session`, `read`; `Artifacts.info`, `downloadable`, `status`,
+`externalPassword`, `externalInfo`, `contentInfo`, `openContent`, `snapshot`, `catalogue`, the first lookup of
+`finish`, the page reads of `reconcile` and of `sweep`; both units of `Search.query`. **Not moved**: every unit that
+writes; the imperative and the indexing dispatcher, which are not provably reads
+`[R docs/drafts/20261130-2100-ports-for-second-store.md:98-103]`; and **`cleanupOrphans`, which writes nothing and
+must stay a unit that may write**: it removes from the root every tree that no artifact names, so it has to be
+ordered after every commit that could name one (section 3.5).
+
+**The process exclusion.** Moving a read to `read` gains nothing while `Artifacts.serialized` admits one operation
+at a time. It cannot simply be dropped for reads: `openContent` opens the file inside its unit, and a deletion
+removes the trees after its unit, so a reader that took its state before the deletion committed could find no file
+and answer `503` where it answers `404` today. So the gate gets two sides, `reading` and `mutating`, and its kind
+is the wiring's choice with the store (rule R6):
+
+- *single* (PostgreSQL, memory): both sides take the one permit. Exactly today's behaviour; a reader never waits at
+  the advisory lock while it holds a connection.
+- *shared* (ClickHouse): readers together, a mutator alone, a waiting mutator before later readers. A reader holds
+  its side from before its unit until its file is open; a deletion holds the other from before its unit until the
+  trees are gone. A reader therefore reads a state from before the deletion began, and opens its file before the
+  trees go, or reads one from after the deletion's commit was acknowledged, where the artifact is absent.
+
+The contract suites run the kind their store's wiring picks.
+
+### 2.3 The sentences
+
+"PG": the PostgreSQL adapter; "memory": the in-memory store. Last column: whether the engine can keep the proposed
+sentence.
+
+| Row | Where | Before | Proposed | Read in the two stores | Engine |
+|---|---|---|---|---|---|
+| P1 | the four ports | 2.1 | 2.1 | PG: `JdbcTransactionEngine.run` rolls a throwing callback back; a failing `commit()` is `database-unavailable` and may have committed `[R docs/drafts/20261130-2100-ports-for-second-store.md:109]`. Memory: the data are replaced only when `work` returned `[R manure/backend/src/test/scala/manure/MemoryMetadata.scala:67-68]` | yes |
+| P13, P2 | `Metadata` | "Lock order: root lease -> process exclusion -> quota advisory -> artifact rows -> receipts/grants. Every mutator takes the same quota lock first, so a quota SUM or session count cannot race with admission/deletion/publication" `[R Metadata.scala:10-12]` | Units of work of this port that may write take effect one after another: each reads, from its first call on, what the ones before it left, so a quota sum and a session count are of the state the unit writes to; or one fails `conflict-with-writer` and nothing of it exists. `work` runs once, under the validated root lease. The order of locks is said of a store that excludes by locks | PG: the advisory lock is the first statement of every unit, so every later statement (read committed) sees the earlier unit's commit `[R Metadata.scala:61]`. Memory: one unit at a time | yes, and coarser: every two units that write, of any port; between processes the slot |
+| P2 | `MetadataTxn.artifact`, `oneTime`, `content` | no sentence; PG reads them `FOR UPDATE` `[R Metadata.scala:171, 214, 218]` | none needed: the sentence above covers what the row locks add (a one-time grant is redeemed once) | PG: under the advisory lock a row lock excludes only units of `SearchStore`, which write none of these rows | yes |
+| P2 | `RootBindingUnit.adopt` | "Of two units of work that adopt at once at most one stores its binding, and each then sees the stored one through `stored`" `[R RootBindingStore.scala:53-55]` | "… at most one stores its binding; the other sees the stored one through `stored`, or fails `conflict-with-writer` and, started again, sees it" | PG: the second `INSERT … ON CONFLICT DO NOTHING` waits at the key, then reads the row `[R PostgresRootBinding.scala:13-15]`. Memory: one unit at a time | yes: the queue, or the slot |
+| P2 | `RootMigrationStore.exclusive` | 2.7 | 2.7 | | 2.7 |
+| P3 | `Metadata`, `SearchStore` | no entry | 2.2 | | yes |
+| P4 | `Metadata.background`; `SearchStore.indexing` | "through the background admission; without one, here" `[R Metadata.scala:18-19]`; "counts as background work where the store admits requests and background work apart" `[R Search.scala:36-38]` | both kept, and Haystack's sentence added: where the store has one capacity for units that write, a request waits behind no more of the background work than its units in progress (one step of the sweeper, one step and one renewal of the worker) | PG: `database.background`, an admission of its own unless the pool has no background connections `[R PostgresSearch.scala:50-52]` | yes: one queue; `background` is `this`. Each poll of the worker is a unit in the queue that writes nothing `[D 6.4]` |
+| P5, P18 | `RootBindingStore.migrate` | 2.7 | 2.7 | | 2.7 |
+| P6 | `RootMigrationStore` | 2.7 | 2.7 | | 2.7 |
+| P10 | `Artifacts.putChunk` ("IO result exists only after durable transaction COMMIT") `[R Artifacts.scala:163]` | kept | kept | PG: `COMMIT` | with `fsync` of every part and the read-back; power loss not tested `[R shared/clickhouse-runtime/README.md:49-50]` |
+| P19 | the four ports | nothing | a store may bound how long one unit lasts, the file work inside it included: `unit-too-long`, nothing of the unit exists (2.6) | PG: the role's statement and idle-in-transaction timeouts end a unit with an unclassified failure | 60 s from the opening read |
+| P20 | the four ports; `MetadataTxn.delete`, `sweepGrants`, `clearReceipts` | nothing | a store may bound how much one unit changes: `unit-too-large`, nothing exists. What `delete` and `clearReceipts` change is bounded by the limits of the configuration (2.5). `sweepGrants(now): Boolean`: what it deletes grows with the store, so a store may delete a part and answer `true` (more is left), having deleted something; the sweeper asks again in a new unit | PG: two `DELETE`s, everything, `false`; the statements as before `[R Metadata.scala:234-236]`. Memory: everything | yes |
+
+Two sentences of `SearchStore` are kept as they stand and are easier on the engine than on PostgreSQL: "another
+unit of work may end between two calls of one unit (a store may exclude that, none promises it)"
+`[R Search.scala:26-27]`: the engine gives a query one state, and the confirmation of each hit stays, since the port
+asks for it.
+
+### 2.4 Manure's account port
+
+`AuthTxn` stays Manure's port (its owner keys and its artifact-creator history are Manure's
+`[R Auth.scala:141, 158-161]`). What changes is who implements it: one implementation over the account library's
+row-level ports, for the three stores, in place of `PostgresAuthTxn` over the SQL objects and `MemoryAuthTxn` by
+hand. This is the plan's G3 `[R docs/drafts/20261130-1135-storage-ports-plan.md:173]` with two additions: the
+library's public facade offers `reconcile`, `reconciled` and `live` beside `AccountStore` (today private to
+`ponygirls.auth` `[R shared/service-auth/src/main/scala/ponygirls/auth/Accounts.scala:43, 89, 179]`), and it is
+given rows of any of the three stores, as `ClickHouseAccounts.writing(view, clock, history)` gives them for a unit
+of the engine `[R shared/service-auth-clickhouse/README.md:17-19]`. The password derivations are already outside
+the unit on the branch that S2-AP2 merges (`Auth.scala` there: `loginReplacing(…, derived, …)`,
+`PasswordDerivations.deriving`), read at `refs/rebase-20261201/account-derivations`.
+
+### 2.5 Bounds on what a unit changes (P20)
+
+The engine's bound is 1 048 449 row versions and 256 MiB a unit `[D P20]`. Rows are counted with the mapping of
+section 3.2 (three rows a grant, one a receipt).
+
+| Unit | Row versions, at the most | At the default limits `[R Config.scala:156-160]` |
+|---|---|---|
+| `init` | the head, the listed row, the manifest (one row of at most the request's size), the password | 4 rows, at most `max_request_body_bytes` (4 MiB) |
+| `putChunk` | the head, a receipt | 2 |
+| `ready` | the head, the listed row, a tombstone for each receipt (`max_artifact_bytes / chunk_bytes + max_files_per_artifact`), the index's rows | about 12 050; 48 ms as a block `[O 02 C]` |
+| `delete` | tombstones: the receipts, three for each content grant (`max_grants_per_artifact`), three for each one-time grant, the snapshots, and five more | 12 048 + 30 000 + the one-time grants: 141 ms for 45 000 `[O 02 C]` |
+| `unlock`, `redeem` | three rows for the grant, three tombstones for each trimmed one | 6 to 9 |
+| `sweepGrants` | three tombstones a grant that expired since the last pass | unbounded: in parts (2.3) |
+| a step of `reproject` | a listed row and the index's rows for each artifact of the step | the adapter's own batch (section 4) |
+
+One-time grants have no bound an artifact: a holder of a credential makes one with each `createGrant`, 600 a minute
+at the default rate limit `[R Http.scala:105]` `[R Config.scala:185]`, and they leave with the sweep. So the slice adds a check at
+start, for a store that names a bound: `3 * max_grants_per_artifact + max_artifact_bytes / chunk_bytes +
+max_files_per_artifact` must be below half the bound (`config` otherwise), and `delete` is left as one unit. A
+`delete` refused `unit-too-large` all the same (hundreds of thousands of unredeemed one-time grants of one artifact)
+is answered `503`; the next sweep removes the expired grants and the deletion then passes. `[I]`
+
+### 2.6 Bounds on how long a unit lasts (P19), and the file work inside units
+
+Three units do file work whose length grows with the artifact: `init` stages the manifest's directories and
+syncs each; the second unit of `finish` hashes the whole staged tree, and repairs it when it is incomplete (reads
+and hashes every acknowledged chunk, truncates); `cleanupOrphans` removes trees
+`[R Artifacts.scala:52, 165-174, 206-209, 252]` `[R Payloads.scala:54-70, 100-120]`.
+
+- PostgreSQL bounds each pause between two statements by the idle-in-transaction timeout (30 s by the modules'
+  default) and no unit as a whole `[R nix/lib/jdbc-limits-options.nix:1]`
+  `[R shared/service-runtime/src/main/scala/ponygirls/runtime/JdbcTransactionEngine.scala:249]`. The engine bounds
+  the unit as a whole at 60 s and no pause.
+- So the engine is the stricter store only for a unit with several long pauses: a `finish` that hashes the tree
+  (one pause) and then repairs it (a pause for each file). At the default 2 GiB an artifact, both together stay
+  below 60 s on storage that reads faster than about 70 MiB/s. `[I]`
+- Not changed by the slice. The sentence of 2.3 says that the file work counts. If the storage slice measures a
+  repair near the bound, the remedy is to commit `finish`'s verdict and the repair in two units, which changes
+  PostgreSQL's transactions and is then the owner's to allow (section 11).
+
+### 2.7 Sentences that cannot be kept as written
+
+| # | Sentence | Why not | Proposal | PostgreSQL and memory under the proposal |
+|---|---|---|---|---|
+| M-1 (P6) | `RootMigrationStore`: "First the store must show no other client connected to it: `migration-active-clients` otherwise. That is one sample by the store, of the clients it lets the account of this command see" `[R RootBindingStore.scala:79-85]` | ClickHouse's HTTP interface has no connected clients; a service's user may not read `system.processes` (code 497); the writers' registrations it can read are those since the server started, alive or not `[O 01 C]` | "First the store's guard against another client. A store that shows who is connected refuses while it shows another client (`migration-active-clients`: one sample, as before). A store that cannot fences instead: once a receipt exists, no unit of work of any port of this store, of a process that accepted the binding without that receipt, takes effect; such a unit fails `root-binding-changed` and its process ends." Section 5 has the mechanism and what it costs; question Q-M1 | unchanged: both keep the sample |
+| M-2 (P2) | `RootMigrationStore.exclusive`: "no other unit of work of the store reads or writes the binding meanwhile … Another unit waits for it; one that waits longer than the store's bound fails" `[R RootBindingStore.scala:106-109]` | reads by another process cannot be excluded; between processes nothing waits `[D P2]` | "A unit of work that changes the binding and the receipt alone: no change that another unit makes to either takes effect between this unit's first read and its end. Of two such units one takes effect after the other and sees what it committed, or one fails `conflict-with-writer` and nothing of it exists. A store that excludes by waiting bounds the wait." | PG: `LOCK TABLE … ACCESS EXCLUSIVE` with the lock timeout, as before `[R PostgresRootSql.scala:90]`. Memory: one unit at a time |
+| M-3 (P5, P18) | `RootBindingStore.migrate`: "as one unit of work of its own that takes effect completely or not at all, one such run at a time. … refused by the store's own failure and left as it was" `[R RootBindingStore.scala:35-39]` | a layout is several statements; two processes can run them at once; only the version row is decided, by its slot `[D P5]` `[D P18]` | Haystack's two sentences `[R docs/drafts/20261130-2100-ports-for-second-store.md:116-117]`: after a call that was refused every reader finds what it found before and the store counts as laid out as it was; a store may keep what the call had prepared. Of concurrent calls one takes effect; another takes effect after it or fails `conflict-with-writer` and, made again, finds the work done | PG: the ledger's one transaction under its advisory lock, as before |
+| M-4 (P13) | `Metadata`: the lock order | names PostgreSQL's mechanisms in a port (rule R2) | 2.3 | |
+| M-5 | `RootBindingStore.observe`: "valid on a store that has no schema yet" `[R RootBindingStore.scala:25-27]` | kept, but the engine has no read on a database without its tables and no way to ask whether they exist without making them `[R shared/clickhouse-runtime/README.md:416]` | the sentence stays; the engine gains `laidOut: IO[Boolean]` (one statement over `system.tables`, which a service's user reads for its own database `[O 01 A]`), a small item of the storage slice | unchanged |
+
+`RootMigrationDatabase(url, user, name, oid)` keeps its shape: the port's words are "the name and the number the
+store has for itself" `[R RootBindingStore.scala:68-72]`, and the in-memory store already answers a number of 63
+bits drawn at its creation `[R manure/backend/src/test/scala/manure/MemoryMetadata.scala:37-40]`. Section 5.3 says
+what the ClickHouse store answers. The member name `oid` in the plan's JSON stays, since a plan written before is
+read again `[R RootMigrationPlan.scala:36, 58-60]`.
+
+### 2.8 Evidence the slice must bring
+
+- **A statement trace on PostgreSQL**, before and after, of the PostgreSQL legs of the eleven contract suites and of
+  `PostgresAdmissionSuite`: statement texts and transaction boundaries, case by case. It must show the same
+  transactions with the same statements, with one exception that is to be listed case by case: where a declared
+  hash file changed between two requests (`AccountsContract` "disabled/removed owners…", "password replacement…",
+  "a session or an issued token is judged against the directory presented with it"
+  `[R manure/backend/src/test/scala/manure/AccountsContract.scala:157, 182, 202]`), a unit that was moved to `read`
+  is preceded by one transaction of two statements (the advisory lock, the read of the fingerprints), after which
+  the transaction that was there follows unchanged. (The traces of slice E2 were lost with its worktree
+  `[R docs/drafts/20261130-1135-storage-ports-plan.md:1185]`; this slice keeps its own under the evidence
+  directory.)
+- **Cases on both stores** that fail if the split is wrong: a credential whose file changed is refused in a `read`
+  as in a `transaction`; `cleanupOrphans` runs as a unit that may write (a store that counts its units by kind); a
+  unit failed with each of the four classes at each caller of 2.1; `sweepGrants` asked again while it answers
+  `true` (a memory store told to delete in parts); the limits check of 2.5.
+- **The gate**: the contract suites on memory once more with the *shared* kind, so that the kind ClickHouse will
+  run is exercised before the store exists: a deletion beside readers of the same artifact answers `200` or `404`,
+  never a failure.
