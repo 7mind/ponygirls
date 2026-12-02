@@ -69,11 +69,11 @@ private[clickhouse] trait ClickHouseContentFixtures { self: munit.FunSuite =>
   protected def jobOf(storage: ClickHouseStorage, id: UUID): StoredJob = storage.reading(view => JobRows.value(JobRows.kind, view.get(JobRows.kind.name, JobRows.kind.key(id)).get.body))
   protected def segments(storage: ClickHouseStorage, id: UUID, epoch: UUID): Vector[StoredSegment] = storage.reading(_.range(SegRow.kind.page(id, epoch)(None, 1000)).map(SegRow.value))
   protected def code(body: => Any): (String, String) = { val refused = intercept[DomainError](body); (refused.code, refused.detail) }
-  /** The engine's code of a failure of the store, as the storage passes it on or classifies it. */
-  protected def failure(body: => Any): (Option[StorageFailureClass], Option[String]) = try { body; fail("the store did not fail") } catch {
-    case classified: StorageFailure => (Some(classified.failureClass), classified.state)
-    case passed: ponygirls.storage.StorageFailure => (None, Some(passed.failureClass.code))
-  }
+  /** The class of a failure of the store, as every caller of the ports takes it (`StorageFailure.classOf`), and its
+    * code: the state the storage classified it with, or the code of a class of the stores' common vocabulary. */
+  protected def failure(body: => Any): (Option[StorageFailureClass], Option[String]) = raised(body) match { case error => (StorageFailure.classOf(error), StorageFailure.state(error).orElse(StorageFailure.code(error))) }
+  /** The failure of the store that `body` ends with. */
+  protected def raised(body: => Any): Throwable = try { body; fail("the store did not fail") } catch { case error: Throwable if StorageFailure.classOf(error).nonEmpty => error }
   protected def load: String = scala.util.Using.resource(scala.io.Source.fromFile("/proc/loadavg"))(_.mkString.split(' ').head)
   /** `work`, with the milliseconds it took. */
   protected def timed[A](work: => A): (A, Long) = { val from = System.nanoTime(); val value = work; (value, (System.nanoTime() - from) / 1000000L) }
@@ -346,12 +346,15 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     val before = (state(fixture), slots(fixture), storage.security(), storage.indexing())
     val (parked, gate) = (new CountDownLatch(1), new CountDownLatch(1))
     proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate))
-    val (_, pending) = UploadHooks.started("ingest-beside-a-writer")(failure(storage.ingest("a", request)))
+    val (_, pending) = UploadHooks.started("ingest-beside-a-writer")(raised(storage.ingest("a", request)))
     // The block waits in the proxy: the unit has read its head and recorded its stages. Another writer commits meanwhile.
     Engines.await(parked)
     val foreign = other.ingest("b", revision(identity(), 0, List("o1" -> "another owner's session")))
     gate.countDown()
-    assertEquals(UploadHooks.outcome(pending), (None, Some("conflict-with-writer")))
+    // The refusal is the engine's own, the stores' common type: the class every caller makes a unit again for.
+    val refusal = UploadHooks.outcome(pending)
+    assert(refusal.isInstanceOf[ponygirls.storage.StorageFailure] && StoreUnits.refused(refusal), refusal.toString)
+    assertEquals((StorageFailure.classOf(refusal), StorageFailure.code(refusal)), (Some(StorageFailureClass.ConflictWithWriter), Some("conflict-with-writer")))
     val left = state(fixture)
     assertEquals(left.keySet.filter((kind, key) => !before._1.contains(kind -> key)).map(_._1), Set("ch.source", "ch.src", "ch.rev", "ch.seg", "ch.srcby", "ch.receipt", "ch.job", "ch.jobkey", "ch.jobq", "ch.jobby", "ch.jobsrc"))
     val fresh = left.keySet -- before._1.keySet
@@ -366,6 +369,23 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     assertEquals((receipt.revision, proxy.unused), (1, 0))
     assertEquals(store(storage).headSnapshot("a", receipt.sessionId), request)
     assertEquals(stages(fixture) -- named(fixture), unnamed, "the ingest made again staged its rows anew")
+    // The same loss under the repeat that a route makes of a refused unit (Http.written; StoreUnits): the request's unit
+    // is made again from its first read, once, and the caller is answered the receipt as if nothing had been refused.
+    val next = revision(identity(), 0, List("u1" -> "a session that a route would take"))
+    val (parkedAgain, gateAgain) = (new CountDownLatch(1), new CountDownLatch(1))
+    proxy.arm(FaultProxy.commit, Fault.Pause(parkedAgain, gateAgain))
+    val repeats = new java.util.concurrent.atomic.AtomicInteger(0)
+    val (_, routed) = UploadHooks.started("ingest-as-a-route-makes-it") {
+      import cats.effect.unsafe.implicits.global
+      StoreUnits.unrefused(StoreUnits.Repeats.production, _ => cats.effect.IO { repeats.incrementAndGet(); () })(cats.effect.IO.blocking(storage.ingest("a", next))).unsafeRunSync()
+    }
+    Engines.await(parkedAgain)
+    other.ingest("b", revision(identity(), 0, List("o2" -> "the other writer again")))
+    gateAgain.countDown()
+    val answered = UploadHooks.outcome(routed)
+    assertEquals((answered.revision, repeats.get, proxy.unused), (1, 1, 0))
+    assertEquals(store(storage).headSnapshot("a", answered.sessionId), next)
+    assertEquals((stages(fixture) -- named(fixture)).size, 10, "the refused try's five stages stay unnamed beside the first loss's")
   }}
 
   // Real time: the unit's duration of the one engine whose commit goes into doubt, given short through that engine's
@@ -415,7 +435,7 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     val storage = started(fixture, fixture.engine(Engines.Units.copy(bytes = 24000L)))
     val content = revision(identity(), 0, (0 until 200).map(index => s"m$index" -> ("text " * 400)).toList)
     val before = (state(fixture), slots(fixture))
-    assertEquals(failure(storage.ingest("a", content.copy(metadata = content.metadata.copy(title = "t" * 40000)))), (None, Some("unit-too-large")))
+    assertEquals(failure(storage.ingest("a", content.copy(metadata = content.metadata.copy(title = "t" * 40000)))), (Some(StorageFailureClass.UnitTooLarge), Some("unit-too-large")))
     assertEquals((state(fixture), slots(fixture), named(fixture)), (before._1, before._2, Set.empty[String]))
     val receipt = storage.ingest("a", content)
     assertEquals(store(storage).headSnapshot("a", receipt.sessionId), content, "400 KiB of messages and as much raw are no part of the block")
