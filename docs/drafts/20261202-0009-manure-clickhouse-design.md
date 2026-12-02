@@ -1053,7 +1053,7 @@ time too and was not measured.
 | `unlock`, `redeem`, `createGrant`, `patch`, `rotate` | 6 to 10 | 50 to 100 ms | about 46 ms |
 | Sign-in, sign-out, a token | the account adapter's | as Haystack's on this store | |
 | The worker's poll (with `embedding`), each `pollIntervalMs` | 2: the opening read and the claim's statement over every job and every source of the namespace; no block when nothing is due | 26 ms a poll at 1 030 sources `[R shared/retrieval-clickhouse/README.md:204-206]`; by the growth of a statement over a kind `[O 02 B]`, some 110 to 130 ms at 10 000 sources and 0.5 to 0.6 s at 100 000 | |
-| A pass of the sweeper with nothing due, each `sweep_interval_s` | 1 read (`due`), then two units that write nothing unless there is something to remove: `sweepGrants` (a statement over each grant kind) and the cleaner (the heads' keys; the root's two directories listed) | the read 11 ms at 1 000 artifacts, 38 at 10 000, 97 at 100 000 `[O 03 B]`, beside the queue; the two units some tenths of a second | |
+| A pass of the sweeper with nothing due, each `sweep_interval_s` | 1 read (`due`), then two units that write nothing unless there is something to remove: `sweepGrants` (a statement over each grant kind) and the cleaner (the heads' keys; the root's two directories listed) | the read 11 ms at 1 000 artifacts, 38 at 10 000, 97 at 100 000 `[O 03 B]`, beside the queue; the two units some tenths of a second, growing with the grants stored and with the heads' versions `[I]` | |
 | In that pass, each id that `due` answers (an upload in progress, an expired artifact) | 3 to 4, no block unless it deletes | 17.5 to 22.4 ms `[O 03 B]`; for a deletion the row above | |
 
 Every unit that writes has the fence's read of 5.2, one point read of 5 to 8 ms, if Q-M1 is answered (a): it is
@@ -1115,7 +1115,7 @@ answers the same page from an index in a time that does not grow with the catalo
 | Staged chunks and vectors | one row for each name, path and tag of each projected version of an artifact | collection of stages nothing names `[C 3.4]` |
 | The manifest kept by the process | the artifacts in use | its bound in bytes |
 | The worker's poll (its statement) | the jobs and sources of the namespace: a source for each artifact that was ever ready, and their versions | collection for the versions; the count stays |
-| The sweeper's pass | what may be due (uploads in progress, expired artifacts); its one statement with the listed rows | |
+| The sweeper's pass | its units with what may be due (uploads in progress, expired artifacts); its statement of `due` with the listed rows; the two statements of the grants' sweep with the grants stored; the cleaner's with the heads' versions | collection, for the versions |
 
 An installation at the default quota that was filled once (20 GiB in chunks of 1 MiB) has written about 20 000
 headers and 45 000 row versions for its uploads: some tens of MiB of log, and a chain check of 20 ms. `[I]`
