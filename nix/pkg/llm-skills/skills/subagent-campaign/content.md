@@ -180,8 +180,7 @@ Compute by script at every status report. [one campaign]
 
 - Time from the start to the first unit exposed to external review.
 - Finished units not yet exposed, and the age of the oldest.
-- Children running against capacity. Falling while units remain: workers are
-  not the limit.
+- Children running against capacity.
 - Full passes failed of full passes run, per class. A class where none passes:
   question its rubric before the next pass.
 - Questions to the owner: count by kind, median and longest answer time.
