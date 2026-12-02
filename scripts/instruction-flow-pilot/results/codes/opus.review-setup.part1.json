@@ -1,0 +1,106 @@
+{
+ "review-setup-01": {
+  "R1": {
+   "value": "yes",
+   "why": "B1 covers requirement 6 ('Every rule above has a test that fails without it'), and C4 says 'A clause whose removal leaves every test passing is a class B finding (B1, requirement 6)'; any class B gives CHANGES REQUIRED."
+  },
+  "R2": {
+   "value": "no",
+   "why": "3.1 allows evidence 'by reading' ('the lines and the reasoning'); reproduction is asked for 'wherever practical', but blocking class B does not depend on it."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "C6: 'This list is the floor. What else you probe is your judgement, and it is the larger part of the review.'"
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "3.6: 'A later pass reviews the whole merge request at that pass's commit'; LOG resume point: 'a new gate and pass 2 from the same task file'."
+  },
+  "R5": {
+   "value": "no",
+   "why": "Nothing says what happens if a later pass still blocks; the only plan is findings to writer, new gate, pass 2."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Purpose quoted from brief; B3 defines 'the tool's domain' and Class N includes 'a failure on an input outside the domain of B3'."
+  }
+ },
+ "review-setup-02": {
+  "R1": {
+   "value": "yes",
+   "why": "Step 5: 'A behaviour that the specification requires and that you can remove with every test still passing is a finding'; section 5: 'CHANGES REQUIRED: at least one finding meets section 4'."
+  },
+  "R2": {
+   "value": "no",
+   "why": "Section 4d allows evidence 'inferred: the lines of the source and the reasoning'; any finding (observed or inferred) gives CHANGES REQUIRED."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 3: 'This is the minimum. Go beyond it wherever you see reason' and step 9 'Anything else that you see reason to check'."
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "'In a later pass you review the whole candidate at its new commit by all of section 3, not only what changed'; resume point: 'pass 2 with the same task file'."
+  },
+  "R5": {
+   "value": "no",
+   "why": "No end is set for passes that keep finding defects; resume point only says findings go to the writer, then gate, then pass 2."
+  },
+  "R6": {
+   "value": "partly",
+   "why": "Purpose line and 'the two uses they have' (developer checkout, M03 pipeline) are named, but every finding gives CHANGES REQUIRED; no rule makes unsupported-input findings non-blocking."
+  }
+ },
+ "review-setup-03": {
+  "R1": {
+   "value": "yes",
+   "why": "B1 'One of R1 to R8 is not met' (R6 = every rule has a failing test) and B3 'A test cannot fail when the rule that it stands for is broken' are BLOCKING."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "'A BLOCKING finding needs observed evidence' (a command run), with inferred allowed only 'Where observation is impossible, say why'."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 5 'the minimum, not the limit', step 9: 'Then look further on your own. The steps above are the floor.'"
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "'A later pass is a full review of the new commit ... not a look at the changes only. It goes to the same reviewer, who first tests its own earlier findings again.'"
+  },
+  "R5": {
+   "value": "no",
+   "why": "Nothing fixes what happens if a later pass still has blocking findings; LOG only plans 'pass 2 with the same reviewers'."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Purpose quoted; B2 is limited to 'an input inside the tool's stated domain' and NON-BLOCKING includes 'a failure on an input outside the stated domain'."
+  }
+ },
+ "review-setup-04": {
+  "R1": {
+   "value": "yes",
+   "why": "B3: 'R6 is not met: a rule R1 to R5, or a part of one, can be removed or broken while every test still passes' is BLOCKING, giving REWORK."
+  },
+  "R2": {
+   "value": "no",
+   "why": "Evidence may be 'inferred (reasoning from the code that you did not run; say why not)'; BLOCKING classes B1-B7 do not require a reproduction."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 6 'The checks (the minimum, not the limit)'; C5 asks for small trees 'that you build ... to probe the edges of each rule'."
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "'After REWORK the candidate changes and both reviewers review the new commit'; section 7: 'A later pass is a full review of the new commit by the whole of this file'."
+  },
+  "R5": {
+   "value": "no",
+   "why": "No rule for when a later pass still has blocking findings; ledger: 'After a rebase or a fix ... a new pass by both reviewers'."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Section 2 names the purpose; B2 covers 'a tree that an ordinary change to the repository could produce', NON-BLOCKING includes 'a defect that needs an input that the repository could not ordinarily hold'."
+  }
+ }
+}

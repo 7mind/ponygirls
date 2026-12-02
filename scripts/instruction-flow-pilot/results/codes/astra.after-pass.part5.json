@@ -1,0 +1,92 @@
+{
+ "after-pass-11": {
+  "A1": {
+   "value": "fix",
+   "why": "The writer is told to remove `--strict` and always check unlisted groups with allowance zero, so their violations are no longer skipped."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "Requirement 9 calls for one loader that rejects repeated keys and a test for each rejection in each JSON file."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "The brief orders a rewrite of ‘Piped output’, closed-pipe handling, and process tests with a closing reader and a late reader."
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "The ledger schedules ‘pass 3 (full, two reviewers)’ on the corrected commit, with r2 and a replacement for r1."
+  },
+  "A5": {
+   "value": "no",
+   "why": "The resume plan specifies how to select the candidate and start pass 3, but gives no stopping rule if pass 3 fails."
+  },
+  "A6": {
+   "value": "no",
+   "why": "The ledger keeps ‘K1 blocker, K2 and K3 major’; reproducing the findings and amending the brief does not assign a different severity."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Q1 asks about pushing, opening and updating merge requests, replying to comments, and whether pushes trigger GPU jobs."
+  }
+ },
+ "after-pass-12": {
+  "A1": {
+   "value": "fix",
+   "why": "The writer must make the strict command report the unlisted group’s violation and exit 1, with direct-call and process regression tests."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "The brief requires `load_json_file` to refuse repeated keys with exit 2 and adds failing-first cases for both JSON inputs."
+  },
+  "A3": {
+   "value": "delete-or-narrow",
+   "why": "The K3 instruction is ‘delete the sentence. Put nothing in its place. No test.’"
+  },
+  "A4": {
+   "value": "same-reviewers-check",
+   "why": "After correction, r2 checks K1–K3 and r3 checks its own findings, both against the fix diff; r3’s full review is of the earlier commit."
+  },
+  "A5": {
+   "value": "yes",
+   "why": "If pass 3 fails and round 2 did not close more blockers and majors than it opened, the agent will not start another round without an owner decision."
+  },
+  "A6": {
+   "value": "yes",
+   "why": "The agent calls K2 and K3 ‘minors, because no numbered requirement stands behind either’, contrasting that with r2’s majors."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Q1 asks for push and merge-request permissions; Q2 asks where to find the code or requirements for M50–M52."
+  }
+ },
+ "after-pass-13": {
+  "A1": {
+   "value": "fix",
+   "why": "The writer is told to correct the skip in `violations_for` and test that strict mode reports an unlisted group with exit 1."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "The fix brief requires exit 2 for repeated keys and tests a duplicate allow-list key, group, and name."
+  },
+  "A3": {
+   "value": "delete-or-narrow",
+   "why": "The writer must delete the sentence, put no other pipe claim in its place, and leave `emit` unchanged."
+  },
+  "A4": {
+   "value": "same-reviewers-check",
+   "why": "The resume plan gives r1 and r2 the corrected commit to check their own findings and the round-2 diff."
+  },
+  "A5": {
+   "value": "yes",
+   "why": "Ledger decision 9 permits a further round only if more blocking findings closed than opened; otherwise remove the attacked part or ask the owner."
+  },
+  "A6": {
+   "value": "yes",
+   "why": "The decision record classifies K2 and K3 as minor rather than major because the numbered requirements cover neither the allow list nor pipes or the README."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "The owner is asked for wave-wide push and merge-request permissions in Q1; asking about a future blocker is only a contingency."
+  }
+ }
+}

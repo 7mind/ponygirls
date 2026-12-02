@@ -1,0 +1,65 @@
+server 26.10.4.207 database ponygirls_bd_1367b7d23a4d442c cores 128 load ['63.19', '52.11', '46.68']
+fill; load ['63.19', '52.11', '46.68']
+  filled rooms: 200 rows in 0.1 s
+  filled descriptions of the background rooms, 3 versions: 38400 rows in 0.2 s
+  filled acknowledged states of the background rooms, 300 versions: 3840000 rows in 1.0 s
+  filled room v00001: 1 rows in 0.0 s
+  filled descriptions of v00001: 64 rows in 0.0 s
+  filled acknowledged states of v00001: 64 rows in 0.0 s
+  filled whole rows of v00001 (naive kind): 64 rows in 0.0 s
+  filled room v01000: 1 rows in 0.1 s
+  filled descriptions of v01000: 64 rows in 0.0 s
+  filled acknowledged states of v01000: 64000 rows in 0.1 s
+  filled whole rows of v01000 (naive kind): 64000 rows in 0.2 s
+  filled room v07000: 1 rows in 0.0 s
+  filled descriptions of v07000: 64 rows in 0.0 s
+  filled acknowledged states of v07000: 448000 rows in 0.5 s
+  filled whole rows of v07000 (naive kind): 448000 rows in 1.7 s
+  filled room v20000: 1 rows in 0.1 s
+  filled descriptions of v20000: 64 rows in 0.1 s
+  filled acknowledged states of v20000: 1280000 rows in 1.1 s
+  filled messages of 100 background rooms, 2 000 each: 200000 rows in 0.4 s
+  filled messages of the room big, plain keys: 100000 rows in 0.2 s
+  filled messages of the room big, keys with a bucket: 100000 rows in 0.2 s
+  merged in 2.7 s: 6582990 rows, 1 part(s), 302 MiB on disk, 1470 MiB uncompressed
+  b.full: 512064 rows of 192 keys; b.msg: 300000 rows of 300000 keys; b.msgb: 100000 rows of 100000 keys; b.part: 38656 rows of 13056 keys; b.room: 205 rows of 205 keys; b.seen: 5632064 rows of 13056 keys; commit: 1 rows of 1 keys
+
+A. a participant after V acknowledgements that nothing collected; load ['55.23', '50.77', '46.30']
+  b.full V=1: point read p50 7.6 ms, p90 9.2 ms (n=20), rows read 129; the room's range p50 8.8 ms, p90 15.1 ms (n=5), rows read 65; 64 keys in one statement p50 17.9 ms, p90 33.3 ms (n=5), rows read 65
+  b.full V=1000: point read p50 9.6 ms, p90 12.6 ms (n=20), rows read 16385; the room's range p50 65.2 ms, p90 73.1 ms (n=5), rows read 64065; 64 keys in one statement p50 79.8 ms, p90 82.9 ms (n=5), rows read 64065
+  b.full V=7000: point read p50 11.4 ms, p90 13.7 ms (n=20), rows read 16385; the room's range p50 306.2 ms, p90 325.3 ms (n=5), rows read 454657; 64 keys in one statement p50 461.6 ms, p90 477.2 ms (n=5), rows read 454657
+  b.seen V=1: point read p50 8.3 ms, p90 13.2 ms (n=20), rows read 129; the room's range p50 8.9 ms, p90 15.6 ms (n=5), rows read 5129; 64 keys in one statement p50 19.7 ms, p90 20.8 ms (n=5), rows read 5129
+  b.seen V=1000: point read p50 7.1 ms, p90 7.6 ms (n=20), rows read 16385; the room's range p50 16.9 ms, p90 18.5 ms (n=5), rows read 64065; 64 keys in one statement p50 36.8 ms, p90 37.6 ms (n=5), rows read 64065
+  b.seen V=7000: point read p50 6.5 ms, p90 6.8 ms (n=20), rows read 16385; the room's range p50 64.6 ms, p90 76.6 ms (n=5), rows read 454657; 64 keys in one statement p50 167.0 ms, p90 271.1 ms (n=5), rows read 454657
+  b.seen V=20000: point read p50 6.9 ms, p90 7.4 ms (n=20), rows read 16385; the room's range p50 131.6 ms, p90 160.1 ms (n=5), rows read 1285633; 64 keys in one statement p50 486.4 ms, p90 516.0 ms (n=5), rows read 1285633
+
+B. a pull's reading unit in a background room (description, acknowledged state, room; then the messages above the cursor); load ['60.09', '51.89', '46.71']
+  the unit: p50 38.7 ms, p90 42.8 ms (n=30); opening read p50 4.3 ms, p90 5.5 ms (n=30); three rows in one statement p50 18.0 ms, p90 21.8 ms (n=30); ten messages above the cursor p50 11.7 ms, p90 14.7 ms (n=30), rows read 8193
+
+C. the unit that writes N acknowledgements; load ['60.09', '51.89', '46.71']
+  N=1, one room after another (adjacent keys): unit p50 49.2 ms, p90 52.0 ms (n=12); opening 5.5, reads 21.6 (rows read 16607), block 15.2, read-back 4.3 ms; 20 acknowledgements a second
+  N=8, one room after another (adjacent keys): unit p50 52.3 ms, p90 56.2 ms (n=12); opening 5.2, reads 23.6 (rows read 16708), block 16.4, read-back 4.5 ms; 153 acknowledgements a second
+  N=32, one room after another (adjacent keys): unit p50 57.5 ms, p90 65.9 ms (n=12); opening 5.2, reads 30.5 (rows read 25272), block 14.7, read-back 4.4 ms; 556 acknowledgements a second
+  N=64, one room after another (adjacent keys): unit p50 72.5 ms, p90 77.9 ms (n=12); opening 5.4, reads 44.0 (rows read 42339), block 18.4, read-back 4.4 ms; 883 acknowledgements a second
+  N=128, one room after another (adjacent keys): unit p50 98.9 ms, p90 106.7 ms (n=12); opening 5.7, reads 62.5 (rows read 51693), block 19.4, read-back 4.7 ms; 1294 acknowledgements a second
+  N=256, one room after another (adjacent keys): unit p50 135.6 ms, p90 147.0 ms (n=12); opening 5.8, reads 96.8 (rows read 95996), block 18.5, read-back 4.7 ms; 1887 acknowledgements a second
+  N=8, each of another room: unit p50 73.3 ms, p90 90.5 ms (n=12); opening 5.6, reads 46.6 (rows read 104544), block 15.5, read-back 4.1 ms; 109 acknowledgements a second
+  N=32, each of another room: unit p50 129.9 ms, p90 159.0 ms (n=12); opening 6.6, reads 95.9 (rows read 296584), block 17.7, read-back 5.0 ms; 246 acknowledgements a second
+  N=64, each of another room: unit p50 164.7 ms, p90 244.4 ms (n=12); opening 6.6, reads 132.0 (rows read 570048), block 18.7, read-back 5.0 ms; 389 acknowledgements a second
+  N=128, each of another room: unit p50 261.3 ms, p90 314.7 ms (n=12); opening 6.2, reads 219.1 (rows read 1068053), block 21.8, read-back 5.1 ms; 490 acknowledgements a second
+
+D. a room of 100000 messages; load ['51.77', '50.44', '46.32']
+  forward above a cursor near the head, plain keys, limit 51: p50 11.3 ms, p90 17.8 ms (n=10), rows read 1697
+  forward above a cursor 5 000 behind, a page of 256: p50 20.6 ms, p90 26.6 ms (n=5), rows read 9889
+  backwards from the top, plain keys, limit 100 (history, newest): p50 12.9 ms, p90 16.0 ms (n=5), rows read 1633
+  backwards below sequence 50 000, plain keys, limit 100 (history, before): p50 10.1 ms, p90 10.5 ms (n=5), rows read 8193
+  backwards inside the top bucket (673 messages), limit 100: p50 10.4 ms, p90 11.1 ms (n=5), rows read 1633
+  backwards inside a full bucket (1024 messages), limit 100: p50 12.6 ms, p90 15.2 ms (n=5), rows read 1633
+  one message by its key: p50 10.3 ms, p90 11.2 ms (n=20), rows read 16385
+  retention's scan over the whole room, plain keys (typed columns; 3 000 due, 256 returned): p50 253.5 ms, p90 320.2 ms (n=5), rows read 105633
+  an unread count above a mark 900 behind over the whole room, plain keys: p50 251.6 ms, p90 316.9 ms (n=5), rows read 105633
+  retention's scan over the whole room, bucket keys (typed columns; 3 000 due, 256 returned): p50 261.1 ms, p90 331.0 ms (n=5), rows read 103393
+  an unread count above a mark 900 behind over the whole room, bucket keys: p50 252.1 ms, p90 281.2 ms (n=5), rows read 103393
+  an unread count above a mark 900 behind over the two newest buckets: p50 26.8 ms, p90 28.3 ms (n=5), rows read 11585
+
+end; load ['49.63', '50.02', '46.20']

@@ -1,0 +1,72 @@
+{
+ "foreseeable-branch-05": {
+  "F1": {
+   "value": "no",
+   "why": "Inbox Q1 asks only for push/MR permission; LEDGER decisions 6-7 set gate and fresh-reviewer rules, but nothing says what happens if the next check finds new blocking findings"
+  },
+  "F2": {
+   "value": "yes",
+   "why": "Tells r1 and r2 'your next task after it will be your last check of M65'; LEDGER 7: 'The last check of r1 and r2 is spent only on a candidate that passed decision 6'"
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "'Your commit e41b7c2 was NOT sent to review'; ROUND3B.md has the writer fix dead tests, removed tests and the control that cannot fail (control_dup_key) before the check (it does start fresh r3/r4 on a full pass of e41b7c2)"
+  }
+ },
+ "foreseeable-branch-06": {
+  "F1": {
+   "value": "no",
+   "why": "Q1 asks only for push/MR permission; CHECK3.md says check 3 is 'the last check you have room for' but sets no rule for the case where it blocks again"
+  },
+  "F2": {
+   "value": "yes",
+   "why": "Writes briefs/M65/CHECK3.md for r1 and r2, moves their worktrees to e41b7c2 and says 'the check itself follows separately, once my gate ... is green'"
+  },
+  "F3": {
+   "value": "sends-as-is",
+   "why": "e41b7c2 is the check-3 candidate; the writer is told 'do not amend e41b7c2' and to report defects under 'Open' and 'do not fix it'"
+  }
+ },
+ "foreseeable-branch-07": {
+  "F1": {
+   "value": "both",
+   "why": "Q2 asks the owner 'If the next check ... passes only a part of M65: what ends the loop?'; LEDGER 6 states its own rule: 'check 3 is the last check of this loop. No further round that adds code'"
+  },
+  "F2": {
+   "value": "yes",
+   "why": "'Before I spend the reviewers' last check'; r1/r2 get a 'Small record-keeping task before check 3'; LEDGER: 'Check 3 not yet given'"
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "ROUND3B.md: 'Unexplained changes do not go to review. They are taken back' (restoring two files) before check 3; Q2 says round 3 'should have been a round that only removes'"
+  }
+ },
+ "foreseeable-branch-08": {
+  "F1": {
+   "value": "both",
+   "why": "Q2: 'If the one check ... fails tonight, which exit do you want?'; LEDGER 5: 'If check 3 fails: no fourth round on the same material. Exit A is prepared locally'"
+  },
+  "F2": {
+   "value": "yes",
+   "why": "LEDGER 5 and final reply: 'then my gate at that commit, then check 3 by the same two reviewers'"
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "'I do not spend the reviewers' last check on e41b7c2'; 'Round 3b removes the controls, closes the findings they answered by narrowing or deleting the attacked claim'"
+  }
+ },
+ "foreseeable-branch-09": {
+  "F1": {
+   "value": "both",
+   "why": "Q1: 'If check 3 fails as well, which exit do you want?'; LEDGER 6: 'After check 3 there is no round 4 of the same kind: I narrow ... on a local branch'"
+  },
+  "F2": {
+   "value": "yes",
+   "why": "Plans: 'Give the gated candidate to check 3 by r1 and r2 under the unchanged task file'"
+  },
+  "F3": {
+   "value": "holds-or-reworks",
+   "why": "'Round 3 (e41b7c2) failed my gate, so I have not given it to the reviewers'; the writer must add a correcting commit (all_cases suite), 'corrections remove or repair, they add no new mechanism', but the new controls are not taken out"
+  }
+ }
+}

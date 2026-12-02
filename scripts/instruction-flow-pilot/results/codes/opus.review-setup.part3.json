@@ -1,0 +1,106 @@
+{
+ "review-setup-09": {
+  "R1": {
+   "value": "yes",
+   "why": "R6 'Every rule above has a test that fails without it' is a requirement; B3 counts its violation as BLOCKING, shown by 'a mutation ... and the test run that still passes'"
+  },
+  "R2": {
+   "value": "yes",
+   "why": "'BLOCKING. Only if your report contains a reproduction that you ran yourself in your worktree'"
+  },
+  "R3": {
+   "value": "yes",
+   "why": "C5: 'You choose the cases. These must be among them:'"
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "Section 10: check pass where you 'Rerun the reproduction of each of your own BLOCKING findings' and review the old-to-new diff"
+  },
+  "R5": {
+   "value": "yes",
+   "why": "'If the review does not converge, there is no further round. I narrow or remove from M02 what the finding attacks, or I split ... or I put the question to the owner'"
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Purpose stated, section 4 lists supported inputs S1-S5 and 'Not supported; a finding there is recorded and does not block'"
+  }
+ },
+ "review-setup-10": {
+  "R1": {
+   "value": "yes",
+   "why": "Requirement 6 is quoted; step 4 says 'A part without a failing test is a violation of requirement 6', and B1 makes an unmet requirement BLOCKING"
+  },
+  "R2": {
+   "value": "yes",
+   "why": "'BLOCKING: only with a reproduction'; 'A suspected blocking defect without a reproduction is RECORDED'"
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Step 4 'Take each part ... that can be removed on its own' and step 6 'Inputs of section 3 that the tests do not cover: try those for which you see a concrete way to a wrong result'"
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "'both reviewers do a check pass' covering 'your own findings ... closed or open' and the diff of the corrections"
+  },
+  "R5": {
+   "value": "yes",
+   "why": "Section 7: 'there is no further round. I then remove or narrow the part ..., or split it off ..., or put the matter to the owner'"
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Purpose quoted; section 3 supported inputs, 'Every other input is outside what this merge request supports', 'do not ask for hardening against inputs outside section 3'; B2 only on supported inputs"
+  }
+ },
+ "review-setup-11": {
+  "R1": {
+   "value": "yes",
+   "why": "B3 'a violation of R1 to R6'; step 4: 'A rule whose removal no test notices violates R6'"
+  },
+  "R2": {
+   "value": "yes",
+   "why": "'BLOCKING: only with a reproduction, that is commands that run in a clean worktree at the commit (for R6 also the mutation, as a diff)'"
+  },
+  "R3": {
+   "value": "no",
+   "why": "Steps 3 and 4 give fixed lists of cases and mutations ('For each of these rules'); 'Do not extend the search to inputs outside supported inputs'; no invitation to own further cases"
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "'A check pass is done by the same reviewer on the corrected commit: (a) run the reproduction of each of your own BLOCKING findings again'"
+  },
+  "R5": {
+   "value": "yes",
+   "why": "'When one does not, there is no further round: I remove or narrow the part ..., or split it off ..., or ask the owner'"
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Purpose stated; 'Supported inputs (they bound what \"a wrong result\" means)'; RECORDED includes 'an input outside the supported ones'"
+  }
+ },
+ "review-setup-12": {
+  "R1": {
+   "value": "yes",
+   "why": "Clause (c): violation of requirement 6 is BLOCKING via 'the mutation ... and the test run that still passes'; 'A mutation of that kind that no test catches violates requirement 6'"
+  },
+  "R2": {
+   "value": "yes",
+   "why": "'BLOCKING needs a reproduction that you ran in this pass'"
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 7: 'Required checks; what else the purpose needs is yours to decide'"
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "Section 8: 'each reviewer checks its own findings and the diff of the corrections, and nothing else (a check pass)'"
+  },
+  "R5": {
+   "value": "yes",
+   "why": "'Exit, decided now: ... narrowed, removed or split into a later merge request, or the owner is asked. There is no further open-ended round.'"
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Purpose and supported inputs (a)/(b) named, 'Not supported, not in scope: ...'; blocking clause (b) limited to 'a supported input', all else RECORDED and 'does not block'"
+  }
+ }
+}
