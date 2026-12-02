@@ -127,6 +127,27 @@ PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(In
   IndexingPreferenceLayout.Enabled, IndexingPreferenceLayout.Epoch, policy.defaultEnabled)
 ```
 
+## Export and import of the rows
+
+For a service's migration (`shared/service-auth/README.md`, "Export and import of the rows"), in a unit of the engine
+that the caller runs, as everything of `ClickHouseAccounts`:
+
+- `ClickHouseAccounts.current(view)`: whether the state holds the layout of the account kinds this code reads.
+- `ClickHouseAccounts.exported(view, service)`: the rows as `AccountRecord`s, kind after kind (the fingerprints by
+  id, the sessions and the tokens by digest, the imperative users and the enrollments by id, the preferences of the
+  service by owner key), each piece one bounded read: a range of the kind's keys after a position with a limit. A
+  caller whose pieces are units of their own keeps them at one state itself (Haystack's export pins every unit to
+  one head). It reads the row a record is; the rows beside a session or a token (`account.session-id`,
+  `account.session-owner`, `account.token-id`, `account.token-owner`) are not compared with it.
+- `ClickHouseAccounts.imported(view, records)`: one piece through `AccountRows`, `ImperativeRows` and the preference
+  rows of the unit, by the calls they have for a new row (so a session's and a token's three rows are written
+  together and their keys stay unique). A refusal (`AccountImportRefused`) is raised and the unit must not commit;
+  the service's storage commits the piece with its own progress in the same block.
+
+`AccountKinds.All` names every kind of the adapter, for a storage that must know whether a store holds anything of
+the accounts. Suites: `AccountTransferContract` of `shared/service-auth` on memory to ClickHouse, ClickHouse to
+memory and ClickHouse to ClickHouse (`ClickHouseAccountTransferSuites.scala`, 3 cases each).
+
 ## Where it differs from PostgreSQL
 
 No sentence of the account ports is left unkept: slice S2-P had restated exclusion as its effect, added the unit that

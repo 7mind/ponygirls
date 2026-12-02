@@ -1,7 +1,8 @@
 # Scala Haystack server
 
 Main class `haystack.Main`; independent assembly `haystack/server/target/haystack-server.jar`.
-`haystack-server serve CONFIG.json`, `migrate CONFIG.json`, `check-config CONFIG.json`.
+`haystack-server serve CONFIG.json`, `migrate CONFIG.json`, `check-config CONFIG.json`, and `migrate-store CONFIG.json`,
+which carries a PostgreSQL store into ClickHouse ("Migrating a PostgreSQL store to ClickHouse" below).
 The native binary has the same CLI; there is no Node fallback. It is built for the packaging's CPU target, by default
 for a CPU with x86-64 level 3 and the SHA extensions (as examples from general knowledge, not a check: AMD Zen and later and Intel Ice Lake and later generally have
 them, but low-power and older server lines of the same years can lack AVX2 or SHA; `/proc/cpuinfo` decides); on a CPU
@@ -152,6 +153,17 @@ database, a connection or SQL. `haystack.storage.HaystackStorage` is the storage
 | `index`, `background` | `ponygirls.retrieval.RetrievalStore` (`shared/model-http`) | the account-controlled index of namespace `haystack`, for queries and for the indexing worker (capacity of its own where the backend has one) |
 | `migrate`, `initializeProjection` | | start-up: the store's layout and its activity project; then every current item projected under the corpus policy and profile, and publications without owners attributed |
 
+Beside it, for a migration, two ports that a storage gives where it can (`haystack.storage.StoreTransfer.scala`):
+
+| Port | Given by | Content |
+|---|---|---|
+| `StoreExport` | PostgreSQL, ClickHouse, memory | `exporting(bounds)(work)`: everything primary the store holds, read at one state for as long as `work` runs, in pieces of a bounded size: the revisions of every item (`RevisionSnapshot`: the text byte for byte, the item's creation, the revision's time, author and token, whether it is current), the recorded writes (`RecordedWrite`: identity, digest, outcome, time) and the rows of the account storage (`ponygirls.auth.AccountRecord`, opaque). A store laid out otherwise, a text its readers do not read and rows that contradict each other fail it (`TransferRefused`) |
+| `StoreImport` | ClickHouse, memory | Into a store that holds nothing: `beginImport`, then pieces, each one atomic unit that is taken only as the next one (`importRevisions`, `importWrites`, `importAccounts`), then `completeImport`. The store keeps its invariants as its commits do (an item's revisions from 1 in order with the current one last, an item and a recorded write once, the account library's unique keys) and derives what a commit derives; from the first unit to the last no server starts on it (`migrate` and `initializeProjection` fail as a configuration fault) |
+
+`haystack.storage.StoreMigration` is the migration over these ports and `items` alone: it names no backend, and the
+command gives it the two storages. Their contract suites are `StoreExportContract`, `StoreImportContract` and
+`StoreTransferContract` ("Tests" of "Migrating a PostgreSQL store to ClickHouse").
+
 The Scaladoc of `HaystackStorage` and `ItemRepository` states the guarantees in backend-neutral words (what is atomic,
 what a reader sees, what is recorded, what start-up does); the shared ports state theirs. `AccountService` takes
 `storage.accounts`, `HaystackRetrieval` takes `storage.index` and `storage.background`, `ItemService` takes
@@ -277,8 +289,8 @@ beside the other keys of the configuration, where a PostgreSQL deployment has `"
   optional, 1 000 to 3 600 000, 120 000 without the key, as `database.limits.startWaitMs`. Nothing else: the engine's
   bounds are its production values (`EngineConfig.production`), and a member the section does not have is refused,
   so that a misspelt `passwordFile` is not a server asked without its password.
-- A section that is present is validated whichever store is selected, so one file can hold both (the migration tool
-  will read both). `serve` and `migrate` use the selected one only. An unknown `storage`, `"clickhouse"` without its
+- A section that is present is validated whichever store is selected, so one file can hold both (`migrate-store`
+  reads both). `serve` and `migrate` use the selected one only. An unknown `storage`, `"clickhouse"` without its
   section, PostgreSQL without `database` and a section with a member missing or malformed are configuration faults
   (`stage=config code=config`), at `check-config` too, which reaches no store.
 
@@ -395,7 +407,7 @@ a transaction, two advisory locks and its constraints.
 | An account transaction reads the identities the items name | A row for each identity, written by the first commit that names it, under the name with ASCII letters in lower case; the account storage reads it through its unit's view (`HaystackIdentityHistory`) |
 | A committed preference decides every later query, claim and free-text atom | The index reads the preference rows in its statements, the item search in its unit, each at its snapshot |
 | `migrate`: the layout and the activity project, or both verified; a refused call changes nothing for a reader; of concurrent calls one takes effect | The tables are made by repeatable statements and stay; the layout of Haystack's kinds, the layout of the account kinds and the binding are one unit, which a refusal leaves unwritten. A second process fails `conflict-with-writer` and, called again, finds the work done |
-| `initializeProjection`: every current item, in units of a bounded number of items | The staged tables of this storage's index, then the items in key order, page by page, each page one unit: at most 1 000 items and 8 MiB of them, read by two ranges of keys with a limit, and what the index holds of them by two more. The unit writes the projections the index does not hold, 32 items at the most, and a page with more to do ends there ("The projection at a start"). A unit that changes nothing takes no slot |
+| `initializeProjection`: every current item, in units of a bounded number of items | The staged tables of this storage's index, then the items in key order, page by page, each page one unit: at most 1 000 items and 8 MiB of them, read by two ranges of keys with a limit, and what the index holds of them by two more. The unit writes the projections the index does not hold, 32 items at the most, and a page with more to do ends there ("The projection at a start"). A unit that changes nothing takes no slot. The first page's unit reads the store's layout row before its items and refuses a store in the middle of an import, as `migrate` does |
 | `background`: with one capacity, requests wait behind no more of the worker than its units in progress | One queue of units that write: `background` is `index`. Each poll of the worker for a job is a unit in that queue, also one that finds none |
 | Durable when the effect ends | The engine's statement: the block was acknowledged and read back and the table syncs every part; a crash of the server process leaves a unit whole or absent. Power loss was not tested |
 | Failures of the store | The engine's, passed on as they are: the four classes as `StorageFailure`; `store-unavailable` and `store-fault` (`ClickHouseFailure`) and the queue's and the admission's (`RuntimeFailure`) without a class. The routes answer `unit-too-large` `413 too-large` and each of the others `503 unavailable`; a serving process ends on `store-fault`; `index.failureCode` names all of them |
@@ -412,8 +424,9 @@ need no staged table, and of the typed columns only `n1` of the weight rows.
 
 | Kind | Key | Body | PostgreSQL |
 |---|---|---|---|
-| `haystack.store` | `layout` | the layout's number, `2` | `schema_migrations` |
+| `haystack.store` | `layout` | the layout's number, `2`; `2/importing` from the first unit of an import to its last | `schema_migrations` |
 | `haystack.store` | `activity-project` | the activity project | `store_metadata` |
+| `haystack.store` | `import` | JSON: the import that fills the store or filled it (whether it ended, where its records come from, the last piece taken and where to go on, the item it is in the middle of, the greatest key of an item it began). Only a store that `migrate-store` filled has it | none |
 | `haystack.item` | the qualified id | a line of JSON (revision, created and modified at and by), a line feed, the document's canonical text | `items` |
 | `haystack.weight` | the qualified id | empty; in `n1` what the item's row weighs in an answer: its key, its body and the rest of its line, in bytes | none: the pages of a read of many items go by it |
 | `haystack.revision` | `<qualified id>/<revision in ten digits>` | JSON: created and modified at and by, the token | `item_revisions` without the text |
@@ -435,6 +448,13 @@ kept, a store of the earlier code passes `migrate` and then answers every read o
 it raised, `migrate` refuses such a store as it refuses any layout this binary does not know (`code=config`,
 `unknown database migration`), before anything is served, and nothing has to be carried on to pay for that. There
 is no step from layout 1 to 2: such a store is made anew.
+
+**An import adds no kind and no number.** A store that `migrate-store` is filling has `2/importing` in its layout's
+row, which no binary reads as a layout it knows: this one says that a migration is unfinished, one that does not
+know imports refuses the store as it refuses layout 1 (`unknown database migration`). The import's last unit writes
+`2`. So a store written by the code before this (layout 2, no row `import`) is read as before, as a complete store:
+the contract cases run on such stores, and an import refuses one as a store that holds something
+(`StoreImportContract`).
 
 ### Where it differs from PostgreSQL
 
@@ -500,6 +520,19 @@ unit takes no slot, stages nothing and writes nothing. "Holds as it is projected
 exactly what `put` would do: the same version with the same chunks, attributes, audience, flags, expiry and owners,
 for the storage's profile, a head that was not removed, and no parked head whose owners have come to allow indexing.
 
+**A start costs one statement beside its pages.** The first page's unit reads the store's layout row by its key,
+after its opening read and before its items, and while the row says that a migration into the store has not ended
+(`2/importing`: "Migrating a PostgreSQL store to ClickHouse") the unit fails as the configuration fault `migrate`
+ends with; it has read no item then and writes nothing. The row is read in that unit, and not in a unit of its own
+before the pages (two statements, and another state than the first page's), so that the refusal and the first read
+of items are of one state. No later page reads it: a migration begins only in a store that holds nothing, so a
+store in which the first page found an item, and a layout's row that is not a migration's, will never be in the
+middle of one, and a first page that found no item is the last. A start on a store of *p* pages whose items the index holds as they are
+projected therefore sends 5 + 5 *p* statements: the four tables of the engine and of a lexical index, each made
+where it is not there, the layout's row, and five for each page (and a range more for each place where a page's
+sources lie apart in the index, below). A first page that is decided again after another writer's commit reads the
+row again, as it reads everything again.
+
 **How a page is cut.** A unit projects or attributes at most 32 items (`ProjectionItems`), whose projections have
 at most 20 000 chunks together (`ProjectionChunks`; always one item). Each such item costs a staged `INSERT`,
 synced, so a unit of 32 takes 0.7 s here and stays far inside the engine's 60 s; its block is one or two rows for
@@ -551,17 +584,18 @@ start does beside the projection, 0.2 to 0.3 s. Milliseconds for each item, with
 | 3 000 items | 7.4 to 10.4 (22 to 31 s; load 59 to 93) | 64 to 65 (191 to 194 s; load 26 to 64) | 22 to 25 (67 to 76 s; load 34 to 92) |
 | 20 000 items | 6.2 to 7.8 (124 to 156 s; load 49 to 86) | not run | 30 (597 s; load 60 to 100) |
 | **At the port, the first start of a store**, as after an import: 3 000 items | none: its commits project | 76 (227 s; load 30 to 178); 61 at 200 items (load 29) | 21 (64 s; load 34) |
-| Statements for each item: nothing changed; every item projected again | | 3.1; 5.2 | 0.095 at 200 items, 0.016 at 3 000, 0.007 at 20 000; 1.3 |
+| Statements for each item: nothing changed; every item projected again | | 3.1; 5.2 | 0.1 at 200 items, 0.016 at 3 000, 0.0075 at 20 000; 1.3 |
 | **Until ready, nothing changed**: 200 items; 3 000 items | 0.86 to 1.2 s; 11.4 to 18 s (load 24 to 84) | 4.6 s; 71.9 s (load 24 to 66) | 0.41 to 0.56 s; 1.5 to 1.8 s (load 39 to 137) |
 | **Until ready, every item projected again**: 200 items; 3 000 items | 1.4 to 1.5 s; 20 to 25 s (load 70 to 104) | not run | 4.9 to 6.7 s; 99 to 115 s (load 57 to 128) |
 
 - **Nothing changed: what remains for an item** is its share of a page and what the process does for it. A page
-  of up to 1 000 items is five statements: 47 statements for 3 000 items (eight pages, and three ranges more where
-  a page's sources lie in two pieces in the index), 149 for 20 000, where it was three statements for each item.
-  The process reads and parses the item's row, projects it and digests its chunks, about 0.1 ms; at 3 000 items
-  that is a third to a half of the start. A small store pays for the first pages of 32 and 64 items: 19
-  statements for 200 items, 0.8 to 1.0 ms an item. A store of 20 000 items, eight minutes before by its
-  statements, starts in 4 to 5 s.
+  of up to 1 000 items is five statements, and a start one more: 48 statements for 3 000 items (the four tables,
+  the layout's row, eight pages, and three ranges more where a page's sources lie in two pieces in the index), 150
+  for 20 000, where it was three statements for each item. The process reads and parses the item's row, projects
+  it and digests its chunks, about 0.1 ms; at 3 000 items that is a third to a half of the start. A small store
+  pays for the first pages of 32 and 64 items: 20 statements for 200 items, 0.8 to 1.0 ms an item. A store of
+  20 000 items, eight minutes before by its statements, starts in 4 to 5 s. (The times of this table were taken
+  when a start did not yet read the layout's row and sent 47, 149 and 19: one statement of 5 to 15 ms less.)
 - **Every item projected again: what remains for an item** is the statement that stages its chunks. The engine
   stages under a stage of one source and syncs each staged `INSERT` as it syncs a block: 16 to 18 ms at the median
   here and four fifths of the start, more while the disk is busy (24 ms a statement in the run of 20 000 items).
@@ -756,6 +790,220 @@ Raw output and the probes (not part of the suites): `.local/storage-ports/eviden
 the main checkout (`measure-*.log`, `suite-rss-*.json`, `probe-main-native.txt`, `probe-store-fault-native.txt`,
 `probe-https-native.txt`), outside git.
 
+### Migrating a PostgreSQL store to ClickHouse
+
+`haystack-server migrate-store CONFIG.json` carries everything primary of the PostgreSQL store of the section
+`database` into the ClickHouse database of the section `clickhouse`, which must hold nothing (owner decision Q269).
+It is offline: the server is stopped for the run. It reads PostgreSQL in one transaction that only reads and changes
+nothing there, neither a row nor the layout, and takes no lock a server would wait for. The file is a server's
+configuration with both sections; `storage` may say either store, the command reads both sections whatever it
+selects, and `check-config` judges the file as for a server. There is no way back by tool.
+
+| | |
+|---|---|
+| **Carried exactly** | Every revision of every item: its text byte for byte, the item's creation, the revision's time, author and token id, and which revision is current. The ledger of recorded writes: the identity (user, token, request id), the operation's digest, the outcome (accepted with its revision, or the final refusal with its code, message and revision found) and its time, so a request retried across the cut-over answers its recorded outcome. The account rows: the fingerprints of the declared directory (tombstones of removed users among them), browser sessions and issued tokens (revoked ones too: users stay signed in, agents' tokens stay valid, a revoked token stays revoked), imperative accounts with their password hashes, sealed TOTP secrets, last steps and failure counters with the time of the last failure (a lock lasts as long as it would have; the secrets open with the same key file), pending invitations and resets, and the indexing preferences of Haystack's accounts with their epochs. The activity project |
+| **Rebuilt, not copied** | What a commit derives: each item's weight row, the identities the items name. PostgreSQL's derived tables (`item_links`, `item_search`, `item_tag_values`) have no counterpart on ClickHouse, whose search reads the documents. The retrieval index: the first start on ClickHouse projects every current item (`initializeProjection`), and the worker embeds again; until an item is published, semantic search counts it as `pending` |
+| **Not carried** | Index jobs, leases and attempt counters, publications and vectors; the rate-limit windows and sign-in gates (they live in the process); the notes of the old contract cut-over (`haystack_contract_cutovers`); the indexing preferences of other services in the same table |
+
+**Before.**
+
+1. Run this version's `haystack-server migrate CONFIG.json` on the PostgreSQL store (with `storage` absent or
+   `"postgresql"`): the command does not migrate the source's layout and refuses one that is not this binary's. If
+   the store ever held Node-era data, run `haystack/scripts/check-legacy-free.sql` too: a text outside the current
+   write envelope is refused by the command, as the server answers it `unavailable`.
+2. Create the ClickHouse database and leave it empty. Do not run `migrate` or `serve` with `"storage": "clickhouse"`
+   on it: a store a server laid out is not empty.
+3. Give the configuration both sections (`database` as it is, `clickhouse` as "Selecting it" says) and keep every
+   other key: the credential files, `auth.accounts.keyFile` (the sealed TOTP secrets open with that key only) and
+   `auth.activityProjectId` (another project is refused). `haystack-server check-config CONFIG.json`.
+4. Stop the server, and keep it stopped until the configuration says `"storage": "clickhouse"`.
+
+**The run.** `haystack-server migrate-store CONFIG.json` prints one line for each step to standard error and exits 0:
+
+```
+haystack migrate-store source revisions=359 writes=206 fingerprints=3 sessions=4 tokens=2 imperative-users=0 enrollments=0 preferences=1
+haystack migrate-store target begun                                   (or: target resumed after piece=N)
+haystack migrate-store copy kind=revisions piece=1 records=256        (one line for each piece: revisions, writes, accounts)
+haystack migrate-store verify content revisions=359 writes=206 …
+haystack migrate-store verify answers items=250 revisions=359
+haystack migrate-store verify source unchanged
+haystack migrate-store complete pieces=10
+```
+
+| Stage | What it does | Ends the run with (one line `haystack failure stage=… code=… error=… message="…"`, exit 1) |
+|---|---|---|
+| `config` | the file, as for a server; both sections | `code=config` |
+| `database-wait`, `database` | waits for PostgreSQL, then for ClickHouse, as a start waits (`startWaitMs` of each section), and opens the pool (connections on use) and the engine | the codes of a start on each store |
+| `source` | opens the export: one `REPEATABLE READ, READ ONLY` transaction, which stays open until the last piece is copied. Checks the layout (Haystack's migrations, all of this binary's and no other; the account tables at the account library's versions) and the activity project. Reads everything once and counts and digests it by kind: the *content* of the run | `source-not-current` (run `migrate` with this binary first); `config` `activity namespace mismatch`; `source-unreadable` (a text outside the write envelope, a recorded outcome that is none); `source-inconsistent` (an item's revisions are not 1 to its current one, a revision without its item, an item without revisions, an item's row that is not its current revision's); `jdbc-<SQLSTATE>` |
+| `target` | asks the target in which state it is. Empty: its first unit records where the records come from (the source's cluster, database and first migration, and the content) and makes it a store in the middle of a migration. In the middle of a migration of this source with this content: goes on after the last piece it holds | `target-not-empty` (rows of another origin, a layout row of `migrate` among them: empty the database); `target-other-source` (an unfinished migration of another store, or the source changed since it began: empty the database); `target-complete` (a completed migration: nothing is done); the engine's codes |
+| `copy` | piece by piece: at most 256 records and 8 MiB of texts, each one unit of the engine (one block) with the progress in it | the engine's codes (`store-unavailable`, `conflict-with-writer` beside another writer, …); `duplicate-record`, `revisions-out-of-order`, `invalid-record` if the target's own rules refuse a piece |
+| `verify` | reads the target back through its own readers, at one state of it, and compares its content with the source's, kind by kind; compares what `items` answers on both stores (all current items, each item's history and every revision, the four value sets); exports the source once more, outside the first transaction, and compares its content | `target-changed` (another writer committed to the target while it was read back: nothing was compared); `verification-failed`; `source-changed` |
+| `complete` | the target's last unit: the layout's number and the import's row say that it ended | the engine's codes |
+
+A signal (SIGTERM, SIGINT) is told at once, `haystack migrate-store stopping after the unit in progress`, and ends
+the run before its next unit: `haystack failure stage=copy code=interrupted error=StoreMigrationRefused
+message="interrupted: run the command again to go on"` (the stage is the one the run was in), exit 1. The next run
+goes on from the target.
+
+**The target's marker.** From the first unit to the last the store's layout row holds `2/importing` and its row
+`import` the source and the progress ("What it owns"). `migrate` and `serve` of this binary end at once:
+`haystack failure stage=migrate code=config error=Fault message="the store is in the middle of a migration: run
+migrate-store again to finish it, or empty the store"`, exit 1; `initializeProjection` refuses the same way, in the
+unit of its first page and before it reads an item ("The projection at a start"); a binary that does not know
+imports ends `unknown database migration`. The last unit writes the layout's number and marks the
+row `import` complete in one block, after the verification: a run that failed its verification leaves the marker.
+The completed row stays as the record of where the store came from; a second run on it ends `target-complete`.
+
+**A failed or interrupted run** leaves PostgreSQL as it was and the target in the middle of the migration, which no
+server starts on. Run the command again: it reads the source's content again and, if the target's marker names the
+same store with the same content, goes on after the last piece the target holds (a piece is whole or absent). After
+`target-other-source`, `verification-failed` or `source-changed`, start over: empty the target (`DROP DATABASE`, then
+`CREATE DATABASE`) and run again.
+
+**The target must have no other writer.** The run reads the target back at one state of it, and a commit of another
+engine on the database between two pieces of that read-back (a second `migrate-store` on the same target, any other
+process that writes the database) ends the run `haystack failure stage=verify code=target-changed
+error=StoreMigrationRefused message="the target was written while the run read it back: the migration is not
+completed; stop whatever else writes the target store and run the command again"`, exit 1. Nothing was compared and
+nothing is known to be wrong: the line names the target, where the source is as it was. Stop the other writer and
+run the command again; the target holds every piece, so the run copies nothing, reads all of it back anew and
+compares it, and ends `verification-failed` if what the other writer wrote is in what is carried. A commit at
+another moment is not told by this line: one made while the target takes a piece fails that piece
+`conflict-with-writer`, and one made while the answers are compared is seen only if it changes an answer
+(`verification-failed`).
+
+**The source must not change.** Everything is copied from the one snapshot the run opened, and the content counted
+there is what the target must hold. A server that was not stopped keeps serving: its reads are not affected and its
+writes succeed on PostgreSQL, but they are not in the snapshot. The run notices them at its end, where the source is
+read once more outside the snapshot: `haystack failure stage=verify code=source-changed error=StoreMigrationRefused
+message="the source was written during the run: …"`, exit 1, the marker stays, and the target has to be emptied. Any
+change of what is carried is seen so (a commit, a sign-in, a token, a preference, a failed password). A write after
+that last read, before the configuration is switched, is seen by nothing: the server has to be stopped. The export
+takes no lock, so nothing makes a running server's writes wait or fail (holding `SHARE` locks on the carried tables
+for the run would; not built). The snapshot's connection is idle in its transaction while ClickHouse takes a
+piece, and a piece took up to 2.3 s in the measurement below: 1.1 to 1.3 s for 256 revisions whose items are looked
+up first, 1.4 to 2.3 s for 256 recorded writes (a unit of the engine lasts 60 s at the most). So
+`database.limits.idleTransactionTimeoutMs` of the file the command is given must be well above the slowest piece:
+the modules' default of 30 s is sufficient. With a bound below a piece's duration PostgreSQL ends the session, the
+run fails `jdbc-…`, and the next run goes on from the target.
+
+**After.** Set `"storage": "clickhouse"` and start the server. Its first start projects every current item before
+it serves, 32 items in a unit of the engine: 78 s until it was ready for the 3 000 items of the measurement below
+(26 ms an item), and 3.9 s for the start after it, which finds them projected. Allow for the first one in whatever
+waits for the service. A first start that is interrupted loses nothing: the units that committed stay, and the
+next start reads their items and projects the rest ("The projection at a start"). Then every read and write
+answers as before, sessions and tokens are valid, and a request that is sent again under its id answers its
+recorded outcome. A lexical `retrieve` answers from the start; with an embedding endpoint the worker embeds every
+item again, and a semantic or hybrid query counts the items not yet published as `pending`. The `database` section
+may stay in the file: a server uses the selected store only.
+
+**Going back** is switching `storage` back: the command changed nothing on PostgreSQL. What was written on ClickHouse
+since the cut-over is not on PostgreSQL, and no tool carries it there.
+
+**Secrets.** The command reads the configuration's credential files as a start does (to judge the file) and the two
+stores' password files. It carries, as stored and without opening anything, the digests of sessions and tokens, the
+password hashes of imperative accounts and their sealed TOTP secrets; it needs no key. No line and no failure holds a
+secret, a digest, a hash, a name of the store or a text of a document: the lines are names of steps and kinds, and
+numbers. The marker in the target holds a digest of the carried content by kind and the source's cluster identifier.
+
+**Measured** on 2026-12-02 on the host of the figures above (1-minute load average 31 to 86), once, with the
+merged code (the pages of "The projection at a start" among it): the command and then `serve` as `Main` runs
+them, each in a JVM of its own, production's piece bounds, the modules' default limits of the `database` section,
+owned stores as in the suites. 3 000 items of about 940 bytes, 4 000 revisions, 4 300 recorded writes (300 of them
+refusals) and 50 preferences, in 39 pieces. The times are between the command's lines.
+
+| Step | Time | Rate |
+|---|---|---|
+| Until the line `source`: the JVM, both stores waited for and opened, everything read once from PostgreSQL | 2.2 s | |
+| `copy` revisions | 10.7 s | 2 800 revisions a second where an item's key follows the keys before it in the target's order (5 pieces of 256 in 0.08 to 0.10 s each); 200 a second where each new item is looked up first (7 pieces in 1.1 to 1.3 s each): the keys PostgreSQL gives in its own order and ClickHouse orders differently, here the items of `project10` to `project19` after `project1` |
+| `copy` recorded writes | 29.8 s | 144 a second: each is looked up by its identity first. A piece of 256 took 1.4 to 2.3 s |
+| `copy` account rows | 0.5 s | 50 preferences in 0.30 s; a kind without rows 0.03 to 0.04 s |
+| `verify` content: the target read back through its own readers | 60.9 s | 49 items a second: two ranges of keys for each item |
+| `verify` answers: every item's history and every revision on both stores, four items at once | 34.6 s | 87 items a second |
+| `verify` source unchanged; `complete` | 0.2 s; 0.2 s | |
+| The run, from the process's start to its end | 139.6 s | |
+| The first `serve` on the migrated store, from the process's start until `haystack: ready` | 77.9 s | 26 ms an item: 94 units of 32 items, each item's chunks staged by a statement of its own |
+| The next `serve`, until ready | 3.9 s | 1.3 ms an item; a lexical `retrieve` answered after both starts |
+
+So a run takes about three quarters of a minute for each 1 000 items of this size on this host under that load,
+most of it the verification, and the store on record (250 items, 359 revisions, 206 recorded writes, 2026-11-18)
+well under a minute; its first start takes a little more than half as long as the run. Raw output and the probe:
+`.local/storage-ports/evidence/haystack-migrate-store-merge/measure/` of the main checkout. The figures of the
+slice that built the command (at the port, before a start decided a page at a time: 181.6 s for the run and
+197.6 s, 66 ms an item, for the first projection, at a load of 53 to 113) are in
+`.local/storage-ports/evidence/haystack-migrate-store/measure/`.
+
+**Tests.**
+
+```
+haystack/scripts/test-both-stores.sh                              # in nix develop .#chronicle: an owned PostgreSQL cluster and an owned ClickHouse server
+haystack/scripts/test.sh both-stores                              # the same runner as a part of the inner loop
+nix build .#checks.x86_64-linux.haystack-both-stores-jvm          # the check, a member of verify-haystack and verify-all
+haystack/scripts/test.sh migrate-store-native                     # the command as the native ELF, on both owned stores
+nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a member of verify-haystack and verify-all
+```
+
+- **The ports' contracts** (`StoreTransferContractTest.scala`): `StoreExportContract` on three stores (4 cases
+  each: every revision and recorded write once and as the ports answer them, in pieces within their bounds; pieces
+  cut where the bounds fall, also at an item's current revision while items follow, by the number of records and by
+  the weight of the texts exactly and a byte below it, with no piece of several records beyond its weight; one
+  state while the store is written to; an empty store and one never laid out), `StoreImportContract` on memory and
+  ClickHouse (7 cases each: an import piece by piece with a server refused until its last unit; a piece sent twice
+  or out of turn; revisions out of order, within and across pieces; an item and a recorded write a second time; a
+  record the readers would not read; the identities of revisions that no recorded write names, an item's creator
+  and a revision's author, under whose names in lower case a sign-up is refused afterwards as under the name of a
+  recorded write's principal; a store that holds something), and `StoreTransferContract` on six pairs of
+  stores (6 cases each): memory to memory and PostgreSQL to memory in `Test`, memory to ClickHouse, ClickHouse to
+  memory and ClickHouse to ClickHouse in `ClickHouseSuites`, PostgreSQL to ClickHouse in `BothStoresSuites`. Its
+  corpus is written through the ordinary ports (items of several revisions by several principals, one archived
+  and restored, links, tags, keys that the two stores order differently, a document heavier than a small piece,
+  refused writes of each final kind, a request sent twice, an author and the principal of a refused write that no
+  account row names; and the account library's corpus: declared users with a
+  tombstone, sessions, an issued and a revoked token, imperative accounts active, disabled and pending with a
+  required second factor and failures on their counters, an invitation, preferences changed more than once). After
+  a migration in pieces of three records every answer of `items` and of the account port is the same on both
+  stores (`get`, `history`, every revision, the search's grammar and its pages in every order, the value sets,
+  completion, each write sent again and its identity with another operation; sessions and tokens, a sign-in with the
+  second factor, the lock at the same instants, the preferences with their epochs; a sign-up under the name of an
+  item's author or of a refused write's principal, which both stores refuse), and a lexical query of the rebuilt
+  index finds what the source's finds. A run in pieces of three records of any weight, whose pieces end at items'
+  ends while items follow, completes: the verification reads the target's own export in as many pieces. A run that
+  dies after each unit in turn is resumed each time and ends as an uninterrupted one; a run that dies between
+  verification and completion is completed without a piece; a source written during a run fails it and leaves a
+  target no run goes on from, also when one account row is changed in place and nothing is added or removed.
+- **`PostgresExportRowsTest`** (15 cases, PostgreSQL only): rows no port writes, made by SQL (a history without its
+  first revision, with a gap, without its last; items without revisions at the start, in the middle and at the end
+  of the key order; revisions without their item; an item's row that is not its current revision; a text outside
+  the envelope; an outcome that is none; another layout), and the statements of an export: one
+  `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`, ten statements to open, two for each piece of
+  revisions, one for each piece of recorded writes and of account rows, every one a range of a primary key with a
+  `LIMIT`, the same texts at 3 items and at 60.
+- **`BothStoresMigrateStoreTest`** (5 cases): the command as `Main` runs it in a child JVM. A server on PostgreSQL
+  takes writes, a sign-in and an issued token through HTTP and is stopped; the command's lines and exit code;
+  no row version of a carried PostgreSQL table changed; a server on each store answers the same requests alike
+  (`get`, `history`, `search`, `values`, `complete`, each write again, the session's cookie, the issued token,
+  `whoami`, a lexical `retrieve`); a second run ends `target-complete`. Every refusal with its line and exit code:
+  a file without one of the sections, a source no server laid out and one with a later migration, another project,
+  a target a server laid out, a target with another source's migration. A target left in the middle by a run that
+  died after its first piece: `migrate` and `serve` end with the configuration fault, and the command finishes it.
+  And the runs that are disturbed, each held at a request to ClickHouse by the engine's fault proxy until the
+  disturbance is made: a signal (its line at once, `code=interrupted`, exit 1, and the next run goes on); another
+  text put under a copied revision before the run reads the target back (`verify content differs in revisions`,
+  `code=verification-failed`); a commit on PostgreSQL during the run (`code=source-changed`); and a commit of
+  another engine on the target while the run reads it back, the opening read of the read-back's third unit held
+  until that commit is made (`code=target-changed`, a line that names the target; `migrate` is still refused, and
+  the next run copies nothing, reads the target back and completes).
+- **The native executable** (`tests-current/migrate-store.native.mjs`, one case; not a file of the transport
+  suite): the same through the static ELF on the owned fixture's PostgreSQL database, as its least-privileged
+  role, and a database of an owned ClickHouse server.
+- The account rows' own contract is the account library's (`shared/service-auth/README.md`).
+
+Twenty-four mutations of the export, the import and the migration each failed cases of these suites (the list and
+the logs: `.local/storage-ports/evidence/haystack-migrate-store/mutations/`), and five more since (the layout's row
+not read by a start, and read by every page; an import that retains the identities of its recorded writes alone,
+on ClickHouse and in memory, which no case failed before; a target written during the read-back told as the export
+tells it: `.local/storage-ports/evidence/haystack-migrate-store-merge/mutations/`).
+
 ### Tests
 
 ```
@@ -801,18 +1049,22 @@ nix build .#checks.x86_64-linux.haystack-clickhouse-native     # the check, a me
 The suites of the ClickHouse storage are the classes of the server's test sources whose names hold `ClickHouse`. The
 build runs them in a configuration of their own (`haystackServer/ClickHouseSuites/testFull`) and every other suite in
 `Test` (`haystack/scripts/test-postgres-scala.sh`, the check `haystack-jvm`), so that the in-memory and PostgreSQL
-legs need no ClickHouse server and the ClickHouse legs no PostgreSQL; each suite is in exactly one of the two. A new
-contract suite gets its three classes side by side.
+legs need no ClickHouse server and the ClickHouse legs no PostgreSQL. The suites that need both stores in one run
+(their names hold `BothStores`: the migration from PostgreSQL to ClickHouse) have a third configuration,
+`BothStoresSuites`; each suite is in exactly one configuration. A new contract suite gets its three classes side by
+side.
 
 - **The contract suites on three stores**: each of the sixteen suites over `StorageAdapter` or `RepositoryAdapter`
   has a `ClickHouse...` class beside its `Memory...` and `Postgres...` class, over `ClickHouseStorageAdapter` and
   `ClickHouseAdapter`: 211 cases on each store, the same on all three. None was changed, split or given a bound of
   its own; none asserts a lexical score or an order among equal ranks, so the index's own word rule (`words-v1`,
-  Q254) needed no split. Below the ports the ClickHouse adapter counts on the engine's wire (the statements sent, the
+  Q254) needed no split. The migration's contracts are beside them and counted where they are described
+  ("Migrating a PostgreSQL store to ClickHouse"): the export's on the three stores, the import's and the
+  migration's on the stores and pairs that have the operations. Below the ports the ClickHouse adapter counts on the engine's wire (the statements sent, the
   units opened, the blocks acknowledged: `counted`) and, once the sessions are lost, fails the statements that read a
   session's rows on their way to the server (`loseSessions`), so the routes meet the engine's own
   `store-unavailable`.
-- **`ClickHouseItemsTest`** (22 cases), what only this store has: a read of all items cut into pages by weight,
+- **`ClickHouseItemsTest`** (23 cases), what only this store has: a read of all items cut into pages by weight,
   with an item heavier than a page, and its statements counted; start-up, a read of all items and a search sending
   bounded ranges of keys only, the statements of both kinds compared in the order they were sent, so that a
   statement over a table of all items fails the case; an item without its weight or a weight without its
@@ -824,17 +1076,22 @@ contract suite gets its three classes side by side.
   seconds, the storage started under production's bounds: told `outcome-unknown`, and the same request sent again
   answers the recorded outcome); the server killed after an item's chunks were staged and before its block (nothing
   exists, though the chunks are in their table) and after the block landed (the commit is answered as done once the
-  server is back, and all of it exists). Ten cases hold a start's projection ("The projection at a start"), with what
+  server is back, and all of it exists). Eleven cases hold a start's projection ("The projection at a start"), with what
   the engine sent read on its wire and the index's rows read below the ports: a start on a store whose items the
-  index holds sends five statements for a page, with their exact shapes, opens no more units than pages, commits
-  none and stages nothing; the index is read by ranges of keys with a limit also where its order is not the items'
-  (a range more for a page in two pieces), never by a key; a start writes exactly the heads that lack their
+  index holds sends one statement for the start (the store's layout row, in the first page's unit) and five for a
+  page, with their exact shapes, opens no more units than pages, commits none and stages nothing; the index is
+  read by ranges of keys with a limit also where its order is not the items' (a range more for a page in two
+  pieces), never by a key; a start writes exactly the heads that lack their
   projection (a source the index lost, a revision that was never projected, a removed source) and leaves every other
   row; a page that grew and then holds more to project than a unit takes is cut there, and none of its items is
   passed over; a unit stages no more chunks than its bound, and a heavier item alone; a start whose process ends
   between two pages (the engine's wire cut at the second unit's opening read) and a start whose unit's outcome is
   unknown (`FaultProxy`, the server killed after the block) are each continued by the next start, which writes no
-  item twice; what a second process commits between two units of a start, and while a page's unit is under way
+  item twice; the first start after an import (70 items in pieces made by hand, which leave the index empty: a
+  start in the middle of the import is refused by two statements of its first unit, the layout's row and no item;
+  after the import's last unit a start cut at its second page's unit leaves 32 items projected, and the next
+  start reads the layout's row once, is not refused, and projects the other 38 in two units); what a second
+  process commits between two units of a start, and while a page's unit is under way
   (an effect run before a statement of the start, no sleep), is not undone: the refused unit leaves nothing, the
   page is decided again with half as many items, and the item the other process wrote keeps that process's head; a
   writer that commits during every unit of a page ends the start with `conflict-with-writer` after twenty
@@ -874,9 +1131,12 @@ Next, for Haystack:
 
 Then:
 
-- **The migration of existing PostgreSQL data** (S2-M: the rows of these kinds, an item's weight beside its row
-  among them, the account adapter's rows, and the index by `initializeProjection`). The two sections in one file
-  are for it.
+- **Of the migration** ("Migrating a PostgreSQL store to ClickHouse"): the Nix modules do not run it, so the
+  procedure is the operator's by hand; its verification reads two ranges of keys for each item and its copy looks
+  up each recorded write and each item whose key does not follow the ones before it, a statement each (the engine
+  reads several keys in one statement since, `ReadView.getAll`, which the import does not use yet: a piece of 256
+  recorded writes is 256 statements and 1.4 to 2.3 s); nothing carries a store back to PostgreSQL; the other services'
+  tools (Manure, Blabber, Chronicle) are theirs to build on the account library's export and import.
 - **Before production use of ClickHouse** (the plan's list, `docs/drafts/20261130-1135-storage-ports-plan.md`):
   collection of old versions (design 5.8), without which the log and every read of many items, the start-up check
   of the log and every credential check grow with each commit; a power-loss test and an independent review of the
