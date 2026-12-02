@@ -24,6 +24,9 @@ class TimingDefaultsTest extends munit.FunSuite {
   test("the service is wired with 300 s leases renewed every 30 s and tracked 5 s short, and a failure record's tries of at most 4.5 s, none started with less than 100 ms of the lease left") {
     assertEquals(wired[Worker.Leases],Worker.Leases(300.seconds,30.seconds,5.seconds,4500.millis,100.millis))
   }
+  test("the service is wired with a one-hour lease of an upload attempt and at most 8 live attempts of an owner; an ended attempt that did not commit is kept 7 days") {
+    assertEquals((wired[UploadPolicy],UploadPolicy.production,Uploads.retention),(UploadPolicy(3600.seconds,8),UploadPolicy(3600.seconds,8),7.days))
+  }
   test("the worker starts no try of a failure record that the PostgreSQL runtime would refuse for its deadline") {
     assert(Worker.Leases.production.minimumTry>=ponygirls.runtime.BlockingJdbcDatabase.minimumTry)
   }

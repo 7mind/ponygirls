@@ -63,7 +63,7 @@ object ChroniclePlugin extends PluginDef {
   make[BrowserControlAdmission].fromResource[BrowserControlResource]
   make[SnapshotAdmission].fromResource[SnapshotAdmissionResource]
   make[UploadPolicy].fromValue(UploadPolicy.production)
-  make[Uploads]
+  make[UploadStore].from[PostgresUploads]
   make[RawStream.Policy].fromValue(RawStream.Policy.production)
   make[RawStream]
   make[StorageMaintenance].from { (db: Database) => new PostgresMaintenance(db.maintenance) }

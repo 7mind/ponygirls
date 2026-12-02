@@ -73,4 +73,6 @@ chronicle.StorageMaintenanceDummyTest
 chronicle.TextFoldTest
 chronicle.TimingDefaultsTest
 chronicle.TransientRecordDummyTest
+chronicle.UploadRulesTest
+chronicle.UploadStoreDummyTest
 chronicle.WindowReuseDummyTest

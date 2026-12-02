@@ -23,7 +23,7 @@ class MessageContextHttpTest extends munit.FunSuite {
       runs <- McpTestRuns.resource(tools,model,new PostgresRunAuthorization(f.db,auth),new SystemMcpRunClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO]),wire,IO(UUID.randomUUID()))
       controls <- BrowserControlAdmission.resource
       snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
-      http=new Http(f.config,auth,f.app,f.archive,f.mcp,logstage.IzLogger(),Http.WebRoot(None),protocol,new BrowserRpc(f.app,runs,wire),controls,Http.SocketLiveness.production,snapshots,new Uploads(f.db,f.config,UploadPolicy.production),new RawStream(f.db,f.archive,auth,logstage.IzLogger(),RawStream.Policy.production))
+      http=new Http(f.config,auth,f.app,f.archive,f.mcp,logstage.IzLogger(),Http.WebRoot(None),protocol,new BrowserRpc(f.app,runs,wire),controls,Http.SocketLiveness.production,snapshots,new PostgresUploads(f.db,f.config,UploadPolicy.production),new RawStream(f.db,f.archive,auth,logstage.IzLogger(),RawStream.Policy.production))
       plane <- http.accountPlane
       server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,plane).orNotFound).build
       client <- EmberClientBuilder.default[IO].build

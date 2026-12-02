@@ -28,8 +28,8 @@ private[chronicle] object UploadFixtures {
   }
   def part(ordinal: Int,content: Content): UploadPart = UploadPart(ordinal,UploadValidation.partDigest(content.raw.getBytes(UTF_8),content.messages),content.raw,content.messages)
   /** A part as the HTTP route hands it over: with the size of its encoded body. */
-  def send(uploads: Uploads,owner: String,id: UUID,part: UploadPart): UploadState =
-    uploads.part(owner,id,part,Wire.encode(UploadPart.codecJson,part).noSpaces.getBytes(UTF_8).length.toLong)
+  def send(uploads: UploadStore,owner: String,id: UUID,part: UploadPart): UploadState =
+    uploads.appendPart(owner,id,part,Wire.encode(UploadPart.codecJson,part).noSpaces.getBytes(UTF_8).length.toLong)
   def request(identity: SourceIdentity,expected: Int,content: Content): IngestRequest =
     Fixtures.snapshot().copy(source=identity,expectedRevision=expected,digest=Wire.hash(content.raw),messages=content.messages,files=List(RawFile("session.jsonl",Wire.hash(content.raw),content.raw)))
   def code(f: => Any): String = try { f; "accepted" } catch { case error: DomainError => error.code }
@@ -43,7 +43,10 @@ private[chronicle] object UploadFixtures {
   }
 }
 
-/** The part-upload protocol (append-only ingest spec §4.6) on PostgreSQL: intents and attempts, parts, commit. */
+/** The part-upload protocol (append-only ingest spec §4.6) on PostgreSQL: intents and attempts, parts, commit. What a
+  * port can tell of these cases is UploadStoreContract's, on both stores; each case here stays for what it reads of
+  * the tables or arranges by SQL, said in the line above it. Two cases moved to the contract whole (a raw record id
+  * that is not scalar Unicode; the lines `linesIterator` splits). */
 final class UploadProtocolTest extends munit.FunSuite {
   import UploadFixtures.*
   private def messages(archive: PostgresArchive,id: UUID,revision: Int): List[Message] = archive.messages("a",id,0,100,Some(ContentView(revision,None))).messages
@@ -54,8 +57,10 @@ final class UploadProtocolTest extends munit.FunSuite {
     case error: DomainError => error.code; case error: StorageFailure => s"SQLSTATE ${error.state.orNull}"; case error: ArithmeticException => error.toString
   }
 
+  // PostgreSQL-only: it reads the epochs of the revisions, their candidate marks and the columns of the revision rows
+  // (the midstate, the chain, the budget's counts), the revision's projection, the job's row and the epochs' tail owner.
   test("a new source, an append on the head's epoch, an /api/ingest append after it and a replacement commit through parts and read back whole") { database { (config,db,archive) =>
-    val uploads=new Uploads(db,config,UploadPolicy.production)
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
     val identity=source()
     // Records with a NUL escape and four-byte characters; the digest of this part as the collector computes it.
     val first=Content(List("""{"type":"session","id":"s"}""","""{"id":"u1","text":"first question λ🐎"}""","""{"id":"a1","text":"nul \u0000 answer"}"""),
@@ -104,8 +109,10 @@ final class UploadProtocolTest extends munit.FunSuite {
     }
   }}
 
+  // PostgreSQL-only: it ends the lease by an UPDATE of the attempt's row and reads the attempts of the intent from
+  // `ch_uploads`.
   test("replayed and out-of-order parts, commit and open replays, abort after the commit, a new attempt after expiry and the revision CAS") { database { (config,db,archive) =>
-    val uploads=new Uploads(db,config,UploadPolicy.production)
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
     val identity=source()
     val parts=List(header(3)++pi("u1","s","user","question",1),pi("a1","u1","assistant","answer",2),pi("u2","a1","user","next",3))
     val content=parts.reduce(_++_)
@@ -147,8 +154,9 @@ final class UploadProtocolTest extends munit.FunSuite {
     db.transaction(c => assertEquals(Sql.rows(c,"SELECT attempt,phase FROM ch_uploads WHERE request_id=? ORDER BY attempt",appendOpen.requestId)(r => (r.getInt(1),r.getString(2))),List((1,"Expired"),(2,"Committed"))))
   }}
 
+  // PostgreSQL-only: it counts the rows of `ch_uploads` after the refused open.
   test("a base that is not the head is refused at the open; a Codex revision sent as if its head were a prefix ends content-mismatch at the commit") { database { (config,db,archive) =>
-    val uploads=new Uploads(db,config,UploadPolicy.production)
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
     val codex=source(SourceFormat.Codex)
     val meta="""{"type":"session_meta","payload":{"id":"codex"}}"""
     val event="""{"type":"event_msg","payload":{"type":"user_message","message":"run the tests"}}"""
@@ -175,8 +183,9 @@ final class UploadProtocolTest extends munit.FunSuite {
     assertEquals(archive.messages("a",id,0,100,None).messages.map(_.id),List("response-2","response-3"))
   }}
 
+  // PostgreSQL-only: it reads the pending parent of the first part from `ch_upload_parents`.
   test("a parentId introduced by a later part resolves; one that no part introduces ends content-mismatch at the commit") { database { (config,db,archive) =>
-    val uploads=new Uploads(db,config,UploadPolicy.production)
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
     val identity=source()
     // a1 answers a record that arrives one part later (its id is a raw record id, not a message id).
     val early=header(3)++Content(List("""{"type":"message","id":"a1","parentId":"later"}"""),List(Message("a1",Some("later"),"assistant","answer",None,1)))
@@ -194,42 +203,23 @@ final class UploadProtocolTest extends munit.FunSuite {
     assertEquals(code(uploads.commit("a",failing.uploadId)),"content-mismatch")
   }}
 
-  test("a raw record id that is not scalar Unicode resolves no parentId, as in SnapshotValidation, wherever it arrives; unreferenced it is accepted") { database { (config,db,archive) =>
-    val uploads=new Uploads(db,config,UploadPolicy.production)
-    // A JSON escape gives the record id a lone surrogate; Java's UTF-8 encoder writes that as "?".
-    val lone=Content(List("""{"type":"compaction","id":"\ud800"}"""),Nil)
-    def child(record: Int): Content = Content(List(s"""{"type":"message","id":"c$record","parentId":"?"}"""),List(Message(s"c$record",Some("?"),"user","answer",None,record)))
-    val scenarios=List(
-      ("in the same part",None,List(header(3)++lone++child(2))),
-      ("in an earlier part",None,List(header(3)++lone,child(2))),
-      ("in a later part",None,List(header(3)++child(1),lone)),
-      ("in the base",Some(header(3)++lone),List(child(2))),
-      ("unreferenced",None,List(header(3)++lone++pi("u1","s","user","question",2))))
-    val verdicts=scenarios.map { case (name,base,parts) =>
-      val identity=source()
-      val whole=(base.toList++parts).reduce(_++_)
-      val expected=base.size
-      base.foreach(content => archive.ingest("a",request(identity,0,content)))
-      val opened=uploads.open("a",declaration(identity,expected,whole,base))
-      parts.zipWithIndex.foreach { case (content,ordinal) => send(uploads,"a",opened.uploadId,part(ordinal,content)) }
-      name -> (code(SnapshotValidation.validate(request(identity,expected,whole),config)),code(uploads.commit("a",opened.uploadId)))
-    }
-    assertEquals(verdicts,scenarios.map(_._1).map(name => name -> (if(name=="unreferenced") ("accepted","accepted") else ("invalid","content-mismatch"))))
-  }}
-
+  // PostgreSQL-only: no content reaches these maxima (2^31 records or parts, a raw end near 2^63): the counts are
+  // written into the attempt's row, and what a refused part leaves is read from the epoch's tables. The arithmetic
+  // itself is Uploads.admitted, pinned without a store by UploadRulesTest; limits that content can reach are in the
+  // contract.
   test("a part that would take the revision's records (its base included), its raw bytes or the attempt's parts past their maximum is too-large before anything of it is written; a revision of exactly the maximum commits") { database { (config,db,archive) =>
     // 4 GiB, the smallest maxFileBytes that holds 2^31 two-byte records.
-    val uploads=new Uploads(db,config.copy(maxFileBytes=4L*1024*1024*1024),UploadPolicy.production)
+    val uploads=new PostgresUploads(db,config.copy(maxFileBytes=4L*1024*1024*1024),UploadPolicy.production)
     val maximum=Int.MaxValue
     // The counts 2^31 records or parts would reach (at least 4 GiB of two-byte records), injected into the attempt.
     def inject(id: UUID,column: String,value: Sql.Param): Unit = { db.transaction(c => Sql.exec(c,s"UPDATE ch_uploads SET $column=? WHERE id=?",value,id)); () }
     /** What a refused part leaves as it was: the attempt's state, its part receipts, its epoch's rows and their least record index. */
-    def staged(uploads: Uploads,id: UUID): (UploadState,List[Long]) = (uploads.status("a",id).copy(expiresInSeconds=0),db.transaction { c =>
+    def staged(uploads: UploadStore,id: UUID): (UploadState,List[Long]) = (uploads.status("a",id).copy(expiresInSeconds=0),db.transaction { c =>
       val epoch=Sql.one(c,"SELECT epoch FROM ch_uploads WHERE id=?",id)(_.getObject(1,classOf[UUID])).get
       Sql.one(c,"SELECT count(*) FROM ch_upload_parts WHERE upload=?",id)(_.getLong(1)).toList++List("ch_epoch_messages","ch_epoch_raw","ch_epoch_records").flatMap(table =>
         Sql.one(c,s"SELECT count(*) FROM $table WHERE epoch=?",epoch)(_.getLong(1)))++Sql.one(c,"SELECT coalesce(min(record_index),0) FROM ch_epoch_records WHERE epoch=?",epoch)(_.getLong(1))
     })
-    def refused(uploads: Uploads,id: UUID,part: UploadPart): (String,Boolean) = { val before=staged(uploads,id); (verdict(send(uploads,"a",id,part)),staged(uploads,id)==before) }
+    def refused(uploads: UploadStore,id: UUID,part: UploadPart): (String,Boolean) = { val before=staged(uploads,id); (verdict(send(uploads,"a",id,part)),staged(uploads,id)==before) }
 
     val identity=source()
     val head=header(3)++pi("u1","s","user","question",1)
@@ -245,11 +235,11 @@ final class UploadProtocolTest extends munit.FunSuite {
     val fresh=uploads.open("a",declaration(source(),0,head++answer,None)).uploadId
     send(uploads,"a",fresh,part(0,header(3)))
     inject(fresh,"records",maximum-1)
-    val vast=new Uploads(db,config.copy(maxFileBytes=1L<<62),UploadPolicy.production)
+    val vast=new PostgresUploads(db,config.copy(maxFileBytes=1L<<62),UploadPolicy.production)
     val parts=vast.open("a",declaration(source(),0,header(3),None)).uploadId
     inject(parts,"parts",maximum)
     // A raw end just below a maxFileBytes near Long.MaxValue: with a part of 1 MiB it passes Long.MaxValue.
-    val wide=new Uploads(db,config.copy(maxFileBytes=Long.MaxValue-mebibyte+1),UploadPolicy.production)
+    val wide=new PostgresUploads(db,config.copy(maxFileBytes=Long.MaxValue-mebibyte+1),UploadPolicy.production)
     val blob=Content(List(s"""{"type":"blob","text":"${"x"*mebibyte}"}"""),Nil)
     val wideSource=source()
     archive.ingest("a",request(wideSource,0,head))
@@ -266,8 +256,9 @@ final class UploadProtocolTest extends munit.FunSuite {
         "an append past the raw-byte maximum through its base" -> ("too-large",true),"the part bound of the largest maxFileBytes" -> maximum.toLong))
   }}
 
+  // PostgreSQL-only: a head at the largest revision and an attempt as an earlier server left it are written by SQL.
   test("a source at the largest revision takes no further one through /api/ingest, an open or the commit of an attempt opened at it before, and an attempt an earlier server staged past the record maximum does not commit: each is refused before anything is written, a commit ends its attempt Failed") { database { (config,db,archive) =>
-    val uploads=new Uploads(db,config,UploadPolicy.production)
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
     val maximum=Int.MaxValue
     val head=header(3)++pi("u1","s","user","question",1)
     val answer=pi("a1","u1","assistant","answer",2)
@@ -296,26 +287,5 @@ final class UploadProtocolTest extends munit.FunSuite {
       List[(String,Any)]("/api/ingest" -> ("too-large",List(maximum.toLong,2L,0L)),"an open" -> ("too-large",List(maximum.toLong,2L,0L)),
         "the commit of an attempt opened at it" -> ("too-large",UploadPhase.Failed,List(maximum.toLong,2L,1L)),
         "the commit of an attempt staged past the record maximum" -> ("content-mismatch",UploadPhase.Failed,List(1L,1L,1L))))
-  }}
-
-  test("records are the lines linesIterator splits, also at a bare CR: a CRLF record of exactly maxRecordBytes is accepted, two records on one LF line do not make a large part") { database { (_,db,archive) =>
-    val cap=5*mebibyte
-    val config=Fixtures.config().copy(maxRecordBytes=cap.toLong,maxFileBytes=64*mebibyte)
-    val uploads=new Uploads(db,config,UploadPolicy.production)
-    /** A record of exactly `bytes` UTF-8 bytes. */
-    def record(id: String,bytes: Int): String = { val prefix=s"""{"type":"blob","id":"$id","text":""""; prefix+"x"*(bytes-prefix.length-2)+"\"}" }
-    val crlf=Content(List(record("crlf",cap)+"\r"),Nil)
-    val identity=source()
-    val opened=uploads.open("a",declaration(identity,0,header(3)++crlf,None)).uploadId
-    send(uploads,"a",opened,part(0,header(3)))
-    assertEquals(code(send(uploads,"a",opened,part(1,crlf))),"accepted")
-    assertEquals(code(uploads.commit("a",opened)),"accepted")
-    assertEquals(code(SnapshotValidation.validate(request(identity,0,header(3)++crlf),config)),"accepted")
-    val pair=Content(List(record("one",cap-mebibyte/2)+"\r"+record("two",cap-mebibyte/2)),Nil)
-    val other=uploads.open("a",declaration(source(),0,header(3)++pair,None)).uploadId
-    send(uploads,"a",other,part(0,header(3)))
-    val large=part(1,pair)
-    assert(Wire.encode(UploadPart.codecJson,large).noSpaces.length>UploadPolicy.maxPartBytes)
-    assertEquals(code(send(uploads,"a",other,large)),"too-large")
   }}
 }

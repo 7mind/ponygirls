@@ -107,7 +107,7 @@ final class OwnerLeaseBoundaryTest extends munit.FunSuite {
   // PostgreSQL-only: uploads (slice F6), and a transaction of the case's own that holds a snapshot.
   test("Effectual GoodCommunication: parts staged while a reader holds a pinned view and a REPEATABLE READ transaction stay unreachable; the commit makes the new revision appear whole") {
     OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
-      val uploads=new Uploads(db,c,UploadPolicy.production)
+      val uploads=new PostgresUploads(db,c,UploadPolicy.production)
       val original=Fixtures.snapshot(); val id=a.ingest("a",original).sessionId
       val head=UploadFixtures.Content(original.files.head.content.linesIterator.toList,original.messages)
       val delta=UploadFixtures.Content(List("""{"type":"message","id":"appended","parentId":"u","message":{"role":"assistant","content":[{"type":"text","text":"appended answer"}]}}"""),
