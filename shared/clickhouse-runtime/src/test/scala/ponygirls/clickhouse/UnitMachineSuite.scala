@@ -939,8 +939,9 @@ final class UnitMachineSuite extends munit.FunSuite {
     assertEquals(b.script.requests.size, 5, "a registration, the opening read, the one statement at the bound, the block and its read-back")
     assertEquals(b.script.requests(2).query.filter(_._1 == "max_execution_time"), List("max_execution_time" -> "20.000"))
     // The bound is the configured one: an engine whose statements may run 3 s refuses 4 s and takes 3 s; and one whose
-    // client waits 5 s for an answer, less than its server lets a statement run, refuses 6 s and takes 5 s.
-    List(StatementLimits(3, 25.seconds) -> 3, StatementLimits(20, 5.seconds) -> 5).foreach { (limits, most) =>
+    // client waits 5 s for an answer, less than its server lets a statement run, refuses 5 s and takes 4 s, a second
+    // less than its client waits.
+    List(StatementLimits(3, 25.seconds) -> 3, StatementLimits(20, 5.seconds) -> 4).foreach { (limits, most) =>
       val script = new Script
       script.step { case Sent.Open => opened(0, Stamp0) }.step { case Sent.Other(_) => rows("""{"n":"0"}""") }
       var asked = 0
@@ -953,5 +954,37 @@ final class UnitMachineSuite extends munit.FunSuite {
       assert(script.finished, script.problems)
       assertEquals(script.requests.last.query.filter(_._1 == "max_execution_time"), List("max_execution_time" -> s"$most.000"))
     }
+  }
+
+  test("a statement's own time bound leaves a second of the client's wait for the server's end of the statement to arrive: a bound equal to the wait, at which the two would give up together, is refused, and so is one less than a second below it; production keeps five seconds between the two") {
+    val counted = SnapshotQuery("SELECT count() AS n FROM items", List(SnapshotTable("items", "item", "")), Nil)
+    assertEquals(StatementLimits.AnswerMargin, 1.second)
+    /** For an engine of these limits: the refusals of the bounds given, and the `max_execution_time` under which `taken` travels. */
+    def bounds(limits: StatementLimits, refused: List[FiniteDuration], taken: Option[FiniteDuration]): (List[String], List[(String, String)]) = {
+      val script = new Script
+      script.step { case Sent.Open => opened(0, Stamp0) }
+      taken.foreach(_ => script.step { case Sent.Other(_) => rows("""{"n":"0"}""") })
+      var asked = 0
+      val client = new ClickHouseClient(script, "db", limits, () => { asked += 1; s"query-$asked" })
+      val reader = new Reader(client, Limits, new ManualPace, new Staging(client, () => "stage"), new FaultLatch)
+      val messages = reader.run { unit =>
+        val messages = refused.map(bound => intercept[IllegalArgumentException](unit.select(counted.copy(within = Some(bound)))(_.whole("n"))).getMessage.stripPrefix("requirement failed: a statement's own bound is at most the engine's bound for a statement, "))
+        taken.foreach(bound => unit.select(counted.copy(within = Some(bound)))(_.whole("n")))
+        messages
+      }
+      assert(script.finished, script.problems)
+      messages.distinct -> taken.toList.flatMap(_ => script.requests.last.query.filter(_._1 == "max_execution_time"))
+    }
+    // The client waits as long as the server lets a statement run, or less: the bound is the wait less the second.
+    assertEquals(bounds(StatementLimits(20, 20.seconds), List(20.seconds, 19001.millis), Some(19.seconds)), List("19 s") -> List("max_execution_time" -> "19.000"))
+    assertEquals(bounds(StatementLimits(20, 3.seconds), List(3.seconds, 2001.millis, 20.seconds), Some(2.seconds)), List("2 s") -> List("max_execution_time" -> "2.000"))
+    assertEquals(bounds(StatementLimits(20, 2500.millis), List(2500.millis, 1501.millis), Some(1500.millis)), List("1500 ms") -> List("max_execution_time" -> "1.500"))
+    // A client that waits a second or less has no room for a bound of a statement's own.
+    assertEquals(bounds(StatementLimits(20, 1.second), List(1.milli, 1.second), None), List("0 s") -> Nil)
+    assertEquals(bounds(StatementLimits(20, 300.millis), List(1.milli), None), List("0 s") -> Nil)
+    // Where the client waits more than a second longer than the server lets a statement run, as in production, the bound is the server's.
+    assertEquals(bounds(StatementLimits(20, 21.seconds), List(20001.millis), Some(20.seconds)), List("20 s") -> List("max_execution_time" -> "20.000"))
+    assertEquals(bounds(EngineConfig.production(Endpoint(java.net.URI.create("http://127.0.0.1:8123"), "service", "default", None)).statements, List(20001.millis, 24.seconds, 25.seconds), Some(20.seconds)),
+      List("20 s") -> List("max_execution_time" -> "20.000"))
   }
 }
