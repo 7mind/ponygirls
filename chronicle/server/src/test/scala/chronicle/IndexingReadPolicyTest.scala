@@ -183,7 +183,7 @@ final class IndexingReadPolicyTest extends munit.FunSuite with IndexingReadPolic
         hits("a",Set(allowed)); hits("b",Set(allowed))
         val expected=Set(Facet("source-common",1),Facet("source-allowed",1),Facet("generated-allowed",1))
         assertEquals(search.facets("b",q.filter).tags.toSet,expected)
-        assertEquals(search.tags("b",TagSearchQuery("",q.filter,None,10)).toSet,expected)
+        assertEquals(search.tags("b",TagSearchQuery("",q.filter,None,10,SessionScope.none)).toSet,expected)
         change(_.setOverride("b",IndexingChoice.Enable))
         hits("a",Set(allowed,shared))
         assertEquals(a.session("a",shared).view,old,"re-enabling reuses the retained index")

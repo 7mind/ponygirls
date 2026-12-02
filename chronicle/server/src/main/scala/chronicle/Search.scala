@@ -34,7 +34,11 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
   *    the read's one state. An id that names nothing and an id of a session the reader may not read are the same: they
   *    add no session, and a scope that names no session of the corpus leaves an empty corpus, which every read answers
   *    as it answers any empty corpus. [[SessionScopePolicy.validate]] refuses a malformed scope as `invalid` where the
-  *    filter is validated. A scope without an id is no scope.
+  *    filter is validated. A scope without an id is no scope. The resolution of a scope to its sessions is not charged
+  *    (ids only, never delivered to the caller) and is bounded: a scope that names more than
+  *    [[SessionScopePolicy.maximumSessions]] sessions, both lists together and counted of the sessions the reader may
+  *    read after the rule of names, is refused `invalid` ([[SessionScopePolicy.bounded]]), never cut to the bound, in
+  *    every read and before anything of it is charged beyond what precedes the filter's validation.
   *  - '''Times.''' A start and a bound are compared as the microseconds [[SearchPolicy.microsecond]] gives each text:
   *    what PostgreSQL's `timestamptz` makes of it, which is the nearest microsecond except at half a microsecond, where
   *    it is not the decimal rounding. The texts that rule places are its ''domain'', [[SearchPolicy.places]]: an
@@ -218,17 +222,25 @@ object SearchPolicy {
 /** The sessions that carry a producer's session id, on PostgreSQL: one statement for [[SessionScope]]'s resolution
   * ([[PostgresSearch]]) and for the lookup of a read by that id ([[PostgresArchiveIndex.producerSessions]]). */
 private[chronicle] object ProducerSessionRows {
-  /** By each of `ids` that a source carries, the sessions `reader` may read whose source carries it (`visible`: the
+  /** By each of `ids` that names a session, the sessions it names for `reader` ([[SessionScopePolicy.named]]): of the
+    * sessions the reader may read whose source carries it, the reader's own or, when the reader owns none of that id,
+    * all of them. At most [[SessionScopePolicy.resolutionRows]] rows are selected; more than
+    * [[SessionScopePolicy.maximumSessions]] sessions named are refused `invalid`, never cut. (`visible`: the
     * archive's predicate of visibility over `ch_sources s`, with its three arguments), each as its head revision
     * describes it. The identity of a source is the same in every revision; the head's row is read. No index holds the
     * id: the statement reads the sources and, of each session the reader may read, the head's row of
     * `ch_revision_info`, so its cost is that of the reader's sessions and the same whether or not a session the reader
     * may not read carries an id (docs/drafts/20261202-1955-chronicle-session-scoped-search.md, 5.3, has the measure
     * and the index that would replace the scan). */
-  def carrying(c: Connection,visible: String,reader: String,ids: List[String]): Map[String,List[ProducerSession]] = if(ids.isEmpty) Map.empty else
-    Sql.rows(c,s"SELECT i.source->>'producerSessionId' AS producer,s.id,s.owner,i.source->>'subagentId' AS subagent FROM ch_revision_info i JOIN ch_sources s ON s.id=i.session_id AND s.revision=i.revision WHERE i.source->>'producerSessionId'=ANY(ARRAY(SELECT jsonb_array_elements_text(?::jsonb))) AND $visible",
-      io.circe.Json.arr(ids.map(io.circe.Json.fromString)*).noSpaces,reader,reader,reader)(r => r.getString("producer") -> ProducerSession(r.getObject("id",classOf[UUID]),r.getString("owner"),Option(r.getString("subagent"))))
-      .groupMap(_._1)(_._2)
+  def named(c: Connection,visible: String,reader: String,ids: List[String]): Map[String,List[ProducerSession]] = if(ids.isEmpty) Map.empty else {
+    // The rule of names in the statement, so that its row bound cuts nothing the rule would have kept: of the sessions
+    // that carry an id, the reader's own, or all of them when the reader owns none of that id.
+    val rows=Sql.rows(c,s"WITH carrying AS MATERIALIZED(SELECT i.source->>'producerSessionId' AS producer,s.id,s.owner,i.source->>'subagentId' AS subagent FROM ch_revision_info i JOIN ch_sources s ON s.id=i.session_id AND s.revision=i.revision WHERE i.source->>'producerSessionId'=ANY(ARRAY(SELECT jsonb_array_elements_text(?::jsonb))) AND $visible) "+
+      s"SELECT c.producer,c.id,c.owner,c.subagent FROM carrying c WHERE c.owner=? OR NOT EXISTS(SELECT 1 FROM carrying own WHERE own.producer=c.producer AND own.owner=?) LIMIT ${SessionScopePolicy.resolutionRows}",
+      io.circe.Json.arr(ids.map(io.circe.Json.fromString)*).noSpaces,reader,reader,reader,reader,reader)(r => r.getString("producer") -> ProducerSession(r.getObject("id",classOf[UUID]),r.getString("owner"),Option(r.getString("subagent"))))
+    SessionScopePolicy.bounded(rows.size)
+    rows.groupMap(_._1)(_._2)
+  }
 }
 /** `ann`: the statement holds a semantic leg (CTE `ann`) whose rows the page reports. */
 private[chronicle] final case class SearchStatement(sql: String,args: List[Sql.Param],ann: Boolean=false)
@@ -275,12 +287,17 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * `uuid[]` literal in the order of the ids' texts. None: no scope, and no statement of the read differs from a read
     * without one. An id that names nothing and an id of a session the reader may not read leave the same literal, so the
     * same statements run for both. `sessionIds` cost one lookup of `ch_sources` by its key each; `producerSessionIds`
-    * one statement over the reader's sessions ([[ProducerSessionRows]]). */
+    * one statement over the reader's sessions ([[ProducerSessionRows]]). Each statement selects at most
+    * [[SessionScopePolicy.resolutionRows]] rows, and a scope of more than [[SessionScopePolicy.maximumSessions]]
+    * sessions is refused ([[SessionScopePolicy.bounded]]). Nothing is charged for the rows: they are ids that never
+    * leave the read. */
   private def scoped(c: Connection,reader: String,scope: SessionScope): Option[String] = Option.when(!scope.isEmpty) {
     val byId=if(scope.sessionIds.isEmpty) Nil else
-      Sql.rows(c,s"SELECT s.id FROM ch_sources s WHERE s.id=ANY(?::uuid[]) AND ${archive.visible}",scope.sessionIds.distinct.mkString("{",",","}"),reader,reader,reader)(_.getObject(1,classOf[UUID]))
-    val byProducer=ProducerSessionRows.carrying(c,archive.visible,reader,scope.producerSessionIds.distinct).values.flatMap(SessionScopePolicy.named(reader,_)).map(_.id)
-    (byId++byProducer).map(_.toString).distinct.sorted.mkString("{",",","}")
+      Sql.rows(c,s"SELECT s.id FROM ch_sources s WHERE s.id=ANY(?::uuid[]) AND ${archive.visible} LIMIT ${SessionScopePolicy.resolutionRows}",scope.sessionIds.distinct.mkString("{",",","}"),reader,reader,reader)(_.getObject(1,classOf[UUID]))
+    val byProducer=ProducerSessionRows.named(c,archive.visible,reader,scope.producerSessionIds.distinct).values.flatten.map(_.id)
+    val ids=(byId++byProducer).map(_.toString).distinct.sorted
+    SessionScopePolicy.bounded(ids.size)
+    ids.mkString("{",",","}")
   }
   /** The predicate of a scope on `column`, a session's id, and its argument (none without a scope). */
   private def within(column: String,scope: Option[String]): (String,List[Sql.Param]) = scope.fold(("",List.empty[Sql.Param]))(ids => (s" AND $column=ANY(?::uuid[])",List(ids)))

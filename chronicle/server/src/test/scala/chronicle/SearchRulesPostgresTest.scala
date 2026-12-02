@@ -453,7 +453,7 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
       val wanted=catalog(query,filter).filter(facet => position.forall(after => TagSearchPolicy.order.gt(facet.value,after))).take(limit)
       pages+=1; listed+=wanted.size; if(wanted.isEmpty) empty+=1
       def place=s"query ${show(query)}, $filter, after ${position.fold("none")(show)}, limit $limit"
-      Try(store.search.tags("a",TagSearchQuery(query,filter,position,limit))) match {
+      Try(store.search.tags("a",TagSearchQuery(query,filter,position,limit,SessionScope.none))) match {
         case Success(found) if found==wanted => Some(found)
         case Success(found) => differing.add(s"$place: ${apart(found,wanted)}"); None
         case Failure(error) => differing.add(s"$place: PostgreSQL failed with $error, definition ${wanted.size} entries"); None
@@ -592,7 +592,7 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
         case Success(values) => if(values!=wanted.map(Facet(_,1))) differing.add(s"${place(read)}: PostgreSQL ${values.size} sessions, definition ${wanted.size}; only PostgreSQL ${starts(values.map(_.value).diff(wanted))}, only the definition ${starts(wanted.diff(values.map(_.value)))}")
       }}
       // Each session has a tag of its own, so the tag catalog and the facets name the sessions that pass.
-      listed("the tag catalog",store.search.tags("a",TagSearchQuery("",filter,None,100)))
+      listed("the tag catalog",store.search.tags("a",TagSearchQuery("",filter,None,100,SessionScope.none)))
       if(reads%6==0) listed("the facets",store.search.facets("a",filter).tags.sortBy(_.value))
       reads+=1
       Try(store.search.search("a",SearchQuery("",SearchMode.Lexical,filter,3,0),None)) match {
@@ -622,7 +622,7 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
         case Success(Some(_)) => compare(filter)
         case Success(None) =>
           refused+=1
-          val failures=List[(String,() => Any)]("the tag catalog" -> (() => store.search.tags("a",TagSearchQuery("",filter,None,100))),"the facets" -> (() => store.search.facets("a",filter)),"search" -> (() => store.search.search("a",SearchQuery("",SearchMode.Lexical,filter,3,0),None)))
+          val failures=List[(String,() => Any)]("the tag catalog" -> (() => store.search.tags("a",TagSearchQuery("",filter,None,100,SessionScope.none))),"the facets" -> (() => store.search.facets("a",filter)),"search" -> (() => store.search.search("a",SearchQuery("",SearchMode.Lexical,filter,3,0),None)))
           failures.foreach { (read,run) => reads+=1; Try(run()) match {
             case Failure(DomainError("invalid",_)) => ()
             case other => differing.add(s"the bound $bound, which the definition does not place, $read: PostgreSQL $other, where the refusal `invalid` is due")
@@ -675,7 +675,7 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
         case Failure(error) => differing.add(s"${place(read)}: PostgreSQL failed with $error, definition ${wanted.size} sessions")
         case Success(values) => if(values!=wanted.take(100).map(Facet(_,1))) differing.add(s"${place(read)}: PostgreSQL ${values.size} sessions, definition ${wanted.size}; only PostgreSQL ${starts(values.map(_.value).diff(wanted))}, only the definition ${starts(wanted.take(100).diff(values.map(_.value)))}")
       }}
-      listed("the tag catalog",store.search.tags("a",TagSearchQuery("",filter,None,100)))
+      listed("the tag catalog",store.search.tags("a",TagSearchQuery("",filter,None,100,SessionScope.none)))
       listed("the facets",store.search.facets("a",filter).tags.sortBy(_.value))
       reads+=1
       Try(store.search.search("a",SearchQuery("",SearchMode.Lexical,filter,100,0),None)) match {

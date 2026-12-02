@@ -159,7 +159,7 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
     val visible=sessions.map(session => f.incremental.pageChunks(owner,session,0,1,None).total.toLong).sum
     assert(visible<SearchPolicy.candidatesPerLeg,s"$visible visible rows")
     val map=labels(f,owner,sessions)
-    (content++searches++filtered++archive++List(encode(Result.Facets(f.search.facets(owner,emptyFilter))),encode(Result.Facets(FacetsResult(Nil,Nil,f.search.tags(owner,TagSearchQuery("",emptyFilter,None,100)))))))
+    (content++searches++filtered++archive++List(encode(Result.Facets(f.search.facets(owner,emptyFilter))),encode(Result.Facets(FacetsResult(Nil,Nil,f.search.tags(owner,TagSearchQuery("",emptyFilter,None,100,SessionScope.none)))))))
       .map(text => uuidPattern.replaceAllIn(text,m => map.getOrElse(m.matched,m.matched)))
   }
   /** What an explicit view of a session reads (chunk, passage and span pages; the session read reports the head). */
