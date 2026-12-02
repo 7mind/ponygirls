@@ -526,6 +526,14 @@ with half as many items, so that it is done sooner. After twenty refusals of one
 with that code, as it failed at the first before: a writer that does not stop. The supervisor starts the service
 again, and the pages that committed stay. A page that only reads is never refused.
 
+**Which failure a start meets first.** A page's items are all read and decoded before the index is asked, and a
+page is up to 1 000 items. An item whose stored text cannot be read therefore fails its whole page
+(`code=unavailable`) before any of the page is projected, also ahead of an item earlier in that page which the
+index would refuse (`code=conflict`: "A start that the index refuses"); with pages of 32 items a start met the
+earlier item's refusal first. And what a refused or an unreadable item holds back is the items of its unit that
+had something to do, up to 31 others, anywhere in its page: they stay unprojected at every start until the fault
+is gone. The start fails either way, and the pages whose units committed stay.
+
 **Measured** on 2026-12-01 on the host of the figures below (128 cores, shared: the 1-minute load average of each
 run is given with its figures, and the runs of this slice were made while it was 25 to 178), the owned server with
 production's bounds, items of about 940 bytes with one revision each, the transport fixture's policy (metadata and
