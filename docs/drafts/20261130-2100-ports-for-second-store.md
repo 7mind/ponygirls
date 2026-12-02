@@ -813,3 +813,142 @@ racing cases.
 
 **Counts.** Blabber's runner: 38 suites, 967 cases (37 and 958 before the follow-up): `BatchingRoutesSuite` (1 case), one
 case more in `ChatPullContract` on each of its three stores, and `BatchingPullSuite` with 11 cases in place of 6.
+
+## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
+
+Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
+`docs/drafts/20261201-1717-chronicle-clickhouse-design.md` ("the design" in this section), which name the ports that
+Chronicle already has (`JobClaims`, `SessionArchive`, `IndexCheckpoints`, `StorageMaintenance`, `ArchiveLifecycle`);
+the unification of `chronicle.StorageFailure` with the vocabulary of section 1; and what the `Worker`, the maintenance
+pass, a start and the routes do for each class. The rule is this file's: a sentence may become weaker than PostgreSQL
+gives and never stronger; PostgreSQL's statements, replies and log lines do not change. Only `chronicle/` and two
+documents changed. The ports that slices F5, F6 and F8 extract (`Credentials`, `OwnerMutations`, `UploadStore`,
+`RawStore`, `SearchIndex`, `ArchiveIndex`) are slice S2-PC2's.
+
+### 10.1 One failure vocabulary
+
+`chronicle.StorageFailureClass` had eight classes, written for PostgreSQL and already neutral in their words
+(`Unavailable`, `Overloaded`, `Closed`, `DeadlineExceeded`, `LockTimeout`, `LeftoverStaging`, `OutcomeUnknown`,
+`Fault`). It now has ten, and each class of section 1's vocabulary is one of them:
+
+| Common class (`ponygirls.storage`) | Chronicle's class | What changed |
+|---|---|---|
+| `outcome-unknown` | `OutcomeUnknown` | the Scaladoc: the unit is whole or absent and the caller cannot tell; PostgreSQL's case of it (a unit cut at its caller's deadline) is named as one case |
+| `conflict-with-writer` | `ConflictWithWriter` | **new** |
+| `unit-too-long` | `DeadlineExceeded` | the Scaladoc: the class of a unit that ran too long, whether the store ended a statement at its time limit (PostgreSQL's statement timeout, SQLSTATE 57014) or bounds the unit itself. The name stays |
+| `unit-too-large` | `UnitTooLarge` | **new** |
+
+`StorageFailureClass.common` and `StorageFailureClass.of` are the two directions; `StorageFailure.classOf`,
+`reported` and `code` answer for a failure of either type, so a caller decides on one class whether an adapter
+classified the failure (`chronicle.StorageFailure`, which keeps the backend's state and origin for the log lines) or
+passed on the common type as it is (`ponygirls.storage.StorageFailure`, which the ClickHouse engine raises and the
+shared account adapter passes through). The shared type lacks nothing Chronicle needs, and `shared/` is unchanged.
+
+**What PostgreSQL raises.** Every class but the two new ones: `PostgresFailures.classify` has no branch that answers
+`ConflictWithWriter` or `UnitTooLarge` (true by construction; `PostgresFailuresTest` holds it over every code of the
+runtime with 22 SQLSTATEs), because PostgreSQL makes the later of two units wait and bounds no unit in what it
+changes. Its serialisation failure and its deadlock (40001, 40P01) stay `Fault`, as before. PostgreSQL's own time
+bound, the statement timeout, is `DeadlineExceeded`: the class that a second store's `unit-too-long` maps onto, so
+that bound has one handling on both stores. The engine's other failures are the adapter's to map (slice A0):
+`store-unavailable` and `admission-full`/`admission-timeout` to `Unavailable`, `runtime-closed` to `Closed`,
+`lease-ended` to the port's `stale-claim`; `LockTimeout` and `LeftoverStaging` never occur there.
+
+### 10.2 Callers and the classes
+
+`StoreUnits` (`chronicle`) holds the one question and the one policy: whether a failure is the refusal for another
+writer, and the bounded repeat (`Repeats.production`: after 50 ms, at most 20 times, the shared worker's bound of
+section 1). PostgreSQL raises neither new class, so each of its units runs once, as before.
+
+**The worker** (`Models.scala`: `again`, `unit`, `claimed`, `fencedRecord`; `Worker.repeatedClasses`).
+
+| Stage | `conflict-with-writer` | `unit-too-large` | `unit-too-long` (`DeadlineExceeded`) | `outcome-unknown` |
+|---|---|---|---|---|
+| The claim (`claim`, `claimInLane`) | made again at once, each try with its own time for the tracked lease; `job claim repeated repeat=N code=…`. Still refused after 20: `job claim failed …`, the lane asks again after the failure back-off; nothing was charged | as every failed claim: `job claim failed`, asked again after the back-off | the same | the same; a claim that did commit runs out with its lease |
+| A unit of the attempt: `renew` (the heartbeat beside a step, and between two asks), `progress`, `defer`, `publicationParent`, `windowWork`, `reserveAnnotation`, `rejectAnnotation`, `loadPartial`, `discardPartial`, `continueAnnotation`, `acceptAnnotation`, `checkpoint`, `authorizeModelDispatch`, `discardCheckpoints` | made again within the attempt, with the answer in hand (no model is called again); `job unit repeated jobId=… fence=… unit=… repeat=N code=…`; no attempt and no back-off charged. Still refused after 20: the attempt ends as after a transient failure, `holdTransient`: the job held with back-off, its attempt refunded (`job held … code=database-transient`), Failed after `Jobs.transientBackoff.limit` such holds in a row | not made again; the attempt ends and is charged, `fail(claim, "worker-fault")`, as for a `Fault` | not made again; held with back-off, not charged: the transient class it was for PostgreSQL's statement timeout | charged as a `Fault`, as before |
+| The publication (`publishProblems`) | the publication is made again, which is a repeat: it continues after the parts that are written. Then as a unit of the attempt (held, stage `Publication`) | charged | held | charged |
+| The retirement after the switch (`retire`) | made again; still refused: `search row retirement left to maintenance`, as every failure of it | left to maintenance | the same | the same |
+| The record of a charged failure (`fail`) | made again at once; still refused after 20: `job failure not recorded`, the job keeps its lease and is claimed again at its end | `job failure not recorded` | the same, as before | the same |
+| A hold's record (`holdTransient`, `holdProvider`) | a refused try is made again at once, by a deadline of its own, at most 20 in a row; then again after the failure back-off while the lease has `minimumTry` left, as while the store cannot take it; then not recorded | not tried again: `job failure not recorded` | tried again after the back-off, as before | tried again (the record is read again under the fence), as before |
+
+**A maintenance pass** (`EpochMaintenance`, unchanged): whatever the class, the pass ends at the step that failed, with
+its one line, and the next pass runs every step again (C8). A refused step is not made again within the pass.
+
+**A start** (`Main`: stage `migrate`, and `reseed-claim-order`). `conflict-with-writer`: the start is made again at
+once, at most 20 times (a refused unit left nothing, every unit of a start is idempotent, and `report` gets the
+lines of the start that succeeded); still refused, the process ends with `chronicle failure stage=migrate
+code=conflict-with-writer …`. `unit-too-large`, `unit-too-long`, `outcome-unknown`: the process ends at once with
+the class's code; PostgreSQL's failures are named `jdbc-<SQLSTATE>` as before.
+
+**The routes** (`Http.handle`, `written`, the socket's `execute`; `Application.operation`).
+
+| Route | `conflict-with-writer` | `unit-too-large` | `unit-too-long` (`DeadlineExceeded`) | `outcome-unknown` |
+|---|---|---|---|---|
+| A unit that writes on a port the HTTP layer holds: `POST /api/ingest`; `POST /api/ingest/uploads`, `…/{id}/parts`, `…/commit`, `…/abort`, `GET …/{id}` (which records an ended lease); `POST /api/collector/progress`; a mutation of `POST /api/jobs/v1` | made again inside the request, at most 20 times (the body is decoded once); then `503 unavailable` with `Retry-After: 5`, the reply of an unavailable database, and `request refused: the store was written by another writer first` | `413 too-large`, the reply to a request beyond a size bound; `request refused: it changes more than the store takes in one unit of work`; not made again | `500 unavailable` "request failed", what PostgreSQL's statement timeout is answered on these routes | `500`, as before |
+| Every other unit under `handle`: the bearer's or the session's resolution of each route, `/api/login`, `/api/session/refresh`, `/api/logout`, the raw manifest and download, the job route's reads, the socket's upgrade, the bearer phase of `/mcp` | not made again (a read is refused so by no store that reads at a snapshot): `503` with `Retry-After` | `413` | `500` | `500` |
+| The account plane (`/api/account/v1/…`, the profile switch; `handleAccount`, not touched) | `503 unavailable`, as every failure of the store there that is not an unavailable one; with `Retry-After` on the dispatcher's routes and the login | `503 unavailable` (never final) | `503` | `503` |
+| An operation of the socket | a mutation (`Auth.mutate`, one unit under its request id) is made again inside the operation; then the error `unavailable`, as every failure | the error `too-large` | `unavailable` | `unavailable` |
+| An MCP tool call | the tool error `unavailable` in HTTP 200, as every failure | the same | the same | the same |
+
+Where this differs from the design and from Haystack:
+
+- **`unit-too-long` is not 503 here.** Haystack answers its PostgreSQL time bound `503`, and `unit-too-long` with it.
+  Chronicle answers a statement that PostgreSQL ended at its time limit `500` on its REST routes (only an unavailable
+  or closing store is `503` there: restart-robustness spec §5) and `503` on the account plane; the read ports with a
+  limit of their own answer `deadline`. `unit-too-long` is that class, so it is answered alike. Making both `503`
+  would change a reply PostgreSQL produces today: the owner's to decide (section 10.5).
+- **A refused unit is made again inside the request.** Haystack answers it `503` and leaves the repeat to the client.
+- **Beyond the bound a job is held, not charged**, where the shared worker returns it with the back-off of its
+  attempt: Chronicle has a hold that charges nothing, and a store that goes on refusing is a store that cannot take
+  the unit now.
+- **A refused maintenance step is not made again**: the design's C8, kept.
+- No reply was needed that `chronicle/CONTRACT.md` lacks: `503 unavailable` with `Retry-After: 5`, `413 too-large`
+  and the socket's `too-large` exist. The message of the `503` is the existing one, "database unavailable".
+
+### 10.3 The sentences
+
+Core: `Core.scala` (`SessionArchive`). "PG": the PostgreSQL adapters; "memory": `DummyArchive`.
+
+| Row | Where | Before | Now | Read in the two stores |
+|---|---|---|---|---|
+| C1 | `JobClaims`, "Free, and never waiting for a claim" | "To select and to take, a claim waits for no unit of work that holds a source or a job … A claim never waits for another claim" | "Free, and never held up by a claim": no claim is held up for as long as another attempt's work lasts; two ways a store keeps units apart. On a store whose units hold sources and jobs the old sentences, word for word. On a store that holds nothing and orders its units that write: in a process a claim waits for the units in front of it, each short; between processes it never waits and may be refused (`ConflictWithWriter`), having taken and ended nothing | PG: `FOR UPDATE … SKIP LOCKED` on the source and the job, the probes of `ClaimRule.maxProbes`. Memory: one monitor; a claim waits for the unit that has it, which the old sentence did not say |
+| C1 | `JobClaims`, "What it ends on its way" | — | a claim that finds nothing to end and no candidate writes nothing: a store may run it as a unit that only reads | both: an idle claim changes no row (`StoreFailureContract`: the queue, the epochs and the job are as before) |
+| C1 | `SessionArchive.renew` | no sentence (inventory 7.3: "a renewal's latency is bounded independently of every other load on the store") | what a renewal does and answers; one short unit that the store's long work does not hold up: PG keeps capacity that no other work takes and lets it wait only for a unit that holds a row its claim is checked against; a store that orders its units lets it wait for the units in front of it and may refuse it | PG: `Database.control` (the renewal permit), then `current` and `lockJob` on the job's rows. The inventory's sentence was stronger than PostgreSQL: a renewal waits for a unit that holds its job |
+| C2 | `SessionArchive`, "Resumable" | "Two attempts of one job never write staged parts at once: a publication that finds an earlier attempt of its job still writing fails … LeftoverStaging and has written nothing" | two attempts never add parts to the job's staged generation at once, and nothing an attempt writes after its successor began its own staging becomes part of a generation; a store on which a part in flight can still complete keeps it by the successor's bounded wait and `LeftoverStaging`; a store that records a part only under a current claim keeps it by that record (what the lost attempt writes is no part of any generation and is removed) and never raises the class | PG: `stagingLock` with its lock timeout (`PostgresFailures.leftover`). **Not as the design proposed**: "what an attempt that lost its job still writes is never part of a generation" is false of PostgreSQL, where a part in flight completes and the run's later claim continues after it |
+| C3 | `SessionArchive` (new first paragraph), `JobClaims` and `IndexCheckpoints` ("Failures of the store"), `ArchiveLifecycle` | each port said "a failure of the store itself is a `StorageFailure`" | "Units of work, and the store's failures": which operations are units; ordering stated as its effect; a store that cannot make the later of two units wait refuses it, `ConflictWithWriter`, nothing of it exists and the caller makes it again; what each port's operations leave after each class | PG: row and advisory locks make the later unit wait; it never refuses one so |
+| C3 | `StorageMaintenance`, "Safe beside writers" | "by itself makes no writer fail" | "makes no writer of its own process fail"; between processes the same on a store that makes the later unit wait, and on one that cannot a step's unit and a writer's are refused one for the other as any two units are | PG: a step skips or waits for what a writer holds |
+| C4 | `SessionArchive`, "A claim that is no longer current publishes nothing" | "Nothing fences the part's own write: a part in flight when the lease ends or the job is claimed again may still complete. It writes rows of its run …" | "A store need not fence the part's own write. On one that does not (PostgreSQL) …" the old sentences; "A store may fence it: there a part in flight when the lease ends is not written … and the next attempt writes it" | PG and memory: as before (the in-memory store may stay as PostgreSQL is) |
+| C5 | `SessionArchive` (the same paragraph); `JobClaims`, "Whom a claim asks" | exclusion was already stated as effects in these ports ("take effect one after the other", "no … takes effect between that check and the write"); the claim "may wait for such a change" | a store may order more units than the port asks for (all that write) and never fewer; a claim may wait for an owner's change "or be refused for it" | PG: per source, owner and job; the inventory's 7.1, 7.6 and 7.7 name the mechanisms |
+| C6 | `SessionArchive`, `JobClaims`, `IndexCheckpoints`, `StorageMaintenance`, `ArchiveLifecycle` | no port bounded a unit | a store may bound how long a unit lasts (`DeadlineExceeded`, `unit-too-long`) and how much it changes (`UnitTooLarge`); nothing of the unit exists; which units of each port grow (an ingest, a claim, a publication's start and switch; a start's first phase and `reseedClaimOrder`, which a store with a bound refuses beyond it) | PG: no bound but the statement timeout, which is that class |
+| C7 | `StorageMaintenance.deletePurged` | "The purge itself already removed every revision, generation and job of the source and made it unreadable" | the purge, in its one unit, made the source unreadable and removed its revisions, generations and jobs for every reader and claim at once; what else the store kept of them it may remove afterwards, in this step, in bounded units | PG: one transaction with its cascades removes all of it; the step removes the epochs' content, as before. The purge's own sentence is `OwnerMutations`' (S2-PC2) |
+| C8 | `StorageMaintenance`, "Idempotent and resumable"; the last paragraph | "Two calls of a step, in one process or in two, at once or one after the other, leave what one leaves" | the same, and: on a store that cannot make the later unit wait one of two calls at once in two processes may fail for the other, with the units it ended in effect, and a later call does the rest; a refused step is not made again within the pass | PG: `FOR UPDATE SKIP LOCKED` and advisory locks |
+| C9 | `SessionArchive`, "Resumable" | "A last phase, which keeps no steps, makes the staged pieces searchable (still invisible) and is written anew by every repeat, the part named by the attempt's resume hint first" | the same, and: "A store that makes a piece searchable as it stages it, and visible only through the published generation that holds it, has no last phase, and its resume hint names nothing" | PG and memory have the phase. The contract case of the hint (`PublicationTest`) is not changed: the adapter slice A3 defines it for the stores that have the phase |
+
+Nothing was built for C6 and C7 on PostgreSQL: its statements are unchanged (10.4).
+
+### 10.4 Evidence
+
+Kept in `.local/storage-ports/evidence/chronicle-ports-second-store/` (index `verification.txt`).
+
+**New cases.** `StorageFailureTest` 3 (the vocabulary, no store). `StoreFailureContract` 17 on each store, under a
+store that fails where a case says (`FailingStores.scala`: `FailingArchive`, `FailingMaintenance`,
+`FailingLifecycle` over the store's real ones; refused, nothing of the unit exists), each failure raised in both
+forms a store may give it: the units of an attempt refused once and twice (ten units, the claim and a refused read
+inside the publication among them); the chain's units with annotation continuations; a rejection's record; the
+renewal beside a step; a unit refused beyond the bound (held, not charged, the next attempt completes); a unit too
+large (charged, made once); `unit-too-long` of the common type; the claim beyond the bound; an idle claim; the
+record of a charged failure and of a hold, within and beyond the bound; a maintenance pass for each class; a start
+within and beyond the bound and for the other classes; the production bound. `StoreFailureHttpContract` 4, over the
+routes with PostgreSQL's ports and with the in-memory archive's (`FailingUploads`, `FailingCollectors`): seven routes
+refused once and twice, beyond the bound, too large, and too long or unknown. Both of its legs need PostgreSQL: the
+HTTP layer is built on `Auth` and `Application`, which are built on `Database` until F5.
+
+**Shown failing first** (`failing-first/`): on the handling before each commit, nine of the then fourteen worker
+cases on each store, the two start cases, and three of the four route cases on each leg; the cases that pass there
+state what the base already did (a unit too large charged as a fault, `unit-too-long` held, an idle claim).
+
+**Existing cases whose text changed** (two; no assertion of a class PostgreSQL raises changed):
+`PostgresFailuresTest`, "the class of each failure of the runtime": "every class has a failure of the runtime" is now
+every class but the two that only a second store raises, which are asserted to be exactly `ConflictWithWriter` and
+`UnitTooLarge`. `AnnotationContinuationContract`, "SWITCH S7": its list of paid-write failures, one for each class,
+leaves out the class that the worker makes again (`Worker.repeatedClasses`); `UnitTooLarge` joined the list with the
+outcome `failed`. No case was skipped or loosened, and no timeout changed.
