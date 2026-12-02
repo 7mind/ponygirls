@@ -460,6 +460,16 @@ it raised, `migrate` refuses such a store as it refuses any layout this binary d
 `unknown database migration`), before anything is served, and nothing has to be carried on to pay for that. There
 is no step from layout 1 to 2: such a store is made anew.
 
+**Before the step to layout 3, every process of the earlier binary is stopped, and none is started after it.** The
+module's units keep the rule: the serving unit requires the migrating unit and is ordered after it, so the serving
+process of the earlier binary is stopped before `migrate` of this one runs, and an earlier binary that is started
+later ends at `migrate` (`unknown database migration`). Run by hand, it is the operator's rule: nothing refuses a
+process of layout 2 that was started before the step and keeps writing. What it leaves is the index's: jobs that no
+claim finds and no call reports (their items stay `pending` in semantic and hybrid search), and rows of the index's
+queue on which every claim of the worker fails (`retrieval invariant: a row of the queue is not its job's`; the
+worker's line is `retrieval indexing claim failed … code=internal`). Nothing repairs such a store
+(`shared/retrieval-clickhouse/README.md`, "Beside an earlier binary: the rule").
+
 **An import adds no kind and no number.** A store that `migrate-store` is filling has `3/importing` in its layout's
 row, which no binary reads as a layout it knows: this one says that a migration is unfinished, one that does not
 know imports refuses the store as it refuses layout 1 (`unknown database migration`). The import's last unit writes

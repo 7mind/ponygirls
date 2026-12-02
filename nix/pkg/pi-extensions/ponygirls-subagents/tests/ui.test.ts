@@ -2,7 +2,7 @@ import { renderLayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { BoundedVStack, ScrollView, TuiAltScreen, VStack, stripTerminalSequences, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
-import { AgentInspector, AgentsScreen, TranscriptView, agentsBadge, chatModeFor, countTree, phaseOf, renderHeadless, sanitizeDisplay, widgetLine, type AgentDetails, type AgentsScreenDeps, type ChatMode, type InspectorAction, type TranscriptDeps } from "../src/ui.ts";
+import { AgentInspector, AgentsScreen, TranscriptView, agentPaneRows, agentsBadge, chatModeFor, countTree, phaseOf, renderHeadless, sanitizeDisplay, widgetLine, type AgentDetails, type AgentsScreenDeps, type ChatMode, type InspectorAction, type TranscriptDeps } from "../src/ui.ts";
 import { PLAIN_STYLE, homeRelative, type UiStyle } from "../src/display.ts";
 import { PLAIN_THEME, borderBadge, borderBadgeCompact, type UiTheme } from "@ponygirls/pi-ui";
 import type { AgentView, TranscriptSource } from "../src/supervisor.ts";
@@ -13,6 +13,7 @@ const ENTER = "\r";
 const ESC = "\x1b";
 const PAGE_UP = "\x1b[5~";
 const PAGE_DOWN = "\x1b[6~";
+const TEST_KEYS = { matches: (data: string) => data === ESC };
 
 function view(overrides: Partial<AgentView> = {}): AgentView {
   return {
@@ -281,6 +282,8 @@ test("the screen switches between the list and a transcript and passes focus to 
   const screen = new AgentsScreen({
     list: () => views,
     describe: () => ({ result: null, question: null }),
+    keys: TEST_KEYS,
+    inspectTools: null,
     transcript: (_id, back) => ({
       view: () => views[0]!,
       source: () => ({ sessionFile: null, reviews: [], streaming: null, messages: new Map() }),
@@ -392,7 +395,7 @@ test("the inspector is framed: title with counts, dim column header, aligned cel
   assert.equal(plain[7], "  workdir  /proj");
   assert.match(tags(lines[6]!), /^ {2}<muted>id {5}<\/> {2}a-1/, "detail keys are muted");
   assert.match(plain[28]!, /^─+$/);
-  assert.equal(plain[29], "↑↓ select  ⏎ transcript  t new task  m note  c close agent  f show closed  esc close");
+  assert.equal(plain[29], "↑↓ select  ⏎ transcript  v tools  t new task  m note  c close agent  f show closed  esc close");
 });
 
 test("the model cell appends the effective effort in the picker colour without adding a column", () => {
@@ -571,7 +574,7 @@ test("target screen at 120 columns: one settled agent", () => {
     "",
     "",
     "─".repeat(120),
-    "↑↓ select  ⏎ transcript  t new task  m note  c close agent  f show closed  esc close",
+    "↑↓ select  ⏎ transcript  v tools  t new task  m note  c close agent  f show closed  esc close",
   ]);
 });
 
@@ -738,16 +741,16 @@ test("the title counts agents by state in a fixed order and omits zeros", () => 
 
 test("hints name only what applies to the selected agent in its state", () => {
   const hintsFor = (v: AgentView): string => hintLine(inspector([v]).ui.render(170));
-  assert.equal(hintsFor(demo), "↑↓ select  ⏎ transcript  t new task  m note  c close agent  f show closed  esc close");
-  assert.equal(hintsFor(view()), "↑↓ select  ⏎ transcript  i interrupt  t new task  m note  c close agent  f show closed  esc close");
-  assert.equal(hintsFor(crowd[1]!), "↑↓ select  ⏎ transcript  a answer  i interrupt  t new task  m note  c close agent  f show closed  esc close");
-  assert.equal(hintsFor(crowd[2]!), "↑↓ select  ⏎ transcript  i interrupt  t new task  m note  c close agent  f show closed  esc close");
-  assert.equal(hintsFor(crowd[3]!), "↑↓ select  ⏎ transcript  t new task  m note  g gate  c close agent  f show closed  esc close");
-  assert.equal(hintsFor(crowd[4]!), "↑↓ select  ⏎ transcript  g gate  c close agent  f show closed  esc close", "a gate reviewer takes no notes or tasks");
+  assert.equal(hintsFor(demo), "↑↓ select  ⏎ transcript  v tools  t new task  m note  c close agent  f show closed  esc close");
+  assert.equal(hintsFor(view()), "↑↓ select  ⏎ transcript  v tools  i interrupt  t new task  m note  c close agent  f show closed  esc close");
+  assert.equal(hintsFor(crowd[1]!), "↑↓ select  ⏎ transcript  v tools  a answer  i interrupt  t new task  m note  c close agent  f show closed  esc close");
+  assert.equal(hintsFor(crowd[2]!), "↑↓ select  ⏎ transcript  v tools  i interrupt  t new task  m note  c close agent  f show closed  esc close");
+  assert.equal(hintsFor(crowd[3]!), "↑↓ select  ⏎ transcript  v tools  t new task  m note  g gate  c close agent  f show closed  esc close");
+  assert.equal(hintsFor(crowd[4]!), "↑↓ select  ⏎ transcript  v tools  g gate  c close agent  f show closed  esc close", "a gate reviewer takes no notes or tasks");
   const closed = inspector([crowd[5]!]);
   assert.equal(hintLine(closed.ui.render(170)), "f show closed  esc close", "only closed agents: nothing is listed until they are shown");
   closed.ui.handleInput("f");
-  assert.equal(hintLine(closed.ui.render(170)), "↑↓ select  ⏎ transcript  f hide closed  esc close");
+  assert.equal(hintLine(closed.ui.render(170)), "↑↓ select  ⏎ transcript  v tools  f hide closed  esc close");
   for (const width of WIDTHS) {
     for (const v of crowd) assert.doesNotMatch(hintsFor(v) + inspector([v]).ui.render(width).join("\n"), /refresh|show all/);
   }
@@ -819,10 +822,13 @@ test("the transcript footer: send, scroll, page, back", () => {
   for (const width of WIDTHS) assert.ok(transcriptView().ui.render(width).every((l) => visibleWidth(l) <= width));
 });
 
-function screenOf(views: AgentView[], rows: number, sessionText: string): AgentsScreen {
+function screenOf(views: AgentView[], height: number | (() => number), sessionText: string, inspectTools: AgentsScreenDeps["inspectTools"] = null): AgentsScreen {
+  const rows = typeof height === "number" ? () => height : height;
   const deps: AgentsScreenDeps = {
     list: () => views,
     describe: () => ({ result: "pong", question: null }),
+    keys: TEST_KEYS,
+    inspectTools,
     transcript: (id, back) => ({
       view: () => views.find((v) => v.id === id) ?? null,
       source: () => ({ sessionFile: "/s.jsonl", reviews: [], streaming: null, messages: new Map() }),
@@ -830,7 +836,7 @@ function screenOf(views: AgentView[], rows: number, sessionText: string): Agents
       send: async () => "ok",
       back,
       requestRender: () => {},
-      rows: () => rows,
+      rows,
       reader: { version: () => "1", read: () => sessionText },
       style: PLAIN_STYLE,
       theme: PLAIN_THEME,
@@ -838,7 +844,7 @@ function screenOf(views: AgentView[], rows: number, sessionText: string): Agents
     onAction: () => {},
     onClose: () => {},
     requestRender: () => {},
-    rows: () => rows,
+    rows,
     theme: PLAIN_THEME,
   };
   return new AgentsScreen(deps);
@@ -882,6 +888,105 @@ test("fullscreen paging targets the subagent conversation and returns to chat on
     assert.equal(press(PAGE_DOWN), list);
   } finally {
     tui.stop();
+  }
+});
+
+test("v shows and pages the selected agent's read-only tool access, then returns to the same selection", () => {
+  const second = view({ id: "second", path: "/root/writer", profile: "writer" });
+  const longTool = "mcp__example__a_tool_with_a_long_name_that_wraps_without_an_ellipsis";
+  let available = true;
+  const screen = screenOf([demo, second], 24, session(["transcript"]), (id) => {
+    assert.equal(id, second.id);
+    return {
+      path: second.path,
+      basis: "worker",
+      entries: [
+        available ? { name: "write", enabled: true } : { name: "write", enabled: false, reason: "No writable workspace" },
+        ...Array.from({ length: 18 }, (_, i) => ({ name: `mcp__example__tool_${i}`, enabled: false as const, reason: "Not granted" })),
+        { name: longTool, enabled: false, reason: "Not granted" },
+      ],
+    };
+  });
+  const draw = (width: number) => text(renderLayoutFrame(screen, width, 12, () => {}).lines);
+  assert.match(draw(80).join("\n"), /v tools/);
+  screen.handleInput(DOWN);
+  screen.handleInput("v");
+  assert.equal(screen.capturesViewportInput, true);
+  const atTop = draw(60).join("\n");
+  assert.match(atTop, /Tools · \/root\/writer/);
+  assert.match(atTop, /1 enabled · 19 disabled · Worker loadout/);
+  assert.match(atTop, /Enabled +write\b/);
+  assert.match(atTop, /esc back/);
+  screen.handleInput(PAGE_DOWN);
+  assert.doesNotMatch(draw(60).join("\n"), /Enabled +write\b/);
+  screen.handleInput("\x1b[F");
+  const bottom = draw(60);
+  assert.ok(bottom.every((line) => visibleWidth(line) <= 60));
+  assert.ok(bottom.join("").replace(/\s/g, "").includes(`${longTool}—Notgranted`));
+  assert.ok(draw(120).join("\n").includes(longTool));
+
+  available = false;
+  screen.refresh();
+  screen.handleInput("\x1b[H");
+  const revoked = draw(60).join("\n");
+  assert.match(revoked, /Disabled +write +— No writable workspace/);
+  assert.match(revoked, /0 enabled · 20 disabled/);
+
+  screen.handleInput(ESC);
+  assert.equal(screen.capturesViewportInput, false);
+  assert.equal(screen.inspector.selectedId(), second.id);
+  screen.handleInput(ENTER);
+  assert.ok(screen.transcript, "opening tools did not replace the transcript binding");
+});
+
+test("resizing a Tools pane keeps its agent path and tool names readable", () => {
+  const path = `/root/${"x".repeat(45)}-owner/${"y".repeat(40)}-worker`;
+  const screen = screenOf([view({ path })], 36, "", () => ({ path, basis: "worker", entries: [{ name: "write", enabled: true }] }));
+  screen.handleInput("v");
+  const draw = (width: number) => text(renderLayoutFrame(screen, width, 36, () => {}).lines);
+  assert.ok(draw(60).join("").replace(/\s/g, "").includes(path), "the complete path is still available when it does not fit the title");
+  const veryNarrow = draw(12);
+  assert.ok(veryNarrow.every((line) => visibleWidth(line) <= 12));
+  assert.match(veryNarrow.join("\n"), /Enabled\s+write/, "both state and tool name survive the resize");
+});
+
+test("tools page in a regular editor without structural height allocation", () => {
+  const screen = screenOf([demo], 12, "", () => ({
+    path: demo.path, basis: "configured",
+    entries: Array.from({ length: 20 }, (_, i) => ({ name: `tool_${i}`, enabled: true as const })),
+  }));
+  screen.handleInput("v");
+  const before = screen.render(60);
+  assert.ok(before.length <= 12, "the flat editor has no structural viewport; the pane must bound its own rows");
+  assert.match(before.join("\n"), /Enabled +tool_0\b/);
+  assert.doesNotMatch(before.join("\n"), /Enabled +tool_19\b/);
+  assert.match(before.join("\n"), /esc back/);
+  screen.handleInput(PAGE_DOWN);
+  assert.doesNotMatch(screen.render(60).join("\n"), /Enabled +tool_0\b/);
+  screen.handleInput("\x1b[F");
+  assert.match(screen.render(60).join("\n"), /Enabled +tool_19\b/);
+});
+
+test("a flat regular editor keeps the Tools title and basis above widgets and the footer", () => {
+  const terminal = { columns: 60, rows: 14 };
+  const editor = new VStack();
+  const widget = { render: (width: number) => ["badge", ...(width < 80 ? ["widget detail"] : [])], invalidate() {} };
+  const footer = { render: () => ["cwd", "stats"], invalidate() {} };
+  const children = [editor, widget, footer];
+  const screen: AgentsScreen = screenOf([demo], () => agentPaneRows({ mode: "regular", children, terminal }, screen), "", () => ({
+    path: demo.path, basis: "configured",
+    entries: Array.from({ length: 25 }, (_, i) => ({ name: `tool_${i}`, enabled: true as const })),
+  }));
+  editor.addChild(screen);
+  screen.handleInput("v");
+  const draw = () => children.flatMap((child) => child.render(terminal.columns)).slice(-terminal.rows).join("\n");
+  for (const width of [60, 100]) {
+    terminal.columns = width;
+    assert.match(draw(), /── Tools · \/root\/demo-reader/);
+    assert.match(draw(), /Configured · no initialized\s+worker/);
+    screen.handleInput(PAGE_DOWN);
+    assert.doesNotMatch(draw(), /Enabled +tool_0\b/);
+    assert.match(draw(), /esc back[\s\S]*badge[\s\S]*cwd\nstats$/);
   }
 });
 
