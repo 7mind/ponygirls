@@ -34,9 +34,11 @@ private[clickhouse] object ClickHouseAttempt {
   *
   * '''What a claim reads''' ([[read]]), at one head: the owners it asks, from the users' rows and their targets
   * (one statement); then one statement of its own over the queue's index (`ch.jobq`), which holds a row for each job
-  * that is Queued or Running and nothing else, and which the server filters and orders: every Running job of the
-  * asked owners' target profiles (they decide which heads wait, which jobs the claim ends, and which attempts it may
-  * replace), and of the Queued ones the first [[ClaimRule.maxProbes]] that are due, have attempts left and wait
+  * that is Queued or Running and nothing else, and which the server filters and orders: the Running jobs of the
+  * asked owners' target profiles that the rule can end, replace or hold a head back for (one whose lease has ended,
+  * one of another indexing epoch than its owner's, one whose source has another unfinished job of its profile; a
+  * job that is being worked on under a valid lease is not read), and of the Queued ones the first
+  * [[ClaimRule.maxProbes]] that are due, have attempts left and wait
   * for no Running job of an older revision, in the order of the claim: today's order by owner and source, the
   * waiting order for each step of the lane by the time since which a job waits and its source. Then the rows of those
   * jobs and of their sources, in one statement. The rule is asked over exactly these jobs and sources, with the
@@ -91,13 +93,22 @@ private[clickhouse] object Claims {
       .sortBy(_.owner)(using textOrder).toList
   }
 
-  /** The most Running jobs of the asked owners that a claim judges: every one of them decides what the rule may take,
-    * so a claim that would not see them all takes nothing. */
+  /** The most Running jobs that a claim judges ([[running]]): each of them decides what the rule may take, so a claim
+    * that would not see them all takes nothing. */
   val RunningJobs = 4096
-  /** The pairs one statement asks for: each is 64 characters of one parameter. */
-  val PairsAsked = 1500
+  /** The pairs one statement asks for: each is 64 characters of one parameter, and with its owner's indexing epoch
+    * up to 84 of another. */
+  val PairsAsked = 1200
   private val asked = "has(splitByChar(',', {pairs:String}), a1[7])"
-  private val running = s"SELECT key, a1[1] AS source, toUInt8(1) AS state FROM (SELECT key, a1 FROM q WHERE n1 = 1 AND $asked ORDER BY key ASC LIMIT {bound:UInt64})"
+  /** The Running jobs of the asked owners' target profiles that the rule can end, replace or hold a head back for: one
+    * whose lease has ended, one of another indexing epoch than its owner's, and one whose source has another
+    * unfinished job of its profile (the head that waits for it, or the older job it waits for). A Running job under a
+    * valid lease, in its owner's indexing epoch, whose source has no other unfinished job of its profile is none of
+    * the rule's business: it is no candidate, the claim ends it in no way, and it holds no head back. A claim does not
+    * read it, so what a claim reads does not grow with the jobs that are being worked on. */
+  private val running = s"SELECT key, a1[1] AS source, toUInt8(1) AS state FROM (SELECT key, a1 FROM q WHERE n1 = 1 AND $asked AND (t1 <= {now:Int64} " +
+    "OR NOT has(splitByChar(',', {epochs:String}), concat(a1[7], ':', a1[6])) OR (a1[1], s2) IN (SELECT a1[1], s2 FROM q GROUP BY a1[1], s2 HAVING count() > 1)) " +
+    "ORDER BY key ASC LIMIT {bound:UInt64})"
   /** The Queued jobs that a claim may take as far as the queue's row tells: due, with attempts left, of an asked
     * owner's target profile, and with no Running job of their source and profile (which is of an older revision);
     * of those that `filter` admits the first in `order`. */
@@ -123,6 +134,7 @@ private[clickhouse] object Claims {
       val text = statement(order)
       val selected = asking.grouped(PairsAsked).toVector.flatMap { group =>
         val found = view.select(SnapshotQuery(text, List(SnapshotTable("q", JobQ.name, "")), List("pairs" -> Parameter.Text(group.map(of => JobRows.pair(of.owner, of.profile)).mkString(",")),
+          "epochs" -> Parameter.Text(group.map(of => JobRows.pair(of.owner, of.profile) + ":" + of.indexingEpoch).mkString(",")),
           "now" -> Parameter.Whole(Math.multiplyExact(view.stamp, 1000L)), "limit" -> Parameter.Whole(Jobs.attemptLimit.toLong), "most" -> Parameter.Whole(ClaimRule.maxProbes.toLong),
           "bound" -> Parameter.Whole(RunningJobs + 1L))))(record => (Stored.id(JobQ, record.text("key")), Stored.id(JobQ, record.text("source")), record.whole("state")))
         Check(found.count(_._3 == 1L) <= RunningJobs, "internal", s"more than $RunningJobs jobs of the asked owners are Running")
