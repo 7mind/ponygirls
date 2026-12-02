@@ -462,6 +462,35 @@ the same statements the same number of times as before (the server's statement l
 The mutation table, the scratch suites and the traces are outside the repository:
 `.local/storage-ports/evidence/chronicle-search-followup/` of the main checkout.
 
+Slice F8c (2026-12-02; owner decision Q282, option 1) corrected the start-time defect that the follow-up reproduced
+(4.12 has the rule). What it changed:
+
+- The domain of the time rule is one predicate, `SearchPolicy.places`. The entry asks it
+  (`UploadValidation.metadata`, the one rule of `/api/ingest` and of an upload's declaration: a start outside it is
+  `invalid`), the bounds ask it (`SearchPolicy.validate`: `invalid`), and both stores read a stored start outside it
+  as no start.
+- PostgreSQL's statements with a time bound changed in one fragment: the stored start is cast inside a guard
+  (`PostgresSearch.start`: `CASE WHEN pg_input_is_valid(...) THEN ... END`), so no stored value fails a statement.
+  F8's statement trace, run on the base and on the slice, differs in 30 statement lines of 27,175 (16 distinct
+  statements, 74 occurrences of the fragment) and is byte-identical once the one substitution is applied to the
+  base's; parameters and rows are the same. The PostgreSQL legs of the search, archive and tag suites execute, case
+  by case, the same statements as before up to that substitution; no statement of the archive index holds a cast
+  of a stored time.
+- `ContractStore.ingestLegacy` stores a revision as a release before the rule stored it (the port's ingest refuses
+  it now); on the base its rows are the rows of the port's own ingest.
+- `SearchIndexContract` has 38 definitions: seven cases, one a kind of text, of another reader's corpus beside a
+  stored session with such a start and of the session's own corpus; one of such starts in every place outside a
+  corpus; one of the bounds. `ArchiveIndexContract` has 30 (heads with such starts, as the JVM's instants: it
+  holds before the slice too), `ArchiveContract` 10 (the ingest's refusal). `MemorySearchRulesTest` has 3: its two
+  cases of a stored start, which held the in-memory index alone, are the contract's now, with the assertion the
+  decision changes (every read answers). `SearchRulesPostgresTest` holds PostgreSQL to the predicate over 324,134
+  texts and the filters over generated stored starts.
+- `chronicle/scripts/check-start-time-domain.sql` counts the stored starts outside the domain, read-only
+  (`StartTimeDomainCheckTest`).
+
+Its evidence is outside the repository: `.local/storage-ports/evidence/chronicle-start-time-domain/` of the main
+checkout.
+
 ### 3.3 Runner facts that bear on rule R4
 
 - A PostgreSQL case without `CHRONICLE_TEST_JDBC` is skipped by `assume(false)` unless `CHRONICLE_REQUIRE_POSTGRES` is
@@ -815,7 +844,7 @@ equal to the definitions over generated inputs.
 | Tag search | `TagSearchPolicy.matches`, `TagSearchPolicy.order` | `SearchIndexContract` "tag catalog: ..." (10 cases) |
 | Facets | `SearchPolicy.facetOrder` | `SearchIndexContract` "facets list a field's 100 values ..." |
 | Hint values; Activity's text, fields and sort keys | stated since F11 on `ExpressionHintStore.read` and `ActivityIndex`; since the slice's first review the in-memory sides order by `TextOrder.codePoints` (the in-test hint store, `ActivityEvaluation`), where PostgreSQL orders in SQL | `ExpressionHintsContract`, `ActivityContract`; on PostgreSQL also `SearchRulesPostgresTest` (the hint values; Activity's collectors and a job list by a text key) |
-| Search, the times of a filter (`after`, `before` against the published revision's `startedAt`) | `SearchPolicy.microsecond`: what PostgreSQL's cast to `timestamptz` computes, which at half a microsecond is not the decimal rounding (of the 1,000,000 fractions `.dddddd5`, 11,550 are not at the even microsecond), with the cast's reading of a second 60; a bound outside its domain (the year `0000`, a year with a sign, an offset of 16 hours or more) fails the read on both stores | `SearchIndexContract` "a time filter places a start and a bound where SearchPolicy.microsecond does ..."; on PostgreSQL `SearchRulesPostgresTest` (the cast over every half and 240,000 generated texts; the filters through `PostgresSearch`) |
+| Search, the times of a filter (`after`, `before` against the published revision's `startedAt`) | `SearchPolicy.microsecond`: what PostgreSQL's cast to `timestamptz` computes, which at half a microsecond is not the decimal rounding (of the 1,000,000 fractions `.dddddd5`, 11,550 are not at the even microsecond), with the cast's reading of a second 60. Its domain is `SearchPolicy.places` (not the year `0000` or a year with a sign, no offset of 16 hours or more, no second 60 with a fraction): a bound outside it is `invalid`, an ingest and an upload refuse a start outside it, and a stored start outside it is no start to a filter (owner decision Q282) | `SearchIndexContract` "a time filter places a start and a bound where SearchPolicy.microsecond does ...", "a stored start that the time rule does not place ..." (nine cases) and "a time bound that the time rule does not place is `invalid` ..."; on PostgreSQL `SearchRulesPostgresTest` (the cast over every half and 240,000 generated texts; the domain and `PostgresSearch.start` over 324,134 texts; the filters through `PostgresSearch`, over generated bounds and over generated stored starts) |
 | The lexical query language, ranking, relevance scores in cursors | backend-defined: `ArchiveRanking` names the rule in a relevance cursor (PostgreSQL's keeps version 3 without a name; any other rule's is version 4 with its name), and each index refuses the other's | `ArchiveIndexContract` "a relevance-ordered page ... names its ranking in a cursor no other order or rule accepts" |
 
 Two rows are fixed in the port and **not enforced in PostgreSQL's SQL**, because enforcing them would change an
@@ -836,45 +865,60 @@ database of the ICU locale `und`, with the two columns as the migrations declare
 a row without generated tags, and `TAG b B Tag tag` come out `B b TAG Tag tag`, where the default collation would
 give `b B tag Tag TAG`.
 
-**A stored `startedAt` that the cast refuses** (an ingest admits every text `java.time.Instant.parse` accepts, so the
-year `0000`, a signed year, an offset of 16 hours or more, a second 60 with a fraction). Until the follow-up of F8's
-review (2026-12-01) the port left all of it to the backend, because PostgreSQL's answer depends on its plan. It now
-fixes one half (`SearchIndex`, *Times*):
+**A start that the time rule does not place** (owner decision Q282, slice F8c, 2026-12-02). `java.time.Instant.parse`
+reads texts that PostgreSQL's cast to `timestamptz` refuses: the year `0000`, a year with a sign, an offset of 16
+hours or more, a second 60 with a fraction of a microsecond or more. The rule since the slice, one predicate
+(`SearchPolicy.places`, the domain of `SearchPolicy.microsecond`) asked in three places:
 
-- *The start a session of the reader's corpus is filtered by* (its published revision's). A backend may refuse a
-  time-filtered read that has to compare it: the in-memory index refuses `projection`, PostgreSQL's statement fails
-  (`StorageFailure` of class `Fault`). The port fixes no more of it.
-- *Any other stored start*: of a session outside the reader's corpus (another owner's that the reader may not read,
-  one with nothing published, one whose owner's indexing is off) or of a revision that is not the published one. No
-  backend may fail a read for it. **PostgreSQL's `facets` and `tags` do: a known deviation**, stated on
-  `PostgresSearch` and recorded with owner decision Q282 (2026-12-01: correct it in a slice of its own, F8c, after
-  this follow-up; the plan's Log has the answer). It is not corrected here, and no statement was changed for it.
-  Their corpus relation casts the start of every row of `ch_revision_info` that its plan scans, so while one such
-  revision is stored, one owner's upload takes the time-filtered facets and tag catalog from every reader, those who
-  may not read that session included. No other backend may share it.
+- *Entry.* An ingest and the open of an upload refuse a start outside the domain: `invalid`, "start time out of range"
+  (`UploadValidation.metadata`). A start inside it is stored as before. The end of a session and a message's time
+  are bound by no filter and stay any instant.
+- *Stored starts.* A session whose stored start is outside the domain (a release before the rule admitted every
+  instant) is, to a filter, a session without a start: it passes neither `after` nor `before`, and every filter
+  without a time bound. No read fails for a stored start, the reader's own or any other (`SearchIndex`, *Times*).
+- *Bounds.* A bound outside the domain is `invalid`, "time filter out of range" (`SearchPolicy.validate`), in
+  every read and whatever its corpus.
 
-Reproduced on PostgreSQL 18.7 by two scratch suites that are not committed (sources and outputs:
-`.local/storage-ports/evidence/chronicle-search-followup/reproduction/` of the main checkout). Owner a uploads one
-session with such a start (`POST /api/ingest` answers 200 with a receipt); owner b has three published sessions and
-no right to a's. For each of the four kinds of text, b's `facets` and `tags` under `after`, under `before` and under
-both fail with `StorageFailure(Fault)`: state 22008 for the year `0000` and for a second 60 with a fraction, 22009
-for `+10000` and for an offset of 17 hours, 22007 for `-0001`. Through the HTTP layer her WebSocket answers
-`Operation.Facets` with `Error(unavailable, "operation failed")` and stays open, and `POST /mcp` answers `list_facets`
-and `search_tags` with HTTP 200 and a tool result marked `isError` that carries the same failure; neither path
-writes a log line (by reading `Http` and `Mcp`). Her reads without a time bound answer; so do her time-filtered
-`search` in every mode, and her time-filtered `facets` and `tags` under a project filter that a's revision does not
-pass. It is the same when a's session is published, and on tables of 300 and of 600 sessions with statistics, where
-a reader without a published session was answered under one bound and failed under two: the plan decides which reads
-fail. On the in-memory archive every read of b answers, and a's own time-filtered reads fail `projection` once her
-session is published.
+How PostgreSQL keeps it: every statement with a time bound compares `PostgresSearch.start` of the stored text,
+`CASE WHEN pg_input_is_valid(text,'timestamptz') THEN (text)::timestamptz END`, with the cast bound. The guard asks
+the cast's own input function (PostgreSQL 16 and later; the repository pins 18), CASE fixes the order, and a text the
+cast does not read gives NULL, which passes no bound as the start of a session without one passes none. Of the texts
+the JVM reads, the only ones a release ever stored as a start, the cast reads exactly the domain:
+`SearchRulesPostgresTest` compares the predicate, the cast and `PostgresSearch.start` over 324,134 texts at every
+end of the domain (194,128 that the JVM reads: the cast reads 108,539 of them and refuses 85,589, each of one of the
+three kinds), and the filters through `PostgresSearch` over generated stored starts. The cast reads texts that the
+JVM does not (25,324 of the 130,006 others generated, a date without a time among them); no release stored one as a
+start, and the check script below counts such a text apart. The in-memory index applies the predicate itself.
 
-`MemorySearchRulesTest` holds the in-memory index to both halves: "a stored start outside the domain of the port's
-time rule fails `projection` the time-filtered reads that compare it ..." (the reader's own published session fails
-her reads; another reader, who may not read it, is answered) and, added with the rewording, "a stored start outside
-the domain that is not of the reader's corpus fails no read ..." (her own unpublished head, a head newer than her
-publication, a revision her publication replaced, a purged session, another owner's unpublished head, a shared
-session whose owner's indexing is off). No contract holds the second half on both stores while PostgreSQL deviates;
-the slice that corrects it is to add that case.
+What it replaced. Until the slice the port left a stored start of the reader's own corpus to the backend (the
+in-memory index refused the read `projection`, PostgreSQL's statement failed) and forbade a failure for any other;
+PostgreSQL's `facets` and `tags` failed all the same, its known deviation: their corpus relation casts the start of
+every row of `ch_revision_info` that its plan scans, so one stored revision took the time-filtered facets and tag
+catalog from every reader (`StorageFailure` of class `Fault`, states 22007, 22008 and 22009; over the WebSocket
+`Error(unavailable, "operation failed")`, over `/mcp` a tool result marked `isError`), those who may not read the
+session included. The follow-up of F8's review reproduced it
+(`.local/storage-ports/evidence/chronicle-search-followup/reproduction/` of the main checkout); the slice's cases
+fail on its base for that reason (`.local/storage-ports/evidence/chronicle-start-time-domain/reproduction/`).
+
+What holds it on both stores: `SearchIndexContract`, for seven texts of the four kinds, another reader's corpus
+beside a stored session with such a start (an unpublished head, then published), then the session's own corpus and a
+reader it is shared with, every read (search in each mode, facets, the tag catalog) under filters with and without
+bounds; such starts in every place outside a corpus (an unpublished head, a head newer than a publication, a
+replaced revision, a purged session, another owner's head, a shared session whose owner's indexing is off); and each
+kind of bound `invalid`. `ArchiveContract` and `UploadProtocolTest` hold the entry. The stores get such a revision
+from `ContractStore.ingestLegacy`.
+
+The archive is another rule and did not change: its times are the instants the JVM reads, the last timestamp a
+number the store derives at the ingest, a bound of an expression any instant or a date (`ArchiveIndex`, *Times*). A
+start outside the domain is there the instant it reads as, and `ArchiveIndexContract` has heads with such starts
+listed, ordered and bounded by it. So a second 60 that the rule places (no fraction) is read one second apart by a
+filter of search (the start of the next minute) and by the archive (the second 59): found by F8, reported, not
+decided.
+
+For the operator: `chronicle/scripts/check-start-time-domain.sql` counts, read-only, the stored revisions, the heads
+and the published revisions with a start outside the domain, by kind, their owners, and the open upload attempts
+that declare one (an attempt that the earlier release opened still commits within its lease; `docs/operations.md`
+says when to run it).
 
 Outside the search slice the default collation also orders collector reports (`PostgresCollectorProgressStore.status`,
 with a limit of 100), a group's members (`Auth.groups`) and the owners a claim asks in turn (`claimHead` of
@@ -1044,7 +1088,7 @@ guarantees. R3: PostgreSQL adapter, strict in-memory implementation, one contrac
 | `SessionReads` (F2) | clean | stated: one state, visibility, views, indexing choices, budget, pages, and each read's charges | yes: `MemorySessionReads`, `SessionReadsContract` (32), `SessionReadsBoundaryContract` (2) | the whole-file read `raw` (F6); `Application` still takes `Auth` and `Database` (for its two credential transactions) and, for `GetRaw`, `PostgresArchive` (F5, F6) |
 | `PassageReader` | clean | the general guarantees are `SessionReads`'s (F2); none of its own | yes | Scaladoc |
 | `MessageSearchReader`, `ContextReader` | clean since F1 (they take `ReadBudget`); before: both took `ReadMaterialization`, whose methods take a `Connection` and a SQL selection | their charges (F1); the general guarantees are `SessionReads`'s (F2) | yes (26 definitions) | none |
-| `SearchIndex`, `ArchiveIndex` | clean since F1 (they take `ReadBudget`); since F8 `searchLegacy`, the PostgreSQL adapter's exact oracle that no production code calls, is off the port, and `ArchiveIndex` has `ranking` (`ArchiveRanking`: the rule its relevance cursors name) | stated since F8: one state and the indexing fence, authorization before ranking, counting and limits, the count scope and the candidate window, every order and its ties, what a cursor is bound to, a semantic window complete or `unavailable`, the charges and where a backend charges selections of its own | yes since F8: `MemorySearch` in the shared in-memory archive; `SearchIndexContract` (25 at the slice's first delivery, 29 definitions since the follow-up of its review), `ArchiveIndexContract` (27, now 29); beside F4's ports `SearchMaintenanceContract` (5) and `IndexingReadPolicyContract` (2) | the suites through `Application`, `Mcp` and the WebSocket on both stores (F5); an expression hint store over the in-memory archive; the Historian case of `ArchiveSearchTest`; the two orders of 4.12 that PostgreSQL leaves to the default collation (owner); PostgreSQL's `facets` and `tags` failing for a stored start outside the reader's corpus, against the port (4.12; to be corrected under owner decision Q282) |
+| `SearchIndex`, `ArchiveIndex` | clean since F1 (they take `ReadBudget`); since F8 `searchLegacy`, the PostgreSQL adapter's exact oracle that no production code calls, is off the port, and `ArchiveIndex` has `ranking` (`ArchiveRanking`: the rule its relevance cursors name) | stated since F8: one state and the indexing fence, authorization before ranking, counting and limits, the count scope and the candidate window, every order and its ties, what a cursor is bound to, a semantic window complete or `unavailable`, the charges and where a backend charges selections of its own | yes since F8: `MemorySearch` in the shared in-memory archive; `SearchIndexContract` (25 at the slice's first delivery, 29 definitions since the follow-up of its review, 38 since F8c), `ArchiveIndexContract` (27, then 29, 30 since F8c); beside F4's ports `SearchMaintenanceContract` (5) and `IndexingReadPolicyContract` (2) | the suites through `Application`, `Mcp` and the WebSocket on both stores (F5); an expression hint store over the in-memory archive; the Historian case of `ArchiveSearchTest`; the two orders of 4.12 that PostgreSQL leaves to the default collation (owner); a second 60 read one second apart by search's filters and by the archive (4.12; reported, not decided) |
 | `ActivityIndex` | clean | partly | `DummyActivity`, over a planted seed, refuses the claim-order reads; since F7 `MemoryActivity` answers every read over the in-memory archive's state, and `ActivityClaimOrderContract` runs on the real schema; the PostgreSQL leg of `ActivityContract` still builds its own schema instead of the migrations (`test/ActivityTest.scala:440`) | the PostgreSQL leg of `ActivityContract` on the real schema; one in-memory index for both contracts |
 | `ExpressionHintStore` | clean | none | yes | Scaladoc |
 | `CollectorProgressStore` | clean | none | yes | Scaladoc (the 100-collector limit is atomic) |
