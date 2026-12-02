@@ -366,8 +366,9 @@ nothing sends neither and takes no slot `[R shared/service-auth-clickhouse/READM
 2. *The queue.* The `Decided` waits in the adapter, which admits as many as the service has connections. The pull
    is not cancelable from here to its step's end `[P 9.9, ADV-2]`.
 3. *A step.* One at a time; a step takes what waits when it starts, in the order of arrival, at most 256. It is one
-   `engine.write`: one `getAll` for the description, the `seen` row and the room's head of every pull it took (at
-   most 768 keys of the call's 1 024 `[E 204]`); then for each pull, inside a scope of the unit,
+   `engine.write`: one `getAll` for the description and the `seen` row of every pull it took and the two rows of
+   each of their rooms (at most 1 024 keys, which is the call's bound `[E 204]`; part C of the experiment read
+   three rows a pull, the room as one); then for each pull, inside a scope of the unit,
    `decided.written(unit, judge, since)` (2.6), which puts the `seen` row or decides the pull again; then the
    block and its read-back. Pulls of one participant in one step are applied one after another over the unit's
    own puts, and the block holds the last version.
