@@ -4,7 +4,8 @@ import blabber.domain.*
 import cats.effect.IO
 import java.sql.{Connection, PreparedStatement, ResultSet, Timestamp}
 import java.time.Instant
-import ponygirls.auth.{Captured, Identified}
+import blabber.auth.Standing
+import ponygirls.auth.SharedAccountStorage
 import ponygirls.retrieval.{RetrievalHit, RetrievalPage, RetrievalQuery, SourceProjection}
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.JdbcDatabase
@@ -41,17 +42,11 @@ private[storage] object Sql {
   }
 }
 
-/** How the PostgreSQL store judges a caller ([[ChatReads.standing]]): a credential's standing read from the
-  * account tables of the chat database on `connection`, the connection of the chat transaction that asks, with every
-  * call (no second connection, nothing kept from an earlier call). Empty once the credential no longer authenticates
-  * the same account and credential, otherwise with the display name and the effective role now. */
-trait ConnectionStanding {
-  def standing(connection: Connection, captured: Captured): Option[Identified]
-}
-
 /** `index`: the shared retrieval library's index of the messages, whose rows are written in the transactions of this
-  * store. `accounts`: the account system, whose tables are in the same database: a transaction judges a caller on its
-  * own connection, so the judgement and the operation are one PostgreSQL transaction.
+  * store. `standing`: the rule by which a caller is judged; `accounts`: the account system, whose tables are in the
+  * same database. A transaction judges a caller from the account reads of its own connection (`accounts.reads`), with
+  * every call (no second connection, nothing kept from an earlier call), so the judgement and the operation are one
+  * PostgreSQL transaction.
   *
   * How it keeps [[ChatStore]]: a unit of work is one transaction under READ COMMITTED. A statement that only reads
   * (every call of [[ChatReads]] but `standing` is one) reads the state at its own start, so a later statement of a
@@ -64,12 +59,12 @@ trait ConnectionStanding {
   * lasts (the role's statement and lock timeouts fail a unit with the JDBC runtime's failure, which carries no
   * class), so `unit-too-long` and `unit-too-large` never occur, and it classifies none of its failures: each is the
   * JDBC runtime's and is to be taken as an unknown outcome. */
-final class PostgresChatStore(database: JdbcDatabase, index: PostgresRetrieval, accounts: ConnectionStanding) extends ChatStore {
-  def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction(connection => work(PostgresChatStore.on(connection, index, accounts)))
+final class PostgresChatStore(database: JdbcDatabase, index: PostgresRetrieval, standing: Standing, accounts: SharedAccountStorage) extends ChatStore {
+  def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction(connection => work(PostgresChatStore.on(connection, index, standing, accounts)))
   /** A transaction as `transaction`'s, over a view that has no statement that writes or locks: each call is one
     * statement and so one state (the caller's standing is several); the unit waits for no row lock, and no unit that
     * writes waits for it. */
-  def read[A](work: ChatReads => A): IO[A] = database.transaction(connection => work(PostgresChatStore.reads(connection, index, accounts)))
+  def read[A](work: ChatReads => A): IO[A] = database.transaction(connection => work(PostgresChatStore.reads(connection, index, standing, accounts)))
   /** The rule in one transaction, the answer's state being that of the statement that writes the acknowledgement: the
     * statements, their order and their transaction are those the service made of a pull before the port had the
     * operation (the participant, the lock of its row, the caller's standing, the acknowledgement, the messages). A pull
@@ -83,9 +78,11 @@ object PostgresChatStore {
   /** The primitives on a connection whose transaction the caller owns (READ COMMITTED: each statement that only
     * reads is one state of the database, which is why every primitive that returns messages is one statement; what
     * a statement that writes does is in the class's note). */
-  def on(connection: Connection, index: PostgresRetrieval, accounts: ConnectionStanding): ChatTransaction = new Transaction(connection, index, accounts)
+  def on(connection: Connection, index: PostgresRetrieval, standing: Standing, accounts: SharedAccountStorage): ChatTransaction =
+    new Transaction(connection, index, standing.in(accounts.reads(connection)))
   /** The reading primitives alone on such a connection. */
-  def reads(connection: Connection, index: PostgresRetrieval, accounts: ConnectionStanding): ChatReads = new Reads(connection, index, accounts)
+  def reads(connection: Connection, index: PostgresRetrieval, standing: Standing, accounts: SharedAccountStorage): ChatReads =
+    new Reads(connection, index, standing.in(accounts.reads(connection)))
 
   /** The rule of an acknowledgement ([[Acknowledgement]]) for the statements that decide it inside the database: its
     * values are terms of the statement, and what it leaves is rendered into the statement's assignments. */
@@ -170,9 +167,9 @@ object PostgresChatStore {
       Option(r.getString("event")).map(decode(Events, _)), recipients, r.getString("body"), replyTo, r.getTimestamp("created_at").toInstant)
   }
 
-  /** The reads on a connection: a view with no statement that writes or locks. */
-  private class Reads(c: Connection, index: PostgresRetrieval, accounts: ConnectionStanding) extends ChatReads {
-    val standing: CallerStanding = captured => accounts.standing(c, captured)
+  /** The reads on a connection: a view with no statement that writes or locks. `standing`: the rule over the account
+    * reads of this connection, which reads them when a judgement is asked. */
+  private class Reads(c: Connection, index: PostgresRetrieval, val standing: CallerStanding) extends ChatReads {
     def room(id: String): Option[Room] = rows(c, s"SELECT $RoomColumns FROM rooms WHERE id=?", id)(PostgresChatStore.room).headOption
     def roomIds: Vector[String] = rows(c, "SELECT id FROM rooms ORDER BY id COLLATE \"C\"")(_.getString("id"))
     def rooms(reader: Reader, onlineSince: Instant, unreadCap: Int): Vector[RoomSummary] = {
@@ -290,7 +287,7 @@ object PostgresChatStore {
     def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean = index.visible(c, query, hit)
   }
 
-  private final class Transaction(c: Connection, index: PostgresRetrieval, accounts: ConnectionStanding) extends Reads(c, index, accounts) with ChatTransaction {
+  private final class Transaction(c: Connection, index: PostgresRetrieval, standing: CallerStanding) extends Reads(c, index, standing) with ChatTransaction {
     def lockRoom(id: String): Option[Room] = rows(c, s"SELECT $RoomColumns FROM rooms WHERE id=? FOR UPDATE", id)(PostgresChatStore.room).headOption
     def lockParticipants(ids: Vector[Long]): Unit = ids.distinct.sorted.foreach { id =>
       rows(c, "SELECT id FROM participants WHERE id=? FOR NO KEY UPDATE", id)(_ => ())

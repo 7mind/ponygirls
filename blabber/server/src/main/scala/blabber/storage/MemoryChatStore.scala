@@ -3,6 +3,7 @@ package blabber.storage
 import blabber.domain.*
 import cats.effect.IO
 import java.time.Instant
+import ponygirls.auth.MemoryMonitor
 import ponygirls.retrieval.{RetrievalHit, RetrievalPage, RetrievalQuery, SourceProjection}
 import scala.collection.immutable.SortedMap
 
@@ -10,20 +11,21 @@ import scala.collection.immutable.SortedMap
   * leaves untouched. It refuses the writes the PostgreSQL schema refuses. Tests and local experiments only: nothing
   * survives the process. `indexed`: whether an account's messages are found now, the in-memory form of the shared
   * library's account-controlled policy (a source is found while it has owners and each of them is indexed), read by
-  * every query. `accounts`: the account system, asked by a transaction that judges a caller
-  * ([[ChatReads.standing]]): transactions run one at a time, so the judgement and the operation are one step in
-  * which nothing else changes the chat state.
+  * every query. `accounts`: the caller's standing, asked by a unit that judges a caller ([[ChatReads.standing]]).
+  * `monitor`: the lock of the composition this store is a part of ([[MemoryBlabberStorage]]), under which its units
+  * of work run and the account storage's too: units run one at a time, so the judgement, which reads the account rows
+  * as they are, and the operation are one step in which nothing else changes the chat state or the accounts.
   *
   * How it keeps [[ChatStore]]: units of work run one at a time, those that only read too, so every exclusion holds
   * without a call (a later unit reads what the earlier one left), a unit reads one state from its first call to its
   * last, and nothing waits for a lock or is refused for another writer. It takes no time and has no bounds: it fails
   * no unit by itself, leaves no outcome unknown and deletes everything `expire` names in one call. A case that needs
   * a store that fails wraps it (the test sources' `FailingChatStore`). */
-final class MemoryChatStore(indexed: String => Boolean, accounts: CallerStanding) extends ChatStore {
+final class MemoryChatStore private[storage] (monitor: MemoryMonitor, indexed: String => Boolean, accounts: CallerStanding) extends ChatStore {
   import MemoryChatStore.*
   private var state = State(Map.empty, SortedMap.empty, Map.empty, 1L, Map.empty)
 
-  def transaction[A](work: ChatTransaction => A): IO[A] = IO.blocking(synchronized {
+  def transaction[A](work: ChatTransaction => A): IO[A] = IO.blocking(monitor.unit {
     val transaction = new Transaction(state, indexed, accounts)
     val result = work(transaction)
     state = transaction.ended
@@ -31,7 +33,18 @@ final class MemoryChatStore(indexed: String => Boolean, accounts: CallerStanding
   })
   /** Under the lock of the units that write, over the state as it is: every call of the unit answers from that one
     * state. */
-  def read[A](work: ChatReads => A): IO[A] = IO.blocking(synchronized(work(new Reads(state, indexed, accounts))))
+  def read[A](work: ChatReads => A): IO[A] = IO.blocking(monitor.unit(work(new Reads(state, indexed, accounts))))
+  /** Whether chat data names the account id, for a caller that holds the composition's lock, in a unit of work of the
+    * composition that is none of this store's (an account unit that asks which identities chat data retains): the
+    * chat state as the units that ended left it, read without a unit of this store. True exactly while a room (its
+    * creator, whoever archived it), a participant (its owner), a message (its account) or a recipient names the id.
+    * Refused for a caller that does not hold the lock. */
+  private[storage] def owns(id: String): Boolean = {
+    if (!monitor.held) throw new IllegalStateException("the chat state was read by a caller that does not hold the storage's monitor")
+    state.rooms.valuesIterator.exists(room => room.createdBy == id || room.archived.exists(_.by == id)) ||
+      state.participants.valuesIterator.exists(_.owner == id) ||
+      state.messages.valuesIterator.exists(_.valuesIterator.exists(stored => stored.message.actor == id || stored.message.to.exists(_.owner == id)))
+  }
   /** The rule in one unit of work, as PostgreSQL runs it: one state for the participant, the judgement, the
     * acknowledgement and the messages, and nothing of a pull that answers empty or whose judgement throws. */
   def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)
