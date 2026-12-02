@@ -363,13 +363,36 @@ route's check and that unit is refused there, and a refused request has written 
 
 The account read (`account`) reads the configuration before its unit too, and writes nothing.
 
-What stays, found by the review of this correction and with the owner as Q299: `issue` and `revoke` read the
-configuration once, as the first statement of their unit. A switch published off after that read is not seen by
-the unit: while it waits for the owner's lock, during its remaining statements, or between its commit and the
-route's renewal of the session (`AccountPlane.authed(renew = true)`), which reads the configuration again and
-answers `401`. The row is then committed (or the revocation applied) and the reply is the refusal without the
-secret, as before the correction, in a narrower window. The contract's cases publish the switch as the unit
-begins and do not reach it.
+The switch judged a second time (owner decision Q299). `issue` and `revoke` read the configuration as the first
+statement of their unit, and a switch published off after that read was not seen by the unit: while it waited
+for the owner's lock, or during its remaining statements. Both now judge the switch again when their write has
+returned and before the unit ends (`DeclarativeAccountService.judgedAgain`): the session's owner, if the
+directory the unit read has it as an imperative account, must still find the switch on in the configuration
+published then. The judgement reads that configuration from memory, so an issue or a revocation that is admitted
+sends the store no statement more; when the switch is off the unit is refused with the first judgement's refusal
+(`401 unauthorized`, no secret) and nothing of it stays. What the unit holds for the owner at that point is its
+store's: on PostgreSQL the owner's advisory lock, taken by the write and kept to the transaction's end, and the
+refusal rolls the transaction back, the `INSERT` or `UPDATE` with it; in memory the storage's monitor, under
+which one unit runs at a time, and the rows are restored; on ClickHouse a unit holds no lock and has written
+into its own view only, so it ends without a block. The lock orders the unit with the other units of the owner;
+the switch is published without it, so on every store the second judgement is of what is published at that
+instant, no more.
+
+What stays, recorded: a switch published off after the second judgement is not seen by the unit, so also one
+published between the unit's commit and the route's renewal of the session (`AccountPlane.authed(renew = true)`,
+which reads the configuration again and answers `401`). The row is then committed, or the revocation applied,
+behind the refusal without the secret. The contract pins exactly that on the three stores.
+
+Which other units could judge a second time (they write after a read of the switch), and whether they do:
+
+| Unit | Reads the switch | Writes after it | Second judgement |
+|---|---|---|---|
+| `issue`, `revoke` | first statement of the unit | the token row | yes, when the write returned |
+| the dispatcher's units (sign-in, sign-up, redemption, recovery, every authenticated imperative operation) | first statement of the unit | yes | none: the reply is the unit's own outcome and no route judges after it, so reply and rows agree (an operation that ran just before the switch) |
+| an indexing request | when the core reads the directory, under the owners' locks and before the write (the admitted snapshot compared) | the preference | none after the write; the reply is the unit's own |
+| declared sign-in | first statement of the unit | the session | does not apply: a declared user's standing does not depend on the switch |
+| sign-out (`logout`), the end of a replaced session | before the unit; in the unit | the session deleted | none; the reply is the unit's own |
+| account read | before the unit | nothing | does not apply |
 
 `AccountReplies.write` (package `ponygirls.auth.http4s`) writes a dispatcher reply after its transaction committed, for a
 service that keeps its own account boundary: status and body through the service's responder, `Retry-After`, the
@@ -899,6 +922,13 @@ The same contracts run a third time on an owned ClickHouse server, in the suites
 | `IndexingPreferencesContract` | `IndexingPreferences` | `MemoryIndexingPreferences` | `IndexingPreferenceSql.store` | `PreferenceRows` |
 | `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` | `ClickHouseAccountStorage` |
 | `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes, and no call of a unit takes a password hasher (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage`; and of its own: each unit is one unit of a composition's lock and lets what the work throws pass through it, `held` answers as a reading unit and refuses a caller without the lock, `checked` runs the rule once, in the lock, before the reconciliation, and a refused one leaves the directory as it was | `SharedAccountStorage`, a connection for each unit of work; and of its own: `reads(connection)` reads what its owner's transaction wrote before it commits, ends nothing, and equals a reading unit afterwards | `ClickHouseAccountStorage`, units side by side |
+
+The second judgement (Q299) is held on the three stores by steps of the observed store inside the unit that issues or
+revokes: the switch is published off when the unit calls the store for its write (it has read the configuration and
+has yet to take the owner's exclusion: what is published while a unit waits for its owner's lock) and when that call
+has returned; in each case the issue and the revocation are `401`, no row of the issue exists and the token of the
+revocation is listed as it was and authenticates. A further case pins what stays: published when the transaction has
+committed, the switch leaves the row, and the revocation, behind the `401`.
 
 The master switch published off when a unit begins (Q280, A) is held by `AccountPlaneContract` on the three stores, by
 a step of the observed store that publishes the configuration when the unit of the given number begins: a token issue

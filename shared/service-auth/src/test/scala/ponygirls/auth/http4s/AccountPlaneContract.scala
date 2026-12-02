@@ -164,6 +164,14 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     /** Runs once, to its end, when the next transaction begins and before its work: a step in units of work of its own.
       * A unit of work that only reads passes it by. */
     val beforeTransaction = new AtomicReference[IO[Unit]](IO.unit)
+    /** Each runs once, inside the next transaction that issues or revokes a token, after that unit read the
+      * configuration and found the session. `beforeWrite`: when the unit calls the store for the issue or the
+      * revocation, before the store takes the owner's exclusion and writes; what is published while a unit waits for
+      * its owner's lock is published here. `afterWrite`: when that call returned, before the unit ends. */
+    val beforeWrite = new AtomicReference[() => Unit](() => ())
+    val afterWrite = new AtomicReference[() => Unit](() => ())
+    /** Runs once, when the next transaction has ended committed, before its caller goes on. */
+    val onceCommitted = new AtomicReference[IO[Unit]](IO.unit)
     /** The number of a transaction that fails before it starts; 0 for none. */
     val failing = new AtomicInteger
     /** The units of work whose work is running: a unit is open from the first call of its work to its return or throw. */
@@ -185,7 +193,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       val result = work(recording)
       if (failBeforeCommit.get && recording.indexed) throw new IllegalStateException("synthetic failure before commit")
       result
-    }))
+    })).flatTap(_ => IO.defer(onceCommitted.getAndSet(IO.unit)))
     def read[A](work: AccountReads => A): IO[A] = numbered(underlying.read(counted(work)))
     private final class Recording(store: AccountStore) extends AccountStore {
       var indexed = false
@@ -199,8 +207,14 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       def logout(users: Vector[AccountUser], secret: String): Unit = store.logout(users, secret)
       def tokens(owner: String): Vector[AccountToken] = store.tokens(owner)
       def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean = store.administrator(settings, declared, userId)
-      def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = store.issue(users, session, name)
-      def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = store.revoke(users, session, id)
+      private def written[A](write: => A): A = {
+        beforeWrite.getAndSet(() => ()).apply()
+        val result = write
+        afterWrite.getAndSet(() => ()).apply()
+        result
+      }
+      def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = written(store.issue(users, session, name))
+      def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = written(store.revoke(users, session, id))
       def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
           derived: Derived, clock: Clock, record: LifecycleRecord): ImperativeAccounts = store.imperative(settings, declared, directory, derived, clock, record)
       def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = {
@@ -898,6 +912,73 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     assertEquals((suspended, tokenRows(w, "carol"), authenticates(racedSecret)),
       (Vector("control" -> "revoked", "raced" -> "active"), Vector("control" -> "revoked", "raced" -> "active"), true),
       "a refused revocation revoked the token: carol's rows while the switch was off and once it is on again, and whether the token's secret authenticates then")
+  }}
+  // The unit reads the configuration first, and the switch can be published off after that read (owner decision
+  // Q299): while the unit waits for the owner's lock, or after its write. The unit judges the switch again when the
+  // write returned, and a unit that finds it off is refused there and leaves nothing.
+
+  /** Carol with a session and the tokens `control` and `kept`: her headers, her cookie, the id and the secret of `kept`. */
+  private def withTokens(w: World): (Vector[(String, String)], String, String, String) = {
+    w.snapshot.set(selfService)
+    val cookie = cookieOf(signUp(w, "carol", requireTotp = false)).getOrElse(fail("session cookie expected"))
+    val owner = json :+ session(cookie) :+ actor("carol")
+    def issued(name: String): (String, String) = {
+      val (response, body) = w.run(Method.POST, IssuePath, issuing(name), owner*)
+      assertEquals(response.status, Status.Ok, name)
+      (body.hcursor.downField("token").get[String]("id").getOrElse(fail("a token id expected")), body.hcursor.get[String]("secret").getOrElse(fail("a secret expected")))
+    }
+    issued("control")
+    val (kept, secret) = issued("kept")
+    (owner, cookie, kept, secret)
+  }
+  private def authenticatesAs(w: World, user: String, secret: String): Boolean =
+    w.service.resolve(_ => Presented(secret, false, true)).attempt.unsafeRunSync().exists(_.authority.userId == user)
+  /** `request` with the switch published off by `hook` of the observed store, once; the reply as [[RefusedInside]] states it. */
+  private def suspendedBy(w: World, hook: AtomicReference[() => Unit])(request: => (Response[IO], Json)): (Status, Option[String], Boolean, Boolean) = {
+    val made = new AtomicBoolean(false)
+    hook.set(() => { w.snapshot.set(switchedOff); made.set(true) })
+    val (response, body) = request
+    (response.status, code(body), body.hcursor.downField("secret").failed && setCookie(response).isEmpty, made.get)
+  }
+  Vector[(String, World => AtomicReference[() => Unit])](
+    "while its unit had yet to take the owner's exclusion for the write" -> (_.store.beforeWrite),
+    "after its write returned and before its unit ended" -> (_.store.afterWrite)).foreach { (moment, hook) =>
+    test(s"a token issue and a revocation whose account the master switch suspended $moment are refused there, and nothing of them stays: once " +
+        "the switch is on again no row of the issue is listed, and the token of the revocation is listed as it was and authenticates") { world() { w =>
+      val (owner, cookie, kept, secret) = withTokens(w)
+      val issue = suspendedBy(w, hook(w))(w.run(Method.POST, IssuePath, issuing("raced"), owner*))
+      val afterIssue = tokenRows(w, "carol")
+      w.snapshot.set(selfService)
+      val revocation = suspendedBy(w, hook(w))(w.run(Method.POST, s"$IssuePath/$kept/revoke", Some("{}"), owner*))
+      w.snapshot.set(selfService)
+      assertEquals((issue, revocation), (RefusedInside, RefusedInside), "the replies to the issue and to the revocation: status, code, neither secret nor cookie, " +
+        "the switch published inside the unit")
+      assertEquals((afterIssue, tokenRows(w, "carol"), listedTokens(w, cookie), authenticatesAs(w, "carol", secret)),
+        (Vector("control" -> "active", "kept" -> "active"), Vector("control" -> "active", "kept" -> "active"), (Status.Ok, Vector("control", "kept")), true),
+        "a refused issue left a row, or a refused revocation was applied: carol's rows after the issue and at the end, the tokens her account read lists, " +
+        "and whether the secret of the token to be revoked authenticates")
+    }}
+  }
+  test("recorded, not closed: a token issue and a revocation whose account the master switch suspended after their unit committed and before the " +
+      "route renewed the session are answered 401, and the row of the issue is kept and the revocation applied") { world() { w =>
+    val (owner, cookie, kept, secret) = withTokens(w)
+    // The route reads the configuration for the renewal before the renewal's unit of work begins: the switch is
+    // published when the transaction of the issue or of the revocation has committed.
+    def late(request: => (Response[IO], Json)): (Status, Option[String], Boolean, Boolean) = {
+      val made = new AtomicBoolean(false)
+      w.store.onceCommitted.set(IO { w.snapshot.set(switchedOff); made.set(true) })
+      val (response, body) = request
+      (response.status, code(body), body.hcursor.downField("secret").failed && setCookie(response).isEmpty, made.get)
+    }
+    val issue = late(w.run(Method.POST, IssuePath, issuing("late"), owner*))
+    w.snapshot.set(selfService)
+    val revocation = late(w.run(Method.POST, s"$IssuePath/$kept/revoke", Some("{}"), owner*))
+    w.snapshot.set(selfService)
+    assertEquals((issue, revocation), (RefusedInside, RefusedInside))
+    assertEquals((tokenRows(w, "carol"), listedTokens(w, cookie), authenticatesAs(w, "carol", secret)),
+      (Vector("control" -> "active", "kept" -> "revoked", "late" -> "active"), (Status.Ok, Vector("control", "kept", "late")), false),
+      "what a switch published off between the commit and the renewal leaves: carol's rows, the tokens her account read lists, and whether the " +
+      "revoked token's secret authenticates")
   }}
   /** `request` with the master switch published off when its unit of work number `unit` begins, counted from the
     * request's first, those that only read included (a step of the observed store): for an operation that derives, the
