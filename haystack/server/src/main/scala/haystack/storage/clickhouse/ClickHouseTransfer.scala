@@ -52,6 +52,9 @@ private[clickhouse] final class ClickHouseExport(engine: ClickHouseEngine, bound
   /** A store on the engine has no name of its own: the project it is bound to stands for it, and what it holds is what
     * tells two such stores apart. */
   val origin: String = "clickhouse/" + activityProject
+  /** No tool leaves a store on the engine for another one: one that was left for its source is not exported at all
+    * (`ClickHouseStorage.exporting` refuses its layout). */
+  val retirement: Option[haystack.storage.Retirement] = None
   private def at[A](work: ReadView => A): IO[A] = engine.read { view =>
     if (view.head != head) throw TransferRefused(TransferRefusal.SourceChanged)
     work(view)
