@@ -55,7 +55,7 @@ final class ClickHouseStartTest extends munit.FunSuite {
     val users = List("a", "b", "c")
     assertEquals(rows.keySet, Set("ch.layout" -> "chronicle", "ch.epoch" -> "security", "ch.epoch" -> "indexing", "ch.space" -> profile.embedding.id, "ch.profile" -> profile.profile) ++
       users.flatMap(user => List("ch.user" -> user, "ch.login" -> user, "ch.target" -> user)))
-    assertEquals(rows("ch.layout" -> "chronicle"), ("1", 1L, 1L))
+    assertEquals(rows("ch.layout" -> "chronicle"), (ChronicleKinds.LayoutVersion.toString, ChronicleKinds.LayoutVersion.toLong, 1L))
     assertEquals(List("security", "indexing").map(key => rows("ch.epoch" -> key)), List(("", 0L, 1L), ("", 0L, 1L)))
     assertEquals(users.map(user => rows("ch.login" -> user)._1), users)
     assertEquals(users.map(user => rows("ch.target" -> user)._2), List(0L, 0L, 0L))
@@ -97,24 +97,26 @@ final class ClickHouseStartTest extends munit.FunSuite {
 
   test("a store of another layout is refused migration-required before any other row of it is read, and nothing is written: one that holds the layout's row alone and one this release laid out") { ClickHouseFixture { fixture =>
     val storage = fixture.storage()
+    // The number after this release's: a layout this code does not know.
+    val another = (ChronicleKinds.LayoutVersion + 1).toString
     def refused(body: String): Unit = {
       storage.writing(_.put(Row("ch.layout", "chronicle", body, Columns.empty)))
       val before = (state(fixture), slots(fixture))
       val lines = mutable.ListBuffer.empty[String]
       val refusal = intercept[DomainError](storage.start(base, line => { lines += line; () }))
       assertEquals(refusal.code, "migration-required", body)
-      assert(refusal.detail.contains(s"layout $body,") && refusal.detail.contains("layout 1:"), refusal.detail)
+      assert(refusal.detail.contains(s"layout $body,") && refusal.detail.contains(s"layout ${ChronicleKinds.LayoutVersion}:"), refusal.detail)
       assertEquals((state(fixture), slots(fixture), lines.toList), (before._1, before._2, Nil), body)
     }
     // The engine's tables with the layout's row of another release, and nothing else.
     assertEquals(code(storage.start(meanwhile(base)(throw DomainError("config", "refused before its first put")), _ => ())), "config")
-    List("2", "0", "1/importing").foreach(refused)
+    List(another, "0", s"${ChronicleKinds.LayoutVersion}/importing").foreach(refused)
     // Laid out by this release, then found under another number: its rows are of a layout this code does not know, and
     // one of them cannot be read at all.
     storage.writing(_.delete("ch.layout", "chronicle"))
     assertEquals(started(storage, base), filled)
     storage.writing(_.put(Row("ch.user", "a", "a row of another layout", Columns.empty)))
-    List("2", "10").foreach(refused)
+    List(another, "10").foreach(refused)
     // Under its own number the start reads the rows, and the one it cannot read is the store's fault.
     storage.writing(_.put(LayoutRow.row(ChronicleKinds.LayoutVersion)))
     assertEquals(intercept[StorageFailure](storage.start(base, _ => ())).failureClass, StorageFailureClass.Fault)
@@ -256,5 +258,21 @@ final class ClickHouseStartTest extends munit.FunSuite {
   test("what the lifecycle does not have yet says so: the reseed and the two counts of imperative accounts") { ClickHouseFixture { fixture =>
     val storage = fixture.storage()
     List[() => Any](() => storage.reseedClaimOrder(), () => storage.activeImperativeAccounts(), () => storage.imperativeAccountsSealedByAnotherKey("key")).foreach(member => intercept[NotBuilt](member()))
+  }}
+  test("a start refuses a user whose id or login no key of this store can hold, before it puts a row, and takes one at the bound; the owner's keys of an ingest then fit the engine's") { ClickHouseFixture { fixture =>
+    val storage = fixture.storage()
+    assertEquals(started(storage, base), filled)
+    val before = (state(fixture), slots(fixture))
+    def named(id: String, login: String): ArchiveDeclaration = declared(config.copy(users = config.users :+ config.users.head.copy(id = id, login = login)))
+    List(named("x" * (Keys.MaxText + 1), "long-id"), named("long-login", "x" * (Keys.MaxText + 1)), named("/" * (Keys.MaxText / 3 + 1), "escaped")).foreach { declaration =>
+      val refusal = intercept[DomainError](storage.start(declaration, line => fail(s"a refused start reported $line")))
+      assertEquals((refusal.code, refusal.detail), ("config", "a user's id or login is too long for a key of this store"))
+      assertEquals((state(fixture), slots(fixture)), before)
+    }
+    // An owner at the bound whose every character is written as three: a user of the store, whose ingest is stored.
+    val owner = "/" * (Keys.MaxText / 3)
+    assertEquals(started(storage, named(owner, "at-the-bound")), filled)
+    val receipt = storage.ingest(owner, Fixtures.snapshot())
+    assertEquals((receipt.revision, storage.statuses(owner, 0, 100).jobs.map(_.id), storage.session(owner, receipt.sessionId).ownerId), (1, List(receipt.jobId), owner))
   }}
 }
