@@ -351,7 +351,11 @@ the engine's answer bound):
 - **A staged row** travels as one JSON object, of which the server takes 512 MiB at the most. A message (its value
   and its fold travel in one row, up to thirteen bytes for a character of its text, sixteen for a NUL the display
   projection wrote out) or a raw row that would travel in more is refused before any row is staged, with the class
-  `UnitTooLarge` (state `staged-row`). Held with the bound lowered; a row of that size was not sent.
+  `UnitTooLarge` (state `staged-row`). A message is measured by its stored value, which holds its every field: the
+  rules of a request bound a message's id and not its timestamp, so a short text can stand in a long row. (Measured
+  by its text alone, such a row was sent; beyond the server's bound the `INSERT` fails `store-unavailable`, which a
+  caller takes for a store that may take the request later, and a collector would repeat a request that can never
+  succeed.) Held with the bound lowered; a row of that size was not sent.
 - **The block** is then far below the engine's bounds of a unit (1 048 448 rows, 256 MiB): an ingest cannot reach
   them in production. With the bound of a block lowered, the engine's own `unit-too-large` leaves nothing either.
 - **Time.** The unit of an ingest is four statements, or five for a source of more than 64 jobs; the 60 s of a unit
