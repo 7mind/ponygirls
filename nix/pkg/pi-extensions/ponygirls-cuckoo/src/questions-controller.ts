@@ -167,10 +167,11 @@ export class QuestionsController {
       const draft = this.drafts[scope];
       const own = new Set(this.snapshot.layers[scope].questions.map(item => item.id));
       const seen = new Set([...resolveQuestions(this.snapshot.builtIn, this.snapshot.layers, scope).map(item => item.id), ...draft.added.map(item => item.id)]);
+      const added = draft.added.filter(item => !own.has(item.id));
       const next: ScopeDraft = {
-        added: draft.added.filter(item => !own.has(item.id)),
+        added,
         edited: new Map([...draft.edited].filter(([id]) => own.has(id))),
-        removed: new Set([...draft.removed].filter(id => own.has(id))),
+        removed: new Set([...draft.removed].filter(id => own.has(id) || added.some(item => item.id === id))),
         switches: new Map([...draft.switches].filter(([id]) => seen.has(id))),
       };
       try { this.preview(scope, next); this.drafts[scope] = next; }

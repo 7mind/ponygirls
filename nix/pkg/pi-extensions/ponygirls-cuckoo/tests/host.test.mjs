@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import * as sdk from '@earendil-works/pi-coding-agent';
+import { homeRelative } from '@ponygirls/pi-ui';
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai';
 import { checkpoints, historyText } from '../src/report.ts';
 import { COMMENT_RESPONSE_TYPE, COMMENT_TYPE, COMMENTS_TYPE, commentRecord, savedComments, undeliveredComments } from '../src/comments.ts';
@@ -537,6 +538,21 @@ test('real Pi without a questions file asks the built-in question that ships swi
   assert.doesNotMatch(JSON.stringify(f.contexts.at(-1).messages.at(-1)), /Standing questions as JSON/);
   assert.equal(checkpoints(f.manager.getBranch())[2].error, null); assert.equal(checkpoints(f.manager.getBranch())[2].report.answers, null);
   assert.equal(f.replies.length, 0); assert.deepEqual(f.errors, []);
+});
+
+test('real Pi questions pane names where each scope is saved, also when the working directory is the agent directory', { timeout: 20000 }, async t => {
+  const f = await terminalFixture(t);
+  const shown = f.session.prompt('/cuckoo questions'); await until(() => f.views.length > 0 && !f.views.at(-1).closed, 'the questions pane');
+  const pane = f.views.at(-1).component;
+  const scopeLine = () => pane.render(120).map(line => line.replace(/\x1b\[[0-9;]*m/g, '').trimEnd()).find(line => line.startsWith('Saved to') || line.startsWith('Applies to'));
+  assert.equal(scopeLine(), 'Applies to this session only.');
+  pane.handleInput('\t');
+  assert.equal(scopeLine(), 'Saved to .pi');
+  // This fixture's working directory is its agent directory: the global layer's directory relative to it is empty.
+  pane.handleInput('\t');
+  assert.equal(scopeLine(), `Saved to ${homeRelative(f.dir, homedir())}`);
+  pane.handleInput('\x1b'); await shown;
+  assert.deepEqual(f.errors, []);
 });
 
 test('real Pi report comments made while idle are kept in the session file and the model responds to them at once, exactly once', { timeout: 20000 }, async t => {

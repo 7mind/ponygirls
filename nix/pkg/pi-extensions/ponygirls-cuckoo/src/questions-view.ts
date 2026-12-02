@@ -71,7 +71,7 @@ function appliedKeys(state: QuestionsState): AppliedKeys {
   const present = editable && row !== undefined && row.change !== 'removed';
   return {
     toggle: present, inherit: present && row.overridden, edit: present && row.owned,
-    remove: present && row.owned, restore: editable && row !== undefined && row.change === 'removed', add: editable && scope.room,
+    remove: present && row.owned, restore: editable && row !== undefined && row.change === 'removed' && scope.room, add: editable && scope.room,
     save: editable && scope.changes > 0, discard: state.scopes.some(item => item.changes > 0),
   };
 }
