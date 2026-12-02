@@ -1,4 +1,5 @@
 import { renderMarkdown } from './markdown.js';
+import { markdownWidth } from './markdown-width.js';
 import { makeMarkdownPdf, markdownPdfFilename, PdfExportError, VIEWER_UI_ATTRIBUTE } from './markdown-pdf.js';
 import DOMPurify from 'dompurify';
 import mermaid from 'mermaid';
@@ -132,9 +133,14 @@ function segmented(label, options, select) {
 /** − / % / + and Fit | Actual size for one image; `fitHeight` applies any height limit of Fit. */
 function zoomControls(img, fitHeight) {
   const percent = element('span', null, 'tool-value'); percent.setAttribute('aria-live', 'polite');
-  const show = () => { if (img.naturalWidth) percent.textContent = `${Math.round(img.getBoundingClientRect().width / img.naturalWidth * PERCENT)} %`; };
-  const width = value => { img.classList.remove('is-fit'); img.style.removeProperty('max-height'); img.style.setProperty('width', `${Math.max(1, value)}px`); show(); };
-  const fit = () => { img.classList.add('is-fit'); img.style.removeProperty('width'); fitHeight(); show(); };
+  const show = () => {
+    const width = img.getBoundingClientRect().width;
+    if (!img.naturalWidth || !width) return;
+    const label = `${Math.round(width / img.naturalWidth * PERCENT)} %`;
+    if (percent.textContent !== label) percent.textContent = label;
+  };
+  const width = value => { img.classList.remove('is-fit'); img.style.removeProperty('max-height'); img.style.setProperty('width', `${Math.max(1, value)}px`); };
+  const fit = () => { img.classList.add('is-fit'); img.style.removeProperty('width'); fitHeight(); };
   const mode = segmented('Image size', [['fit', 'Fit'], ['actual', 'Actual size']], value => {
     mode.press(value);
     if (value === 'fit') fit(); else width(img.naturalWidth);
@@ -147,7 +153,9 @@ function zoomControls(img, fitHeight) {
   img.classList.add('is-fit');
   mode.press('fit');
   img.addEventListener('load', show);
-  addEventListener('resize', () => { if (img.classList.contains('is-fit')) fitHeight(); show(); });
+  // Inline diagrams can resize when their Markdown column changes, without a window resize.
+  new ResizeObserver(show).observe(img);
+  addEventListener('resize', () => { if (img.classList.contains('is-fit')) fitHeight(); });
   return [textButton(MINUS_SIGN, 'Zoom out', () => zoom(1 / ZOOM_STEP)), percent, iconButton('plus', 'Zoom in', () => zoom(ZOOM_STEP)),
     element('span', null, 'vr'), mode.group];
 }
@@ -318,7 +326,7 @@ function rawCopy(text, success, failure) {
   bindCopy(copy, text, success, failure);
 }
 /** The bar's two-way switch between a rendered and a raw panel; returns select('rendered' | 'raw'). */
-function viewModes(label, renderedLabel, rendered, raw) {
+function viewModes(label, renderedLabel, rendered, raw, onSelect) {
   const modes = document.querySelector('#view-mode');
   const buttons = [...modes.querySelectorAll('button')];
   modes.setAttribute('aria-label', label);
@@ -326,8 +334,10 @@ function viewModes(label, renderedLabel, rendered, raw) {
   const select = mode => {
     for (const b of buttons) b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
     rendered.hidden = mode !== 'rendered'; raw.hidden = mode !== 'raw';
+    if (onSelect) onSelect(mode);
   };
   for (const b of buttons) b.addEventListener('click', () => select(b.dataset.mode));
+  select('rendered');
   modes.hidden = false;
   return select;
 }
@@ -343,7 +353,8 @@ function markdownControls(text) {
   source.setAttribute('aria-label', 'Raw Markdown'); source.tabIndex = 0;
   content.append(preview, source);
   if (embedded) return preview;
-  viewModes('Markdown view', 'Rendered', preview, source);
+  const setWidthView = markdownWidth(document.querySelector('.viewer-bar [data-document-width]'), preview, toast);
+  viewModes('Markdown view', 'Rendered', preview, source, setWidthView);
   rawCopy(text, 'Raw Markdown copied.', SELECT_RAW);
   return preview;
 }
@@ -617,7 +628,6 @@ function textFile(fetched, source) {
   let showLines = () => {};
   if (rendered) {
     const select = viewModes(...modes, rendered, raw);
-    select('rendered');
     // A view that is not made of the file's lines gives way to the raw text when lines are addressed.
     if (!lineViews.includes(rendered)) showLines = () => select('raw');
   }
