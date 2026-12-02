@@ -234,6 +234,26 @@ and read whole by whoever reads it: no row type has a default, and a stored row 
 | In memory | fields of the rows | none |
 | ClickHouse | fields of the bodies: `expires` (an instant or `null`) of a session, `scopes` and `managed` of a token. Account layout 2 | A store of layout 1 is refused by `initialize`, `config`, and no upgrade exists: it is made again (none holds data that matters; `shared/service-auth-clickhouse/README.md`) |
 
+**A first start of this release on a database** (one whose account tables lack the columns). `AccountSql.initialize`
+sends, after its three `CREATE TABLE IF NOT EXISTS` and one read of the catalog, `ALTER TABLE ponygirls_account_sessions
+ADD COLUMN expires_at timestamptz` and `ALTER TABLE ponygirls_account_tokens ADD COLUMN scopes ..., ADD COLUMN managed
+...`, and only then its two `CREATE INDEX IF NOT EXISTS`. Neither `ALTER` rewrites its table: measured once on the
+pinned PostgreSQL 18.7, with 1,000,000 sessions (182 MB) and 1,000,000 tokens (135 MB), the whole initialiser took 6 ms and
+both tables kept their files and sizes; rows written before read `{api}`, false and no end. Each `ALTER` holds
+`ACCESS EXCLUSIVE` on its table from that statement until the initialising transaction ends, which is the service's
+migration transaction: for that long every unit that touches the table waits. The order of the locks: `ACCESS EXCLUSIVE`
+is asked while the transaction holds nothing on the table (the index statements, each of which takes `SHARE` on its
+table and keeps it, come last), so a serving unit that has read a table and then writes it is let through and the
+`ALTER` waits for it (two cases of `PostgresAccountSuite`, the order forced by a held unit; with the index statements
+first, as this code was for a day, that unit was ended with `40P01` at once). The sessions' table is altered first, the
+order in which the account units reach the two tables. One shape remains, run and not removed: a unit that holds the
+tokens' table and then needs the sessions' (a sign-in whose password is first looked up as a bearer's secret,
+`BearerSecretPasswords.Refused`) beside an initialiser that has altered the sessions' table and waits for the tokens':
+PostgreSQL ends one of the two after `deadlock_timeout` (1 s), the start or the request. **So: make the first start of this release with no other process of the service serving on the database (the previous release, a stand-by, a second host): beside one, a single request of that process or the start itself may fail once with a deadlock that PostgreSQL ends (`40P01`), and is made again.** On every later
+start the initialiser sends the statements of before and the catalog's read, which takes `ACCESS SHARE` on
+`pg_attribute` and its indexes and nothing on the two tables; the locks it holds at its end are those of before (`SHARE`
+on the two tables, from the index statements).
+
 What the stores refuse of the new values is what the table refuses: U+0000 in a scope (a fault, as in any text). A
 list without a scope, an end in the past, any `managed` are rows; what a list of scopes is, is the account logic's
 rule. PostgreSQL keeps an end to the microsecond, as a creation time.
@@ -249,11 +269,14 @@ no default: a service states every rule, or the standard value.
 | `scopes`: which lists a service admits for a token it issues | `AccountScopes.Api` and no other list | the service's predicate. Whatever it admits, a list is one to sixteen distinct non-empty texts without control characters. The library keeps the list in its order and answers it unchanged (`issue`, `tokens`); it compares no scope and derives no right from one. A refused list is `invalid` before any lock and any write |
 | `tokenIds`: the id of an issued token | `Prefixed`: `issued-` and a random UUID | `Uuid`: a random UUID in its canonical text. The library never reads an id's form |
 | `ownerTokens`: what its owner's state means for a token | `Revoked`: an installation revokes the issued tokens of every owner of its scope that is not eligible, and so does the imperative core when an administrator disables an account; they stay revoked. A bearer authenticates only while its owner is eligible and the owner's entry is the one last installed (the fingerprint) | `Gated`: nothing revokes a token for its owner's state; a bearer is refused exactly while its owner is not eligible in the directory of the check, and authenticates again once it is; the fingerprint is not asked for a token (it still binds every session). **`Gated` does not fence a process whose declaration is older**: one that still has an owner enabled whom a later installation disabled accepts that owner's tokens. A service that chooses it must gate every check of a token, in the unit of the check, by state that the installing unit writes |
-| `revokedKept`: how many revoked issued tokens of an owner stay | 100, the newest by creation time and then id; the others are removed when one more token of the owner is revoked | any number from 0; `Int.MaxValue` keeps all |
-| `issuedNames`: the name of an issued token | `NoControl`: 1 to 128 characters, none a control character | `AnyText`: 1 to 128 characters, any but U+0000 |
 | `bearerForm`: which presented values are looked up as a token's secret | `Canonical`: 43 characters of base64url that decode to 32 bytes, the form of the secrets the library makes | `Also(form)`: the canonical form, and besides it what the service's predicate admits. The lookup is by SHA-256 digest whatever the form, so a wider form admits nothing that has no row. The form must cover the secret of every stored managed row: it states the characters and lengths of the configured secrets and no rule the configuration applies besides when it reads one (a count of distinct characters), or a row stored under an earlier rule is never looked up |
 
 "Eligible" is the library's one predicate for an owner: enabled, and a human. No rule changes these:
+
+- **The name of an issued token** is 1 to 128 characters, none of them a control character: another name is `invalid`
+  before anything is written. It is the library's one rule of names, for every service (design, section 3 row 23).
+- **The revoked tokens kept.** Of an owner's revoked issued tokens the 100 newest stay, by creation time and then id;
+  the others are removed when one more token of the owner is revoked (design, section 3 row 22).
 
 - **A session's end.** A session is live only before its end, by the store's clock (`AccountRepository.now`:
   `SELECT clock_timestamp()` on the unit's connection, the rows' clock in memory, the stamp of the unit on ClickHouse),
@@ -980,18 +1003,19 @@ The same contracts run a third time on an owned ClickHouse server, in the suites
 | `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` | `ClickHouseAccountStorage` |
 | `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes, and no call of a unit takes a password hasher (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage`; and of its own: each unit is one unit of a composition's lock and lets what the work throws pass through it, `held` answers as a reading unit and refuses a caller without the lock, `checked` runs the rule once, in the lock, before the reconciliation, and a refused one leaves the directory as it was | `SharedAccountStorage`, a connection for each unit of work; and of its own: `reads(connection)` reads what its owner's transaction wrote before it commits, ends nothing, and equals a reading unit afterwards | `ClickHouseAccountStorage`, units side by side |
 
-The rows and the rules of a service's tokens are held on the three stores by `AccountRulesContract`, 11 cases that
+The rows and the rules of a service's tokens are held on the three stores by `AccountRulesContract`, 10 cases that
 `AccountContract` mixes in: the rows by every read; each rule under the standard value and under another (scopes, the
 form of ids, `Gated` beside `Revoked` with the directory that differs from the installed one and the older
-declaration `Gated` does not fence, the revoked tokens kept at 100 and at 3, 0 and all, the two rules of names, the
-form of a bearer's secret); a session's end by the store's clock with the account logic's clock far off in both
+declaration `Gated` does not fence, the form of a bearer's secret), and the library's own rule of the revoked tokens kept (the 100 newest, a managed one
+neither counted nor removed); a session's end by the store's clock with the account logic's clock far off in both
 directions and the clock's calls counted; a managed row; the limit over both kinds. `AccountStorageContract` holds on
 the three stores that a storage built without rules runs under the standard ones and one built under a service's
 applies them in every unit and in its `checked` installation, and that an administrator's
 disabling of an imperative account revokes its token under the standard rule and keeps and gates it under `Gated`,
 through the storage's own sessions for the core. PostgreSQL alone (`PostgresAccountSuite`): the initialiser on tables
-as an older binary made them (the two `ALTER TABLE` once, one catalog read, version 2, the older binary's inserts and
-reads afterwards), the two insert texts, the statements of a session's resolution with and without an end, and a
+as an older binary made them (the two `ALTER TABLE` once, before the index statements, one catalog read, version 2,
+the older binary's inserts and reads afterwards), the first start beside a serving unit that is held between its
+read and its write (two cases), the two insert texts, the statements of a session's resolution with and without an end, and a
 `scopes` that is no list of texts as a fault of the read. In memory alone (`MemoryAccountClockSuite`): the exact end,
 with the rows' clock moved. ClickHouse's own are in its module's README.
 
