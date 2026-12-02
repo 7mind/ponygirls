@@ -509,6 +509,34 @@ final class UploadBoundaryTest extends munit.FunSuite {
     }
   }
 
+  test("POST /api/ingest/uploads takes a declaration whose display strings hold U+0000 as POST /api/ingest takes the snapshot: 200 and an Open attempt, the same attempt when the open is sent again, and the committed session's title as the ingested one's") {
+    val config=Fixtures.config()
+    routes(config) { (app,graph,token) =>
+      val content=header(3)++pi("u1","s","user","question",1)
+      def nul(metadata: Metadata): Metadata = metadata.copy(title="nul \u0000 title",producer="pi\u0000",project=Some("p\u0000"),gitRemote=Some("r\u0000"),gitBranch=Some("b\u0000"),gitCommit=Some("c\u0000"),model=Some("m\u0000"),tags=List("t\u0000"))
+      val declared=declaration(source(),0,content,None); val open=Wire.encode(UploadOpen.codecJson,declared.copy(metadata=nul(declared.metadata))).noSpaces
+      val direct=request(source(),0,content); val snapshot=Wire.encode(IngestRequest.codecJson,direct.copy(metadata=nul(direct.metadata))).noSpaces
+      assert(open.contains("\\u0000") && snapshot.contains("\\u0000"),"the bodies carry the escape of U+0000")
+      for {
+        opened <- call(app,httpRequest(Method.POST,"/api/ingest/uploads",token,open))
+        again <- call(app,httpRequest(Method.POST,"/api/ingest/uploads",token,open))
+        ingested <- call(app,httpRequest(Method.POST,"/api/ingest",token,snapshot))
+        _ = assertEquals((opened._1,again._1,ingested._1),(Status.Ok,Status.Ok,Status.Ok),s"open: ${opened._2.take(200)}; again: ${again._2.take(200)}; ingest: ${ingested._2.take(200)}")
+        state=Wire.decode(UploadState.codecJson,Wire.parse(opened._2))
+        sent <- call(app,httpRequest(Method.POST,s"/api/ingest/uploads/${state.uploadId}/parts",token,Wire.encode(UploadPart.codecJson,part(0,content)).noSpaces))
+        committed <- call(app,httpRequest(Method.POST,s"/api/ingest/uploads/${state.uploadId}/commit",token,""))
+      } yield {
+        assertEquals((state.phase,state.receivedParts,Wire.decode(UploadState.codecJson,Wire.parse(again._2)).uploadId),(UploadPhase.Open,0,state.uploadId))
+        assertEquals((sent._1,committed._1),(Status.Ok,Status.Ok),committed._2.take(200))
+        val archive=graph.services.archive
+        val uploadedSession=archive.session("a",Wire.decode(IngestReceipt.codecJson,Wire.parse(committed._2)).sessionId)
+        val ingestedSession=archive.session("a",Wire.decode(IngestReceipt.codecJson,Wire.parse(ingested._2)).sessionId)
+        assertEquals(uploadedSession.metadata,ingestedSession.metadata)
+        assertEquals(uploadedSession.metadata.title,"nul \\u0000 title")
+      }
+    }
+  }
+
   test("a 9 MiB record goes alone in a large part through the admission permit; a record over maxRecordBytes is refused as record-too-large, a large part of two records as too-large") {
     val config=Fixtures.config().copy(maxRecordBytes=10L*mebibyte,maxFileBytes=64*mebibyte)
     routes(config) { (app,graph,token) =>
