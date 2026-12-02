@@ -9,7 +9,7 @@ export interface CommandSpec {
   readonly notes: string;
   readonly example: string;
 }
-const PAGE = ['offset', 'limit']; const CURSOR = ['cursor', 'limit']; const VIEW = ['revision', 'generation']; const FILTER = ['project', 'branch', 'after', 'before', 'tag'];
+const PAGE = ['offset', 'limit']; const CURSOR = ['cursor', 'limit']; const VIEW = ['revision', 'generation']; const FILTER = ['project', 'branch', 'after', 'before', 'tag']; const SCOPE = ['session', 'producer-session'];
 function command(path: string, arguments_: string, description: string, options: readonly string[], minimum: number, maximum: number, kind: CommandSpec['kind'], notes: string, example: string): CommandSpec {
   return { path, usage: `chronicle ${path}${arguments_ === '' ? '' : ` ${arguments_}`}`, description, options, minimum, maximum, kind, notes, example };
 }
@@ -27,7 +27,7 @@ const COMMANDS: readonly CommandSpec[] = [
   command('tokens mint', '--name NAME --scopes Read,Raw --secret-out NEW_PATH --yes', 'Issue a token, saving its one-time secret only to a new private file.', ['name', 'scopes'], 2, 2, 'direct', `${SESSION} Distinct Ingest,Read,Raw,OperateJobs scopes; Raw and OperateJobs require Read.`, 'chronicle tokens mint --name reader --scopes Read --secret-out /private/new-token --yes'),
   command('tokens revoke', 'TOKEN_UUID --yes', 'Revoke an issued account token.', [], 3, 3, 'direct', SESSION, `chronicle tokens revoke ${ID} --yes`),
   command('whoami', '', 'Show the identity of the selected credential.', [], 1, 1, 'operation', 'Auto uses a configured bearer token, otherwise the independent human session.', 'chronicle whoami'),
-  command('search', "'TEXT'", 'Search indexed sessions; hybrid is the default mode.', ['mode', ...FILTER, ...PAGE], 2, 2, 'operation', 'Without --mode, hybrid is sent; if the embedding service fails, one lexical retry runs with a stderr notice. An explicit --mode is never substituted. Counts retain ExactMatches/CandidateWindow and ranking limits.', "chronicle search 'deployment failure' --limit 20 --json"),
+  command('search', "'TEXT'", 'Search indexed sessions; hybrid is the default mode.', ['mode', ...FILTER, ...SCOPE, ...PAGE], 2, 2, 'operation', 'Scope: repeat --session UUID (Chronicle ids) and --producer-session ID (the producing tool\'s ids, e.g. $PI_SESSION_ID) to search only the sessions they name; a server without scoped search refuses them. Without --mode, hybrid is sent; if the embedding service fails, one lexical retry runs with a stderr notice. An explicit --mode is never substituted. Counts retain ExactMatches/CandidateWindow and ranking limits.', "chronicle search 'deployment failure' --limit 20 --json"),
   command('archive', "['EXPRESSION']", 'Search archived source evidence using the expression language.', [...CURSOR, 'sort', 'ascending', 'no-relevance'], 1, 2, 'operation', `${SESSION} Page limit 1..10 (default 10). Sorting defaults to LastTimestamp.`, "chronicle archive '' --limit 10"),
   command('session', 'UUID', 'Show full session metadata, source provenance and ContentView.', VIEW, 2, 2, 'operation', PIN, `chronicle session ${ID}`),
   ...['messages', 'chunks'].map(path => command(path, 'UUID', `Read a page of ${path} without truncating source text.`, [...VIEW, ...PAGE], 2, 2, 'operation', PIN, `chronicle ${path} ${ID} --revision 3 --offset 20`)),
@@ -38,8 +38,8 @@ const COMMANDS: readonly CommandSpec[] = [
   command('context', 'UUID --revision N --message ID --start BYTE --end BYTE', 'Read source context around a half-open UTF-8 byte span.', [...VIEW, 'message', 'start', 'end', 'before-bytes', 'after-bytes'], 2, 2, 'operation', 'Offsets are UTF-8 bytes, not terminal columns or JavaScript characters.', `chronicle context ${ID} --revision 3 --message message-id --start 0 --end 12`),
   command('raw', 'UUID [--revision N] [--output PATH|- [--file I]]', 'Read archived JSONL as encoded data, or download one raw file byte-exact.', ['revision', 'file', 'output'], 2, 2, 'operation', `${SESSION} Without --output: GetRaw (JSON, up to the server's raw read bound; no --revision = archive head). --output: a new file (never replaced; mode 0600) or - for stdout; 64 MiB range requests, SHA-256 verified. --file I selects the file of a revision with several. --timeout-ms bounds each range request (writing included); a busy server (503) is retried after its Retry-After, at most 5 requests per range. On stdout a digest mismatch exits 6 after the bytes: check the exit status.`, `chronicle raw ${ID} --revision 3 --output ./session.jsonl`),
   command('related', 'UUID', 'Find related sessions.', ['limit'], 2, 2, 'operation', 'Auto uses a configured bearer token, otherwise the independent human session.', `chronicle related ${ID} --limit 20`),
-  command('facets', '', 'Show facets for explicit search filters.', FILTER, 1, 1, 'operation', 'Repeat --tag for multiple tags.', 'chronicle facets --project example'),
-  command('tags', "'QUERY'", 'Search the bearer tag catalog.', [...CURSOR, ...FILTER], 2, 2, 'direct', "Bearer only (auto selects bearer). --cursor is the exact last tag, including ''.", "chronicle tags '' --limit 100"),
+  command('facets', '', 'Show facets for explicit search filters.', [...FILTER, ...SCOPE], 1, 1, 'operation', 'Repeat --tag for multiple tags; --session and --producer-session scope the counts to sessions as in search.', 'chronicle facets --project example'),
+  command('tags', "'QUERY'", 'Search the bearer tag catalog.', [...CURSOR, ...FILTER, ...SCOPE], 2, 2, 'direct', "Bearer only (auto selects bearer). --session and --producer-session scope the catalog to sessions as in search. --cursor is the exact last tag, including ''.", "chronicle tags '' --limit 100"),
   command('activity', "['EXPRESSION']", 'Read collector activity using the expression language.', [...CURSOR, 'sort', 'ascending'], 1, 2, 'operation', `${SESSION} Sorting defaults to CollectorId.`, "chronicle activity '' --limit 20"),
   command('jobs', "['EXPRESSION']", 'Read collection jobs using the expression language.', [...CURSOR, 'sort', 'ascending', 'scope', 'collector'], 1, 2, 'operation', `${JOBS} --scope Current|Historical|All. Mutation: jobs retry JOB_UUID --yes.`, "chronicle jobs '' --scope Current --limit 20"),
   command('jobs retry', 'JOB_UUID --yes', 'Deliberately retry the selected job.', [], 3, 3, 'operation', JOBS, `chronicle jobs retry ${ID} --yes`),
@@ -114,6 +114,7 @@ Discovery and retrieval:
   raw UUID [--revision N]        Raw JSONL fidelity as encoded data; no implicit extraction
   raw UUID [--revision N] --output PATH|- [--file I]   Byte-exact download of any size
   related UUID | facets         Facets/search filters: --project --branch --after --before --tag
+                                Scope to sessions: --session UUID, --producer-session ID (repeatable)
   tags 'QUERY' [--cursor TAG]   Bearer MCP tag catalog (auto selects bearer)
 
 Activity and management (session only except progress and the job operations):

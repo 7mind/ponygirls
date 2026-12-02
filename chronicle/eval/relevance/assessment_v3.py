@@ -310,6 +310,8 @@ def assess_cell(inputs: CellInputs):
             args = event['arguments']
             if isinstance(args, dict) and type(args.get('sessionId')) is str:
                 returned_sessions.add(args['sessionId'])
+            elif isinstance(args, dict) and 'producerSessionId' in args and type(event.get('sessionId')) is str:
+                returned_sessions.add(event['sessionId'])
         elif event['tool'] == 'get_session':
             session = result.get('session')
             if isinstance(session, dict) and type(session.get('id')) is str:

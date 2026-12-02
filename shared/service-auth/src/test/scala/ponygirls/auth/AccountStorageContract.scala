@@ -20,6 +20,9 @@ abstract class AccountStorageContract extends munit.FunSuite {
     * the store installs it with a rule of the service's own (one that admits everything here): the storage's `checked`
     * installation. */
   protected def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit
+  /** A storage over empty stores under a service's rules that tells `effects` what its units change beside the
+    * account rows, and the storage's `checked` installation (with a rule of the service's that admits everything). */
+  protected def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit
 
   private val keys = Files.createTempDirectory("account-storage-rules-")
   override def afterAll(): Unit = {
@@ -27,9 +30,10 @@ abstract class AccountStorageContract extends munit.FunSuite {
     super.afterAll()
   }
   private def refused(code: String)(unit: IO[Any]): Unit = assertEquals(intercept[AccountFailure](unit.unsafeRunSync()).code, code)
-  /** The rules of a service that differ from the standard ones in every value. */
+  /** The rules of a service that differ from the standard ones in every value about its tokens; its installations
+    * are the standard ones, and those that sweep have their own cases. */
   private val serviceRules = AccountRules(scopes = _.forall(Set("read", "raw")), tokenIds = TokenIds.Uuid, ownerTokens = OwnerTokens.Gated,
-    bearerForm = BearerForm.Also(_.startsWith("configured.")))
+    bearerForm = BearerForm.Also(_.startsWith("configured.")), installation = AccountInstallation.Scoped)
 
   protected val SyntheticPassword = "synthetic-storage-password-not-a-secret"
   protected lazy val users = Vector(AccountUser("alice", "human", "Alice", Some("alice"), Some(Password.hash(SyntheticPassword.toCharArray)), true, AccountOrigin.Declarative))
@@ -183,6 +187,203 @@ abstract class AccountStorageContract extends munit.FunSuite {
       (Vector(true), None, None)))
     withRules(AccountRules.standard.copy(ownerTokens = OwnerTokens.Gated))((storage, install) => assertEquals(scenario(storage, install), (Vector(false), None, Some("ivan"))))
   }
+
+  // ---- the operations and the hook of a service that keeps its own credential boundary (design `20261201-1843`,
+  // slice L2), through each store's own views: what the row-level contract states of them holds through the store. ----
+
+  /** What a service was told, by any thread, in order; an effect fails while its switch is on. */
+  private final class Told extends AccountEffects {
+    private val events = Vector.newBuilder[String]
+    @volatile var failInstalling = false
+    @volatile var failEnded = false
+    def installing(): Unit = synchronized {
+      events += "installing"
+      if (failInstalling) throw new IllegalStateException("synthetic failure of the service's effect")
+    }
+    def sessionEnded(owner: String, sessionId: String): Unit = synchronized {
+      events += s"sessionEnded:$owner:$sessionId"
+      if (failEnded) throw new IllegalStateException("synthetic failure of the service's effect")
+    }
+    def all: Vector[String] = synchronized(events.result())
+    def ended: Vector[String] = all.filter(_.startsWith("sessionEnded:"))
+    def installations: Int = all.count(_ == "installing")
+  }
+  /** Sessions of a service's own that pass every call on to the library's, and note that they were asked. */
+  private final class Front(library: AccountSessions, asked: java.util.concurrent.ConcurrentLinkedQueue[String]) extends AccountSessions {
+    def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = { asked.add("lockOwners"); library.lockOwners(declarative, imperative) }
+    def sessionOwner(secret: String): Option[String] = { asked.add("sessionOwner"); library.sessionOwner(secret) }
+    def live(session: AccountCredential): Boolean = { asked.add("live"); library.live(session) }
+    def establish(user: AccountUser, replaced: Option[String]): AccountSession = { asked.add(s"establish:${user.id}"); library.establish(user, replaced) }
+    def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = { asked.add(s"revokeSessions:$userId"); library.revokeSessions(userId, keep) }
+    def revokeTokens(userId: String): Unit = { asked.add(s"revokeTokens:$userId"); library.revokeTokens(userId) }
+    def activated(user: AccountUser): Unit = { asked.add(s"activated:${user.id}"); library.activated(user) }
+    def updated(user: AccountUser): Unit = { asked.add(s"updated:${user.id}:${user.enabled}"); library.updated(user) }
+    override def adminChanged(userId: String): Unit = { asked.add(s"adminChanged:$userId"); library.adminChanged(userId) }
+  }
+  private def snapshot(directory: DeclaredDirectory, imperative: Option[ImperativeSettings]): PlaneSnapshot =
+    PlaneSnapshot(directory.users, directory, imperative, ConfiguredTokens.perCheck(Vector.empty, DigestReader.Bounded))
+  private def own(installation: DeclaredInstallation[PlaneSnapshot], directory: DeclaredDirectory, imperative: Option[ImperativeSettings]): IO[Unit] = installation match {
+    case DeclaredInstallation.Own(install) => install(snapshot(directory, imperative))
+    case DeclaredInstallation.Reconciled => fail("no installation of the storage's own")
+  }
+  private val SecondFactor = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+
+  test("the views of every store state the operations of a service's own boundary: an installation with managed tokens, lockOwners, pin and endSession on the store, live and grant on the reads; a view that states nothing of one refuses it") {
+    val told = new Told
+    withEffects(serviceRules, told) { (storage, _) =>
+      val secret = "configured.synthetic-managed-secret"
+      val managed = ManagedToken("11111111-2222-4333-8444-555555555555", "alice", Secrets.digest(secret), "Managed by configuration", Vector("read", "raw"))
+      storage.transaction(_.install(None, declared, users, Some(Vector(managed)))).unsafeRunSync()
+      val session = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None)).unsafeRunSync().session
+      // The reads: the grant by the secret and by the credential, and live by the kind.
+      val (bySecret, byCredential, sessionLive, tokenLive, crossed) = storage.read { reads =>
+        val grant = reads.grant(users, secret)
+        (grant, grant.flatMap(found => reads.grant(users, found.credential)), reads.live(users, session.credential), grant.map(found => reads.live(users, found.credential)),
+          reads.live(users, session.credential.copy(browser = false)))
+      }.unsafeRunSync()
+      assertEquals(bySecret, Some(AccountGrant(AccountCredential("alice", "human", managed.id, managed.digest, false), Vector("read", "raw"), true)))
+      assertEquals((byCredential, sessionLive, tokenLive, crossed), (bySecret, true, Some(true), false))
+      assertEquals(storage.read(_.tokens("alice")).unsafeRunSync().map(token => (token.id, token.source, token.scopes)), Vector((managed.id, "configured", Vector("read", "raw"))))
+      // A mint as a service makes one: the owner's exclusion first, then the session's pin, then the library's issue.
+      val (pinned, issued, pinnedToken) = storage.transaction { store =>
+        store.lockOwners(Vector("alice"), Vector.empty)
+        val live = store.pin(users, session.credential)
+        val token = store.issue(users, session.credential, "Minted", Vector("read"))
+        (live, token, store.grant(users, token.secret).map(grant => store.pin(users, grant.credential)))
+      }.unsafeRunSync()
+      assertEquals((pinned, pinnedToken, issued.token.scopes), (true, Some(true), Vector("read")))
+      refused("forbidden")(storage.transaction(_.revoke(users, session.credential, managed.id)))
+      // The sign-out by the credential; a second one finds no session.
+      storage.transaction(_.endSession(users, session.credential)).unsafeRunSync()
+      refused("unauthorized")(storage.transaction(_.endSession(users, session.credential)))
+      assertEquals(storage.transaction(store => (store.pin(users, session.credential), store.browser(users, session.secret))).unsafeRunSync(), (false, None))
+      assertEquals(told.all, Vector("installing", s"sessionEnded:alice:${session.credential.tokenId}"))
+      // The installation that lists no token removes the managed one; the issued one stays.
+      storage.transaction(_.install(None, declared, users, Some(Vector.empty))).unsafeRunSync()
+      assertEquals(storage.read(store => (store.grant(users, secret), store.tokens("alice").map(_.id))).unsafeRunSync(), (None, Vector(issued.token.id)))
+      // A view that wraps a store and states nothing of an operation refuses it: it must pass the call on.
+      val wrapped = storage.transaction { store =>
+        val view = new AccountStore {
+          export store.{directory, activeImperativeUsers, browser, bearer, tokens, administrator, installDeclared, loginReplacing, logout, revoke, imperative, indexing}
+          def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = store.issue(users, session, name)
+        }
+        Vector[() => Any](() => view.live(users, session.credential), () => view.grant(users, secret), () => view.pin(users, session.credential), () => view.endSession(users, session.credential),
+          () => view.lockOwners(Vector("alice"), Vector.empty), () => view.install(None, declared, users, None), () => view.sessions(() => users))
+          .map(call => scala.util.Try(call()).failed.toOption.map(_.getClass.getSimpleName))
+      }.unsafeRunSync()
+      assertEquals(wrapped.distinct, Vector(Some("UnsupportedOperationException")))
+    }
+  }
+
+  test("an effect is told inside the unit of work and takes effect with it or not at all: one that throws ends the unit, and nothing of the unit exists, the account rows included") {
+    val told = new Told
+    withEffects(AccountRules.standard, told) { (storage, checked) =>
+      val secret = Secrets.generate()
+      val managed = Some(Vector(ManagedToken("cfg-a", "alice", Secrets.digest(secret), "Managed", AccountScopes.Api)))
+      def unauthorized(): Unit = refused("unauthorized")(storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None)))
+      def failed(unit: IO[Any]): Unit = assertEquals(intercept[IllegalStateException](unit.unsafeRunSync()).getMessage, "synthetic failure of the service's effect")
+      // An installation whose effect throws installs nothing, by each of the store's installations: no fingerprint
+      // (the sign-in is refused) and no token.
+      told.failInstalling = true
+      failed(storage.transaction(_.install(None, declared, users, managed)))
+      failed(storage.transaction(_.installDeclared(declared, users)))
+      failed(own(checked, declared, None))
+      unauthorized()
+      assertEquals((told.installations, storage.read(store => (store.bearer(users, secret), store.tokens("alice"))).unsafeRunSync()), (3, (None, Vector.empty)))
+      told.failInstalling = false
+      storage.transaction(_.install(None, declared, users, managed)).unsafeRunSync()
+      own(checked, declared, None).unsafeRunSync()
+      assertEquals((told.installations, storage.read(_.bearer(users, secret)).unsafeRunSync().map(_.tokenId)), (5, Some("cfg-a")))
+      val session = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None)).unsafeRunSync().session
+      // A session's end whose effect throws does not end it, by either sign-out and by an installation.
+      told.failEnded = true
+      failed(storage.transaction(_.logout(users, session.secret)))
+      failed(storage.transaction(_.endSession(users, session.credential)))
+      failed(storage.transaction(_.installDeclared(DeclaredDirectory(Vector.empty, Set.empty), Vector.empty)))
+      assertEquals(storage.read(_.browser(users, session.secret)).unsafeRunSync(), Some(session.credential))
+      told.failEnded = false
+      storage.transaction(_.logout(users, session.secret)).unsafeRunSync()
+      assertEquals(storage.read(_.browser(users, session.secret)).unsafeRunSync(), None)
+      assertEquals(told.ended, Vector.fill(4)(s"sessionEnded:alice:${session.credential.tokenId}"))
+    }
+  }
+
+  test("the sweeping installation through the store, which is given whether the imperative accounts are on, by install and by the storage's checked installation: on, the session of an active imperative account stays; off, it ends and the service is told; an installation that is not given it is refused") {
+    import AccountTransferSupport.{MovableClock, Ports, Start}
+    val told = new Told
+    withEffects(AccountRules.standard.copy(installation = AccountInstallation.Sweeping), told) { (storage, checked) =>
+      val settings = AccountTransferSupport.unwritten(AccountTransferSupport.vault(keys)).settings
+      val clock = new MovableClock(Start)
+      def member(name: String): AccountSession = {
+        clock.advance(1)
+        Ports.imperative(storage, settings, declared, clock)(_.signup(name, s"$name@example.test", NewCredentials(SyntheticPassword, SecondFactor, Ports.code(SecondFactor, clock.now), requireTotp = false), None)) match {
+          case AccountOutcome.Completed(SignupResult.Active(signedIn)) => signedIn.session
+          case other => fail(s"the account was not activated: $other")
+        }
+      }
+      def live(session: AccountSession): Boolean = storage.read(store => store.browser(store.directory(Some(settings), declared), session.secret)).unsafeRunSync().nonEmpty
+      own(checked, declared, Some(settings)).unsafeRunSync()
+      val alice = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None)).unsafeRunSync().session
+      val (ivan, judy) = (member("ivan"), member("judy"))
+      // The accounts on, by both installations: nothing ends.
+      storage.transaction(_.install(Some(settings), declared, users, None)).unsafeRunSync()
+      own(checked, declared, Some(settings)).unsafeRunSync()
+      assertEquals((live(ivan), live(judy), live(alice), told.ended), (true, true, true, Vector.empty))
+      // It is not given whether they are on: refused, and nothing ends.
+      refused("config")(storage.transaction(_.installDeclared(declared, users)))
+      // The accounts off, by install: the sessions of both imperative accounts end, the declared user's stays.
+      storage.transaction(_.install(None, declared, users, None)).unsafeRunSync()
+      assertEquals((live(ivan), live(judy), live(alice)), (false, false, true))
+      assertEquals(told.ended.toSet, Set(s"sessionEnded:ivan:${ivan.credential.tokenId}", s"sessionEnded:judy:${judy.credential.tokenId}"))
+      // And by the storage's own installation: a session made since, by a process that has the accounts on.
+      val kate = member("kate")
+      own(checked, declared, None).unsafeRunSync()
+      assertEquals((live(kate), live(alice), told.ended.last, told.ended.size), (false, true, s"sessionEnded:kate:${kate.credential.tokenId}", 3))
+    }
+  }
+
+  test("a service puts sessions of its own in front of the library's and runs the imperative core over them: every call of the core reaches the library's through the service's, with the answers of the storage's own core, and the sessions the core has removed are told to the service") {
+    import AccountTransferSupport.{MovableClock, Ports, Start}
+    val administered = DeclaredDirectory(users, Set("alice"))
+    /** What the scenario answers, with the core `core` runs each operation by: the member's session before and after
+      * the administrator disables the account, and after it is enabled again. */
+    def scenario(storage: AccountStorage, settings: ImperativeSettings, core: (MovableClock, ImperativeAccounts => AccountOutcome[Any]) => Any): (Vector[Boolean], AccountSession) = {
+      val clock = new MovableClock(Start)
+      def run[A](work: ImperativeAccounts => AccountOutcome[A]): A = {
+        clock.advance(1)
+        core(clock, work) match {
+          case AccountOutcome.Completed(value) => value.asInstanceOf[A]
+          case other => fail(s"the core refused: $other")
+        }
+      }
+      def live(session: AccountSession): Boolean = storage.read(store => store.browser(store.directory(Some(settings), administered), session.secret)).unsafeRunSync().nonEmpty
+      storage.transaction(_.installDeclared(administered, users)).unsafeRunSync()
+      val admin = Ports.signIn(storage, users, "alice", SyntheticPassword)
+      val member = run(_.signup("ivan", "ivan@example.test", NewCredentials(SyntheticPassword, SecondFactor, Ports.code(SecondFactor, clock.now), requireTotp = false), None)) match {
+        case SignupResult.Active(signedIn) => signedIn.session
+        case SignupResult.Pending => fail("the account was not activated")
+      }
+      val before = live(member)
+      run(_.setEnabled(admin.credential, "ivan", false))
+      val disabled = live(member)
+      run(_.setEnabled(admin.credential, "ivan", true))
+      (Vector(before, disabled, live(member)), member)
+    }
+    val settings = AccountTransferSupport.unwritten(AccountTransferSupport.vault(keys)).settings
+    val told = new Told
+    val asked = new java.util.concurrent.ConcurrentLinkedQueue[String]
+    var fronted = Vector.empty[Boolean]
+    withEffects(AccountRules.standard, told) { (storage, _) =>
+      val (answers, member) = scenario(storage, settings, (clock, work) => Ports.over(storage, settings, administered, clock, new Front(_, asked))(work))
+      fronted = answers
+      assertEquals(answers, Vector(true, false, false))
+      assertEquals(told.ended, Vector(s"sessionEnded:ivan:${member.credential.tokenId}"))
+      val calls = asked.toArray.toVector.map(_.toString)
+      assert(Vector("lockOwners", "establish:ivan", "activated:ivan", "live", "revokeSessions:ivan", "revokeTokens:ivan", "updated:ivan:false", "updated:ivan:true").forall(calls.contains), calls)
+    }
+    // The storage's own core, over the library's sessions alone: the same answers.
+    withStorage(storage => assertEquals(scenario(storage, settings, (clock, work) => Ports.imperative(storage, settings, administered, clock)(work))._1, fronted))
+  }
 }
 
 final class MemoryAccountStorageSuite extends AccountStorageContract {
@@ -190,6 +391,10 @@ final class MemoryAccountStorageSuite extends AccountStorageContract {
   protected def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit = {
     val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, MemoryMonitor.alone(), rules)
     body(storage, CheckedInstallation(storage.checked[PlaneSnapshot](_ => ())))
+  }
+  protected def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit = {
+    val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, MemoryMonitor.alone(), rules, effects)
+    body(storage, storage.checked[PlaneSnapshot](_ => ()))
   }
 
   /** A composition's lock that counts the units it ran and those whose work threw. */
@@ -329,6 +534,16 @@ final class PostgresAccountStorageSuite extends AccountStorageContract {
     }
     val storage = new SharedAccountStorage(transactions, (_, fingerprints) => fingerprints, rules)
     try body(storage, CheckedInstallation(storage.checked[PlaneSnapshot]((_, _) => ()))) finally empty()
+  }
+  protected def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit = {
+    committed { c => AccountSql.initialize(c); ImperativeAccountSql.initialize(c); IndexingPreferenceSql.initialize(c) }
+    empty()
+    val transactions = new ConnectionTransactions {
+      def afterCommit(failure: Throwable): Boolean = false
+      def transaction[A](work: Connection => A): IO[A] = IO.blocking(committed(work))
+    }
+    val storage = new SharedAccountStorage(transactions, (_, fingerprints) => fingerprints, rules, _ => effects)
+    try body(storage, storage.checked[PlaneSnapshot]((_, _) => ())) finally empty()
   }
 
   test("the reads on a connection are those of a unit of work that only reads, in the transaction of the connection's owner: they read what it wrote before it commits, and another connection reads none of it") {

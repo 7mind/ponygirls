@@ -40,7 +40,9 @@ object MemoryMonitor {
   * written as a function could not be told apart); without them the standard ones:
   * every unit of this storage, its installation ([[checked]]) and the reads through [[held]] run under them, over the
   * same rows and under the same lock. `clock` is also the rows' clock, by which the end of a session is judged:
-  * PostgreSQL judges it by the database's clock, this storage by the one it is given.
+  * PostgreSQL judges it by the database's clock, this storage by the one it is given. `effects` is what the service
+  * changes with the account rows ([[AccountEffects]]), told inside the unit of work and under the monitor; without it
+  * none. The rows themselves are [[MemoryAccountRows]], which a service that runs the units itself holds directly.
   *
   * Where it cannot equal PostgreSQL:
   *  - Concurrency. Transactions run one at a time, so none waits for a lock that another holds: what PostgreSQL
@@ -62,17 +64,20 @@ object MemoryMonitor {
   *    lock of the service's composition keeps or undoes with the unit ([[MemoryMonitor]]).
   *  - Order, text and time, as the rows' own Scaladoc lists them: ids compared by code unit, strings and instants kept
   *    as given. */
-final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => IdentityHistory, monitor: MemoryMonitor, rules: AccountRules) extends AccountStorage {
+final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => IdentityHistory, monitor: MemoryMonitor, rules: AccountRules, effects: AccountEffects)
+  extends AccountStorage {
+  def this(clock: Clock, history: IdentityHistory => IdentityHistory, monitor: MemoryMonitor, rules: AccountRules) = this(clock, history, monitor, rules, AccountEffects.none)
   def this(clock: Clock, history: IdentityHistory => IdentityHistory, monitor: MemoryMonitor) = this(clock, history, monitor, AccountRules.standard)
   def this(clock: Clock, history: IdentityHistory => IdentityHistory) = this(clock, history, MemoryMonitor.alone(), AccountRules.standard)
   def this(clock: Clock) = this(clock, fingerprints => fingerprints)
-  private val rows = new MemoryAccounts(clock)
-  private val imperativeUsers = new MemoryImperativeUsers
-  private val preferences = new MemoryIndexingPreferences
+  private val memory = new MemoryAccountRows(clock)
+  private val rows = memory.accounts
+  private val imperativeUsers = memory.imperativeUsers
+  private val preferences = memory.preferences
   private var open = false
   /** The view of a unit that only reads: the object itself has no call that writes. */
   private val reads = new RepositoryAccountReads(rows, imperativeUsers, clock, rules)
-  private val store = new RepositoryAccountStore(rows, imperativeUsers, preferences.store, clock, history, rules)
+  private val store = new RepositoryAccountStore(rows, imperativeUsers, preferences.store, clock, history, rules, effects)
 
   /** Nothing follows the commit of an in-memory transaction. */
   def afterCommit(failure: Throwable): Boolean = false
@@ -101,7 +106,7 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     * composition ([[MemoryMonitor]]), in whose `unit` the whole installation runs and through which its failure
     * passes, and keeps or undoes them there. */
   def checked[S <: AccountSnapshot[S]](check: S => Unit): DeclaredInstallation[S] = DeclaredInstallation.Own(s =>
-    IO.blocking(unit(rows.transaction(imperativeUsers.transaction(preferences.transaction(store.installChecked(s.declared, s.users)(check(s))))))))
+    IO.blocking(unit(rows.transaction(imperativeUsers.transaction(preferences.transaction(store.installChecked(s.imperative, s.declared, s.users, None)(check(s))))))))
   /** The reads of the rows for a caller that holds the monitor: a unit of work of another store of the composition (a
     * service's unit that judges its caller) reads the account rows through it, as the units that ended left them,
     * without opening a unit of this storage and without waiting for one. Each call is refused for a caller that does
@@ -118,6 +123,9 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     def tokens(owner: String): Vector[AccountToken] = holding(reads.tokens(owner))
     def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
       holding(reads.administrator(settings, declared, userId))
+    override def live(users: Vector[AccountUser], credential: AccountCredential): Boolean = holding(reads.live(users, credential))
+    override def grant(users: Vector[AccountUser], secret: String): Option[AccountGrant] = holding(reads.grant(users, secret))
+    override def grant(users: Vector[AccountUser], bearer: AccountCredential): Option[AccountGrant] = holding(reads.grant(users, bearer))
   }
 
   /** The rows for a migration ([[AccountExport]]), with the indexing preferences of `service`: all of them as the last
