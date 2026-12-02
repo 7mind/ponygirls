@@ -54,6 +54,27 @@ class RetrievalCoreTest extends munit.FunSuite {
     assertEquals(Principals.of(Set("a","b")).hashCode,Principals.of(Set("b","a")).hashCode)
     assertNotEquals(Principals.one("a"),Principals.one("b"))
   }
+  test("BA: a query's id prefixes are a non-empty set of non-empty texts, at most 512, one for each room of the largest query; a source lies under them when its id begins with one, and a query gives none unless it names some") {
+    assertEquals(IdPrefixes.Max,512)
+    val prefixes=(0 until IdPrefixes.Max).map(i => s"room-$i/").toSet
+    assertEquals(IdPrefixes.of(prefixes).values,prefixes)
+    assertEquals(IdPrefixes.one("room-1/").values,Set("room-1/"))
+    // Text that cannot be encoded begins no id.
+    List(Set.empty[String],prefixes+"one-too-many",Set("room-1/",""),Set("room-1/","\ud800")).foreach { refused =>
+      assertEquals(intercept[RetrievalError](IdPrefixes.of(refused)).code,"invalid")
+    }
+    val rooms=IdPrefixes.of(Set("room-1/","room-2/"))
+    assertEquals(List("room-1/7","room-2/","room-3/7","room-1","Room-1/7","").map(rooms.holds),List(true,true,false,false,false,false))
+    assertEquals(RetrievalQuery(Principals.one("reader"),"",RetrievalMode.Lexical,Vector.empty,false,0,1,EpochSeconds(BigDecimal(0))).under,None)
+    // As Principals: no construction path skips the checks, and two sets of the same prefixes are equal.
+    assert(compileErrors("summon[scala.deriving.Mirror.ProductOf[IdPrefixes]]").nonEmpty)
+    assert(compileErrors("new IdPrefixes(Set.empty[String])").nonEmpty)
+    assert(compileErrors("IdPrefixes(Set.empty[String])").nonEmpty)
+    assert(compileErrors("IdPrefixes.one(\"room-1/\").copy(values=Set.empty[String])").nonEmpty)
+    assertEquals(IdPrefixes.of(Set("a","b")),IdPrefixes.of(Set("b","a")))
+    assertEquals(IdPrefixes.of(Set("a","b")).hashCode,IdPrefixes.of(Set("b","a")).hashCode)
+    assertNotEquals(IdPrefixes.one("a"),IdPrefixes.one("b"))
+  }
   test("BA: exact binary64 expiry never rounds to microsecond") {
     val x=1000.0000001
     val seconds=EpochSeconds.fromDouble(x)
