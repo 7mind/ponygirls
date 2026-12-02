@@ -1156,7 +1156,7 @@ integration branch at `25bbf6e7`).
   three legs each, one case of `RowChecksSuite`); on PostgreSQL 290.
 
 **Second follow-up** (the review of the first, approved at `a0c41b72`; evidence in `followup-2/`; merged with the
-integration branch at `0c0d45ce`).
+integration branch at `0c0d45ce` and at `2513eae0`).
 
 - **A call is bounded in chunks too.** `PartBodyBytes` bounded the text of one call and not its chunk objects: at the
   smallest permitted chunk (4 bytes) a batch within it could be 262,144 chunks. A part now also closes when its
