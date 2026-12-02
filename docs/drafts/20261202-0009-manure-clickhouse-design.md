@@ -1587,7 +1587,9 @@ earlier ones were. "Three stores" means memory, PostgreSQL and ClickHouse legs o
 ClickHouse leg to suites that exist; S2-M1's main code is a new package and can be written beside S2-MT, but its
 legs need S2-MT's fixture. S2-M5 (Nix) and S2-M6 (the tool) both need only S2-M4 and run side by side. S2-ML touches
 `manure/server` alone and runs beside any of the first three; S2-PM's memory legs with the shared lease, and S2-M2's
-wiring, need it.
+wiring, need it. If Q-M3 is answered (b), S2-ML is not cut, S2-PM builds neither the gate's two sides nor any kind (its
+read entries stay: a read then leaves the writer queue, and still waits for every body in progress), and the two cases
+of S2-M2 state the waiting.
 
 **Where the root ports and the fence are first exercised.** Three of the four root suites, and two cases of the
 fourth, start the whole service on their store and upload through it, which on ClickHouse needs `Metadata` (S2-M2)
