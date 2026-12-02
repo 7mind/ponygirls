@@ -908,7 +908,7 @@ behavioural contract (`server/src/test/scala/blabber/application/*Contract.scala
 in-memory store and against PostgreSQL, with callers of both credential kinds; `PostgresSemanticsSuite` holds what only
 PostgreSQL can show (row locks, commit order, races of posts, says, topics, archives and read marks, schema refusals, the
 two admissions); the refusal of a row that breaks an invariant by itself is asked of every store through the port
-(`ChatStoreContract`: twenty-three such writes, each refused and nothing of its unit kept) and of the shared checks
+(`ChatStoreContract`: every such departure that a primitive can ask for, each refused and nothing of its unit kept) and of the shared checks
 clause by clause (`storage.RowChecksSuite`); the HTTP suites run the real routes with the account layer as `Main` wires it (`auth.AccountLayer`),
 its people signed in with their invented passwords on the account plane, on the in-memory store and the shared
 module's in-memory account store, once behind an Ember listener built as `Main` builds it. `AccountsContract` (both
