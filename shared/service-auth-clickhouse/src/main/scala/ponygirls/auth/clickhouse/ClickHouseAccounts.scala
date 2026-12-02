@@ -1,8 +1,8 @@
 package ponygirls.auth.clickhouse
 
 import java.time.Clock
-import ponygirls.auth.{AccountExport, AccountFailure, AccountReads, AccountRecord, AccountRules, AccountStore, IdentityHistory, IndexingPreference, IndexingService,
-  RepositoryAccountReads, RepositoryAccountStore}
+import ponygirls.auth.{AccountEffects, AccountExport, AccountFailure, AccountReads, AccountRecord, AccountRules, AccountStore, IdentityHistory, IndexingPreference,
+  IndexingService, RepositoryAccountReads, RepositoryAccountStore}
 import ponygirls.clickhouse.{ReadView, WriteView}
 
 /** The account storage of `shared/service-auth` inside a unit of work of the ClickHouse engine that the caller runs:
@@ -25,6 +25,14 @@ import ponygirls.clickhouse.{ReadView, WriteView}
   *
   * '''Rules.''' `writing` and `reading` without rules run under the standard ones (`AccountRules.standard`); a
   * service that states others gives the same rules to both, and to every unit of its store.
+  *
+  * '''The hook of a service that keeps its own credential boundary''' (design `20261201-1843`, 2.8, 9.1, 9.2).
+  * `writing` with `effects` tells the service, inside the unit, what the account operations change beside the account
+  * rows (`AccountEffects`): the service builds the effects over the same view. The store `writing` gives states the
+  * library's own sessions over the unit's rows as an object to pass calls on to (`AccountStore.sessions`) and the
+  * imperative core over the sessions a service gives (`AccountStore.imperativeOver`), with `lockOwners`, `pin`,
+  * `endSession`, `install`, and `live` and `grant` on the reads. Exclusion needs nothing here: `lockOwners` and `pin`
+  * take nothing and read the unit's one state, and of two units that write, the one that commits second is refused.
   */
 object ClickHouseAccounts {
   /** The layout of the account kinds that this code reads and writes. Layout 2: the body of a session has its end, the
@@ -44,8 +52,8 @@ object ClickHouseAccounts {
     case Some(_) => throw AccountFailure("config")
   }
 
-  private[clickhouse] def store(rows: UnitRows, clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules): RepositoryAccountStore =
-    new RepositoryAccountStore(new AccountRows(rows), new ImperativeRows(rows), (service, policy) => new PreferenceRows(rows, service, policy), clock, history, rules)
+  private[clickhouse] def store(rows: UnitRows, clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules, effects: AccountEffects): RepositoryAccountStore =
+    new RepositoryAccountStore(new AccountRows(rows), new ImperativeRows(rows), (service, policy) => new PreferenceRows(rows, service, policy), clock, history, rules, effects)
 
   /** `work` over the account storage of a unit that may write, which the caller runs: every call of the store reads
     * and writes through `view`. `history` adds the service's own retained identities to the fingerprint rows, read in
@@ -54,9 +62,14 @@ object ClickHouseAccounts {
   def writing[A](view: WriteView, clock: Clock, history: IdentityHistory => IdentityHistory)(work: AccountStore => A): A =
     writing(view, clock, history, AccountRules.standard)(work)
   /** `writing` under the rules a service states about its tokens (`AccountRules`). */
-  def writing[A](view: WriteView, clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules)(work: AccountStore => A): A = {
+  def writing[A](view: WriteView, clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules)(work: AccountStore => A): A =
+    writing(view, clock, history, rules, AccountEffects.none)(work)
+  /** `writing` under a service's rules, telling the service what the unit changes beside the account rows
+    * (`AccountEffects`): each effect is called on the thread of the unit's work, inside the unit; what one throws
+    * ends `work` unless `work` catches it, and a unit whose work threw commits nothing. */
+  def writing[A](view: WriteView, clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules, effects: AccountEffects)(work: AccountStore => A): A = {
     val rows = new UnitRows(view, Some(view))
-    val result = work(store(rows, clock, history, rules))
+    val result = work(store(rows, clock, history, rules, effects))
     rows.verify()
     result
   }

@@ -8,9 +8,12 @@ import java.time.Clock
   * The in-memory storage is it over its rows, and the ClickHouse storage (`ponygirls.auth.clickhouse`, module
   * `shared/service-auth-clickhouse`) over the rows of an engine unit; the PostgreSQL side says the same over a
   * connection (`SharedAccountStorage`, `AccountSql`, `ImperativeAccountSql`, `SharedAccountSessions`). `rules` are the service's choices about its tokens
-  * ([[AccountRules]]). */
-private[auth] class RepositoryAccountReads(rows: AccountRepository, imperativeUsers: ImperativeUserRepository, clock: Clock, rules: AccountRules) extends AccountReads {
-  protected val accounts = new Accounts(rows, clock, rules)
+  * ([[AccountRules]]); `effects` what the service changes with the account rows in the unit ([[AccountEffects]]), of
+  * which a unit that only reads tells none. */
+private[auth] class RepositoryAccountReads(rows: AccountRepository, imperativeUsers: ImperativeUserRepository, clock: Clock, rules: AccountRules, effects: AccountEffects)
+  extends AccountReads {
+  def this(rows: AccountRepository, imperativeUsers: ImperativeUserRepository, clock: Clock, rules: AccountRules) = this(rows, imperativeUsers, clock, rules, AccountEffects.none)
+  protected val accounts = new Accounts(rows, clock, rules, effects)
   /** The imperative core for a read of the directory or of an administrator flag, which use none of its ports. */
   private def reading(settings: Option[ImperativeSettings], declared: DeclaredDirectory): ImperativeAccounts =
     new ImperativeAccounts(imperativeUsers, settings, declared, RepositoryAccountReads.Unused, RepositoryAccountReads.Unused,
@@ -22,6 +25,9 @@ private[auth] class RepositoryAccountReads(rows: AccountRepository, imperativeUs
   def tokens(owner: String): Vector[AccountToken] = accounts.tokens(owner)
   def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
     reading(settings, declared).administrator(userId)
+  override def live(users: Vector[AccountUser], credential: AccountCredential): Boolean = accounts.live(users, credential)
+  override def grant(users: Vector[AccountUser], secret: String): Option[AccountGrant] = accounts.grant(users, secret)
+  override def grant(users: Vector[AccountUser], bearer: AccountCredential): Option[AccountGrant] = accounts.grant(users, bearer)
 }
 private[auth] object RepositoryAccountReads {
   /** The ports a read of the directory or of an administrator flag never uses. */
@@ -44,41 +50,54 @@ private[auth] object RepositoryAccountReads {
   * fingerprint rows, as `SharedAccountStorage`'s does. Every method runs in the caller's unit of work: what the rows
   * keep of it when the unit ends, and what excludes it from other units, is the rows' own to state. */
 private[auth] final class RepositoryAccountStore(rows: AccountRepository, imperativeUsers: ImperativeUserRepository,
-    preferences: (IndexingService, IndexingPolicy) => IndexingPreferences, clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules)
-  extends RepositoryAccountReads(rows, imperativeUsers, clock, rules) with AccountStore {
+    preferences: (IndexingService, IndexingPolicy) => IndexingPreferences, clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules,
+    effects: AccountEffects)
+  extends RepositoryAccountReads(rows, imperativeUsers, clock, rules, effects) with AccountStore {
 
-  /** `AccountSessions` and `IdentityHistory` over the rows, with owner keys equal to user ids, recording what they end
-    * and change as `RecordingSessions` does over the shared tables. */
-  private final class Sessions(directory: () => Vector[AccountUser], record: LifecycleRecord) extends AccountSessions with IdentityHistory {
+  /** The library's own sessions over the rows, with owner keys equal to user ids: what `SharedAccountSessions` is over
+    * the shared tables, `AccountSessions` and the library's part of `IdentityHistory`. It is the object a service
+    * passes calls on to (`sessions`), and under `RecordingSessions` the sessions of the storage's own core. */
+  private final class Sessions(directory: () => Vector[AccountUser]) extends AccountSessions with IdentityHistory {
     def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = accounts.lockOwners(declarative, imperative)
     def sessionOwner(secret: String): Option[String] =
       Some(secret).filter(Secrets.canonical).flatMap(value => rows.session(Secrets.digest(value))).map(_.owner).filter(owner => directory().exists(_.id == owner))
     def live(session: AccountCredential): Boolean = accounts.live(directory(), session.userId, session.tokenId, session.digest)
-    def establish(user: AccountUser, replaced: Option[String]): AccountSession = {
-      val login = accounts.establish(directory().filterNot(_.id == user.id) :+ user, user.id, replaced)
-      login.replaced.foreach(previous => record.ended(previous.tokenId))
-      login.session
-    }
-    def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = { accounts.revokeSessions(userId, keep); record.changed(userId) }
-    def revokeTokens(userId: String): Unit = { accounts.revokeTokens(userId); record.changed(userId) }
-    def activated(user: AccountUser): Unit = record.changed(user.id)
-    def updated(user: AccountUser): Unit = record.changed(user.id)
-    override def adminChanged(userId: String): Unit = record.changed(userId)
+    def establish(user: AccountUser, replaced: Option[String]): AccountSession = establishing(user, replaced).session
+    /** `establish` with the session it replaced. */
+    def establishing(user: AccountUser, replaced: Option[String]): AccountLogin = accounts.establish(directory().filterNot(_.id == user.id) :+ user, user.id, replaced)
+    def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = accounts.revokeSessions(userId, keep)
+    def revokeTokens(userId: String): Unit = accounts.revokeTokens(userId)
+    def activated(user: AccountUser): Unit = ()
+    def updated(user: AccountUser): Unit = ()
     /** A fingerprint row, live or tombstoned, whose id is the name or, lower-cased in ASCII only, equals it: the
       * comparison `SharedAccountSessions.retained` makes in SQL. */
     def retained(username: String): Boolean = rows.allUsers.exists(row => row.id == username || ImperativePolicy.fold(row.id) == username)
   }
 
-  def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = installChecked(declared, users)(())
-  /** `installDeclared` with a rule of the service on what is being installed, run in the same unit of work after the
-    * shared check against imperative accounts and before the reconciliation, as `SharedAccountStorage.checked` runs
-    * one: an error `check` raises refuses the installation. */
-  def installChecked(declared: DeclaredDirectory, users: Vector[AccountUser])(check: => Unit): Unit = {
+  def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = {
     rows.lockDirectory()
     directory(None, declared)
-    check
     accounts.reconcile(users)
   }
+  override def install(imperative: Option[ImperativeSettings], declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]]): Unit =
+    installChecked(imperative, declared, users, managed)(())
+  /** `install` with a rule of the service on what is being installed, run in the same unit of work after the
+    * shared check against imperative accounts and before the reconciliation, as `SharedAccountStorage.checked` runs
+    * one: an error `check` raises refuses the installation. */
+  def installChecked(imperative: Option[ImperativeSettings], declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]])(check: => Unit): Unit = {
+    rows.lockDirectory()
+    val sweeping = rules.installation == AccountInstallation.Sweeping
+    // One read of the imperative accounts: the shared check and, for a sweep, the merged directory.
+    val merged = directory(if (sweeping) imperative else None, declared)
+    check
+    accounts.install(users, Option.when(sweeping)(users ++ merged.filter(_.origin == AccountOrigin.Imperative)), managed, true)
+  }
+  override def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = accounts.lockOwners(declarative, imperative)
+  override def pin(users: Vector[AccountUser], credential: AccountCredential): Boolean = accounts.pin(users, credential)
+  override def endSession(users: Vector[AccountUser], session: AccountCredential): Unit = accounts.endSession(users, session)
+  override def sessions(directory: () => Vector[AccountUser]): AccountSessions & IdentityHistory = new Sessions(directory)
+  override def imperativeOver(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory,
+      derived: Derived, clock: Clock): ImperativeAccounts = new ImperativeAccounts(imperativeUsers, settings, declared, sessions, history, derived, clock)
   def loginReplacing(users: Vector[AccountUser], login: String, password: String, derived: Derived, previous: Option[String]): AccountLogin =
     accounts.loginReplacing(users, login, password, derived, previous)
   def logout(users: Vector[AccountUser], secret: String): Unit = accounts.logout(users, secret)
@@ -87,8 +106,8 @@ private[auth] final class RepositoryAccountStore(rows: AccountRepository, impera
   def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = accounts.revoke(users, session, id)
   def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
       derived: Derived, clock: Clock, record: LifecycleRecord): ImperativeAccounts = {
-    val sessions = new Sessions(directory, record)
-    new ImperativeAccounts(imperativeUsers, settings, declared, sessions, history(sessions), derived, clock)
+    val sessions = new Sessions(directory)
+    new ImperativeAccounts(imperativeUsers, settings, declared, new RecordingSessions(sessions, sessions.establishing, record), history(sessions), derived, clock)
   }
   def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = preferences(service, policy)
 }

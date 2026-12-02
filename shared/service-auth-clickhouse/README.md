@@ -285,6 +285,7 @@ moved or copied; its in-memory and PostgreSQL legs are as they were):
 |---|---|---|
 | `AccountContract` | `ClickHouseAccountSuite` | a case in one unit, as the PostgreSQL leg runs it in one transaction; the leg also holds that a refused unit commits nothing and that a later unit reads what the case's unit read of its own writes |
 | `ImperativeAccountContract` | `ClickHouseImperativeAccountSuite` | every contract transaction one unit |
+| `ImperativeAccountContract`, once more | `ClickHouseImperativeOverLibrarySessionsSuite` | the contract's sessions pass every call on to the library's own of the unit (`AccountStore.sessions` of `ClickHouseAccounts.writing`), and the core is `AccountStore.imperativeOver` |
 | `IndexingPreferencesContract` | `ClickHouseIndexingPreferencesSuite` | two services in one unit |
 | `AccountStorageContract` | `ClickHouseAccountStorageSuite` | units side by side |
 | `AccountPlaneContract` | `ClickHouseAccountPlaneSuite` | an engine for each case; the writes of imperative user rows, which the contract's cases on a sign-in's cost count, are the row versions of `account.imperative-user` in `control`, read straight from the table |
@@ -315,8 +316,16 @@ answer that is not the server's, a store that is not there.
 - A service wired to it: the configuration that selects the store and the native image (no native image was built
   with this module; it uses no reflection), the migration of existing rows from PostgreSQL. Haystack's storage on it,
   with its items in the same unit, is `haystack.storage.clickhouse`.
-- An account boundary with a mapping of owner keys (Manure's, Chronicle's own tables): `RepositoryAccountStore` keys
-  owners by their ids, as `SharedAccountStorage` does for Haystack and Blabber.
+- A mapping of owner keys (Manure's): `RepositoryAccountStore` keys owners by their ids, as `SharedAccountStorage`
+  does for Haystack and Blabber. What a service with its own credential boundary needs is built: `writing` and the
+  storage take the service's `AccountEffects`, and the store of a unit states `install` (managed tokens, the sweep),
+  `lockOwners`, `pin`, `endSession`, `live`, `grant`, the library's own sessions as an object to pass calls on to
+  (`sessions`) and the imperative core over a caller's sessions (`imperativeOver`); `shared/service-auth/README.md`
+  has their sentences. Here `lockOwners` and `pin` take nothing and read the unit's one state: of a unit that pins a
+  credential and writes, and a unit that ends that credential, the one that commits second is refused
+  (`ClickHouseAccountRaceSuite`, both orders); a unit that only pins commits nothing. A sign-out by the credential
+  therefore queues behind a long unit of the same process, as every unit that writes does.
+- An effect for a change of an indexing preference: no member of `AccountEffects` is decided for it.
 - Fewer statements for a unit: a unit reads a row again each time the logic asks (the engine keeps no read cache), and
   the two reads that keep a session or a token unique are two statements.
 - Whatever the engine does not build: collection of old versions, validation of read sets in place of refusal, a
