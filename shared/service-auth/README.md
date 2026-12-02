@@ -116,7 +116,8 @@ writing units run one at a time, every other write of the service, for every att
   taken before the first unit and settled by the reply, as before.
 
 What an operation costs now. A unit that ends for want of a derivation has made the reads of its operation up to that
-point, taken the locks they take on PostgreSQL and written nothing; "units" below counts those and the one that decides.
+point and taken the locks they take on PostgreSQL, and nothing of it is kept: it is rolled back. With the two
+exceptions stated after the table it has written nothing; "units" below counts those and the one that decides.
 
 | Operation | Derivations | Units of work, before | after | Rows written |
 |---|---|---|---|---|
@@ -137,6 +138,12 @@ units nor a token that is revoked between them, its secret having been sent as t
 unit. The differences that existed remain (an unknown name writes nothing
 where a wrong password counts; an invalid user name is refused after its dummy derivation without a read).
 A password change that clears a failure counter writes that row in its second unit too, which is rolled back.
+So does a Manure declared sign-in that is the first to meet a changed configuration: Manure reconciles the declared
+directory in whichever transaction first reads it changed (`Auth.current`), and for such a sign-in that is the unit
+which then ends for want of its derivation. It takes the directory's and the owners' locks, writes the fingerprints
+(`INSERT … ON CONFLICT` into `ponygirls_account_users` for each declared user) and deletes the sessions the change ends
+(`DELETE FROM ponygirls_account_sessions`), all of it is rolled back, and the deciding unit does it again and commits.
+The reconciliation is thus made twice, once kept; the derivation is still made with no unit open.
 
 Recorded, not built: besides a replaced hash, one change between a sign-in's units still costs it a second derivation.
 With imperative accounts on, a reload that makes the login a declared one, or switches imperative accounts off, before
