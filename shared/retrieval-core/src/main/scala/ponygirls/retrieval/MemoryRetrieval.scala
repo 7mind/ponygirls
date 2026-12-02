@@ -158,6 +158,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
       encodable(id)
       rows=Namespace(rows.sources-id,rows.jobs.filterNot((_,job) => job.source==id),rows.generations.filterNot((_,generation) => generation.source==id),rows.chunks-id)
     }
+    def purgeAll(ids: Seq[String]): Unit = ids.foreach(purge)
     def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = {
       lease(leaseSeconds)
       val at=clock()

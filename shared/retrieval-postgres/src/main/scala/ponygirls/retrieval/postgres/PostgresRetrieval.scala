@@ -250,6 +250,8 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       exec(c,"DELETE FROM pony_retrieval_sources WHERE namespace=? AND id=?",ns,encoded)
     }
   }
+  /** `purge` of each of `ids` in their order: the statements `purge` runs, for each id, and no other. */
+  def purgeAll(c: Connection,ids: Seq[String]): Unit = ids.foreach(purge(c,_))
   /** `now` (caller's retry clock) decides back-off and expiry; leases use the database clock.
     * Due: Queued past its back-off, or Running past its lease (an expired lease is its own back-off). */
   def claim(c: Connection,leaseSeconds: Int,now: Instant): Option[WorkClaim] = {
@@ -495,6 +497,7 @@ private final class UnitView(index: PostgresRetrieval,c: Connection) extends Rea
   def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = index.backfillPublishedOwners(c,id)(ownersForVersion)
   def remove(id: String): Unit = index.remove(c,id)
   def purge(id: String): Unit = index.purge(c,id)
+  def purgeAll(ids: Seq[String]): Unit = index.purgeAll(c,ids)
   def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = index.claim(c,leaseSeconds,now)
   def renew(claim: WorkClaim,leaseSeconds: Int): Unit = index.renew(c,claim,leaseSeconds)
   def accept(claim: WorkClaim,firstOrdinal: Int,vectors: List[List[Double]]): Unit = index.accept(c,claim,firstOrdinal,vectors)

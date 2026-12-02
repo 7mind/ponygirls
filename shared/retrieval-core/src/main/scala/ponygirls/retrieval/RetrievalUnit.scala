@@ -173,6 +173,11 @@ trait RetrievalUnit extends RetrievalReads {
     * of it stays current and nothing binds a later projection of the id to the earlier content: the same version with
     * other chunks is a new source. Nothing for an unknown id; repeating it changes nothing. */
   def purge(id: String): Unit
+  /** `purge` of each of `ids`, in their order, as one call: what the calls made one after another delete, and nothing
+    * else. A store may read what the purges need together instead of source by source. An id given twice is purged
+    * once and an unknown id is nothing, as for `purge`. The first refusal in the order of `ids` is the call's, and the
+    * unit is to be abandoned as after any failed call. */
+  def purgeAll(ids: Seq[String]): Unit
   /** Claims the due job of the first source by id, for `leaseSeconds` (1 to [[RetrievalUnit.MaxLeaseSeconds]], else
     * `invalid`) from now on the store's clock; None when no job is due or the index has no profile. A job is due
     * when it is queued and its earliest retry is not after `now` (read to the nearest microsecond), or when it was
