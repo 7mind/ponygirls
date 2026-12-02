@@ -8,7 +8,7 @@ import chronicle.{AccessEpochs, AnnotationPartial, AnnotationReservation, Archiv
 import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, SourceIdentity, StatusResult}
 import io.circe.Json
 import java.util.UUID
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, KeyRange, ReadLimits, ReadView, Row, Staging, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, KeyRange, ReadLimits, ReadView, Row, Staging, StatementLimits, WriteView}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailureClass as UnitFailure
 import scala.collection.mutable
@@ -18,25 +18,50 @@ import scala.concurrent.duration.*
   * builds it. No configuration can select this store, so no deployment reaches one. */
 final class NotBuilt(what: String, slice: String) extends UnsupportedOperationException(s"$what is not built on ClickHouse yet (slice $slice of the design)")
 
-/** What the storage has to know of the engine it is on and of the ports' bounds, beside the engine itself.
+/** What the storage has to know of the engine it is on and of the ports' bounds, beside the engine itself. The two
+  * values of the engine are the engine's own, or the storage keeps what its engine cannot read and bounds what its
+  * engine refuses: a wiring states them from the configuration it opens the engine with ([[StorageLimits.of]]), and
+  * no storage has limits that nobody stated (the engine does not tell an adapter its configuration).
   *
   * @param answerBytes the most bytes of an answer that the engine's client accepts (`EngineConfig.maxAnswerBytes`: 64 MiB
   *                    in production). The storage keeps no row that a read of that engine could not return
-  *                    ([[rowBytes]]); the wiring gives the value it gave the engine
+  *                    ([[rowBytes]]). With the value of an engine that accepts more, the storage admits a revision
+  *                    whose row its own engine's reads cannot return: every read of that revision's description and
+  *                    every later ingest of its source then fails `Unavailable`, for good
+  * @param statement the most the engine lets a statement's own time bound be ([[StorageLimits.statementBound]] of
+  *                  `EngineConfig.statements`: 20 seconds in production)
   * @param admittedStatement after how long a statement of an admitted read is ended (`ReadBudget`: 5 seconds). A case
-  *                          gives a shorter time
+  *                          gives a shorter time. Whole milliseconds, and at most `statement`: the engine refuses a
+  *                          statement with a longer bound of its own where a unit runs it, with an
+  *                          `IllegalArgumentException`, so every admitted read would fail
   * @param stagedRowBytes the most bytes of one staged row as it travels, a JSON object: the server takes none beyond
   *                       536 870 912 (`input_format_json_max_object_size`, which a staged `INSERT` leaves at the
   *                       server's value); the bound here leaves 4 KiB for the row's own columns and names */
-final case class StorageLimits(answerBytes: Long, admittedStatement: FiniteDuration, stagedRowBytes: Long) {
+final case class StorageLimits(answerBytes: Long, statement: FiniteDuration, admittedStatement: FiniteDuration, stagedRowBytes: Long) {
   require(answerBytes >= 4096 && stagedRowBytes >= 4096, "invalid storage limits")
+  require(admittedStatement >= 1.milli && admittedStatement.toMicros % 1000 == 0, "the bound of an admitted read's statement is whole milliseconds")
+  require(admittedStatement <= statement,
+    s"a statement of an admitted read would be bounded at ${admittedStatement.toMillis} ms, and the engine lets a statement's own bound be ${statement.toMillis} ms at the most")
   /** The most a row of unbounded content (a revision's, which holds the request's envelope) may measure, by the
     * engine's measure of a row (512 bytes and its text in UTF-8, [[Measure]]): what the engine answers in one read
     * whatever the row's characters, a sixth of the answer bound (`ReadLimits.of`), 11 184 725 bytes in production. */
   val rowBytes: Long = ReadLimits.of(answerBytes).answerBytes
 }
 object StorageLimits {
-  val production: StorageLimits = StorageLimits(EngineConfig.ProductionAnswerBytes, 5.seconds, 536870912L - 4096L)
+  /** After how long a statement of an admitted read is ended: `ReadBudget`'s deadline class. */
+  val AdmittedStatement: FiniteDuration = 5.seconds
+  /** The most bytes of one staged row as it travels: the server's bound of a JSON object, less 4 KiB for the row's own
+    * columns and names. */
+  val StagedRowBytes: Long = 536870912L - 4096L
+  /** The most a statement's own time bound may be on an engine of these bounds of a statement: how long its server
+    * lets any statement run and, where that is less, its client's wait for an answer less the margin for the server's
+    * end of the statement to arrive. The engine decides so where a unit runs a statement (`SnapshotQuery.within`); its
+    * rule is private to it and stated again here, and `ClickHouseSessionReadsTest` holds the two equal. */
+  def statementBound(statements: StatementLimits): FiniteDuration = statements.serverSeconds.seconds.min(statements.deadline - StatementLimits.AnswerMargin).max(Duration.Zero)
+  /** The limits of a storage on an engine opened with the configuration `engine`: the engine's answer bound and its
+    * bound of a statement, with the ports' two bounds. Refused, with an `IllegalArgumentException`, for an engine that
+    * lets no statement run as long as an admitted read's ([[AdmittedStatement]]). */
+  def of(engine: EngineConfig): StorageLimits = StorageLimits(engine.maxAnswerBytes, statementBound(engine.statements), AdmittedStatement, StagedRowBytes)
 }
 
 /** How the engine's failures reach a caller of Chronicle's ports, which decides on the class of a
@@ -228,8 +253,10 @@ private[clickhouse] trait StorageUnits {
   *
   * @param config the limits of a request (`SnapshotValidation`) and the default of an owner's indexing
   * @param catalog the profiles this deployment executes
-  * @param limits what the storage has to know of `engine` and of the ports' bounds ([[StorageLimits]]) */
-final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits = StorageLimits.production,
+  * @param limits what the storage has to know of `engine` and of the ports' bounds: `StorageLimits.of` the configuration
+  *               that `engine` was opened with. There is no default: limits of another engine than this one let the
+  *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
+final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
   seam: UnitSeam = UnitSeam.none) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts {
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
   /** A unit of this storage that only reads. */
@@ -294,45 +321,46 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   /** The time bound of a statement of the storage's own in a read under `budget`: an admitted read's statement is
     * ended after [[StorageLimits.admittedStatement]]; an unrestricted read's runs under the engine's bound. */
   private def bound(budget: ReadBudget): Option[FiniteDuration] = budget match { case ReadBudget.Unrestricted => None; case _ => Some(limits.admittedStatement) }
-  /** The source, the view and the view's revision of a read of a session that takes a selector, with the indexing epoch
-    * of the unit's state: the session's view charged once the reader may read the source and before the view is
-    * refused. Two statements for the default view, whose revision the source tells; one for a pinned view. */
-  private def viewed(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, StoredRevision, Long) = {
-    val pinned = Reads.pinned(id, selector)
-    val (source, epoch, more) = Reads.source(view, reader, id, pinned)
+  /** The source and the view of a read of a session that takes a selector, with the indexing epoch of the unit's
+    * state, in the port's order: whether the reader may read the source, by one statement that answers nothing of a
+    * revision; the session's view charged; the view refused. What the read then needs of the view's revision it asks
+    * afterwards: its extent ([[paged]]) or, for a description alone, its row ([[described]]). */
+  private def viewed(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, Long) = {
+    val (source, epoch) = Reads.source(view, reader, id)
     budget.admit(Reads.viewCharge(source))
-    val selected = Reads.selected(source, selector)
-    (source, selected, if (pinned.nonEmpty) Reads.revision(more.head) else Reads.revision(view, id, selected.revision), epoch)
+    (source, Reads.selected(source, selector), epoch)
   }
-  def session(reader: String, id: UUID): SessionInfo = answered(indexed = true) { view =>
-    val (source, selected, revision, epoch) = viewed(view, reader, id, None, ReadBudget.unrestricted)
-    Reads.info(source, selected, revision) -> epoch
+  /** [[viewed]], with the extent of the view's revision: what a page of its content needs of it, by one statement over
+    * the typed columns of the revision's row. The row itself, whose body holds the envelope, is megabytes that no
+    * page charges: a page never fetches it. */
+  private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, RevisionExtent, Long) = {
+    val (source, selected, epoch) = viewed(view, reader, id, selector, budget)
+    (source, selected, Reads.extent(view, id, selected.revision, bound(budget)), epoch)
   }
   /** The description of a view without a generation, which has no chunks: a generation is none of this store's until
-    * publications are built (slice A3). An admitted read charges the description by its stored cost (one statement
-    * that reads no body) and fetches the revision afterwards; a read without a budget fetches it with the source. */
+    * publications are built (slice A3). The revision's row, with the envelope, is fetched last: once the reader may
+    * read the source and, in an admitted read, once the description is charged by its stored cost (one statement that
+    * answers no body). */
+  private def described(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (SessionInfo, Long) = {
+    val (source, selected, epoch) = viewed(view, reader, id, selector, budget)
+    if (budget != ReadBudget.Unrestricted) budget.admit(RevRow.description(Reads.described(view, id, selected.revision, bound(budget)), source.owner, source.head, None))
+    Reads.info(source, selected, Reads.revision(view, id, selected.revision)) -> epoch
+  }
+  def session(reader: String, id: UUID): SessionInfo = answered(indexed = true)(described(_, reader, id, None, ReadBudget.unrestricted))
   def readSession(reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): SessionResult = answered(indexed = true) { view =>
-    budget match {
-      case ReadBudget.Unrestricted =>
-        val (source, selected, revision, epoch) = viewed(view, reader, id, selector, budget)
-        SessionResult(Reads.info(source, selected, revision), Nil) -> epoch
-      case _ =>
-        val (source, epoch, _) = Reads.source(view, reader, id)
-        budget.admit(Reads.viewCharge(source))
-        val selected = Reads.selected(source, selector)
-        budget.admit(RevRow.description(Reads.described(view, id, selected.revision, bound(budget)), source.owner, source.head, None))
-        SessionResult(Reads.info(source, selected, Reads.revision(view, id, selected.revision)), Nil) -> epoch
-    }
+    val (info, epoch) = described(view, reader, id, selector, budget)
+    SessionResult(info, Nil) -> epoch
   }
   def messages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget): MessagesResult =
     messages(reader, id, offset, limit, selector, budget, SessionReads.messagePageBytes)
-  /** `messages` with `pageBytes` in the place of the port's bound of a page. After the view: one statement gives the
-    * stored costs and sizes of the positions asked for and fetches no value; the page is cut by the costs and charged
-    * by them; then the values of the page are fetched, in statements bounded by their sizes ([[Content.values]]). */
+  /** `messages` with `pageBytes` in the place of the port's bound of a page. After the view and the extent of its
+    * revision: one statement gives the stored costs and sizes of the positions asked for and fetches no value; the
+    * page is cut by the costs and charged by them; then the values of the page are fetched, in statements bounded by
+    * their sizes ([[Content.values]]). */
   private[clickhouse] def messages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget, pageBytes: Long): MessagesResult = {
     Check.contentPage(offset, limit)
     answered(selector.forall(_.generationId.nonEmpty)) { view =>
-      val (source, selected, revision, epoch) = viewed(view, reader, id, selector, budget)
+      val (source, selected, revision, epoch) = paged(view, reader, id, selector, budget)
       val held = Content.Held(source.owner, revision)
       val asked = if (offset >= revision.messages) Vector.empty else Content.sizes(view, held, offset, math.min(revision.messages.toLong, offset.toLong + limit).toInt, bound(budget))
       // The longest run from the first whose rows cost at most the bound together, and never fewer than one.
@@ -346,7 +374,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   def pageChunks(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget): ChunksResult = {
     Check.contentPage(offset, limit)
     answered(selector.forall(_.generationId.nonEmpty)) { view =>
-      val (_, selected, _, epoch) = viewed(view, reader, id, selector, budget)
+      val (_, selected, _, epoch) = paged(view, reader, id, selector, budget)
       budget.admit(0L)
       ChunksResult(Nil, 0, offset, selected) -> epoch
     }
@@ -354,7 +382,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   def locateMessage(reader: String, id: UUID, selector: ContentView, messageId: String): MessageLocation = {
     Check.text(messageId, 256)
     answered(selector.generationId.nonEmpty) { view =>
-      val (source, selected, revision, epoch) = viewed(view, reader, id, Some(selector), ReadBudget.unrestricted)
+      val (source, selected, revision, epoch) = paged(view, reader, id, Some(selector), ReadBudget.unrestricted)
       val position = Content.locate(view, Content.Held(source.owner, revision), messageId).getOrElse(throw DomainError("not-found", "message not found"))
       MessageLocation(selected, position, revision.messages) -> epoch
     }

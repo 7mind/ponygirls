@@ -1354,3 +1354,36 @@ A1-2, A2 and every later adapter slice.
   unbounded in the type: A2 bounds it or measures `ch.job`'s row.
 - **Costs as built:** an ingest of a small revision is 11 or 12 statements; its 4 to 6 staged `INSERT`s go one after
   another (10 to 60 ms each under load).
+
+**From A1-2 (what A1's second review left, merged 2026-12-02, `7b1ad9f9`).** Binding on A2 and every later adapter
+slice.
+
+- **2.2, `ch.rev` as built; the layout number is 3.** `s1` the epoch, `s2` how many of the epoch's segments the
+  revision holds (digits), `n1` its messages, `n2` the cost of its description: the revision's *extent*, which a page
+  reads in place of the row. A store of layout 2 is refused at a start (no store of it exists outside tests; nothing
+  upgrades it).
+- **2.4, the reads of a session as built.** Every read begins with one statement that asks nothing of a revision
+  (the source, the reader, the indexing epoch); then the view's charge; then a page reads the revision's extent from
+  the typed columns, and a description reads its cost and then its row. So the envelope is fetched only for a
+  description, and never before the reader's right and the charge are decided. A pinned view costs what the default
+  one does: `messages` 6 statements with the last step (5 without), `locateMessage` 4, `pageChunks` 3, `readSession`
+  of a pinned view 4. **Answered bytes with an envelope of 3 MiB:** a pinned page, a locator or a chunk page for a
+  reader without the right or with a budget of 0: 3,147,805 before, 640 now; a page whose budget refuses it:
+  3,147,910 to 3,147,968 before, 822 now; the owner's page: 3,148,398 before, 1,252 now.
+- **2.6, the staged row's bound** is measured of a message's stored value as it travels, whichever field is long (a
+  short text under a 100,001-digit timestamp was stored before).
+- **"The limits must be the engine's"** is `StorageLimits.of(engineConfig)`: no default and no production constant;
+  an admitted bound beyond the engine's is refused where the storage is built. Still open: an accessor of the
+  engine's configuration on the engine itself, so that a wiring cannot give the storage another engine's (A7).
+- **The unit's second decision has its cases**: through the hook between the staging and the unit, a second ingest
+  with the same request (the other's receipt, one revision), with another request (`conflict`, current = the new
+  head), a first revision by another request (one `ch.source`), the owner disabled, the source tombstoned; each
+  leaves the winner's state and the loser's stages unnamed; with "the unit does not decide again" exactly these five
+  fail.
+- **Left, for the engine (a slice of `shared/clickhouse-runtime`, after the engine's collection and floor
+  slices):** a declared table that leaves out the body. Today a statement over a kind's typed columns is built as
+  `argMax` over all columns of a key, the body's included, so the server still reads the row: 3,150,081 bytes read
+  and about 12 MB of memory for an answer of 77 bytes, at every `messages`, `pageChunks` and `locateMessage` of a
+  session with a large envelope, before the page's charge. **The figures above are bytes answered, not bytes the
+  server read.** A reader without the right is not affected (the statement runs after the right and the view's
+  charge). `Reads.extent` and `Reads.described` move to that table when it exists.
