@@ -7,10 +7,6 @@ import java.util.UUID
 import ponygirls.clickhouse.{AnswerTooLarge, Found, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable}
 import scala.concurrent.duration.FiniteDuration
 
-/** A job on a status page as the store's statement finds it: what its row costs the page and, where the statement
-  * fetched it, the job. */
-private[clickhouse] final case class ListedJob(id: String, cost: Long, job: Option[StoredJob])
-
 /** What the reads of a session are made of (`SessionReads`): who may read a source, which view a read answers of, and
   * the statements of a description and of a status page. Each takes the view of the read's one unit, so that whether
   * the reader may read, the view and every value are of one state. */
@@ -67,24 +63,5 @@ private[clickhouse] object Reads {
   def info(source: StoredSource, view: ContentView, revision: StoredRevision): SessionInfo = {
     val stored = revision.request
     SessionInfo(view, source.id, source.owner, source.head, None, stored.metadata, stored.source, stored.completion, stored.redacted)
-  }
-
-  /** A status page of the jobs of `owners`' sources: their count and the jobs from the `offset`-th on, at most
-    * `limit`, in the order of their ids' texts, each with what its row costs; with the jobs themselves where `fetched`.
-    * One statement, so the count and the page are of one reading of the owners' jobs. `bound`: its own time bound. */
-  def jobs(view: ReadView, owners: List[String], offset: Int, limit: Int, fetched: Boolean, bound: Option[FiniteDuration]): (Int, Vector[ListedJob]) = {
-    val table = SnapshotTable.under("jobs", JobBy.name, owners.map(owner => JobBy.prefix(owner)))
-    // A job's id is the last component of its key, 36 characters.
-    val page = s"SELECT key, ${if (fetched) "body" else "''"} AS body, n2 FROM jobs ORDER BY substring(key, -36) ASC LIMIT {limit:UInt64} OFFSET {offset:UInt64}"
-    val rows = view.select(SnapshotQuery("SELECT toUInt8(0) AS part, '' AS id, '' AS body, toInt64(count()) AS number FROM jobs UNION ALL " +
-      s"SELECT toUInt8(1) AS part, substring(key, -36) AS id, body, n2 AS number FROM ($page)", List(table),
-      List("limit" -> Parameter.Whole(limit.toLong), "offset" -> Parameter.Whole(offset.toLong)), bound)) { record =>
-      (record.whole("part"), record.text("id"), record.whole("number"), Option.when(fetched && record.whole("part") == 1L)(JobRows.value(JobBy, record.text("body"))))
-    }
-    val total = rows.collect { case (0L, _, number, _) => number } match {
-      case Vector(count) if count.isValidInt => count.toInt
-      case _ => throw DomainError("projection", "job projection missing")
-    }
-    total -> rows.collect { case (1L, id, cost, job) => ListedJob(id, cost, job) }.sortBy(_.id)
   }
 }

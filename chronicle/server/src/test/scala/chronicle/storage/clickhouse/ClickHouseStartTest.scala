@@ -255,9 +255,9 @@ final class ClickHouseStartTest extends munit.FunSuite {
     assertEquals(storage.reading(view => view.range(LoginRow.kind.page()(None, 100)).map(LoginRow.value)).toMap, passed.map(_.swap).toMap)
   }}
 
-  test("what the lifecycle does not have yet says so: the reseed and the two counts of imperative accounts") { ClickHouseFixture { fixture =>
+  test("what the lifecycle does not have yet says so: the two counts of imperative accounts") { ClickHouseFixture { fixture =>
     val storage = fixture.storage()
-    List[() => Any](() => storage.reseedClaimOrder(), () => storage.activeImperativeAccounts(), () => storage.imperativeAccountsSealedByAnotherKey("key")).foreach(member => intercept[NotBuilt](member()))
+    List[() => Any](() => storage.activeImperativeAccounts(), () => storage.imperativeAccountsSealedByAnotherKey("key")).foreach(member => intercept[NotBuilt](member()))
   }}
   test("a start refuses a user whose id or login no key of this store can hold, before it puts a row, and takes one at the bound; the owner's keys of an ingest then fit the engine's") { ClickHouseFixture { fixture =>
     val storage = fixture.storage()

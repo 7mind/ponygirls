@@ -360,21 +360,22 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     }
   }
   /** The jobs of the reader's own sources, while the reader is an enabled user (the sources of the owners that share a
-    * group with the reader come with groups, slice A5), each as the store keeps it: no job is Running before claims
-    * are built (slice A2), so none is shown otherwise than it is kept. One statement gives the count and the page; an
-    * admitted read takes the page's stored costs first, charges, and fetches the jobs by a second statement. */
+    * group with the reader come with groups, slice A5), each as the store keeps it, but a Running job that its
+    * owner's indexing no longer admits, which is shown parked ([[Statuses]]). One statement gives the count and the
+    * page; an admitted read takes the page's costs first, each of the job as the page shows it, charges, and fetches
+    * the jobs by a second statement. */
   def statuses(reader: String, offset: Int, limit: Int, budget: ReadBudget): StatusResult = {
     Check.page(offset, limit)
     answered(indexed = true) { view =>
       val found = if (Keys.fits(reader)) Reads.all(view, Vector(ChronicleKinds.User.name -> ChronicleKinds.User.key(reader), ChronicleKinds.Epoch.name -> ChronicleKinds.IndexingKey)).rows
         else Vector(None, view.get(ChronicleKinds.Epoch.name, ChronicleKinds.IndexingKey))
       val epoch = found(1).map(EpochRow.value).getOrElse(Epochs.indexing(view))
-      val owners = if (found(0).map(UserRow.value).exists(_.enabled)) List(reader) else Nil
+      val readable = if (found(0).map(UserRow.value).exists(_.enabled)) List(reader) else Nil
       val unrestricted = budget == ReadBudget.Unrestricted
-      val (total, page) = if (owners.isEmpty) (0, Vector.empty) else Reads.jobs(view, owners, offset, limit, fetched = unrestricted, bound(budget))
+      val (total, page) = if (readable.isEmpty) (0, Vector.empty) else Statuses.page(view, readable, owners, offset, limit, fetched = unrestricted, bound(budget))
       budget.admit(Math.addExact(count("count", total), page.iterator.map(_.cost).foldLeft(0L)(Math.addExact)))
-      val jobs = if (unrestricted || page.isEmpty) page else Reads.jobs(view, owners, offset, limit, fetched = true, bound(budget))._2
-      StatusResult(jobs.map(_.job.getOrElse(Stored.broken(ChronicleKinds.JobBy)).info).toList, total) -> epoch
+      val jobs = if (unrestricted || page.isEmpty) page else Statuses.page(view, readable, owners, offset, limit, fetched = true, bound(budget))._2
+      StatusResult(jobs.map(listed => Statuses.shown(listed.job.getOrElse(Stored.broken(ChronicleKinds.JobBy)), owners)).toList, total) -> epoch
     }
   }
   /** What a claim of `revision` reads of its messages (`ClaimedMessages`), for `owner`'s source. */
@@ -401,8 +402,8 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     * the number of jobs whose claim-order values it filled.
     *
     * Reads: one statement gives the layout's row, the two counters, the rows of the declaration's profiles and spaces
-    * and the first page of the users, of the logins and of the targets (a page of each more for every
-    * [[Users.PageRows]] rows beyond it). The declaration is read inside the unit, each part where its step needs it:
+    * and the first page of the users, of the logins, of the targets and of the queue's index (a page of each more for
+    * every [[Users.PageRows]] rows beyond it). The declaration is read inside the unit, each part where its step needs it:
     * one that cannot be read refuses the unit, which then sends no block.
     *
     * Writes, all in the unit's one block, and only the rows that differ from the state read: a second start with the
@@ -410,8 +411,11 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     *
     *  1. The layout. A store without the layout's row is laid out: the row with [[ChronicleKinds.LayoutVersion]] and
     *     both counters at 0. A store of another number is refused, `migration-required`, before any other row is read.
-    *  1. Jobs (superseded ones, the fill of claim-order values, the partial answers of superseded jobs): this storage
-    *     keeps no job yet (slice A2), so none is filled.
+    *  1. Jobs ([[QueueStart.start]]): the unfinished jobs of revisions older than their source's head end superseded,
+    *     whatever their lease, with the partial answers kept for them; every unfinished job that lacks a time since
+    *     which it waits, or a class, is given the missing one. The queue's index names the unfinished jobs: its first
+    *     page is read with the rows above, and each job's row and its source's by further statements (none on a
+    *     store without unfinished jobs).
     *  1. The declaration's profiles are registered: a space and a profile that the store does not know are written;
     *     one it knows must be described the same, or the start is refused, `config`.
     *  1. The users. Every user the store knows is disabled, then each declared user is written in the declaration's
@@ -428,7 +432,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val profiles = declaration.profiles.profiles
     val registry = (profiles.map(profile => Space.name -> SpaceRow.kind.key(profile.embedding.id)) ++ profiles.map(profile => Profile.name -> ProfileRow.kind.key(profile.profile))).distinct
     val own = Vector(Layout.name -> LayoutKey, Epoch.name -> SecurityKey, Epoch.name -> IndexingKey)
-    val pages = Vector[KeyRange](User.page()(None, Users.PageRows), Login.page()(None, Users.PageRows), Target.page()(None, Users.PageRows))
+    val pages = Vector[KeyRange](User.page()(None, Users.PageRows), Login.page()(None, Users.PageRows), Target.page()(None, Users.PageRows), JobQ.page()(None, Users.PageRows))
     val asked = own ++ registry.take(ReadLimits.MaxKeys - own.size)
     val found = view.getAll(asked, pages)
     val stored = (asked.zip(found.rows) ++ registry.drop(asked.size - own.size).map(key => key -> view.get(key._1, key._2))).collect { case (key, Some(row)) => key -> row }.toMap
@@ -446,8 +450,8 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val security = stored.get(Epoch.name -> SecurityKey).map(EpochRow.value)
       .getOrElse(if (stored.contains(Layout.name -> LayoutKey)) throw DomainError("security-state", Epochs.SecurityUnavailable) else 0L)
 
-    // 2. Jobs: none is kept yet.
-    val filled = 0
+    // 2. Jobs: the unfinished ones of older revisions end superseded, and the claim-order values that are missing are filled.
+    val filled = QueueStart.start(view, found.ranges(3))
 
     // 3. The registry of profiles.
     profiles.foreach { (profile: IndexProfile) =>
@@ -490,7 +494,13 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     filled
   }
 
-  def reseedClaimOrder(): ClaimOrderReseed = throw new NotBuilt("ArchiveLifecycle.reseedClaimOrder", "A2")
+  /** One unit over the unfinished jobs: the queue's index, then each job's row. On a store that no start has laid out
+    * it is refused, `migration-required`, as the port's renewal is on a store that this release has not prepared. */
+  def reseedClaimOrder(): ClaimOrderReseed = writing { view =>
+    if (!view.get(ChronicleKinds.Layout.name, ChronicleKinds.LayoutKey).flatMap(LayoutRow.version).contains(ChronicleKinds.LayoutVersion))
+      throw DomainError("migration-required", "this ClickHouse store is not laid out for this release; start this release first")
+    QueueStart.reseed(view)
+  }
   def activeImperativeAccounts(): Int = throw new NotBuilt("ArchiveLifecycle.activeImperativeAccounts", "A5")
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = throw new NotBuilt("ArchiveLifecycle.imperativeAccountsSealedByAnotherKey", "A5")
 }
