@@ -550,12 +550,15 @@ endpoint (design section 8; rulings R37 to R48 in the model's comments; `applica
   order (`ChatTransaction.indexSources`): what the index holds afterwards is what a call for each message would
   leave, and a store may first ask its index which of them it already holds as projected. PostgreSQL does not ask:
   it runs the index's statements for each message, as before the port had that call. The call is made once a batch,
-  or once for each part of a batch that is heavier than the bound: a batch whose bodies weigh more than 1 MiB
-  together (`MessageIndexer.PartBodyBytes`, the largest body `limits.bodyBytes` permits) is handed over in parts
-  of at most that weight, or of one message, in the batch's one unit of work and in the order of the messages, each
-  part's projections built, passed and released before the next part's are built. So a start holds the projections
-  of at most as much text as one projection could be, and not those of 256 large bodies at once; a batch of
-  ordinary messages (256 bodies of 4 KiB weigh the bound) is one call. Before it, a retained message that the
+  or once for each part of a batch that is heavier than a bound: a batch whose bodies weigh more than 1 MiB
+  together (`MessageIndexer.PartBodyBytes`, the largest body `limits.bodyBytes` permits), or whose projections have
+  more than 100,000 chunks together (`MessageIndexer.PartChunks`, the most one source may have), is handed over in
+  parts within both bounds, or of one message, in the batch's one unit of work and in the order of the messages,
+  each part's projections built, passed and released before the next part's are built. So one call is given the
+  projections of at most as much text and as many chunks as one projection could be, and not those of 256 large
+  bodies at once; a batch of ordinary messages at ordinary chunk sizes is one call. The bounds concern the
+  projections of one call only: the unit still reads and holds the bodies of its whole batch, up to 256, as before,
+  and nothing here bounds a start's heap. Before it, a retained message that the
   library could not accept under the configured `maxChunkBytes` (more than 100000 chunks; possible after a lower
   `bodyBytes` and `maxChunkBytes`) refuses the start (F10): `blabber failure stage=projection code=config ...
   message="retrieval.maxChunkBytes: a retained message needs N chunks, at most 100000"`, without text or ids.

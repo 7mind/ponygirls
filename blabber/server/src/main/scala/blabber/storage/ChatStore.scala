@@ -304,7 +304,7 @@ trait ChatReads {
   * participant of one owner and session key in a room, a second person of one owner in a room, a second active holder
   * of one handle, a participant whose kind does not match its columns, a sequence other than the room head plus one, a
   * second message of one sender and request id, a message whose columns do not match its kind, a room whose id or
-  * retention is out of shape, a recipient named twice in one message) by throwing. What a row breaks by itself is
+  * retention is out of shape, a recipient named twice in one message, an acknowledged sequence below zero) by throwing. What a row breaks by itself is
   * stated once for the stores that have no schema to refuse it ([[RowChecks]]).
   *
   * '''Exclusion.''' [[lockRoom]], [[lockOrCreateRoom]] and [[lockParticipants]] order units of work; none of them
@@ -399,9 +399,11 @@ trait ChatTransaction extends ChatReads {
     * source by source: a caller that projects again what it holds (the projection at start) gives a unit's sources
     * in one call, so that a start costs such a store a read for each batch and not one for each retained message.
     * The caller bounds what one call weighs: the call is made once a batch, or once for each part of a batch whose
-    * bodies are heavier together than its bound ([[blabber.retrieval.MessageIndexer.PartBodyBytes]]), the parts in
-    * the order of the batch, so that neither the caller nor a store holds the projections of a whole batch of the
-    * largest bodies at once. Nothing for no source. */
+    * bodies are heavier together than its bound ([[blabber.retrieval.MessageIndexer.PartBodyBytes]]) or whose
+    * projections have more chunks together than one source may have
+    * ([[blabber.retrieval.MessageIndexer.PartChunks]]), the parts in the order of the batch, so that neither the
+    * caller nor a store holds the projections of a whole batch of the largest bodies or of the smallest chunks at
+    * once. Nothing for no source. */
   def indexSources(sources: Vector[SourceProjection]): Unit
   /** Removes every row the search index holds for the source; nothing for a source it does not hold. */
   def purgeSource(id: String): Unit
