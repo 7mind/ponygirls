@@ -58,6 +58,8 @@ data SearchFilter { project: opt[str] gitBranch: opt[str] after: opt[str] before
 
 data SearchQuery { query: str mode: SearchMode filter: SearchFilter limit: i32 offset: i32 }
 
+data SearchScope { sessionIds: lst[uid] producerSessionIds: lst[str] }
+
 data ContentView { revision: i32 generationId: opt[uid] }
 
 data SessionInfo { view: ContentView id: uid ownerId: str revision: i32 indexedRevision: opt[i32] metadata: Metadata source: SourceIdentity completion: Completion redacted: bit }
@@ -159,6 +161,8 @@ root adt Operation {
   data CancelMcpTest { instanceId: uid runId: uid }
   data ActivityClaimOrderSummary {}
   data ActivityClaimOrderJobs { query: ActivityClaimOrderJobsQuery }
+  data ScopedSearch { query: SearchQuery scope: SearchScope }
+  data ScopedFacets { filter: SearchFilter scope: SearchScope }
 }
 
 root data ClientEnvelope { requestId: uid operation: Operation }
