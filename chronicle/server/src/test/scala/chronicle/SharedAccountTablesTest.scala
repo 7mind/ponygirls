@@ -1,11 +1,10 @@
 package chronicle
 
 import chronicle.api.*
-import java.sql.{Connection,DriverManager}
-import java.util.{Properties,UUID}
+import java.sql.Connection
+import java.util.UUID
 import java.util.concurrent.{Callable,Executors,TimeUnit}
 import ponygirls.auth.AccountSql
-import scala.util.Using
 
 /** The tables of the shared account library in Chronicle's database, before anything of Chronicle uses them (slice C1 of
   * the credential store's move; docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md, 4.1 step 2, 4.3 and
@@ -14,33 +13,15 @@ import scala.util.Using
   * phase, whose unit they are part of, behind the start lock; and until the move no credential is read from them and
   * no account operation writes them.
   *
-  * Each case has a database of its own in the runner's cluster, made here and dropped afterwards: a new database is
-  * the subject. The definition the tables are compared with is not written out: it is what AccountSql.initialize makes
+  * Each case has a database of its own in the runner's cluster (OwnedDatabase): a new database is the subject. The
+  * definition the tables are compared with is not written out: it is what AccountSql.initialize makes
   * in a database that has nothing else, so a change of the library's layout is not a change of these cases. */
 final class SharedAccountTablesTest extends munit.FunSuite {
-  private val original=Fixtures.config()
-  private val maintenance=original.jdbcUrl.drop(original.jdbcUrl.lastIndexOf('/')+1)
+  import OwnedDatabase.{connected,service}
   private val tables=List("ponygirls_account_schema","ponygirls_account_sessions","ponygirls_account_tokens","ponygirls_account_users")
   /** The key of the start lock (PostgresLifecycle.start). */
   private val startLock=71393721L
-  private def url(database: String): String = original.jdbcUrl.take(original.jdbcUrl.lastIndexOf('/')+1)+database
-  private def name(config: Config): String = config.jdbcUrl.drop(config.jdbcUrl.lastIndexOf('/')+1)
-  /** A connection of the fixture's superuser that is no part of the service's pool. */
-  private def connected[A](database: String)(run: Connection => A): A = {
-    val properties=new Properties; properties.setProperty("user",original.databaseUser); properties.setProperty("password",Fixtures.databasePassword)
-    Using.resource(DriverManager.getConnection(url(database),properties))(run)
-  }
-  private def admin(database: String,statements: String*): Unit =
-    connected(database)(c => statements.foreach(sql => Using.resource(c.createStatement())(_.execute(sql))))
-  /** A new database with the extensions the service needs, for one case. */
-  private def created[A](run: Config => A): A = {
-    PostgresAdapter.required()
-    val database="shared_accounts_"+UUID.randomUUID().toString.replace("-","")
-    admin(maintenance,s"CREATE DATABASE $database")
-    try { admin(database,"CREATE EXTENSION vector","CREATE EXTENSION pg_trgm"); run(original.copy(jdbcUrl=url(database))) }
-    finally admin(maintenance,s"DROP DATABASE $database WITH (FORCE)")
-  }
-  private def service[A](config: Config)(run: Database => A): A = Using.resource(new Database(config,IndexProfileCatalog.current(config)))(run)
+  private def created[A](run: Config => A): A = OwnedDatabase.created("shared_accounts")(run)
   /** What the catalog says of the shared account tables: every column, constraint and index by its definition, and the
     * rows of the account schema's ledger. */
   private def defined(c: Connection): List[String] = {
@@ -64,7 +45,7 @@ final class SharedAccountTablesTest extends munit.FunSuite {
   private def others(c: Connection): List[(String,Long)] =
     Sql.rows(c,"SELECT c.relname,c.oid::bigint FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind='r' AND c.relname NOT LIKE 'ponygirls\\_account\\_%' ORDER BY 1")(r => (r.getString(1),r.getLong(2)))
   /** The library's definition: what its initialiser makes in a database that has nothing else. */
-  private lazy val library: List[String] = created { config => connected(name(config)) { c =>
+  private lazy val library: List[String] = created { config => connected(config) { c =>
     c.setAutoCommit(false); AccountSql.initialize(c); c.commit()
     assertEquals(stored(c).map(_._1),tables)
     defined(c)
@@ -72,7 +53,7 @@ final class SharedAccountTablesTest extends munit.FunSuite {
   private def code(body: => Any): String = intercept[DomainError](body).code
 
   test("a new database: the first start makes the shared account tables as the library defines them, empty; a second start makes and writes none of them; and sign-ins, a mint, a revocation, sign-outs and starts leave them empty") { created { config => service(config) { db =>
-    connected(name(config))(c => assertEquals(stored(c),Nil,"a new database has none of them"))
+    connected(config)(c => assertEquals(stored(c),Nil,"a new database has none of them"))
     db.initialize()
     val first=db.transaction(c => (defined(c),stored(c),counts(c)))
     assertEquals(first._1,library)
@@ -140,7 +121,7 @@ final class SharedAccountTablesTest extends munit.FunSuite {
     service(refused) { db =>
       assertEquals(intercept[StorageFailure](db.initialize()).failureClass,StorageFailureClass.Fault)
     }
-    connected(name(config)) { c =>
+    connected(config) { c =>
       assertEquals(stored(c),Nil)
       assertEquals(Sql.one(c,"SELECT count(*) FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind='r'")(_.getInt(1)),Some(0),"no table of the refused start is left")
     }
@@ -152,14 +133,14 @@ final class SharedAccountTablesTest extends munit.FunSuite {
 
   test("the shared tables are made behind the start lock: a start that waits for it holds no other advisory lock and has made no table, and makes them once the lock is released") { created { config => service(config) { db =>
     val pool=Executors.newSingleThreadExecutor()
-    try connected(name(config)) { holder =>
+    try connected(config) { holder =>
       holder.setAutoCommit(false)
       Sql.exec(holder,"SELECT pg_advisory_xact_lock(?)",startLock)
       val holderPid=Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get
       val start=pool.submit(new Callable[Unit] { def call(): Unit = db.initialize() })
       try {
         // The start's backend, once it waits for a lock that the holder's transaction has.
-        val waiting=connected(name(config)) { observer =>
+        val waiting=connected(config) { observer =>
           val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(20)
           Iterator.continually {
             val found=Sql.one(observer,"SELECT pid FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",holderPid)(_.getInt(1))
@@ -167,7 +148,7 @@ final class SharedAccountTablesTest extends munit.FunSuite {
             found
           }.collectFirst { case Some(pid) => pid }.get
         }
-        connected(name(config)) { observer =>
+        connected(config) { observer =>
           // It waits for the start lock and for nothing else, and holds no advisory lock: the library's initialiser,
           // whose first statement takes one (AccountSql.initialize), has not begun.
           assertEquals(Sql.rows(observer,"SELECT locktype||' '||((classid::bigint<<32)|objid::bigint)||' '||granted FROM pg_locks WHERE pid=? AND (locktype='advisory' OR NOT granted) ORDER BY 1",waiting)(_.getString(1)),
