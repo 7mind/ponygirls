@@ -10,10 +10,35 @@ import scala.util.Random
 /** Result identity of the Activity statements whose per-row CTE scans were removed: on generated archives every statement
   * that the collector snapshot (`summary`: its totals and its rows, every sort, filter and page) and the claim-order
   * summary issue answers exactly what 15040203's text of it (`ActivityStatements.previous`) answers with the same bound
-  * parameters in the same database state — the same rows in the same order, the same column labels and values as text. */
+  * parameters in the same database state — the same rows, with the same column labels and values as text: in the same
+  * order where the statement orders its rows (`ordersRows`: the rows of a page of collectors), and each as many times
+  * where it orders nothing (the totals' one row; the claim-order summary's row per class of jobs, which come in the
+  * order of the plan PostgreSQL chooses for each of the two statements by itself). */
 final class ActivitySnapshotDifferentialTest extends munit.FunSuite {
   import ActivityStatements.*
   override val munitTimeout=10.minutes
+  /** Whether a statement orders the rows it answers: its outermost query has an ORDER BY, that is, the text has one
+    * outside every parenthesis, string literal and quoted identifier. An ORDER BY inside a parenthesis is a CTE's, a
+    * subquery's, a window's or an aggregate's and orders no result. (The Activity statements hold no comment and no
+    * dollar quote, which this reading does not know.) */
+  private def ordersRows(sql: String): Boolean = {
+    val outermost=new StringBuilder; var depth=0; var quote=Option.empty[Char]
+    sql.foreach { ch =>
+      if(quote.nonEmpty) { if(quote.contains(ch)) quote=None }
+      else if(ch=='\'' || ch=='"') { quote=Some(ch); outermost+=' ' }
+      else if(ch=='(') { depth+=1; outermost+=' ' }
+      else if(ch==')') { depth-=1; assert(depth>=0,s"a closing parenthesis without its opening one in $sql") }
+      else if(depth==0) outermost+=ch
+    }
+    assert(depth==0 && quote.isEmpty,s"a parenthesis or a quote left open in $sql")
+    "(?i)\\bORDER\\s+BY\\b".r.findFirstIn(outermost).nonEmpty
+  }
+  /** One total order on rows as `rows` renders them: by their column labels and text values in turn, a NULL before every
+    * text. Two results sorted by it are equal lists exactly when they hold the same rows, each as many times. */
+  private val rowOrder: Ordering[List[(String,String)]] = {
+    import scala.math.Ordering.Implicits.seqOrdering
+    Ordering.by(_.map((label,text) => (label,Option(text))))
+  }
   private val old="old-profile"; private val other="other-profile"
   private final case class JobRow(revision: Int,profile: String,state: String,attempts: Int,lease: Option[Long],total: Option[Int],completed: Int,epoch: Long,waiting: Option[Long],bulk: Option[Boolean])
   /** `namespace`: the collector namespace of the head revision's source; None: its source has none. */
@@ -137,7 +162,9 @@ final class ActivitySnapshotDifferentialTest extends munit.FunSuite {
             x.setTransactionIsolation(java.sql.Connection.TRANSACTION_REPEATABLE_READ)
             (rows(x,statement.sql,statement.bound),rows(x,previousSql,statement.bound))
           }
-          assertEquals(current,before,label)
+          // In order where a statement of the two orders its rows; where neither does, as a multiset: both sorted alike.
+          if(ordersRows(statement.sql) || ordersRows(previousSql)) assertEquals(current,before,label)
+          else assertEquals(current.sorted(rowOrder),before.sorted(rowOrder),label)
           compared+=1
           current.foreach { row =>
             val heads=value(row,"archive_heads").map(_.toLong); val without=value(row,"without_target").map(_.toLong)
