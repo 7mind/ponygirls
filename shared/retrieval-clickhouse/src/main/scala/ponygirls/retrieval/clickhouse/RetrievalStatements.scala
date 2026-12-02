@@ -13,8 +13,10 @@ private[clickhouse] final case class Scope(principals: Vector[String], filters: 
 private[clickhouse] final case class Found(source: String, ordinal: Int, score: Double, named: String, chunkId: String, text: String, provenance: String)
 private[clickhouse] final case class FoundPage(total: Long, pending: Long, hits: Vector[Found])
 
-/** A job that is due, with its source and the fence of the owners' preferences now. */
-private[clickhouse] final case class DueJob(key: String, policy: Long, job: JobRow, source: SourceRow)
+/** What a claim's statement found in the queue: the least key of the rows it read (empty: it read none), the key of
+  * the row of the first source by id whose job is due (empty: none is), and the fence of that source's owners'
+  * preferences now. */
+private[clickhouse] final case class QueueHead(oldest: String, first: String, policy: Long)
 
 /** The owners' preferences as one statement found them: how many of the owners have a row, how many of those rows
   * refuse and how many allow by themselves, and the sum of the rows' epochs. */
@@ -35,7 +37,6 @@ private[clickhouse] final case class PreferenceState(refusing: Long, allowing: L
 private[clickhouse] final class RetrievalStatements(namespace: String, profile: Option[String], vectors: Option[StagedTable], window: Int, preferences: Option[PreferenceRows]) {
   /** The beginning of every key of this namespace. */
   val prefix: String = namespace + "/"
-  private val sources = SnapshotTable("sources", Names.Source, prefix)
   private val jobs = SnapshotTable("jobs", Names.Job, prefix)
   private val preferenceTable = preferences.map(rows => SnapshotTable("preferences", rows.kind, rows.prefix))
   private val controlled = preferences.nonEmpty
@@ -254,35 +255,52 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     (SnapshotQuery(text, sourceTables ++ publicationTables ++ preferenceTable.toList, parameters), record => page(record, record.whole("total"), record.whole("pending")))
   }
 
-  /** The first source by id whose job is due (`RetrievalUnit.claim`): the job of the head of an eligible source that
-    * targets the profile, is not expired at `now`, and in an account-controlled index is allowed by each owner; queued
-    * with its retry not after `retry`, or running with its lease ended before `stamp` or, in an account-controlled
-    * index, taken under another fence of the owners' preferences than they have now. Answers the key, the two rows and
-    * that fence; no row when no job is due. */
-  def due(now: String, retry: Long, stamp: Long): (SnapshotQuery, Record => DueJob) = {
+  /** The beginning of the keys of the queue of `profile` in this namespace ([[Queue]]). */
+  def queue(profile: String): String = prefix + profile + "/"
+  /** The key of the row that a job of `profile` has in the queue: put by the unit of the head `at`, for `source` (the
+    * base64url form of its id). */
+  def queued(profile: String, at: Long, source: String): String = queue(profile) + Queue.digits(at) + "/" + source
+  /** The head and the source of a key of the queue of the index's own profile. */
+  def queuedAt(key: String): (Long, String) = {
+    val digits = queue(own).length
+    (Queue.head(key.substring(digits, digits + Queue.Digits)), key.substring(digits + Queue.Digits + 1))
+  }
+  private def own: String = profile.getOrElse(throw new IllegalStateException("retrieval invariant: a claim without a profile"))
+
+  /** The queue of the index's profile from the rows of the head `floor` on, and in it the first source by id whose
+    * job is due (`RetrievalUnit.claim`): queued with its retry not after `retry`, or running with its lease ended
+    * before `stamp` or, in an account-controlled index, taken under another fence of the owners' preferences than
+    * they have now; of a source that is not expired at `now` and, in an account-controlled index, is allowed by each
+    * owner. A job has a row in the queue only while it is the unfinished job of the head of an eligible source that
+    * targets the profile ([[DueRow]]), so the statement reads neither the jobs nor the sources of the namespace.
+    *
+    * One row whatever the queue holds: the least key read, the key of that first source's row, and the fence of its
+    * owners' preferences. The order is that of the sources' ids in base64url form, which is the end of each key;
+    * the digits before it take no part. */
+  def due(now: String, retry: Long, stamp: Long, floor: Long): (SnapshotQuery, Record => QueueHead) = {
+    val beginning = queue(own)
     val epochs = preferences.map(rows =>
       s"(SELECT (groupArray(owner), groupArray(toInt64(epoch))) FROM (SELECT substring(key, {preference_skip:UInt64}) AS owner, (${rows.epoch}) AS epoch FROM preferences)) AS epochs")
-    val policy = if (controlled) "arraySum(owner -> transform(owner, epochs.1, epochs.2, toInt64(0)), s.owners)" else "toInt64(0)"
-    val changed = if (controlled) " OR JSONExtractInt(j.body, 'preference') != policy" else ""
+    val policy = if (controlled) "arraySum(owner -> transform(owner, epochs.1, epochs.2, toInt64(0)), a2)" else "toInt64(0)"
+    val changed = if (controlled) " OR n2 != fence" else ""
     val steps = marked ++ epochs
-    val text = s"""SELECT * FROM (${if (steps.isEmpty) "" else steps.mkString("WITH ", ",\n", "\n")}SELECT j.key AS key, $policy AS policy,
-      |  j.body AS job, j.profile AS job_profile, j.state AS job_state, j.due AS job_due, j.epoch AS job_epoch,
-      |  s.head AS source, s.stage AS source_stage, s.expires AS source_expires, s.flags AS source_flags, s.epoch AS source_epoch, s.terms AS source_terms, s.owners AS source_owners
-      |FROM (SELECT key, body, s1 AS profile, s2 AS state, n1 AS due, n2 AS epoch FROM jobs WHERE s1 = {profile:String} AND s2 IN ('${JobState.Queued.code}', '${JobState.Running.code}')) AS j
-      |INNER JOIN (SELECT key, body AS head, s1 AS stage, s2 AS expires, n1 AS flags, n2 AS epoch, a1 AS terms, a2 AS owners FROM sources
-      |  WHERE bitAnd(n1, ${SourceRow.Eligible}) = ${SourceRow.Eligible} AND (s2 = '' OR s2 > {now:String}) AND JSONExtractString(body, 'target') = {profile:String} AND ${allowedOr("a2", "1")}) AS s ON s.key = j.key
-      |WHERE j.epoch = s.epoch AND ((j.state = '${JobState.Queued.code}' AND j.due <= {retry:Int64}) OR (j.state = '${JobState.Running.code}' AND (j.due < {stamp:Int64}$changed)))
-      |ORDER BY key ASC LIMIT 1)""".stripMargin
-    val parameters = common ++ List("profile" -> Parameter.Text(profile.getOrElse(throw new IllegalStateException("retrieval invariant: a claim without a profile"))),
+    val text = s"""SELECT * FROM (${if (steps.isEmpty) "" else steps.mkString("WITH ", ",\n", "\n")}SELECT min(key) AS oldest, argMinIf(key, id, claimable) AS claimed, argMinIf(fence, id, claimable) AS policy FROM (
+      |  SELECT key, substring(key, {id:UInt64}) AS id, $policy AS fence,
+      |    ((s2 = '' OR s2 > {now:String}) AND ${allowedOr("a2", "1")}
+      |      AND ((s1 = '${JobState.Queued.code}' AND n1 <= {retry:Int64}) OR (s1 = '${JobState.Running.code}' AND (n1 < {stamp:Int64}$changed)))) AS claimable
+      |  FROM due))""".stripMargin
+    val parameters = preferences.map(rows => "preference_skip" -> after(rows.prefix)).toList ++ List("id" -> Parameter.Whole(beginning.getBytes(UTF_8).length + Queue.Digits + 2L),
       "now" -> Parameter.Text(now), "retry" -> Parameter.Whole(retry), "stamp" -> Parameter.Whole(Math.multiplyExact(stamp, JobRow.MicrosPerMilli)))
-    (SnapshotQuery(text, jobs :: sources :: preferenceTable.toList, parameters), record => {
-      val key = record.text("key")
-      DueJob(key, record.whole("policy"),
-        JobRow.of(Row(Names.Job, key, record.text("job"), Columns(record.text("job_profile"), record.text("job_state"), record.whole("job_due"), record.whole("job_epoch"), 0L, Vector.empty, Vector.empty))),
-        SourceRow.of(Row(Names.Source, key, record.text("source"), Columns(record.text("source_stage"), record.text("source_expires"), record.whole("source_flags"), record.whole("source_epoch"), 0L,
-          record.texts("source_terms"), record.texts("source_owners")))))
-    })
+    (SnapshotQuery(text, SnapshotTable.under("due", Names.Due, Queue.from(floor).map(beginning + _).toList) :: preferenceTable.toList, parameters),
+      record => QueueHead(record.text("oldest"), record.text("claimed"), record.whole("policy")))
   }
+
+  /** Whether the namespace holds an unfinished job of layout 1: one whose body does not say where its row of the
+    * queue is ([[JobRow.QueueField]]). It reads every job of the namespace, once for an index that finds no layout's
+    * row ([[RetrievalWrites.laidOut]]). */
+  def unqueued: (SnapshotQuery, Record => Boolean) = (SnapshotQuery(
+    s"SELECT toUInt64(count()) AS found FROM jobs WHERE s2 IN ('${JobState.Queued.code}', '${JobState.Running.code}') AND NOT JSONHas(body, '${JobRow.QueueField}')", List(jobs), Nil),
+    record => record.whole("found") > 0L)
 
   /** Which of `owners` (their keys) have a row that refuses, and which a row that allows by itself: what
     * [[preferenceState]] counts, for owners of many sources in one statement. */

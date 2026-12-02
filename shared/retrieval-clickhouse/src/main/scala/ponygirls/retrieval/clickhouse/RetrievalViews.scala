@@ -37,6 +37,11 @@ private[clickhouse] final case class Projecting(source: SourceProjection, key: S
   /** The projection keeps the head and every value of its row. A head that is kept and parked is still written when
     * its owners have come to allow indexing. */
   def kept: Boolean = !changed && old.contains(projected)
+  /** The projection keeps the head and changes what the row of the queue of the head's job is made of: whether the
+    * source is eligible, its expiry, its owners ([[DueRow]]). Only in an index with a profile (`profiled`): no other
+    * has a job of its own. */
+  def requeues(profiled: Boolean): Boolean =
+    profiled && !changed && old.exists(row => row.eligible != projected.eligible || row.expires != projected.expires || row.owners != projected.owners)
 }
 
 /** The calls of the index that write nothing, over a view of the engine that reads: one state for all of them, the
@@ -387,6 +392,33 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   }
   private def deleteAccepted(key: String): Unit = rows(Names.Accepted, acceptedPrefix(key)).foreach(row => view.delete(Names.Accepted, row.key))
 
+  private var learnt = Option.empty[Long]
+  private var checked = false
+  /** What this unit's claims found of the queue, for the index to keep once the unit has ended well
+    * ([[ClickHouseRetrieval.keep]]): a head below which the queue holds no row, and whether the namespace was found
+    * laid out. Both are of the unit's state, which is the store's only once the unit has committed. */
+  private[clickhouse] def learned: Learned = Learned(learnt, checked)
+
+  private def queueKey(job: JobRow, at: Long, key: String): String = statements.queued(job.profile, at, statements.source(key))
+  /** Writes the job's row and, in the same unit, what follows from it for the queue ([[DueRow]]): the job's row of
+    * the queue as it is beside `source`, the row of its source that the unit leaves. A job that has a row keeps its
+    * key, and the row is put again in place; a job that comes to have one gets it under the head of this unit
+    * ([[Queue]]), never under a key it had before; a job that may no longer be claimed loses it. Every writer of a
+    * job's row writes it here, and every writer of what a row of the queue holds of its source (eligibility, expiry,
+    * owners) does too. */
+  private[clickhouse] def settle(key: String, job: JobRow, source: Option[SourceRow]): Unit = {
+    val wanted = source.flatMap(DueRow.of(job, _))
+    val at = (job.queue, wanted) match {
+      case (Some(held), Some(row)) => view.put(row.row(queueKey(job, held, key))); Some(held)
+      case (Some(held), None) => view.delete(Names.Due, queueKey(job, held, key)); None
+      case (None, Some(row)) => view.put(row.row(queueKey(job, view.head, key))); Some(view.head)
+      case (None, None) => None
+    }
+    view.put(job.copy(queue = at).row(key))
+  }
+  /** The job's row is deleted or gives way to another job's: its row of the queue goes with it. */
+  private def unqueue(key: String, job: JobRow): Unit = job.queue.foreach(at => view.delete(Names.Due, queueKey(job, at, key)))
+
   def put(source: SourceProjection): Unit = write(projecting(source, this.source), allowed, job)
 
   /** `put` of each, with what the projections read of the store read together: the sources' rows by ranges of keys
@@ -401,7 +433,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
       val asked = sources.map(projecting(_, key => rows.get(key).map(SourceRow.of)))
       val allows = allowing(asked.filter(one => one.changed || one.projected.parked).map(_.owners))
       // Without a profile a new head supersedes the unfinished job of any earlier head; with one it replaces the job of the head before it.
-      val jobs = held(Names.Job, asked.filter(one => one.changed && (index.profile.isEmpty || one.old.nonEmpty)).map(_.key))
+      val jobs = held(Names.Job, asked.filter(one => (one.changed && (index.profile.isEmpty || one.old.nonEmpty)) || one.requeues(index.profile.nonEmpty)).map(_.key))
       asked.foreach(write(_, allows, key => jobs.get(key).map(JobRow.of)))
     }
 
@@ -421,13 +453,15 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
       index.profile match {
         // The job of the new head takes the place of the source's earlier job: no claim of that one stays current.
         case Some(configured) =>
-          if (old.nonEmpty && job(key).nonEmpty) deleteAccepted(key)
-          view.put(JobRow.queued(newId(), newId(), head.epoch, configured.id).row(key))
-        case None => job(key).filter(_.state != JobState.Complete).foreach(unfinished => view.put(unfinished.copy(state = JobState.Superseded, fence = unfinished.fence + 1).row(key)))
+          old.flatMap(_ => job(key)).foreach { earlier => deleteAccepted(key); unqueue(key, earlier) }
+          settle(key, JobRow.queued(newId(), newId(), head.epoch, configured.id), Some(head))
+        case None => job(key).filter(_.state != JobState.Complete).foreach(unfinished => settle(key, unfinished.copy(state = JobState.Superseded, fence = unfinished.fence + 1), Some(head)))
       }
     } else {
       val settled = if (projected.parked && allowed(asked.owners)) materialized(key, projected) else projected
       if (!old.contains(settled)) view.put(settled.row(key))
+      // The job of a head that is kept has its row of the queue from this row of its source.
+      if (asked.requeues(index.profile.nonEmpty)) job(key).filter(_.unfinished).foreach(settle(key, _, Some(settled)))
     }
   }
 
@@ -444,10 +478,12 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
       if (keys.nonEmpty) view.put(published.copy(owners = keys).row(key))
       else index.profile.foreach { configured =>
         // No replacement is outstanding when the job of the head is complete: the head is what was published.
-        if (held.target == configured.id && held.owners.nonEmpty && job(key).exists(done => done.epoch == held.epoch && done.state == JobState.Complete)) {
-          view.put(held.copy(epoch = held.epoch + 1).row(key))
+        if (held.target == configured.id && held.owners.nonEmpty) job(key).filter(done => done.epoch == held.epoch && done.state == JobState.Complete).foreach { done =>
+          val rebuilt = held.copy(epoch = held.epoch + 1)
+          view.put(rebuilt.row(key))
           deleteAccepted(key)
-          view.put(JobRow.queued(newId(), newId(), held.epoch + 1, configured.id).row(key))
+          unqueue(key, done)
+          settle(key, JobRow.queued(newId(), newId(), rebuilt.epoch, configured.id), Some(rebuilt))
         }
       }
     }
@@ -457,16 +493,23 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     encodable(id)
     val key = keyOf(id)
     source(key).foreach { held =>
-      view.put(held.copy(eligible = false, epoch = held.epoch + 1, generation = "", parked = false, terms = held.terms.filter(SourceRow.isAttribute), input = None, indexed = None).row(key))
-      job(key).foreach(withdrawn => view.put(withdrawn.copy(state = JobState.Superseded, fence = withdrawn.fence + 1).row(key)))
+      val removed = held.copy(eligible = false, epoch = held.epoch + 1, generation = "", parked = false, terms = held.terms.filter(SourceRow.isAttribute), input = None, indexed = None)
+      view.put(removed.row(key))
+      job(key).foreach(withdrawn => settle(key, withdrawn.copy(state = JobState.Superseded, fence = withdrawn.fence + 1), Some(removed)))
       if (publication(key).nonEmpty) view.delete(Names.Publication, key)
     }
+  }
+
+  /** Deletes a row of a purged source, and with a job's row its row of the queue. */
+  private def purged(kind: String, key: String, row: ponygirls.clickhouse.Row): Unit = {
+    if (kind == Names.Job) unqueue(key, JobRow.of(row))
+    view.delete(kind, key)
   }
 
   def purge(id: String): Unit = {
     encodable(id)
     val key = keyOf(id)
-    List(Names.Source, Names.Job, Names.Publication).foreach(kind => if (view.get(kind, key).nonEmpty) view.delete(kind, key))
+    List(Names.Source, Names.Job, Names.Publication).foreach(kind => view.get(kind, key).foreach(row => purged(kind, key, row)))
     deleteAccepted(key)
   }
 
@@ -483,33 +526,87 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
       val rows = List(Names.Source, Names.Job, Names.Publication).map(kind => kind -> held(kind, keys))
       val accepted = acceptedOf(keys)
       keys.foreach { key =>
-        rows.foreach((kind, found) => if (found.contains(key)) view.delete(kind, key))
+        rows.foreach((kind, found) => found.get(key).foreach(row => purged(kind, key, row)))
         accepted.getOrElse(key, Vector.empty).foreach(view.delete(Names.Accepted, _))
       }
     }
   }
 
+  /** The namespace is laid out as this binary writes it, else `config`: its layout's row says so, or it has none and
+    * holds no unfinished job of layout 1 (a namespace this binary began, which [[ClickHouseRetrieval.migrate]] has
+    * not been asked about). A job of layout 1 has no row in the queue: without this check it would never be claimed,
+    * and no call would say so. Read once for an index whose units are the index's own ([[ClickHouseRetrieval.units]]),
+    * which remembers what a unit that ended well found; at every claim otherwise. */
+  private def laidOut(): Unit = if (!checked && !index.verified) {
+    view.get(Names.Layout, index.namespaceKey).map(_.body) match {
+      case Some(number) => if (number != ClickHouseRetrieval.Layout.toString) throw RetrievalError("config", ClickHouseRetrieval.OtherLayout)
+      case None =>
+        val (statement, decode) = statements.unqueued
+        if (statements.answer(view.select(statement)(decode))) throw RetrievalError("config", ClickHouseRetrieval.EarlierLayout)
+    }
+    checked = true
+  }
+  /** The job and the source under a key, in one statement; in two where their rows are more than one answer holds. */
+  private def jobAndSource(key: String): (Option[JobRow], Option[SourceRow]) =
+    try {
+      val found = view.getAll(List(Names.Job -> key, Names.Source -> key), Nil).rows
+      (found(0).map(JobRow.of), found(1).map(SourceRow.of))
+    } catch { case _: ponygirls.clickhouse.AnswerTooLarge => (job(key), source(key)) }
+
+  /** One statement over the queue names the row of the first source by id whose job is due
+    * ([[RetrievalStatements.due]]); then the job's row and its source's are read by their key, and the claim is the
+    * job's row with its row of the queue, written together ([[settle]]). A poll that finds nothing due is that one
+    * statement and writes nothing. */
   def claim(leaseSeconds: Int, now: Instant): Option[WorkClaim] = {
     lease(leaseSeconds)
     index.profile.flatMap { _ =>
       // Back-off is kept to the microsecond and `now` read to the nearest one; the source's expiry is compared exactly.
       val retry = micros(if (now.getNano % RetrievalWrites.NanosPerMicro >= RetrievalWrites.NanosPerMicro / 2) now.plusNanos(RetrievalWrites.NanosPerMicro.toLong) else now)
-      val (statement, decode) = statements.due(Moment.code(EpochSeconds.fromInstant(now)), retry, view.stamp)
-      view.select(statement)(decode).headOption.map { due =>
-        val running = due.job.copy(state = JobState.Running, attempts = due.job.attempts + 1, fence = due.job.fence + 1, preference = Some(due.policy), retry = None,
+      laidOut()
+      val (statement, decode) = statements.due(Moment.code(EpochSeconds.fromInstant(now)), retry, view.stamp, index.floor)
+      val head = statements.answer(view.select(statement)(decode))
+      // No row of the queue lies before the least one read; in an empty queue, none before the rows this head's units put.
+      learnt = Some(if (head.oldest.isEmpty) view.head else statements.queuedAt(head.oldest)._1)
+      Option.when(head.first.nonEmpty) {
+        val (at, encoded) = statements.queuedAt(head.first)
+        val key = statements.key(encoded)
+        val (taken, held) = jobAndSource(key) match {
+          case (Some(job), Some(source)) if job.queue.contains(at) && DueRow.of(job, source).nonEmpty => (job, source)
+          case _ => throw new IllegalStateException("retrieval invariant: a row of the queue is not its job's")
+        }
+        val running = taken.copy(state = JobState.Running, attempts = taken.attempts + 1, fence = taken.fence + 1, preference = Some(head.policy), retry = None,
           lease = Some(view.stamp + leaseSeconds * RetrievalWrites.MillisPerSecond))
-        view.put(running.row(due.key))
-        val encoded = statements.source(due.key)
-        WorkClaim(running.id, Names.text(encoded), due.source.version, running.epoch, running.fence, running.run, running.profile,
-          chunksOf(stagedChunks(inputTable(due.source), encoded, due.source.input)), running.attempts, due.policy)
+        settle(key, running, Some(held))
+        WorkClaim(running.id, Names.text(encoded), held.version, running.epoch, running.fence, running.run, running.profile,
+          chunksOf(stagedChunks(inputTable(held), encoded, held.input)), running.attempts, head.policy)
       }
     }
   }
 
+  /** One unit of [[ClickHouseRetrieval.migrate]]: nothing where the namespace's layout row has this binary's number;
+    * `config` where it has another; else the jobs of the namespace from the key `beyond` on, a page of them
+    * ([[RetrievalViews.RowsPerRead]]), of which each unfinished job of layout 1 gets its row of the queue and the
+    * field that names it ([[settle]]), read beside its source's row. The unit of the last page writes the layout's
+    * row. Returns the key the next unit goes on beyond; None once the namespace is laid out. A job that a unit of
+    * this binary wrote has the field and is passed over, so the step may be made again from the beginning after
+    * any interruption, beside units that write the namespace. */
+  private[clickhouse] def layOut(beyond: Option[String]): Option[String] = view.get(Names.Layout, index.namespaceKey).map(_.body) match {
+    case Some(number) => if (number == ClickHouseRetrieval.Layout.toString) None else throw RetrievalError("config", ClickHouseRetrieval.OtherLayout)
+    case None =>
+      val page = view.range(KeyRange(Names.Job, statements.prefix, beyond, RetrievalViews.RowsPerRead, reverse = false))
+      val earlier = page.filterNot(JobRow.settled).map(row => row.key -> JobRow.of(row)).filter(_._2.unfinished)
+      val sources = held(Names.Source, earlier.map(_._1))
+      earlier.foreach((key, job) => settle(key, job, sources.get(key).map(SourceRow.of)))
+      if (page.size < RetrievalViews.RowsPerRead) {
+        view.put(ponygirls.clickhouse.Row(Names.Layout, index.namespaceKey, ClickHouseRetrieval.Layout.toString, ponygirls.clickhouse.Columns.empty))
+        None
+      } else Some(page.last.key)
+  }
+
   def renew(claim: WorkClaim, leaseSeconds: Int): Unit = {
-    val (key, _, taken) = claimed(claim)
+    val (key, held, taken) = claimed(claim)
     lease(leaseSeconds)
-    view.put(taken.copy(lease = Some(view.stamp + leaseSeconds * RetrievalWrites.MillisPerSecond)).row(key))
+    settle(key, taken.copy(lease = Some(view.stamp + leaseSeconds * RetrievalWrites.MillisPerSecond)), Some(held))
     relyOn(taken)
   }
   /** The unit commits only while the claim's lease has not ended: the server refuses its block afterwards. */
@@ -561,19 +658,21 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
       // query moves from the earlier publication to this one at the unit's commit.
       view.put(PublicationRow(generation, head.version, configured.id, configured.space.id, head.owners, head.indexed, rows.map(_.stage).distinct).row(key))
       if (head != held) view.put(head.row(key))
-      view.put(taken.copy(state = JobState.Complete, lease = None).row(key))
+      settle(key, taken.copy(state = JobState.Complete, lease = None), Some(head))
       relyOn(taken)
       generation
     }
   }
 
-  def fail(claim: WorkClaim, now: Instant): Option[Instant] = current(claim).map { (key, _, taken) =>
+  def fail(claim: WorkClaim, now: Instant): Option[Instant] = current(claim).map { (key, held, taken) =>
     val retryAt = now.plusNanos(RetrievalUnit.retryDelay(claim.attempt).toNanos).truncatedTo(ChronoUnit.MICROS)
-    view.put(taken.copy(state = JobState.Queued, lease = None, retry = Some(micros(retryAt))).row(key))
+    settle(key, taken.copy(state = JobState.Queued, lease = None, retry = Some(micros(retryAt))), Some(held))
     relyOn(taken)
     retryAt
   }
 }
+/** What a unit's claims found of the queue ([[RetrievalWrites.learned]]). */
+private[clickhouse] final case class Learned(floor: Option[Long], laidOut: Boolean)
 private[clickhouse] object RetrievalWrites {
   val MicrosPerSecond = 1000000L
   val NanosPerMicro = 1000
