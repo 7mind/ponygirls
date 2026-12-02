@@ -140,7 +140,9 @@ final class OpenAIEmbedder(http: ModelHttp,config: Config) extends Embedder {
     }
   }
 }
-final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnotator,embedder: Embedder,config: Config,profiles: IndexProfileCatalog,admission: ModelAdmission,logger: logstage.IzLogger,failureBackoff: Worker.FailureBackoff,snapshots: SnapshotAdmission,leases: Worker.Leases,coolDown: Worker.CoolDown) {
+final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnotator,embedder: Embedder,config: Config,profiles: IndexProfileCatalog,admission: ModelAdmission,logger: logstage.IzLogger,failureBackoff: Worker.FailureBackoff,snapshots: SnapshotAdmission,leases: Worker.Leases,coolDown: Worker.CoolDown,repeats: StoreUnits.Repeats) {
+  def this(archive: SessionArchive,problemAnnotator: ProblemPassageAnnotator,embedder: Embedder,config: Config,profiles: IndexProfileCatalog,admission: ModelAdmission,logger: logstage.IzLogger,failureBackoff: Worker.FailureBackoff,snapshots: SnapshotAdmission,leases: Worker.Leases,coolDown: Worker.CoolDown) =
+    this(archive,problemAnnotator,embedder,config,profiles,admission,logger,failureBackoff,snapshots,leases,coolDown,StoreUnits.Repeats.production)
   def this(archive: SessionArchive,problemAnnotator: ProblemPassageAnnotator,embedder: Embedder,config: Config,profiles: IndexProfileCatalog,admission: ModelAdmission,logger: logstage.IzLogger,failureBackoff: Worker.FailureBackoff,snapshots: SnapshotAdmission,leases: Worker.Leases) =
     this(archive,problemAnnotator,embedder,config,profiles,admission,logger,failureBackoff,snapshots,leases,Worker.CoolDown.production)
   def this(archive: SessionArchive,problemAnnotator: ProblemPassageAnnotator,embedder: Embedder,config: Config,profiles: IndexProfileCatalog,admission: ModelAdmission,logger: logstage.IzLogger,failureBackoff: Worker.FailureBackoff,snapshots: SnapshotAdmission) =
@@ -188,6 +190,15 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     * unstaged, as a failure of `acceptAnnotation` and of the checkpoint write does (G2 D4 reversed per orchestrator 20:46Z). */
   private final class PaidWriteFailure(val error: Throwable) extends RuntimeException
   private def publishStage(run: => IO[Unit]): IO[Unit] = IO.defer(run).handleErrorWith(error => IO.raiseError(StagedFailure(IndexingStage.Publication,error)))
+  /** A unit of work of the claimed job (an operation of the archive's ports, `name`), made again within the attempt
+    * while the store refuses it because another writer committed first (StoreUnits; StorageFailureClass
+    * .ConflictWithWriter): nothing of a refused unit exists, so the attempt goes on, and the job is charged neither an
+    * attempt nor a back-off. One line for each repeat. The refusal that follows the last repeat is the unit's failure:
+    * the attempt ends, and the job is held as after a transient failure (Worker.repeatedClasses). PostgreSQL refuses
+    * no unit so: there the unit runs once, as before. */
+  private def again[A](claim: Claim,name: String)(unit: IO[A]): IO[A] =
+    StoreUnits.unrefused(repeats,repeat => IO(logger.info(s"job unit repeated jobId=${claim.jobId} fence=${claim.fence} unit=$name repeat=$repeat code=${Worker.refusedCode}")))(unit)
+  private def unit[A](claim: Claim,name: String)(work: => A): IO[A] = again(claim,name)(IO.blocking(work))
   private final class Windows(claim: Claim,total: Int,answers: Worker.Answers) {
     private val dimensions=config.embedding.dimensions
     /** Decisions and embedding parts this attempt took from another run's accepted work (ingest-limits spec §5.4). */
@@ -200,7 +211,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
       * `run`: a reused window reserves no annotation attempt and calls no model. */
     private def work[A](key: CheckpointKey)(decode: Json => A)(run: => IO[A]): IO[A] = {
       def decoded(value: Json): IO[A] = IO(decode(value)).handleErrorWith(_ => IO.raiseError(DomainError("internal","invalid accepted checkpoint payload")))
-      IO.blocking(archive.windowWork(claim,key)).flatMap {
+      unit(claim,"windowWork")(archive.windowWork(claim,key)).flatMap {
         case Some(WindowWork.Accepted(value)) => decoded(value)
         case Some(WindowWork.Reused(value)) => IO((if(key.stage==IndexingStage.Annotation) reusedDecisions else reusedParts).incrementAndGet()) *> decoded(value)
         case None => IO.defer(run)
@@ -208,20 +219,20 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     }
     /** `work`, whose `run` result is checkpointed. */
     def accepted[A](key: CheckpointKey)(decode: Json => A,encode: A => Json)(run: => IO[A]): IO[A] =
-      work(key)(decode)(IO.defer(run).flatTap(value => IO.blocking(archive.checkpoint(claim,key,encode(value)))))
+      work(key)(decode)(IO.defer(run).flatTap(value => unit(claim,"checkpoint")(archive.checkpoint(claim,key,encode(value)))))
     /** A window's decision and the authorization that accepted it (0: accepted earlier): its accepted work, else, with
       * `indexing.annotationContinuations` (ANNOT2), the annotation chain's complete decision, stored with the accepting
       * authorization's continuations (`acceptAnnotation`, a paid write as the checkpoint it replaces); off, the answer to a
       * request for the whole window, validated in full, checkpointed. */
     def decision(key: CheckpointKey,window: ProblemPassages.Window,state: ProblemPassages.State,index: Int): IO[(ProblemPassages.Decision,Int)] =
       if(annotationContinuations) work(key)(json => (ProblemPassages.decode(window,state.carry.nonEmpty,json),0))(annotate(key,window,state,index).flatMap { (merged,attempt,continuations) =>
-        IO.blocking(archive.acceptAnnotation(claim,key,attempt,continuations,CheckpointJson.decision(merged))) *>
+        unit(claim,"acceptAnnotation")(archive.acceptAnnotation(claim,key,attempt,continuations,CheckpointJson.decision(merged))) *>
           IO { if(continuations>0) { continuedWindows.incrementAndGet(); () } }.as((merged,attempt))
       })
       else accepted(key)(json => (ProblemPassages.decode(window,state.carry.nonEmpty,json),0),value => CheckpointJson.decision(value._1))(
         annotate(key,index)(authorize => answers.observed(IndexingStage.Annotation)(problemAnnotator.annotateGuarded(claim.owner,window,state.carry,authorize))
           .flatTap(value => IO(ProblemPassages.validate(window,state.carry.nonEmpty,value)))))
-    def report(completed: Int): IO[Unit] = IO.blocking {
+    def report(completed: Int): IO[Unit] = unit(claim,"progress") {
       Check(archive.progress(claim,completed,total),"stale-claim","indexing claim is no longer current")
     }
     def failed(error: Throwable,index: Int,stage: String,attempt: Int): IO[Nothing] = {
@@ -240,7 +251,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     /** Reserve after admission: an answer still needs a fenced acceptance, and a refused waiter spends no reservation. */
     private def authorizedAnnotation[A](reserve: => AnnotationReservation,index: Int)(send: IO[Unit] => IO[A]): IO[(Int,Either[Throwable,A])] =
       Ref.of[IO,Int](0).flatMap { reserved =>
-        val authorize=IO.blocking(reserve).flatMap {
+        val authorize=unit(claim,"reserveAnnotation")(reserve).flatMap {
           case AnnotationReservation.Exhausted(reason,attempts) => failed(new AnnotationExhausted(reason),index,"annotation",attempts)
           case AnnotationReservation.Reserved(attempt) => reserved.set(attempt)
         }
@@ -260,7 +271,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
         case (attempt,Right(value)) => IO.pure((value,attempt))
         case (attempt,Left(error: DomainError)) if Set("model-output","model-output/truncated").contains(error.code) =>
           val details=failureDetails(error); val reason=details.reason; val structure=details.structure.noSpaces; val code=error.code
-          IO.blocking(archive.rejectAnnotation(claim,key,attempt,reason)).flatMap { rejected =>
+          unit(claim,"rejectAnnotation")(archive.rejectAnnotation(claim,key,attempt,reason)).flatMap { rejected =>
             IO(logger.warn(s"annotation attempt failed jobId=${claim.jobId} fence=${claim.fence} windowOrdinal=$index totalWindows=$total attempt=$attempt rejected=$rejected rejectionLimit=${AnnotationAttempts.rejectionLimit} reservationLimit=${AnnotationAttempts.reservationLimit} code=$code reason=$reason structure=$structure")) *>
               (if(rejected==AnnotationAttempts.rejectionLimit) failed(new AnnotationExhausted(reason),index,"annotation",attempt)
               else renewed *> annotate(key,index)(send))
@@ -282,7 +293,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
       * validated partial (only the rest of the window is asked) or from the full request; a stored partial that fails
       * validation is discarded, never an internal fault. */
     private def annotate(key: CheckpointKey,window: ProblemPassages.Window,state: ProblemPassages.State,index: Int): IO[(ProblemPassages.Decision,Int,Int)] =
-      IO.blocking(archive.loadPartial(claim,key)).flatMap {
+      unit(claim,"loadPartial")(archive.loadPartial(claim,key)).flatMap {
         case PartialLoad.Exhausted(reason,attempts) => failed(new AnnotationExhausted(reason),index,"annotation",attempts)
         case PartialLoad.Missing(reasons) => ask(key,window,state,index,Chain(None,reasons))
         case found: PartialLoad.Found =>
@@ -290,7 +301,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
           IO(ProblemPassages.resumable(state,window,claim.profile,key,found,problemAnnotator.tailRequestFits)).flatMap {
             case Left(discarded) =>
               val reason=discarded.code
-              IO.blocking(archive.discardPartial(claim,key)) *>
+              unit(claim,"discardPartial")(archive.discardPartial(claim,key)) *>
                 IO(logger.warn(s"annotation partial discarded jobId=${claim.jobId} fence=${claim.fence} windowOrdinal=$index totalWindows=$total reason=$reason")) *>
                 ask(key,window,state,index,Chain(None,reasons))
             case Right(partial) =>
@@ -331,19 +342,19 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
         else {
           val partial=AnnotationPartial(merged,window.fragments.size,stop,chain.continuations+1,chain.partial.fold(Vector.empty[Int])(_.stops):+stop,chain.partial.fold(UUID.randomUUID())(_.chain))
           val fragments=window.fragments.size
-          IO.blocking(archive.continueAnnotation(claim,key,attempt,partial)).handleErrorWith(error => IO.raiseError(new PaidWriteFailure(error))).flatMap { reasons =>
+          unit(claim,"continueAnnotation")(archive.continueAnnotation(claim,key,attempt,partial)).handleErrorWith(error => IO.raiseError(new PaidWriteFailure(error))).flatMap { reasons =>
             IO(logger.info(s"annotation answer continued jobId=${claim.jobId} fence=${claim.fence} windowOrdinal=$index totalWindows=$total attempt=$attempt coveredFragments=$stop windowFragments=$fragments")) *>
               renewed *> ask(key,window,state,index,Chain(Some(partial),reasons))
           }
         }
       }
     private def rejected(key: CheckpointKey,window: ProblemPassages.Window,state: ProblemPassages.State,index: Int,chain: Chain,attempt: Int,reason: String,code: String,structure: String): IO[(ProblemPassages.Decision,Int,Int)] =
-      IO.blocking(archive.rejectAnnotation(claim,key,attempt,reason,chain.prefix)).flatMap { reasons =>
+      unit(claim,"rejectAnnotation")(archive.rejectAnnotation(claim,key,attempt,reason,chain.prefix)).flatMap { reasons =>
         IO(logger.warn(s"annotation attempt failed jobId=${claim.jobId} fence=${claim.fence} windowOrdinal=$index totalWindows=$total attempt=$attempt rejected=$reasons rejectionLimit=${AnnotationAttempts.rejectionLimit} reservationLimit=${AnnotationAttempts.reservationLimit} code=$code reason=$reason structure=$structure")) *>
           (if(reasons==AnnotationAttempts.rejectionLimit) failed(new AnnotationExhausted(reason),index,"annotation",attempt)
           else renewed *> ask(key,window,state,index,chain.copy(reasons=reasons)))
       }
-    private def renewed: IO[Unit] = IO.blocking(Check(archive.renew(claim,leaseSeconds),"stale-claim","indexing claim is no longer current"))
+    private def renewed: IO[Unit] = unit(claim,"renew")(Check(archive.renew(claim,leaseSeconds),"stale-claim","indexing claim is no longer current"))
     /** Embeds the window's pieces part by part, each part checkpointed and dropped (phase P reads the vectors back).
       * Before any is embedded, the window's pieces, their vectors and its Context spans must fit the budget. */
     def embed(delta: ProblemPassages.Delta,index: Int,attempt: Int): IO[Unit] = {
@@ -358,12 +369,12 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
         val key=IndexCheckpoints.embedding(claim,index,part,EmbeddingSpaceDescriptor.from(config.embedding).id,batch)
         def validated(vectors: List[List[Double]]): List[List[Double]] = { CheckpointJson.validateVectors(vectors,batch.size,dimensions); vectors }
         accepted(key)(json => validated(CheckpointJson.vectors(json)),CheckpointJson.vectors)(answers.observed(IndexingStage.Embedding)(IO.defer {
-          embedder.documentsGuarded(claim.owner,batch.map(_.text),IO.blocking(archive.authorizeModelDispatch(claim)))
+          embedder.documentsGuarded(claim.owner,batch.map(_.text),unit(claim,"authorizeModelDispatch")(archive.authorizeModelDispatch(claim)))
         }).map(validated))
       }
       // A part accepted under another batch size addresses other pieces: none of the window's parts is reused.
       (admitted *> parts.recoverWith { case _: CheckpointInputMismatch =>
-        IO.blocking(archive.discardCheckpoints(claim,IndexingStage.Embedding,index)).flatMap { discarded =>
+        unit(claim,"discardCheckpoints")(archive.discardCheckpoints(claim,IndexingStage.Embedding,index)).flatMap { discarded =>
           val currentParts=batches.size
           IO(logger.warn(s"accepted work discarded jobId=${claim.jobId} fence=${claim.fence} windowOrdinal=$index totalWindows=$total stage=embedding discardedParts=$discarded currentParts=$currentParts embeddingBatchSize=$batchSize"))
         } *> parts
@@ -511,7 +522,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   }
   /** A job whose published generation it may continue (ingest-limits spec §5.6.2) indexes and publishes the windows from
     * that generation's cut on; any other one all its windows. Large is what the job indexes. */
-  private def passages(claim: Claim,large: LargeJobs,fetch: MessageFetch,answers: Worker.Answers): IO[Unit] = IO.blocking(archive.publicationParent(claim)).flatMap { parent =>
+  private def passages(claim: Claim,large: LargeJobs,fetch: MessageFetch,answers: Worker.Answers): IO[Unit] = unit(claim,"publicationParent")(archive.publicationParent(claim)).flatMap { parent =>
     IO.blocking(count(claim,fetch,parent)).flatMap { total =>
       val indexed=total-parent.fold(0)(_.cut.window)
       if(indexed>LargeJobs.windows && large==LargeJobs.Skipped)
@@ -524,7 +535,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   }
   /** Back to the queue with its window count and without the attempt: claims that skip large jobs pass it by. */
   private def deferLarge(claim: Claim,total: Int): IO[Unit] =
-    IO.blocking(Check(archive.defer(claim,total),"stale-claim","indexing claim is no longer current"))
+    unit(claim,"defer")(Check(archive.defer(claim,total),"stale-claim","indexing claim is no longer current"))
   /** Phase W (ingest-limits spec §5.2.3): each window's decision and embedding parts accepted (checkpointed) in order;
     * between windows only the passage state with its bounded carry is kept. A window whose input (source and carry) an
     * earlier run of the source accepted reuses that output by reference (§5.4): after an append, the windows below the
@@ -558,11 +569,11 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   private def publish(claim: Claim,total: Int,fetch: MessageFetch,parent: Option[PublicationParent]): IO[Unit] = {
     val kind=parent.fold("root")(value => s"incremental parent=${value.generation} parentVersion=${value.version} cutWindow=${value.cut.window}")
     IO(logger.info(s"publication started jobId=${claim.jobId} fence=${claim.fence} totalWindows=$total publication=$kind")) *>
-    publishStage(IO.blocking(Check(archive.publishProblems(claim,new Replay(claim,total,fetch,parent)),"stale-claim","indexing claim is no longer current"))).timed.flatMap { (elapsed,_) =>
+    publishStage(unit(claim,"publishProblems")(Check(archive.publishProblems(claim,new Replay(claim,total,fetch,parent)),"stale-claim","indexing claim is no longer current"))).timed.flatMap { (elapsed,_) =>
       val seconds=elapsed.toSeconds
       IO(logger.info(s"publication switched jobId=${claim.jobId} fence=${claim.fence} totalWindows=$total seconds=$seconds"))
     } *>
-      IO.blocking(archive.retire(claim)).handleErrorWith { error =>
+      unit(claim,"retire")(archive.retire(claim)).handleErrorWith { error =>
         val exceptionClass=Worker.exceptionClass(error); val sqlState=Worker.sqlState(error)
         IO(logger.warn(s"search row retirement left to maintenance jobId=${claim.jobId} exceptionClass=$exceptionClass sqlState=$sqlState"))
       }
@@ -586,7 +597,8 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     else attempt(claim,large,lease,Worker.Answers.Off).as(Worker.Attempt.unobserved)
   private def attempt(claim: Claim,large: LargeJobs,lease: AttemptLease,answers: Worker.Answers): IO[Option[IndexingStage]] = {
     val work=Dispatcher.sequential[IO](await=true).use(dispatcher => passages(claim,large,Worker.messageFetch(config,snapshots,dispatcher),answers))
-    val renew=(IO.sleep(leases.renewal) *> IO(Deadline.now).flatMap(at => IO.blocking(Check(archive.renew(claim,leaseSeconds),"stale-claim","indexing claim is no longer current")) *> IO(lease.renewed(at)))).foreverM
+    // The tracked end counts from before the try that renewed, a repeat's own.
+    val renew=(IO.sleep(leases.renewal) *> again(claim,"renew")(IO(Deadline.now).flatMap(at => IO.blocking(Check(archive.renew(claim,leaseSeconds),"stale-claim","indexing claim is no longer current")).as(at))).flatMap(at => IO(lease.renewed(at)))).foreverM
     IO.race(work,renew).as(Option.empty[IndexingStage]).handleErrorWith { failure =>
       val (stage,error,reservation)=failure match { case StagedFailure(stage,error,reservation) => (Some(stage),error,reservation); case error => (None,error,None) }
       val provider=if(providerBackoff) ProviderBackoff.classify(stage,error) else None
@@ -603,7 +615,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
           IO(alert.foreach { status =>
             val failureStage=stage.fold("none")(_.toString)
             logger.warn(s"model provider configuration alert jobId=${claim.jobId} stage=$failureStage code=$code httpStatus=$status: recorded as before, not held")
-          }) *> IO(logger.warn(s"job failed jobId=${claim.jobId} code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin reason=$reason httpStatus=$httpStatus")) *> IO.blocking {
+          }) *> IO(logger.warn(s"job failed jobId=${claim.jobId} code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin reason=$reason httpStatus=$httpStatus")) *> unit(claim,"fail") {
             stage match { case Some(value) => archive.fail(claim,code,value); case None => archive.fail(claim,code) }
           }.handleErrorWith {
             case fatal: DomainError if Worker.fatal(fatal) => IO.raiseError(fatal)
@@ -623,7 +635,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   private def holdTransient(claim: Claim,stage: Option[IndexingStage],error: Throwable,lease: AttemptLease): IO[Unit] = {
     val sqlState=StorageFailure.state(error).getOrElse("none")
     val errorClass=StorageFailure.reported(error).getClass.getSimpleName; val failureStage=stage.fold("none")(_.toString); val code=Jobs.transientCode
-    fencedRecord(lease,error)(deadline => archive.holdTransient(claim,stage,deadline)).flatMap {
+    fencedRecord(claim,"holdTransient",lease,error)(deadline => archive.holdTransient(claim,stage,deadline)).flatMap {
       case TransientOutcome.Held(consecutive,nextAttemptAt) =>
         IO(logger.warn(s"job held jobId=${claim.jobId} code=$code sqlState=$sqlState class=$errorClass stage=$failureStage consecutive=$consecutive nextAttemptAt=$nextAttemptAt"))
       case TransientOutcome.Exhausted(consecutive) =>
@@ -638,17 +650,23 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   /** A failure record's tries (`holdTransient`): `write` by one deadline min(now + `leases.recordTry`, the tracked lease end),
     * tried again after a failure back-off (at most the lease left) while the store cannot take it, a try's lock wait ran
     * out, or a try reached its deadline (Worker.recordRetriedClasses), as long as the lease has `minimumTry` left; then
-    * the last error is raised. */
-  private def fencedRecord[A](lease: AttemptLease,first: Throwable)(write: Deadline => A): IO[A] = {
-    def record(last: Throwable): IO[A] = IO(Deadline.now).flatMap { now =>
+    * the last error is raised. A try that the store refused because another writer committed first is made again at
+    * once, by a deadline of its own, a bounded number of times in a row (StoreUnits), one line for each; a try still
+    * refused then is tried again after the failure back-off, as one the store cannot take. */
+  private def fencedRecord[A](claim: Claim,name: String,lease: AttemptLease,first: Throwable)(write: Deadline => A): IO[A] = {
+    // `repeated`: the tries in a row that the store refused for another writer and that were made again at once.
+    def record(last: Throwable,repeated: Int): IO[A] = IO(Deadline.now).flatMap { now =>
       val end=lease.end; val deadline=if(now+leases.recordTry<end) now+leases.recordTry else end
       if(end-now<leases.minimumTry) IO.raiseError(last)
       else IO.blocking(write(deadline)).handleErrorWith {
-        case refused if Worker.recordRetried(refused) => IO.sleep(failureBackoff.delay.min(lease.timeLeft.max(Duration.Zero))) *> record(refused)
+        case refused if repeated<repeats.limit && StoreUnits.refused(refused) =>
+          IO(logger.info(s"job unit repeated jobId=${claim.jobId} fence=${claim.fence} unit=$name repeat=${repeated+1} code=${Worker.refusedCode}")) *>
+            IO.sleep(repeats.pause.min(lease.timeLeft.max(Duration.Zero))) *> record(refused,repeated+1)
+        case refused if Worker.recordRetried(refused) => IO.sleep(failureBackoff.delay.min(lease.timeLeft.max(Duration.Zero))) *> record(refused,0)
         case other => IO.raiseError(other)
       }
     }
-    record(first)
+    record(first,0)
   }
   /** A classified model-provider failure (`indexing.providerBackoff`, ProviderBackoff): recorded as `holdTransient` records
     * a database one, by `archive.holdProvider` in tries of the same bounds; one line per outcome (a hold: its job, stage,
@@ -656,7 +674,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   private def holdProvider(claim: Claim,failure: ProviderFailure,error: Throwable,lease: AttemptLease): IO[Unit] = {
     val code=failure.code; val stage=failure.stage.toString; val failureClass=failure.failureClass.key
     val httpStatus=ProviderBackoff.status(error).fold("unavailable")(_.toString); val reservation=failure.reservation.fold("none")(_.toString)
-    fencedRecord(lease,error)(deadline => archive.holdProvider(claim,failure,deadline)).flatMap {
+    fencedRecord(claim,"holdProvider",lease,error)(deadline => archive.holdProvider(claim,failure,deadline)).flatMap {
       case ProviderOutcome.Held(hold,holdEnds) =>
         IO(logger.warn(s"job held jobId=${claim.jobId} code=$code httpStatus=$httpStatus stage=$stage class=$failureClass hold=$hold holdEnds=$holdEnds reservation=$reservation"))
       case ProviderOutcome.Failed(consecutive,terminal) =>
@@ -680,14 +698,20 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     val code=failureCode(error); val exceptionClass=Worker.exceptionClass(error); val origin=failureOrigin(error); val sqlState=Worker.sqlState(error)
     IO(logger.warn(s"job claim failed code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin")).as(Worker.Iteration.ClaimFailed)
   }
+  /** A claim, with this process's time from before it (an attempt's lease is tracked from there). A claim that the
+    * store refused because another writer committed first took no job and charged none: it is made again at once, a
+    * bounded number of times (StoreUnits), each try with its own time, one line for each repeat; still refused, it has
+    * failed as any claim fails, and the lane asks again after the failure back-off. */
+  private def claimed[A](claim: => A): IO[(A,Deadline)] =
+    StoreUnits.unrefused(repeats,repeat => IO(logger.info(s"job claim repeated repeat=$repeat code=${Worker.refusedCode}")))(IO(Deadline.now).flatMap(before => IO.blocking(claim).map(_ -> before)))
   private def iteration: IO[Worker.Iteration] = admission.annotationSession.use { _ =>
     admission.largeJob.use { admitted =>
       val large=if(admitted) LargeJobs.Admitted else LargeJobs.Skipped
       // A claim decodes no message (ingest-limits spec §5.2.1): it waits for no snapshot admission.
-      IO(Deadline.now).flatMap(claimed => IO.blocking(archive.claim(profiles.knownProfiles,ClaimScope.AllOwners,leaseSeconds,large)).redeemWith(claimFailed,{
-        case None => IO.pure(Worker.Iteration.Idle)
-        case Some(claim) => process(claim,large,new AttemptLease(claimed)).map(Worker.Iteration.Processed(_))
-      }))
+      claimed(archive.claim(profiles.knownProfiles,ClaimScope.AllOwners,leaseSeconds,large)).redeemWith(claimFailed,{
+        case (None,_) => IO.pure(Worker.Iteration.Idle)
+        case (Some(claim),claimed) => process(claim,large,new AttemptLease(claimed)).map(Worker.Iteration.Processed(_))
+      })
     }
   }
   def once: IO[Boolean] = iteration.map(_.processed)
@@ -701,12 +725,12 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   /** One claim of `lane` in the waiting order (ClaimOrder); lane 0 runs it holding the large-job permit (`inLane`). A
     * contended claim (its probes ran out) waits like an idle one. */
   private def laneIteration(lane: ClaimLane): IO[Worker.Iteration] = admission.annotationSession.use { _ =>
-    IO(Deadline.now).flatMap(claimed => IO.blocking(archive.claimInLane(profiles.knownProfiles,ClaimScope.AllOwners,leaseSeconds,lane)).redeemWith(claimFailed,{
-      case ClaimOutcome.Idle | ClaimOutcome.Contended => IO.pure(Worker.Iteration.Idle)
-      case ClaimOutcome.Claimed(claim) =>
+    claimed(archive.claimInLane(profiles.knownProfiles,ClaimScope.AllOwners,leaseSeconds,lane)).redeemWith(claimFailed,{
+      case (ClaimOutcome.Idle | ClaimOutcome.Contended,_) => IO.pure(Worker.Iteration.Idle)
+      case (ClaimOutcome.Claimed(claim),claimed) =>
         IO(claim.facts.foreach(facts => logger.log(izumi.logstage.api.Log.Level.Info)(izumi.logstage.api.Log.Message.raw(ClaimFacts.logLine(claim.jobId,facts,lane,java.time.Instant.now()))))) *>
           process(claim,lane.large,new AttemptLease(claimed)).map(Worker.Iteration.Processed(_))
-    }))
+    })
   }
   /** Lane 0 of the waiting order owns the large-job permit while it runs; the other lanes never take it. */
   private def inLane[A](lane: ClaimLane)(work: IO[A]): IO[A] = (if(lane.kind==ClaimLane.Kind.Large) admission.largeJobOwned else Resource.unit[IO]).use(_ => work)
@@ -870,6 +894,14 @@ object Worker {
   /** The storage failures after which a try of a failure record is made again (`fencedRecord`): the transient ones, a
     * try's lock wait that ran out of the try's bound, and a try that reached its deadline (its outcome unknown). */
   private[chronicle] val recordRetriedClasses: Set[StorageFailureClass] = transientClasses++Set(StorageFailureClass.LockTimeout,StorageFailureClass.OutcomeUnknown)
-  private def transient(error: Throwable): Boolean = StorageFailure.classOf(error).exists(transientClasses)
-  private def recordRetried(error: Throwable): Boolean = StorageFailure.classOf(error).exists(recordRetriedClasses)
+  /** The storage failures after which the worker makes the unit again at once, within the attempt (StoreUnits): the
+    * store refused it because another writer committed first, and nothing of it exists. A unit of a claimed job that is
+    * still refused after the bounded repeats ends the attempt as a transient failure does: the job is held with back-off
+    * and not charged. A failure record still refused is tried again as after a transient failure. Only a second store
+    * raises the class: `transientClasses` and `recordRetriedClasses` are what PostgreSQL can raise. */
+  private[chronicle] val repeatedClasses: Set[StorageFailureClass] = Set(StorageFailureClass.ConflictWithWriter)
+  /** The code a repeat's line names: the class's in the stores' common vocabulary. */
+  private val refusedCode: String = ponygirls.storage.StorageFailureClass.ConflictWithWriter.code
+  private def transient(error: Throwable): Boolean = StorageFailure.classOf(error).exists(failureClass => transientClasses(failureClass) || repeatedClasses(failureClass))
+  private def recordRetried(error: Throwable): Boolean = StorageFailure.classOf(error).exists(failureClass => recordRetriedClasses(failureClass) || repeatedClasses(failureClass))
 }

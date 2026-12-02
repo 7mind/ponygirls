@@ -357,11 +357,12 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
   /** A failure of a window's paid-answer write: the throwable the write raises and what the job meets (held: SMALL's
     * transient hold; failed: the failure recorded; raised: a fatal fault ends the worker run). */
   protected final case class WriteFailure(name: String,error: () => Throwable,outcome: String)
-  // What a paid write raises to the worker: a storage failure of each class (the worker decides on the class alone: a
-  // transient one holds the job, any other is recorded as a failure; which failure of a store is of which class is its
-  // adapter's, for PostgreSQL PostgresFailuresTest's), a claim found stale, a non-fatal error that is no storage failure,
-  // and a fatal fault.
-  protected val writeFailures: List[WriteFailure] = StorageFailureClass.values.toList.map { failureClass =>
+  // What a paid write raises to the worker: a storage failure of each class that ends the attempt (the worker decides
+  // on the class alone: a transient one holds the job, any other is recorded as a failure; which failure of a store is
+  // of which class is its adapter's, for PostgreSQL PostgresFailuresTest's), a claim found stale, a non-fatal error that
+  // is no storage failure, and a fatal fault. A write that the store refused for another writer does not end the
+  // attempt: the worker makes it again (Worker.repeatedClasses; StoreFailureContract).
+  protected val writeFailures: List[WriteFailure] = StorageFailureClass.values.toList.filterNot(Worker.repeatedClasses).map { failureClass =>
     WriteFailure(s"storage failure $failureClass",() => StorageFailure(failureClass,None,new java.io.IOException("synthetic storage failure")),if(Worker.transientClasses(failureClass)) "held" else "failed")
   }:::List(
     WriteFailure("stale claim",() => DomainError("stale-claim","indexing claim is no longer current"),"failed"),

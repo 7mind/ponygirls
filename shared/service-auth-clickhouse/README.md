@@ -17,6 +17,9 @@ storage.checked(check: (WriteView, S) => Unit): DeclaredInstallation[S]   // an 
 ClickHouseAccounts.initialize(view: WriteView)
 ClickHouseAccounts.writing(view: WriteView, clock, history: IdentityHistory => IdentityHistory)(work: AccountStore => A): A
 ClickHouseAccounts.reading(view: ReadView, clock)(work: AccountReads => A): A
+// Under the rules a service states about its tokens (`AccountRules` of shared/service-auth); without them the standard ones:
+new ClickHouseAccountStorage(engine, clock, history, rules)   // its units and its `checked` installation run under them
+ClickHouseAccounts.writing(view, clock, history, rules)(work); ClickHouseAccounts.reading(view, clock, rules)(work)
 ClickHouseAccounts.preference(view: ReadView, service, owner): IndexingPreference
 AccountKinds; IndexingPreferenceLayout                    // the name space; the preference rows for another adapter
 ```
@@ -79,7 +82,7 @@ database: the rows carry no service name, except the indexing preferences, whose
 
 | Kind | Key | Body | PostgreSQL |
 |---|---|---|---|
-| `account.layout` | `version` | the layout's number, `1` | `ponygirls_account_schema`, `ponygirls_imperative_schema` |
+| `account.layout` | `version` | the layout's number, `2` | `ponygirls_account_schema`, `ponygirls_imperative_schema` |
 | `account.user` | the user id | the fingerprint row | `ponygirls_account_users` |
 | `account.session` | the session's digest | the session row | `ponygirls_account_sessions` |
 | `account.session-id` | the session id | the session's digest | its `UNIQUE(id)` |
@@ -94,7 +97,10 @@ database: the rows carry no service name, except the indexing preferences, whose
 An owner key is the SHA-256 of the UTF-8 form of the id, 64 hexadecimal digits: a key has one reading whatever the id
 holds. A body is the whole row as a JSON object, read strictly (a field that is absent or of another type is a fault,
 never a default); instants are ISO-8601 texts kept as given, byte strings base64. Only digests of secrets are stored,
-as in the tables. The three rows of a session or token are written and removed together, in one unit; the lookup a
+as in the tables. In layout 2 the body of a session is `id`, `owner`, `digest`, `passwordIdentity` and `expires` (its
+end: an instant, or `null` for a session without one), and the body of a token is `id`, `owner`, `digest`, `name`,
+`createdAt`, `revoked`, `scopes` (the list of texts it was given, in its order) and `managed` (whether configuration
+manages it). The three rows of a session or token are written and removed together, in one unit; the lookup a
 request makes (a session or a token by its digest) is one point read.
 
 The schema is the engine's two tables (`ClickHouseEngine.createTables`): these kinds need no staged table and no
@@ -102,12 +108,24 @@ column of their own. `initialize` records the layout version in a unit, or finds
 layout is refused as `config`. It is repeatable, and of two processes that record it at once one commits and the other
 fails `conflict-with-writer` and, run again, finds it recorded.
 
+**Layout 1 to 2.** Layout 1 had neither a session's end nor a token's scopes and `managed`. A store of layout 1 is
+refused by `initialize`, `config`, and left as it is; `current` is false for it, so it gives no export; and a reader
+that met its bodies all the same would fail on each (an absent field). There is no upgrade: such a store is made again
+(owner decision P7 of `docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md`). None holds data that
+matters: the engine is production's store of no service, and Haystack's stores of layout 1 are those of its suites
+and of development.
+
 ## The clock
 
-Nothing here is judged by the engine's clock (`ReadView.stamp`): no account row carries a lease. Sessions and issued
-tokens do not expire by a time. What depends on time (an enrollment's expiry, the locks of the failure counters, the
-steps of a second factor) is judged by the clock the imperative core is given with `AccountStore.imperative`, the
-service's own, as on the other stores; the storage's `clock` stamps the creation time of an issued token
+One thing here is judged by the engine's clock (`ReadView.stamp`): the end of a session that has one. Such a session
+is live only before its end by the stamp of the unit that judges it, the server's clock at the unit's opening read
+(`AccountRows.now`; PostgreSQL judges it by `clock_timestamp()`). The stamp is one instant for the whole unit and no
+statement of its own, so a session whose end is the stamp is not live in that unit and one a millisecond later is; a
+unit lasts at most the engine's bound (60 s in production), so a session is judged live for at most so long after its
+end, by a unit that opened before it. A session without an end never asks, and no operation gives a session one: no
+session of Haystack has an end. No account row carries a lease, and tokens do not expire by a time. What else depends
+on time (an enrollment's expiry, the locks of the failure counters, the steps of a second factor) is judged by the
+clock the imperative core is given with `AccountStore.imperative`, the service's own, as on the other stores; the storage's `clock` stamps the creation time of an issued token
 (`SharedAccountStorage` takes the system's clock for it). Two processes with different clocks judge an enrollment
 each by its own, as they do on PostgreSQL.
 
@@ -132,7 +150,8 @@ PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(In
 For a service's migration (`shared/service-auth/README.md`, "Export and import of the rows"), in a unit of the engine
 that the caller runs, as everything of `ClickHouseAccounts`:
 
-- `ClickHouseAccounts.current(view)`: whether the state holds the layout of the account kinds this code reads.
+- `ClickHouseAccounts.current(view)`: whether the state holds the layout of the account kinds this code reads
+  (layout 2; a store of layout 1 gives no export).
 - `ClickHouseAccounts.exported(view, service)`: the rows as `AccountRecord`s, kind after kind (the fingerprints by
   id, the sessions and the tokens by digest, the imperative users and the enrollments by id, the preferences of the
   service by owner key), each piece one bounded read: a range of the kind's keys after a position with a limit. A
@@ -146,7 +165,10 @@ that the caller runs, as everything of `ClickHouseAccounts`:
 
 `AccountKinds.All` names every kind of the adapter, for a storage that must know whether a store holds anything of
 the accounts. Suites: `AccountTransferContract` of `shared/service-auth` on memory to ClickHouse, ClickHouse to
-memory and ClickHouse to ClickHouse (`ClickHouseAccountTransferSuites.scala`, 3 cases each).
+memory and ClickHouse to ClickHouse (`ClickHouseAccountTransferSuites.scala`, 4 cases each: the fourth carries
+sessions with an end and tokens with scopes of their own and `managed`, stored by the row stores' own calls, and
+holds that the target has the rows given, value by value). A record's row is written whole, so an import writes
+layout 2 and nothing else.
 
 ## Where it differs from PostgreSQL
 
@@ -280,7 +302,10 @@ PostgreSQL-only suites of `shared/service-auth` and what stands for them here:
 | `PostgresIndexingPreferencesSuite`, two cases: the SQL forms; a change waiting for a reader | `ClickHouseAccountRowsSuite`: the published expressions against `IndexingPreferences`. There is no wait: see "The indexing preferences for an index" |
 
 `ClickHouseAccountRowsSuite` holds what is this store's alone (the rows and their keys, texts, refusals beyond
-PostgreSQL, the end of a refused unit, the layout, set reads beyond one page, a caller's unit, the clock), and
+PostgreSQL, the end of a refused unit, the layout, set reads beyond one page, a caller's unit, the clock; of layout
+2: the fields of the bodies under each of a row's three keys, the strict read of each new field absent or of another
+type, a store of layout 1 refused as `config` and left as it is with its bodies a fault of every read, and the end of
+a session judged by the unit's stamp whatever the storage's clock says), and
 `ClickHouseAccountFaultSuite` the store's failures under the accounts (the engine's proxy and the fixture's kill):
 an unknown outcome told as one and a change made again once, a server killed in the middle of a sign-in, an empty
 answer that is not the server's, a store that is not there.
