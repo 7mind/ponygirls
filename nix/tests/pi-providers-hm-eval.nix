@@ -49,7 +49,7 @@ let
   isRemoteClaude = spec: lib.hasInfix "pi-claude-code" spec && !(lib.hasPrefix builtins.storeDir spec);
   piCatalogLib = import ../lib/pi-catalog.nix;
   fixtureSol = text: piCatalogLib.latestSolModel "fixture" text;
-  catalogText = builtins.readFile (piCatalogLib.codexCatalogPath piBase);
+  catalogText = piCatalogLib.catalogText;
   catalogSolIds = builtins.concatLists (builtins.filter builtins.isList (builtins.split "\"(gpt-[0-9.]+-sol)\"" catalogText));
   solVersion = id: builtins.head (builtins.match "gpt-([0-9.]+)-sol" id);
   resolvedSol = disabled.programs.pi.historian.model.id;

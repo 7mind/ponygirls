@@ -50,7 +50,7 @@
 --- a/src/mcp/writer-lock.ts
 +++ b/src/mcp/writer-lock.ts
 @@ -15,6 +15,7 @@
-
+ 
  import * as fs from 'fs';
  import * as path from 'path';
 +import { tryKernelLock, releaseKernelLock, namespaceIdentity, LOCK_PROTOCOL, legacyLockMessage } from '../kernel-lock';
@@ -75,12 +75,10 @@
        mode: parsed.mode,
        startedAt: typeof parsed.startedAt === 'number' ? parsed.startedAt : 0,
        ...(typeof parsed.ready === 'boolean' ? { ready: parsed.ready } : {}),
-@@ -67,6 +72,34 @@
-   } catch {
-     return null;
+@@ -69,6 +74,34 @@
    }
-+}
-+
+ }
+ 
 +// Only this process's open descriptors confer ownership. PID equality never does.
 +const kernelWriters = new Map<string, { fd: number; info: WriterLockInfo }>();
 +function acquireLinuxWriter(pidPath: string, mode: string): WriterAcquireResult {
@@ -107,30 +105,32 @@
 +    kernelWriters.set(pidPath, { fd, info });
 +    return { kind: 'acquired', pidPath, info };
 +  } catch (err) { releaseKernelLock(fd); throw err; }
- }
-
++}
++
  /**
-@@ -80,6 +113,8 @@
- ): WriterAcquireResult {
+  * Atomically create `writer.pid` (link-into-place, O_EXCL fallback). If held
+  * by a dead PID, clear and retry once. Does not steal from a live holder.
+@@ -81,6 +114,8 @@
    const pidPath = getWriterPidPath(projectRoot, lockName);
    fs.mkdirSync(path.dirname(pidPath), { recursive: true });
-+
+ 
 +  if (process.platform === 'linux') return acquireLinuxWriter(pidPath, mode);
-
++
    const info: WriterLockInfo = {
      pid: process.pid,
-@@ -155,7 +190,9 @@
- export function markWriterReady(projectRoot: string): void {
-   const pidPath = getWriterPidPath(projectRoot);
-   const info = readWriterLock(projectRoot);
--  if (!info || info.pid !== process.pid) return;
-+  if (!info || (process.platform === 'linux' ? !kernelWriters.has(pidPath) : info.pid !== process.pid)) return;
-+  const own = kernelWriters.get(pidPath);
-+  if (own) own.info = { ...info, ready: true };
+     mode,
+@@ -175,7 +210,9 @@
    const tmp = `${pidPath}.${process.pid}.ready.tmp`;
    try {
+     const info = readWriterLock(projectRoot);
+-    if (!info || info.pid !== process.pid) return false;
++    if (!info || (process.platform === 'linux' ? !kernelWriters.has(pidPath) : info.pid !== process.pid)) return false;
++    const own = kernelWriters.get(pidPath);
++    if (own) own.info = { ...info, ready: true };
      fs.writeFileSync(tmp, encode({ ...info, ready: true }), { mode: 0o600 });
-@@ -177,6 +214,8 @@
+     for (let attempt = 0; ; attempt++) {
+       try {
+@@ -210,6 +247,8 @@
   * the record was replaced. Never throws.
   */
  export function swapWriterLock(projectRoot: string, fromPid: number, next: WriterLockInfo): boolean {
@@ -139,7 +139,7 @@
    const pidPath = getWriterPidPath(projectRoot);
    const tmp = `${pidPath}.${process.pid}.swap.tmp`;
    try {
-@@ -206,6 +245,14 @@
+@@ -239,6 +278,14 @@
  /** Release if we still own the lock (pid match). */
  export function releaseWriterLock(projectRoot: string, lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid'): void {
    const pidPath = getWriterPidPath(projectRoot, lockName);
@@ -154,7 +154,7 @@
    try {
      if (!fs.existsSync(pidPath)) return;
      const info = decodeWriterLockInfo(fs.readFileSync(pidPath, 'utf8'));
-@@ -240,7 +287,11 @@
+@@ -273,7 +320,11 @@
      'Only one live MCP writer may serve a project (auto-sync / index). ' +
      'Stop the other server (if it is the shared daemon, pick it in `codegraph daemon` to stop it; otherwise end the other MCP session), ' +
      'or unset CODEGRAPH_NO_DAEMON so additional clients proxy to the shared daemon. ' +
@@ -166,10 +166,10 @@
 +      : 'If this is stale, delete ' + pidPath)
    );
  }
-
-@@ -258,11 +309,34 @@
+ 
+@@ -296,6 +347,19 @@
  }
-
+ 
  export function assertNoRebuild(root: string): void {
 +  if (process.platform === 'linux') {
 +    const pidPath = getWriterPidPath(root, 'rebuild.pid');
@@ -186,7 +186,9 @@
 +  }
    if (isRebuildInProgress(root)) throw new RebuildInProgressError();
  }
-
+ 
+@@ -321,6 +385,16 @@
+ 
  /** Whether another live process holds the project's rebuild lock (`codegraph index`). */
  export function isRebuildInProgress(root: string): boolean {
 +  if (process.platform === 'linux') {
@@ -209,15 +211,15 @@
  /**
   * CodeGraph Utilities
   *
-@@ -470,6 +471,7 @@
+@@ -495,6 +496,7 @@
  export class FileLock {
    private lockPath: string;
    private held = false;
 +  private kernelFd: number | null = null;
-
+ 
    constructor(lockPath: string) {
      this.lockPath = lockPath;
-@@ -486,6 +488,22 @@
+@@ -511,6 +513,22 @@
     * write as the only writer.
     */
    acquire(): void {
@@ -240,7 +242,7 @@
      const refusal = this.tryAcquire(0);
      if (refusal) {
        const who = refusal.state === 'held' && refusal.pid !== undefined ? ` (PID ${refusal.pid})` : '';
-@@ -591,6 +609,13 @@
+@@ -617,6 +635,13 @@
     */
    release(): void {
      if (!this.held) return;
@@ -253,7 +255,7 @@
 +    }
      try {
        // Only remove if we still own it (check PID)
-       const content = fs.readFileSync(this.lockPath, 'utf-8').trim();
+       const content = readRegularFileSync(this.lockPath, 'utf-8').trim();
 --- a/src/directory.ts
 +++ b/src/directory.ts
 @@ -1,3 +1,4 @@
@@ -261,10 +263,10 @@
  /**
   * Directory Management
   *
-@@ -1058,7 +1059,34 @@
+@@ -1059,7 +1060,34 @@
      return;
    }
-
+ 
 -  // Recursively remove directory
 +  // Kernel lock inodes must survive reset/rebuild. Unlinking a live sidecar
 +  // would let a second process lock a new inode while the old holder runs.
@@ -296,10 +298,10 @@
 +  }
    fs.rmSync(codegraphDir, { recursive: true, force: true });
  }
-
+ 
 --- a/src/bin/codegraph.ts
 +++ b/src/bin/codegraph.ts
-@@ -2558,8 +2558,21 @@
+@@ -2690,8 +2690,21 @@
        const lockPath = path.join(getCodeGraphDir(projectPath), 'codegraph.lock');
        let removed = false;
        if (fs.existsSync(lockPath)) {
