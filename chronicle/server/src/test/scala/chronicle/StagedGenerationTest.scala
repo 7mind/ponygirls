@@ -131,7 +131,7 @@ final class StagedGenerationTest extends munit.FunSuite {
     assertNotEquals(published,generation)
     assertEquals(archive.pageChunks("a",receipt.sessionId,0,1,None).total,pieces)
     assertEquals(db.transaction(c => Sql.one(c,"SELECT concat_ws('|',lineage=id,lineage_version,(SELECT count(*) FROM ch_lineage_tags WHERE lineage=g.id),(SELECT count(*) FROM ch_generations WHERE id=?)) FROM ch_generations g WHERE id=?",generation,published)(_.getString(1))),Some("t|0|1|0"))
-    assertEquals(new PostgresSearch(db,archive,config).tags("a",TagSearchQuery("staged",SearchFilter(None,None,None,None,Nil),None,10)).map(_.value),List("staged"))
+    assertEquals(new PostgresSearch(db,archive,config).tags("a",TagSearchQuery("staged",SearchFilter(None,None,None,None,Nil),None,10,SessionScope.none)).map(_.value),List("staged"))
   }}
 
   test("a root a release before 028 continued (rollback without down-028): published by that release it reads as its own rows, and its lineage tag rows are retired; continued by that release and resumed by this one it is staged again") { database { (config,db,archive) =>
@@ -150,7 +150,7 @@ final class StagedGenerationTest extends munit.FunSuite {
       assertEquals(archive.pageChunks(owner,session,0,100,None).chunks.size,100)
       assertEquals(archive.pageChunks(owner,session,pieces-1,100,None).chunks.size,1)
       assertEquals(archive.passages(owner,session,0,10,None).passages.map(_.pieceCount),List(pieces.toLong))
-      assertEquals(search.tags(owner,TagSearchQuery("staged",SearchFilter(None,None,None,None,Nil),None,10)).map(_.value),List("staged"))
+      assertEquals(search.tags(owner,TagSearchQuery("staged",SearchFilter(None,None,None,None,Nil),None,10,SessionScope.none)).map(_.value),List("staged"))
       assertEquals(search.search(owner,SearchQuery("staged",SearchMode.Lexical,SearchFilter(None,None,None,None,List("staged")),10,0),None).hits.map(_.session.view),List(view))
     }
     def lineage(generation: UUID): String = db.transaction(c => Sql.one(c,"""SELECT concat_ws('|',coalesce(lineage::text,'-'),coalesce(lineage_version::text,'-'),
