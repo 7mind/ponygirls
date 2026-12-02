@@ -827,20 +827,24 @@ pulls leave are read by every read of a room's participants.
   history that returns that body is 49 ms. (Loads 62 at these three.)
 - **The contract's heaviest cases on this leg**, against its declared bound of five minutes (60 s on the other three
   legs). The accounts' table of every route against every kind of caller (`AccountsContract`: 476 requests over a
-  real listener, each with a reading of the whole chat and of the account rows before and after) takes 200 s at a
-  load of 42 to 56 and 289 s at a load of 70 to 140, and exceeded the bound once, in the sandbox at a load of 100 to
-  230: about 50 statements a request, where the same suite on PostgreSQL is under a minute in all. **Under a heavy
-  host load this case can fail by its bound**; the design had not counted it, and whether its bound stays is with
-  the owner (Q327). 1 001 posts one after another with two room lists and a read mark ("unread counts stop at 1000")
-  take 116 to 141 s at loads of 53 to 140, where the design had counted 75 to 95 s. No other case is above 91 s. The
-  lane as a whole is 13 to 17 minutes for 13 suites.
+  real listener, each with a reading of the whole chat and of the account rows before and after) is about 50
+  statements a request here, where the same suite on PostgreSQL is under a minute in all; the design had not counted
+  it. It came within the five minutes at a moderate load of the host and went beyond them at a heavy one (the table
+  below), so the owner gave it a bound of its own (decision Q327, 2026-12-02): "This one case gets a declared bound
+  of 15 minutes on the ClickHouse leg, stated beside it with this table; every other case of the leg keeps Q297's 5
+  minutes." The value is `ClickHouseAccountsWorld.RouteTableBound`; the case keeps 60 s on the other legs. **It is to
+  be measured again after the slice that reads in few statements (S2-B4), and the bound brought back to the leg's
+  five minutes if the case then fits.** 1 001 posts one after another with two room lists and a read mark ("unread
+  counts stop at 1000") take 116 to 141 s at loads of 53 to 140, where the design had counted 75 to 95 s. No other
+  case is above 91 s. The lane as a whole is 13 to 17 minutes for 13 suites.
 
-  | The accounts' route table, where run | Load of the host | Seconds |
-  |---|---|---|
-  | the lane on the host, the fixture reading the account rows a kind a statement | 53 to 58 | 238 (the suite's 266 less its other cases' 28) |
-  | the same lane | 58 at its start, 70 to 140 during | 289 |
-  | the check `blabber-clickhouse-jvm` in the sandbox, its first build | 46 at its start, 100 to 230 during | 301: beyond the bound, the check failed |
-  | the suite alone on the host, the fixture reading the account rows in one statement | 42 to 56 | 200 |
+  | The accounts' route table, where run | The fixture's read of the account rows | Load of the host | Seconds |
+  |---|---|---|---|
+  | the lane on the host | a statement a kind (before this slice changed it) | 53 to 58 | 238 (the suite's 266 less its other cases' 28) |
+  | the lane on the host | a statement a kind (before) | 58 at its start, 70 to 140 during | 289 |
+  | the check `blabber-clickhouse-jvm` in the sandbox, its first build | a statement a kind (before) | 46 at its start, 100 to 230 during | 301: beyond the five minutes, the check failed |
+  | the suite alone on the host | one statement (after) | 42 to 56 | 200 |
+  | the check in the sandbox, its second build | one statement (after) | 62 at its start, up to 284 during | 204 |
 
 **Retention and a backlog.** A call of `expire` reads the room's `blabber.due` rows from their beginning, so it reads
 past the rows that earlier parts deleted for as long as the engine has not collected them: a backlog of N due
@@ -1028,7 +1032,10 @@ post, a pull and a history. Two things differ from the other legs, each stated b
 - **The bound of a case is the leg's** (owner decision Q297; `ChatSuite.bound`): 60 s on the in-memory store, behind
   the store that writes later and on PostgreSQL, as before, and five minutes on ClickHouse, where every unit of work
   is a commit of the engine and the heaviest cases are the accounts' route table and 1 001 posts one after another
-  ("Costs" above: the first takes two thirds of the bound at a moderate load of the host). No case, no
+  ("Costs" above). One case has a bound of its own on one leg (owner decision Q327): the accounts' route table has
+  15 minutes on ClickHouse, until it is measured again after S2-B4. A leg declares such a bound under the contract's
+  name of the case (`AccountsWorld.bounds`), and `ChatSuite` applies to each case the bound of the case that is
+  running (`boundOf`): every other case of that leg keeps five minutes, and that case keeps 60 s on the other legs. No case, no
   arrangement and no assertion differs between the legs but one: `ChatIdentitiesContract`'s case of what retention
   removed expects the names free on the stores that release them and `username-unavailable` on the one that keeps
   them (`StorageLeg.keepsIdentities`; owner decision Q294), with the refused declaration and its remedy there.
