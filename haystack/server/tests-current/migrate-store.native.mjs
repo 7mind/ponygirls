@@ -1,7 +1,8 @@
 // `haystack-server migrate-store` as the executable under test runs it (the static ELF in the check
 // haystack-migrate-store-native): a server on PostgreSQL takes a few writes through HTTP and is stopped, the command
-// carries its store into an empty ClickHouse database, and a server on that database answers the same reads and the
-// same retried writes. Both stores are the runner's own: the PostgreSQL database of the owned fixture
+// carries its store into an empty ClickHouse database and retires the PostgreSQL store, and a server on that database
+// answers the same reads and the same retried writes; `revert-store` then leaves the ClickHouse store and takes the
+// PostgreSQL store back. Both stores are the runner's own: the PostgreSQL database of the owned fixture
 // (nix/tests/with-owned-postgres.py, or the cluster haystack/scripts/test-migrate-store-native.sh makes) and a database
 // of this run on the owned ClickHouse server (nix/tests/with-owned-clickhouse.py). Not a file of the transport suite:
 // its name does not match that suite's pattern, and its runner is its own.
@@ -55,7 +56,7 @@ async function serving(configPath,body){
   }finally{if(child.exitCode===null)child.kill('SIGKILL');}
 }
 
-test('migrate-store carries a store a server on PostgreSQL filled into an empty ClickHouse database: its lines, exit 0, and a server on ClickHouse answers the same reads and the same retried writes; a second run does nothing',{timeout:300000},async()=>{
+test('migrate-store carries a store a server on PostgreSQL filled into an empty ClickHouse database: its lines, exit 0, the PostgreSQL store retired (serve and migrate end with the line that names the ClickHouse store, check-config exits 0), and a server on ClickHouse answers the same reads and the same retried writes; a second run does nothing; revert-store leaves the ClickHouse store, which no server starts on any more, and the server on PostgreSQL answers as before the migration',{timeout:300000},async()=>{
   assert.ok(command.length>0,'HAYSTACK_SERVER_COMMAND required');
   const clickhouse=await ownedServer(process.env);
   const database='haystack_current_'+randomBytes(8).toString('hex');
@@ -104,7 +105,17 @@ test('migrate-store carries a store a server on PostgreSQL filled into an empty 
     const counts='revisions=3 writes=4 fingerprints=2 sessions=0 tokens=0 imperative-users=0 enrollments=0 preferences=0';
     assert.deepEqual(await run('migrate-store',onPostgres),{code:0,stdout:'',stderr:[`source ${counts}`,'target begun','copy kind=revisions piece=1 records=3','copy kind=writes piece=2 records=4',
       'copy kind=accounts piece=3 records=2','copy kind=accounts piece=4 records=0','copy kind=accounts piece=5 records=0','copy kind=accounts piece=6 records=0','copy kind=accounts piece=7 records=0',
-      'copy kind=accounts piece=8 records=0',`verify content ${counts}`,'verify answers items=2 revisions=3','verify source unchanged','complete pieces=8'].map(line=>'haystack migrate-store '+line)});
+      'copy kind=accounts piece=8 records=0',`verify content ${counts}`,'verify answers items=2 revisions=3','verify source unchanged','retire source','complete pieces=8'].map(line=>'haystack migrate-store '+line)});
+    // No server starts on PostgreSQL any more: one line, which names the ClickHouse store and the time; check-config judges the file alone.
+    const quoted=text=>text.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+    const retired=new RegExp('^haystack failure stage=migrate code=config error=Fault message="the store was migrated to '+quoted(`${clickhouse.url}/${database}`)+
+      ' at \\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z and retired: start the server on that store, or go back with revert-store"$');
+    for(const start of ['migrate','serve']){
+      const refused=await run(start,onPostgres);
+      assert.deepEqual({code:refused.code,stdout:refused.stdout,lines:refused.stderr.length},{code:1,stdout:'',lines:1},refused.stderr.join(' | '));
+      assert.match(refused.stderr[0],retired);
+    }
+    assert.deepEqual(await run('check-config',onPostgres),{code:0,stdout:'',stderr:[]});
     await serving(onClickHouse,async()=>{
       for(const [index,[route,body]] of reads.entries())assert.deepEqual(await call('clickhouse',route,body,tokens.bot),before.read[index],route);
       // Each write again under its request id: the recorded outcome, a replay where it had committed.
@@ -117,5 +128,21 @@ test('migrate-store carries a store a server on PostgreSQL filled into an empty 
     });
     assert.deepEqual(await run('migrate-store',onClickHouse),{code:1,stdout:'',
       stderr:['haystack failure stage=target code=target-complete error=StoreMigrationRefused message="the target holds a completed migration: nothing was done"']});
+    // Going back: the ClickHouse store is left, then the PostgreSQL store is taken back; nothing is carried.
+    assert.deepEqual(await run('revert-store',onClickHouse),{code:0,stdout:'',stderr:['source retired','target retired',
+      'source restored: it starts again as it was when it was migrated, nothing written to the target since is carried back, and the target is to be emptied before a new migration'].map(line=>'haystack revert-store '+line)});
+    for(const start of ['migrate','serve']){
+      const refused=await run(start,onClickHouse);
+      assert.deepEqual({code:refused.code,stdout:refused.stdout,lines:refused.stderr.length},{code:1,stdout:'',lines:1},refused.stderr.join(' | '));
+      assert.match(refused.stderr[0],/^haystack failure stage=migrate code=config error=Fault message="the store was left for the store it was migrated from, postgresql\/\d+\/\d+\/\d+, which is served again: empty this store before a new migration"$/);
+    }
+    await serving(onPostgres,async()=>{
+      for(const [index,[route,body]] of reads.entries())assert.deepEqual(await call('postgresql',route,body,tokens.bot),before.read[index],route);
+      // The revision that ClickHouse was given since the migration is not here: the next one is still the third.
+      assert.equal((await call('postgresql','/api/v1/put',put('native:a','third on PostgreSQL',2),tokens.alice)).status,200);
+    });
+    // A new migration needs an empty target, and the store that was left is told as what it is.
+    assert.deepEqual(await run('migrate-store',onPostgres),{code:1,stdout:'',
+      stderr:['haystack failure stage=target code=target-retired error=StoreMigrationRefused message="the target was left for the store it was migrated from and takes no migration: if that store is still retired, finish going back with revert-store; empty the target store before a new migration"']});
   }finally{await rm(dir,{recursive:true,force:true});}
 });
