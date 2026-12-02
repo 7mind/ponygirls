@@ -67,7 +67,8 @@ section 11):
 
 **Decisions asked of the owner** (section 9): one serving process for each database (Q-B1); an hourly collection
 pass (Q-B2); whether a store may retain an identity longer than its chat data (Q-B3); lexical search first, and
-whether semantic search must work at the first selection (Q-B4); a read-only count of the production store (Q-B5).
+whether semantic search must work at the first selection (Q-B4); a read-only count of the production store (Q-B5);
+the period of the accounts' reload on this store (Q-B6).
 
 ## 1. The inventory
 
@@ -349,7 +350,7 @@ nothing sends neither and takes no slot `[R shared/service-auth-clickhouse/READM
 | A person's report (`:432`) | one writing unit: the same reads; `touch` puts `seen` unless a recent report stands, and then the unit puts nothing | 7, or 5 without a block | 1 or 0 |
 | Its end (`:452`) | one writing unit: the same reads without the standing; `withdraw` puts `seen` if a report stood | 4, or 2 | 1 or 0 |
 | Archive, reopen (`:463`) | one writing unit: the room and its participants; the standing; the room's row, the head, a System message with its `due` row, and for an archive every active participant ended (at most `participantsPerRoom`, 1 024 at the most `[R BS/Config.scala:198]`) | 7 | 4, and 1 for each participant ended |
-| Retention (`:502-530`) | a reading unit for the room ids (a range of `blabber.room`, 1 000 a statement); for each room one writing unit a part: the room and its participants; `absent` puts the participants it marks; `expire` reads `blabber.due` from its beginning (a range with a limit one above the part's size), deletes each due message's three rows and purges its source in the index, and deletes the participants that left before the cutoff with their rows; `more` while a due row or such a participant is left | 4 and the index's purges (2.8, 5) | a tombstone for each row deleted |
+| Retention (`:502-530`) | a reading unit for the room ids (a range of `blabber.room`, 1 000 a statement); for each room one writing unit a part: the room and its participants; `absent` puts the participants it marks; `expire` reads `blabber.due` from its beginning (a range with a limit one above the part's size), deletes each due message's three rows and purges its source in the index, and deletes the participants that left before the cutoff with their rows; `more` while a due row or such a participant is left | 5 and the index's purges (2.8, 5) | a tombstone for each row deleted |
 | The projection after a post | inside the post's unit | | |
 | The projection at start (`SearchService.reproject` `[R BS/application/SearchService.scala:144-158]`) | a reading unit for the messages too large to project (one statement over `n2` of every message); a reading unit for the room ids; for each room and batch of 256 messages one writing unit: the room, a range of its messages, and the index asked which of the batch's projections it does not hold (`outstanding`: two ranges) before `putAll` of those alone (2.8). A batch that changed nothing puts nothing and takes no slot | 5 a batch that changed nothing; one staged `INSERT` more for each message projected | none, or the index's |
 | The reload of the accounts (every `authReloadMs`, `[R BS/Main.scala:80-91]`) | one writing unit: the shared check, the declared-id records (a range of `blabber.declared-id`), the reconciliation. Unchanged, it puts nothing | 4 or 5 | 0 |
@@ -578,7 +579,7 @@ units to each other `[D 5.4]`. A serving process of Blabber writes almost withou
 | `migrate-store` | only with the server stopped (7) |
 | a second `serve` (a stand-by that serves, a second replica behind the proxy) | not supported: its commits wake no pull and no socket of the first (3.1), its limits are its own, and each refuses the other's units |
 
-The Home Manager module runs one `…-blabber` unit `[R blabber/README.md:95-100]`, so the module's deployment is
+The Home Manager module runs one `…-blabber` unit `[R blabber/README.md:106-113]`, so the module's deployment is
 within this. Nothing in the store refuses a second `serve`; "one engine per process and database, enforced at
 wiring" is on the plan's list for production use of ClickHouse `[Plan 1180-1181]`. **Q-B1 asks the owner whether a
 second serving process must be supported** (Q279 answered it for Chronicle alone `[Plan 1242]`); what that would
@@ -593,7 +594,7 @@ engine's production bounds are 8 reading units at once, 64 waiting, 30 s
 configuration takes them as they are `[R haystack/server/README.md:277-279]`. They do not hold Blabber's shape: a
 room may have 1 024 participants, every attached session and every socket holds a connection (`maxConnections`,
 `[R blabber/README.md:198-199]`), and beyond 64 waiting a read fails `admission-full`, which carries no class and
-is answered as an outage `[E 87]`. So Blabber builds its engine with a readers' admission of its own: as many
+is answered as an outage `[E 88]`. So Blabber builds its engine with a readers' admission of its own: as many
 waiting as `maxConnections`, and more than 8 at once. How many at once is S2-B2's to measure: 8 carry about 200
 reads of a pull a second at 39 ms a read `[O 01 B]`, 32 would carry 800 if the server answers 32 small statements
 at once as fast as one, which was not measured (10). The writers' admission can stay: pulls wait in the adapter's
@@ -610,11 +611,11 @@ merged into one part, warm `[O 01]`. The engine design's figures are of its two 
 |---|---|---|
 | the opening read | 4.3 to 6.6 ms | 5.2 / 7.3 ms |
 | a point read (the same at 1 and at 20 000 versions of the key: two granules read) | 6.5 to 11.4 ms `[O 01 A]` | 4.7 / 7.1 ms |
-| three rows in one statement | 18.0 ms `[O 01 B]` | not measured there; `[E 221]`: 2 keys 16 ms with the opening read |
+| three rows in one statement | 18.0 ms `[O 01 B]` | not measured there; `[E 221]`: 2 keys in one statement, 16 ms a reading unit |
 | a range of messages with a limit | 10 to 13 ms; 21 ms for a page of 256 `[O 01 D]` | a set read of 20 keys 4.6 / 7.3 ms |
 | the block (1 to 256 rows without a body) | 14.7 to 21.8 ms `[O 01 C]` | 8.6 to 18.8 ms |
 | the read-back | 4.1 to 5.1 ms | 3.8 to 6.6 ms |
-| a staged `INSERT`, synced | not measured here: 16 to 18 ms `[R shared/retrieval-clickhouse/README.md:101]` | 3.1 to 5.2 ms, before staged tables were synced |
+| a staged `INSERT`, synced | not measured here: 16 to 18 ms `[R shared/retrieval-clickhouse/README.md:100-101]` | 3.1 to 5.2 ms, before staged tables were synced |
 
 By these, and the table of 2.3 `[I]`: an attach 50 to 70 ms; a post 95 ms (5.5 the opening read, 25 the room and
 its participants, 7 the request row, 7 + 7 + 17 + 7 the index's `put`, 16 the block, 4.5 the read-back) and 115 ms
@@ -739,7 +740,7 @@ The record left to S2-B "to measure that no route's unit nears a bound" `[Plan 1
 to 0.3 s against 60 s. A batch of the projection at start is 256 messages (`SearchService.ProjectionBatch`):
 unchanged, five statements; with every message projected again, 256 staged `INSERT`s, 4.4 s by the retrieval
 adapter's figure and 5.6 to 7.7 s by Haystack's 22 to 30 ms an item
-`[R haystack/server/README.md:536-540]`. That is an eighth of the bound, so the constant can stay; S2-B3 measures
+`[R haystack/server/README.md:550-552]`. That is an eighth of the bound, so the constant can stay; S2-B3 measures
 a batch under load. A retention part is as large as the adapter is constructed with (2.8).
 
 ## 5. Search
@@ -749,11 +750,11 @@ a batch under load. A retention part is as large as the adapter is constructed w
 | Needed | `shared/retrieval-clickhouse` |
 |---|---|
 | one index of the namespace `blabber`, with the profile of the configured embedding space and the projection policy, or without one | `new ClickHouseRetrieval(namespace, profile, candidatesPerLeg, preferences)` `[R shared/retrieval-clickhouse/README.md:12]` |
-| account control by Blabber's key: a source's owner is its sender's account, whose preference every query, claim, acceptance and publication reads | `PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Blabber), …, indexing.defaultEnabled)`, as Haystack passes its own `[R haystack/server/src/main/scala/haystack/storage/clickhouse/ClickHouseStorage.scala:87-90]`; the rows are the account adapter's in the same `control` |
-| the semantic leg exact (`SemanticScan.Exact`) | exact by construction: no approximate index `[R shared/retrieval-clickhouse/README.md:124-127]` |
-| `put` and `purge` in the chat unit, `search` and `visible` in the reading unit | `index.on(view)`, `index.reads(view)` (`:13-14`) |
-| the worker's units | `index.units(engine)` (`:15`) |
-| the tables | `engine.createTables(index.tables)` in `migrate`, and again at start for a storage opened with another profile, as Haystack does `[R …/ClickHouseStorage.scala:78-80]` |
+| account control by Blabber's key: a source's owner is its sender's account, whose preference every query, claim, acceptance and publication reads | `PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Blabber), …, indexing.defaultEnabled)`, as Haystack passes its own `[R haystack/server/src/main/scala/haystack/storage/clickhouse/ClickHouseStorage.scala:85-88]`; the rows are the account adapter's in the same `control` |
+| the semantic leg exact (`SemanticScan.Exact`) | exact by construction: no approximate index `[R shared/retrieval-clickhouse/README.md:128-131]` |
+| `put` and `purge` in the chat unit, `search` and `visible` in the reading unit | `index.on(view)`, `index.reads(view)` (`:14-15`) |
+| the worker's units | `index.units(engine)` (`:16`) |
+| the tables | `engine.createTables(index.tables)` in `migrate`, and again at start for a storage opened with another profile, as Haystack does `[R …/ClickHouseStorage.scala:72-76]` |
 
 **What changes for a caller (Q254: ranking and the lexical query language are the backend's).** The lexical rule
 is `words-v1`: a word is a run of letters and digits, folded; every word of the query must be in a chunk; no
@@ -776,13 +777,13 @@ and only those are written (`putAll`) `[R haystack/server/README.md:477-500]`. F
 - the adapter calls `outstanding` and then `putAll` for what it names. A room's sources are one run of the index's
   keys, because `SearchSource` writes the room and then the sequence in digits whose base64url form orders as they
   do `[R BS/storage/ChatStore.scala:186-193]`: two ranges a batch, where Haystack's items needed up to 45 for 25
-  pages `[R haystack/server/README.md:506-512]`;
+  pages `[R shared/retrieval-clickhouse/README.md:90-92]`;
 - a batch that changed nothing is five statements and no block: 100 000 messages in about 400 batches, 16 s `[I]`.
   Haystack's pages grow to 1 000 items where nothing changes; Blabber's batch is the service's constant 256. Making
   it the store's to give `[P 9.6]` would cut that to 5 s and is not needed first.
 - **A start that must project every message** (the first start after a migration, another `maxChunkBytes`, another
   embedding space) costs a staged `INSERT`, synced, for each: 20 to 30 ms a message by Haystack's figures
-  `[R haystack/server/README.md:536-540]`, so 100 000 messages 35 to 50 minutes before the server binds `[I]`.
+  `[R haystack/server/README.md:550-552]`, so 100 000 messages 35 to 50 minutes before the server binds `[I]`.
   The lever is one staged `INSERT` for a batch's sources, which the engine's staging does not offer (a stage is of
   one source `[E 21]`). Whether it is needed depends on the production store's size: Q-B5.
 
@@ -806,3 +807,292 @@ holds one for each Chat message. Two statements of the retrieval adapter read ev
   queue of due jobs and not the namespace (`[CD 2.1, M8]` did this for Chronicle's own jobs). Without an endpoint
   there is no worker and no poll (`embedding: null` is the example's and the module's default
   `[R BS/Main.scala:112-116]`). **Q-B4.**
+
+## 6. Configuration and deployment
+
+By Haystack's example throughout (`haystack/server/README.md`, "Selecting it", "From the Nix modules").
+
+### 6.1 The configuration
+
+```json
+"storage": "clickhouse",
+"clickhouse": {"url": "http://127.0.0.1:8123", "database": "blabber", "user": "blabber",
+               "passwordFile": "/var/lib/blabber/credentials/clickhouse-password", "startWaitMs": 120000}
+```
+
+- The members and their rules are Haystack's `[R haystack/server/README.md:262-284]`: `url` an `http` or `https`
+  authority and nothing else; `database` and `user` as `Endpoint.validate` admits them; `passwordFile` optional and
+  absolute, read for every statement; `startWaitMs` optional; no other member, so that a misspelt one is refused.
+- `storage` is optional and means `"postgresql"` when absent, so every configuration of today stays valid.
+  Blabber's rule that every member of the example is required and no other accepted
+  `[R blabber/README.md:193-195]` gets two optional members, and `database` becomes optional once ClickHouse is
+  selected. A section that is present is validated whichever store is selected (the migration tool reads both).
+- `database.limits.*` is the PostgreSQL pool's and means nothing on ClickHouse. The engine's bounds are its
+  production values, with the readers' admission of 3.3 derived from `maxConnections`. No member for it is
+  proposed; S2-B2's measurement decides whether a deployment has to set it.
+- `check-config` reaches no store; a `clickhouse` section with a fault is `code=config`.
+
+### 6.2 `Main` and a start
+
+One binary, four commands: `serve`, `migrate`, `check-config`, and `migrate-store` (7). `Main` builds the
+`BlabberStorage` of the selected store (1.2) and nothing else of it names a backend. The stages keep their names
+`[R BS/Main.scala:31-38, 120-142]` and mean on ClickHouse what Haystack's table says
+`[R haystack/server/README.md:333-342]`:
+
+| Stage | On ClickHouse |
+|---|---|
+| `config`, `web-root` | as now |
+| `database-wait` | `ClickHouseWait.await(endpoint, startWaitMs, …)` `[E 122-148]` |
+| `database` | the process's one engine, with Blabber's readers' admission |
+| `migrate` | `engine.createTables(index.tables)`, then one unit: the layouts of the chat kinds, of the account kinds and of the index. A store in the middle of a migration is refused (7) |
+| `accounts` | the installation with the declared-id records (1.2) |
+| `projection` | `reproject` (5) |
+| `wiring`, `bind` | as now |
+| `serve` | raced with `engine.faulted`: `blabber failure stage=serve code=store-fault`, exit 1, and the supervisor starts it again `[E 87, 106-107]` |
+
+`StartFailure.Known` takes the engine's names from `ClickHouseStart.known` `[E 141-145]`, so a start's line reads
+as PostgreSQL's does with this store's codes.
+
+### 6.3 The native executable
+
+The same `Main`, so one image serves either store. Blabber's server build gains the three modules
+(`clickhouse-runtime`, `service-auth-clickhouse`, `retrieval-clickhouse`). Read, not built: the engine's client is
+the JDK's `HttpClient`, which Manure and Rites ship in their images without metadata `[E 414-420]`; Haystack's
+native executable passes its 42 transport cases on ClickHouse `[Plan 191]`; Blabber's own metadata is for the two
+proxies of its listener and does not concern the store `[R blabber/README.md:683-685]`. Open there and inherited:
+no bound on the executable's heap, and HTTPS to ClickHouse needs a trust store passed to the static image
+`[Plan 1282-1287]`.
+
+### 6.4 The module
+
+Blabber is deployed by the Home Manager module alone, as a child of the stack; it has no NixOS module and no OCI
+image `[R blabber/README.md:34-36]`.
+
+- Options `storage` and `clickhouse.*` from `nix/lib/service-clickhouse-options.nix`, which was written for both
+  module families and gives a service `options`, `assertions`, `readiness`, `backupWarning` and `optional = true`
+  `[Plan 812-814]`; its `render` writes camelCase members, which are Blabber's (`passwordFile`, `startWaitMs`).
+- `database` optional once ClickHouse is selected; the connection is a key of the managed provider,
+  `config.ponygirls.serviceClickhouse.connections.blabber` (`nix/clickhouse/README.md`), or a server the host does
+  not provision.
+- `…-blabber-migrate` (which runs `check-config`, then `migrate` `[R blabber/README.md:106-110]`) requires and
+  follows `clickhouse.readinessUnit` in place of the PostgreSQL readiness unit, as Haystack's set-up unit does
+  `[R haystack/server/README.md:296-300]`. By that chain a restart of the ClickHouse unit restarts Blabber, and
+  every start repeats the projection (5).
+- No backup unit exists for Blabber on either store (4.4), so `backupWarning` has nothing to say; the note on
+  retention's bytes belongs in the README instead.
+- The provider's restricted user: its grants were found by a sandbox check that runs the engine and Haystack's
+  storage as that user `[Plan 190]`. Blabber's storage sends the engine's statements, the retrieval adapter's and
+  its own `SELECT`s under `readonly = 2`; the check has to run it too. Collection adds `ALTER DELETE` and `SELECT ON
+  system.mutations` (Q278).
+
+### 6.5 The checks
+
+| Check today | What it runs | For ClickHouse |
+|---|---|---|
+| `blabber-jvm` | the runner on an owned PostgreSQL: 38 suites, 970 cases | unchanged. **New `blabber-clickhouse-jvm`**: the ClickHouse legs as a configuration of the server's build, a runner `blabber/scripts/test-clickhouse.sh` under `nix/tests/with-owned-clickhouse.py`, as `haystack-clickhouse-jvm` is `[R nix/tests/jvm-suites.nix:58]`. A member of `verify-blabber` and `verify-all`, with the checks of the three modules it builds on `[E 549-551]` |
+| `blabber-native` | `server/tests-native` against the static executable on an owned PostgreSQL | **new `blabber-clickhouse-native`**: the same file with a ClickHouse lane of its fixture, as `haystack-clickhouse-native` is `haystack-native.nix` with another lane `[R flake.nix:1395]` |
+| `blabber-contract-native` | the wire contract's 140 real-server cases against the native executable | **new `blabber-clickhouse-contract-native`**: the same cases on an owned ClickHouse. `run-real.sh` makes its instance with `pilot-server.sh` on PostgreSQL `[R blabber/README.md:921-925]`; it needs a lane that writes the `clickhouse` section. This check is the drop-in claim's evidence: the contract's cases, unchanged, on the other store |
+| `blabber-hm-server` | the child's rendering, units and refusals; the native `check-config` accepts each rendered configuration | the renderings for either store and for both sections, a table of admitted and refused values of each member to the options and to the native `check-config` (as `haystack-module-config`), the migrate unit's relation to the readiness unit |
+| `blabber-hm-eval`, and Blabber's cases in `service-accounts`, `agentic-services-hm-eval`, `hm-service-unit-graph-vm` | the options and the unit graph | the same with `storage = "clickhouse"`; the provider's unit-graph check has a key named `blabber` already `[R nix/tests/clickhouse-unit-graph-vm.nix:65]` |
+| `blabber-browser` | the dashboard's Chromium cases against the contract suite's in-memory service `[R blabber/README.md:830-832]` | nothing: no store |
+| `blabber-proxy` | nginx in front of a stub backend `[R blabber/README.md:131-138]` | nothing: no store |
+| with the migration | | `blabber-both-stores-jvm`, `blabber-migrate-store-native`, as Haystack's two |
+
+The VM and Chromium checks need a quiet host and are built first, one at a time `[Plan 70-78]`.
+
+## 7. The migration tool
+
+`blabber-server migrate-store CONFIG.json`, by Haystack's model
+(`refs/rebase-20261201/haystack-migrate-store:haystack/server/README.md`, "Migrating a PostgreSQL store to
+ClickHouse", read at `7b497eb6`; called `[HM]` below; owner decision Q269 `[Plan 1216-1218]`). Offline; PostgreSQL
+is read in one transaction that only reads and is not modified; the target must hold nothing; export and import are
+operations of the storage code and of the account library; a marker in the target; verification by counts, digests
+and answers; the server's one binary. Nothing of this section was run.
+
+**What is carried, rebuilt and left.**
+
+| | |
+|---|---|
+| **Carried exactly** | Rooms: id, topic, retention days, the head, creator and creation time, the archive. Participants: every column, the id included (messages name it), with the **acknowledged sequence** (a session's cursor, a person's read mark), the last sight, the activity and a person's standing report; and the position of the identity sequence, so that no id of a participant that retention deleted is given again while a kept message names it `[R blabber/migrations/0001-initial.sql:81-84]`. Messages: every column, the recipients in their order, the request id, the outlooks stored for a replay, the creation time, which is the whole of a message's **retention state**. The record of declared ids with its two times. The account rows through the library's snapshot, as Haystack carries them `[HM]`: fingerprints with their tombstones, browser sessions, issued tokens (revoked ones too), imperative accounts with hashes, sealed second-factor secrets and counters, enrollments, and the indexing preferences of Blabber's key |
+| **Rebuilt, not copied** | What a commit derives on this store: `blabber.head`, `blabber.seen` (from the participant's four columns), `participant-id`, `member`, `request`, `due`, `identity` rows, written by the import with the record they follow from. **The search index**: the first start projects every Chat message (5), and with an endpoint the worker embeds again; until a message is published a semantic or hybrid search counts it as `pending` |
+| **Not carried** | The index's jobs, leases, vectors and publications; what lives in the process (the post limiter's windows, signals, sockets, sign-in gates); other services' preferences in the shared table |
+
+**Export and import.**
+
+- `PostgresBlabberStorage.export`: opens `REPEATABLE READ, READ ONLY`, checks that the ledger `blabber` and the
+  account tables are at this binary's versions (`source-not-current` otherwise: run `migrate` first), reads
+  everything once and counts and digests it by kind, then gives pieces of at most 256 records and 8 MiB by ranges
+  of primary keys: rooms by id in byte order, participants by id, messages by room and sequence with their
+  recipients. Rooms in byte order and messages by sequence are the target's key order, which is the fast path of
+  the copy (3 200 records a second where a key follows the keys before it, 190 where each is looked up `[HM]`).
+- `ClickHouseBlabberStorage.restore(piece)`: one unit a piece with the progress in it; it writes the primary rows
+  and the derived ones, and refuses what its own checks refuse, a piece out of turn and a record a second time.
+- The in-memory storage has both, so that the transfer contract runs on pairs of stores as Haystack's does `[HM]`.
+- The account rows by the library's export and import, which S2-M adds (`[Plan 197]`); nothing of Blabber's.
+
+**The marker and the refusals** are Haystack's `[HM]`: from the first unit to the last `blabber.layout` holds
+`1/importing` and `blabber.import` the source (its cluster, database and first migration) and the content, so
+`migrate` and `serve` refuse the store; the last unit, after the verification, writes the layout's number.
+`target-not-empty`, `target-other-source`, `target-complete`, `source-not-current`, `source-inconsistent` (a
+message whose room or sequence breaks the head's rule, a recipient without its message), `verification-failed`,
+`source-changed`, `interrupted`; a run that failed is run again and goes on after the last piece the target holds.
+
+**Verification.** Counts and digests by kind against the target's own export. Answers through `ChatReads` on both
+stores: for every room the room, its participants, its history read to the end as a reader of everything, in
+pages (Haystack's verification read two ranges an item and was the longest step of its run `[HM]`; a page of
+messages is one range); `postByRequest` for every stored request id; the room list of every account that has a
+person, for the unread counts; the account port's answers by the library's contract. Then the source once more,
+outside the snapshot.
+
+**What clients observe across the cut-over.**
+
+| | |
+|---|---|
+| A returning session's cursor (`AttachResult.cursor`) | the stored acknowledged sequence, carried: the same. A session's own journal cursor is not the server's `[P 9.3]` |
+| Sequences, heads, a post sent again under its request id | the same: the sequence is in the key, the request row is rebuilt, the replay answers the stored outlooks |
+| Unread counts and read marks | the same: marks are carried, counts are computed from the messages |
+| Sessions and tokens | valid; second-factor secrets open with the same key file `[HM]` |
+| Presence | agents are `Away` until their next pull if the cut-over lasted longer than the presence window, as after any stop of that length; a person's report that stood at a crash ages out with the window |
+| Retention | goes on by the same creation times; what PostgreSQL had expired is not in the snapshot |
+| Search | lexical answers from the first start, by another rule (5): a query finds whole words, without stemming and without the `websearch` syntax; semantic answers return as the worker embeds again |
+| Limits | the post limiter's windows start empty, as at any start |
+| Latency | every request costs more (4.1): a pull's answer waits for its step, a credential in the account rows costs 24 ms a check |
+| The start after the run | projects every message before it binds: 35 to 50 minutes for 100 000 messages as things are (5) |
+
+**Going back** is switching `storage` back: the command changed nothing on PostgreSQL, and what was written on
+ClickHouse since is not there `[HM]`.
+
+## 8. A slice plan
+
+Sizes as in the Chronicle design `[CD 7]`: S up to two days, M about a week, L more; estimates without a spike.
+Every slice ends with `scripts/verify` of what it touches and a review. "Legs" are the stores a contract suite runs
+on.
+
+| # | Slice | Builds | Verified by | Size | After |
+|---|---|---|---|---|---|
+| **B2** | Step 1 completed for Blabber (1.2) | `BlabberStorage` with its PostgreSQL and in-memory sides; `Standing` over `AccountReads`; `DeclaredIdRecords`; the retained identities as the backend's; `SearchIndex` and `Migrations` behind `migrate` and `index`; in `shared/service-auth` an in-memory `checked` and a PostgreSQL accessor for a connection's reads | `StandingContract`, `DeclaredIdsContract`, `ChatIdentitiesContract` on memory and PostgreSQL; the account, route and live suites on their three legs over the product's rule; PostgreSQL's statement trace unchanged; `scripts/verify all` (it edits `shared/`) | M | S2-AP2 (merged) |
+| **R1** | The shared retrieval port for a chat's sources | `purgeAll`; a query's id prefixes (P16), used by the ClickHouse index and ignored by the others; a measurement of a lexical query and of the claim at 100 000 sources | the retrieval contracts on three stores; `scripts/verify all` | M | nothing; beside B2 |
+| **S2-PB3** | Blabber's ports for the adapter (2.6, 2.8) | `PullRule.Since`; the wording of the one-step sentence, of `written` and of `judge`; `indexSources` and its use in `reproject`; the failure contract's arrangement; the row checks as one object; the identities' sentence if Q-B3 says so | the pull suites with cases for the new parameter on the test store; a case that counts the units of a start; mutations as S2-PB2's; the trace unchanged; `scripts/verify blabber` | S to M | B2 |
+| **S2-B1** | The storage, correct and not yet fast | `blabber.storage.clickhouse`: the kinds of 2.2, every primitive of `ChatReads` and `ChatTransaction`, the composition with the account and retrieval adapters (standing, declared ids, identities), `migrate`; **`pull` as one writing unit** (`PullRule.asUnit`), which the port allows; the three-store fixture and the check `blabber-clickhouse-jvm` | every contract suite of 1.3 on a ClickHouse leg, unchanged; a ClickHouse-only suite for what stands for PostgreSQL's waits: two engines on one database, a unit held after its opening read, an unknown outcome, the server killed | L | S2-PB3 |
+| **S2-B2** | The pull as the port lets a store run it (2.3) | the reading unit, the queue, the steps with a scope for each pull, the mark of 2.6, the gate; the readers' admission (3.3); the measurements of 4.2 through the adapter and beside posts | `ChatPullContract`, the failure contracts and the batching-only suites on the adapter with its steps held, with the new held cases of 2.6; the mutations of S2-PB2's follow-up that apply `[P 9.9]` | M to L | S2-B1 |
+| **S2-B3** | Search at a chat's size (5) | `indexSources` over `outstanding` and `putAll`; the scope hint in `SearchService`'s queries; a retention part over `purgeAll`; a ClickHouse suite for semantic and hybrid search with a scripted endpoint; the measurements: a batch of the projection against the unit's bound, a start with nothing changed and with everything, a query at 100 000 messages | `SearchContract` on three legs; the new suite; the measurements in the README | M | S2-B1, R1; beside S2-B2 |
+| **S2-B4** | The reads in a fixed number of statements, and the bounds | the room list and `members` as statements of the adapter (2.4); the measurement that no route's unit nears a bound (4.5) | `ChatContract` (room list), `LiveContract`, `AccountsContract` on the ClickHouse leg; a suite that counts statements a read | S to M | S2-B2 |
+| **S2-B5** | Selection (6.1, 6.2) | `storage` and `clickhouse` in `Config`; `Main` on either store, the start's stages and codes, `engine.faulted`; `check-config`, `migrate`; the README | `ConfigSuite`'s cases for the selector; a suite that starts `Main` on an owned ClickHouse, as Haystack's `ClickHouseMainTest`; PostgreSQL's start lines unchanged | M | S2-B1; beside S2-B2 to S2-B4 |
+| **S2-B6** | The native lanes and the module (6.3 to 6.5) | `blabber-clickhouse-native`, `blabber-clickhouse-contract-native`; the Home Manager options and their checks; the provider's sandbox check with Blabber's storage | those checks; `scripts/verify all` | M | S2-B5, S2-B2 |
+| **S2-BM** | The migration tool (7) | export, restore, the marker, `migrate-store`, the transfer contract on pairs of stores, `blabber-both-stores-jvm`, `blabber-migrate-store-native` | those; mutations as S2-M's | L | S2-B5; S2-M merged (the account library's export and import) |
+
+**Engine slices that are coming, and what waits for them.**
+
+| | Blabber needs it | Without it |
+|---|---|---|
+| X1, collection (Q278) | before production use, with a pass an hour (4.4, Q-B2) | every slice above can be built and verified; the service slows every day it runs |
+| X3, group commit (Q277) | no | posts, marks and steps each take the queue in turn (4.3); the adapter's steps are what Q271 asked for and stay as they are |
+| One staged `INSERT` for several sources | only if the production store is large (Q-B5) | a start that projects everything is 20 to 30 ms a message (5) |
+| The claim over a queue of due jobs (`shared/retrieval-clickhouse`) | for an embedding endpoint at a chat's size (Q-B4) | lexical search only |
+
+**In parallel.** B2 and R1. After S2-B1: S2-B2, S2-B3 and S2-B5 touch different files (the pull, the search and
+`Main`); S2-B4 after S2-B2; S2-B6 and S2-BM after S2-B5.
+
+**What each landing leaves deployable.**
+
+- B2, R1, S2-PB3, S2-B1 to S2-B4: PostgreSQL, as now. No configuration key exists and no statement of PostgreSQL
+  has changed (each slice shows it by a trace).
+- S2-B5: the store can be selected in a configuration file. A new installation can run on ClickHouse by hand; not
+  for production (no collection; search as 5 says).
+- S2-B6: a new installation through the module, with the wire contract's cases passed on the native executable.
+- S2-BM: an existing installation can cut over.
+- Production use: X1 with the period Q-B2 decides, and the items of "Before production use of ClickHouse"
+  `[Plan 1172-1184]`.
+
+## 9. Questions only the owner can answer
+
+| # | Question | Options and what each costs | Recommendation |
+|---|---|---|---|
+| Q-B1 | Must a second serving process of Blabber on one database be supported (3.2)? Q279 answered for Chronicle alone | (a) One `serve` for a database; `migrate` and `check-config` beside it; said in the README and kept by the module, which runs one. Nothing to build. (b) A stand-by that serves only once the first is gone: a lease row that a serving process holds and a second refuses to start beside; a small slice. (c) Two that serve: the engine's validation of read sets in place of refusal `[D 5.4]` (an engine slice), a poll of the log in each process for the rooms the other changed (a wake delayed by the poll's interval), and the post limits kept in the store or accepted as per process | (a). It is the product's own rule today ("one replica") |
+| Q-B2 | How often is Blabber's store collected (4.4)? Q278 decided a daily pass for purged bytes | (a) Daily: by the evening a post in a room of 64 waiting sessions costs 55 ms more and a step for it 150 ms more; the text of an expired message stays in the table's files for up to a day. (b) Hourly: both stay within a few milliseconds; an expired text stays up to an hour and ten minutes; a pass rewrites the parts of `control`, seconds an hour at a million messages (not measured). (c) Hourly, and a pass at the end of each retention pass | (b); the period an option of the engine's collector, which X1 builds |
+| Q-B3 | May a store retain an identity longer than its chat data (1.2, piece 2)? | (a) Yes: a row for an account is written once, by the unit that first names it, and stays. A sign-up under a name whose every message and participant has expired is refused on ClickHouse where PostgreSQL would admit it, if no fingerprint row retains the name anyway; the port's sentence says "at least while". (b) No, exactly as PostgreSQL: a count for each account and room, raised by every post that names it and lowered by retention: a row version more for each account a post names, a read more for each retention part | (a): design 4.3's purpose is that an id names one principal for the life of the instance |
+| Q-B4 | Must semantic search work at the first selection of ClickHouse (5)? | (a) Lexical first: a configuration with `retrieval.embedding` and `storage = "clickhouse"` is refused by `check-config` until the worker's claim reads a queue of due jobs. (b) That rework first: M to L in `shared/retrieval-clickhouse`, for Haystack too. (c) Allowed as it is: a claim that reads the namespace every half second | (a), then (b) if the production configuration has an endpoint (Q-B5) |
+| Q-B5 | May the production store be counted (read only)? Rooms, participants active and left, messages, the largest room, whether `retrieval.embedding` is set, whether more than one process serves | It decides whether one staged `INSERT` for several sources and the scope hint are needed before the cut-over, and how long the cut-over lasts (35 to 50 minutes for each 100 000 messages as things are). Q281 allowed the same for Chronicle `[Plan 1248-1250]` | yes |
+| Q-B6 | The accounts' reload on this store: each is a unit in the writer queue, every `authReloadMs` (4.3) | (a) As it is: 3 % of the queue at the example's 1 s. (b) The module's default higher on ClickHouse. (c) The shared service skips an installation when the configuration it read is the one installed: a change of `shared/service-auth` for four services | (a); measure in S2-B5 |
+
+Left open by S2-PB and not asked again: whether the wire contract gets a code for a failure that is not to be
+repeated `[P 9.6]`. By 4.5 no request reaches a bound by what it changes.
+
+## 10. Not verified
+
+- **No adapter exists.** The statements of 2.3 and 2.4 are counted from `ChatService`, `SearchService` and the two
+  shared adapters' READMEs. The figures of section 4 are of statements shaped as the engine's and sent by a script
+  over one connection (section 11): not through the engine, the JVM, the account adapter or the retrieval adapter.
+  The three statements of a standing inside a chat unit are the account adapter's token check without its opening
+  read, assumed.
+- **One merged part, warm, generated rows.** A table of several parts, a cold cache and real bodies were not
+  measured. That a range with a limit stops early was seen on one part only (2.7). The bytes of a version on disk
+  were not measured kind by kind.
+- **Concurrency.** How many reading units at once the server answers without slowing; steps beside posts; a
+  wake of a whole room; what group commit gains for Blabber.
+- **Designed and not run:** the room list's two statements and `members` (2.4); a retention part over `purgeAll`;
+  the projection at start over `outstanding` and `putAll` at Blabber's size; every search statement at 100 000
+  sources (5), whose figures are extrapolated from 1 030.
+- **Collection.** X1 does not exist; what a pass costs on Blabber's table and whether an hourly pass disturbs
+  serving are inferred from the Chronicle design.
+- **The sufficiency argument of 2.6 (a)** is from reading the callers of `lockParticipants`; it has no case yet.
+- **PostgreSQL unchanged** by B2 and S2-PB3 is each slice's to show by a trace.
+- **The production store**: its size, its configuration, how many processes serve it (Q-B5).
+- **Deployment**: Blabber's native image with the ClickHouse path, the module's renderings, the provider's grants
+  for Blabber's statements. The migration: its rates are Haystack's and nothing was run.
+- As for the engine: power loss, a replicated cluster `[Plan 232]`.
+- **The citations** were checked by `20261202-0055-blabber-clickhouse-design/check_citations.py`: each `[R
+  path:line]` names a file that exists and lines it has. That the lines say what is claimed was checked by reading,
+  once, when each was written.
+
+## 11. The experiment
+
+`20261202-0055-blabber-clickhouse-design/01_reads_and_ack_batches.py`; raw output
+`results/01_reads_and_ack_batches.txt`. Run once, 2026-12-02 about 01:50 UTC, inside `nix develop .#chronicle`
+under `nix/tests/with-owned-clickhouse.py` (the nixpkgs server 26.10.4.207, a process on this host). The host: 128
+cores, shared, a landing run in progress; the 1-minute load was 63 at the start, 50 to 60 during the parts, and is
+printed with each part. The script's own time was under a minute.
+
+**Reused, not measured again:** the helpers and the engine's statements and settings as the Chronicle design's
+`lab.py` copied them (imported from its directory); the per-statement costs and the two units of the engine
+design's 5.9; the group commit figures, the collection rule and the cost of a pass of the Chronicle design; the
+account adapter's token check; the retrieval adapter's `put`, its staged `INSERT`, its query and its claim;
+Haystack's projection at start and its migration's rates.
+
+**What it does.** Fills a `control` table by `INSERT … SELECT FROM numbers`: 200 rooms of 64 participants with 300
+versions of each acknowledged state; four rooms whose participants have 1, 1 000, 7 000 and 20 000 versions,
+three of them also as whole rows of 450 bytes; 300 000 messages of 300 bytes, 100 000 of them in one room, once
+with plain keys and once with a bucket in the key. 6.6 million rows, merged into one part (302 MiB). The query
+condition cache is off for every statement, as in the Chronicle design's corrected runs `[CD 1]`.
+
+| Part | Shows | Result |
+|---|---|---|
+| A | a point read, the room's range and 64 keys in one statement against the number of versions, for rows with and without a body | 4.4 |
+| B | a pull's reading unit: 30 units in 30 rooms | 38.7 ms at the median: the opening read 4.3, three rows in one statement 18.0, a range of ten messages 11.7 |
+| C | the unit that writes N acknowledgements, with real blocks under their slots' tokens and the read-back, 12 units a shape | 4.2 |
+| D | a room of 100 000 messages: ranges with a limit forwards and backwards (1 633 to 9 889 rows read, 10 to 21 ms); a point read (10 ms); a statement over a declared table of the room (105 633 rows read, 252 ms) and of its two newest buckets (11 585 rows, 27 ms) | 2.2, 2.4 |
+
+What it is not: it holds no statement of the account or retrieval adapter, runs nothing at once, and its blocks are
+written by a script that keeps the engine's settings and not its protocol's every step.
+
+## 12. Amendments proposed to other documents
+
+None of them is edited by this slice.
+
+- **The plan** (`docs/drafts/20261130-1135-storage-ports-plan.md`): the row B2 names three pieces and there are
+  five, behind one composition (1.2); the row S2-B becomes S2-PB3, S2-B1 to S2-B6 and S2-BM, with R1 beside them
+  (8); the open point "For S2-B, from the review of S2-PB2's follow-up" is answered by 2.6; "the start-up
+  projection's batch of 256 messages against the 60 s bound" by 4.5; "Before production use of ClickHouse" gets
+  Blabber's two conditions: an hourly collection and a readers' admission of its own.
+- **`shared/clickhouse-runtime/README.md`**: line 193 says that a range costs a read of every version under its
+  prefix whatever its limit; that is so inside `getAll` and was not what the canned range statement did here
+  (2.7). "Open points" can name Blabber's uses of the scope and of the several reads, and say that the readers'
+  admission of `EngineConfig.production` is a service's to change.
+- **The engine's design**, 6.5: "N reads at snapshots beside each other" holds up to the readers' admission; the
+  row P16 is no longer optional for a service with one source for each message (5).
+- **The record of ports**, 9.8 and 9.9: `Since`, the precondition of `written`, "each time a store decides the pull
+  again" (2.6).
+- **`shared/retrieval-clickhouse/README.md`**: its two statements that read the namespace are what bounds a
+  namespace of one source for each message (5).
+- **`blabber/README.md`**: "one replica" is said under "Behaviour of the server"; with Q-B1 answered it belongs
+  under "Deployment" as a rule, with what may run beside `serve`.
