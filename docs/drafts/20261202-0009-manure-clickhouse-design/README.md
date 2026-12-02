@@ -10,8 +10,7 @@ Not production code. Each script runs against the ClickHouse server that `nix/te
       python3 docs/drafts/20261202-0009-manure-clickhouse-design/02_catalogue.py
 
 Both import `../20261201-1717-chronicle-clickhouse-design/lab.py` (the engine's statements, settings and tables over
-one kept connection), reused unchanged. The raw outputs end with the wrapper's `exit 0`; the first line of a few is
-Nix's note about the worktree.
+one kept connection), reused unchanged. The raw outputs end with the wrapper's `exit 0`.
 
 `check_citations.py`: run from the repository root; checks that every `[R path:line]` of the design names a file
 that has those lines.

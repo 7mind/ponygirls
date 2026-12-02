@@ -468,9 +468,10 @@ the account adapter (`ClickHouseAccounts`) and the retrieval adapter (`ClickHous
 Every kind of Manure's own begins with `manure.`; the account adapter owns `account.*`
 `[R shared/service-auth-clickhouse/README.md:80-92]` and the retrieval adapter `retrieval.*` under the namespace
 `manure` `[R shared/retrieval-clickhouse/README.md:47-63]`. A binary64 time is stored as the 16 hexadecimal digits of
-its bits where it is compared as text, and as the bits in a number column where it is compared as a number: for
-the non-negative times the service has, both order as the number does (the text form is what `[O 02 A]` compared). An id is 32 hexadecimal digits;
-`<h(x)>` is the SHA-256 of `x` in hexadecimal, so that a key has one reading whatever a path or a user id holds.
+its bits where it is compared as text, and as the bits in a number column where it is compared as a number: for the
+non-negative times the service has, both order as the number does (the text form is what `[O 02 A]` compared). An id is
+32 hexadecimal digits; `<h(x)>` is the SHA-256 of `x` in hexadecimal, so that a key has one reading whatever a path or a
+user id holds.
 
 | Kind | Key | Body | Typed columns | PostgreSQL |
 |---|---|---|---|---|
