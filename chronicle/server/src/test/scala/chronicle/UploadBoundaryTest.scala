@@ -102,6 +102,72 @@ final class UploadBoundaryTest extends munit.FunSuite {
     } finally { pool.shutdownNow(); assert(pool.awaitTermination(10,TimeUnit.SECONDS)) }
   }}
 
+  // PostgreSQL's tail takeover, before any pass (UploadStore, ''What is kept'': a store may remove what an ended attempt
+  // received earlier than its maintenance does). PostgreSQL-only: the rows an attempt staged lie past the committed counts
+  // of its epoch, where the next writer of the source writes, so that writer deletes them and marks the attempt cleaned
+  // before it writes. Nothing a port answers tells when they went: the contract asserts their removal after a pass.
+  test("the next writer after a head deletes what an ended attempt staged there and marks it cleaned, before any pass: a new append attempt over an aborted one, an ingest over one whose lease ended and over an aborted one") { database { (config,db,archive) =>
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
+    val head=header(3)++pi("u1","s","user","question",1)
+    val answer=pi("a1","u1","assistant","answer",2)
+    val identity=source()
+    val id=archive.ingest("a",request(identity,0,head)).sessionId
+    /** The attempt's phase and its cleaned mark, and the message rows of the source's epochs. */
+    def kept(attempt: UUID): (String,Boolean,Int) = db.transaction(c => Sql.one(c,"SELECT u.phase,u.cleaned,(SELECT count(*) FROM ch_epoch_messages m JOIN ch_epochs e ON e.id=m.epoch WHERE e.session_id=?) FROM ch_uploads u WHERE u.id=?",id,attempt)(r => (r.getString(1),r.getBoolean(2),r.getInt(3))).get)
+    def staged(expected: Int,base: Content,delta: Content): UUID = { val attempt=uploads.open("a",declaration(identity,expected,base++delta,Some(base))).uploadId; send(uploads,"a",attempt,part(0,delta)); attempt }
+    val aborted=staged(1,head,pi("a1","u1","assistant","abandoned answer",2)); uploads.abort("a",aborted)
+    assertEquals(kept(aborted),("Aborted",false,2),"its staged row stays past the head")
+    val expiring=staged(1,head,pi("a1","u1","assistant","late answer",2))
+    assertEquals((kept(aborted),kept(expiring)),(("Aborted",true,2),("Open",false,2)),"the new attempt's open deleted the aborted one's row; its own part is staged in its place")
+    db.transaction(c => Sql.exec(c,"UPDATE ch_uploads SET expires_at=clock_timestamp() WHERE id=?",expiring))
+    assertEquals(archive.ingest("a",request(identity,1,head++answer)).revision,2)
+    assertEquals(kept(expiring),("Expired",true,2),"the ingest recorded the ended lease and deleted the row before its append")
+    val again=staged(2,head++answer,pi("u2","a1","user","abandoned question",3)); uploads.abort("a",again)
+    assertEquals(kept(again),("Aborted",false,3))
+    assertEquals(archive.ingest("a",request(identity,2,head++answer++pi("u2","a1","user","next question",3))).revision,3)
+    assertEquals(kept(again),("Aborted",true,3))
+    assertEquals(archive.messages("a",id,0,100,None).messages.map(_.text),List("question","answer","next question"))
+  }}
+
+  // What the port says of an attempt that an open started beside a purge (UploadStore, ''Purge''). PostgreSQL-only: an
+  // open and a purge share no lock, so the open is held at its owner's upload lock, after its check of the source, while
+  // the purge commits; in the in-memory archive every two units are ordered and no such attempt exists. The two reads
+  // of the tombstone that then refuse are a part's (PostgresUploads.unpurged) and the commit's own of its source.
+  test("an open that passed its source check while a purge of the source committed leaves its attempt Open on the purged source: a part of it is gone; its commit is gone when it holds the declared content, and content-mismatch, recorded, when it does not") { database { (config,db,archive) =>
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
+    val auth=new Auth(db,config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
+    val pool=Executors.newSingleThreadExecutor()
+    val head=header(3)++pi("u1","s","user","question",1)
+    val delta=pi("a1","u1","assistant","answer",2)
+    /** The attempt of an append declared as `whole`, opened while its source was purged. */
+    def besidePurge(whole: Content): UUID = {
+      val identity=source()
+      val id=archive.ingest("a",request(identity,0,head)).sessionId
+      val opening=db.transaction { held =>
+        Sql.lock(held,"uploads:a")
+        val opening=pool.submit(new Callable[UploadState] { def call(): UploadState = uploads.open("a",declaration(identity,1,whole,Some(head))) })
+        awaitBlocked(db,"SELECT pg_advisory_xact_lock")
+        assertEquals(auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(id))).getClass,classOf[Result.Mutation])
+        opening
+      }
+      val opened=opening.get(10,TimeUnit.SECONDS)
+      assertEquals((opened.phase,code(archive.session("a",id))),(UploadPhase.Open,"not-found"),"the purge did not find the attempt, and the open did not find the purge")
+      opened.uploadId
+    }
+    try {
+      // Declared as its base alone: it holds the declared content without a part, and its commit reads the source.
+      val complete=besidePurge(head)
+      assertEquals(code(send(uploads,"a",complete,part(0,delta))),"gone","a part's read of the tombstone")
+      assertEquals(code(uploads.commit("a",complete)),"gone","the commit's read of the tombstone")
+      assertEquals(uploads.status("a",complete).phase,UploadPhase.Open,"neither refusal is recorded")
+      // Declared with an answer that no part can bring any more: the comparison with the declaration comes first.
+      val short=besidePurge(head++delta)
+      assertEquals(code(send(uploads,"a",short,part(0,delta))),"gone")
+      assertEquals(code(uploads.commit("a",short)),"content-mismatch")
+      assertEquals((uploads.status("a",short).phase,uploads.status("a",short).failure),(UploadPhase.Failed,Some("content-mismatch")))
+    } finally { pool.shutdownNow(); assert(pool.awaitTermination(10,TimeUnit.SECONDS)) }
+  }}
+
   test("an attempt expires after its injected lease and not before; the sweep, after its injected interval, ends it and deletes its staging, then the attempt after the retention; production defaults") { database { (config,db,archive) =>
     val lease=10.minutes
     val uploads=new PostgresUploads(db,config,UploadPolicy(lease,2))
