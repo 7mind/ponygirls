@@ -3,7 +3,9 @@
 # it and the server refuse to start beside each other, that a start brings up both stores' readiness units first and
 # their restart does not start it, that it ends with its command's exit status and is started again without a reset,
 # that a switch which changes its file neither starts a failed one nor touches a running one, and that the heap bound
-# stands before the command. The unit graph only: the server's executable and the two readiness units are explicitly
+# stands before the command; and the refusals where no start is asked for by hand: while the server waits for its
+# automatic restart after a failed exit, at that restart itself, for a server without its mark, and for both units
+# started in one request. The unit graph only: the server's executable and the two readiness units are explicitly
 # synthetic (no store is reached; the cut-over itself, with the native server and both stores, is
 # haystack-migrate-store-vm, of the NixOS module). The crawler, the search engine and the proxy are not this check's
 # subject: their units are the module's, and nothing activates them here.
@@ -13,7 +15,8 @@ let
   hmSrc = pkgs.home-manager.src;
   hmTree = builtins.fetchTree { type = "tarball"; url = hmSrc.url; narHash = hmSrc.outputHash; };
   fixture = "/home/alice/graph-fixtures";
-  # While `hold` exists a migrate-store waits; it ends with the status in `exit-status` (0 without the file).
+  # While `hold` exists a migrate-store waits; it ends with the status in `exit-status` (0 without the file). A serve
+  # ends with status 1 once `crash` exists, as a server that fails does.
   standIn = pkgs.writeShellScriptBin "haystack-server" ''
     # An explicitly synthetic haystack-server for the unit graph: it reads no configuration and reaches no store.
     heap=""
@@ -21,7 +24,10 @@ let
     echo "stand-in haystack-server: ''${heap}$1" >&2
     case "$1" in
       check-config | migrate) exit 0 ;;
-      serve) exec ${pkgs.coreutils}/bin/sleep infinity ;;
+      serve)
+        while [ ! -e ${fixture}/crash ]; do ${pkgs.coreutils}/bin/sleep 0.2; done
+        echo "stand-in haystack-server: serve ends with status 1" >&2
+        exit 1 ;;
       migrate-store)
         while [ -e ${fixture}/hold ]; do ${pkgs.coreutils}/bin/sleep 0.2; done
         status=0
