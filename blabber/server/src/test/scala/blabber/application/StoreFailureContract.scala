@@ -13,13 +13,21 @@ import scala.concurrent.duration.*
   * store"), class by class, written once and run on the in-memory store and on PostgreSQL behind a store that fails
   * where a case says ([[FailingChatStore]]): what is left and what is counted after a refusal, what a retention pass,
   * a person's report and the live hints' reads do when no client makes the unit again, and a store that deletes what
-  * retention names in parts ([[RowByRowExpiryStore]]). Neither store of today raises one of the classes by itself. */
+  * retention names in parts ([[RowByRowExpiryStore]]). Neither store of today raises one of the classes by itself.
+  * Each case's test store is where the adapter puts it ([[StoreAdapter.around]]): on the leg of a store that writes a
+  * pull's acknowledgement later it is under that store, which the service's units then reach first. */
 abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
   private final class Failing(val world: World, val store: FailingChatStore)
   private def check(name: String, limits: Limits = Fixtures.limits)(body: Failing => IO[Unit]): Unit = test(s"$name [${adapter.label}]") {
     run(adapter.around(new FailingChatStore(_)).use { (store, failing) =>
       World.create(store, limits).flatMap(world => body(new Failing(world, failing)))
     })
+  }
+  /** A case over a store that deletes what retention names one row a call, in place of the store that fails: the
+    * world on the store the adapter gives the case (where the adapter's own store is one around another, the test
+    * store goes under it, so that the leg's store stays the one the service's units reach), and that test store. */
+  private def inParts(name: String)(body: (World, RowByRowExpiryStore) => IO[Unit]): Unit = test(s"$name [${adapter.label}]") {
+    run(adapter.around(new RowByRowExpiryStore(_)).use { (store, partial) => World.create(store, Fixtures.limits).flatMap(body(_, partial)) })
   }
   private val conflict = FailingChatStore.failure(StorageFailureClass.ConflictWithWriter)
   private val unknown = FailingChatStore.failure(StorageFailureClass.OutcomeUnknown)
@@ -172,10 +180,9 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
     } yield ()
   }
 
-  check("a store that deletes what retention names in parts is asked again, each part in a unit of work of its own, until nothing is left; a pass counts all of it") { f =>
+  inParts("a store that deletes what retention names in parts is asked again, each part in a unit of work of its own, until nothing is left; a pass counts all of it") { (world, partial) =>
     val parts = 3
-    val partial = new RowByRowExpiryStore(f.store)
-    World.create(partial, Fixtures.limits).flatMap { world => for {
+    for {
       _ <- world.attach(Alice, "pi:a1", "api")
       // One message for each of the parts the store will delete in, and one that is not due.
       _ <- (1 to parts).toList.traverse_(n => world.post(Alice, "pi:a1", s"old $n") *> world.time.advance(10.seconds))
@@ -189,7 +196,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
       // The room ids are one unit; then each part is one.
       _ = assertEquals((swept, partial.calls.get, after.ended - before.ended), (Swept(Expired(parts, 0, 0), Vector.empty), parts, parts + 1))
       _ = assertEquals(bodies(kept), Vector("young"))
-    } yield () }
+    } yield ()
   }
 
   check("a person's report and its end are made again when the store refused them for another writer, and are raised once it goes on refusing; the live hints' reads likewise") { f => import f.*
