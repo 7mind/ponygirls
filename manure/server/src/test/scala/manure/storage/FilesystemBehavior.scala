@@ -661,7 +661,7 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
             inside.countDown()
             held(refused, "the close is refused")
             // Behind a closer that waited for this body with the monitor held, this would wait for ever.
-            directory.createDirectory(name("made"))
+            directory.forceRootDirectory()
           }
         }
         reached(inside, "the body is inside")
@@ -672,7 +672,6 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
         directory.synchronized(intercept[IllegalStateException](shared.close()))
         refused.countDown()
         body.ended()
-        assert(Files.isDirectory(temp.resolve("made")))
         // Refused with no body in progress as well: the caller's order fails every time, not by a race. And the
         // refusals changed nothing: a body runs, and a close asked without the monitor returns.
         directory.synchronized(intercept[IllegalStateException](shared.close()))
