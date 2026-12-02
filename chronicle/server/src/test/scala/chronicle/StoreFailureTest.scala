@@ -15,8 +15,9 @@ import scala.concurrent.duration.*
   * (the claim, the lease's renewal, progress, the checkpoints, the publication, the failure records and holds), a
   * maintenance pass, and a start. Neither store of today raises the two new classes by itself, so the failure comes
   * from a store that fails where a case says, under which the store's real archive works ([[FailingArchive]] and its
-  * like, [[ArmedFailures]]): refused, nothing of the unit exists, as each of these classes guarantees. A failure is
-  * raised in both forms a store may give it ([[RaisedAs]]). What the routes answer is StoreFailureHttpTest's. */
+  * like, [[ArmedFailures]]): refused, nothing of the unit exists, as each of these classes guarantees; an unknown
+  * outcome also after the unit took effect, which that class allows. A failure is raised in both forms a store may
+  * give it ([[RaisedAs]]). What the routes answer is StoreFailureHttpTest's. */
 abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuite {
   import PortOperation.*
   override val munitTimeout=2.minutes
@@ -162,6 +163,31 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
       (JobRecord(JobState.Queued,0,Some(Jobs.transientCode),Some(IndexingStage.Annotation),1,None),1,Nil))
   }}
 
+  test("a unit of a claimed job whose outcome the store could not tell, after it took effect, is not made again in place: the attempt ends and is charged as before, and the next attempt finds what the unit wrote, no model called again") { withStore { f =>
+    val lane=new Lane(f,f.config)
+    val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
+    val before=lane.failures.asked(CheckpointWrite)
+    // The write of the window's accepted answer takes effect, and the worker is told that its outcome is unknown.
+    lane.failures.lose(CheckpointWrite,() => CommonFailure(CommonClass.OutcomeUnknown,None))
+    assert(lane.once())
+    assertEquals((f.job(job),lane.failures.asked(CheckpointWrite)-before,lane.failures.pending,lane.calls,f.acceptedParts(job,IndexingStage.Annotation),lane.lines("job unit repeated")),
+      (JobRecord(JobState.Queued,1,Some("worker-fault"),None,0,None),1,0,(1,0),1,Nil))
+    assert(lane.once())
+    assertEquals((f.job(job).copy(error=None),lane.calls),(complete.copy(attempts=2),(1,1)))
+  }}
+
+  test("a hold's record whose outcome the store could not tell, after it took effect, is tried again after the back-off, and the try is answered with the record: the job is held once") { withStore { f =>
+    val lane=new Lane(f,f.config)
+    val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
+    lane.failures.refuse(WindowWork,() => StorageFailure(StorageFailureClass.Unavailable,None,new StoreRefusal(StorageFailureClass.Unavailable)),1)
+    lane.failures.lose(HoldTransient,() => CommonFailure(CommonClass.OutcomeUnknown,None))
+    assert(lane.once())
+    val held=f.job(job)
+    assertEquals((held.copy(until=None),lane.failures.asked(HoldTransient),lane.failures.pending,lane.lines("job unit repeated"),lane.lines("job failure not recorded")),
+      (JobRecord(JobState.Queued,0,Some(Jobs.transientCode),None,1,None),2,0,Nil,Nil))
+    assertEquals(lane.lines("job held").map(_.replaceAll("class=\\S+","class=C")),List(s"job held jobId=$job code=database-transient sqlState=none class=C stage=none consecutive=1 nextAttemptAt=${held.until.get}"))
+  }}
+
   test("a claim that the store goes on refusing for another writer is made again a bounded number of times and then fails as a claim fails: nothing is charged to any job, and the next claim takes the job") { withStore { f =>
     val lane=new Lane(f,f.config)
     val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
@@ -231,16 +257,17 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     "unit-too-long" -> (() => CommonFailure(CommonClass.UnitTooLong,None)),"outcome-unknown" -> (() => CommonFailure(CommonClass.OutcomeUnknown,None)),
     "conflict-with-writer, classified" -> conflict(RaisedAs.Classified),"unit-too-large, classified" -> tooLarge(RaisedAs.Classified))
 
-  test("a maintenance pass whose step the store refuses, whatever the class, ends at that step with one line and leaves the steps after it undone; the next pass runs every step again and does the rest") { withStore { f =>
+  test("a maintenance pass whose step the store fails, whatever the class, ends at that step with one line and leaves the steps after it undone; the next pass runs every step again and does the rest") { withStore { f =>
     val interval=7.seconds
-    classes.foreach { (name,failure) =>
+    /** Two passes over a purged source's leftovers, the second step of the first one failed as `arm` says; `done`:
+      * whether the failed step took effect all the same (an unknown outcome that followed it). */
+    def passes(name: String,done: Boolean)(arm: ArmedFailures => Unit): Unit = {
       val purged=f.archive.ingest("a",Fixtures.snapshot()).sessionId
       f.purge(purged)
       assert(f.leftBehind(purged)>0,"a purge leaves content for the maintenance")
       val maintenance=new FailingMaintenance(f.maintenance); val log=new WorkerLog
       def asked: List[Int] = FailingMaintenance.steps.map(maintenance.failures.asked)
-      // The second step, which removes what the purge left, is refused once.
-      maintenance.failures.refuse(DeletePurged,failure,1)
+      arm(maintenance.failures)
       (for {
         sleeps <- Queue.unbounded[IO,Deferred[IO,Unit]]
         _ <- EpochMaintenance.resource(maintenance,log.logger,interval,_ => Deferred[IO,Unit].flatMap(gate => sleeps.offer(gate) *> gate.get)).use { _ =>
@@ -250,7 +277,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
             // The loop asks for its next interval once the pass ended.
             second <- sleeps.take.timeout(60.seconds)
             _ <- IO {
-              assertEquals((asked,f.leftBehind(purged)>0),(List(1,1,0,0,0,0),true),s"$name: the pass ended at the refused step")
+              assertEquals((asked,f.leftBehind(purged)==0),(List(1,1,0,0,0,0),done),s"$name: the pass ended at the failed step")
               assertEquals(log.lines.count(_.startsWith(s"epoch maintenance pass failed, next pass in $interval: ")),1,s"$name: ${log.lines}")
             }
             _ <- second.complete(())
@@ -260,6 +287,10 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
         }
       } yield ()).unsafeRunSync()
     }
+    // The second step, which removes what the purge left, is refused once: nothing of it exists.
+    classes.foreach((name,failure) => passes(name,done=false)(_.refuse(DeletePurged,failure,1)))
+    // Its outcome unknown after it took effect: the pass ends alike, and the next pass finds the step's work done.
+    passes("outcome-unknown after the step's effect",done=true)(_.lose(DeletePurged,() => CommonFailure(CommonClass.OutcomeUnknown,None)))
   }}
 
   test("a start that the store refuses for another writer is made again and reports its lines once; one it goes on refusing ends with the line of its stage and the class's code, and the next start does the rest") { withStore { f =>

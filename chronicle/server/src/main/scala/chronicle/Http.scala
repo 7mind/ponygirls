@@ -325,7 +325,8 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
           val operation=JobOperations.admitted(e.operation)
           val result=operation match {
             case Some(read @ (JobOperation.ActivityJobs | JobOperation.PreviewRetryFailed)) => IO.blocking(jobs.charge(i.user.id,read)) *> app.operation(i,e)
-            case Some(mutation @ (JobOperation.RetryJob | JobOperation.ApplyRetryFailed)) => written(auth.operateJob(i,e)).flatTap(receipted => IO(jobLog(mutation,i,e,receipted))).map(_.result)
+            // Made once, also when the store refuses it for another writer (`written` says why): its charge is taken inside it.
+            case Some(mutation @ (JobOperation.RetryJob | JobOperation.ApplyRetryFailed)) => IO.blocking(auth.operateJob(i,e)).flatTap(receipted => IO(jobLog(mutation,i,e,receipted))).map(_.result)
             case None => IO.raiseError(DomainError("forbidden","browser session required"))
           }
           result.map { value =>
@@ -369,12 +370,19 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   /** The answer to a store the request may find available again: 503 `unavailable` with Retry-After. */
   private def unavailable: Response[IO] =
     retryAfter(json(Status.ServiceUnavailable,Wire.encode(Failure.codecJson,Failure("unavailable","database unavailable"))),Http.unavailableRetryAfterSeconds)
-  /** A unit of work of a request that writes (an ingest; an upload's open, part, commit, abort and status, which
-    * records an ended lease; a collector's report; an owner's mutation by the job route), made again inside the request
-    * while the store refuses it because another writer committed first: nothing of a refused unit exists, and each of
-    * these is one unit, decided again from its first read (StoreUnits; at most StoreUnits.Repeats.production.limit
-    * times). The refusal that follows the last repeat is answered as a store that cannot take the request now
-    * (`handle`). PostgreSQL refuses no unit so: there the unit runs once, as before. */
+  /** A unit of work of a request that writes on a port this layer holds (an ingest; an upload's open, part, commit,
+    * abort and status, which records an ended lease; a collector's report), made again inside the request while the
+    * store refuses it because another writer committed first: nothing of a refused unit exists, and each of these is
+    * one unit, decided again from its first read, that leaves nothing outside the store (StoreUnits; at most
+    * StoreUnits.Repeats.production.limit times). The refusal that follows the last repeat is answered as a store that
+    * cannot take the request now (`handle`). PostgreSQL refuses no unit so: there the unit runs once, as before.
+    *
+    * Not made again here: a token's mutation by the job route (`Auth.operateJob`). Its unit charges the owner's budget
+    * (JobBudget, in this process's memory) when it begins a fresh execution, and a unit that the store then refuses
+    * leaves no receipt and does not give the charge back: made again, it would be charged at every try, and would be
+    * answered `rate-limited` for a mutation that never ran. It is made once; a refusal is answered 503 with
+    * Retry-After by `handle`, and the client's repeat under the same request id is decided afresh. The units of
+    * `Auth` (the sessions, the tokens, the account plane) are made once as well. */
   private def written[A](unit: => A): IO[A] = StoreUnits.unrefused(StoreUnits.Repeats.production)(IO.blocking(unit))
   /** What a request is answered when the store itself failed it, by the failure's class alone (StorageFailureClass):
     *  - the store cannot take the request now, or this process's access to it is closing: 503 `unavailable` with

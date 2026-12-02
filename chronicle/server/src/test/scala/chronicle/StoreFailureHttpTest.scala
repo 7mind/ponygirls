@@ -137,6 +137,8 @@ abstract class StoreFailureHttpContract(memory: Boolean) extends munit.FunSuite 
     }
   }}
 
+  // Each failure is raised in the unit's place here: nothing of the request exists. An unknown outcome can also follow
+  // the unit's effect: the next case.
   test("a unit that ran too long is answered as a statement that PostgreSQL ended at its time limit is, and an unknown outcome as before: 500, the unit made once") { withRoutes { routes =>
     val classes=List[(String,() => Throwable)](
       "unit-too-long of the common vocabulary" -> (() => CommonFailure(CommonClass.UnitTooLong,None)),
@@ -150,6 +152,17 @@ abstract class StoreFailureHttpContract(memory: Boolean) extends munit.FunSuite 
       assertEquals(routes.refusals.drop(lines),List("request failed"),s"$operation, $name")
       call.settle()
     }}
+  }}
+
+  test("an unknown outcome that follows the unit's effect is answered 500 as well, the unit made once: all of the request exists, and the same request sent again is answered from what it left and takes effect no second time") { withRoutes { routes =>
+    operations.foreach { operation =>
+      val call=routes.call(operation); val asked=routes.failures.asked(operation); val lines=routes.refusals.size
+      routes.failures.lose(operation,() => CommonFailure(CommonClass.OutcomeUnknown,None))
+      assertEquals((routes.send(call.request),routes.failures.asked(operation)-asked,routes.failures.pending,call.effect()),(failed,1,0,call.after),operation.toString)
+      assertEquals(routes.refusals.drop(lines),List("request failed"),operation.toString)
+      assertEquals((routes.send(call.request).status,routes.failures.asked(operation)-asked,call.effect()),(Status.Ok,2,call.after),s"$operation, sent again")
+      call.settle()
+    }
   }}
 }
 /** The routes over PostgreSQL's ports. */
