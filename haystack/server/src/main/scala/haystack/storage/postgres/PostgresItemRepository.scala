@@ -158,7 +158,8 @@ final class PostgresItemRepository(database: JdbcDatabase, projection: Option[Po
     e => Json.obj("kind"->Json.fromString(e.code),"message"->Json.fromString(e.message),"currentRevision"->e.currentRevision.fold(Json.Null)(Json.fromLong)),
     s => Json.obj("kind"->Json.fromString("committed"),"revision"->Json.fromLong(s.revision),"createdAt"->Json.fromString(s.metadata.createdAt.toString),"createdBy"->Json.fromString(s.metadata.createdBy),"modifiedAt"->Json.fromString(s.metadata.modifiedAt.toString),"modifiedBy"->Json.fromString(s.metadata.modifiedBy))
   ).noSpaces
-  private def decodeOutcome(text: String): Either[Fault,CommitSuccess] = {
+  /** The recorded outcome as a replay answers it (`replayed` set); the export of the ledger reads it by this too. */
+  private[postgres] def decodeOutcome(text: String): Either[Fault,CommitSuccess] = {
     val cursor = parse(text).fold(_ => throw Fault("unavailable","invalid stored replay"),identity).hcursor
     def str(name:String)=cursor.get[String](name).fold(_=>throw Fault("unavailable","invalid stored replay"),identity)
     val kind=str("kind")

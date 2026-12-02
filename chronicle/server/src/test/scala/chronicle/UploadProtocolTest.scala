@@ -256,6 +256,49 @@ final class UploadProtocolTest extends munit.FunSuite {
         "an append past the raw-byte maximum through its base" -> ("too-large",true),"the part bound of the largest maxFileBytes" -> maximum.toLong))
   }}
 
+  // PostgreSQL-only: it writes an attempt's rows by SQL, as the code wrote them before a declaration was stored in the
+  // form a direct ingest stores (UploadStore, ''An intent is bound to its declaration''): the declaration as it was
+  // sent, and the digest of that. Such a declaration holds no U+0000 (`jsonb` took none), so it is its own stored form.
+  test("an attempt opened before declarations were stored projected, its row as that code wrote it, is its intent's attempt still: the same declaration answers it, another is conflict, it takes its part and commits, and the committed intent answers its receipt") { database { (config,db,archive) =>
+    val uploads=new PostgresUploads(db,config,UploadPolicy.production)
+    val content=header(3)++pi("u1","s","user","question",1)
+    // Display strings with what an earlier collector could send in place of a U+0000, and other escapes.
+    val earlier=List("a plain title","the six characters \\u0000 and a \\\\ before \"quotes\"").map { title =>
+      val open=declaration(source(),0,content,None)
+      open.copy(metadata=open.metadata.copy(title=title,producer="pi \\u0000",tags=List("t\\u0000","λ🐎")))
+    }
+    earlier.foreach { open =>
+      val (id,epoch,session)=(UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID())
+      // The two values as that code computed them: the declaration's JSON, and the hash of its canonical form.
+      val sent=Wire.encode(UploadOpen.codecJson,open)
+      db.transaction { c =>
+        Sql.exec(c,"INSERT INTO ch_epochs(id,session_id,raw_path,tail_upload) VALUES(?,?,?,?)",epoch,session,open.rawPath,id)
+        scala.util.Using.resource(c.prepareStatement("""INSERT INTO ch_uploads(id,owner,source_key,request_id,attempt,session_id,declaration,declaration_digest,epoch,append,
+            base_count,base_raw_bytes,base_records,base_message_bytes,base_fragment_count,raw_state,message_chain,phase,expires_at)
+          VALUES(?,'a',?,?,1,?,?::jsonb,?,?,false,0,0,0,0,0,?,?,'Open',clock_timestamp()+interval '1 hour')""")) { s =>
+          s.setObject(1,id); s.setString(2,Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson,open.source)))); s.setObject(3,open.requestId); s.setObject(4,session)
+          s.setString(5,sent.noSpaces); s.setString(6,Wire.hash(Wire.canonical(sent))); s.setObject(7,epoch)
+          s.setBytes(8,ResumableSha256().state); s.setBytes(9,MessageChain.initial)
+          s.executeUpdate()
+        }
+      }
+      val found=uploads.open("a",open)
+      assertEquals((found.uploadId,found.phase,found.receivedParts,found.append),(id,UploadPhase.Open,0,false),"the same declaration answers the attempt")
+      assertEquals(code(uploads.open("a",open.copy(metadata=open.metadata.copy(title=open.metadata.title+" ")))),"conflict","another declaration")
+      assertEquals(send(uploads,"a",id,part(0,content)).receivedParts,1)
+      val receipt=uploads.commit("a",id)
+      assertEquals((receipt.sessionId,receipt.revision),(session,1))
+      val committed=uploads.open("a",open)
+      assertEquals((committed.uploadId,committed.phase,committed.receipt),(id,UploadPhase.Committed,Some(receipt)))
+      assertEquals(archive.session("a",session).metadata,open.metadata,"its strings as they were declared")
+      // What the code writes now for such a declaration is what that code wrote: the same two values.
+      val later=open.copy(requestId=UUID.randomUUID(),source=source())
+      val written=Wire.encode(UploadOpen.codecJson,later)
+      val again=uploads.open("a",later).uploadId
+      db.transaction(c => assertEquals(Sql.one(c,"SELECT declaration=?::jsonb,declaration_digest=? FROM ch_uploads WHERE id=?",written.noSpaces,Wire.hash(Wire.canonical(written)),again)(r => (r.getBoolean(1),r.getBoolean(2))),Some((true,true))))
+    }
+  }}
+
   // PostgreSQL-only: a head at the largest revision and an attempt as an earlier server left it are written by SQL.
   test("a source at the largest revision takes no further one through /api/ingest, an open or the commit of an attempt opened at it before, and an attempt an earlier server staged past the record maximum does not commit: each is refused before anything is written, a commit ends its attempt Failed") { database { (config,db,archive) =>
     val uploads=new PostgresUploads(db,config,UploadPolicy.production)

@@ -73,7 +73,16 @@ object Uploads {
   private val purgedSource = "source purged; use a new collector namespace to restore"
   private val leaseEnded = "the upload attempt expired; open it again"
   def sourceKey(source: SourceIdentity): String = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson,source)))
-  /** What an intent is bound to: the digest of its whole declaration. */
+  /** The declaration as a store keeps it, and as an intent is bound to it: its display strings (title, producer,
+    * project, the git fields, model, tags) in the form a direct ingest stores them, by the one projection of both
+    * (SnapshotProjection, through `envelope`: a U+0000 as six characters, a backslash and `u0000`), and everything
+    * else as it was declared. The check of a declaration holds those strings to scalar Unicode and no more (`declared`), and a
+    * U+0000 is the one thing it passes that a store may be unable to keep as it is (PostgreSQL's `jsonb`). Applied
+    * twice it changes nothing more, and a declaration without a U+0000 is its own stored form. */
+  def stored(open: UploadOpen): UploadOpen = open.copy(metadata=envelope(open).metadata)
+  /** What an intent is bound to: the digest of its whole declaration, which a store hands over as it keeps it
+    * (`stored`). So two declarations that differ only where one has a U+0000 and the other the six characters stored
+    * for it are one declaration. */
   def declarationDigest(open: UploadOpen): String = Wire.hash(Wire.canonical(Wire.encode(UploadOpen.codecJson,open)))
 
   /** A declaration on its own, before any store is asked: its fields, bounds and digests, and the declared sizes
@@ -200,7 +209,7 @@ object Uploads {
   def unmoved(revision: Int,sameSource: Boolean,open: UploadOpen): Unit =
     Check(revision==open.expectedRevision && sameSource,"conflict",s"expected revision mismatch; current=$revision")
   /** The committed revision's envelope: the declaration as an ingest request without messages and files, after the
-    * display projection. */
+    * display projection of a direct ingest (which changes nothing of a declaration that a store kept, `stored`). */
   def envelope(open: UploadOpen): IngestRequest =
     SnapshotProjection(IngestRequest(open.requestId,open.source,open.expectedRevision,open.digest,open.completion,open.redacted,open.metadata,Nil,Nil))
   /** What an attempt answers, under the limits of its store. */

@@ -86,4 +86,17 @@ final class UploadRulesTest extends munit.FunSuite {
     def continues(path: String="session.jsonl",digest: String=base.digest,rawBytes: Long=base.rawBytes,messages: Int=base.messageCount,of: Array[Byte]=chain): Boolean = Uploads.continues(appending,base,path,digest,rawBytes,messages,of)
     assertEquals(List(continues(),continues(path="other.jsonl"),continues(digest="0"*64),continues(rawBytes=base.rawBytes+1),continues(messages=0),continues(of=MessageChain.initial)),List(true,false,false,false,false,false))
   }
+  test("the stored form of a declaration is the projection of a direct ingest, applied to its metadata alone: a U+0000 of a display string as six characters, nothing else changed, the same when applied again; a declaration and the one that already has those characters are bound alike") {
+    val open=declaration(source(),0,header(3)++pi("u1","s","user","question",1),None)
+    val nul=open.metadata.copy(title="a\u0000b",producer="p\u0000",project=Some("\u0000"),workdir=Some("/work"),gitRemote=Some("r\u0000"),gitBranch=Some("b\u0000\u0000"),gitCommit=Some("\u0000c"),model=Some("m\u0000"),tags=List("t\u0000","plain \\u0000"))
+    val declared=open.copy(metadata=nul)
+    val stored=Uploads.stored(declared)
+    // The projection itself, of the ingest request with the same metadata.
+    assertEquals(stored.metadata,SnapshotProjection(Fixtures.snapshot().copy(metadata=nul)).metadata)
+    assertEquals(stored.metadata,nul.copy(title="a\\u0000b",producer="p\\u0000",project=Some("\\u0000"),gitRemote=Some("r\\u0000"),gitBranch=Some("b\\u0000\\u0000"),gitCommit=Some("\\u0000c"),model=Some("m\\u0000"),tags=List("t\\u0000","plain \\u0000")))
+    assertEquals(stored.copy(metadata=nul),declared,"nothing but the metadata")
+    assertEquals((Uploads.stored(stored),Uploads.stored(open)),(stored,open),"again, and of a declaration without one")
+    assertEquals(Uploads.declarationDigest(Uploads.stored(declared)),Uploads.declarationDigest(Uploads.stored(stored)))
+    assertNotEquals(Uploads.declarationDigest(declared),Uploads.declarationDigest(stored))
+  }
 }
