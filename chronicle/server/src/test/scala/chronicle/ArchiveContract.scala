@@ -901,6 +901,23 @@ abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
     )
     invalid.foreach(change => assertEquals(intercept[DomainError](a.ingest("a",change(r))).code,"invalid"))
   }}
+  test("an ingest refuses a start that the time rule of search does not place as `invalid` and stores nothing of the request; a start at the ends of the rule's domain is stored as it is written, and the end of a session is not bound by the rule") { withArchive { (a,c,s) =>
+    def started(text: String,request: IngestRequest=Fixtures.snapshot()): IngestRequest = request.copy(metadata=request.metadata.copy(startedAt=Some(text)))
+    // The year 0000 and a year with a sign; an offset of 16 hours or more; a second 60 with a fraction of a microsecond or more.
+    val outside=List("0000-01-01T00:00:00Z","0000-12-31T24:00:00Z","+10000-01-01T00:00:00Z","+09999-12-31T00:00:00Z","-0001-01-01T00:00:00Z","+1000000000-12-31T23:59:59.999999999Z",
+      "2026-01-01T00:00:00+16:00","2026-01-01T00:00:00+17:00","2026-01-01T00:00:00-16:00","2026-01-01T00:00:00-18:00","2026-02-03T23:59:60.5Z","2026-02-03T23:59:60.000000501Z")
+    val request=Fixtures.snapshot()
+    def refusal(ingest: => Any): Option[String] = try { ingest; None } catch { case refused: DomainError => Some(refused.code) }
+    val admitted=outside.filter(text => !refusal(a.ingest("a",started(text,request))).contains("invalid"))
+    assertEquals(admitted,Nil,"starts outside the domain that an ingest did not refuse `invalid`")
+    // Nothing of the refused requests is kept: no job waits, and the request is ingested under its id as the source's first revision.
+    assertEquals(a.claim(Set(c.profile),ClaimScope.Owner("a"),300),None)
+    val receipt=a.ingest("a",request); assertEquals(receipt.revision,1); assertEquals(s.headSnapshot("a",receipt.sessionId).metadata.startedAt,request.metadata.startedAt)
+    val inside=List("0001-01-01T00:00:00Z","9999-12-31T23:59:59.999999999Z","9999-12-31T24:00:00Z","2026-01-01T00:00:00+15:59:59","2026-01-01T00:00:00-15:59","2026-02-03T23:59:60Z","2026-02-03T23:59:60.0000005Z","2026-02-03t00:00:00.z")
+    inside.foreach(text => assertEquals(s.headSnapshot("a",a.ingest("a",started(text)).sessionId).metadata.startedAt,Some(text)))
+    val ended=Fixtures.snapshot(); val end=Some("0000-01-01T00:00:00+17:00")
+    assertEquals(s.headSnapshot("a",a.ingest("a",ended.copy(metadata=ended.metadata.copy(endedAt=end))).sessionId).metadata.endedAt,end)
+  }}
   test("B-Atomic/GoodCommunication: supported non-NUL controls in opaque IDs paths and display text remain unchanged") { withArchive { (a,c,s) =>
     val original=Fixtures.snapshot(); val value="tab\tline\ncarriage\r"
     val r=original.copy(source=original.source.copy(collectorNamespace=value,discoveryRootId=value,producerSessionId=value,subagentId=Some(value)),files=original.files.map(_.copy(path=value)),metadata=original.metadata.copy(title=value,workdir=Some(value)),messages=original.messages.map(_.copy(id=value,parentId=None,role=value,text=value,timestamp=Some(value))))
