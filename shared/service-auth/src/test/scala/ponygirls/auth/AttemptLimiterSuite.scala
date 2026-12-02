@@ -81,49 +81,52 @@ final class AttemptLimiterSuite extends munit.FunSuite {
 
   test("the credential gate's two bounds share no place: each runs as many as its places, lets as many wait as its queue holds and refuses the " +
       "rest, whatever the other holds; a work that fails and one that is cancelled give their places back; production's bounds are 2 and 16 each") {
-    import cats.effect.{Deferred, IO}
+    import cats.effect.{Deferred, IO, Resource}
     import cats.effect.unsafe.implicits.global
     import cats.syntax.all.*
-    /** `count` works of `enter` that are held until `release`, started one after another: the fibers of those admitted. */
+    /** `count` works of `enter` that are held until `release`, each started once the one before it was admitted. */
     def held(enter: IO[Unit] => IO[Option[Unit]], occupancy: IO[Int], count: Int, release: Deferred[IO, Unit]): IO[Unit] =
       (1 to count).toVector.traverse_(n => enter(release.get).start *> IO.cede.whileM_(occupancy.map(_ < n)))
-    val (small, closeSmall) = CredentialGate.resource(1, 1, 1, 1).allocated.unsafeRunSync()
-    try {
-      val (release, failure) = (Deferred.unsafe[IO, Unit], new IllegalStateException("synthetic failure"))
-      val observed = (for {
-        // The bound of callers without a session is full: one runs, one waits.
-        _ <- held(small.run, small.occupancy, 2, release)
-        refused <- small.run(IO.unit)
-        // The bound of signed-in callers has its places all the same.
-        served <- small.signedIn(IO.pure("derived"))
-        failed <- small.signedIn(IO.raiseError[String](failure)).attempt
-        afterFailure <- small.signedInOccupancy
-        _ <- held(small.signedIn, small.signedInOccupancy, 1, release)
-        waiting <- small.signedIn(IO.unit).start
-        _ <- IO.cede.whileM_(small.signedInWaiting.map(_ < 1))
-        beyond <- small.signedIn(IO.unit)
-        _ <- waiting.cancel
-        afterCancel <- (small.signedInOccupancy, small.signedInWaiting).tupled
-        _ <- release.complete(())
-        _ <- IO.cede.whileM_((small.occupancy, small.signedInOccupancy).tupled.map(_ != (0, 0)))
-      } yield (refused, served, failed, afterFailure, beyond, afterCancel)).unsafeRunSync()
-      assertEquals(observed, (None, Some("derived"), Left(failure), 0, None, (1, 0)))
-    } finally closeSmall.unsafeRunSync()
+    /** `body` with a gate of its own and a signal that ends what `body` holds, given when `body` ends, however it ends. */
+    def gated[A](gate: Resource[IO, CredentialGate])(body: (CredentialGate, Deferred[IO, Unit]) => IO[A]): A =
+      gate.use(made => Deferred[IO, Unit].flatMap(release => body(made, release).guarantee(release.complete(()).void))).unsafeRunSync()
+    val small = CredentialGate.resource(1, 1, 1, 1)
+    val failure = new IllegalStateException("synthetic failure")
+    // The bound of callers without a session is full, one running and one waiting: the other bound has its places all the same.
+    assertEquals(gated(small)((gate, release) => for {
+      _ <- held(gate.run, gate.occupancy, 2, release)
+      refused <- gate.run(IO.unit)
+      served <- gate.signedIn(IO.pure("derived"))
+    } yield (refused, served)), (None, Some("derived")))
+    // And the reverse.
+    assertEquals(gated(small)((gate, release) => for {
+      _ <- held(gate.signedIn, gate.signedInOccupancy, 1, release)
+      waiting <- gate.signedIn(IO.unit).start
+      _ <- IO.cede.whileM_(gate.signedInWaiting.map(_ < 1))
+      refused <- gate.signedIn(IO.unit)
+      served <- gate.run(IO.pure("signed in"))
+      _ <- waiting.cancel
+      afterCancel <- (gate.signedInOccupancy, gate.signedInWaiting).tupled
+    } yield (refused, served, afterCancel)), (None, Some("signed in"), (1, 0)))
+    // A work that fails gives its place back, and so does one that is cancelled while it runs.
+    assertEquals(gated(small)((gate, _) => for {
+      failed <- gate.signedIn(IO.raiseError[String](failure)).attempt
+      afterFailure <- gate.signedInOccupancy
+      entered <- Deferred[IO, Unit]
+      running <- gate.signedIn(entered.complete(()) *> IO.never[Unit]).start
+      _ <- entered.get
+      _ <- running.cancel
+      afterCancel <- gate.signedInOccupancy
+      next <- gate.signedIn(IO.pure("derived"))
+    } yield (failed, afterFailure, afterCancel, next)), (Left(failure), 0, 0, Some("derived")))
     assertEquals((CredentialGate.Concurrency, CredentialGate.QueueLength, CredentialGate.SignedInConcurrency, CredentialGate.SignedInQueueLength), (2, 16, 2, 16))
-    val (production, close) = CredentialGate.resource.allocated.unsafeRunSync()
-    try {
-      val release = Deferred.unsafe[IO, Unit]
-      val full = (for {
-        _ <- held(production.signedIn, production.signedInOccupancy, CredentialGate.SignedInConcurrency + CredentialGate.SignedInQueueLength, release)
-        // Two run and the queue is full: the sixteen that wait are in the gate's queue.
-        _ <- IO.cede.whileM_(production.signedInWaiting.map(_ != CredentialGate.SignedInQueueLength))
-        beyond <- production.signedIn(IO.unit)
-        other <- production.run(IO.pure("served"))
-        _ <- release.complete(())
-        _ <- IO.cede.whileM_(production.signedInOccupancy.map(_ != 0))
-      } yield (beyond, other)).unsafeRunSync()
-      assertEquals(full, (None, Some("served")))
-    } finally close.unsafeRunSync()
+    // Production's gate: with two derivations of signed-in callers running and sixteen in its queue, the next is refused.
+    assertEquals(gated(CredentialGate.resource)((gate, release) => for {
+      _ <- held(gate.signedIn, gate.signedInOccupancy, CredentialGate.SignedInConcurrency + CredentialGate.SignedInQueueLength, release)
+      _ <- IO.cede.whileM_(gate.signedInWaiting.map(_ != CredentialGate.SignedInQueueLength))
+      beyond <- gate.signedIn(IO.unit)
+      other <- gate.run(IO.pure("served"))
+    } yield (beyond, other)), (None, Some("served")))
   }
 
   test("client address: the right-most forwarded element only behind a trusted peer, otherwise the socket peer") {
