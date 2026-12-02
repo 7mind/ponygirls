@@ -264,7 +264,8 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
       }
       /** A published session under a tag of its own, with a start the rule places or none. */
       def session(owner: String,started: Option[String],project: String,tag: String): Kept = Kept(publish(owner,s.archive.ingest(owner,request(started,project,tag))),owner,project,tag,started.map(at))
-      val differing=ListBuffer.empty[String]; var compared=0
+      // The reads that are not what the port says: the read and its reader, what became of it, and under which filter.
+      val differing=ListBuffer.empty[(String,String,String)]; var compared=0
       /** Every read of the readers under the filters against what the port says of the published sessions `kept`;
         * `shared`: c reads a's sessions. */
       def check(stage: String,kept: List[Kept],shared: Boolean,filters: List[SearchFilter]): Unit = for(reader <- List("b","c","a"); filter <- filters) {
@@ -279,8 +280,8 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
         reads(s,reader,filter).foreach { (name,read) =>
           compared+=1
           scala.util.Try(read()) match {
-            case scala.util.Success(answer) => if(answer!=answers(name)) differing+=s"$stage: $name by $reader under ${shown(filter)} answers $answer, where the port has ${answers(name)}"
-            case scala.util.Failure(error) => differing+=s"$stage: $name by $reader under ${shown(filter)} ${failed(error)}, where the port has the answer ${answers(name)}"
+            case scala.util.Success(answer) => if(answer!=answers(name)) differing+=((s"$stage: $name by $reader","answers otherwise than the port says",s"under ${shown(filter)}: $answer, where the port has ${answers(name)}"))
+            case scala.util.Failure(error) => differing+=((s"$stage: $name by $reader",failed(error),s"under ${shown(filter)}, where the port has the answer ${answers(name)}"))
           }
         }
       }
@@ -305,7 +306,8 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
         none.copy(after=first),none.copy(before=last),none.copy(after=first,before=last),
         none.copy(project=Some("q")),none.copy(project=Some("q"),before=before),none.copy(project=Some("p"),after=after),none.copy(tags=List("legacy")),none.copy(tags=List("legacy"),before=before),
         none.copy(after=Some("2026-02-03T00:00:00Z"),before=Some("2026-02-03T00:00:00Z")),none.copy(after=Some("2026-04-01T00:00:01Z")),none.copy(before=Some("2026-02-02T23:59:59Z"))))
-      assertEquals(differing.toList,Nil,s"${differing.size} of $compared reads are not what the port says")
+      val counted=differing.toList.groupMapReduce((read,outcome,_) => s"$read $outcome")(_ => 1)(_+_).toList.sorted.map((what,count) => s"$count: $what")
+      assertEquals(differing.toList.take(8).map((read,outcome,filter) => s"$read $outcome $filter"),Nil,s"${differing.size} of $compared reads are not what the port says (the first 8 are listed):\n${counted.mkString("\n")}")
       // The start is returned as it is stored, to those who may read the session.
       List("a","c").foreach(reader => assertEquals(s.archive.session(reader,legacy.id).metadata.startedAt,Some(text),reader))
       assertEquals(intercept[DomainError](s.archive.session("b",legacy.id)).code,"not-found")
