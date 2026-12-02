@@ -13,6 +13,8 @@ import scala.concurrent.duration.*
 private[chronicle] trait SessionReadsFixtures { self: munit.FunSuite =>
   protected def adapter: StoreAdapter
   def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  protected def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   /** A refusal as the reader is answered: its code and its text. */
   protected def refused(read: => Any): (String,String) = { val error=intercept[DomainError](read); (error.code,error.detail) }
   protected val noSession=("not-found","session not found")
@@ -83,7 +85,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
       ("readMessageContext",(reader,id,budget) => s.reader.readMessageContext(reader,id,view,Span("m1",0,6),8,8,budget)))
   }
 
-  test("Blackbox Atomic/GoodCommunication: an id the reader may not read is answered as an id that names no session, by every read, and nothing is charged for it") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Find,StorePart.Context)("Blackbox Atomic/GoodCommunication: an id the reader may not read is answered as an id that names no session, by every read, and nothing is charged for it") { withStore { s =>
     val (id,view,_)=published(s); val missing=UUID.randomUUID()
     reads(s,"a",id,view).foreach { (name,read) =>
       read("a",id,ReadBudget.unrestricted)
@@ -99,7 +101,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     // The reader's own budget, not the session's existence, is what a read of a readable session refuses first.
     assertEquals(refused(s.reader.readSession("a",id,None,limited(0)))._1,"read-budget")
   }}
-  test("Blackbox Atomic/GoodCommunication: while revisions and sessions arrive every answer is of one state: a description's view is of its head, a status page's count is the count of its jobs") { withStore { s =>
+  on(StorePart.Content)("Blackbox Atomic/GoodCommunication: while revisions and sessions arrive every answer is of one state: a description's view is of its head, a status page's count is the count of its jobs") { withStore { s =>
     val original=Fixtures.snapshot(); val id=s.archive.ingest("a",original).sessionId
     val writer=IO.blocking((1 to 30).foreach { head => s.archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=head)); s.archive.ingest("a",Fixtures.snapshot()) })
     val reader=IO.blocking((1 to 100).foreach { _ =>
@@ -112,7 +114,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     IO.both(writer,reader).unsafeRunSync()
     assertEquals(s.reader.readSession("a",id,None).session.view,ContentView(31,None)); assertEquals(s.reader.statuses("a",0,100).total,61)
   }}
-  test("Blackbox Atomic/GoodCommunication: sharing gives a reader every read of the owner's sessions and its revocation takes them all back; sharing is not transitive") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts,StorePart.Find,StorePart.Context)("Blackbox Atomic/GoodCommunication: sharing gives a reader every read of the owner's sessions and its revocation takes them all back; sharing is not transitive") { withStore { s =>
     val (id,view,_)=published(s)
     s.share("a","b"); s.share("b","c")
     val every=reads(s,"a",id,view)
@@ -125,7 +127,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(s.reader.statuses("b",0,100),StatusResult(Nil,0))
     assertEquals(s.reader.session("a",id).view,view)
   }}
-  test("Blackbox Atomic/GoodCommunication: a disabled reader reads nothing, a disabled owner's sessions are read by nobody, and a purged source is no session") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts,StorePart.Find,StorePart.Context)("Blackbox Atomic/GoodCommunication: a disabled reader reads nothing, a disabled owner's sessions are read by nobody, and a purged source is no session") { withStore { s =>
     val (id,view,_)=published(s); val (other,otherView,_)=published(s)
     val every=reads(s,"a",id,view); val others=reads(s,"a",other,otherView)
     s.share("a","b"); s.reader.session("b",id)
@@ -141,7 +143,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(s.reader.statuses("a",0,100),StatusResult(Nil,0))
   }}
   // From PostgresBehaviorTest: what the reads answer in its case of groups, with the sharing the store arranges.
-  test("BG-GoodCommunication: direct groups never confer transitive ACL; status honors removal") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("BG-GoodCommunication: direct groups never confer transitive ACL; status honors removal") { withStore { s =>
     val out=s.archive.ingest("a",Fixtures.snapshot()); val claimed=claim(s)
     assert(s.archive.publish(claimed,List(IndexedChunk(Fragments.split(claimed.messages.decoded).head.copy(sessionId=out.sessionId,summary="synthetic archive"),List(1.0,0.0,0.0)))))
     s.share("a","b"); s.share("b","c")
@@ -170,12 +172,12 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     s.archive.ingest("a",first.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=first.metadata.copy(project=Some("project-new")),messages=first.messages.map(_.copy(text="new")),files=List(first.files.head.copy(content=newRaw,sha256=Wire.hash(newRaw))),digest=Wire.hash(newRaw)))
     (out,first)
   }
-  test("BG-GoodCommunication regression: default annotated transcript retains producing message bytes during indexing lag") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("BG-GoodCommunication regression: default annotated transcript retains producing message bytes during indexing lag") { withStore { s =>
     val (out,_)=pendingRevision(s)
     val result=s.reader.messages("a",out.sessionId,0,100,None)
     assertEquals(result.messages.head.text,"message-old"); assertEquals(result.view.revision,1); assert(result.view.generationId.isDefined)
   }}
-  test("BG-GoodCommunication regression: immutable view pins survive later publication for transcript chunks metadata and raw") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("BG-GoodCommunication regression: immutable view pins survive later publication for transcript chunks metadata and raw") { withStore { s =>
     val (out,first)=pendingRevision(s); val id=out.sessionId
     val original=s.reader.readSession("a",id,None)
     val pin=original.session.view
@@ -206,7 +208,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     List[(String,() => Any)]("readSession" -> (() => s.reader.readSession("c",id,Some(pin))),"messages" -> (() => s.reader.messages("c",id,0,100,Some(pin))),
       "pageChunks" -> (() => s.reader.pageChunks("c",id,0,100,Some(pin))),"raw" -> (() => s.raw("c",id,1))).foreach((name,read) => assertEquals(refused(read()),noSession,name))
   }}
-  test("Blackbox Atomic/GoodCommunication: a read given a view answers of that view while the head and the publication move on, and the default view follows the publication, not the head") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("Blackbox Atomic/GoodCommunication: a read given a view answers of that view while the head and the publication move on, and the default view follows the publication, not the head") { withStore { s =>
     val first=request(List("one","two","three")); val id=s.archive.ingest("a",first).sessionId
     val source1=ContentView(1,None)
     assertEquals(s.reader.session("a",id).view,source1,"nothing is published: the head revision without a generation")
@@ -245,7 +247,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(s.reader.pageChunks("a",id,0,100,Some(published2)).chunks.map(_.text),List("zero","one","two","three"))
     assertEquals(s.reader.readSession("a",id,Some(published2)).session.metadata.title,"second title"); assertEquals(s.reader.readSession("a",id,Some(published2)).session.indexedRevision,Some(3))
   }}
-  test("Blackbox Atomic/GoodCommunication: a view the session does not have is refused, never answered of another: by its revision, by its generation, retired, in another format") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("Blackbox Atomic/GoodCommunication: a view the session does not have is refused, never answered of another: by its revision, by its generation, retired, in another format") { withStore { s =>
     val (id,view,original)=published(s); val (other,otherView,_)=published(s)
     val source=ContentView(1,None)
     /** The reads that take a view, by name. */
@@ -277,7 +279,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(s.reader.readSession("a",other,Some(otherView)).session.view,otherView)
   }}
 
-  test("Blackbox Atomic/GoodCommunication: a read over its budget returns nothing and one within it returns what an unrestricted read returns; each read charges what the port states, in its order") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("Blackbox Atomic/GoodCommunication: a read over its budget returns nothing and one within it returns what an unrestricted read returns; each read charges what the port states, in its order") { withStore { s =>
     val (id,view,original)=published(s)
     val messages=SnapshotProjection(original).messages
     val jobs=s.reader.statuses("a",0,100).jobs
@@ -313,7 +315,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
       ("pageChunks",s.reader.pageChunks("a",id,0,100,None,_)),("statuses",s.reader.statuses("a",0,100,_))).map { (name,read) => val charged=new Charged; read(charged.budget); name -> charged.taken }
     assertEquals(numbers,List("readSession" -> List(77L,1272L),"messages" -> List(77L,394L),"pageChunks" -> List(77L,768L),"statuses" -> List(247L)))
   }}
-  test("Blackbox Atomic/GoodCommunication: a refused view has charged the session's view and nothing else; a read without a budget charges nothing") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("Blackbox Atomic/GoodCommunication: a refused view has charged the session's view and nothing else; a read without a budget charges nothing") { withStore { s =>
     val (id,view,_)=published(s)
     List[(String,ReadBudget => Any)](("readSession",s.reader.readSession("a",id,Some(ContentView(2,None)),_)),("messages",s.reader.messages("a",id,0,100,Some(ContentView(2,None)),_)),
       ("pageChunks",s.reader.pageChunks("a",id,0,100,Some(view.copy(revision=2)),_))).foreach { (name,read) =>
@@ -326,7 +328,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(refused(s.reader.statuses("a",0,0,charged.budget))._1,"invalid"); assertEquals(charged.taken,Nil)
   }}
 
-  test("Blackbox Atomic/GoodCommunication: a message page is its positions in order, as many as asked for and no further than the revision; its bounds are a content page's, whatever the id") { withStore { s =>
+  on(StorePart.Content)("Blackbox Atomic/GoodCommunication: a message page is its positions in order, as many as asked for and no further than the revision; its bounds are a content page's, whatever the id") { withStore { s =>
     val original=request((0 until 7).map(i => s"text $i").toList); val id=s.archive.ingest("a",original).sessionId; val view=ContentView(1,None)
     def page(offset: Int,limit: Int): MessagesResult = s.reader.messages("a",id,offset,limit,None)
     def ids(from: Int,until: Int): List[String] = (from until until).map(i => s"m$i").toList
@@ -344,7 +346,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     }
     assertEquals(Check.maximumContentPageSize,100)
   }}
-  test("Blackbox Atomic/GoodCommunication: a message page holds the longest run of its messages whose rows fit the page's bound, and at least one; the port's bound is 64 MiB") { withStore { s =>
+  on(StorePart.Content)("Blackbox Atomic/GoodCommunication: a message page holds the longest run of its messages whose rows fit the page's bound, and at least one; the port's bound is 64 MiB") { withStore { s =>
     val original=request(List.fill(5)("x"*3000):+("y"*20000)); val id=s.archive.ingest("a",original).sessionId; val view=ContentView(1,None)
     val rows=SnapshotProjection(original).messages.map(messageRow)
     assertEquals(rows,List(3106L,3111L,3106L,3111L,3106L,20111L))
@@ -361,7 +363,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(ids(s.reader.messages("a",id,0,100,Some(view))),List("m0","m1","m2","m3","m4","m5"))
   }}
   // From PostgresBehaviorTest, whole.
-  test("BG-GoodCommunication: chunk pages exceed100 without omissions and retain source order ACL") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("BG-GoodCommunication: chunk pages exceed100 without omissions and retain source order ACL") { withStore { s =>
     val base=Fixtures.snapshot(); val messages=(0 until 201).map(index => Message(s"m$index",None,"user",s"source-$index",None,index)).toList
     val raw=messages.map(message => Json.obj("id"->Json.fromString(message.id),"text"->Json.fromString(message.text)).noSpaces+"\n").mkString
     val original=base.copy(messages=messages,files=List(RawFile("session.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
@@ -378,7 +380,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals((second.offset,third.offset,third.chunks.size),(100,200,1)); assertEquals(s.reader.pageChunks("a",out.sessionId,199,2,None).chunks.map(_.text),List("source-199","source-200"))
     assertEquals(s.reader.pageChunks("a",out.sessionId,Int.MaxValue,100,None),ChunksResult(Nil,201,Int.MaxValue,first.view))
   }}
-  test("Blackbox Atomic/GoodCommunication: a status page is the jobs of the sessions the reader may read, in the order of their ids; its bounds are a page's") { withStore { s =>
+  on(StorePart.Content,StorePart.Accounts)("Blackbox Atomic/GoodCommunication: a status page is the jobs of the sessions the reader may read, in the order of their ids; its bounds are a page's") { withStore { s =>
     val original=Fixtures.snapshot()
     val receipts=s.archive.ingest("a",original)::List.fill(4)(s.archive.ingest("a",Fixtures.snapshot())); val foreign=s.archive.ingest("b",Fixtures.snapshot())
     val expected=receipts.map(_.jobId).sortBy(_.toString)
@@ -401,7 +403,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     val bounds=("invalid","invalid page bounds")
     List((-1,100),(100001,1),(0,0),(0,101)).foreach((offset,limit) => List("a","c","unknown-user").foreach(reader => assertEquals(refused(s.reader.statuses(reader,offset,limit)),bounds,s"$reader $offset+$limit")))
   }}
-  test("Blackbox Atomic/GoodCommunication: a message is located by its id in the revision of the view it is asked of; an id of no message and an id that is no id are refused") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("Blackbox Atomic/GoodCommunication: a message is located by its id in the revision of the view it is asked of; an id of no message and an id that is no id are refused") { withStore { s =>
     val (id,view,_)=published(s); val source=ContentView(1,None)
     List(view,source).foreach { of =>
       List("m0"->0,"m1"->1,"m2"->2).foreach((message,position) => assertEquals(s.reader.locateMessage("a",id,of,message),MessageLocation(of,position,3)))
@@ -414,7 +416,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
 
   // From PostgresBehaviorTest: five more cases whole, and the verdicts of its case of a revision switch.
   private def revise(s: ContractStore,original: IngestRequest,head: Int): IngestReceipt = s.archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=head))
-  test("BG-GoodCommunication regression: resumed heads terminalize superseded Queued jobs") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("BG-GoodCommunication regression: resumed heads terminalize superseded Queued jobs") { withStore { s =>
     val a=s.archive; val c=s.config
     val original=Fixtures.snapshot(); val old=a.ingest("a",original)
     revise(s,original,1)
@@ -423,7 +425,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(verdict(s,old.jobId),(JobState.Failed,Some(Jobs.supersededRevision)))
     assertEquals(verdict(s,current.jobId),(JobState.Complete,None))
   }}
-  test("BG-GoodCommunication regression: a Running job with a valid lease survives newer heads and publishes its revision; the head job waits for it") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("BG-GoodCommunication regression: a Running job with a valid lease survives newer heads and publishes its revision; the head job waits for it") { withStore { s =>
     val a=s.archive; val c=s.config
     val original=Fixtures.snapshot(); val first=a.ingest("a",original)
     val running=a.claim(Set(c.profile),ClaimScope.AllOwners,300).get
@@ -438,7 +440,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     val head=a.claim(Set(c.profile),ClaimScope.AllOwners,300).get; assertEquals(head.jobId,third.jobId)
     assert(a.publish(head,Nil)); assertEquals(a.session("a",first.sessionId).indexedRevision,Some(3))
   }}
-  test("BG-GoodCommunication regression: a revision switch supersedes only unfinished older jobs; Failed ones keep their verdict") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs)("BG-GoodCommunication regression: a revision switch supersedes only unfinished older jobs; Failed ones keep their verdict") { withStore { s =>
     val a=s.archive; val c=s.config
     val original=Fixtures.snapshot(); val budget=a.ingest("a",original)
     a.fail(a.claim(Set(c.profile),ClaimScope.AllOwners,300).get,IndexingBudget.exceededCode,IndexingStage.Embedding)
@@ -453,7 +455,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(verdict(s,queued.jobId),(JobState.Failed,Some(Jobs.supersededRevision)))
     assertEquals(job(s,"a",queued.jobId).failureStage,None)
   }}
-  test("BG-GoodCommunication regression: a retryable failure or a large-job deferral of a job of an older revision ends it superseded, never queued") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs)("BG-GoodCommunication regression: a retryable failure or a large-job deferral of a job of an older revision ends it superseded, never queued") { withStore { s =>
     val a=s.archive; val c=s.config
     val original=Fixtures.snapshot(); val first=a.ingest("a",original)
     val failing=a.claim(Set(c.profile),ClaimScope.AllOwners,300).get
@@ -464,7 +466,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(verdict(s,deferred.jobId),(JobState.Failed,Some(Jobs.supersededRevision)))
     assertEquals(a.claim(Set(c.profile),ClaimScope.AllOwners,300).map(_.jobId),Some(third.jobId))
   }}
-  test("BG-GoodCommunication: expired leases fence old workers; final crashed attempt becomes visible failure") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("BG-GoodCommunication: expired leases fence old workers; final crashed attempt becomes visible failure") { withStore { s =>
     val a=s.archive; val c=s.config
     val out=a.ingest("a",Fixtures.snapshot())
     val old=a.claim(Set(c.profile),ClaimScope.AllOwners,0).get
@@ -475,7 +477,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(s.reader.statuses("a",0,100).jobs.head.state,JobState.Failed)
     s.retry(out.jobId); assert(a.claim(Set(c.profile),ClaimScope.AllOwners,300).isDefined)
   }}
-  test("BG-GoodCommunication regression: repeated same-revision explicit rebuilds rotate work, preserve raw bytes, and retire only accepted obsolete pins") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("BG-GoodCommunication regression: repeated same-revision explicit rebuilds rotate work, preserve raw bytes, and retire only accepted obsolete pins") { withStore { s =>
     val a=s.archive; val c=s.config
     val original=Fixtures.snapshot(); val out=a.ingest("a",original)
     assert(a.publish(a.claim(Set(c.profile),ClaimScope.AllOwners,300).get,Nil)); val first=a.session("a",out.sessionId).view
@@ -490,7 +492,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(a.session("a",out.sessionId).revision,1)
   }}
   // From IndexProgressTest: four cases whole, and its case of a superseded lease with a target the store moves.
-  test("index progress is fenced monotonic and reset by automatic/manual retries and claims") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("index progress is fenced monotonic and reset by automatic/manual retries and claims") { withStore { s =>
     val a=s.archive; val c=s.config
     val out=a.ingest("a",Fixtures.snapshot())
     assertEquals(counters(s,out.jobId),(0,None))
@@ -517,7 +519,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(counters(s,out.jobId),(2,Some(2)))
     assertEquals(s.reader.statuses("c",0,100).jobs,Nil)
   }}
-  test("an older job whose lease expired is superseded by the next claim and does not block the head job; a moved target rejects progress") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs)("an older job whose lease expired is superseded by the next claim and does not block the head job; a moved target rejects progress") { withStore { s =>
     val a=s.archive; val c=s.config
     val original=Fixtures.snapshot(); val out=a.ingest("a",original)
     val first=a.claim(Set(c.profile),ClaimScope.AllOwners,300).get; assert(a.progress(first,1,2))
@@ -531,7 +533,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assert(!a.progress(current,2,2)); a.fail(current,"stale-claim")
     assertEquals(counters(s,current.jobId),(1,Some(2)))
   }}
-  test("worker counts completed source windows after annotation AND embedding, not output chunks") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("worker counts completed source windows after annotation AND embedding, not output chunks") { withStore { s =>
     val a=s.archive; val c=s.config
     val original=Fixtures.snapshot()
     val text="a" * (ProblemPassages.maximumFragmentBytes*140)
@@ -559,7 +561,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(s.reader.statuses("a",0,100).jobs.head.state,JobState.Complete)
     assertEquals(s.reader.pageChunks("a",out.sessionId,0,100,None).total,140)
   }}
-  test("worker annotation retry cannot publish after manual retry fences the claim") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("worker annotation retry cannot publish after manual retry fences the claim") { withStore { s =>
     val a=s.archive; val c=s.config
     val messages=(0 until 160).map(i => Message(s"m$i",None,"user",s"${if(i<64) 'a' else if(i<128) 'b' else 'c'}$i",None,i)).toList
     val raw=messages.map(message => Json.obj("id"->Json.fromString(message.id),"text"->Json.fromString(message.text)).noSpaces+"\n").mkString
@@ -584,7 +586,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(counters(s,out.jobId),(0,None))
     assertEquals(a.session("a",out.sessionId).indexedRevision,None)
   }}
-  test("worker records a known zero total for an empty source") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("worker records a known zero total for an empty source") { withStore { s =>
     val a=s.archive; val c=s.config
     val out=a.ingest("a",Fixtures.snapshot().copy(messages=Nil))
     val annotator=new ScriptedAnnotator { def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = IO.raiseError(new Exception("unexpected annotation")) }
@@ -597,7 +599,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(s.reader.statuses("a",0,100).jobs.head.state,JobState.Complete)
   }}
   // From OwnerDisabledTest, whole.
-  test("Blackbox GoodCommunication: accepted empty owner IDs retain indexing and owner-transition semantics") {
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("Blackbox GoodCommunication: accepted empty owner IDs retain indexing and owner-transition semantics") {
     val c=Fixtures.config()
     // The store is started again with the default declaration afterwards: the next case's users are its own.
     try adapter.store(c.copy(users=c.users:+c.users.head.copy(id="",login="synthetic-empty-owner"))) { s =>
@@ -617,7 +619,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
   }
   // From OwnerLeaseBoundaryTest: what its case of an append held in its transaction reads once the revision is there, then
   // two of its cases whole.
-  test("Blackbox Atomic/GoodCommunication: a newer revision is read whole as the new head, by its pages, by Find and by its raw files; the pinned old revision is unchanged") { withStore { s =>
+  on(StorePart.Content,StorePart.Find)("Blackbox Atomic/GoodCommunication: a newer revision is read whole as the new head, by its pages, by Find and by its raw files; the pinned old revision is unchanged") { withStore { s =>
     val a=s.archive
     val original=Fixtures.snapshot(); val id=a.ingest("a",original).sessionId
     val raw=original.files.head.content+"""{"type":"message","id":"appended","parentId":"u","message":{"role":"assistant","content":[{"type":"text","text":"appended answer"}]}}"""+"\n"
@@ -638,7 +640,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     val raw=values.map(m => Json.obj("id"->Json.fromString(m.id),"text"->Json.fromString(m.text)).noSpaces+"\n").mkString
     original.copy(messages=values,files=List(RawFile("source.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
   }
-  test("Effectual GoodCommunication: a claim carries the stored revision's envelope and digest, not its messages or raw files, and reads its messages in order") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs)("Effectual GoodCommunication: a claim carries the stored revision's envelope and digest, not its messages or raw files, and reads its messages in order") { withStore { s =>
     val receipt=s.archive.ingest("a",messages(Fixtures.snapshot(),3*StoredMessages.sizeBatch+1))
     val claimed=s.archive.claim(s.catalog.knownProfiles,ClaimScope.Owner("a"),300).get
     val head=s.headSnapshot("a",receipt.sessionId)
@@ -646,7 +648,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     // The reader's pages are the same messages at the same positions.
     assertEquals(Iterator.iterate(s.reader.messages("a",receipt.sessionId,0,100,None))(last => s.reader.messages("a",receipt.sessionId,last.offset+last.messages.size,100,None)).takeWhile(_.messages.nonEmpty).flatMap(_.messages).toList,head.messages)
   }}
-  test("Effectual GoodCommunication: a deferred large job returns to the queue without its attempt and only claims that admit large jobs take it") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs)("Effectual GoodCommunication: a deferred large job returns to the queue without its attempt and only claims that admit large jobs take it") { withStore { s =>
     val a=s.archive; val catalog=s.catalog
     val large=a.ingest("a",Fixtures.snapshot()); val small=a.ingest("b",Fixtures.snapshot())
     val claimed=a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300,LargeJobs.Skipped).get
@@ -659,7 +661,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300,LargeJobs.Admitted).map(_.jobId),Some(large.jobId))
   }}
   // From OwnerProfilePostgresTest: its case of the same title, without the stored rows' bytes.
-  test("Blackbox Atomic/GoodCommunication: owner scope includes exhausted-lease cleanup and leaves the other owner's job as it is") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("Blackbox Atomic/GoodCommunication: owner scope includes exhausted-lease cleanup and leaves the other owner's job as it is") { withStore { s =>
     val a=s.archive; val catalog=s.catalog
     a.ingest("a",Fixtures.snapshot()); val other=a.ingest("b",Fixtures.snapshot())
     (1 to 5).foreach(_ => assert(a.claim(catalog.knownProfiles,ClaimScope.Owner("b"),0).isDefined))
@@ -675,7 +677,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
   }}
   // The owner's indexing choice in the reads (slice F4: the in-memory archive answers of it as the port states it).
   private val indexingOff=("indexed-view-disabled","indexing is off for this session")
-  test("while its owner's indexing is off a session is read by its head: the default view has no generation and tells no published revision, a view with a generation is indexed-view-disabled, a view without one reads on; switched on again, the published view is the default again") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts,StorePart.Find)("while its owner's indexing is off a session is read by its head: the default view has no generation and tells no published revision, a view with a generation is indexed-view-disabled, a view without one reads on; switched on again, the published view is the default again") { withStore { s =>
     val (id,view,original)=published(s)
     s.share("a","b")
     val head=ContentView(1,None)
@@ -704,7 +706,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
       assert(s.reader.pageChunks(reader,id,0,100,Some(view)).total>0)
     }
   }}
-  test("a Running job whose attempt its owner's indexing no longer admits is shown as its parking would leave it, Queued, the attempt not counted, without progress: while the indexing is off, and on again in another indexing epoch; a choice that switches nothing shows it as it is kept") { withStore { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("a Running job whose attempt its owner's indexing no longer admits is shown as its parking would leave it, Queued, the attempt not counted, without progress: while the indexing is off, and on again in another indexing epoch; a choice that switches nothing shows it as it is kept") { withStore { s =>
     val receipt=s.archive.ingest("a",request(List("first source text")))
     val claimed=claim(s); assert(s.archive.progress(claimed,1,3))
     def shown: (JobState,Int,Int,Option[Int]) = { val found=job(s,"a",receipt.jobId); (found.state,found.attempts,found.completedWindows,found.totalWindows) }
@@ -723,6 +725,7 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
   }}
 }
 final class SessionReadsDummyTest extends SessionReadsContract(MemoryAdapter)
+final class SessionReadsClickHouseTest extends SessionReadsContract(chronicle.storage.clickhouse.ClickHouseAdapter)
 final class SessionReadsPostgresTest extends SessionReadsContract(PostgresAdapter) {
   import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
   // PostgreSQL-only: the in-memory archive runs one operation at a time, so no owner's choice changes under one of its reads.
@@ -778,7 +781,7 @@ final class SessionReadsPostgresTest extends SessionReadsContract(PostgresAdapte
 abstract class SessionReadsBoundaryContract(protected val adapter: StoreAdapter) extends munit.FunSuite with SessionReadsFixtures {
   override val munitTimeout=2.minutes
   // From ArchiveContentBoundaryTest: the reads of its case of the 100101 messages, and its case of the chunk pages whole.
-  test("BG GoodCommunication regression: locator and normalized messages reach every supported100101-message position") {
+  on(StorePart.Content)("BG GoodCommunication regression: locator and normalized messages reach every supported100101-message position") {
     val size=100101; val original=Fixtures.snapshot()
     adapter.store(Fixtures.config().copy(maxMessages=size,maxBodyBytes=32*1024*1024)) { s =>
       val values=List.tabulate(size)(position => Message(s"m$position",None,"user","",None,position))
@@ -794,7 +797,7 @@ abstract class SessionReadsBoundaryContract(protected val adapter: StoreAdapter)
       assertEquals(s.reader.locateMessage("a",receipt.sessionId,view,"m0"),MessageLocation(view,0,size))
     }
   }
-  test("BG GoodCommunication regression: annotation content pages have no unrelated100000 offset ceiling") { withStore { s =>
+  on(StorePart.Content)("BG GoodCommunication regression: annotation content pages have no unrelated100000 offset ceiling") { withStore { s =>
     val receipt=s.archive.ingest("a",Fixtures.snapshot()); val view=ContentView(1,None)
     val page=s.reader.pageChunks("a",receipt.sessionId,100100,100,Some(view))
     assertEquals(page,ChunksResult(Nil,0,100100,view))
@@ -802,3 +805,4 @@ abstract class SessionReadsBoundaryContract(protected val adapter: StoreAdapter)
 }
 final class SessionReadsBoundaryDummyTest extends SessionReadsBoundaryContract(MemoryAdapter)
 final class SessionReadsBoundaryPostgresTest extends SessionReadsBoundaryContract(PostgresAdapter)
+final class SessionReadsBoundaryClickHouseTest extends SessionReadsBoundaryContract(chronicle.storage.clickhouse.ClickHouseAdapter)

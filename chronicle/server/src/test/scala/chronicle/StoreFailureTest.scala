@@ -22,15 +22,18 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
   import PortOperation.*
   override val munitTimeout=2.minutes
   private def withStore(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). A case of a start
+    * alone needs none. */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   /** Answers its n-th call (from 1) after `answer(n)`: one Problem part from the request's first fragment to its end,
     * or to the boundary of fragment `stop(n)`, where a stopped answer covers a prefix of its request that annotation
     * continuations keep. `fits`: whether the rest of a window after a kept prefix may be asked (tailRequestFits). */
   private final class Annotator(answer: Int => IO[Unit]=_ => IO.unit,stop: Int => Option[Int]=_ => None,fits: Boolean=true) extends ScriptedAnnotator {
-    val calls=new AtomicInteger(0)
-    def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
-      IO(calls.incrementAndGet()).flatMap(call => answer(call).as(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0,0),stop(call).fold(window.terminal)(ProblemPassages.Point(_,0)),previous.nonEmpty,"synthetic goal",Nil)))))
-    override def tailRequestFits(window: ProblemPassages.Window,covered: Int,previous: Option[ProblemPassages.Carry]): Boolean = fits
-  }
+  val calls=new AtomicInteger(0)
+  def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
+    IO(calls.incrementAndGet()).flatMap(call => answer(call).as(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0,0),stop(call).fold(window.terminal)(ProblemPassages.Point(_,0)),previous.nonEmpty,"synthetic goal",Nil)))))
+  override def tailRequestFits(window: ProblemPassages.Window,covered: Int,previous: Option[ProblemPassages.Carry]): Boolean = fits
+}
   /** Answers its n-th call (from 1) after `answer(n)`. */
   private final class Embeddings(answer: Int => IO[Unit]=_ => IO.unit) extends Embedder {
     val calls=new AtomicInteger(0)
@@ -77,7 +80,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
   // checkpoint fails the publication that asked for it, which is the unit the worker makes again.
   private val attemptUnits: List[(PortOperation,PortOperation)] =
     List(Claim,PublicationParent,Progress,WindowWork,ReserveAnnotation,CheckpointWrite,AuthorizeModelDispatch,PublishProblems,Retire).map(unit => unit -> unit):+(CheckpointRead -> PublishProblems)
-  RaisedAs.values.foreach { as => test(s"a unit of a claimed job that the store refuses for another writer, once and twice, is made again within the attempt: the job completes in its one attempt, charged once, never held, and no model is called again; each repeat has its line (raised $as)") { withStore { f =>
+  RaisedAs.values.foreach { as => on(StorePart.Content,StorePart.Jobs,StorePart.Publications)(s"a unit of a claimed job that the store refuses for another writer, once and twice, is made again within the attempt: the job completes in its one attempt, charged once, never held, and no model is called again; each repeat has its line (raised $as)") { withStore { f =>
     attemptUnits.foreach { (refused,madeAgain) => List(1,2).foreach { times =>
       val lane=new Lane(f,f.config)
       val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
@@ -89,7 +92,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }}
   }}}
 
-  test("with annotation continuations the units of a window's chain are made again alike: the read of its partial, its reservation and the acceptance of its answer, the model called once") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("with annotation continuations the units of a window's chain are made again alike: the read of its partial, its reservation and the acceptance of its answer, the model called once") { withStore { f =>
     val config=ModelFixtures.continuations(f.config)
     List(LoadPartial,ReserveAnnotation,AcceptAnnotation).foreach { refused =>
       val lane=new Lane(f,config)
@@ -101,7 +104,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }}
 
-  test("a rejected answer's record that the store refuses for another writer is made again: the rejection is recorded once and the window asked again in the same attempt") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a rejected answer's record that the store refuses for another writer is made again: the rejection is recorded once and the window asked again in the same attempt") { withStore { f =>
     val lane=new Lane(f,f.config,answer=call => if(call==1) IO.raiseError(DomainError("model-output","synthetic: an answer that does not validate")) else IO.unit)
     val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
     lane.failures.refuse(RejectAnnotation,conflict(RaisedAs.Classified),2)
@@ -110,7 +113,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     assertRepeats(lane,job,RejectAnnotation,2)
   }}
 
-  test("the renewal of the lease beside a step in progress, refused for another writer, is made again: the step is not cut and the attempt goes on") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("the renewal of the lease beside a step in progress, refused for another writer, is made again: the step is not cut and the attempt goes on") { withStore { f =>
     // A renewal every 20 ms; the model answers once the lease was renewed after two refusals.
     val leases=Worker.Leases.production.copy(renewal=20.millis)
     lazy val lane: Lane=new Lane(f,f.config,leases,answer=_ => IO.interruptible { while(lane.failures.pending>0 || lane.failures.asked(Renew)<3) Thread.sleep(2) })
@@ -121,7 +124,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(repeated(lane,job,Renew).take(2).zip(repeatLines(job,Renew,2)).map((line,expected) => expected(line)),List(true,true),repeated(lane,job,Renew).toString)
   }}
 
-  test("a unit that the store goes on refusing for another writer is made again a bounded number of times; then the attempt ends and the job is held with back-off, its attempt not charged, and the next attempt completes it") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a unit that the store goes on refusing for another writer is made again a bounded number of times; then the attempt ends and the job is held with back-off, its attempt not charged, and the next attempt completes it") { withStore { f =>
     List[(PortOperation,Option[IndexingStage])](WindowWork -> None,ReserveAnnotation -> Some(IndexingStage.Annotation),CheckpointWrite -> None,Progress -> None,PublishProblems -> Some(IndexingStage.Publication)).foreach { (refused,stage) =>
       val lane=new Lane(f,f.config)
       val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
@@ -143,7 +146,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }}
 
-  RaisedAs.values.foreach { as => test(s"a unit of a claimed job that the store refuses as too large is not made again: the attempt ends and is charged, as for a fault (raised $as)") { withStore { f =>
+  RaisedAs.values.foreach { as => on(StorePart.Content,StorePart.Jobs,StorePart.Publications)(s"a unit of a claimed job that the store refuses as too large is not made again: the attempt ends and is charged, as for a fault (raised $as)") { withStore { f =>
     List[(PortOperation,Option[IndexingStage])](ReserveAnnotation -> Some(IndexingStage.Annotation),CheckpointWrite -> None,PublishProblems -> Some(IndexingStage.Publication)).foreach { (refused,stage) =>
       val lane=new Lane(f,f.config)
       val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
@@ -160,7 +163,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }}}
 
-  test("a unit that ran too long, raised by a second store in the common vocabulary, is the class of PostgreSQL's own time bound: not made again, the job held and not charged") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a unit that ran too long, raised by a second store in the common vocabulary, is the class of PostgreSQL's own time bound: not made again, the job held and not charged") { withStore { f =>
     val lane=new Lane(f,f.config)
     val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
     val before=lane.failures.asked(ReserveAnnotation)
@@ -171,7 +174,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
       (JobRecord(JobState.Queued,0,Some(Jobs.transientCode),Some(IndexingStage.Annotation),1,None),1,Nil))
   }}
 
-  test("a unit of a claimed job whose outcome the store could not tell, after it took effect, is not made again in place: the attempt ends and is charged as before, and the next attempt finds what the unit wrote, no model called again") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a unit of a claimed job whose outcome the store could not tell, after it took effect, is not made again in place: the attempt ends and is charged as before, and the next attempt finds what the unit wrote, no model called again") { withStore { f =>
     val lane=new Lane(f,f.config)
     val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
     val before=lane.failures.asked(CheckpointWrite)
@@ -184,7 +187,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals((f.job(job).copy(error=None),lane.calls),(complete.copy(attempts=2),(1,1)))
   }}
 
-  test("a hold's record whose outcome the store could not tell, after it took effect, is tried again after the back-off, and the try is answered with the record: the job is held once") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a hold's record whose outcome the store could not tell, after it took effect, is tried again after the back-off, and the try is answered with the record: the job is held once") { withStore { f =>
     val lane=new Lane(f,f.config)
     val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
     lane.failures.refuse(WindowWork,() => StorageFailure(StorageFailureClass.Unavailable,None,new StoreRefusal(StorageFailureClass.Unavailable)),1)
@@ -196,7 +199,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(lane.lines("job held").map(_.replaceAll("class=\\S+","class=C")),List(s"job held jobId=$job code=database-transient sqlState=none class=C stage=none consecutive=1 nextAttemptAt=${held.until.get}"))
   }}
 
-  test("a claim that the store goes on refusing for another writer is made again a bounded number of times and then fails as a claim fails: nothing is charged to any job, and the next claim takes the job") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a claim that the store goes on refusing for another writer is made again a bounded number of times and then fails as a claim fails: nothing is charged to any job, and the next claim takes the job") { withStore { f =>
     val lane=new Lane(f,f.config)
     val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
     lane.failures.refuse(Claim,conflict(RaisedAs.Common),repeats.limit+1)
@@ -208,7 +211,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(f.job(job),complete)
   }}
 
-  test("an idle claim changes nothing a port answers: the queue and the epochs are as before it (a store may make it a unit of work that only reads)") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("an idle claim changes nothing a port answers: the queue and the epochs are as before it (a store may make it a unit of work that only reads)") { withStore { f =>
     val job=f.archive.ingest("a",Fixtures.snapshot()).jobId
     val claim=f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300).getOrElse(fail("a claim"))
     val before=(f.queue.rows,f.epochs.security(),f.epochs.indexing(),f.written(job))
@@ -219,7 +222,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     assert(f.archive.renew(claim,300),"the claim is still current")
   }}
 
-  test("a failure record that the store refuses for another writer is made again and written once; one it goes on refusing is not recorded, and the job keeps its lease") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a failure record that the store refuses for another writer is made again and written once; one it goes on refusing is not recorded, and the job keeps its lease") { withStore { f =>
     // The second attempt is of an owner whom a claim asks first: the first one's job is queued again by its record.
     def failing(owner: String,refusals: Int): (Lane,UUID) = {
       val lane=new Lane(f,f.config,answer=_ => IO.raiseError(new IllegalStateException("synthetic: an attempt's failure that is charged")))
@@ -239,7 +242,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     assert(unrecorded.lines("job failure not recorded").exists(_.startsWith(s"job failure not recorded jobId=$second failureCode=worker-fault ")),unrecorded.log.lines.toString)
   }}
 
-  test("a hold's record that the store refuses for another writer is made again at once, not after the failure back-off; one it goes on refusing is tried again after the back-off, as while the store cannot take it") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a hold's record that the store refuses for another writer is made again at once, not after the failure back-off; one it goes on refusing is tried again after the back-off, as while the store cannot take it") { withStore { f =>
     def holding(owner: String,refusals: Int): (Lane,UUID) = {
       val lane=new Lane(f,f.config)
       val job=f.archive.ingest(owner,Fixtures.snapshot()).jobId
@@ -567,7 +570,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     "unit-too-long" -> (() => CommonFailure(CommonClass.UnitTooLong,None)),"outcome-unknown" -> (() => CommonFailure(CommonClass.OutcomeUnknown,None)),
     "conflict-with-writer, classified" -> conflict(RaisedAs.Classified),"unit-too-large, classified" -> tooLarge(RaisedAs.Classified))
 
-  test("a maintenance pass whose step the store fails, whatever the class, ends at that step with one line and leaves the steps after it undone; the next pass runs every step again and does the rest") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a maintenance pass whose step the store fails, whatever the class, ends at that step with one line and leaves the steps after it undone; the next pass runs every step again and does the rest") { withStore { f =>
     val interval=7.seconds
     /** Two passes over a purged source's leftovers, the second step of the first one failed as `arm` says; `done`:
       * whether the failed step took effect all the same (an unknown outcome that followed it). */
@@ -603,7 +606,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     passes("outcome-unknown after the step's effect",done=true)(_.lose(DeletePurged,() => CommonFailure(CommonClass.OutcomeUnknown,None)))
   }}
 
-  test("a start that the store refuses for another writer is made again and reports its lines once; one it goes on refusing ends with the line of its stage and the class's code, and the next start does the rest") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("a start that the store refuses for another writer is made again and reports its lines once; one it goes on refusing ends with the line of its stage and the class's code, and the next start does the rest") { withStore { f =>
     val lifecycle=new FailingLifecycle(f.lifecycle); val declaration=f.declaration(f.config)
     def started(): (Either[Throwable,Unit],List[String]) = {
       val lines=new java.util.concurrent.ConcurrentLinkedQueue[String]()
@@ -651,3 +654,4 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
 }
 final class StoreFailureDummyTest extends StoreFailureContract(MemoryAdapter)
 final class StoreFailurePostgresTest extends StoreFailureContract(PostgresAdapter)
+final class StoreFailureClickHouseTest extends StoreFailureContract(chronicle.storage.clickhouse.ClickHouseAdapter)
