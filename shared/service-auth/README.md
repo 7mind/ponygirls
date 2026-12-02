@@ -116,7 +116,8 @@ writing units run one at a time, every other write of the service, for every att
   taken before the first unit and settled by the reply, as before.
 
 What an operation costs now. A unit that ends for want of a derivation has made the reads of its operation up to that
-point, taken the locks they take on PostgreSQL and written nothing; "units" below counts those and the one that decides.
+point and taken the locks they take on PostgreSQL, and nothing of it is kept: it is rolled back. With the two
+exceptions stated after the table it has written nothing; "units" below counts those and the one that decides.
 
 | Operation | Derivations | Units of work, before | after | Rows written |
 |---|---|---|---|---|
@@ -137,6 +138,23 @@ units nor a token that is revoked between them, its secret having been sent as t
 unit. The differences that existed remain (an unknown name writes nothing
 where a wrong password counts; an invalid user name is refused after its dummy derivation without a read).
 A password change that clears a failure counter writes that row in its second unit too, which is rolled back.
+So does a Manure declared sign-in that is the first to meet a changed configuration: Manure reconciles the declared
+directory in whichever transaction first reads it changed (`Auth.current`), and for such a sign-in that is the unit
+which then ends for want of its derivation. It takes the directory's and the owners' locks, writes the fingerprints
+(`INSERT … ON CONFLICT` into `ponygirls_account_users` for each declared user) and deletes the sessions the change ends
+(`DELETE FROM ponygirls_account_sessions`), all of it is rolled back, and the deciding unit does it again and commits.
+The reconciliation is thus made twice, once kept; the derivation is still made with no unit open.
+
+On PostgreSQL, by service (the statements of each service's complete suites before the change and after, two runs of
+each): the only units a service gained are the ones that end for want of a derivation, each the first statements of
+the unit that follows it, ended by `ROLLBACK`. Haystack and Blabber: a declared sign-in reads the imperative users
+first (Blabber the tokens by digest too, for a password of a bearer secret's form), an in-service sign-in or proof
+takes the owner's lock and reads the account's row. Manure: the same after its metadata lock, the declared sign-in
+with its read of the fingerprints. Chronicle: an in-service sign-in's owner's lock and row, 93 more such units in its
+suites and its configured sign-in unchanged at one transaction with its verification inside; the other steady
+differences of its trace are the four more server starts of two cases added with the change (every start-up statement
+differs by exactly four) and the searches its suites repeat while they wait for the indexing workers, which differ
+between two runs of one tree as well.
 
 Recorded, not built: besides a replaced hash, one change between a sign-in's units still costs it a second derivation.
 With imperative accounts on, a reload that makes the login a declared one, or switches imperative accounts off, before
@@ -782,7 +800,14 @@ storage its service uses, whatever store and wrappers lie beneath, and a case in
 thread that is running the work of a unit fails. Haystack's and Blabber's suites run every case under it, and
 Haystack runs this contract on the account storage of each of its stores as a server opens it
 (`haystack.auth.AccountPlaneLegContract`: in memory, PostgreSQL through the server's pool, ClickHouse in the server's
-layout).
+layout). A fixture whose runtime has a hasher that is not PBKDF2 passes it through `UnitsOpen.hasher`, or the guard
+sees none of its derivations (Haystack's `AccountHttpContract` does). Blabber's three legs carry the guard for every
+case and one case of their own (a sign-in through Blabber's routes makes its one derivation with no unit of work
+open), and not this contract: on them the account storage is this module's own, `MemoryAccountStorage` on the
+in-memory and the batching leg and `SharedAccountStorage` on PostgreSQL, which the contract's own legs run on, and the
+wrappers that make the legs differ (the store that writes later, the store that fails) are around the chat store,
+which no sign-in enters. What Blabber composes of its own on PostgreSQL, the pool with a connection for each unit and
+its identity history, the contract does not run on.
 
 Existing cases whose assertion or arrangement changed with Q266 (the diff of the change against its base, every test
 source of it; every other existing case was adapted in its calls only, by passing the derivations made before its
@@ -793,7 +818,7 @@ unit of work, or the statements of the unit, that ends for want of a derivation.
 |---|---|---|---|
 | `AccountPlaneContract`, "a sign-in that committed its session and whose replacement of the previous session then fails keeps its slot (imperative accounts on)" | the store fails the second transaction from the request on | the third | arrangement only: the sign-in is two units before the replacement's; the reply (`503 unavailable`, no cookie) and the kept slot are asserted as before |
 | `AccountPlaneContract`, "a sign-in cancelled after its session was committed, while it replaces the previous one, keeps its slot" | the request is held before its second transaction | its third | the same |
-| `AccountPlaneContract`, the four cases that read the count of verifications ("a refused attempt reads no body, verifies no password …" in both modes, "… the eleventh wrong password is refused, not the sixth", "with the credential gate full …", "an admission is used once …") | counted in the observed store, at each call of `loginReplacing`, which verified | counted at the runtime's hasher for declared sign-ins, which verifies | the store verifies nothing any more; the values asserted are the same (10; unchanged; 0). A call of `loginReplacing` that derives nothing no longer moves the count: the first of the four also asserts that the refused attempt entered no unit of work, the other three assert the derivations alone |
+| `AccountPlaneContract`, the four cases that read the count of verifications ("a refused attempt reads no body, verifies no password …" in both modes, "… the eleventh wrong password is refused, not the sixth", "with the credential gate full …", "an admission is used once …") | counted in the observed store, at each call of `loginReplacing`, which verified | counted at the runtime's hasher for declared sign-ins, which verifies; each of the four also asserts the units of work entered | the store verifies nothing any more, and a call of `loginReplacing` that derives nothing does not move the count; the values asserted are the same (10; unchanged; 0). So the units are asserted beside it: the attempt the window refuses, the one the full gate turns away and the second use of an admission each enter none, and each admitted wrong password of the eleventh-attempt case enters two |
 | `ImperativeAccountApiSuite`, "declarative admin proofs: attempts beyond the window are refused before any verification, also concurrently …" | the units of work the admitted proofs entered: `limit` | `2 * limit` | each admitted proof enters two units, the one that asks for its derivation and the one that decides; the reply beyond the window (`429`, `Retry-After`) is asserted as before |
 | `ImperativeAccountApiSuite`, "a saturated credential gate answers 503 with Retry-After; a signup cancelled while queued returns both signup slots" | the units of work entered: 1 | 2 | the admitted sign-in's two units; the attempt the gate turned away still enters none, and the replies (`503`, `401`) are asserted as before |
 | `AccountStorageContract`, "the view of a unit of work that only reads has none of the calls that write …" | `AccountReads.loginReplacing` refused by the compiler, written with four arguments | with five | the call's arity; the refusal asserted is the same |
