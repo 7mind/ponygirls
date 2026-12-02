@@ -9,7 +9,9 @@ import scala.collection.mutable.ListBuffer
 
 /** What the [[SearchIndex]] port fixes, on both stores (slice F8 of the storage ports): the corpus and its authorization,
   * the filters, the count scope and the candidate window, the order of hits and of facet values, the tag catalog with its
-  * matching rule, order and cursor, the charges, one state, and the fence of the owners' indexing choices.
+  * matching rule, order and cursor, the charges, one state, and the fence of the owners' indexing choices. Since owner
+  * decision Q282 also what a filter makes of a stored start that the time rule does not place (no start; no read fails
+  * for one) and of such a bound (`invalid`): the stores get such a start from ContractStore.ingestLegacy.
   *
   * No case asserts what a backend defines (owner decision Q254): which pieces a non-empty text matches and how hits are
   * scored. A non-empty text is asked only for what holds of every lexical language (its hits are hits of the empty
