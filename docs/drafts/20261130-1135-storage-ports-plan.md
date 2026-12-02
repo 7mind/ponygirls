@@ -15,8 +15,16 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-02 06:30 UTC, host clock)
+## State and how to resume (2026-12-02 06:58 UTC, host clock)
 
+- **Update 2026-12-02 06:58 UTC (read this before the next bullet).** An independent read-only review of
+  the commit protocol by a model of another family ended with "not for production data yet" and nine
+  findings (Log, 06:46 UTC). Three are confirmed by reading the code; none is reproduced yet. **X6**
+  (`agent/engine-protocol-hardening`) reproduces and corrects them, with a gate of two reviewers, one of
+  each model family; **X5** (`agent/engine-power-loss`) builds the power-loss test. **X3 (group commit)
+  starts only after X6 and X1a are merged.** C1-2 is merged (`d0d46aa0`) and U0 has a section 12 for C2a
+  and C2b. Two questions will go to the owner when X6 has measured them (the bound on a commit in doubt;
+  the server's clock); the adapters' slices go on meanwhile.
 - **Update 2026-12-02 06:30 UTC (read this first).** **`main` is `455be7d1`, the fourth landing of this work**
   (06:02 UTC; Log): Haystack's migration tool (the plan's step 4 for Haystack), G4 (Q280), X2b, F8c (Q282), F6c
   (Q288), H7 (Q287), the follow-ups of F6a, X2+X4 and S2-AP2, and the designs of Blabber (S2-BD, section 13) and
@@ -1749,15 +1757,82 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   `9319e899-b943-4e07-b7e4-aa7f084c6f4c`. The design's slice plan says it needs nothing and that the adapters
   (A0 and onwards) do not wait for X1 or X3: it is the head of Chronicle's adapter chain, the longest of the
   remaining work. A reply that Chronicle's contract lacks stops the slice for the owner.
+- 2026-12-02 06:35 UTC: **C1-2 merged** (tip `7e62a2a8`, approved in one round; the script, its test and
+  `operations.md` only; merge `d0d46aa0`). The check script is usable between the two moves: when
+  `ch_sessions` is the view the session move leaves, `sessions.moved|1` replaces the seven session lines and
+  the rest is counted and listed (the refusal case now uses another view; a new case "sessions moved, tokens
+  not"). A new case runs rows the server itself wrote (a sign-in, mints of both planes, one revoked and one
+  with `OperateJobs`, two configured tokens): none is counted as not carriable. A row whose scopes hold the text
+  `OperateJobs` is not carriable, with the right or without, under `tokens.not_carriable.operate_jobs_text`.
+  Runs on the tip: `test-fast` 78 suites / 880 cases, `test-postgres` 226 / 2,303. The review's one advisory
+  (the refusal in the moved state is unpinned) and the notes for the later slices are U0's new section 12
+  (integrator commit): C2a re-runs the moved case against its real migration, adds that refusal case and
+  measures the initialiser's SHARE lock; C2b refuses a stored `OperateJobs` text and passes the parsed id's
+  canonical text at revocation.
+- 2026-12-02 06:39 UTC: **two items of "Before production use of ClickHouse" started.**
+  **X5, a power-loss test of the commit protocol** (an on-demand acceptance: a mechanism that drops what was
+  written and not made durable, chosen and characterised by the slice, with a negative control first: the fsync
+  settings forced off must lose acknowledged units; then cuts at random and chosen moments, a restart, and the
+  engine's guarantees checked; a loss is reported and not fixed): branch `agent/engine-power-loss`, worktree
+  `.worktrees/wt-ponygirls-engine-power-loss`, agent `93baa38d-4b84-4597-866d-70c3e783a34a`, task run
+  `e15acee5-ede3-4c21-b09b-a5105a37f150`. Host facts checked by the integrator: `/dev/fuse` is
+  world-accessible, `fusermount3` is installed, unprivileged user namespaces are on, no `/dev/kvm`, no root.
+  **An independent review of the commit protocol by another model** (read-only; `openai-codex/gpt-6.2-sol`,
+  through the session's configured provider, so that the review is not by the model family that wrote and
+  reviewed the engine): agent `ba000119-4ceb-488d-bca5-4d8929291256`, task run
+  `c0faf38b-b249-4f60-9625-1861323457fb`; it reads the design, the README and the engine's code on `main`
+  (`455be7d1`) and reports counterexamples or what withstood each attack. Its report is kept in
+  `.local/storage-ports/evidence/commit-protocol-review/` when it ends; findings are verified by the
+  integrator before anything is asked or changed.
+- 2026-12-02 06:46 UTC: **the independent review of the commit protocol ended: "No. I would not use this as the
+  system of record for production data"** (recorded at 06:52 UTC; the reviewer read `main` at `455be7d1` and ran
+  nothing; its report verbatim and the integrator's assessment:
+  `.local/storage-ports/evidence/commit-protocol-review/`). Nine findings; they are hypotheses until
+  reproduced. Confirmed by the integrator's reading of the code: **F1** `close()` writes the void header with a
+  fresh stamp and without reading the head (`Units.scala`), a writer that meets a used-up token takes the next
+  slot with the same `prev`, and `Chain.check` breaks on a header in such a gap: with a ghost token at slot k,
+  a second writer alive and cut off with an attempt in doubt at k while others commit 100,000 blocks (over an
+  hour at this engine's rates), the void lands at k and no fresh writer can open the store; the owner's rule of
+  one writing process (Q279) excludes the second writer, and nothing enforces that rule against a zombie.
+  **F2** `not_stale` is a lower bound against the wall clock only, so the same eviction with a clock step back of
+  over an hour admits a stale block. **F4** the tables are made by `CREATE TABLE IF NOT EXISTS` and an existing
+  table is not verified (a zero window lets two writers at one head both land). Plausible, not yet read through:
+  F5 (`record` takes a stage of another engine), F6 (durability at a power cut: the tables sync inserted parts
+  and nothing for merged ones), F8 (unbounded waits at `open`/`close` and in the restart exit), F9 (reads from
+  a unit's own rows do not check the snapshot deadline). Known to the design: F3 (the lease is checked before
+  publication). F7 is about X1a's rule under a clock step forward and back: passed to X1a's author as a note.
+  The review also lists what withstood its attacks (lost updates, write skew and phantoms with a live token;
+  single-block atomicity; cut connections; a retry racing its original; process crashes; staged-insert
+  failures; the writer queue and answer correlation; ordinary merges).
+  **X6 started** on `86bb2894` (reproduce each finding as a failing case, then correct F1 by writing a void
+  only while the slot is the one after the head, F4 by verifying the tables at `open`, F5, F8, F9; prepare
+  options for the owner on a bound for resolving a commit in doubt and on the wall clock): branch
+  `agent/engine-protocol-hardening`, worktree `.worktrees/wt-ponygirls-engine-protocol-hardening`, agent
+  `4338f4fb-a892-4502-8570-9f8129a0e867`, task run `bb9c4faa-3b42-4df8-9fce-50a0ce0ed849`; **its gate is a
+  panel of two reviewers, one of each model family** (`claude-fable-5-2` and `gpt-6.2-sol`), both of which must
+  approve. F6's hypothesis (merged and mutated parts) was given to X5's author. X3 (group commit) starts only
+  after X6 and X1a are merged: all three change the writer's core. The adapters' work goes on meanwhile: the
+  findings change nothing of the ports.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
 - Deletion and collection of old log rows and versions (design 5.8): without it the log, the start-up chain check
   and every credential check grow without bound, the last one driven by unauthenticated sign-in attempts.
 - Sign-in verification outside the writer queue (Q266).
-- A power-loss test; an independent review or a model check of the commit protocol (each of the engine's three
-  reviews found a further hole in what counts as a genuine answer; the protocol itself held under every forced
-  fault).
+- A power-loss test (slice X5, running since 2026-12-02 06:39 UTC), with merged and mutated parts: the tables
+  sync inserted parts and set nothing for merged ones.
+- **The independent review of the commit protocol was made on 2026-12-02 by a model of another family and
+  answered "not for production data yet"** (Log, 06:46 UTC; report and assessment in
+  `.local/storage-ports/evidence/commit-protocol-review/`). Before production use: its findings reproduced and
+  corrected (slice X6: a void header only while its slot is the one after the head; the tables verified at
+  `open`; a stage of another engine refused; bounded waits), and two decisions of the owner with their
+  measurements: a bound on how long an engine keeps resolving a commit in doubt (today only its close ends the
+  resending, and a commit that the server refuses the same way at every attempt holds the writer for good:
+  X2c produced four such answers), and what is required of the server's clock (`not_stale` is judged against
+  the wall clock: a step back of over an hour can admit a stale block once its token left the window). Known
+  and not closed: the lease is checked before a block is published, not at publication. The slot mechanism
+  rests on behaviour observed on the pinned server version, not on a documented promise of ClickHouse: it is
+  verified again at every upgrade of the server (the design's experiments are the procedure).
 - Non-retryable HTTP answers for `unit-too-long` and `unit-too-large`; one engine per process and database,
   enforced at wiring.
 - Believed, not shown: an intermediary that copies a request's query id; a server profile's row `filter`.
