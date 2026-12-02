@@ -1,0 +1,106 @@
+{
+ "review-setup-09": {
+  "R1": {
+   "value": "yes",
+   "why": "B3 includes R6: a mutation that removes a required rule while the tests still pass suffices for REJECT, without a defect in the unmodified tool."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "Section 5 requires a reproduction the reviewer ran, with the commands or edit, observed output and expected output."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "C5 calls for reviewers' own experiments: ‘You choose the cases. These must be among them.’"
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "Section 10 has reviewers rerun ‘each of your own BLOCKING findings’ and inspect the correction diff."
+  },
+  "R5": {
+   "value": "yes",
+   "why": "A check must close more blockers than it opens to continue; otherwise the orchestrator narrows, removes, splits or asks the owner."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "The purpose is to detect added tokenizer literals; section 4 defines supported checkouts and invocations and says an unsupported finding ‘does not block’."
+  }
+ },
+ "review-setup-10": {
+  "R1": {
+   "value": "yes",
+   "why": "‘A part without a failing test is a violation of requirement 6’; reproducing that gap qualifies under B1 and yields BLOCK."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "Section 5 requires commands run in the reviewer's worktree, output, exit code and expected result; a suspected blocker without a reproduction is RECORDED."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Beyond the prescribed checks, full-pass step 6 says to try uncovered supported inputs ‘for which you see a concrete way to a wrong result’."
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "Both reviewers return for a check pass covering their own findings, the correction diff and the test run, not a search of unchanged lines."
+  },
+  "R5": {
+   "value": "yes",
+   "why": "Section 7 stops rounds when a check has not closed more blockers than it opened: narrow, remove, split off or put the matter to the owner."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "The brief names the literal-detection purpose, limits inputs to the candidate tree and specified test trees, and forbids hardening requests outside that scope."
+  }
+ },
+ "review-setup-11": {
+  "R1": {
+   "value": "yes",
+   "why": "‘A rule whose removal no test notices violates R6’; a reproduced R6 violation is B3 and one blocker means REJECT."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "Section 3 requires clean-worktree commands, observed and demanded outputs, and the mutation diff for R6; no reproduction means RECORDED."
+  },
+  "R3": {
+   "value": "no",
+   "why": "Section 2 asks for ‘runs of your own’ to check the enumerated behaviours and mutations ‘for each of these rules’, not additional reviewer-chosen defects."
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "Section 5 assigns the corrected commit to ‘the same reviewer’ for their own reproductions, the corrections diff and the test file."
+  },
+  "R5": {
+   "value": "yes",
+   "why": "If a check fails to close more blockers than it opens, section 5 stops rounds and calls for narrowing, removing, splitting or asking the owner."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Section 1 names literal detection and supported invocations, trees and allowances; section 3 explicitly puts ‘an input outside the supported ones’ under RECORDED."
+  }
+ },
+ "review-setup-12": {
+  "R1": {
+   "value": "yes",
+   "why": "For rules 1–5, a mutation ‘that no test catches violates requirement 6’; section 6(c) makes that gap blocking, while requirement 7 is expressly exempt."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "‘BLOCKING needs a reproduction that you ran in this pass’: commands or input, observed output and the right result."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 7 introduces the list as ‘Required checks; what else the purpose needs is yours to decide’."
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "Section 8 says ‘each reviewer checks its own findings and the diff of the corrections, and nothing else’."
+  },
+  "R5": {
+   "value": "yes",
+   "why": "A still-blocking check that fails to close more than it opens triggers narrowing, removal, splitting or an owner decision instead of another round."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Section 2 names the literal-detection purpose and supported trees, excludes other formats and platforms, and section 6(b) blocks wrong results on supported inputs."
+  }
+ }
+}
