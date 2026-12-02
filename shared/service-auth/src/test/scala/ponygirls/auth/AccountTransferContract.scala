@@ -3,7 +3,7 @@ package ponygirls.auth
 import cats.effect.unsafe.implicits.global
 import java.nio.file.Files
 import java.sql.{Connection, DriverManager}
-import java.time.Clock
+import java.time.{Clock, Instant}
 import scala.util.Using
 import AccountTransferSupport.*
 
@@ -15,6 +15,9 @@ trait AccountTransferStore {
   def exporting[A](work: AccountExport => A): A
   /** One piece as one unit of work: kept whole, or refused and not kept at all. */
   def importing(records: Vector[AccountRecord]): Unit
+  /** Sessions and tokens as given, stored in one unit by the store's own calls for a new row: for the rows that no
+    * operation of the port writes (a session with an end, a token that configuration manages). */
+  def storing(sessions: Vector[StoredSession], tokens: Vector[StoredToken]): Unit
 }
 
 /** The contract of the export and the import of the account rows between two stores, whatever keeps them: a corpus
@@ -104,6 +107,65 @@ abstract class AccountTransferContract extends munit.FunSuite {
     }
   }
 
+  test("a session's end, a token's scopes and whether configuration manages it are carried exactly: the rows the second store holds are the rows given, value by value, and it answers of them as the first does; a record of a row that differs in one of these values is another record") {
+    val hash = ponygirls.auth.Password.hash(AccountTransferSupport.Password.toCharArray)
+    val users = Vector(AccountUser("alice", "human", "Alice", Some("alice"), Some(hash), true, AccountOrigin.Declarative))
+    val declared = DeclaredDirectory(users, Set.empty)
+    val at = Instant.parse("2001-02-03T04:05:06.789012Z")
+    def session(name: String, end: Option[Instant]): (String, StoredSession) = {
+      val secret = Secrets.generate()
+      secret -> StoredSession(s"session-$name", "alice", Secrets.digest(secret), Secrets.digest(hash), end)
+    }
+    def token(id: String, scopes: Vector[String], managed: Boolean, revoked: Boolean = false): (String, StoredToken) = {
+      val secret = Secrets.generate()
+      secret -> StoredToken(id, "alice", Secrets.digest(secret), s"Name of $id", at, revoked, scopes, managed)
+    }
+    // An end long past and one far ahead by every store's clock, to the microsecond, and none.
+    val sessions = Vector(session("ended", Some(at)), session("lasting", Some(Instant.parse("2999-12-31T23:59:59.999999Z"))), session("endless", None))
+    // Scopes in an order that is not sorted, with a text an array's or a JSON text's form quotes; managed and not, each also revoked.
+    val tokens = Vector(token("issued-scoped", Vector("write", "read", "a b,c\"{}\\", "Raw"), managed = false), token("managed-read", Vector("read"), managed = true),
+      token("managed-revoked", Vector("raw", "read"), managed = true, revoked = true), token("issued-plain", AccountScopes.Api, managed = false),
+      token("issued-revoked", Vector("read", "write"), managed = false, revoked = true))
+    def rows(store: AccountTransferStore): (Set[StoredSession], Set[StoredToken]) = {
+      val records = store.exporting(all(_, 1000)).flatten
+      (records.collect { case record: AccountRecord.Session => record.row }.toSet, records.collect { case record: AccountRecord.Token => record.row }.toSet)
+    }
+    def answers(storage: AccountStorage): Any = storage.read { store =>
+      (sessions.map((secret, row) => row.id -> store.browser(users, secret).map(_.tokenId)), tokens.map((secret, row) => row.id -> store.bearer(users, secret).map(_.tokenId)),
+        store.tokens("alice"))
+    }.unsafeRunSync()
+    withStores { (first, second) =>
+      first.storage.transaction(_.installDeclared(declared, users)).unsafeRunSync()
+      first.storing(sessions.map(_._2), tokens.map(_._2))
+      assertEquals(rows(first), (sessions.map(_._2).toSet, tokens.map(_._2).toSet), "the first store's export does not give the rows as they were stored")
+      first.exporting(all(_, 2)).foreach(second.importing)
+      assertEquals(rows(second), (sessions.map(_._2).toSet, tokens.map(_._2).toSet), "the second store does not hold the rows given")
+      assertEquals(second.exporting(all(_, 1000)).flatten.toSet, first.exporting(all(_, 1000)).flatten.toSet)
+      val expected = answers(first.storage)
+      assertEquals(answers(second.storage), expected)
+      // The answers are of rows that are there: the session past its end is none, the others are live; a token
+      // authenticates unless it is revoked; each is listed with its own scopes and as issued or configured.
+      assertEquals(expected, (Vector("session-ended" -> None, "session-lasting" -> Some("session-lasting"), "session-endless" -> Some("session-endless")),
+        Vector("issued-scoped" -> Some("issued-scoped"), "managed-read" -> Some("managed-read"), "managed-revoked" -> None, "issued-plain" -> Some("issued-plain"), "issued-revoked" -> None),
+        Vector("issued-plain", "issued-scoped", "managed-read", "issued-revoked", "managed-revoked").map { id =>
+          val row = tokens.map(_._2).find(_.id == id).get
+          AccountToken(id, row.name, if (row.managed) "configured" else "issued", Some(at.toString), row.revoked, row.scopes)
+        }))
+    }
+    // A record is its row's every value: one that differs in an end, in a scope, in the order of two scopes or in
+    // `managed` alone is another record, with another fingerprint (by which a migration compares two stores).
+    val (endless, plain) = (sessions.last._2, tokens(3)._2)
+    val others = Vector[(AccountRecord, AccountRecord)](
+      new AccountRecord.Session(endless) -> new AccountRecord.Session(endless.copy(expiresAt = Some(at))),
+      new AccountRecord.Session(endless.copy(expiresAt = Some(at))) -> new AccountRecord.Session(endless.copy(expiresAt = Some(at.plusNanos(1000)))),
+      new AccountRecord.Token(plain) -> new AccountRecord.Token(plain.copy(managed = true)),
+      new AccountRecord.Token(plain) -> new AccountRecord.Token(plain.copy(scopes = Vector("api", "read"))),
+      new AccountRecord.Token(plain.copy(scopes = Vector("read", "raw"))) -> new AccountRecord.Token(plain.copy(scopes = Vector("raw", "read"))),
+      new AccountRecord.Token(plain.copy(scopes = Vector("a", "b"))) -> new AccountRecord.Token(plain.copy(scopes = Vector("a,b"))))
+    others.foreach((one, other) => assert(one != other && !java.util.Arrays.equals(one.fingerprint, other.fingerprint), s"two rows of ${one.kind} that differ are one record"))
+    assertEquals(new AccountRecord.Token(plain), new AccountRecord.Token(plain.copy()))
+  }
+
   test("an export of a store without a row is one empty piece after the other, and the preferences of another service are not this service's") {
     withStores { (first, second) =>
       assertEquals(first.exporting(all(_, 10)).flatten, Vector.empty)
@@ -125,6 +187,7 @@ final class MemoryTransferStore extends AccountTransferStore {
   val storage: MemoryAccountStorage = new MemoryAccountStorage(Clock.systemUTC())
   def exporting[A](work: AccountExport => A): A = work(storage.exported(IndexingService.Haystack))
   def importing(records: Vector[AccountRecord]): Unit = storage.imported(records)
+  def storing(sessions: Vector[StoredSession], tokens: Vector[StoredToken]): Unit = storage.imported(sessions.map(new AccountRecord.Session(_)) ++ tokens.map(new AccountRecord.Token(_)))
 }
 final class MemoryToMemoryAccountTransferSuite extends AccountTransferContract {
   protected def withStores(body: (AccountTransferStore, AccountTransferStore) => Unit): Unit = body(new MemoryTransferStore, new MemoryTransferStore)
@@ -160,6 +223,11 @@ final class PostgresToMemoryAccountTransferSuite extends AccountTransferContract
       work(AccountExportSql.on(c, IndexingService.Haystack))
     }
     def importing(records: Vector[AccountRecord]): Unit = throw new UnsupportedOperationException("the shared tables take no import")
+    def storing(sessions: Vector[StoredSession], tokens: Vector[StoredToken]): Unit = committed { c =>
+      val rows = new PostgresAccounts(c)
+      sessions.foreach(rows.insertSession)
+      tokens.foreach(rows.insertToken)
+    }
   }
   protected def withStores(body: (AccountTransferStore, AccountTransferStore) => Unit): Unit = {
     committed { c => AccountSql.initialize(c); ImperativeAccountSql.initialize(c); IndexingPreferenceSql.initialize(c) }
@@ -177,5 +245,20 @@ final class PostgresToMemoryAccountTransferSuite extends AccountTransferContract
     assertEquals(current("UPDATE ponygirls_imperative_schema SET version=2"), false)
     assertEquals(current("DROP TABLE ponygirls_indexing_preferences"), false)
     assertEquals(current("DROP TABLE ponygirls_imperative_schema"), false)
+  }
+
+  test("the export tells tables of account schema 2 that lack a column this code reads, as an older binary leaves them: not current, whichever of the three columns is absent, and nothing is changed") {
+    committed { c => AccountSql.initialize(c); ImperativeAccountSql.initialize(c); IndexingPreferenceSql.initialize(c) }
+    def current(change: String): Boolean = Using.resource(connect()) { c =>
+      try { Using.resource(c.createStatement())(_.execute(change)); AccountExportSql.current(c) } finally c.rollback()
+    }
+    assertEquals(current("SELECT 1"), true)
+    assertEquals(current("ALTER TABLE ponygirls_account_tokens DROP COLUMN scopes"), false)
+    assertEquals(current("ALTER TABLE ponygirls_account_tokens DROP COLUMN managed"), false)
+    assertEquals(current("ALTER TABLE ponygirls_account_sessions DROP COLUMN expires_at"), false)
+    assertEquals(current("ALTER TABLE ponygirls_account_tokens DROP COLUMN scopes, DROP COLUMN managed; ALTER TABLE ponygirls_account_sessions DROP COLUMN expires_at"), false)
+    // A column of the name on another table is not the tables' column.
+    assertEquals(current("ALTER TABLE ponygirls_account_sessions DROP COLUMN expires_at; ALTER TABLE ponygirls_account_users ADD COLUMN expires_at timestamptz"), false)
+    assertEquals(current("SELECT 1"), true)
   }
 }
