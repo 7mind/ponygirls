@@ -83,7 +83,7 @@ readers' admission fail with the runtime's `RuntimeFailure`.
 | `outcome-unknown` | `StorageFailure` | the commit was sent and the unit's deadline passed before it was resolved [5.2 step 6]; the engine closed while a commit was in doubt | the unit is whole or absent; while it lives the engine goes on resolving it and starts no other writing unit meanwhile |
 | `conflict-with-writer` | `StorageFailure` | another commit holds the slot [5.2 step 4] | nothing of the unit exists; run it again |
 | `unit-too-long` | `StorageFailure` | the unit outlived its duration: refused before its block was sent, by `not_stale`, or by a snapshot read's deadline | nothing of the unit exists |
-| `unit-too-large` | `StorageFailure` | the block would exceed its rows or bytes; refused before it was sent | nothing of the unit exists; large data belongs in a staged table |
+| `unit-too-large` | `StorageFailure` | the block would exceed its rows or bytes, or the JSON form of one of its rows the bound of a row; refused before it was sent, at the commit or, for a row, already at a read beside which the unit's own rows would travel | nothing of the unit exists (rows it staged stay in their table under a stage that no row names, as after any failed unit); large data belongs in a staged table |
 | `lease-ended` | `ClickHouseFailure` | the server's `lease` constraint refused the block | nothing of the unit exists |
 | `store-unavailable` | `ClickHouseFailure` | the server or the network failed while no commit was in doubt, or the server restarted and the unit had not landed | nothing of the unit exists and none of its attempts can land; it may be made again later |
 | `store-fault` | `ClickHouseFailure` | the log contradicts an invariant (a broken chain, a head that moved back, two headers in a slot); or something was thrown inside the engine after a unit's block was sent, so that it cannot say what became of that unit (whose caller is told `outcome-unknown`), and no unit may follow one that is not resolved | nothing of the unit exists; every later unit of the engine fails the same way; the service must stop: `engine.faulted` ends then, for a service to race with its serving (the engine ends nothing itself). After the first cause an engine opened anew over the store fails the same way, until the store is repaired; after the second it serves: that unit is whole in the log or absent, as after a crash of the process |
@@ -302,6 +302,15 @@ a space; every other byte of a text's UTF-8 form is three (`%XX`). A `String` pa
 backslash is six bytes and a tab, a line break or a NUL four. A kind, key, prefix or bound of 21 845 bytes always
 fits a field; one of ASCII letters and digits fits up to 131 072; a euro sign is nine bytes and an emoji twelve.
 
+**What no read could name is not written.** A row under a kind or a key beyond the bound of a field could be
+written, since a block's rows are the body of its request; but no `get`, no `getAll` and no range beyond that key
+could ask for it, and a caller that pages a range by its last key could not step past it. So every member that takes
+a kind or a key to write refuses one that travels in more than 131 072 bytes, by the measure of a read's field and
+under the same limit's name, with an `IllegalArgumentException` where it is called, like a malformed row: `put` (the
+row's kind and key) and `delete`, inside a scope as outside one; and `Staging.open` for a stage's namespace and
+source, which a staged read names (a stage's id is the engine's own, as are a slot's key and the names of the
+tables beside a statement). Nothing else of the engine takes a kind or a key to write.
+
 **Where the server reads a limit, and why the engine sends none of them.** The four limits on the line are the
 server's own, of its default profile, which is its configuration: the server reads a request's line before it knows
 the user or any setting. With each of the four at another value in the request itself, in a session, in the user's
@@ -318,14 +327,40 @@ session: a key read under `max_query_size = 300` fails with code 62, a range rea
 under `http_max_multipart_form_data_size = 10` with code 290). No answer is misread; it is the server's
 configuration refusing the engine, as under the other settings with which the server fails a statement.
 
-**What concerns a block.** The rows of an `INSERT` are the body of its request and no field of it: none of the
-limits above is on a unit's block, a staged `INSERT` or a registration, whose lines no caller changes. A row is
-committed under a key of 131 073 bytes with a body of four mebibytes (`RequestLimitsSuite`; that key can then not be
-asked by `get` or `getAll`, and is read by a range or a declared table); blocks of one row of 128 MiB, of 200 MiB
-and of 256 MiB less two kibibytes landed (the probe). One limit of the server is on the rows themselves: a JSON
-object of more than 536 870 912 bytes is refused with HTTP 400 and code 117 (`input_format_json_max_object_size`, a
-setting of the statement; a row whose JSON line was 480 MiB landed, one of 540 MiB was refused). The engine does not
-bound it and does not send it; see "Open points" for what a unit with such a row meets.
+**What concerns a block: a row's JSON form.** The rows of an `INSERT` are the body of its request and no field of
+it: none of the limits above is on a unit's block, a staged `INSERT` or a registration, whose lines no caller
+changes (a block of one row of 256 MiB less two kibibytes landed). One limit of the server is on the rows themselves:
+a JSON object of more than 536 870 912 bytes is refused with HTTP 400 and code 117
+(`input_format_json_max_object_size`, a setting of the statement), in a block, in a staged `INSERT` and in rows
+beside a read alike. A unit within its byte bound can hold such a row: `UnitLimits.bytes` measures a row's text,
+and JSON writes a quote or a backslash in two bytes and a control character in six, so 85 MiB of control characters
+are a line of 512 MiB. A block with such a row is refused at every attempt, which the protocol takes for an attempt
+of unknown outcome and sends again ("Open points").
+
+So a row's JSON form has a bound of its own, `UnitLimits.rowJson`: 536 870 848 bytes for the row's line as it
+travels, in the unit's block and in the unit's own rows beside a read, the digits of its slot apart (the slot is the
+engine's, and another one when a block is sent again after a used-up token: a row is within the bound in every slot
+or in none). A unit with a row beyond it fails `unit-too-large`, where the row's line is built and before anything
+of it is sent: at its commit; or already at a range read or an adapter's statement beside which the row would
+travel, which fails so and ends the unit as a failed read does (the same row's line in the block is longer, so the
+unit could not commit either). `unit-too-large` and not an argument's refusal at `put`: the measure is of the line
+as it is sent, which exists when the block is built; it is the class a unit over its bytes gets, with the same
+guarantee and the same answer of every caller (final; Haystack's `413`); and what the caller does is the same,
+large data belongs in a staged table. The measure is not the value's length: a body of 683 bytes that are control
+characters is a line beyond 4 096.
+
+The engine sends the server's limit with every statement that carries a unit's rows, the block (a void header too)
+and a range read or an adapter's statement beside which the unit's own rows travel, at its bound and 64 bytes
+(`UnitLimits.RowJsonRoom`: the twenty digits a slot may have, and the two bytes by which the server was seen to
+measure a row of two megabytes beyond its own; in production that is the server's default). By the engine's rule
+a setting travels when it shapes an answer or a write, and this one does more than fail a statement: lowered in a
+profile below a row that the engine admits, it turns a unit that would commit into one that is in doubt for good,
+with no writing unit after it (`ProfileSuite`, a session with the setting at 1 000 and a row of 2 000 bytes: without
+the engine's own value the caller got `outcome-unknown` and the writer did not end the unit). A staged `INSERT` does
+not carry it and its rows have no bound of the engine's: a staged row beyond the server's limit is refused, the
+`INSERT` fails `store-unavailable` and its stage is abandoned, which is definite. No other setting decides the
+same for any of the three (`.local/storage-ports/evidence/engine-request-limits/x2c/probes/json_object_probe.*`:
+for each kind of rows the least value under which the server takes them, by bisection).
 
 ## The commit protocol
 
@@ -394,6 +429,7 @@ Readings of the text where it leaves a choice, each the more cautious one:
 | `max_insert_block_size = 1048449`, `max_insert_block_size_bytes = 0`, `min_insert_block_size_rows = 1048449`, `min_insert_block_size_bytes = 268402944`, `use_strict_insert_block_limits = 0` | the commit | one body is one block (I1) [2.1]: the thresholds a unit's bounds are taken from. With smaller ones in a session a unit of 40 row versions came in 40 blocks [E21] |
 | `max_threads = 1`, `max_insert_threads = 1` | the commit, a staged `INSERT`, point reads | thread counts derived from the cores cost milliseconds per small statement [2.7]; 8 to 14 ms per staged `INSERT` on 128 cores [E19] |
 | `max_threads = 1` | several reads in one statement | as a point read: the statement is for the rows a unit compares, not for a scan |
+| `input_format_json_max_object_size = 536870912` (the bound of a row and its room) | the commit; a range read and an adapter's statement beside which a unit's own rows travel | the server refuses a JSON object beyond it, and a block so refused is in doubt for good: the engine bounds a row below it and no profile lowers it under that bound ("What one request may hold") |
 | `insert_deduplication_token = <stage>/<n>`, `insert_deduplicate = 1`, `deduplicate_insert = enable` | a staged `INSERT` | a token of its own [5.2 step 2, 5.7]; a staged `INSERT` delivered twice landed twice with `deduplicate_insert = disable` in a session [E21] |
 
 ### What a profile or a session of the server can change
@@ -450,11 +486,11 @@ Examined and not sent:
   `apply_deleted_mask`: no answer and no stored row changed. Of every other scanned setting the same holds, or the
   server failed the statement (82 settings on the reads, 56 on the writes, 52 on the `CREATE TABLE`s), which the engine
   tells as `store-unavailable`.
-- `max_query_size`, `http_max_multipart_form_data_size`, `input_format_json_max_object_size`: limits on what a
-  request may hold, which a statement's own value would replace ("What one request may hold"). Lowered in a profile,
-  each makes the server refuse a statement that the engine admits, with an error and its code (62, 290, 117): no 200
-  changes. A read so refused fails `store-unavailable`; a block so refused stays in doubt, as under any error that
-  the server keeps answering a commit with.
+- `max_query_size`, `http_max_multipart_form_data_size`: limits on what a request may hold, which a statement's own
+  value would replace ("What one request may hold"). Lowered in a profile, each makes the server refuse a statement
+  that the engine admits, with an error and its code (62, 290): no 200 changes, and the read so refused fails
+  `store-unavailable`. `input_format_json_max_object_size` was of their kind until the engine bounded a row by it:
+  it travels with a unit's rows now, and is left to the profile for a staged `INSERT`, which fails definitely.
 - `filter`: a wrapping `WHERE` over every `SELECT`. No parameter of a request replaces a profile's (the server joins
   them by AND, and an empty one is refused); only a `SETTINGS` clause inside the statement does, which the engine does
   not write into an adapter's text. See "What remains".
@@ -633,7 +669,16 @@ ways before, inside and after each unit's writes and by a reader at each head, a
 What one request may hold: `ClientSuite` holds each limit at its number for each form of a request (alone, beside
 rows, beside external data) and what a character travels in; `WireSuite` that the line the limits measure is the line
 the wire sends; `UnitMachineSuite` every read of a unit with one field a byte too long, refused with nothing sent and
-the unit committing afterwards; `RequestLimitsSuite` each limit against the owned server, as said above.
+the unit committing afterwards; `RequestLimitsSuite` each limit against the owned server, as said above. A row's JSON form:
+`RequestLimitsSuite`, with the bound of a row at 4 096 bytes through the engine's configuration, commits a row whose
+line is at the bound and reads it back, has a row one byte beyond and one of twice the bound refused
+`unit-too-large` with no block sent and the next writing unit committing, and the same for a unit's own row beside a
+range read and beside an adapter's statement; without the bound the first case shows the resending (81 blocks in
+the unit's 2 s, `outcome-unknown`, no writing unit after it). `ProfileSuite` lowers the server's limit in a session
+below a row; `UnitMachineSuite` holds production's numbers and which statements carry the limit. A kind or a key that no read
+could name: `UnitMachineSuite` holds each member's refusal and the 14 563 characters; `RequestLimitsSuite` writes a
+key at the bound, reads it by `get` and `getAll`, and pages the kind past it by `beyond` (with the refusal taken
+out, the row under a key one byte longer is written and the paging ends in the refusal of that bound).
 
 A scope inside a unit: `UnitMachineSuite` holds the statements of a unit with a dropped scope equal, byte for byte, to
 those of the same unit without it, and the order of a kept scope's rows; `EngineSuite` the rows the log holds
@@ -675,7 +720,18 @@ For the adapter slices:
 - One engine per process and database: two engines are two writers and conflict as two processes do.
 - The database must exist. `createTables` is repeatable and not atomic (P5).
 - A kind is any name but `commit`; a key is non-empty well-formed text; keys order by their UTF-8 bytes; a unit writes
-  one version per kind and key.
+  one version per kind and key. A kind and a key are ones that a read can name: each travels in at most 131 072 bytes
+  as a field of a read's request, and `put` and `delete` refuse a longer one. **A kind or a key of 14 563 characters
+  always fits**, whatever its characters (the worst is a character of three UTF-8 bytes, nine bytes in a request's
+  line); one of ASCII letters and digits fits up to 131 072 ("What one request may hold").
+- The keys of the adapters that exist are far from that bound by their own limits, but for one. The account adapter's
+  keys are a user's id (128 characters by the account plane's rule), digests and ids the service makes, and an
+  owner's digest with one of them. Haystack's item keys are two components of at most 1 024 bytes each, written as at
+  most 3 072 characters. The retrieval adapter's key is the base64 of a source's id, four bytes for three, and
+  neither the adapter nor the retrieval port bounds an id: one of 98 000 bytes would be refused at `put` now, with
+  the `IllegalArgumentException` of a malformed row, where before it was written and could not be asked for.
+  Haystack's ids, which are what reaches the adapter today, are item keys. A bound of the port for a source's id is
+  not built.
 - A lease is an instant of the server's clock in milliseconds, compared with `view.stamp` and passed to
   `relyOnLease`; `lease-ended` is the retrieval port's `stale-claim`.
 - Which failure an adapter passes on and which it turns into its port's own: "What an adapter does with them".
@@ -700,14 +756,19 @@ Of the engine:
   450 kills (both writers' blocks for the slot were in flight when the server died; the next unit found the slot empty
   after a 200 and took the next one). The engine handled it as designed.
 - A block is built in memory before it is sent: a unit near the byte bound needs several times its size.
-- A row whose JSON line is longer than 536 870 912 bytes is refused by the server at every attempt (HTTP 400, code
-  117: "What one request may hold"), which the protocol takes for an error of unknown outcome: the caller is told
-  `outcome-unknown` at the unit's deadline, and the writer sends the block again until the engine closes, with no
-  writing unit after it. A unit within its byte bound can hold such a row only if more than 85 MiB of the row are
-  characters that JSON writes in six bytes (control characters other than the five with a short escape). Observed
-  with the setting at 1 000 in a session and a row of 2 000 bytes: `outcome-unknown` after the unit's 2 s, 204 blocks
-  sent until the engine closed, each answered 400 with code 117, nothing of the unit in the log. It belongs to the
-  bounds of a block (a bound on a row's JSON form, refused `unit-too-large`; or the setting sent with the commit at
-  what the byte bound admits) and is not built.
+- A commit that the server answers with the same error at every attempt is in doubt for good. The protocol takes
+  every answer to a block that is neither a 200 nor one of its three constraints for an attempt of unknown outcome
+  (5.2 step 6, "any other error") and sends the block again; the caller is told `outcome-unknown` at the unit's
+  deadline, and nothing bounds the resending but the engine's close: `not_stale` ends it only if the block reaches
+  the table's constraints, and no writing unit runs meanwhile. A row beyond the server's limit for a JSON object was
+  one cause (HTTP 400, code 117; 204 blocks until the engine closed) and is refused before it is sent now. Others,
+  each produced on the owned server with a unit of 2 s
+  (`.local/storage-ports/evidence/engine-request-limits/x2c/probes/definite_refusal_probe.txt`): the user's `INSERT`
+  on `control` revoked after the unit opened (403, code 497); a memory limit of the user's settings below the block
+  (500, code 241); a constraint on `control` that is none of the protocol's three (500, code 469, another name);
+  `control` renamed away (404, code 60). In each the caller got `outcome-unknown` after 2 s, the next writing unit
+  did not run, and the writer sent the block again until the engine closed. Also, not produced here: a profile's
+  `max_query_size` below the commit's 38 bytes, a quota. Which answers to a commit are definite is a decision about
+  the protocol and not built.
 - A unit's own rows that travel beside a read are bounded at the server's gibibyte in their JSON form, by a refusal
   of the read. Whether a unit should rather be refused its writes there was not decided: the unit can still commit.
