@@ -1,7 +1,6 @@
 package blabber.http
 
 import blabber.api
-import blabber.auth.{ChatIdentityHistory, DeclaredIds}
 import blabber.domain.{Caller, LiveLimits}
 import blabber.storage.ChatStore
 import blabber.support.{BatchingPullStore, ChatSuite, Fixtures, HookedStore, PostgresAdapter, RawFrame, RawWebSocket, SearchSetup}
@@ -14,7 +13,7 @@ import io.circe.Json
 import org.http4s.{Header, Method, Request}
 import org.http4s.websocket.WebSocketFrame
 import org.typelevel.ci.CIString
-import ponygirls.auth.{ConnectionTransactions, SharedAccountStorage, Totp, UnitsOpen}
+import ponygirls.auth.{Totp, UnitsOpen}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig}
 import ponygirls.runtime.JdbcDatabase
 import scala.concurrent.duration.*
@@ -35,7 +34,7 @@ trait AccountsWorld {
   * over the in-memory store with the barriers; `hooks`: those barriers. */
 class MemoryAccounts[S <: ChatStore](val label: String, store: HookedStore => S, hooked: S => HookedStore) extends AccountsWorld {
   def fixture(live: LiveLimits, told: Boolean): Resource[IO, AccountsFixture] =
-    Routes.over(Fixtures.limits, accounts => store(new HookedStore(Routes.memory(accounts))), live, AccountBackend.memory, told, SearchSetup.lexical, None)
+    Routes.over(Fixtures.limits, chat => store(new HookedStore(chat)), live, Backend.memory, told, SearchSetup.lexical, None)
       .evalMap { (routes, built) =>
       val hooks = hooked(built)
       // The in-memory account store shows its rows through the account plane only: Alice's and Root's tokens (revoked
@@ -62,9 +61,7 @@ object PostgresAccountsWorld extends AccountsWorld {
       }).mkString("\n")
   }
   def fixture(live: LiveLimits, told: Boolean): Resource[IO, AccountsFixture] = PostgresAdapter.database(PostgresAdapter.config).flatMap { database =>
-    val storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
-    Routes.over(Fixtures.limits, accounts => new HookedStore(PostgresAdapter.chatStore(database, accounts.sqlStanding)), live,
-      _ => AccountBackend(storage, new DeclaredIds(_ => IO.unit).installation(storage)), told, SearchSetup.lexical, None)
+    Routes.over(Fixtures.limits, chat => new HookedStore(chat), live, Backend.postgres(database), told, SearchSetup.lexical, None)
       .map((routes, hooks) => new AccountsFixture(routes, hooks, rows(database)))
   }
 }

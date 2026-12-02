@@ -43,7 +43,7 @@ final class WebRootSuite extends ChatSuite {
   })(dirs => IO.blocking { remove(dirs._1); remove(dirs._2) })
 
   private def routes(root: Option[Path]): Resource[IO, Routes] =
-    Routes.create(Fixtures.limits, Routes.memory, Fixtures.live, AccountBackend.memory, told = true, SearchSetup.lexical, root)
+    Routes.create(Fixtures.limits, identity, Fixtures.live, Backend.memory, told = true, SearchSetup.lexical, root)
   private def withSite(name: String)(body: (Routes, Path) => IO[Unit]): Unit = test(name) {
     run(site.flatMap { case (root, outside) => routes(Some(root)).map((_, outside)) }.use(body.tupled))
   }

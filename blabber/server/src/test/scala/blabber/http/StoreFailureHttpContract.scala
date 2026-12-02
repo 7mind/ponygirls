@@ -2,14 +2,12 @@ package blabber.http
 
 import blabber.api
 import blabber.application.StoreFailures
-import blabber.auth.{ChatIdentityHistory, DeclaredIds}
 import blabber.domain.{Presence}
 import blabber.support.*
 import blabber.support.Fixtures.{AlicePerson, MainRoom, Root}
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
 import org.http4s.websocket.WebSocketFrame
-import ponygirls.auth.{ConnectionTransactions, SharedAccountStorage}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** The routes and the chat store of a case, between them a store that fails where the case says: the in-memory store
@@ -24,7 +22,7 @@ object MemoryFailingRoutes extends FailingRoutes {
   val label = "memory"
   val store: StoreAdapter = MemoryAdapter
   def routes: Resource[IO, (Routes, FailingChatStore)] =
-    Routes.over(Fixtures.limits, accounts => new FailingChatStore(Routes.memory(accounts)), Fixtures.live, AccountBackend.memory, told = true, SearchSetup.lexical, None)
+    Routes.over(Fixtures.limits, chat => new FailingChatStore(chat), Fixtures.live, Backend.memory, told = true, SearchSetup.lexical, None)
 }
 /** The in-memory store behind the store that fails, behind a store that writes the acknowledgements of pulls later, in
   * steps ([[blabber.support.BatchingPullStore]]): a failure the case arms for a pull meets the step. */
@@ -32,16 +30,14 @@ object BatchingFailingRoutes extends FailingRoutes {
   val label = "batching"
   val store: StoreAdapter = BatchingAdapter
   def routes: Resource[IO, (Routes, FailingChatStore)] =
-    Routes.over(Fixtures.limits, accounts => BatchingPullStore.over(new FailingChatStore(Routes.memory(accounts))), Fixtures.live, AccountBackend.memory, told = true,
+    Routes.over(Fixtures.limits, chat => BatchingPullStore.over(new FailingChatStore(chat)), Fixtures.live, Backend.memory, told = true,
       SearchSetup.lexical, None).map((routes, store) => (routes, store.inner))
 }
 object PostgresFailingRoutes extends FailingRoutes {
   val label = "postgres"
   val store: StoreAdapter = PostgresAdapter
   def routes: Resource[IO, (Routes, FailingChatStore)] = PostgresAdapter.database(PostgresAdapter.config).flatMap { database =>
-    val storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
-    Routes.over(Fixtures.limits, accounts => new FailingChatStore(PostgresAdapter.chatStore(database, accounts.sqlStanding)), Fixtures.live,
-      _ => AccountBackend(storage, new DeclaredIds(_ => IO.unit).installation(storage)), told = true, SearchSetup.lexical, None)
+    Routes.over(Fixtures.limits, chat => new FailingChatStore(chat), Fixtures.live, Backend.postgres(database), told = true, SearchSetup.lexical, None)
   }
 }
 
