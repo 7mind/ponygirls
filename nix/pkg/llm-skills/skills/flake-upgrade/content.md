@@ -176,8 +176,8 @@ Use exactly these columns.
 
 ### Table B — Patches / overlay overrides
 
-| Package | Patch | Against version | Still needed? | Upstream fix | Path | Notes |
-|---------|-------|-----------------|---------------|--------------|------|-------|
+| Package | Patch | Against version | Remove? | Upstream fix | Path | Notes |
+|---------|-------|-----------------|---------|--------------|------|-------|
 | … | `foo.patch` / override summary | … | b | PR/issue/ver | … | |
 
 ### Table C — External flake inputs
