@@ -3,27 +3,33 @@ package ponygirls.auth.http4s
 import cats.effect.IO
 import cats.effect.unsafe.IORuntime
 import java.sql.{Connection, DriverManager}
-import java.util.concurrent.atomic.AtomicReference
-import ponygirls.auth.{AccountSql, AccountStorage, ConnectionTransactions, DeclaredDirectory, DeclaredInstallation, Derived, ImperativeAccountSql, ImperativeSettings,
-  IndexingPreferenceSql, LifecycleRecord, MemoryAccountStorage, SharedAccountStorage}
+import ponygirls.auth.{AccountSql, AccountStorage, ConnectionTransactions, DeclaredDirectory, DeclaredInstallation, ImperativeAccountSql, ImperativeSettings,
+  IndexingPreferenceSql, MemoryAccountStorage, MemoryMonitor, SharedAccountStorage}
 import scala.util.Using
 
-/** The in-memory store; the consumer keeps its declared-id records beside it and changes them in the store's transaction,
-  * after the shared installation succeeded. */
+/** The in-memory store, under a lock the consumer gives it as a composition of stores does. The consumer keeps its
+  * declared-id records beside the store, changes them by its rule in the installing unit (`MemoryAccountStorage.checked`)
+  * and keeps what the unit wrote of them when the unit ends, in that lock: its rule, its records and the reconciliation
+  * are one unit of work, as on the other stores. The administrator flag is read as a unit of the consumer's own reads
+  * the account rows: holding the lock. */
 final class MemoryServiceCallersSuite extends ServiceCallersContract {
   private given IORuntime = FrozenTime.runtime
   protected def withBackend(body: Backend => Unit): Unit = body(new Backend {
-    private val ids = new AtomicReference(Map.empty[String, Boolean])
-    val storage: AccountStorage = new MemoryAccountStorage(FrozenTime.clock)
-    val installation: DeclaredInstallation[ChatSnapshot] = DeclaredInstallation.Own(s => storage.transaction { store =>
-      val next = DeclaredIdBinding.next(ids.get, s)
-      store.installDeclared(s.declared, s.users)
-      ids.set(next)
-    })
-    def recorded(): Map[String, Boolean] = storage.transaction(_ => ids.get).unsafeRunSync()
+    /** The records as the units that ended left them, and as the unit that is running leaves them. */
+    private var ids = Map.empty[String, Boolean]
+    private var written = Option.empty[Map[String, Boolean]]
+    private val monitor = new MemoryMonitor {
+      def unit[A](work: => A): A = synchronized {
+        try { val result = work; written.foreach(next => ids = next); result } finally written = None
+      }
+      def held: Boolean = Thread.holdsLock(this)
+    }
+    private val memory = new MemoryAccountStorage(FrozenTime.clock, fingerprints => fingerprints, monitor)
+    val storage: AccountStorage = memory
+    val installation: DeclaredInstallation[ChatSnapshot] = memory.checked[ChatSnapshot](s => written = Some(DeclaredIdBinding.next(ids, s)))
+    def recorded(): Map[String, Boolean] = monitor.unit(ids)
     def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
-      storage.transaction(_.imperative(settings, declared, () => declared.users, Derived.none, FrozenTime.clock, new LifecycleRecord)
-        .administrator(userId)).unsafeRunSync()
+      monitor.unit(memory.held.administrator(settings, declared, userId))
   })
 }
 
@@ -89,7 +95,7 @@ final class PostgresServiceCallersSuite extends ServiceCallersContract {
       val installation: DeclaredInstallation[ChatSnapshot] = shared.checked[ChatSnapshot]((c, s) => store(c, DeclaredIdBinding.next(records(c), s)))
       def recorded(): Map[String, Boolean] = transactions.transaction(records).unsafeRunSync()
       def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
-        transactions.transaction(c => ImperativeAccountSql.administrator(c, settings, declared, userId)).unsafeRunSync()
+        transactions.transaction(c => shared.reads(c).administrator(settings, declared, userId)).unsafeRunSync()
     }) finally empty(c)
   }
 }

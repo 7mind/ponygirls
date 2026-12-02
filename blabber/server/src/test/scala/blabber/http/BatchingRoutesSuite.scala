@@ -10,7 +10,7 @@ import ponygirls.storage.{StorageFailure, StorageFailureClass}
   * acknowledgements one failed step took. */
 final class BatchingRoutesSuite extends ChatSuite {
   private def check(name: String)(body: (Routes, BatchingPullStore[FailingChatStore]) => IO[Unit]): Unit = test(name) {
-    run(Routes.over(Fixtures.limits, accounts => BatchingPullStore.over(new FailingChatStore(Routes.memory(accounts))), Fixtures.live, AccountBackend.memory, told = true,
+    run(Routes.over(Fixtures.limits, chat => BatchingPullStore.over(new FailingChatStore(chat)), Fixtures.live, Backend.memory, told = true,
       SearchSetup.lexical, None).use(body.tupled))
   }
   private def answer(reply: Reply): (Int, Option[String], Option[String]) = (reply.status, reply.code, reply.header("Retry-After"))
