@@ -409,16 +409,28 @@ three `CREATE TABLE` statements. The engine now sends every setting by which a s
 than without it (the rows above marked [E21]), and with them a user whose profile holds any of these settings at another
 value is answered as a user without one (the experiment's last phase; `ProfileSuite` does the same through sessions).
 
-The reads the engine got since are scanned the same way, as the engine sends them now, so 25 reads in all: several
-reads in one statement by keys, by ranges and by both, and a declared table of several prefixes (its rows, aggregates
-over it, and with a unit's own rows beside it). The scan is the follow-up of slice X2
-(`.local/storage-ports/evidence/engine-reads-and-scopes/followup/21x_new_reads_scan.py` and its output, on
-26.10.4.207): the six statements are the requests the engine itself built, replayed, and each of the 1692 settings
-that they do not send themselves, at 2930 values, was added to each of them, 17 565 statements. No setting changes
-what the engine reads of them but `filter`, which was known and which no request replaces, so nothing was added to
-what the engine sends. With `filter = 0` the three statements of several reads answer no row, which is no answer
-for them (the read fails `store-unavailable`), and the table of several prefixes has no rows, as every declared
-table has none under it. Eight settings spell the answers otherwise (below).
+The reads the engine got since are scanned the same way, as the engine sends them now: 14 statements, so 33 reads in
+all. Several reads in one statement: by keys of which some are there, by ranges of which some hold rows, and by both;
+by keys that are not there, by ranges that match nothing, and by both; and with rows found that measure more than the
+call may be answered. A declared table of several prefixes: its rows and aggregates over it; the same over no row;
+with a unit's own rows beside it; and left without a row by the unit's own delete, its rows and aggregates over it.
+The scan is `.local/storage-ports/evidence/engine-request-limits/scan/21y_reads_scan.py` with its output, on
+26.10.4.207 (slice X2b). It extends the scan of slice X2's follow-up, whose six statements all found rows, where
+experiment 21 had paired each read with one that finds nothing; and whose request with a unit's own rows had been
+built at head 0 and replayed at head 3, so that the unit's rows lost to the committed ones. The statements are the
+requests the engine itself built, at the head of the scan's log, replayed, and each of the 1692 settings that they do
+not send themselves, at 2930 values, was added to each of them, 40 985 statements. No setting changes what the engine
+reads of them but `filter`, which was known and which no request replaces, so nothing was added to what the engine
+sends. With `filter = 0` the seven statements of several reads answer no row, which is no answer for them (the read
+fails `store-unavailable`), a table of several prefixes has no rows, as every declared table has none under it, and
+an aggregate over it has no row. Eight settings spell the answers otherwise (below).
+
+The statements that find nothing are where experiment 21 had found the two settings of an aggregate over nothing. As
+a control of the scan it was run once more with those two taken out of the requests, and found both, on those
+statements alone: with `empty_result_for_aggregation_by_empty_set = 1` several reads that find nothing answer no row
+(no answer: the read fails) and an aggregate over an empty table answers none, while every statement that finds rows
+answers as before; with `aggregate_functions_null_for_empty = 1` the same aggregate holds a `null`. `ProfileSuite`
+holds the reads that find nothing under every setting the engine sends.
 
 Examined and not sent:
 
@@ -610,8 +622,10 @@ change of them, every way an answer can fail to be the one row, and the bounds; 
 the same reads one by one, with and without a unit's own writes, the snapshot and its deadline, and the answer bound
 with text that JSON writes six times as long; `FaultSuite` forges the answer through the proxy (an empty 200, a 200
 without the query id, a body cut short, rows of another statement); `ProfileSuite` reads so under each setting the
-engine pins and each it leaves to the profile; `RandomisedSuite` makes the reads of its writers and its reader both
-ways in its second kill case, and has a third case without kills: 40 units of puts and deletes over keys whose bytes,
+engine pins and each it leaves to the profile, also where the reads find nothing (keys that are not there, ranges
+that match nothing, rows too many for one answer, a declared table over no row and aggregates over it: with the two
+settings of an aggregate over nothing left to the profile, these are the cases of several reads that fail);
+`RandomisedSuite` makes the reads of its writers and its reader both ways in its second kill case, and has a third case without kills: 40 units of puts and deletes over keys whose bytes,
 code units and prefixes order differently, some inside scopes kept or dropped, with random keys and ranges read both
 ways before, inside and after each unit's writes and by a reader at each head, and the log held equal to a model.
 
