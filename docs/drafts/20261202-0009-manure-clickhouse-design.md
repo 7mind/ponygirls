@@ -740,7 +740,7 @@ nothing sends no block and takes no slot `[R shared/service-auth-clickhouse/READ
 | Operation | Units | Reads beside the credential | Rows of the block |
 |---|---|---|---|
 | A request's credential | 1 read | | |
-| `init` | 1 write, alone in its group (the manifest) | the admission statement | head, listed, manifest, password |
+| `init` | 1 write | the admission statement | head, listed, manifest, password |
 | `putChunk` | 1 write | head; manifest (kept by the process, below); the file's receipts (a range) | head, receipt |
 | `finish` | 1 read; 1 write; file work; 1 write (`ready`) | (2) head, manifest. (3) head, the keys of the artifact's receipts (one statement: 51 ms for 12 000 `[O 02 C]`); the index's reads for a new head (the source, the owners' preferences, the job) and the staged `INSERT` of its chunks; the snapshot | (2) head, listed. (3) head, listed, a tombstone a receipt, the index's rows, the snapshot |
 | `delete`, a sweep's deletion | 1 write for each part (2.5), then the files | head, manifest. In a part: a range of the artifact's `-of` rows with the part's limit; or, for an artifact with more snapshots than the last unit may remove, the index's rows (the source is hidden) and a range of its snapshots. In the last: the keys of its receipts, the rest of its grants and snapshots; the index's source, job and accepted rows | a part: three tombstones a grant, or one a snapshot. The last: tombstones for everything that is left |
