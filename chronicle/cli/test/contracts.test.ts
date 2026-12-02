@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decodeOperation, decodeWire, encodeWire, operationNames, operationPolicy, schema, validateResponse } from '../src/wire.js';
 import { parseArgs, makeOperation } from '../src/commands.js';
+import { operationTool } from '../src/mcp.js';
 import { bearer } from '../src/files.js';
 import { parseJson } from '../src/json.js';
 import { human, output, terminalSafe } from '../src/output.js';
@@ -65,6 +66,23 @@ test('search without --mode is hybrid; an explicit --mode is encoded exactly', (
   const mode = (args: string[]): unknown => (encodeWire('Operation', makeOperation(parseArgs(args))) as { Search: { query: { mode: string } } }).Search.query.mode;
   assert.equal(mode(['search', 'x']), 'Hybrid');
   for (const [flag, expected] of [['lexical', 'Lexical'], ['semantic', 'Semantic'], ['hybrid', 'Hybrid']]) assert.equal(mode(['search', 'x', '--mode', flag!]), expected);
+});
+test('search and facets without a scope are the operations every server knows; --session and --producer-session send the scoped ones, which become the tools\' sessionIds and producerSessionIds', () => {
+  const wire = (args: string[]): unknown => encodeWire('Operation', makeOperation(parseArgs(args)));
+  const filter = { project: null, gitBranch: null, after: null, before: null, tags: [] };
+  // Unchanged without the new options: the request of an existing client, key for key.
+  assert.deepEqual(wire(['search', 'x', '--mode', 'lexical']), { Search: { query: { query: 'x', mode: 'Lexical', filter, limit: 20, offset: 0 } } });
+  assert.deepEqual(wire(['facets', '--project', 'p']), { Facets: { filter: { ...filter, project: 'p' } } });
+  const other = '22222222-2222-4222-8222-222222222222';
+  assert.deepEqual(wire(['search', 'x', '--mode', 'lexical', '--session', ID, '--session', other, '--producer-session', 'pi-1', '--tag', 't']),
+    { ScopedSearch: { query: { query: 'x', mode: 'Lexical', filter: { ...filter, tags: ['t'] }, limit: 20, offset: 0 }, scope: { sessionIds: [ID, other], producerSessionIds: ['pi-1'] } } });
+  assert.deepEqual(wire(['facets', '--producer-session', 'pi-1']), { ScopedFacets: { filter, scope: { sessionIds: [], producerSessionIds: ['pi-1'] } } });
+  assert.throws(() => makeOperation(parseArgs(['search', 'x', '--session', 'not-a-uuid'])));
+  assert.throws(() => makeOperation(parseArgs(['related', ID, '--session', ID])));
+  assert.deepEqual(operationTool(makeOperation(parseArgs(['search', 'x', '--mode', 'lexical', '--producer-session', 'pi-1']))), { name: 'search_sessions', arguments: { producerSessionIds: ['pi-1'], tags: [], query: 'x', mode: 'lexical', limit: 20, offset: 0 } });
+  assert.deepEqual(operationTool(makeOperation(parseArgs(['search', 'x', '--mode', 'lexical']))), { name: 'search_sessions', arguments: { tags: [], query: 'x', mode: 'lexical', limit: 20, offset: 0 } });
+  assert.deepEqual(operationTool(makeOperation(parseArgs(['facets', '--session', ID]))), { name: 'list_facets', arguments: { tags: [], sessionIds: [ID] } });
+  assert.equal(operationPolicy.ScopedSearch, 'read'); assert.equal(operationPolicy.ScopedFacets, 'read');
 });
 test('archive defaults and maximum match current source-evidence ArchiveSearch page bound10', () => {
   assert.deepEqual(encodeWire('Operation', makeOperation(parseArgs(['archive']))), { ArchiveSearch: { query: { expression: '', sort: 'LastTimestamp', direction: 'Desc', cursor: null, limit: 10, preferRelevance: true } } });
