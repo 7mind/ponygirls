@@ -16,9 +16,10 @@ The page chrome (bar, breadcrumb, meta line, theme menu, icons, toasts) belongs 
 content shell, `manure/web/unlock` (configured as `unlock_shell_dir`): `content.css`,
 `chrome.js` and the shared design system `shared/ui-web` as `ui/`, served on the content
 origin under `<mount>/__manure/shell/` independently of the dashboard and the viewer
-(spec `docs/drafts/20261117-2130-dashboard-redesign-spec.md` §3.3). The viewer only emits
-`span[data-icon]` placeholders and `manure:toast` events; without a shell directory it
-still renders, without icons, toasts and the shared styles.
+(spec `docs/drafts/20261117-2130-dashboard-redesign-spec.md` §3.3). The shell hydrates
+`span[data-icon]` placeholders and displays `manure:toast` events. Without a shell
+directory the viewer still renders, without shared icons, toasts or the shared styles;
+Copy raw and Download original keep visible text in that case.
 
 ## Build and check
 
@@ -128,13 +129,27 @@ document highlights at most 256 KiB of code; blocks that do not fit stay plain a
 meta line counts them (`2 code blocks not highlighted`). `<pre><code>` written as raw HTML
 with markup inside is left alone.
 
+## Markdown width
+
+The **Document width** icon beside **Theme** offers **Fixed** (the default, a
+720 px reading column plus gutters), **50%**, **75%**, **90%**, and **100%** of
+the available page width for rendered Markdown. At 720 px and below the preview
+uses the available width and hides the menu. Raw Markdown, other file types and
+embedded directory READMEs keep their own layouts.
+
+The width is saved under `ui.manure.viewer-width` in the browser's local storage
+for the content origin. In subdomain mode this means one preference per artifact.
+If storage is unavailable or invalid, the viewer opens at Fixed; readers can
+still change the width for the current page.
+
 ## Markdown source
 
 Markdown previews have a **Rendered | Raw** switch in the bar. Raw displays the
 fetched UTF-8 source as inert, selectable, line-numbered text, with local highlighting
 for headings, quotes, lists and fenced blocks. Switching views does not refetch or
 rerender the file. **Copy raw**, beside **Download original**, copies that same source
-text and confirms with a toast; clipboard failure is reported with guidance to select
+text and confirms with a toast. The two actions are icons in the bar, with their
+names shown as tooltips. Clipboard failure is reported with guidance to select
 the raw text manually. Directory READMEs are rendered only; their section head links to
 the full viewer. Clipboard
 access requires a secure browser context and permission. Download original remains

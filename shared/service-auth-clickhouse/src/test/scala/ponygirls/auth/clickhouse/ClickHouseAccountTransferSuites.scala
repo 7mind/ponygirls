@@ -2,7 +2,7 @@ package ponygirls.auth.clickhouse
 
 import cats.effect.unsafe.implicits.global
 import java.time.Clock
-import ponygirls.auth.{AccountExport, AccountRecord, AccountStorage, AccountTransferContract, AccountTransferStore, IndexingService, MemoryTransferStore}
+import ponygirls.auth.{AccountExport, AccountRecord, AccountStorage, AccountTransferContract, AccountTransferStore, IndexingService, MemoryTransferStore, StoredSession, StoredToken}
 import ponygirls.clickhouse.ClickHouseEngine
 
 /** The account storage on the engine as a store of a migration: the export in one unit that only reads, a piece of an
@@ -14,6 +14,13 @@ private final class ClickHouseTransferStore(engine: ClickHouseEngine) extends Ac
     work(ClickHouseAccounts.exported(view, IndexingService.Haystack))
   }.unsafeRunSync()
   def importing(records: Vector[AccountRecord]): Unit = engine.write(view => ClickHouseAccounts.imported(view, records)).unsafeRunSync()
+  def storing(sessions: Vector[StoredSession], tokens: Vector[StoredToken]): Unit = engine.write { view =>
+    val rows = new UnitRows(view, Some(view))
+    val repository = new AccountRows(rows)
+    sessions.foreach(repository.insertSession)
+    tokens.foreach(repository.insertToken)
+    rows.verify()
+  }.unsafeRunSync()
 }
 
 /** The contract of the account export and import (`AccountTransferContract` of `shared/service-auth`) on the pairs of

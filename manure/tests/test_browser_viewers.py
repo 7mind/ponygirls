@@ -259,7 +259,8 @@ class ViewerBrowserTests(unittest.TestCase):
             "crawl.log": (b"x" * 98 + "\u00e9\n".encode()) * 26000,
             "big.csv": b"id,note\n" + b"".join(b"%d,%s\n" % (n, b"cell " * 20) for n in range(1, 22001)),
             "Makefile": b"all: dist\n\tnpm run build\n",
-            "notes.md": b"# Notes\n\n```python\ndef f():\n    return 1\n```\n",
+            "notes.md": (b"# Notes\n\n```python\ndef f():\n    return 1\n```\n"
+                         b"\n## Viewer width\n\n```dot\ndigraph { node [width=15]; left -> right }\n```\n"),
             "model.bin": b"\x00\x01binary\xff",
             "tone.wav": wav_fixture(),
             "broken.mp4": b"not a video",
@@ -279,7 +280,7 @@ class ViewerBrowserTests(unittest.TestCase):
             output = output.replace(secret, "[REDACTED]")
         self.assertEqual(result.returncode, 0, output[-12000:])
         report = json.loads(result.stdout)
-        self.assertEqual(len(report), 20, report)
+        self.assertEqual(len(report), 21, report)
         self.assertTrue(all(item["ok"] for item in report), report)
         for item in report:
             print("ok - " + mode + " viewer: " + item["name"])
