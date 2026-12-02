@@ -11,7 +11,7 @@ import java.nio.charset.StandardCharsets
 import org.http4s.{Header,Method,Request,Response,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountFailure,AccountJson,IndexingPolicy,Password,PasswordHasher,Secrets,Totp}
+import ponygirls.auth.{AccountFailure,AccountJson,IndexingPolicy,Password,PasswordHasher,Secrets,Totp,UnitsOpen}
 import java.nio.file.Path
 import java.time.{Clock,Instant,ZoneOffset}
 import java.util.concurrent.atomic.AtomicReference
@@ -128,7 +128,8 @@ abstract class AccountHttpContract(adapter:StorageAdapter) extends ContractSuite
     response.headers.get(CIString("Set-Cookie")).map(_.head.value).getOrElse(fail("session cookie expected")).takeWhile(_!=';').dropWhile(_!='=').drop(1)
   private def code(body:String):String=io.circe.parser.parse(body).toOption.flatMap(_.hcursor.downField("error").get[String]("code").toOption).getOrElse(fail("error body expected"))
   private def seam(initial:Auth,indexingPolicy:IndexingPolicy=IndexingPolicy.defaults)(body:Seam=>IO[Unit]):Unit=run(adapter.store.use { store=>
-    ImperativeRuntime.resource(Clock.fixed(Now,ZoneOffset.UTC),FastHasher).use { runtime=>for{
+    // The suite's own hasher is no PBKDF2: its hashes and checks reach the guard of every case through this hook.
+    ImperativeRuntime.resource(Clock.fixed(Now,ZoneOffset.UTC),UnitsOpen.hasher(FastHasher)).use { runtime=>for{
       reference<-IO(new AtomicReference[Either[Throwable,Auth]](Right(initial)))
       server<-ServerUnderTest.start(store,initial,()=>reference.get().fold(throw _,identity),runtime,indexingPolicy,None)
       ws<-WebSocketBuilder2[IO]
