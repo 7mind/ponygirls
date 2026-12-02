@@ -13,7 +13,7 @@ import org.typelevel.ci.CIString
 import scala.concurrent.duration.*
 
 /** The routes over a chat store on the in-memory store: `store` builds it from the account layer of the routes. */
-abstract class HttpContract(store: blabber.auth.AccountLayer => ChatStore) extends ChatSuite {
+abstract class HttpContract(store: ChatStore => ChatStore) extends ChatSuite {
   private val SearchMaxUnits = blabber.application.SearchService.MaxQueryUnits
   private def check(name: String, limits: Limits = Fixtures.limits)(body: Routes => IO[Unit]): Unit = test(name) { run(Routes.create(limits, store).use(body)) }
   /** A refusal without a reason: the member is present and null. */
@@ -477,6 +477,6 @@ abstract class HttpContract(store: blabber.auth.AccountLayer => ChatStore) exten
   }
 }
 
-final class HttpSuite extends HttpContract(Routes.memory)
+final class HttpSuite extends HttpContract(identity)
 /** On the store that reads a pull's answer in one state and writes its acknowledgement later, with others. */
-final class BatchingHttpSuite extends HttpContract(accounts => blabber.support.BatchingPullStore.over(Routes.memory(accounts)))
+final class BatchingHttpSuite extends HttpContract(blabber.support.BatchingPullStore.over(_))
