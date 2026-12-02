@@ -49,6 +49,20 @@ Cleanup, unlike the string API, keeps `readdir` names as raw bytes throughout, s
 invalid-UTF8 children can be removed without lossy conversion. Root dot components
 are rejected before any normalization.
 
+### The orphan pass
+
+`cleanupChildren(directory, keep, maxEntries, maxDepth)` removes from one directory every entry whose name is not
+kept, with its tree, and syncs the directory if it removed anything. It enumerates the directory once: more than
+`maxEntries` entries is a failure before anything is removed, and each removed tree has the same bounds of its own.
+The kept names are encoded once (strict UTF-8: a name with a NUL or a lone surrogate fails the pass before it
+removes anything) into a set of raw names, and each entry's `readdir` bytes are looked up in it. Two names are equal
+exactly when their bytes are (`Arrays.equals`; the hash is `Arrays.hashCode` of the same bytes and never decides
+alone). No name is decoded, so an entry that is not valid UTF-8 equals no kept name and is removed. The scenarios
+pin this: a kept name's prefixes, extensions and last-byte neighbours, invalid-UTF8 entries beside the kept names a
+decoder would make of them, names with one hash code, a kept name given twice, kept names no entry has, and none.
+The pass holds the directory's monitor from its validation to its sync, and every other operation on the root waits
+for it: a time linear in the directory's entries and in the kept names, plus the removals.
+
 ### Handle lifetime
 
 Root operations are serialized. File operations and close are serialized per file.
@@ -81,10 +95,7 @@ The 37 active, specified/regression-origin scenarios cover literal Unicode and
 malformed-input policy, IO/EOF/ranges/size/truncate, fsync/mkdir/rename, safe existing read/write
 and readonly handles, symlink roots/ancestors/parents/leaves, root replacement,
 pinned file lifetime, no release on failed root close, raw invalid-UTF8 cleanup and
-root rejection, exact/exceeded cleanup bounds and a 1500-level tree, the orphan pass's kept names
-(a name is kept for exactly its bytes: prefixes, extensions and last-byte neighbours, invalid-UTF8 entries
-beside the kept names a decoder would make of them, names with one hash code, kept names given twice or
-that no entry has, and none) and its entry bound, close idempotence, sanitized errors,
+root rejection, exact/exceeded cleanup bounds and a 1500-level tree, the orphan pass's kept names and entry bound, close idempotence, sanitized errors,
 actual FIFO/device rejection, cross-process contention and forced-death release,
 and two-direction Python-stdlib claim interoperability through inode rename.
 Special-file tests execute in killable children with 15-second deadlines; readiness
