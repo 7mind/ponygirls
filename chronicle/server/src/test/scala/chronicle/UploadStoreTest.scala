@@ -16,7 +16,6 @@ import scala.concurrent.duration.*
 abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite {
   import UploadFixtures.*
   import ArchiveStateFixtures.{claim,pass,reads}
-  override val munitTimeout=2.minutes
   private val mebibyte=1024*1024
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private def stored(content: Content): List[Message] = content.messages.map(m => m.copy(text=SnapshotProjection.text(m.text)))
