@@ -887,3 +887,30 @@ the other store for each read (the concurrent case fails after 30 s with its mes
 - On a store of one lock or one queue no unit of the accounts can end while a chat unit is open, so "a reload inside
   a unit" exists as a case only in the form that needs no unit (a reload that cannot be loaded); PostgreSQL's lock
   waits stay in `PostgresAccountRacesSuite`.
+
+### 9.11 B2 on the integration branch, with its review's three advisories (2026-12-02)
+
+Merged `agent/storage-ports-2` at `455be7d1` (S2-M's account transfer, G4, the engine's request limits). Evidence:
+`.local/storage-ports/evidence/blabber-storage-composition/merge/`.
+
+- **A1, the lock of the in-memory snapshot and import.** S2-M added `exported`, `imported` and `holdsNothing` to
+  `MemoryAccountStorage` under the object's own monitor; B2 had moved every unit of the class to the monitor it is given
+  (`MemoryMonitor`). The one hand-resolved file of the merge: `exported` and `holdsNothing` read under `monitor.unit`,
+  `imported` is the private unit (the monitor and the refusal of a unit inside a unit). Kept as they came, the three
+  compile and take another lock than the units do, in a composition none of its lock at all. Two cases of the
+  in-memory side of the account transfer (`MemoryToMemoryAccountTransferSuite`) hold a unit open by latches and ask
+  from other threads: each call waits for the thread of the open unit (a transaction of the storage; a unit of a
+  composition's lock that is none of the storage's), and what it then answers is of the rows as that unit left them.
+  Under the textual resolution both fail; the contract's three cases of one thread pass.
+- **A2, `background` and `index` as the product builds them.** No suite read either member. `BlabberStorageContract`
+  builds the service over `storage.chat` and `storage.background` and a worker over `storage.index`: on both
+  compositions retention through `background` deletes what a request stored; in memory `index` is empty and `migrate`
+  keeps what the store holds; on PostgreSQL, through the companion's constructor that `Main` calls and the storage's own
+  `migrate`, `index` is there exactly with an embedding profile (a worker over it embeds a post), and with one request
+  connection and no queue, held by an open unit of `chat`, the worker through `index` and retention through
+  `background` go on while a further request is refused `admission-full`. Five mutations (the condition inverted, the
+  index on the request admission, `background` the request store, in memory another store and a present index) each
+  fail the case that guards the member.
+- **A3.** `shared/service-auth/README.md` shows Blabber's wiring through `BlabberStorage.accounts` and `declared`, and
+  has rows for `MemoryMonitor`, `checked`, `held` and `SharedAccountStorage.reads(connection)`, each with its sentence
+  and its user.
