@@ -37,8 +37,8 @@ engine's statements over HTTP, as its own design's experiments do.
    a block is whole or absent, a unit that writes is ordered after every commit in doubt, and `work` runs once.
    One window is new, a block of a process that died landing after the next start's cleaner, and a start closes
    it by committing one row before it recovers.
-5. The dominant cost is the upload path: one writing unit for each chunk, 6 to 11 statements as the engine is
-   built, so 9 to 18 chunks a second for the whole service while nothing else is in the queue, two to four minutes
+5. The dominant cost is the upload path: one writing unit for each chunk, 7 to 12 statements as the engine is
+   built, so 8 to 16 chunks a second for the whole service while nothing else is in the queue, two to four minutes
    of queue time for an artifact of 2 GiB where PostgreSQL's transactions take some tens of seconds `[I]` (section
    6). With `embedding` the worker's poll is in the queue too: a tenth of it at 10 000 artifacts and a poll each
    second (Q-M8). The catalogue's selection
@@ -731,8 +731,9 @@ does not change (Q254): a cursor made on PostgreSQL is valid on ClickHouse, and 
 "Credential" is `Auth.live`: `reconciled` (one range read of `account.user`), the merged directory (one more range
 with imperative accounts on) and, for a session or an issued token, its row by digest; a configured token is
 judged from its file and reads no row `[R Auth.scala:106-108]` `[R shared/service-auth-clickhouse/README.md:80-92]`:
-one to four statements `[I]`. Every unit also has its opening read; a unit that writes has its block and its
-read-back; a unit that changes nothing sends no block and takes no slot `[R shared/service-auth-clickhouse/README.md:59-61]`.
+one to four statements `[I]`. Every unit also has its opening read; a unit that may write has the fence's read of
+the binding's two rows (5.2) and, when it changed something, its block and its read-back; a unit that changes
+nothing sends no block and takes no slot `[R shared/service-auth-clickhouse/README.md:59-61]`.
 
 | Operation | Units | Reads beside the credential | Rows of the block |
 |---|---|---|---|
@@ -966,18 +967,18 @@ opened after it `[O 01 E]`.
 No build that can use a ClickHouse store is without the fence: it lands with the storage (S2-M2), before a
 configuration can select the store (S2-M4).
 
-**What the fence does not stop.** It refuses a unit's writes to the store and does not reach file work. The case
-that matters is the cleaner of a server elsewhere whose unit opened before the receipt landed. It lists `live/` and
+**What the fence does not stop.** It refuses a unit's writes to the store and does not reach file work. The case that
+matters is the cleaner of a server elsewhere whose unit opened before the receipt landed. It lists `live/` and
 `staging/` right after it read its ids and removes what they do not name `[R Payloads.scala:147-150]`: of the new
-server's trees, those staged before that listing. The new server stages nothing before the commands have ended and
-its own start is through, so this needs an old cleaner that was held up for that long between its read and its
-listing (a slow removal of earlier orphans, a stopped process). What it then removes is a new upload's staging
-tree, which heals (3.5, item 4), or, after a longer stop, a published tree, which does not. PostgreSQL excludes
-both: by the sample for the command, and between two servers by the advisory lock. Two ways to close it here: by
-time, as the engine's collection is safe by time and not by coordination `[D 5.8]`: no unit's file work outlives
-the unit's bound (the cleaner and a repair stop at their unit's deadline and go on in a later unit, which Q-M6 (c)
-needs as well), and `migrate-root-identity` waits out that bound, a minute, between its first unit and its last;
-or by presence rows (Q-M1 b). Neither was built or tried. `[I]`
+server's trees, those staged before that listing. The new server stages nothing before the commands have ended and its
+own start is through, so this needs an old cleaner that was held up for that long between its read and its listing (a
+slow removal of earlier orphans, a stopped process). What it then removes is a new upload's staging tree, whose chunks
+are then sent again (3.5, item 4), or, after a longer stop, a published tree, which is lost. PostgreSQL excludes both:
+by the sample for the command, and between two servers by the advisory lock. Two ways to close it here: by time, as the
+engine's collection is safe by time and not by coordination `[D 5.8]`: no unit's file work outlives the unit's bound
+(the cleaner and a repair stop at their unit's deadline and go on in a later unit, which Q-M6 (c) needs as well), and
+`migrate-root-identity` waits out that bound, a minute, between its first unit and its last (a host that was suspended
+across that minute is what remains); or by presence rows (Q-M1 b). Neither was built or tried. `[I]`
 
 Units that only read are not fenced: a root-identity migration changes the binding's form and never the root it
 names (`legacy.inode == observed.inode` is required of a plan `[R RootMigrationPlan.scala:15]`), so a reader
@@ -1041,7 +1042,7 @@ time too and was not measured.
 
 | Operation | Statements as the engine is built | Queue time `[I]` | With X2 |
 |---|---|---|---|
-| A chunk (`putChunk`): opening read; credential 1 to 4; head; manifest unless kept; the file's receipts; the index's source unless left out (3.4); block; read-back | 6 to 11 | 55 to 111 ms, and the write and sync of the chunk | 4 statements, about 46 ms |
+| A chunk (`putChunk`): opening read; the fence's read (5.2); credential 1 to 4; head; manifest unless kept; the file's receipts; the index's source unless left out (3.4); block; read-back | 7 to 12 | 62 to 120 ms, and the write and sync of the chunk | 4 statements, about 46 ms |
 | `init` | 5 to 8 and the admission statement | 60 to 110 ms and the admission (10 to 50 ms, 6.3), and the staging | |
 | `ready` at 12 000 receipts | 9 to 12, a staged `INSERT` of the chunks, a block of 12 000 tombstones (48 ms `[O 02 C]`) | 0.15 to 0.25 s | |
 | `delete` at the default limits' worst | 9 to 13 in its last unit, with a block of up to 42 000 tombstones (the receipts and a last part of grants; 45 000 took 141 ms `[O 02 C]`); before it a unit for each further 10 000 grants | 0.3 to 0.4 s, and about 0.2 s for each part before it | |
@@ -1053,8 +1054,12 @@ time too and was not measured.
 | A pass of the sweeper with nothing due, each `sweep_interval_s` | 1 read (`due`), then two units that write nothing unless there is something to remove: `sweepGrants` (a statement over each grant kind) and the cleaner (the heads' keys; the root's two directories listed) | the read 11 ms at 1 000 artifacts, 38 at 10 000, 97 at 100 000 `[O 03 B]`, beside the queue; the two units some tenths of a second | |
 | In that pass, each id that `due` answers (an upload in progress, an expired artifact) | 3 to 4, no block unless it deletes | 17.5 to 22.4 ms `[O 03 B]`; for a deletion the row above | |
 
-**The upload path is Manure's write load.** One unit a chunk, so 9 to 18 chunks a second for the whole service while
-nothing else is in the queue, the file work aside: 9 to 18 MiB/s at the default chunk of 1 MiB, four times that at the
+Every unit that writes has the fence's read of 5.2, one point read of 5 to 8 ms, if Q-M1 is answered (a): it is
+counted in the chunk's row and adds that much to each of the others. With X2 it is one more row of the unit's one
+statement.
+
+**The upload path is Manure's write load.** One unit a chunk, so 8 to 16 chunks a second for the whole service while
+nothing else is in the queue, the file work aside: 8 to 16 MiB/s at the default chunk of 1 MiB, four times that at the
 largest chunk the configuration admits (4 MiB `[R Domain.scala:85]`). An artifact of 2 GiB is 2 048 chunks: two to four
 minutes of queue time. PostgreSQL was not measured here; Haystack's item commit, a unit of the same shape, takes 6.6 ms
 there against 84 ms on this store `[R haystack/server/README.md:364]`, so the same upload is of the order of 15 to 30 s
@@ -1394,7 +1399,7 @@ their own) touches the same imports as G3+ and is cheaper after it.
 | # | Question | Options and what each costs | Recommendation |
 |---|---|---|---|
 | Q-M1 | What replaces the root migration's client sample on ClickHouse (P6; 2.7, 5.2) | (a) **The fence**: every writing unit reads the binding's two rows and a process whose start accepted something else ends. One point read a writing unit (5 to 8 ms) until X2, then none. `migrate-root-identity` is no longer refused while a server idles elsewhere on the store; that server ends at its next write. Not stopped: file work of that server that is already inside a unit, its cleaner's above all (5.2); closed by time (no unit's file work outlives its bound; the command waits a minute between its two units) or by (b). The two cases that hold the sample become cases of the fence on the ClickHouse leg. (b) **Presence rows**: each process writes a row with a lease on the server's clock and renews it, and the commands refuse while another row's lease is alive. Keeps the sample's shape and its cases as written; costs a writing unit every ten seconds or so for each process (some 8 600 headers a day), a row of a process that died until its lease ends, and still (a) to be safe against a process that was paused. (c) **A store epoch in the engine**: a fourth `CHECK` of `control` over a persistent `Join` table that the migration raises. Its statements work: a block that names an older epoch is refused by the server, the epoch stays through a kill, and a service's user raises it with the grants it has `[O 01 D]`. No read in any unit; but it changes the engine's table for every service and the layout of stores that exist, which a service's user may not alter. (d) Nothing in the store: the operator, and the claim on the root | (a) |
-| Q-M2 | The upload path's throughput on ClickHouse (6.2) | (a) **As built**: 9 to 18 chunks a second for a service while nothing else is in the queue, about 22 with X2, and less by the worker's share where `embedding` is configured (Q-M8); said in the README; a deployment can raise `chunk_bytes` to 4 MiB, which clients follow `[R Http.scala:341, 349]`. (b) **Chunks beside each other, in groups**: chunks pass the process gate together and X3 commits several in one block. A design and a change of `Artifacts` with fault tests of the upload path; the gain ends at one `fsync` a chunk. (c) Receipts kept on the root instead of the store: another upload protocol, not a drop-in | (a) now, with a measurement on real files in S2-M2; (b) when a deployment needs it |
+| Q-M2 | The upload path's throughput on ClickHouse (6.2) | (a) **As built**: 8 to 16 chunks a second for a service while nothing else is in the queue, about 22 with X2, and less by the worker's share where `embedding` is configured (Q-M8); said in the README; a deployment can raise `chunk_bytes` to 4 MiB, which clients follow `[R Http.scala:341, 349]`. (b) **Chunks beside each other, in groups**: chunks pass the process gate together and X3 commits several in one block. A design and a change of `Artifacts` with fault tests of the upload path; the gain ends at one `fsync` a chunk. (c) Receipts kept on the root instead of the store: another upload protocol, not a drop-in | (a) now, with a measurement on real files in S2-M2; (b) when a deployment needs it |
 | Q-M3 | Readers beside each other (2.2) | (a) **By store**: PostgreSQL keeps its gate of one permit; ClickHouse gets readers together and a mutator alone. PostgreSQL unchanged. (b) One permit on both: nothing new to review; on ClickHouse each unit of a file request waits for the one before it at 15 to 75 ms, and a hosted file is two such units `[R Http.scala:484, 499]`, so a hosted page of 50 files takes 1.5 to 7.5 seconds. (c) Shared on both: PostgreSQL's readers then wait at the advisory lock while they hold a connection, which changes its behaviour under load | (a) |
 | Q-M4 | The cut-over (8.2): what protects the payload root from the store that was left | (a) **The tool retires the source by a row of the migration ledger**, after its verification: every build, earlier ones included, then ends its start at `schema`, before it recovers anything; and the tool refuses to run while PostgreSQL shows another client. Going back is a command that first retires the target and then reopens the source, so that never both start on the one root, and says what it costs. The tool writes one row to PostgreSQL, which Haystack's never does. Not stopped: a server that still runs on the source and that the sample does not see (another role, no connection at the two moments); an earlier build's root-identity commands; a database restored from an old backup. (a+) Beside (a), the retiring transaction renames `manure.artifacts`: from then on every statement of a server that still runs fails, its cleaner's first read included, whatever its build. A change of the source's schema, which going back undoes. (b) PostgreSQL untouched and a warning in the README: a start on the old store after the cut-over removes every artifact uploaded since. (c) A mark on the root that names the generation of the store that owns it, compared by every start: also covers an old backup of a database restored onto a live root, which is the same hazard on PostgreSQL alone today; a new protocol on the root. Beside it: whether the tool hashes every payload (`--verify-payloads`), as long as reading the root | (a), hashing optional; (a+) where servers on other kernels are how the service runs. (c) as a question of its own if restores are a concern |
 | Q-M5 | The semantic leg at Manure's shape (section 4) | (a) The exact scan, with a measurement in S2-M3 on a corpus shaped as a deployment's and the figure in the README; lexical-only deployments are not affected. (b) Refuse `embedding` with `storage: clickhouse` until that figure exists. (c) Fewer vectors: embed an artifact's name and tags and not each path, a new projection policy that changes what semantic search finds on both stores | (a); (c) if the figure is seconds |
@@ -1437,10 +1442,10 @@ above 16 MiB.
 - **The semantic scan at Manure's size**: the engine design's figure applied to a count of paths; no corpus.
 - **The worker's poll at Manure's size** is the retrieval adapter's figure at 1 030 sources scaled by the growth
   of another statement over a kind `[O 02 B]`; the claim's own statement was not run at 10 000 sources.
-- **The fence**: its statements were run `[O 01 E]`; the process's end, what a start remembers, the mode
-  `unsafe-off` were not built. What it does not stop (file work inside a unit that opened before the receipt) and
-  the rule of time that would close it are reasoned, not run. The epoch's statements were run on a table of their own `[O 01 D]`, not inside the
-  commit protocol and not under faults. Presence rows were not tried.
+- **The fence**: its statements were run `[O 01 E]`; the process's end, what a start remembers, the mode `unsafe-off`
+  were not built. What it does not stop (file work inside a unit that opened before the receipt) and the rule of time
+  that would close it are reasoned, not run. The epoch's statements were run on a table of their own `[O 01 D]`, not
+  inside the commit protocol and not under faults. Presence rows were not tried.
 - **`system.databases` and `system.tables`** were read by a user made in the experiment with the engine's five
   grants, on a server with its embedded configuration `[O 01 A]`; not on a server the managed provider configured.
 - **Deployment**: no native image was built with the ClickHouse modules for Manure; no module was evaluated with
