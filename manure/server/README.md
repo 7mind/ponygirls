@@ -61,9 +61,10 @@ alone). No name is decoded, so an entry that is not valid UTF-8 equals no kept n
 pin this: a kept name's prefixes, extensions and last-byte neighbours, invalid-UTF8 entries beside the kept names a
 decoder would make of them, names with one hash code, a kept name given twice, kept names no entry has, and none.
 The pass holds the directory's monitor from its validation to its sync, and every other operation on the root waits
-for it. While the kept names' hash codes differ, as those of artifact ids do, that time is linear in the directory's
-entries and in the kept names, plus the removals. Kept names that share one hash code share a bucket of the set and
-are compared one by one: at worst the scan of every kept name for every entry that the pass made before.
+for it. While few kept names share a hash code, that time is linear in the directory's entries and in the kept
+names, plus the removals. Artifact ids are random: two of them can share a hash code (there are 2^32 of those),
+but only by chance. Kept names that share one hash code share a bucket of the set and are compared one by one: at
+worst the scan of every kept name for every entry that the pass made before.
 
 ### Handle lifetime
 
@@ -143,7 +144,8 @@ The orphan pass compared every entry of the directory with one kept name after a
 number of artifacts, spent inside the directory's monitor. It looks each entry up in a set of the kept names'
 bytes instead ("The orphan pass" above). The pass was measured before and after, through `ConfinedDirectory` and
 the bridge on the JVM, over a directory in the shape of `live/` on ext4, with a program that is not kept in the
-tree. The best of three passes, on 2026-12-02 at a 1-minute load of 49 to 64 on 128 processors:
+tree. The best of three passes, and at 650,001 entries the range of two passes, on 2026-12-02 at a 1-minute load
+of 49 to 64 on 128 processors:
 
 | Entries of the directory | Before | After |
 |---|---|---|
