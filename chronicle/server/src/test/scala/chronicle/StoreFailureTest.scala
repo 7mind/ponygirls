@@ -135,7 +135,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
       assert(held.until.exists(_.isAfter(f.now)),s"$refused: a hold with an end: $held")
       assertRepeats(lane,job,refused,repeats.limit)
       val stageName=stage.fold("none")(_.toString)
-      assertEquals(lane.lines("job held").map(_.replaceAll("class=\\S+","class=C")),List(s"job held jobId=$job code=database-transient sqlState=none class=C stage=$stageName consecutive=1 nextAttemptAt=${held.until.get}"),refused.toString)
+      assertEquals(lane.lines("job held").map(_.replaceAll("class=\\S+","class=C")),List(s"job held jobId=$job code=database-transient sqlState=none class=C stage=$stageName consecutive=1 nextAttemptAt=${held.until.get} storageCode=conflict-with-writer"),refused.toString)
       assertEquals(lane.lines("job failed"),Nil,refused.toString)
       f.advance(Jobs.transientBackoff.delay(1))
       assert(lane.once(),s"$refused: the held job is claimed when its hold has ended")
@@ -436,9 +436,12 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
 
   // What the worker's lines of a failure name (the record of ports, section 10.7): `job claim failed`, `job failed`,
   // `job held` and `job failure not recorded`.
-  /** A failure a case's store raises, and how the worker's lines name it: by `exceptionClass` and `state`, the class
-    * of what the backend reported and the backend's own code (StorageFailure.reported, StorageFailure.state). */
-  private final case class Raised(name: String,raise: () => Throwable,exceptionClass: String,state: Option[String]) {
+  /** A failure a case's store raises, and how the worker's lines name it. `exceptionClass` and `state`: what the
+    * lines named before the stores' common vocabulary and name still, the class of what the backend reported and
+    * the backend's own code (StorageFailure.reported, StorageFailure.state). `storageCode`: the code of the
+    * failure's class in the stores' common vocabulary, which the lines name in a last field of that name; None for
+    * a failure whose lines have no such field. */
+  private final case class Raised(name: String,raise: () => Throwable,exceptionClass: String,state: Option[String],storageCode: Option[String]) {
     val failureClass: StorageFailureClass = StorageFailure.classOf(raise()).getOrElse(fail(s"$name is no storage failure"))
     /** How often the store raises it for the unit to fail with it: a refusal for another writer is made again. */
     def times: Int = if(failureClass==StorageFailureClass.ConflictWithWriter) repeats.limit+1 else 1
@@ -448,22 +451,34 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     def endsRecord: Boolean = !Worker.recordRetriedClasses(failureClass) && !Worker.repeatedClasses(failureClass)
     private val reported=s"exceptionClass=${java.util.regex.Pattern.quote(exceptionClass)} sqlState=${state.getOrElse("unavailable")}"
     private val recorded=s"sqlState=${state.getOrElse("none")} class=${exceptionClass.drop(exceptionClass.lastIndexOf('.')+1)}"
+    private val field=storageCode.fold("")(code => s" storageCode=$code")
     /** The lines, whole: the first three as regular expressions (the origin is a place in the code). */
-    def claimFailed: String = s"job claim failed code=worker-fault $reported origin=\\S+"
-    def charged(job: UUID): String = s"job failed jobId=$job code=worker-fault $reported origin=\\S+ reason=unknown httpStatus=unavailable"
-    def unrecorded(job: UUID,failureCode: String): String = s"job failure not recorded jobId=$job failureCode=$failureCode code=worker-fault $reported origin=\\S+"
-    def hold(job: UUID,next: java.time.Instant): String = s"job held jobId=$job code=database-transient $recorded stage=Annotation consecutive=1 nextAttemptAt=$next"
-    def last(job: UUID): String = s"job failed jobId=$job code=database-transient $recorded stage=Annotation consecutive=${Jobs.transientBackoff.limit} nextAttemptAt=none"
+    def claimFailed: String = s"job claim failed code=worker-fault $reported origin=\\S+$field"
+    def charged(job: UUID): String = s"job failed jobId=$job code=worker-fault $reported origin=\\S+ reason=unknown httpStatus=unavailable$field"
+    def unrecorded(job: UUID,failureCode: String): String = s"job failure not recorded jobId=$job failureCode=$failureCode code=worker-fault $reported origin=\\S+$field"
+    def hold(job: UUID,next: java.time.Instant): String = s"job held jobId=$job code=database-transient $recorded stage=Annotation consecutive=1 nextAttemptAt=$next$field"
+    def last(job: UUID): String = s"job failed jobId=$job code=database-transient $recorded stage=Annotation consecutive=${Jobs.transientBackoff.limit} nextAttemptAt=none$field"
   }
   /** Every class PostgreSQL raises, each in a failure of the JDBC runtime as PostgreSQL's adapter classifies it
-    * (PostgresFailures.failure): the lines name the runtime's failure and its SQLSTATE. */
+    * (PostgresFailures.failure): the lines name the runtime's failure and its SQLSTATE, and have no field more. */
   private val postgresFailures: List[Raised] = {
     import ponygirls.runtime.{JdbcFailure,RuntimeFailure}
     List[JdbcFailure | RuntimeFailure](JdbcFailure("database-unavailable",Some("08006")),RuntimeFailure("admission-timeout"),JdbcFailure("database-unavailable",Some("53300")),RuntimeFailure("runtime-closed"),
       JdbcFailure("database-unavailable",Some("57014")),JdbcFailure("database-unavailable",Some("55P03")),PostgresFailures.leftover(),JdbcFailure("deadline-expired",None),JdbcFailure("database-unavailable",Some("23505"))).map { error =>
       val state=error match { case jdbc: JdbcFailure => jdbc.sqlState; case _: RuntimeFailure => None }
-      Raised(s"PostgreSQL's ${PostgresFailures.classify(error)} (${error.getMessage}, ${state.getOrElse("no SQLSTATE")})",() => PostgresFailures.failure(error),error.getClass.getName,state)
+      Raised(s"PostgreSQL's ${PostgresFailures.classify(error)} (${error.getMessage}, ${state.getOrElse("no SQLSTATE")})",() => PostgresFailures.failure(error),error.getClass.getName,state,None)
     }
+  }
+  /** The classes of the stores' common vocabulary as a second store raises them: the common type, bare and with what
+    * its backend reported (then the line's other fields name that, and the class is in no other field), and for the
+    * two classes that only a second store raises also the failure an adapter classified. */
+  private val secondStoreFailures: List[Raised] = {
+    val common="ponygirls.storage.StorageFailure"; val classified=classOf[StoreRefusal].getName
+    val backend=new java.io.IOException("synthetic: what the backend reported")
+    List(Raised("conflict-with-writer",conflict(RaisedAs.Common),common,None,Some("conflict-with-writer")),Raised("conflict-with-writer, classified",conflict(RaisedAs.Classified),classified,None,Some("conflict-with-writer")),
+      Raised("unit-too-large",tooLarge(RaisedAs.Common),common,None,Some("unit-too-large")),Raised("unit-too-large, classified",tooLarge(RaisedAs.Classified),classified,None,Some("unit-too-large")),
+      Raised("unit-too-large, with what the backend reported",() => CommonFailure(CommonClass.UnitTooLarge,Some(backend)),"java.io.IOException",None,Some("unit-too-large")),
+      Raised("unit-too-long",() => CommonFailure(CommonClass.UnitTooLong,None),common,None,Some("unit-too-long")),Raised("outcome-unknown",() => CommonFailure(CommonClass.OutcomeUnknown,None),common,None,Some("outcome-unknown")))
   }
   private def matched(lines: List[String],expression: String,what: String)(using munit.Location): Unit = assert(lines.size==1 && lines.head.matches(expression),s"$what: one line $expression, found $lines")
   /** A claim that the store fails with `raised`: no job is processed, and the claim's line names the failure. */
@@ -518,13 +533,32 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     if(raised.endsRecord) unrecorded(Jobs.transientCode,new Lane(f,f.config)) { failures => failures.refuse(WindowWork,unavailable,1); failures.refuse(HoldTransient,raised.raise,1) }
   }
 
-  test("the worker's lines of a failure as PostgreSQL's adapter classifies it are what they were, for every class PostgreSQL raises: `job claim failed`, `job failed`, `job held` and `job failure not recorded` name the runtime's failure and its SQLSTATE, and nothing more") { withStore { f =>
+  test("the worker's lines of a failure as PostgreSQL's adapter classifies it are what they were, for every class PostgreSQL raises: `job claim failed`, `job failed`, `job held` and `job failure not recorded` name the runtime's failure and its SQLSTATE, and no field more") { withStore { f =>
     assertEquals(postgresFailures.map(_.failureClass).toSet,StorageFailureClass.values.toSet--StorageFailureClass.beyondPostgres,"every class PostgreSQL raises")
     postgresFailures.foreach { raised =>
       claimLine(f,raised)
       if(raised.held) heldLines(f,raised) else chargedLine(f,raised)
       unrecordedLines(f,raised)
     }
+  }}
+
+  test("`job claim failed` names the class's code of a claim's failure in the stores' common vocabulary, in a last field storageCode: a refusal beyond the repeats, a unit too large, too long, and an unknown outcome") { withStore { f =>
+    secondStoreFailures.foreach(claimLine(f,_))
+  }}
+
+  test("`job failed` names the class's code of a charged failure in the stores' common vocabulary: a job that fails for a unit too large, or for an unknown outcome, is told from a fault") { withStore { f =>
+    assertEquals(secondStoreFailures.filterNot(_.held).map(_.name),List("unit-too-large","unit-too-large, classified","unit-too-large, with what the backend reported","outcome-unknown"))
+    secondStoreFailures.filterNot(_.held).foreach(chargedLine(f,_))
+  }}
+
+  test("`job held`, and `job failed` after the last hold in a row, name the class's code of the failure that is not charged: a refusal beyond the repeats and a unit that ran too long") { withStore { f =>
+    assertEquals(secondStoreFailures.filter(_.held).map(_.name),List("conflict-with-writer","conflict-with-writer, classified","unit-too-long"))
+    secondStoreFailures.filter(_.held).foreach(heldLines(f,_))
+  }}
+
+  test("`job failure not recorded` names the class's code of the record's failure: a record of a charged failure refused beyond the repeats, too large, too long or of an unknown outcome, and a hold's record refused as too large") { withStore { f =>
+    assertEquals(secondStoreFailures.filter(_.endsRecord).map(_.name),List("unit-too-large","unit-too-large, classified","unit-too-large, with what the backend reported"))
+    secondStoreFailures.foreach(unrecordedLines(f,_))
   }}
 
   // Every class a second store raises, as it raises it, and the classes it shares with PostgreSQL as an adapter classifies them.
