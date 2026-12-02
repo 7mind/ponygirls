@@ -12,8 +12,8 @@
 -- in which its tables do not resolve.
 --   revisions, heads, published: the stored revisions that have their archive projection (every revision of a started
 --     server has; `revisions.without_projection` counts the others, whose start is not judged); of them the head
---     revisions of the sources that are not purged; and the revisions of published generations, whose starts are the
---     ones the time filters compare.
+--     revisions of the sources; and the revisions of published generations, whose starts are the ones the time filters
+--     compare. A purged source has no revision left.
 --   <set>.with_start: of them, those with a start.
 --   <set>.outside: of those, the starts outside the domain: a text that PostgreSQL's cast to timestamptz, the definition
 --     of the time rule, does not read, or that is not an instant's text.
@@ -29,8 +29,8 @@
 --     start is outside the domain (see above).
 --   info.revisions.second_60_placed: the starts inside the domain with a second 60 (no fraction of a microsecond): the
 --     time filters read one as the start of the next minute, the archive's last timestamp as the second 59.
--- Tested by chronicle/server/src/test/scala/chronicle/StartTimeDomainCheckTest.scala: an empty database, and one with
--- planted starts of every kind.
+-- Tested by chronicle/server/src/test/scala/chronicle/StartTimeDomainCheckTest.scala: an empty database, one with
+-- planted starts of every kind, and a database without the service's tables.
 \set ON_ERROR_STOP on
 \pset pager off
 \pset format unaligned
@@ -57,8 +57,8 @@ SELECT 'STD.database', current_database();
 -- seconds and at most nine digits of a fraction; Z or an offset with minutes and, optionally, seconds; the letters in
 -- either case. Nested CASE: SQL does not fix the order in which AND evaluates, CASE does.
 WITH starts AS MATERIALIZED (
-  SELECT 'revision' AS source, s.owner, s.revision = i.revision AND NOT s.tombstone AS head,
-         g.id IS NOT NULL AND g.revision = i.revision AND NOT s.tombstone AS published, i.metadata->>'startedAt' AS started
+  SELECT 'revision' AS source, s.owner, s.revision = i.revision AS head,
+         g.id IS NOT NULL AND g.revision = i.revision AS published, i.metadata->>'startedAt' AS started
   FROM ch_revision_info i JOIN ch_sources s ON s.id = i.session_id LEFT JOIN ch_generations g ON g.id = s.published
   UNION ALL
   SELECT 'upload', u.owner, false, false, u.declaration #>> '{metadata,startedAt}' FROM ch_uploads u WHERE u.phase = 'Open' AND u.expires_at > clock_timestamp()
