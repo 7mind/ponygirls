@@ -531,7 +531,12 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     // A control character travels in seven bytes in a message's value and in six in its fold; a letter in one in each.
     tooLarge(texts("short", "\u0001" * 8000), "8,000 control characters are 104,000 bytes of a row")
     tooLarge(texts("x" * 50001), "50,001 letters are 100,002 bytes and more of a row")
+    // A message is measured by its stored value, whichever of its fields is long: no rule of a request bounds a timestamp.
+    def stamped(timestamp: String): IngestRequest = { val short = texts("short"); short.copy(messages = short.messages.map(_.copy(timestamp = Some(timestamp)))) }
+    tooLarge(stamped("9" * 100001), "a short text under a timestamp of 100,001 digits is more than 100,000 bytes of a row")
+    tooLarge(stamped("\u0001" * 15000), "a timestamp of 15,000 control characters travels in 105,000 bytes")
     assertEquals(storage.messages("a", storage.ingest("a", texts("short", "\u0001" * 7000, "x" * 49000)).sessionId, 0, 100, None).messages.map(_.text.length), List(5, 7000, 49000))
+    assertEquals(storage.messages("a", storage.ingest("a", stamped("9" * 99000)).sessionId, 0, 100, None).messages.map(_.timestamp.map(_.length)), List(Some(99000)))
     // A raw record of 30,000 escaped quotes, which is no message, travels in four bytes for each of them.
     val short = revision(identity(), 0, List("q" -> "short"))
     val long = file("session.jsonl", List(header, line("q", "short"), line("extra", "\"" * 30000)))
