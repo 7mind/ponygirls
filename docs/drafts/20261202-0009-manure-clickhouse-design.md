@@ -48,6 +48,13 @@ engine's statements over HTTP, as its own design's experiments do.
    name `[R manure/backend/src/main/scala/manure/Payloads.scala:147-150]`. The tool therefore retires the source,
    by a row of the migration ledger, which every build refuses before it recovers anything, earlier builds
    included (question Q-M4).
+7. Two bounds of the engine that PostgreSQL does not have shape the rest (2.5, 2.6): a unit ends within 60 s and
+   changes at most about a million row versions. Three of Manure's units ask the store once for each file of a
+   manifest or read every artifact whole (a repair, `status`, the cleaner), and four removals grow under no limit
+   of the configuration (a credential's grants among them: unbounded, a sign-out could be refused and the
+   credential stay live). So the adapter reads an artifact's receipts once in a unit, the port gains a read of the
+   ids alone, the removals proceed in parts, and a start passes by an upload whose repair is too long instead of
+   ending.
 
 **What must change in the ports first** (slice S2-PM; PostgreSQL's statements unchanged, shown by a trace):
 `Metadata.read` over `MetadataReads`, `SearchStore.read` over `SearchReads`, `AuthReads.reconciled`, a read of the
@@ -556,7 +563,8 @@ read again `[R RootMigrationPlan.scala:36, 58-60]`.
   still stored is refused from then on; a patch changes the visibility only in its last unit; a rotation's
   leftover grants are refused; a deletion removes the artifact in its last unit, and one that is interrupted
   between two parts leaves the artifact readable and is completed when made again; a deletion of an artifact with
-  more snapshots than a part is not found by a query after its first part and is found again after a start;
+  more snapshots than a part, interrupted after its first part, leaves it served by its id, not found by a query,
+  and found again after a start;
   `sweepGrants` asked again while it answers `true`. On PostgreSQL the trace shows that no such later unit runs.
 - **The gate**: the contract suites on memory once more with the *shared* kind, so that the kind ClickHouse will
   run is exercised before the store exists: a deletion beside readers of the same artifact answers `200` or `404`,
