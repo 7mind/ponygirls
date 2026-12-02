@@ -130,6 +130,7 @@ object PowerLossAcceptance {
     private var (cycles, cutsFired, lostUnits, lostCycles, tokensProbed, tokensLost, resent, resentRefused, slotGaps) = (0, 0, 0, 0, 0, 0, 0, 0, 0L)
     private val inDoubt = new AtomicInteger
     private var mostDetached = 0L
+    private var repairs = 0
     private val wrote = new ConcurrentHashMap[String, Written]
     private val fresh = new java.util.concurrent.ConcurrentLinkedQueue[String]
     private val sampler = new Random(seed + 7)
@@ -544,6 +545,7 @@ object PowerLossAcceptance {
         if (stuck.nonEmpty) throw new Finding(s"${stuck.mkString(", ")} did not end within $JoinBound of the cut")
       }
       say(s"cycle $cycles, $point: $described; ${committed.get - before} units committed in the cycle")
+      if (described.contains("e2fsck")) repairs += 1
       val (lost, found) = audit(s"after cycle $cycles")
       val problems = found ++ Option(fault.get).map(failure => s"an engine failed: $failure") ++ failed.map(_.getMessage) ++ operator
       if (lost.nonEmpty || problems.nonEmpty) {
@@ -651,6 +653,7 @@ object PowerLossAcceptance {
         s"units told `outcome-unknown` ${inDoubt.get}; gaps in the slot numbers at the end $slotGaps")
       say(s"tokens of the slot acknowledged last before the server went away and of the two below it, asked straight after the start, by point (asked, still in the window): ${window.map { case (point, (probed, held)) => s"$point $probed, $held" }.mkString("; ")}")
       say(s"blocks acknowledged before the server went away and sent again as they were sent: $resent, refused by the constraint `registered` (deduplication is not asked): $resentRefused")
+      say(s"cuts after which the kernel refused the file system until e2fsck repaired it (a write torn inside the journal): $repairs")
       say(s"armed cuts that came, by point (cuts, of which while the call they were armed for had not returned): ${if (inFlight.isEmpty) "none" else inFlight.map { case (point, (cuts, inside)) => s"$point $cuts, $inside" }.mkString("; ")}")
       say(s"parts detached in the test's database, by table and reason: ${if (detached.isEmpty) "none" else detached.map((key, parts) => s"$key: $parts").mkString("; ")}; most at one start: $mostDetached")
       serverLines.toList.sortBy(-_._2._1).take(12).foreach { case (_, (times, example)) => say(s"server log, $times times, e.g.: $example") }

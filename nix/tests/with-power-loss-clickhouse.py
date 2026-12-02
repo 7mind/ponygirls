@@ -94,6 +94,10 @@ def fusermount():
     raise owned.Usage('the host needs /dev/fuse and a setuid fusermount3 (the fuse3 package of the distribution)')
 
 
+class Refused(RuntimeError):
+    """The file system process took the mount point and its kernel did not mount the image."""
+
+
 class Disk:
     """The image, its mount and the switch. Only the lklfuse process started here is ever signalled, and only while it
     is unreaped; only the mount point made here is ever unmounted."""
@@ -137,7 +141,11 @@ class Disk:
             if not self.alive() or time.monotonic()-started>MOUNT_SECONDS:
                 raise RuntimeError(f'the file system did not mount within {MOUNT_SECONDS}s: {self.diagnostics()}')
             time.sleep(0.005)
-        (self.mount_point/'data').mkdir(exist_ok=True)
+        try: (self.mount_point/'data').mkdir(exist_ok=True)
+        except OSError as failure:
+            # The kernel inside refused the file system: its last lines say why.
+            said=self.output.read_text(errors='replace').strip().splitlines()[-3:]
+            raise Refused(f'{failure.strerror}: '+' | '.join(' '.join(line.split()) for line in said))
         return time.monotonic()-started
 
     def diagnostics(self): return ' '.join(self.output.read_text(errors='replace')[-1500:].split())
@@ -179,6 +187,8 @@ class PowerLossServer(owned.NativeServer):
         self.process=None
         self.starts=0
         self.cuts=0
+        self.checks=0
+        self.evidence=None
 
     def start(self):
         self.starts+=1
@@ -205,12 +215,25 @@ class PowerLossServer(owned.NativeServer):
     def group(self): return self.process.pid if self.unreaped() else 0
 
     def after_cut(self):
-        """The power is gone: the file system process has ended. The server ends, the disk is mounted again."""
+        """The power is gone: the file system process has ended. The server ends, the disk is mounted again; returns
+        the seconds of the mount. When the kernel refuses the image (a write torn inside a commit block of the
+        journal leaves a transaction that ext4 calls corrupt), e2fsck is run on it, as on a machine that does not
+        come up, and what the kernel and e2fsck said is added to the answer and kept beside the logs."""
         self.kill()
         self.disk.kill()
         self.disk.unmount()
         self.cuts+=1
-        return self.disk.mount()
+        try: return f'{self.disk.mount():.3f}'
+        except Refused as refused:
+            self.disk.kill()
+            self.disk.unmount()
+            self.checks+=1
+            done=subprocess.run([self.disk.tools/'bin/e2fsck','-f','-y',self.disk.image],stdin=subprocess.DEVNULL,capture_output=True,text=True)
+            report=f'{refused}\n\ne2fsck -f -y, exit {done.returncode}:\n{done.stdout}{done.stderr}'
+            (self.logs/f'e2fsck.{self.checks}.log').write_text(report)
+            if self.evidence is not None: (self.evidence/f'e2fsck.{self.checks}.log').write_text(report)
+            if done.returncode>=4: raise RuntimeError(f'the file system does not mount ({refused}) and e2fsck did not repair it (exit {done.returncode})')
+            return f'{self.disk.mount():.3f} after the kernel refused the file system ({refused}) and e2fsck repaired it (exit {done.returncode})'
 
     def control(self,line):
         verb,*arguments=line.split()
@@ -228,7 +251,7 @@ class PowerLossServer(owned.NativeServer):
             mount=self.after_cut()
             log=self.logs/f'server.{self.starts}.log'
             answered=int(log.exists() and 'Ready for connections' in log.read_text(errors='replace'))
-            return f'writes={writes} answered={answered} mount={mount:.3f}'
+            return f'writes={writes} answered={answered} mount={mount}'
         if verb=='force-restore' and not arguments:
             (self.data/'flags').mkdir(exist_ok=True)
             (self.data/'flags'/'force_restore_data').touch()
@@ -240,7 +263,7 @@ class PowerLossServer(owned.NativeServer):
             if not self.disk.alive(): raise RuntimeError('the disk has no power')
             state=self.disk.state()
             self.disk.kill()
-            return f'events={state["events"]} flushes={state["flushes"]} mount={self.after_cut():.3f}'
+            return f'events={state["events"]} flushes={state["flushes"]} mount={self.after_cut()}'
         if verb=='arm' and len(arguments)==2:
             return f'events={self.disk.arm(*map(int,arguments),self.group())}'
         if verb=='settle' and len(arguments)==1:
@@ -253,7 +276,7 @@ class PowerLossServer(owned.NativeServer):
             state=self.disk.state()
             if state['fired_event']==0: raise RuntimeError(f'the file system process ended by itself: {self.disk.diagnostics()}')
             fired=' '.join(f'{name[6:]}={state[name]}' for name in ('fired_event','fired_offset','fired_length','fired_written'))
-            return f'fired {fired} kind={EVENT_KINDS[state["fired_kind"]]} mount={self.after_cut():.3f}'
+            return f'fired {fired} kind={EVENT_KINDS[state["fired_kind"]]} mount={self.after_cut()}'
         if verb=='keep' and len(arguments)==1 and self.evidence is not None:
             kept=self.evidence/arguments[0]
             (kept/'logs').mkdir(parents=True,exist_ok=True)
