@@ -782,7 +782,14 @@ storage its service uses, whatever store and wrappers lie beneath, and a case in
 thread that is running the work of a unit fails. Haystack's and Blabber's suites run every case under it, and
 Haystack runs this contract on the account storage of each of its stores as a server opens it
 (`haystack.auth.AccountPlaneLegContract`: in memory, PostgreSQL through the server's pool, ClickHouse in the server's
-layout).
+layout). A fixture whose runtime has a hasher that is not PBKDF2 passes it through `UnitsOpen.hasher`, or the guard
+sees none of its derivations (Haystack's `AccountHttpContract` does). Blabber's three legs carry the guard for every
+case and one case of their own (a sign-in through Blabber's routes makes its one derivation with no unit of work
+open), and not this contract: on them the account storage is this module's own, `MemoryAccountStorage` on the
+in-memory and the batching leg and `SharedAccountStorage` on PostgreSQL, which the contract's own legs run on, and the
+wrappers that make the legs differ (the store that writes later, the store that fails) are around the chat store,
+which no sign-in enters. What Blabber composes of its own on PostgreSQL, the pool with a connection for each unit and
+its identity history, the contract does not run on.
 
 Existing cases whose assertion or arrangement changed with Q266 (the diff of the change against its base, every test
 source of it; every other existing case was adapted in its calls only, by passing the derivations made before its
