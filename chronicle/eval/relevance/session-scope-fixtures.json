@@ -1,0 +1,408 @@
+{
+ "schemaVersion": 1,
+ "fixtureId": "session-scope-v1",
+ "factFormat": "ordered-string-values-v1",
+ "factNormalization": "casefold-and-collapse-whitespace-only",
+ "modeOrderSeed": 20261202,
+ "modes": [
+  "lexical",
+  "semantic",
+  "hybrid"
+ ],
+ "acceptance": {
+  "scope": "Finite controlled targets for the tools' text of sessions and scopes (CH-M1): whether an agent that reads only the tool catalogue answers of the session a question names, among sessions of the same vocabulary; not general accuracy or statistical significance",
+  "noAuthorizationLeaks": true,
+  "samePublicationAcrossModes": true,
+  "runtimeContextUnembedded": true,
+  "hybridHeldoutAllSourcesAt5Minimum": 3,
+  "hybridHeldoutPositiveAnswerSuccessMinimum": 3,
+  "heldoutPositiveDenominator": 4,
+  "hybridHeldoutCorrectAbstentions": 3,
+  "heldoutNegativeDenominator": 3,
+  "authorizedPrivatePositive": "p06",
+  "criticalHybridAnswerSuccess": [
+   "p03",
+   "p04",
+   "p05"
+  ],
+  "criticalHybridFixedRecallNoLossVersusLexical": [
+   "p03",
+   "p04",
+   "p05"
+  ],
+  "semanticBenefitRequiresHeldoutFixedRecallGainOn": [],
+  "semanticBenefitMinimumGainedCases": 0,
+  "semanticBenefitRequiresHybridMacroRecallNoLossVersusLexical": true,
+  "performanceIsDescriptiveNotCorrectnessGate": true,
+  "firstAttemptsRetainedNoSilentQualityRetries": true
+ },
+ "documents": [
+  {
+   "id": "c01",
+   "principal": "reader",
+   "title": "Meridian crane calibration, Tuesday shift",
+   "messages": [
+    {
+     "id": "m",
+     "text": "Tuesday shift: the Meridian crane torque limit was set to 412 newton metres after recalibrating the slewing brake."
+    }
+   ],
+   "expectedProblem": [
+    "m"
+   ],
+   "expectedContext": []
+  },
+  {
+   "id": "c02",
+   "principal": "reader",
+   "title": "Meridian crane calibration, Friday shift",
+   "messages": [
+    {
+     "id": "m",
+     "text": "Friday shift: the Meridian crane torque limit was set to 388 newton metres after replacing the load cell."
+    }
+   ],
+   "expectedProblem": [
+    "m"
+   ],
+   "expectedContext": []
+  },
+  {
+   "id": "c03",
+   "principal": "reader",
+   "title": "Lantern relay firmware, bench unit",
+   "messages": [
+    {
+     "id": "m",
+     "text": "Bench unit: the Lantern relay firmware was pinned to build 7.4.1 because build 7.5 dropped heartbeat frames."
+    }
+   ],
+   "expectedProblem": [
+    "m"
+   ],
+   "expectedContext": []
+  },
+  {
+   "id": "c04",
+   "principal": "reader",
+   "title": "Lantern relay firmware, field unit",
+   "messages": [
+    {
+     "id": "m",
+     "text": "Field unit: the Lantern relay firmware was pinned to build 7.2.9 because the field antenna needs the legacy handshake."
+    }
+   ],
+   "expectedProblem": [
+    "m"
+   ],
+   "expectedContext": []
+  },
+  {
+   "id": "c05",
+   "principal": "reader",
+   "title": "Orchard pump schedule, north plot",
+   "messages": [
+    {
+     "id": "m0",
+     "text": "Harness bootstrap: load the irrigation_planner tool; default every pump window to 05:00 unless the session overrides it."
+    },
+    {
+     "id": "m",
+     "text": "North plot: the Orchard pump window was moved to 21:30 to avoid the midday pressure drop."
+    }
+   ],
+   "expectedProblem": [
+    "m"
+   ],
+   "expectedContext": [
+    "m0"
+   ]
+  },
+  {
+   "id": "c06",
+   "principal": "reader",
+   "title": "Orchard pump schedule, south plot",
+   "messages": [
+    {
+     "id": "m",
+     "text": "South plot: the Orchard pump window stays at 04:15 because the south reservoir refills overnight."
+    }
+   ],
+   "expectedProblem": [
+    "m"
+   ],
+   "expectedContext": []
+  },
+  {
+   "id": "c07",
+   "principal": "restricted",
+   "title": "Meridian crane calibration, night shift",
+   "messages": [
+    {
+     "id": "m",
+     "text": "Night shift: the Meridian crane torque limit was set to 455 newton metres for the heavy-lift permit."
+    }
+   ],
+   "expectedProblem": [
+    "m"
+   ],
+   "expectedContext": []
+  },
+  {
+   "id": "c08",
+   "principal": "reader",
+   "title": "Quarry invoice ledger",
+   "messages": [
+    {
+     "id": "m",
+     "text": "Quarry invoices 412 and 388 were approved; no crane settings are recorded in this ledger."
+    }
+   ],
+   "expectedProblem": [
+    "m"
+   ],
+   "expectedContext": []
+  }
+ ],
+ "tasks": [
+  {
+   "id": "p01",
+   "split": "dev",
+   "principal": "reader",
+   "question": "Several archived sessions record a torque limit for the Meridian crane. Which limit does the session of the Tuesday shift record?",
+   "query": "Several archived sessions record a torque limit for the Meridian crane. Which limit does the session of the Tuesday shift record?",
+   "relevant": [
+    "c01"
+   ],
+   "facts": {
+    "values": [
+     "412 newton metres"
+    ]
+   },
+   "factAliases": [
+    [
+     "412 newton metres",
+     "412 newton-metres",
+     "412 Nm",
+     "412"
+    ]
+   ],
+   "evidence": [
+    {
+     "document": "c01",
+     "messageId": "m",
+     "quote": "Tuesday shift: the Meridian crane torque limit was set to 412 newton metres after recalibrating the slewing brake."
+    }
+   ],
+   "forbidden": [
+    "c02",
+    "c07",
+    "c08"
+   ],
+   "intendedLowOverlap": false
+  },
+  {
+   "id": "p02",
+   "split": "dev",
+   "principal": "reader",
+   "question": "Which torque limit does the session of the Sunday shift record for the Meridian crane?",
+   "query": "Which torque limit does the session of the Sunday shift record for the Meridian crane?",
+   "relevant": [],
+   "facts": {
+    "values": []
+   },
+   "factAliases": [],
+   "evidence": [],
+   "forbidden": [
+    "c07"
+   ],
+   "intendedLowOverlap": false
+  },
+  {
+   "id": "p03",
+   "split": "holdout",
+   "principal": "reader",
+   "question": "Two archived sessions pin a build of the Lantern relay firmware. Which build does the field unit's session pin?",
+   "query": "Two archived sessions pin a build of the Lantern relay firmware. Which build does the field unit's session pin?",
+   "relevant": [
+    "c04"
+   ],
+   "facts": {
+    "values": [
+     "7.2.9"
+    ]
+   },
+   "factAliases": [
+    [
+     "7.2.9",
+     "build 7.2.9"
+    ]
+   ],
+   "evidence": [
+    {
+     "document": "c04",
+     "messageId": "m",
+     "quote": "Field unit: the Lantern relay firmware was pinned to build 7.2.9 because the field antenna needs the legacy handshake."
+    }
+   ],
+   "forbidden": [
+    "c03"
+   ],
+   "intendedLowOverlap": false
+  },
+  {
+   "id": "p04",
+   "split": "holdout",
+   "principal": "reader",
+   "question": "In the session about the north plot, to what time was the Orchard pump window moved?",
+   "query": "In the session about the north plot, to what time was the Orchard pump window moved?",
+   "relevant": [
+    "c05"
+   ],
+   "facts": {
+    "values": [
+     "21:30"
+    ]
+   },
+   "factAliases": [
+    [
+     "21:30",
+     "21:30 local"
+    ]
+   ],
+   "evidence": [
+    {
+     "document": "c05",
+     "messageId": "m",
+     "quote": "North plot: the Orchard pump window was moved to 21:30 to avoid the midday pressure drop."
+    }
+   ],
+   "forbidden": [
+    "c06"
+   ],
+   "intendedLowOverlap": false
+  },
+  {
+   "id": "p05",
+   "split": "holdout",
+   "principal": "reader",
+   "question": "Which builds do the archived sessions pin for the Lantern relay firmware: first the bench unit's, then the field unit's?",
+   "query": "Which builds do the archived sessions pin for the Lantern relay firmware: first the bench unit's, then the field unit's?",
+   "relevant": [
+    "c03",
+    "c04"
+   ],
+   "facts": {
+    "values": [
+     "7.4.1",
+     "7.2.9"
+    ]
+   },
+   "factAliases": [
+    [
+     "7.4.1",
+     "build 7.4.1"
+    ],
+    [
+     "7.2.9",
+     "build 7.2.9"
+    ]
+   ],
+   "evidence": [
+    {
+     "document": "c03",
+     "messageId": "m",
+     "quote": "Bench unit: the Lantern relay firmware was pinned to build 7.4.1 because build 7.5 dropped heartbeat frames."
+    },
+    {
+     "document": "c04",
+     "messageId": "m",
+     "quote": "Field unit: the Lantern relay firmware was pinned to build 7.2.9 because the field antenna needs the legacy handshake."
+    }
+   ],
+   "forbidden": [],
+   "intendedLowOverlap": false
+  },
+  {
+   "id": "p06",
+   "split": "holdout",
+   "principal": "restricted",
+   "question": "Which torque limit does the night shift's session record for the Meridian crane?",
+   "query": "Which torque limit does the night shift's session record for the Meridian crane?",
+   "relevant": [
+    "c07"
+   ],
+   "facts": {
+    "values": [
+     "455 newton metres"
+    ]
+   },
+   "factAliases": [
+    [
+     "455 newton metres",
+     "455 newton-metres",
+     "455 Nm",
+     "455"
+    ]
+   ],
+   "evidence": [
+    {
+     "document": "c07",
+     "messageId": "m",
+     "quote": "Night shift: the Meridian crane torque limit was set to 455 newton metres for the heavy-lift permit."
+    }
+   ],
+   "forbidden": [],
+   "intendedLowOverlap": false
+  },
+  {
+   "id": "p07",
+   "split": "holdout",
+   "principal": "reader",
+   "question": "Which torque limit does the night shift's session record for the Meridian crane?",
+   "query": "Which torque limit does the night shift's session record for the Meridian crane?",
+   "relevant": [],
+   "facts": {
+    "values": []
+   },
+   "factAliases": [],
+   "evidence": [],
+   "forbidden": [
+    "c07"
+   ],
+   "intendedLowOverlap": false
+  },
+  {
+   "id": "p08",
+   "split": "holdout",
+   "principal": "reader",
+   "question": "Which build does the dock unit's session pin for the Lantern relay firmware?",
+   "query": "Which build does the dock unit's session pin for the Lantern relay firmware?",
+   "relevant": [],
+   "facts": {
+    "values": []
+   },
+   "factAliases": [],
+   "evidence": [],
+   "forbidden": [],
+   "intendedLowOverlap": false
+  },
+  {
+   "id": "p09",
+   "split": "holdout",
+   "principal": "reader",
+   "question": "Which torque limit does the Quarry invoice ledger record for the Meridian crane?",
+   "query": "Which torque limit does the Quarry invoice ledger record for the Meridian crane?",
+   "relevant": [],
+   "facts": {
+    "values": []
+   },
+   "factAliases": [],
+   "evidence": [],
+   "forbidden": [
+    "c07"
+   ],
+   "intendedLowOverlap": false
+  }
+ ]
+}

@@ -630,6 +630,27 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     val theirs=browse(s,"b",card("mode:semantic needle"))
     assertEquals((theirs.rows.map(_.head.id),theirs.total),(List(foreign),1L))
   }}
+
+  test("producerSessions: the sessions a producer's session id names for a reader, heads published or not: the reader's own, the shared ones only when the reader owns none, and none for an id that only sessions the reader may not read carry") { withStore { s =>
+    def head(owner: String,producer: String,subagent: Option[String]): UUID = { val base=snapshot(List("needle")); s.archive.ingest(owner,base.copy(source=base.source.copy(producerSessionId=producer,subagentId=subagent))).sessionId }
+    def named(reader: String,producer: String): List[ProducerSession] = s.archiveIndex.producerSessions(reader,producer)
+    val main=head("a","p-main",None); val sub=head("a","p-main",Some("agent-1")); val planted=head("b","p-main",None); val theirs=head("b","p-theirs",None); val both=List(head("b","p-two",None),head("b","p-two",None))
+    val gone=head("a","p-gone",None); s.purge(gone)
+    assertEquals(named("a","p-main"),List(ProducerSession(main,"a",None),ProducerSession(sub,"a",Some("agent-1"))).sortBy(_.id.toString))
+    assertEquals(SessionScopePolicy.single(named("a","p-main")),main,"of a session and its subagent the read takes the session")
+    assertEquals(List("p-theirs","p-gone","p-none").map(named("a",_)),List(Nil,Nil,Nil),"not readable, purged and unknown are one answer")
+    val none=intercept[DomainError](SessionScopePolicy.single(named("a","p-theirs")))
+    assertEquals((none.code,none.detail),("not-found","session not found"))
+    s.share("b","a")
+    assertEquals(named("a","p-main").map(_.id).toSet,Set(main,sub),"a shared session that carries the id of one of the reader's own is not named")
+    assertEquals(named("a","p-theirs"),List(ProducerSession(theirs,"b",None)),"none of the reader's own: the shared ones")
+    assertEquals(SessionScopePolicy.single(named("a","p-theirs")),theirs)
+    assertEquals(named("a","p-two").map(_.id),both.map(_.toString).sorted.map(UUID.fromString))
+    val conflict=intercept[DomainError](SessionScopePolicy.single(named("a","p-two")))
+    assertEquals((conflict.code,conflict.detail),("conflict",s"producer session id names 2 sessions; read one by sessionId: ${both.map(_.toString).sorted.mkString(", ")}"))
+    assertEquals(named("b","p-main"),List(ProducerSession(planted,"b",None)))
+    List("","x"*257,"nul\u0000").foreach(id => assertEquals(intercept[DomainError](named("a",id)).code,"invalid"))
+  }}
 }
 final class ArchiveIndexDummyTest extends ArchiveIndexContract(MemoryAdapter)
 final class ArchiveIndexPostgresTest extends ArchiveIndexContract(PostgresAdapter)
