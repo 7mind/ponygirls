@@ -642,7 +642,11 @@ replica), like the pull signals.
   ids). `PostgresBlabberStorage` is one database for all of it (with `PostgresChatStore`, the only classes that name
   JDBC outside `Main` and `Config`); `MemoryBlabberStorage`, in main code and for tests and experiments only, runs
   every unit of its chat store and of its account storage under one lock, as a store with one writer does, so that a
-  chat unit reads the account rows and an account unit the chat state without a unit of the other store.
+  chat unit reads the account rows and an account unit the chat state without a unit of the other store. What the
+  schema refuses of a room, a participant or a message by the row alone (a room out of shape, columns that do not
+  match the kind, a recipient named twice), the in-memory store refuses through `storage.RowChecks`, one object for
+  every store that has no schema of its own; what takes other rows to decide (uniqueness, the head) each store keeps
+  itself.
 - **The store behind a port.** The service, the routes and the live hub know the chat store as `ChatStore` only
   (`server/src/main/scala/blabber/storage/ChatStore.scala`), whose sentences name guarantees and no mechanism: a unit of
   work that may write (`transaction`), one that only reads (`read`, over a view without a write: history, the roster,
@@ -903,7 +907,9 @@ drives the worker starts at the time of the run (the library judges a claim's ex
 behavioural contract (`server/src/test/scala/blabber/application/*Contract.scala`) runs against the hand-written
 in-memory store and against PostgreSQL, with callers of both credential kinds; `PostgresSemanticsSuite` holds what only
 PostgreSQL can show (row locks, commit order, races of posts, says, topics, archives and read marks, schema refusals, the
-two admissions); the HTTP suites run the real routes with the account layer as `Main` wires it (`auth.AccountLayer`),
+two admissions); the refusal of a row that breaks an invariant by itself is asked of every store through the port
+(`ChatStoreContract`: twenty-three such writes, each refused and nothing of its unit kept) and of the shared checks
+clause by clause (`storage.RowChecksSuite`); the HTTP suites run the real routes with the account layer as `Main` wires it (`auth.AccountLayer`),
 its people signed in with their invented passwords on the account plane, on the in-memory store and the shared
 module's in-memory account store, once behind an Ember listener built as `Main` builds it. `AccountsContract` (both
 stores, `MemoryAccountsSuite` and `PostgresAccountsSuite`, the PostgreSQL one with the shared tables and Blabber's

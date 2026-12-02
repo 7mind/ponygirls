@@ -234,6 +234,67 @@ abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
     })
   }
 
+  check("a store refuses, by throwing, a write whose row breaks an invariant of the row itself, and nothing of the refused unit of work exists: a room out of shape, a participant whose columns do not match its kind, a message whose columns do not match its kind, a recipient named twice") { store =>
+    val described = agentOf("pi:x1")
+    def carol(kind: ParticipantKind, nick: String, displayName: String, agent: Option[AgentInfo], sessionKey: Option[String], accept: Accept): NewParticipant =
+      NewParticipant(MainRoom, "carol", nick, kind, displayName, agent, sessionKey, "", accept, 0, None, Start)
+    /** Appends `message` at the head the unit finds. */
+    def appended(message: Message, requestId: Option[String])(t: ChatTransaction): Unit = {
+      val found = t.lockRoom(MainRoom).getOrElse(fail("the room is absent"))
+      t.appendMessage(message.copy(seq = found.lastSeq + 1), requestId, Vector.empty)
+    }
+    for {
+      alice <- agent(store, MainRoom, "alice", "pi:a1", "api")
+      bob <- store.transaction(_.insertParticipant(NewParticipant(MainRoom, "bob", Syntax.PersonNick, ParticipantKind.Human, "Bob", None, None, "", Accept.Room, 0, None, Start)))
+      _ <- store.transaction(append(_, MainRoom, alice, "harbour kept", Start))
+      everything = (state(store, MainRoom, "harbour"), store.read(t => (t.roomIds, t.room(MainRoom).map(_.topic)))).tupled
+      before <- everything
+      said = chat(MainRoom, 0, alice, "harbour refused", Start)
+      spoken = Message(MainRoom, 0, MessageKind.Chat, bob.owner, Some(Sender(bob.id, bob.handle.text, bob.kind)), None, None, Vector.empty, "harbour refused", None, Start)
+      archived = Message(MainRoom, 0, MessageKind.System, "root", None, None, Some(SystemEvent.Archived), Vector.empty, "", None, Start)
+      topic = Message(MainRoom, 0, MessageKind.System, alice.owner, Some(Sender(alice.id, alice.handle.text, alice.kind)), alice.agent, Some(SystemEvent.Topic), Vector.empty, "harbour", None, Start)
+      toBob = Recipient(bob.id, bob.owner, bob.handle.text)
+      writes = Vector[(String, ChatTransaction => Any)](
+        "a room whose id is out of shape" -> (_.lockOrCreateRoom("Not A Room", RetentionDays, "alice", Start)),
+        "a room retained for no day" -> (_.lockOrCreateRoom("no-retention", 0, "alice", Start)),
+        "an agent session without its description" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "", None, Some("pi:x1"), Accept.Room))),
+        "an agent session without a session key" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "", Some(described), None, Accept.Room))),
+        "an agent session whose key is not its description's" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "", Some(described), Some("pi:other"), Accept.Room))),
+        "an agent session with a display name" -> (_.insertParticipant(carol(ParticipantKind.Agent, "worker", "Carol", Some(described), Some("pi:x1"), Accept.Room))),
+        "an agent session with the person's nick" -> (_.insertParticipant(carol(ParticipantKind.Agent, Syntax.PersonNick, "", Some(described), Some("pi:x1"), Accept.Room))),
+        "a person with an agent's description" -> (_.insertParticipant(carol(ParticipantKind.Human, Syntax.PersonNick, "Carol", Some(described), None, Accept.Room))),
+        "a person with a session key" -> (_.insertParticipant(carol(ParticipantKind.Human, Syntax.PersonNick, "Carol", None, Some("pi:x1"), Accept.Room))),
+        "a person with another nick" -> (_.insertParticipant(carol(ParticipantKind.Human, "carol", "Carol", None, None, Accept.Room))),
+        "a person that accepts its own account alone" -> (_.insertParticipant(carol(ParticipantKind.Human, Syntax.PersonNick, "Carol", None, None, Accept.Own))),
+        "a person with an activity" -> (_.seen(bob.id, 0, Start, Some(Activity.Busy))),
+        "a Chat message without a sender" -> appended(said.copy(sender = None, agent = None), Some("refused-1")),
+        "a Chat message with an event" -> appended(said.copy(event = Some(SystemEvent.Topic)), Some("refused-2")),
+        "an agent session's message without its description" -> appended(said.copy(agent = None), Some("refused-3")),
+        "a person's message with an agent's description" -> appended(spoken.copy(agent = Some(described)), Some("refused-4")),
+        "a System message without an event" -> appended(archived.copy(event = None), None),
+        "a System message with a recipient" -> appended(archived.copy(to = Vector(toBob)), None),
+        "a System message that replies" -> appended(archived.copy(replyTo = Some(1)), None),
+        "an archive's message with a sender" -> appended(topic.copy(event = Some(SystemEvent.Archived), body = ""), None),
+        "an archive's message with a body" -> appended(archived.copy(body = "harbour"), None),
+        "a topic's message without a sender" -> appended(topic.copy(sender = None, agent = None), None),
+        "a message that names a recipient twice" -> appended(said.copy(to = Vector(toBob, toBob)), Some("refused-5")))
+      // Each in a unit of work of its own, which first changes the room's topic: what the store refused.
+      refused <- writes.traverse { (what, write) =>
+        store.transaction { t => t.lockRoom(MainRoom); t.setTopic(MainRoom, "refused"); write(t); () }.attempt.map(outcome => what -> outcome.isLeft)
+      }
+      _ = assertEquals(refused.filterNot(_._2).map(_._1), Vector.empty[String], "writes that the store did not refuse")
+      after <- everything
+      _ = assertEquals(after, before)
+      // The rows as they should be are kept: the checks refuse the departures, not the kinds.
+      _ <- store.transaction { t =>
+        t.insertParticipant(carol(ParticipantKind.Agent, "worker", "", Some(described), Some("pi:x1"), Accept.Room))
+        Vector(said.copy(to = Vector(toBob)) -> Some("kept-1"), spoken -> Some("kept-2"), topic -> None, archived -> None).foreach((message, requestId) => appended(message, requestId)(t))
+      }
+      kept <- store.read(t => (t.participants(MainRoom).map(_.handle.text), t.room(MainRoom).map(_.lastSeq)))
+      _ = assertEquals(kept, (Vector("alice/api", "bob/human", "carol/worker"), Some(5)))
+    } yield ()
+  }
+
   check("a unit that the store refused for another writer, as too long or as too large leaves nothing: no room, participant, message, row of the index or acknowledgement") { plain =>
     val store = new FailingChatStore(plain)
     for {
