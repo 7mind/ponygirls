@@ -127,8 +127,10 @@ object PullRule {
       * none was, nothing does, and the pull then stands although its participant was written in between: what it read
       * of its participant and of the room is what that attach left, but its caller was judged before the attach and
       * is not judged again, which is less than [[ChatStore.pull]] asks ("One step"). And every message stored between
-      * the answer and the acknowledgement makes the pull be decided again, which is more than it asks. A store that
-      * can tell says what it knows. */
+      * the answer and the acknowledgement makes the pull be decided again, which is more than it asks. So `Unknown`
+      * is a comparison, and a comparison cannot see a write that preserves every value: a store that passes it does
+      * not judge the caller again after such a write. A production adapter must pass its own mark
+      * ([[OnlyAcknowledgements]] or [[Written]]); `Unknown` is for a store that has none, as a test store. */
     case Unknown
     /** The store vouches that since the answer's state no unit of work has written the participant otherwise than by
       * an acknowledgement: no attach of its session, also none that moved no value of it, no detach, no archive, no
@@ -155,7 +157,8 @@ object PullRule {
 
     /** Records the pull in `unit`, the unit of work that writes its acknowledgement, so that the pull is one step for
       * its participant ([[ChatStore.pull]]). `since`: what the store knows of the participant between the answer's
-      * state and this unit ([[Since]]).
+      * state and this unit ([[Since]]): a production store passes what its own mark says, never [[Since.Unknown]],
+      * whose comparison cannot see a write that preserves every value.
       *
       * '''Where the answer stands''' (the store vouches for the participant, or the rule's comparison finds it and
       * the head as the answer's state had them), the acknowledgement is written as that state decided it:
