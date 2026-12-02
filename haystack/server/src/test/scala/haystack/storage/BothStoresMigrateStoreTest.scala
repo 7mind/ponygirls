@@ -332,4 +332,45 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
       assertEquals(command(at, "migrate-store", stale)._1, 1)
     } finally targets.foreach(_.close())
   }
+
+  stores.test("through Main, a target that another writer commits to while the run reads it back: the run ends with a line of its own, which names the target and not the source, and exit 1, and completes nothing; with that writer gone the next run copies nothing, reads the target back anew and completes") { at =>
+    val port = freePort()
+    val onPostgres = configuration(at, "postgresql", None, port)
+    assertEquals(command(at, "migrate", onPostgres), (0, Nil, ""))
+    val source = PostgresStorage(at.database, TransferSupport.policy, None, TransferSupport.indexing)
+    val written = (source.initializeProjection *> TransferSupport.corpus(source.items)).unsafeRunSync()
+    val (revisions, items, none) = (written.count(_.answer.isRight), written.filter(_.answer.isRight).map(_.operation.key).distinct.size, Vector(0, 0, 0, 0, 0, 0))
+    // The pieces of the copy: one of revisions, one of recorded writes, one for each kind of account rows.
+    val pieces = 2 + none.size
+    val ended = Using.resource(new FaultProxy(at.clickhouse.server.uri)) { proxy =>
+      // The read-back is the target's own export: a unit that says which state the export is of, then a unit for
+      // each piece. The opening read of its third unit, the piece of recorded writes, is held when the copy's last
+      // block has landed: the piece of revisions before it was read at the export's state, and this one opens after
+      // the other writer's commit.
+      val (blocks, opened) = (new java.util.concurrent.atomic.AtomicInteger, new java.util.concurrent.atomic.AtomicInteger)
+      val laterRead = (call: ponygirls.clickhouse.WireCall) => {
+        if (FaultProxy.commit(call)) blocks.incrementAndGet()
+        blocks.get == 1 + pieces && call.text.startsWith("SELECT ifNull((SELECT seq FROM control") && opened.incrementAndGet() == 3
+      }
+      val (parked, gate) = (new java.util.concurrent.CountDownLatch(1), new java.util.concurrent.CountDownLatch(1))
+      proxy.arm(laterRead, Fault.Pause(parked, gate))
+      val child = start(at.dir, Vector.empty, "migrate-store", configuration(at, "read-back", None, port, set(_, "clickhouse/url", Json.fromString(proxy.uri.toString))))
+      try {
+        Engines.await(parked)
+        // Another engine on the target's database: a row of a kind of its own, which no reader of the store reads.
+        ClickHouseEngine.resource(Engines.config(at.clickhouse, UnitLimits.production)).use(_.write(_.put(
+          ponygirls.clickhouse.Row("case.another-writer", "row", "", ponygirls.clickhouse.Columns.empty)))).unsafeRunSync()
+        gate.countDown()
+        child.exited(ExitBound) -> child.errors
+      } finally { gate.countDown(); child.close() }
+    }
+    assertEquals(ended, (Some(1), lines(revisions, written.size, items, none).take(2 + pieces) ++ List(failure("verify", "target-changed", "StoreMigrationRefused",
+      "the target was written while the run read it back: the migration is not completed; stop whatever else writes the target store and run the command again"))))
+    // Nothing was completed: no server starts on the target.
+    val onClickHouse = configuration(at, "clickhouse", Some("clickhouse"), port)
+    assertEquals(command(at, "migrate", onClickHouse), (1, List(Unfinished), ""))
+    // The next run, alone on the target: it holds every piece, so nothing is copied; all of it is read back and compared.
+    assertEquals(command(at, "migrate-store", onPostgres), (0, lines(revisions, written.size, items, none, resumed = Some(pieces)), ""))
+    assertEquals(command(at, "migrate", onClickHouse), (0, Nil, ""))
+  }
 }

@@ -837,7 +837,7 @@ haystack migrate-store complete pieces=10
 | `source` | opens the export: one `REPEATABLE READ, READ ONLY` transaction, which stays open until the last piece is copied. Checks the layout (Haystack's migrations, all of this binary's and no other; the account tables at the account library's versions) and the activity project. Reads everything once and counts and digests it by kind: the *content* of the run | `source-not-current` (run `migrate` with this binary first); `config` `activity namespace mismatch`; `source-unreadable` (a text outside the write envelope, a recorded outcome that is none); `source-inconsistent` (an item's revisions are not 1 to its current one, a revision without its item, an item without revisions, an item's row that is not its current revision's); `jdbc-<SQLSTATE>` |
 | `target` | asks the target in which state it is. Empty: its first unit records where the records come from (the source's cluster, database and first migration, and the content) and makes it a store in the middle of a migration. In the middle of a migration of this source with this content: goes on after the last piece it holds | `target-not-empty` (rows of another origin, a layout row of `migrate` among them: empty the database); `target-other-source` (an unfinished migration of another store, or the source changed since it began: empty the database); `target-complete` (a completed migration: nothing is done); the engine's codes |
 | `copy` | piece by piece: at most 256 records and 8 MiB of texts, each one unit of the engine (one block) with the progress in it | the engine's codes (`store-unavailable`, `conflict-with-writer` beside another writer, …); `duplicate-record`, `revisions-out-of-order`, `invalid-record` if the target's own rules refuse a piece |
-| `verify` | reads the target through its own readers and compares its content with the source's, kind by kind; compares what `items` answers on both stores (all current items, each item's history and every revision, the four value sets); exports the source once more, outside the first transaction, and compares its content | `verification-failed`; `source-changed` |
+| `verify` | reads the target back through its own readers, at one state of it, and compares its content with the source's, kind by kind; compares what `items` answers on both stores (all current items, each item's history and every revision, the four value sets); exports the source once more, outside the first transaction, and compares its content | `target-changed` (another writer committed to the target while it was read back: nothing was compared); `verification-failed`; `source-changed` |
 | `complete` | the target's last unit: the layout's number and the import's row say that it ended | the engine's codes |
 
 A signal (SIGTERM, SIGINT) is told at once, `haystack migrate-store stopping after the unit in progress`, and ends
@@ -859,6 +859,18 @@ server starts on. Run the command again: it reads the source's content again and
 same store with the same content, goes on after the last piece the target holds (a piece is whole or absent). After
 `target-other-source`, `verification-failed` or `source-changed`, start over: empty the target (`DROP DATABASE`, then
 `CREATE DATABASE`) and run again.
+
+**The target must have no other writer.** The run reads the target back at one state of it, and a commit of another
+engine on the database between two pieces of that read-back (a second `migrate-store` on the same target, any other
+process that writes the database) ends the run `haystack failure stage=verify code=target-changed
+error=StoreMigrationRefused message="the target was written while the run read it back: the migration is not
+completed; stop whatever else writes the target store and run the command again"`, exit 1. Nothing was compared and
+nothing is known to be wrong: the line names the target, where the source is as it was. Stop the other writer and
+run the command again; the target holds every piece, so the run copies nothing, reads all of it back anew and
+compares it, and ends `verification-failed` if what the other writer wrote is in what is carried. A commit at
+another moment is not told by this line: one made while the target takes a piece fails that piece
+`conflict-with-writer`, and one made while the answers are compared is seen only if it changes an answer
+(`verification-failed`).
 
 **The source must not change.** Everything is copied from the one snapshot the run opened, and the content counted
 there is what the target must hold. A server that was not stopped keeps serving: its reads are not affected and its
@@ -924,9 +936,11 @@ nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a
   cut where the bounds fall, also at an item's current revision while items follow, by the number of records and by
   the weight of the texts exactly and a byte below it, with no piece of several records beyond its weight; one
   state while the store is written to; an empty store and one never laid out), `StoreImportContract` on memory and
-  ClickHouse (6 cases each: an import piece by piece with a server refused until its last unit; a piece sent twice
+  ClickHouse (7 cases each: an import piece by piece with a server refused until its last unit; a piece sent twice
   or out of turn; revisions out of order, within and across pieces; an item and a recorded write a second time; a
-  record the readers would not read; a store that holds something), and `StoreTransferContract` on six pairs of
+  record the readers would not read; the identities of revisions that no recorded write names, an item's creator
+  and a revision's author, under whose names in lower case a sign-up is refused afterwards as under the name of a
+  recorded write's principal; a store that holds something), and `StoreTransferContract` on six pairs of
   stores (6 cases each): memory to memory and PostgreSQL to memory in `Test`, memory to ClickHouse, ClickHouse to
   memory and ClickHouse to ClickHouse in `ClickHouseSuites`, PostgreSQL to ClickHouse in `BothStoresSuites`. Its
   corpus is written through the ordinary ports (items of several revisions by several principals, one archived
@@ -952,7 +966,7 @@ nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a
   `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`, ten statements to open, two for each piece of
   revisions, one for each piece of recorded writes and of account rows, every one a range of a primary key with a
   `LIMIT`, the same texts at 3 items and at 60.
-- **`BothStoresMigrateStoreTest`** (4 cases): the command as `Main` runs it in a child JVM. A server on PostgreSQL
+- **`BothStoresMigrateStoreTest`** (5 cases): the command as `Main` runs it in a child JVM. A server on PostgreSQL
   takes writes, a sign-in and an issued token through HTTP and is stopped; the command's lines and exit code;
   no row version of a carried PostgreSQL table changed; a server on each store answers the same requests alike
   (`get`, `history`, `search`, `values`, `complete`, each write again, the session's cookie, the issued token,
@@ -963,14 +977,20 @@ nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a
   And the runs that are disturbed, each held at a request to ClickHouse by the engine's fault proxy until the
   disturbance is made: a signal (its line at once, `code=interrupted`, exit 1, and the next run goes on); another
   text put under a copied revision before the run reads the target back (`verify content differs in revisions`,
-  `code=verification-failed`); a commit on PostgreSQL during the run (`code=source-changed`).
+  `code=verification-failed`); a commit on PostgreSQL during the run (`code=source-changed`); and a commit of
+  another engine on the target while the run reads it back, the opening read of the read-back's third unit held
+  until that commit is made (`code=target-changed`, a line that names the target; `migrate` is still refused, and
+  the next run copies nothing, reads the target back and completes).
 - **The native executable** (`tests-current/migrate-store.native.mjs`, one case; not a file of the transport
   suite): the same through the static ELF on the owned fixture's PostgreSQL database, as its least-privileged
   role, and a database of an owned ClickHouse server.
 - The account rows' own contract is the account library's (`shared/service-auth/README.md`).
 
 Twenty-four mutations of the export, the import and the migration each failed cases of these suites (the list and
-the logs: `.local/storage-ports/evidence/haystack-migrate-store/mutations/`).
+the logs: `.local/storage-ports/evidence/haystack-migrate-store/mutations/`), and five more since (the layout's row
+not read by a start, and read by every page; an import that retains the identities of its recorded writes alone,
+on ClickHouse and in memory, which no case failed before; a target written during the read-back told as the export
+tells it: `.local/storage-ports/evidence/haystack-migrate-store-merge/mutations/`).
 
 ### Tests
 
@@ -1032,7 +1052,7 @@ side.
   units opened, the blocks acknowledged: `counted`) and, once the sessions are lost, fails the statements that read a
   session's rows on their way to the server (`loseSessions`), so the routes meet the engine's own
   `store-unavailable`.
-- **`ClickHouseItemsTest`** (22 cases), what only this store has: a read of all items cut into pages by weight,
+- **`ClickHouseItemsTest`** (23 cases), what only this store has: a read of all items cut into pages by weight,
   with an item heavier than a page, and its statements counted; start-up, a read of all items and a search sending
   bounded ranges of keys only, the statements of both kinds compared in the order they were sent, so that a
   statement over a table of all items fails the case; an item without its weight or a weight without its
@@ -1044,17 +1064,22 @@ side.
   seconds, the storage started under production's bounds: told `outcome-unknown`, and the same request sent again
   answers the recorded outcome); the server killed after an item's chunks were staged and before its block (nothing
   exists, though the chunks are in their table) and after the block landed (the commit is answered as done once the
-  server is back, and all of it exists). Ten cases hold a start's projection ("The projection at a start"), with what
+  server is back, and all of it exists). Eleven cases hold a start's projection ("The projection at a start"), with what
   the engine sent read on its wire and the index's rows read below the ports: a start on a store whose items the
   index holds sends one statement for the start (the store's layout row, in the first page's unit) and five for a
-  page, with their exact shapes, opens no more units than pages, commits none and stages nothing; the index is read by ranges of keys with a limit also where its order is not the items'
-  (a range more for a page in two pieces), never by a key; a start writes exactly the heads that lack their
+  page, with their exact shapes, opens no more units than pages, commits none and stages nothing; the index is
+  read by ranges of keys with a limit also where its order is not the items' (a range more for a page in two
+  pieces), never by a key; a start writes exactly the heads that lack their
   projection (a source the index lost, a revision that was never projected, a removed source) and leaves every other
   row; a page that grew and then holds more to project than a unit takes is cut there, and none of its items is
   passed over; a unit stages no more chunks than its bound, and a heavier item alone; a start whose process ends
   between two pages (the engine's wire cut at the second unit's opening read) and a start whose unit's outcome is
   unknown (`FaultProxy`, the server killed after the block) are each continued by the next start, which writes no
-  item twice; what a second process commits between two units of a start, and while a page's unit is under way
+  item twice; the first start after an import (70 items in pieces made by hand, which leave the index empty: a
+  start in the middle of the import is refused by two statements of its first unit, the layout's row and no item;
+  after the import's last unit a start cut at its second page's unit leaves 32 items projected, and the next
+  start reads the layout's row once, is not refused, and projects the other 38 in two units); what a second
+  process commits between two units of a start, and while a page's unit is under way
   (an effect run before a statement of the start, no sleep), is not undone: the refused unit leaves nothing, the
   page is decided again with half as many items, and the item the other process wrote keeps that process's head; a
   writer that commits during every unit of a page ends the start with `conflict-with-writer` after twenty
