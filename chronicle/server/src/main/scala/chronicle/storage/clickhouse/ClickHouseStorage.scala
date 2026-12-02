@@ -7,14 +7,36 @@ import chronicle.{AccessEpochs, ArchiveDeclaration, ArchiveLifecycle, Check, Cla
 import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, SourceIdentity, StatusResult}
 import io.circe.Json
 import java.util.UUID
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, KeyRange, ReadLimits, ReadView, Row, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, KeyRange, ReadLimits, ReadView, Row, WriteView}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailureClass as UnitFailure
 import scala.collection.mutable
+import scala.concurrent.duration.*
 
 /** A member of a port that Chronicle's storage on ClickHouse does not have yet: `slice` of the design's section 7
   * builds it. No configuration can select this store, so no deployment reaches one. */
 final class NotBuilt(what: String, slice: String) extends UnsupportedOperationException(s"$what is not built on ClickHouse yet (slice $slice of the design)")
+
+/** What the storage has to know of the engine it is on and of the ports' bounds, beside the engine itself.
+  *
+  * @param answerBytes the most bytes of an answer that the engine's client accepts (`EngineConfig.maxAnswerBytes`: 64 MiB
+  *                    in production). The storage keeps no row that a read of that engine could not return
+  *                    ([[rowBytes]]); the wiring gives the value it gave the engine
+  * @param admittedStatement after how long a statement of an admitted read is ended (`ReadBudget`: 5 seconds). A case
+  *                          gives a shorter time
+  * @param stagedRowBytes the most bytes of one staged row as it travels, a JSON object: the server takes none beyond
+  *                       536 870 912 (`input_format_json_max_object_size`, which a staged `INSERT` leaves at the
+  *                       server's value); the bound here leaves 4 KiB for the row's own columns and names */
+final case class StorageLimits(answerBytes: Long, admittedStatement: FiniteDuration, stagedRowBytes: Long) {
+  require(answerBytes >= 4096 && stagedRowBytes >= 4096, "invalid storage limits")
+  /** The most a row of unbounded content (a revision's, which holds the request's envelope) may measure, by the
+    * engine's measure of a row (512 bytes and its text in UTF-8, [[Measure]]): what the engine answers in one read
+    * whatever the row's characters, a sixth of the answer bound (`ReadLimits.of`), 11 184 725 bytes in production. */
+  val rowBytes: Long = ReadLimits.of(answerBytes).answerBytes
+}
+object StorageLimits {
+  val production: StorageLimits = StorageLimits(EngineConfig.ProductionAnswerBytes, 5.seconds, 536870912L - 4096L)
+}
 
 /** How the engine's failures reach a caller of Chronicle's ports, which decides on the class of a
   * `chronicle.StorageFailure` and never on what a backend reported (the design's 2.5, the row of `StorageFailure`):
@@ -127,7 +149,18 @@ private[clickhouse] object Users {
   * '''Bounds.''' A unit ends within the engine's bound from its opening read (60 s in production) or fails
   * `unit-too-long`, here a storage failure of the class `DeadlineExceeded`; it is one block, `unit-too-large` beyond.
   * A revision's messages, raw files and fragments are staged rows, outside the block and the unit: the block of an
-  * ingest holds the revision's envelope (the request without messages and files) and a dozen small rows.
+  * ingest holds the revision's row, with the envelope (the request without messages and files), and a dozen small
+  * rows. The storage keeps no row that a read of its engine could not return: a request whose revision's row would
+  * measure more than [[StorageLimits.rowBytes]], or one of whose staged rows would travel in more than
+  * [[StorageLimits.stagedRowBytes]], is refused before anything is staged, with a storage failure of the class
+  * `UnitTooLarge` ([[Ingest]], [[Content.stage]]).
+  *
+  * '''An admitted read's statements.''' A read under an admitted budget (`ReadBudget`) gives each statement of the
+  * storage's own a time bound of [[StorageLimits.admittedStatement]], 5 seconds: the server ends the statement at
+  * it, the engine fails the read `unit-too-long`, and the caller gets `DeadlineExceeded`. The engine's own statements
+  * of the same read (a unit's opening read, a key, several keys in one statement) have the engine's bound for every
+  * statement, 20 seconds in production, after which the read fails `Unavailable`: the engine takes no bound for
+  * them. A read without a budget runs every statement under the engine's bound.
   *
   * '''Failures of the store''' are classified by [[Failures]].
   *
@@ -135,8 +168,10 @@ private[clickhouse] object Users {
   * the calling thread meanwhile, which is a blocking thread of its caller (`Main` runs a start so).
   *
   * @param config the limits of a request (`SnapshotValidation`) and the default of an owner's indexing
-  * @param catalog the profiles this deployment executes */
-final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts {
+  * @param catalog the profiles this deployment executes
+  * @param limits what the storage has to know of `engine` and of the ports' bounds ([[StorageLimits]]) */
+final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits = StorageLimits.production)
+  extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts {
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
   /** A unit of this storage that only reads, for what is package-private until its port is built. */
   private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(work))
@@ -161,13 +196,13 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     Check(Keys.fits(owner), "unauthorized", "owner disabled")
     val key = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson, request.source)))
     val digest = Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson, request)))
-    reading(Ingest.read(_, catalog, owners, owner, key, request, digest, None, jobs = false)) match {
+    val snapshot = SnapshotProjection(request)
+    reading(Ingest.read(_, catalog, owners, limits, owner, key, request, snapshot, digest, None, revision = true, jobs = false)) match {
       case Ingested.Replayed(receipt) => receipt
       case Ingested.Admitted(_, source, head, described, _) =>
-        val snapshot = SnapshotProjection(request)
-        val rows = run(engine.staging(Content.stage(_, owner, source.fold(UUID.randomUUID())(_.id), head, described, snapshot)))
+        val rows = run(engine.staging(Content.stage(_, owner, source.fold(UUID.randomUUID())(_.id), head, described, snapshot, limits.stagedRowBytes)))
         staged(rows)
-        writing(Ingest.commit(_, catalog, owners, owner, key, request, snapshot, digest, rows))
+        writing(Ingest.commit(_, catalog, owners, limits, owner, key, request, snapshot, digest, rows))
     }
   }
 
@@ -183,6 +218,9 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     answer
   }
   private def count(name: String, value: Int): Long = JsonUtf8Size(Json.obj(name -> Json.fromInt(value)))
+  /** The time bound of a statement of the storage's own in a read under `budget`: an admitted read's statement is
+    * ended after [[StorageLimits.admittedStatement]]; an unrestricted read's runs under the engine's bound. */
+  private def bound(budget: ReadBudget): Option[FiniteDuration] = budget match { case ReadBudget.Unrestricted => None; case _ => Some(limits.admittedStatement) }
   /** The source, the view and the view's revision of a read of a session that takes a selector, with the indexing epoch
     * of the unit's state: the session's view charged once the reader may read the source and before the view is
     * refused. Two statements for the default view, whose revision the source tells; one for a pinned view. */
@@ -209,7 +247,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
         val (source, epoch, _) = Reads.source(view, reader, id)
         budget.admit(Reads.viewCharge(source))
         val selected = Reads.selected(source, selector)
-        budget.admit(RevRow.description(Reads.described(view, id, selected.revision), source.owner, source.head, None))
+        budget.admit(RevRow.description(Reads.described(view, id, selected.revision, bound(budget)), source.owner, source.head, None))
         SessionResult(Reads.info(source, selected, Reads.revision(view, id, selected.revision)), Nil) -> epoch
     }
   }
@@ -223,11 +261,11 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     answered(selector.forall(_.generationId.nonEmpty)) { view =>
       val (source, selected, revision, epoch) = viewed(view, reader, id, selector, budget)
       val held = Content.Held(source.owner, revision)
-      val asked = if (offset >= revision.messages) Vector.empty else Content.sizes(view, held, offset, math.min(revision.messages.toLong, offset.toLong + limit).toInt)
+      val asked = if (offset >= revision.messages) Vector.empty else Content.sizes(view, held, offset, math.min(revision.messages.toLong, offset.toLong + limit).toInt, bound(budget))
       // The longest run from the first whose rows cost at most the bound together, and never fewer than one.
       val page = asked.take(math.max(1, asked.iterator.map(_.cost).scanLeft(0L)(Math.addExact).drop(1).count(_ <= pageBytes)))
       budget.admit(Math.addExact(count("message_count", revision.messages), page.iterator.map(_.cost).foldLeft(0L)(Math.addExact)))
-      MessagesResult(Content.values(view, held, page).map(Content.message).toList, revision.messages, offset, selected) -> epoch
+      MessagesResult(Content.values(view, held, page, bound = bound(budget)).map(Content.message).toList, revision.messages, offset, selected) -> epoch
     }
   }
   /** A view without a generation has no chunks: the empty page, a `total` of 0, and a charge of nothing after the
@@ -255,14 +293,14 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   def statuses(reader: String, offset: Int, limit: Int, budget: ReadBudget): StatusResult = {
     Check.page(offset, limit)
     answered(indexed = true) { view =>
-      val found = if (Keys.fits(reader)) view.getAll(Vector(ChronicleKinds.User.name -> ChronicleKinds.User.key(reader), ChronicleKinds.Epoch.name -> ChronicleKinds.IndexingKey), Nil).rows
+      val found = if (Keys.fits(reader)) Reads.all(view, Vector(ChronicleKinds.User.name -> ChronicleKinds.User.key(reader), ChronicleKinds.Epoch.name -> ChronicleKinds.IndexingKey)).rows
         else Vector(None, view.get(ChronicleKinds.Epoch.name, ChronicleKinds.IndexingKey))
       val epoch = found(1).map(EpochRow.value).getOrElse(Epochs.indexing(view))
       val owners = if (found(0).map(UserRow.value).exists(_.enabled)) List(reader) else Nil
       val unrestricted = budget == ReadBudget.Unrestricted
-      val (total, page) = if (owners.isEmpty) (0, Vector.empty) else Reads.jobs(view, owners, offset, limit, fetched = unrestricted)
+      val (total, page) = if (owners.isEmpty) (0, Vector.empty) else Reads.jobs(view, owners, offset, limit, fetched = unrestricted, bound(budget))
       budget.admit(Math.addExact(count("count", total), page.iterator.map(_.cost).foldLeft(0L)(Math.addExact)))
-      val jobs = if (unrestricted || page.isEmpty) page else Reads.jobs(view, owners, offset, limit, fetched = true)._2
+      val jobs = if (unrestricted || page.isEmpty) page else Reads.jobs(view, owners, offset, limit, fetched = true, bound(budget))._2
       StatusResult(jobs.map(_.job.getOrElse(Stored.broken(ChronicleKinds.JobBy)).info).toList, total) -> epoch
     }
   }

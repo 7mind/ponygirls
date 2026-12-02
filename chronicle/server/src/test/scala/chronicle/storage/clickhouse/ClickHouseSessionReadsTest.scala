@@ -359,4 +359,46 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     val bytes = storage.messages("a", id, 100, 100, None).messages.map(message => Wire.encode(Message.codecJson, message).noSpaces.getBytes(UTF_8).length).sum
     assert(bytes > 100 * 1024 && bytes < 128 * 1024, s"a page of $bytes bytes")
   }}
+
+  test("a statement of the storage's own in an admitted read is ended after 5 seconds, and the read then fails as DeadlineExceeded; the statements of a read without a budget, and the engine's own statements of any read, have the engine's bound") { ClickHouseFixture { fixture =>
+    val (engine, wire) = fixture.recorded()
+    val storage = started(fixture, engine)
+    val id = storage.ingest("a", request(List("one", "two", "three"))).sessionId
+    /** The statements `read` sent, each with the time bound it travelled with, in seconds. */
+    def bounds(read: => Any): List[(String, BigDecimal)] = {
+      val before = wire.requests.size; read
+      wire.requests.drop(before).map(request => ClickHouseFixture.named(request) -> BigDecimal(request.query.toMap.apply("max_execution_time")))
+    }
+    assertEquals(StorageLimits.production.admittedStatement, 5.seconds)
+    val (engines, own) = (BigDecimal(20), BigDecimal(5))
+    def admitted: ReadBudget = limited(1000000)
+    assertEquals(bounds(storage.messages("a", id, 0, 100, None, admitted)), List("opening read" -> engines, "several reads" -> engines, "key of ch.rev" -> engines,
+      "statement: costs" -> own, "statement: values" -> own, "opening read" -> engines))
+    assertEquals(bounds(storage.readSession("a", id, None, admitted)), List("opening read" -> engines, "several reads" -> engines, "statement: cost of a description" -> own,
+      "key of ch.rev" -> engines, "opening read" -> engines))
+    assertEquals(bounds(storage.statuses("a", 0, 100, admitted)), List("opening read" -> engines, "several reads" -> engines, "statement: costs of jobs" -> own, "statement: jobs" -> own,
+      "opening read" -> engines))
+    // Without a budget every statement has the engine's bound; so has a read that takes none.
+    List[(String, () => Any)]("messages" -> (() => storage.messages("a", id, 0, 100, None)), "readSession" -> (() => storage.readSession("a", id, None)),
+      "statuses" -> (() => storage.statuses("a", 0, 100)), "locateMessage" -> (() => storage.locateMessage("a", id, view(1), "m1")), "session" -> (() => storage.session("a", id))).foreach { (name, read) =>
+      val sent = bounds(read())
+      assert(sent.exists(_._1.startsWith("statement: ")) || name == "session" || name == "readSession", s"$name: $sent")
+      assertEquals(sent.map(_._2).distinct, List(engines), name)
+    }
+    // Real time, of the server: the page's first statement made slow there (half a second for each of its three rows),
+    // and a storage of the same engine whose admitted statements are ended after 400 ms.
+    fixture.db.command("RENAME TABLE ch_messages TO ch_messages_kept")
+    fixture.db.command("CREATE VIEW ch_messages AS SELECT namespace, source, stage, ordinal, message_id, value, fold, toString(toUInt64(kept.cost) + sleepEachRow(0.5)) AS cost, size FROM ch_messages_kept AS kept")
+    val (page, slow) = timed(storage.messages("a", id, 0, 100, Some(view(1))))
+    assertEquals(page.messages.map(_.text), List("one", "two", "three")); assert(slow >= 1400, s"the unrestricted page took $slow ms")
+    val quick = fixture.storage(engine, config, StorageLimits.production.copy(admittedStatement = 400.millis))
+    val charged = new Charged
+    val (ended, took) = timed(failure(quick.messages("a", id, 0, 100, Some(view(1)), charged.budget)))
+    assertEquals(ended, (Some(StorageFailureClass.DeadlineExceeded), Some("unit-too-long")))
+    assert(took >= 350 && took < slow, s"ended after $took ms, where the statement runs $slow ms")
+    assertEquals(charged.taken, List(charge(1)), "the session's view was charged, and nothing of the page")
+    // Under production's bound the same admitted read is answered: its statement ends before 5 seconds.
+    assertEquals(storage.messages("a", id, 0, 100, Some(view(1)), admitted), page)
+    assertEquals(quick.messages("a", id, 0, 100, Some(view(1))), page, "a read without a budget is not bounded so")
+  }}
 }

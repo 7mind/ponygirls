@@ -118,6 +118,34 @@ private[clickhouse] object ProfileRow {
   }
 }
 
+/** The engine's measure of a row, in an answer of several reads and in a block: 512 bytes and the row's text in UTF-8,
+  * 16 bytes more for each item of an array (`shared/clickhouse-runtime`: `ReadLimits`, `UnitLimits.bytes`). The engine
+  * answers a row that measures at most a sixth of its answer bound whatever the row's characters; its own function is
+  * private to it, so the rule is stated again here, and `ClickHouseIngestTest` holds the two equal on a refused read. */
+private[clickhouse] object Measure {
+  private def utf8(text: String): Long = text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong
+  def of(row: Row): Long = 512L + utf8(row.kind) + utf8(row.key) + utf8(row.body) + utf8(row.columns.s1) + utf8(row.columns.s2) + (row.columns.a1 ++ row.columns.a2).map(item => utf8(item) + 16L).sum
+  /** The bytes of `text` as a string of a JSON line that the engine writes (circe's compact form): a quote and a
+    * backslash two, a control character with a short escape two and any other, U+007F to U+009F among them, six;
+    * every other character its UTF-8 bytes; and the two quotes around it. */
+  def json(text: String): Long = {
+    var (bytes, index) = (2L, 0)
+    while (index < text.length) {
+      val char = text.charAt(index)
+      bytes += (char match {
+        case '"' | '\\' | '\b' | '\f' | '\n' | '\r' | '\t' => 2L
+        case control if Character.isISOControl(control) => 6L
+        case ascii if ascii < 0x80 => 1L
+        case two if two < 0x800 => 2L
+        case surrogate if Character.isHighSurrogate(surrogate) => index += 1; 4L
+        case _ => 3L
+      })
+      index += 1
+    }
+    bytes
+  }
+}
+
 /** A source as the store keeps it ([[ChronicleKinds.Src]]): its owner, the digest of its source key, its head revision
   * and the epoch that revision is in, its published generation (none before a publication, slice A3) and whether it
   * was purged. Written with its first revision and at every head switch. */
@@ -170,6 +198,13 @@ private[clickhouse] final case class StoredRevision(source: UUID, revision: Int,
 private[clickhouse] object RevRow extends RowCodec[StoredRevision] {
   import Stored.*
   val kind: Kind = ChronicleKinds.Rev
+  private val nothing = new UUID(0L, 0L)
+  /** A revision of the request `snapshot` (as it is stored) whose row is as long as the row of any revision of that
+    * request can be: every fact that the request does not fix (counts, sizes, the digest state, the latest time) at
+    * the longest text its type has. So a request is decided by its row's size before anything is staged for it. */
+  def largest(snapshot: IngestRequest): StoredRevision = StoredRevision(nothing, Int.MaxValue, nothing, nothing, Int.MaxValue, Int.MaxValue, Int.MaxValue, Long.MaxValue, Long.MaxValue,
+    snapshot.files.map(file => StoredFile(file.path, file.sha256, Long.MaxValue)), "f" * 64, Some("f" * 256), Some(java.time.Instant.MAX.toString), Long.MaxValue,
+    Wire.parse(chronicle.EpochWriter.envelope(snapshot)))
   /** What the four members of a description that are the revision's own cost together, as an object of the four
     * (`ReadBudget.bytes`): stored, so that a read charges a description before it fetches the envelope. */
   def described(request: IngestRequest): Long = ReadBudget.bytes(Json.obj("metadata" -> Wire.encode(chronicle.api.Metadata.codecJson, request.metadata),
