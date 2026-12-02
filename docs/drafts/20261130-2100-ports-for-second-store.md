@@ -1155,3 +1155,27 @@ integration branch at `25bbf6e7`).
 - **Counts.** 48 suites and 1,055 cases: seven more (the heavy case and the contract's case of the two refusals on
   three legs each, one case of `RowChecksSuite`); on PostgreSQL 290.
 
+**Second follow-up** (the review of the first, approved at `a0c41b72`; evidence in `followup-2/`; merged with the
+integration branch at `0c0d45ce`).
+
+- **A call is bounded in chunks too.** `PartBodyBytes` bounded the text of one call and not its chunk objects: at the
+  smallest permitted chunk (4 bytes) a batch within it could be 262,144 chunks. A part now also closes when its
+  projections would have more chunks together than one source may have (`MessageIndexer.PartChunks`, which is
+  `MessageProjection.MaxSourceChunks`, 100,000; a body's chunks are counted by `MessageProjection.chunkCount` before
+  its projection is built). So a call is given at most as much text and as many chunks as one projection could be.
+  `SearchContract`, three legs: with chunks of four bytes, two bodies of 200,000 bytes (100,000 chunks together) are
+  one call and the next message another; on the tree before it the case failed on the three legs (one call of
+  three). The 259-message case and the case of heavy bodies are as they were. PostgreSQL's trace: `PostgresChatSuite`
+  without the new case is identical to the first follow-up's run in every shape and count (14,627 units, 114
+  shapes); the new case alone has the same transaction for its batch in parts and with the chunk bound removed.
+- **`MessageIndexer.part` by itself** (`MessageIndexerPartSuite`, no store): an empty batch; a first body beyond a
+  bound is a part of its own; bodies that weigh exactly a bound are one part and one more closes it, for bytes and
+  for chunks. Mutations, each failing a case of it: the clause of the first body dropped; `<` for `<=`, for bytes
+  and for chunks. `Config`'s cap of `limits.bodyBytes` and `PartBodyBytes` are one constant (`Limits.MaxBodyBytes`).
+- **Sentences.** The bounds concern the projections of one call: the unit still reads and holds the bodies of its
+  whole batch, up to 256, as before the slice, and nothing bounds a start's heap (README, `PartBodyBytes`).
+  `ChatTransaction`'s list names the acknowledged sequence below zero; `RowChecksSuite`'s header says three clauses.
+- **The three row checks' mutations**: each dropped fails its case (the contract's case on the two in-memory legs
+  and `RowChecksSuite` for the first two, `RowChecksSuite` for the third).
+- **Counts.** 49 suites and 1,062 cases: `MessageIndexerPartSuite` 4, and the small-chunk case on three legs.
+
