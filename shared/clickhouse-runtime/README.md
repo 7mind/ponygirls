@@ -760,21 +760,26 @@ back; each of the first 40 writes after a staged `INSERT`; each of the first 50 
   directory is (`fsync_part_directory`), so after a cut it is a directory of empty files; the server logs `Part … is
   broken and needs manual correction`, detaches it as `detached/broken-on-start_…` (nothing removes these) and loads
   the parts it had replaced, which it keeps for `old_parts_lifetime` (480 s). **Open, 1:** after 900 units in about a
-  minute a cut left 121 such parts in the staged table, more than `max_suspicious_broken_parts` (100): the table was
-  not attached (`Suspiciously many (121 parts…) broken parts`, code 231; every statement on it 722) until an operator
-  raises the setting or sets `force_restore_data`. Nothing was lost; the store was not usable. **Open, 2:** once the
+  minute a cut left 103 such parts in `control` and 105 in the staged table (121 and 145 in two other runs), more
+  than `max_suspicious_broken_parts` (100): neither table was attached (`Suspiciously many (103 parts…) broken
+  parts`, code 231; every statement on them 722) until an operator raises the setting or sets `force_restore_data`.
+  Nothing was lost; the store was not usable. **Open, 2:** once the
   replaced parts are removed, a merged part's rows exist only where the kernel has written them back: with
-  `old_parts_lifetime = 1` on the test's tables (a test arrangement) and the broken parts let through, cuts lost
-  acknowledged units. In production the 480 s stand against the kernel's half minute, which is a habit of its
+  `old_parts_lifetime = 1` on the test's tables (a test arrangement) and the broken parts let through, 8 of 10 cuts
+  lost acknowledged units (1 943, the first units of the log among them). In production the 480 s stand against the kernel's half minute, which is a habit of its
   settings and no promise.
 - With `min_rows_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_merge = 1` on both tables the same
   cuts, the arrangement included, lost nothing and no part was broken at any start; a merge of the parts of 40 units
-  took 70 ms in place of 58 ms on `control` and 33 ms in place of 28 ms on the staged table (medians of six). The
+  took 70 ms in place of 58 ms on `control` and 33 ms in place of 28 ms on the staged table in one run (medians of
+  six) and the same time either way in another (66 and 67 ms, 27 and 26 ms). The
   change of `Tables.scala` is prepared in the evidence and not applied: it is a decision about the tables, and
   tables that exist need an `ALTER TABLE … MODIFY SETTING`.
 
-**Time and host.** About 45 minutes for all scenarios (the control ones 20 s each, a cycle of a cut 2 to 4 s, the
-ones that wait for a merge's parts longer), 2 minutes of it sbt. The host needs `/dev/fuse` and a setuid
+**Time and host.** About an hour for all scenarios on this host under load (the control ones 20 s each, a cycle of
+a cut 4 to 6 s, the ones that wait for a merge's parts 40 s; sbt a minute for each of the nine). The scenario of the
+engine's own tables takes a new database every 40 cycles: each cut takes back the merges of the kernel's last half
+minute, so cuts a few seconds apart leave a table with ever more parts (a cycle took 33 s after 100 cuts in one
+database). The scenario `long` fails until merged parts are synced: that is finding 1, not a defect of the run. The host needs `/dev/fuse` and a setuid
 `fusermount3`; the disk is a sparse image of 16 GiB in `/dev/shm` when that exists, the kernel inside has 4 GiB.
 Deadlines: a start of the server 120 s (the owned fixture's; measured 0.6 s), an armed cut 10 s (a commit takes
 30 ms), the submitters' progress 60 s and half a second for each unit waited for, a submitter's end 90 s (a unit in
