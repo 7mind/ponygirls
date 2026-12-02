@@ -218,4 +218,31 @@ final class SnapshotQuerySuite extends ServerSuite {
       }
     })
   }
+
+  // Real time against the server's clock and the client's wait: both bounds are given short, the client's wait through
+  // the engine's configuration (production's is asserted by UnitMachineSuite, "the production bounds") and the
+  // statement's with the statement.
+  store.test("in an engine whose client waits three seconds, a statement bounded at two is ended by the server while the client still waits, and fails unit-too-long as its bound promises; a bound of three seconds, at which the server and the client would give up together, is refused before anything is sent") { db =>
+    val endless = "SELECT (SELECT count() FROM system.numbers WHERE sipHash64(number) = 1) AS found, count() AS jobs FROM jobs"
+    val wire = new RecordingWire(db.wire())
+    val waitingThree = Engines.config(db, Engines.Units).copy(statements = StatementLimits(20, 3.seconds))
+    run((Engines.engine(db, Engines.Units), ClickHouseEngine.over(wire, waitingThree, Pace.system)).tupled.use { (seeding, engine) =>
+      for {
+        _ <- seed(seeding)
+        refused <- engine.read { unit =>
+          val sent = wire.requests.size
+          val messages = List(3.seconds, 2001.millis).map(bound => intercept[IllegalArgumentException](unit.select(SnapshotQuery(endless, List(Jobs), Nil, Some(bound)))(_.whole("jobs"))).getMessage)
+          // Nothing went out for them, and the unit goes on.
+          (messages.distinct, wire.requests.size - sent, unit.select(SnapshotQuery("SELECT count() AS jobs FROM jobs", List(Jobs), Nil, Some(2.seconds)))(_.whole("jobs")))
+        }
+        started <- IO.monotonic
+        ended <- Engines.code(engine.read(_.select(SnapshotQuery(endless, List(Jobs), Nil, Some(2.seconds)))(_.whole("jobs"))))
+        took <- IO.monotonic.map(_ - started)
+      } yield {
+        assertEquals(refused, (List("requirement failed: a statement's own bound is at most the engine's bound for a statement, 2 s"), 0, Vector(4L)))
+        assertEquals(ended, Left("unit-too-long"), s"after $took")
+        assert(took >= 2.seconds, s"ended after $took, before its bound")
+      }
+    })
+  }
 }

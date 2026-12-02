@@ -114,6 +114,17 @@ final class WireSuite extends munit.FunSuite {
     } finally { Files.deleteIfExists(file); () }
   }
 
+  test("the line of a request as the wire sends it is the line the server's limits are held against: each name and value in its encoded form, joined as the request's target") {
+    val server = new FakeServer((_, _) => FakeServer.ok)
+    val http = wire(server)
+    val odd = WireRequest(List("database" -> "d", "param_key" -> "a b\\n\t\u00e9\ud83d\ude00\u20ac/~*-._+&=%", "odd name \u00e9" -> "", "query" -> "SELECT {key:String}"), Body, None, 5.seconds)
+    assertEquals(http.send(odd).status, 200)
+    http.close()
+    server.close()
+    assertEquals(server.calls.map(_.target), List(odd.target))
+    assertEquals(odd.target, "/?database=d&param_key=a+b%5Cn%09%C3%A9%F0%9F%98%80%E2%82%AC%2F%7E*-._%2B%26%3D%25&odd+name+%C3%A9=&query=SELECT+%7Bkey%3AString%7D")
+  }
+
   test("the status, the exception code, the query id and the body of an answer are returned; a body above the bound is not accepted") {
     val server = new FakeServer((index, _) => index match {
       case 1 => FakeServer.Reply.Status(500, Some("469"), Some("asked-1"), "refused")
