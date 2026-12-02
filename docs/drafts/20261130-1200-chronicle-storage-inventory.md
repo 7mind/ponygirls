@@ -1439,10 +1439,12 @@ its place. Nothing here designs that layer.
    skew margin (`Database.scala:44`, `Models.scala:573`).
    *Guarantee needed:* a renewal's latency is bounded independently of every other load on the store; lease validity
    is judged by one clock for all workers; a renewal that lost its claim says so. *As the port states it since
-   S2-PC1* (`SessionArchive.renew`): a renewal is one short unit that the store's long work does not hold up.
-   PostgreSQL keeps capacity for renewals that no other work takes, and a renewal waits there only for a unit that
-   holds a row its claim is checked against (so "independently of every other load" was more than PostgreSQL gives);
-   a store that orders its units lets it wait for the units in front of it, each short, and may refuse it for
+   S2-PC1* (`SessionArchive.renew`): a renewal is one short unit, and where a store can it keeps what lasts long out
+   of a renewal's way. PostgreSQL with a pool of more than one connection keeps capacity for renewals that no other
+   work takes, and a renewal waits there only for a unit that holds a row its claim is checked against; with a pool
+   of one connection it has one admission for everything, and a long statement delays renewals too
+   (`Database.controlConnections`). So "independently of every other load" was more than PostgreSQL gives, twice. A
+   store that orders its units lets a renewal wait for the units in front of it, each short, and may refuse it for
    another process's commit, after which the lease is as it was and the worker renews again.
 
 4. **Publication under extended statement timeouts.** A generation is written in committed batches while it is

@@ -984,11 +984,22 @@ the class's code; PostgreSQL's failures are named `jdbc-<SQLSTATE>` as before.
 
 | Route | `conflict-with-writer` | `unit-too-large` | `unit-too-long` (`DeadlineExceeded`) | `outcome-unknown` |
 |---|---|---|---|---|
-| A unit that writes on a port the HTTP layer holds: `POST /api/ingest`; `POST /api/ingest/uploads`, `…/{id}/parts`, `…/commit`, `…/abort`, `GET …/{id}` (which records an ended lease); `POST /api/collector/progress`; a mutation of `POST /api/jobs/v1` | made again inside the request, at most 20 times (the body is decoded once); then `503 unavailable` with `Retry-After: 5`, the reply of an unavailable database, and `request refused: the store was written by another writer first` | `413 too-large`, the reply to a request beyond a size bound; `request refused: it changes more than the store takes in one unit of work`; not made again | `500 unavailable` "request failed", what PostgreSQL's statement timeout is answered on these routes | `500`, as before |
-| Every other unit under `handle`: the bearer's or the session's resolution of each route, `/api/login`, `/api/session/refresh`, `/api/logout`, the raw manifest and download, the job route's reads, the socket's upgrade, the bearer phase of `/mcp` | not made again (a read is refused so by no store that reads at a snapshot): `503` with `Retry-After` | `413` | `500` | `500` |
+| A unit that writes on a port the HTTP layer holds: `POST /api/ingest`; `POST /api/ingest/uploads`, `…/{id}/parts`, `…/commit`, `…/abort`, `GET …/{id}` (which records an ended lease); `POST /api/collector/progress` | made again inside the request, at most 20 times (the body is decoded once); then `503 unavailable` with `Retry-After: 5`, the reply of an unavailable database, and `request refused: the store was written by another writer first` | `413 too-large`, the reply to a request beyond a size bound; `request refused: it changes more than the store takes in one unit of work`; not made again | `500 unavailable` "request failed", what PostgreSQL's statement timeout is answered on these routes | `500`, as before |
+| Every other unit under `handle`: a mutation of `POST /api/jobs/v1` (below); the bearer's or the session's resolution of each route, `/api/login`, `/api/session/refresh`, `/api/logout`, the raw manifest and download, the job route's reads, the socket's upgrade, the bearer phase of `/mcp` | not made again: `503` with `Retry-After` (a read is refused so by no store that reads at a snapshot; the client makes a mutation again under its request id) | `413` | `500` | `500` |
 | The account plane (`/api/account/v1/…`, the profile switch; `handleAccount`, not touched) | `503 unavailable`, as every failure of the store there that is not an unavailable one; with `Retry-After` on the dispatcher's routes and the login | `503 unavailable` (never final) | `503` | `503` |
-| An operation of the socket | a mutation (`Auth.mutate`, one unit under its request id) is made again inside the operation; then the error `unavailable`, as every failure | the error `too-large` | `unavailable` | `unavailable` |
+| An operation of the socket | a browser's mutation (`Auth.mutate`, one unit under its request id, which leaves nothing outside the store) is made again inside the operation; then the error `unavailable`, as every failure | the error `too-large` | `unavailable` | `unavailable` |
 | An MCP tool call | the tool error `unavailable` in HTTP 200, as every failure | the same | the same | the same |
+
+**Why a token's mutation by the job route is made once** (the review's B1, section 10.6). `Auth.receipted` charges
+the owner's job budget (`JobBudget`, in the process's memory) when a token's mutation begins a fresh execution,
+inside the unit, before any effect. A unit that the store then refuses leaves no receipt and does not give the charge
+back. Made again inside the request it would be charged at every try: one refusal would cost the owner two of its
+budget for one mutation, and `ApplyRetryFailed` (2 in 30 minutes) refused twice, or `RetryJob` (20) refused beyond
+the bound, would be answered `429 rate-limited` for a mutation that never ran. So the route calls `Auth.operateJob`
+once, as before the slice; `handle` answers the refusal `503` with `Retry-After: 5`, and the client's repeat under the
+same request id is decided afresh. `Application` makes a browser's mutation again and no token's (a browser is never
+charged). To make a token's mutation again inside the request, the charge has to be taken once for the request,
+outside the repeated unit: the slice that puts owner mutations behind a port can do that (F5, S2-PC2).
 
 Where this differs from the design and from Haystack:
 
@@ -997,7 +1008,8 @@ Where this differs from the design and from Haystack:
   or closing store is `503` there: restart-robustness spec §5) and `503` on the account plane; the read ports with a
   limit of their own answer `deadline`. `unit-too-long` is that class, so it is answered alike. Making both `503`
   would change a reply PostgreSQL produces today: the owner's to decide (section 10.5).
-- **A refused unit is made again inside the request.** Haystack answers it `503` and leaves the repeat to the client.
+- **A refused unit is made again inside the request**, where it is a unit of a port the HTTP layer holds, or a
+  browser's mutation. Haystack answers it `503` and leaves the repeat to the client.
 - **Beyond the bound a job is held, not charged**, where the shared worker returns it with the back-off of its
   attempt: Chronicle has a hold that charges nothing, and a store that goes on refusing is a store that cannot take
   the unit now.
@@ -1013,7 +1025,7 @@ Core: `Core.scala` (`SessionArchive`). "PG": the PostgreSQL adapters; "memory": 
 |---|---|---|---|---|
 | C1 | `JobClaims`, "Free, and never waiting for a claim" | "To select and to take, a claim waits for no unit of work that holds a source or a job … A claim never waits for another claim" | "Free, and never held up by a claim": no claim is held up for as long as another attempt's work lasts; two ways a store keeps units apart. On a store whose units hold sources and jobs the old sentences, word for word. On a store that holds nothing and orders its units that write: in a process a claim waits for the units in front of it, each short; between processes it never waits and may be refused (`ConflictWithWriter`), having taken and ended nothing | PG: `FOR UPDATE … SKIP LOCKED` on the source and the job, the probes of `ClaimRule.maxProbes`. Memory: one monitor; a claim waits for the unit that has it, which the old sentence did not say |
 | C1 | `JobClaims`, "What it ends on its way" | — | a claim that finds nothing to end and no candidate writes nothing: a store may run it as a unit that only reads | both: an idle claim changes no row (`StoreFailureContract`: the queue, the epochs and the job are as before) |
-| C1 | `SessionArchive.renew` | no sentence (inventory 7.3: "a renewal's latency is bounded independently of every other load on the store") | what a renewal does and answers; one short unit that the store's long work does not hold up: PG keeps capacity that no other work takes and lets it wait only for a unit that holds a row its claim is checked against; a store that orders its units lets it wait for the units in front of it and may refuse it | PG: `Database.control` (the renewal permit), then `current` and `lockJob` on the job's rows. The inventory's sentence was stronger than PostgreSQL: a renewal waits for a unit that holds its job |
+| C1 | `SessionArchive.renew` | no sentence (inventory 7.3: "a renewal's latency is bounded independently of every other load on the store") | what a renewal does and answers; one short unit; where a store can, it keeps what lasts long out of a renewal's way, and the port does not promise it of every store and configuration: PG with a pool of more than one connection keeps capacity that no other work takes and lets a renewal wait only for a unit that holds a row its claim is checked against, and with a pool of one connection has one admission for everything, so that a long statement delays renewals too; a store that orders its units lets a renewal wait for the units in front of it and may refuse it | PG: `Database.control` (the renewal permit; `Database.controlConnections`: with one connection none), then `current` and `lockJob` on the job's rows. The inventory's sentence was stronger than PostgreSQL twice: a renewal waits for a unit that holds its job, and with one connection for every long statement |
 | C2 | `SessionArchive`, "Resumable" | "Two attempts of one job never write staged parts at once: a publication that finds an earlier attempt of its job still writing fails … LeftoverStaging and has written nothing" | two attempts never add parts to the job's staged generation at once, and nothing an attempt writes after its successor began its own staging becomes part of a generation; a store on which a part in flight can still complete keeps it by the successor's bounded wait and `LeftoverStaging`; a store that records a part only under a current claim keeps it by that record (what the lost attempt writes is no part of any generation and is removed) and never raises the class | PG: `stagingLock` with its lock timeout (`PostgresFailures.leftover`). **Not as the design proposed**: "what an attempt that lost its job still writes is never part of a generation" is false of PostgreSQL, where a part in flight completes and the run's later claim continues after it |
 | C3 | `SessionArchive` (new first paragraph), `JobClaims` and `IndexCheckpoints` ("Failures of the store"), `ArchiveLifecycle` | each port said "a failure of the store itself is a `StorageFailure`" | "Units of work, and the store's failures": which operations are units; ordering stated as its effect; a store that cannot make the later of two units wait refuses it, `ConflictWithWriter`, nothing of it exists and the caller makes it again; what each port's operations leave after each class | PG: row and advisory locks make the later unit wait; it never refuses one so |
 | C3 | `StorageMaintenance`, "Safe beside writers" | "by itself makes no writer fail" | "makes no writer of its own process fail"; between processes the same on a store that makes the later unit wait, and on one that cannot a step's unit and a writer's are refused one for the other as any two units are | PG: a step skips or waits for what a writer holds |
@@ -1030,17 +1042,20 @@ Nothing was built for C6 and C7 on PostgreSQL: its statements are unchanged (10.
 
 Kept in `.local/storage-ports/evidence/chronicle-ports-second-store/` (index `verification.txt`).
 
-**New cases.** `StorageFailureTest` 3 (the vocabulary, no store). `StoreFailureContract` 17 on each store, under a
+**New cases.** `StorageFailureTest` 3 (the vocabulary, no store). `StoreFailureContract` 19 on each store (17 before
+the review's follow-up, section 10.6), under a
 store that fails where a case says (`FailingStores.scala`: `FailingArchive`, `FailingMaintenance`,
-`FailingLifecycle` over the store's real ones; refused, nothing of the unit exists), each failure raised in both
-forms a store may give it: the units of an attempt refused once and twice (ten units, the claim and a refused read
+`FailingLifecycle` over the store's real ones; refused, nothing of the unit exists; an unknown outcome also after the
+unit took effect), each failure raised in both forms a store may give it: the units of an attempt refused once and twice (ten units, the claim and a refused read
 inside the publication among them); the chain's units with annotation continuations; a rejection's record; the
 renewal beside a step; a unit refused beyond the bound (held, not charged, the next attempt completes); a unit too
 large (charged, made once); `unit-too-long` of the common type; the claim beyond the bound; an idle claim; the
 record of a charged failure and of a hold, within and beyond the bound; a maintenance pass for each class; a start
-within and beyond the bound and for the other classes; the production bound. `StoreFailureHttpContract` 4, over the
-routes with PostgreSQL's ports and with the in-memory archive's (`FailingUploads`, `FailingCollectors`): seven routes
-refused once and twice, beyond the bound, too large, and too long or unknown. Both of its legs need PostgreSQL: the
+within and beyond the bound and for the other classes; the production bound; a unit of a claimed job and a hold's
+record whose outcome is unknown after they took effect. `StoreFailureHttpContract` 5 (4 before the follow-up), over
+the routes with PostgreSQL's ports and with the in-memory archive's (`FailingUploads`, `FailingCollectors`): seven
+routes refused once and twice, beyond the bound, too large, too long or unknown in the unit's place, and unknown
+after the unit's effect. Both of its legs need PostgreSQL: the
 HTTP layer is built on `Auth` and `Application`, which are built on `Database` until F5.
 
 **Shown failing first** (`failing-first/`): on the handling before each commit, nine of the then fourteen worker
@@ -1099,9 +1114,16 @@ trace shows it: no statement text is new and none is gone.
   as well, which a client takes for transient; neither is made again inside the request. The units of `Auth` (a
   sign-in, a session's refresh and logout, tokens) are made again nowhere. Both belong to the slices that move the
   credential code behind ports (F5, S2-PC2).
-- **No case holds the job route's mutation, the socket's mutation and the socket's `too-large`.** Their units are
+- **A token's mutation by the job route is made once**, and a refusal of it is answered `503` (section 10.2 says
+  why). On that path, which is the base's, a mutation that the store refuses has still been charged to the owner's
+  budget without running, and the client's repeat is charged again: `Auth.receipted` takes the charge inside the unit
+  and gives none back. On PostgreSQL the same holds of a unit that fails after its charge for any reason. Not
+  changed (the charge is `Auth`'s); the slice that puts owner mutations behind a port can take the charge once for a
+  request, or give it back when nothing of the unit exists, and can then make the unit again inside the request.
+- **No case holds the socket's repeat of a browser's mutation and the socket's `too-large`.** Their units are
   `Auth`'s, over `Database`: there is no store under them that a case could make fail. The repeat there is the same
-  combinator, read in the code; a case becomes possible with `OwnerMutations` (F5).
+  combinator, for an identity that is never charged, read in the code; a case becomes possible with `OwnerMutations`
+  (F5).
 - **The message of the `503` for a refusal is "database unavailable"**, the existing reply's. A message of its own
   would be a body the contract does not have: the owner's to decide. `chronicle/CONTRACT.md` is not changed: no store
   that raises the classes can be selected yet; the slice that selects one (A7) adds the two replies to "Database
@@ -1122,3 +1144,31 @@ trace shows it: no statement text is new and none is gone.
   have it.
 - **The in-memory archive** raises no class by itself and runs every unit under one monitor: no case on it shows a
   claim that waits for the unit in front of it, or one that another process's commit refused. A ClickHouse leg can.
+
+### 10.6 Follow-up of the review (2026-12-02)
+
+The slice came back from its review with one required change and two advisories. What each changed, on the same
+branch:
+
+- **B1, the job route's repeat charged the owner's budget.** The slice made `Auth.operateJob` again inside the request
+  when the store refused it for another writer. The unit charges the owner's job budget in memory when it begins a
+  fresh execution, and a refused unit leaves no receipt: every repeat was charged, one refusal cost two of the budget,
+  and a mutation refused often enough was answered `429 rate-limited` (with a `Retry-After` of up to the budget's
+  window) though nothing had run, never the `503` the table of 10.2 named. No case could show it: there is no store
+  under `Auth` to make fail. The route now calls `Auth.operateJob` once, as on the base, and `Application` makes a
+  browser's mutation again and no token's. Section 10.2 (the table and the paragraph under it), 10.5 and the
+  Scaladoc of `Http.written` say so. What the base's path still does with the charge of a refused unit is in 10.5.
+- **A1, the renewal's sentence.** "A store keeps what lasts long out of its way … PostgreSQL keeps capacity for
+  renewals that no other work takes" was false of PostgreSQL with a pool of one connection, where the renewal
+  permit does not exist and a publication's statement can outlast the worker's margin
+  (`Database.controlConnections`). `SessionArchive.renew` now says "where a store can", names the pool of more than
+  one connection, and says what one connection gives; the inventory's 7.3 and the row of 10.3 alike.
+- **A2, an unknown outcome was only ever raised in the unit's place.** `ArmedFailures.lose` had no caller, and the
+  route case asserted under `outcome-unknown` that nothing of the request exists, which held because the failing
+  store had refused. New cases raise it after the unit took effect: over the seven routes (500, the unit made once,
+  all of the request exists, the same request sent again is answered from what it left and takes effect no second
+  time); for a unit of a claimed job (the write of accepted work: not made again in place, the attempt charged as
+  before, the next attempt finds the work and calls no model); for a hold's record (tried again after the back-off,
+  answered with the record, held once); for a maintenance step (the pass ends alike, the next pass finds the step's
+  work done). They state what the base did already, so none fails on it; mutation m13 (an unknown outcome made again
+  in place) fails them on every leg.
