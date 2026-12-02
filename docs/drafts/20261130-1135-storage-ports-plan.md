@@ -15,8 +15,29 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-02 06:58 UTC, host clock)
+## State and how to resume (2026-12-02 08:04 UTC, host clock)
 
+- **Update 2026-12-02 08:04 UTC (read this first; the bullets below are older).** `main` is `455be7d1`
+  (the fourth landing). The integration branch `agent/storage-ports-2` (head `ce7143a9` before this
+  document's commit) holds beyond it, each reviewed and merged: C1 and C1-2, X2c, **B2 with B2-merge (step 1
+  is complete for Blabber)** and **R1** (the retrieval port's `purgeAll` and a query's id prefixes).
+  **Approved and not merged:** S2-M2 (Haystack's cut-over through the modules): its review found the
+  interlock open during an automatic restart; follow-up S2-M2-2 runs. **Not approved:** X1a (collection)
+  ended at its gate's round limit with one blocker, a security question about Q278's grant (whether a
+  delete reads for the key's user what it may not read once the user switches
+  `validate_mutation_query` off); X1a-3 runs the experiment first, and **if the server takes such a
+  statement the owner is asked again about Q278 before the grant is delivered**. **Running** (ids in the
+  Log entries of 05:01, 06:19, 06:39, 06:46, 07:32, 07:51 and 08:00 UTC): L1, S2-PC1, X5 (power loss),
+  X6 (the independent review's findings, with a gate of both model families), S2-PB3, S2-M2-2, X1a-3.
+  Kept open for a follow-up once their question is answered: H7's agent (Q292) and G4's (Q299). **To
+  start next:** X3 (group commit) only after X6 and X1a are merged; L2 after L1; A0 after S2-PC1; S2-B1
+  after S2-PB3 and Q297; the follow-up of X1a's advisories (a kill during a rewrite; whether a collected
+  slot's token comes free) on the merged core. **Owner decisions pending (15):** Q292; Q293 to Q297
+  (Blabber); Q299; Q300 to Q306 (Manure); Q307 (a bound on a retrieval source's id). **Still to be
+  asked,** each when its slice has the facts: the bound on a commit in doubt and the server's clock (X6);
+  what holds Haystack's server stopped between a completed migration and the cut-over (S2-M2-2); older
+  engines on a collected store (X1b); Blabber's Q-B2, Q-B6, Q-B8, Q-B9; Chronicle's Q-C6 to Q-C8; a
+  canonical token id at revocation (C2b).
 - **Update 2026-12-02 06:58 UTC (read this before the next bullet).** An independent read-only review of
   the commit protocol by a model of another family ended with "not for production data yet" and nine
   findings (Log, 06:46 UTC). Three are confirmed by reading the code; none is reproduced yet. **X6**
@@ -1813,6 +1834,107 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   approve. F6's hypothesis (merged and mutated parts) was given to X5's author. X3 (group commit) starts only
   after X6 and X1a are merged: all three change the writer's core. The adapters' work goes on meanwhile: the
   findings change nothing of the ports.
+- 2026-12-02 07:30 UTC: **B2 with B2-merge is merged** (tip `208e9470`, approved in one round; merge
+  `d5802c65`; recorded at 07:32 UTC): **step 1 is complete for Blabber**: its PostgreSQL pieces are behind one
+  `BlabberStorage`, and `blabber.auth`, `blabber.retrieval` and `blabber.application` name no `java.sql` type.
+  B2-merge resolved `MemoryAccountStorage.scala` by hand: `exported` and `holdsNothing` read under
+  `monitor.unit`, `imported` is the private `unit`; two cases of `MemoryToMemoryAccountTransferSuite` hold a
+  unit open by latches and fail when the three members are put back under `synchronized(this)`.
+  `BlabberStorageContract` (five cases) drives `storage.chat`, `storage.background` and a worker over
+  `storage.index` as `Main` builds them (PostgreSQL: `index` exists exactly with an embedding profile; with
+  the one request connection held, the worker and retention go on and a further request is refused
+  `admission-full`); five mutations fail. The shared README shows Blabber's wiring through `BlabberStorage`;
+  the record of ports has 9.10 and 9.11. PostgreSQL's trace on the merged tree: the same unit shapes in every
+  pairing; G4 and S2-M changed nothing in Blabber's statements. `scripts/verify blabber` passed on `3f34a5bc`
+  (built: `blabber`, `blabber-contract-native` 140 cases, `blabber-hm-server`, `blabber-native` 8,
+  `blabber-jvm` 45 suites / 1,006 cases, `shared-jvm` 74 / 778). The review's one advisory (no case reaches the
+  refusal inside `imported`) was given to L1's author, who works in those files.
+- 2026-12-02 07:32 UTC: **S2-PB3 started** on `d5802c65` (Blabber's ports as the adapter needs them: the
+  acknowledgement's reach decided in the answer's state, `indexSources`, the failure contract's arrangement,
+  the row checks as one object; not the identities' sentence, which waits for Q294): branch
+  `agent/blabber-ports-second-store-3`, worktree `.worktrees/wt-ponygirls-blabber-ports-second-store-3`, agent
+  `2a4693f4-93ef-47f2-9aec-83bfcb703106`, task run `b9fb9089-7bd6-46c9-93c5-0c0b45e25f79`. After it, and with
+  Q297 answered, S2-B1 (Blabber's storage skeleton on the engine).
+- 2026-12-02 07:51 UTC: **S2-M2 approved, not merged** (Haystack's cut-over through the modules; tip
+  `4402105a`, one round; recorded at 07:52 UTC). `migrateStore.enable` adds a oneshot
+  `haystack-migrate-store.service` (the service's user, the server's file, both stores' credentials, wanted by
+  no target, `restartIfChanged = false`), kept from the server by refusal both ways (`AssertPathExists=!` on
+  the other unit's runtime directory; `Conflicts=` was rejected because a mistaken start would stop the
+  server). `maxHeapMb` (null by default: today's command line) renders `-Xmx` before `serve` and
+  `migrate-store`; measured natively at 3,000 items: the migration completes down to 32 MB (peak resident 55 to
+  95 MB); a server under 16 searches needs 128 MB (96 MB: one run in two ended; 64 MB: `OutOfMemoryError`).
+  Checks: evaluation cases with 19 mutations; `haystack-migrate-store-vm` (the whole cut-over under emulation
+  in 6 min 58 s, the completing run 17 s) and `hm-haystack-migrate-store-unit-graph-vm`; `scripts/verify
+  haystack` passed at `486285e9` (13 built, 8 reused). **Its review found a gap in the interlock** (the refusal
+  is open while the server waits for an automatic restart: writes then made on PostgreSQL during or after the
+  run are lost at the cut-over) and two smaller items (the early step 3 not shown; a client wait of 180 s where
+  the sibling waits 90 s): **S2-M2-2 started** for them, same agent `7f3b996d-…`, task run
+  `2508e9ad-ee4b-4d85-97b4-c803a75a3d05`; the slice is merged after it. Found by the author, for the owner
+  (asked when the follow-up has the facts): nothing holds the server stopped between a completed run and the
+  generation with `storage = "clickhouse"`; a boot or an activation starts it on PostgreSQL again and what is
+  written then is lost at step 3. Also found: the executable refuses a heap above 32 GB although the README
+  says 80% of memory.
+- 2026-12-02 07:42 UTC: **R1 approved** (tip `5cb5d938`, one round), trial-merged at `abc33ce2`
+  (`Test/compile` passed); Blabber's runner and the shared `jvm` and `retrieval-clickhouse` runners are run on
+  that merge before it is fast-forwarded (background task). `purgeAll(ids)`: what the purges one after another
+  delete and nothing else; on ClickHouse 20 neighbours cost an opening read, 4 ranges, the block and its
+  read-back; 256 neighbours 7 statements and a median of 92 ms where 256 purges are 1,027 statements and 9.6 s
+  (an index without a profile). The hint is `RetrievalQuery.under: Option[IdPrefixes]` (1 to 512 prefixes):
+  with a true hint the answer is the unhinted one on every store; `visible` ignores it; memory and PostgreSQL
+  ignore it entirely; ClickHouse declares its tables under the prefixes (128 a table, at most 512 terms and
+  131,072 bytes a statement; otherwise the unhinted statement), always one statement of at most about 600 of
+  the 1,000 fields. **Measured at 100,000 sources in 1,024 rooms (lexical, load 22 to 64, medians): a member
+  of 3 rooms 161 ms without and 76 ms with the hint; of 128 rooms 262 and 215 ms; of 256 rooms 781 and 779 ms;
+  of 512 rooms 2,008 and 2,115 ms. The hint halves few-room queries and buys nothing from about 256 rooms on; a
+  member of 512 rooms waits 2 s either way, because the cost grows with the scope: Blabber's search slice must
+  know this.** The unhinted namespace costs 0.16 s, not "of the order of a second" as Blabber's design said.
+  PostgreSQL: a fixed probe sends the same 345 statements; `purgeAll` sends `purge`'s; Haystack's suites pass
+  unchanged on three stores; nine mutations fail. Suites on its tip's code: shared 74 / 783,
+  retrieval-clickhouse 15 / 103, Haystack 71 / 1,093 and 26 / 348, Manure 34 / 507. **Over-long source ids**
+  (for a question to the owner): the longest today are Manure's 32 bytes, Blabber's 69 and Haystack's 4,609
+  (two components of 256 three-byte characters, percent-encoded; 513 for ASCII); PostgreSQL keeps an id only
+  while its index entry stays under 2,704 bytes after compression (on an owned server a 2,010-byte
+  incompressible id was kept and 2,100 refused with SQLSTATE 54000; Haystack's longest is kept only because it
+  compresses); ClickHouse refuses from about 98,000 bytes with the engine's argument error; proposed bound at
+  the port: 1,024 UTF-8 bytes (`invalid`), or 8,192 if Haystack's contract must stand.
+- 2026-12-02 08:00 UTC: **R1 merged** (fast-forward to the trial merge `abc33ce2`; recorded at 08:03 UTC). On
+  that merge, on a clean detached worktree (load 40 to 73): Blabber's runner 45 suites / 1,006 cases, shared
+  `jvm` 74 / 789, `retrieval-clickhouse` 15 / 103; none failed or ignored (logs in
+  `.local/storage-ports/evidence/retrieval-purge-all-and-scope/integration-abc33ce2/`). Two of the review's
+  advisories are applied by an integrator commit (`ce7143a9`, README: a range of `purgeAll`'s accepted rows is
+  1,000 rows whatever they weigh, about 75 MB with accepts near 1,024 vectors, beyond the answer bound, where
+  `purge` of each id is answered; the purge timing is of an index without a profile); what R1 measured is
+  Blabber's design's new section 14 (binding on S2-B3, S2-B5 and retention). The third advisory (the complete
+  runs were not on the final commit) is answered by the runs above. **Q307 asked** (pending): a bound on a
+  source's id at the retrieval port (recommended: 8,192 bytes, which refuses nothing a service admits today).
+- 2026-12-02 08:00 UTC: **X1a ended at its gate's round limit** (three rounds; tip `54535ed0`, not merged):
+  one blocker and seven advisories. The blocker is a security question about the grant decided in Q278: the
+  writer showed that the server refuses (403/497) a delete of the user's own table whose condition reads
+  another key's data, in 56 statements on the owned server and 48 in the provider's sandbox check, at the
+  default of `validate_mutation_query`; the key's user can set that to 0, which switches the server's
+  validation of a delete off, and by the reviewer's reading of the server's source the rewrite would then
+  evaluate the condition with the server's own access (another key's database, `system.users`, a file or a
+  URL through a table function). Not run. **X1a-3 started** (same agent `eea1db9c-…`, task run
+  `aebee259-10dc-4592-80a6-981e11c1c55d`): that experiment first, as the key's user, in the sandbox check
+  too; if the server takes any such statement the writer stops and **the grant is not delivered as it is: the
+  owner is asked again about Q278** with what the user could learn. Then, as its context allows: what
+  `ALTER DELETE` also allows in the user's own database (DETACH/ATTACH, REPLACE and MOVE PARTITION: rows could
+  enter `control` without its CHECK constraints or deduplication), the statement comparison on the final
+  commit, and the stalled writer's false `store-fault`. Answered by the author on the independent review's
+  finding 7: the engine as built refuses no read because its head is below the recorded floor, so a clock step
+  forward and back around a pass can make a reader answer "absent" for a live row, and can let `record` accept
+  a stage whose rows a pass removed; both are stated in the README under "What remains believed"; a lower
+  bound in each read would change every read's request. Left for a follow-up by another agent on the merged
+  core: a kill while a delete is unfinished and at a staged table's delete; whether a slot's token comes free
+  once the emptied part has left the disk (by the reviewer's reading of the server's source it does, some
+  minutes after a pass: then only X6's rule keeps a void header out of a collected slot); `scripts/verify all`.
+  **For the owner, with X1b** (not asked yet): an engine from before collection is not refused on a collected
+  store; refusing at start needs the service's layout row raised. Design amendments from X1a (to the Chronicle
+  design's section 3): deletes name what goes by `IN` with their own `SETTINGS` (the `NOT IN` form left
+  100,686 of 200,000 live rows under a profile that cuts a set short); a pass waits by `system.mutations`,
+  counts again after each delete, and bounds deletes by hash buckets; stage ids without a clock are never
+  collected; the user also sees `system` with the one table `mutations`; the floor rule assumes a clock that
+  does not step.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
