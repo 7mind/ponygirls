@@ -141,17 +141,20 @@ deployment; the native leg is below.
 
 The orphan pass compared every entry of the directory with one kept name after another: a time square in the
 number of artifacts, spent inside the directory's monitor. It looks each entry up in a set of the kept names'
-bytes instead ("The orphan pass" above). `CleanupMeasurement`, in the test sources, times the pass through
-`ConfinedDirectory` and the bridge over a directory that it makes itself in the shape of `live/`. It is a
-measurement, not a test: no suite and no probe runs it, and it asserts no time; its Scaladoc has the command.
-It holds that directory by a descriptor and creates and removes nothing by a path; it refuses a parent in which
-another user could replace an entry (one that group or others can write without the sticky bit) before it makes
-anything. `CleanupMeasurementGuards`, beside it, shows those guards at work on disposable fixtures.
-On ext4, on the JVM, with every entry kept, the best of three passes (2026-12-02, 1-minute load 49 to 64 on 128
-processors): 10,000 entries 310 ms before and 13 ms after; 31,623 entries 2.97 s and 40 ms; 100,000 entries
-33.0 s and 140 ms, of which the enumeration alone is about 50 ms; 650,001 entries, the service's bound, 0.6 to
-1.4 s after (not measured before). With half of 10,000 entries removed: 508 ms and 238 ms, about 45 µs for each
-removed tree of a directory and a file.
+bytes instead ("The orphan pass" above). The pass was measured before and after, through `ConfinedDirectory` and
+the bridge on the JVM, over a directory in the shape of `live/` on ext4, with a program that is not kept in the
+tree. The best of three passes, on 2026-12-02 at a 1-minute load of 49 to 64 on 128 processors:
+
+| Entries of the directory | Before | After |
+|---|---|---|
+| 10,000, all kept | 310 ms | 13 ms |
+| 31,623, all kept | 2.97 s | 40 ms |
+| 100,000, all kept | 33.0 s | 140 ms |
+| 650,001, all kept (the service's bound) | not measured | 0.6 to 1.4 s |
+| 10,000, half of them removed | 508 ms | 238 ms |
+
+Of the 140 ms at 100,000 entries the enumeration alone is about 50 ms; each removed tree of a directory and a
+file costs about 45 µs.
 
 ## Integrated native acceptance
 
