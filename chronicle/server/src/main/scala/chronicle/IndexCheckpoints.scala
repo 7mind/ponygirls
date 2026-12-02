@@ -18,6 +18,19 @@ final case class CheckpointKey(stage: IndexingStage,window: Int,part: Int,inputH
 enum WindowWork { case Accepted(value: Json); case Reused(value: Json) }
 /** The slot of a key holds accepted work for another input, e.g. an embedding part grouped under another batch size. */
 final class CheckpointInputMismatch extends DomainError("internal","checkpoint identity mismatch")
+/** The accepted work of a claimed job's run and the ledger of its annotation calls. Each operation that writes is
+  * one atomic unit of work ([[SessionArchive]], ''Units of work, and the store's failures''): it takes effect whole or
+  * not at all.
+  *
+  * '''Failures of the store.''' A failure of the store itself is a [[StorageFailure]]. After one of the class
+  * [[StorageFailureClass.ConflictWithWriter]] (another writer committed first), [[StorageFailureClass.DeadlineExceeded]]
+  * (the unit ran longer than the store lets one last) or [[StorageFailureClass.UnitTooLarge]] (an accepted value
+  * larger than the store lets one unit change) nothing of the operation exists: no authorization was reserved (the
+  * ledger's numbers stay dense), no answer recorded, no work stored or removed. An operation refused for another
+  * writer is made again by its caller as it is, with the answer it holds, and then does what it would have done: no
+  * model is called again for it. After any other failure the operation may have taken effect: its caller does not
+  * make it again in place, and the job's next attempt reads what was written (accepted work is immutable and is
+  * found by `windowWork`; a reservation that was made stays spent). */
 trait IndexCheckpoints {
   /** An authorization for one annotation call of the whole window (`indexing.annotationContinuations` off): a ledger
     * reserved for another input is an internal fault. */
