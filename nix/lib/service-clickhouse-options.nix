@@ -162,8 +162,10 @@ rec {
         database (`clickhouse`), which must hold nothing. Both options must be given; `storage` may select either.
         Only an operator starts the unit: no target wants it, an activation neither starts nor restarts it, and the
         option changes neither `storage` nor the store ${server} serves on. A start of ${unit} is refused while
-        ${server} runs, and a start of ${server} while ${unit} runs (each asserts that the other's runtime directory
-        is absent). The unit ends with the command's exit status and its lines are in the journal; started again after
+        ${server} runs, is being started or waits for an automatic restart, and ${server} is not started while ${unit}
+        runs, by hand, by an activation or by an automatic restart (each unit has a runtime directory that the other
+        tests, the server's kept over its restarts; ${unit} also asks the service manager for the server's state
+        before its command). The unit ends with the command's exit status and its lines are in the journal; started again after
         a failure it goes on where the run stopped, and on a completed target it ends `target-complete`.
 
         The procedure is the operator's: (a) deploy this option with both sections, `storage` still "postgresql";
@@ -174,6 +176,18 @@ rec {
       '';
     };
   };
+  # What the migration's unit runs before its command (ExecStartPre): it asks the service manager for the state of the
+  # server's unit and refuses unless that unit is stopped. The manager's answer covers what a mark in a directory
+  # cannot: a server that waits for its automatic restart or is being started (`activating`), one that runs without
+  # its mark, and a start of both units at once (the migration's own mark exists before this runs, and the server's
+  # unit is `activating` from the moment its start is taken up: one of the two sees the other). A manager that cannot
+  # be asked refuses too. `systemctl` is the command for the units' manager, `server` the server's unit.
+  serverStoppedCheck = { pkgs, systemctl, server }: pkgs.writeShellScript "migrate-store-while-the-server-is-stopped" ''
+    state="$(${systemctl} show -P ActiveState ${server})" || state=unknown
+    case "$state" in inactive | failed) exit 0 ;; esac
+    echo "migrate-store refused: ${server} is $state, and the migration runs only while the server's unit is stopped (inactive or failed)" >&2
+    exit 1
+  '';
   # `cfg` holds `migrateStore`, `database` and `clickhouse`.
   migrateStoreAssertions = context: cfg: [
     {

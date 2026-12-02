@@ -9,6 +9,7 @@ POSTGRESQL = ['postgresql.service', 'ponygirls-database-haystack.service']
 CLICKHOUSE = ['ponygirls-clickhouse.service', 'ponygirls-clickhouse-database-haystack.service']
 TOKEN, ISSUED, COOKIE, ALICE = (SECRETS + '/' + name for name in ('token', 'issued-token', 'cookie', 'alice-password'))
 REFUSED = 'Assertion failed on job for '
+MARKER = 'haystack failure stage=migrate code=config error=Fault message="the store is in the middle of a migration: run migrate-store again to finish it, or empty the store"'
 COMPLETE = 'haystack failure stage=target code=target-complete error=StoreMigrationRefused message="the target holds a completed migration: nothing was done"'
 
 def milestone(name):
@@ -141,6 +142,13 @@ assert manager('Starting requested but asserts failed') == 1 and manager('Starti
 after = snapshot([HAYSTACK])[HAYSTACK]
 assert (after['MainPID'], after['InvocationID'], after['ActiveState']) == (server['MainPID'], server['InvocationID'], 'active') and client('health') == {'ok': True, 'status': 200}
 assert in_clickhouse('EXISTS TABLE control') == '0'
+# A server that runs without its mark (as one that no activation restarted): the unit asks systemd for the server's
+# state before its command, as the service's user, and is refused by that.
+host.succeed('rmdir /run/haystack-serving')
+status, output = host.execute('systemctl start ' + MIGRATION + ' 2>&1')
+asked = [line for line in host.succeed('journalctl -b --no-pager -o cat _SYSTEMD_UNIT=' + MIGRATION).splitlines() if 'refused' in line]
+assert status != 0 and asked == ["migrate-store refused: haystack.service is active, and the migration runs only while the server's unit is stopped (inactive or failed)"], (status, output, asked)
+assert lines() == [] and ended()['ActiveState'] == 'failed' and snapshot([HAYSTACK])[HAYSTACK]['MainPID'] == server['MainPID'] and in_clickhouse('EXISTS TABLE control') == '0'
 milestone('the-migration-is-refused-while-the-server-runs')
 
 # (b) The server is stopped and the migration's unit started. While it runs, a start of the server is refused. The run
@@ -154,6 +162,20 @@ until(lambda: show(MIGRATION, 'ActiveState') == 'activating', 'the migration did
 status, output = host.execute('systemctl start ' + HAYSTACK + ' 2>&1')
 assert status != 0 and REFUSED + HAYSTACK in output and show(HAYSTACK, 'ActiveState') == 'inactive', (status, output)
 until(lambda: any(line.startswith('haystack migrate-store copy kind=revisions piece=1 ') for line in lines()), 'the run did not copy its first piece: ' + json.dumps(lines()))
+# Step 3 made too early: the generation with storage = "clickhouse" is activated while the run is under way and the
+# target holds pieces. The activation leaves the running unit as it is, though its file changed; the set-up unit fails
+# on the target's marker; the server is not started, and nothing tries again.
+host.succeed('tc qdisc change dev lo root netem delay ' + SLOWER)
+running, starts = show(MIGRATION, 'MainPID'), manager('Starting Haystack store migration')
+started = time.monotonic()
+status, output = host.execute(base + '/specialisation/on-clickhouse/bin/switch-to-configuration test 2>&1')
+observed('the-activation-made-too-early', seconds=round(time.monotonic() - started), status=status)
+assert status == 4 and 'warning: the following units failed: ' + SETUP + '\n' in output, (status, output)
+assert (show(MIGRATION, 'MainPID'), show(MIGRATION, 'ActiveState'), manager('Starting Haystack store migration')) == (running, 'activating', starts), ended()
+assert configuration()['storage'] == 'clickhouse' and show(SETUP, 'ActiveState') == 'failed'
+assert [line for line in host.succeed('journalctl -b --no-pager -o cat _SYSTEMD_UNIT=' + SETUP).splitlines() if line.startswith('haystack failure')] == [MARKER]
+jobs = host.succeed('systemctl list-jobs --no-legend')
+assert {name: show(HAYSTACK, name) for name in ('ActiveState', 'NRestarts')} == {'ActiveState': 'inactive', 'NRestarts': '0'} and MIGRATION in jobs and HAYSTACK not in jobs and SETUP not in jobs, jobs
 host.succeed('systemctl stop ' + MIGRATION)
 host.succeed('tc qdisc del dev lo root')
 interrupted = lines()
@@ -188,15 +210,12 @@ assert lines()[len(interrupted) + len(completed):] == [COMPLETE], lines()
 assert show(HAYSTACK, 'ActiveState') == 'inactive'
 milestone('a-start-on-the-completed-target-ends-target-complete')
 
-# (c) The generation with storage = "clickhouse". Its activation runs set-up on ClickHouse and starts the server, with
-# no start by hand. It does not start the migration's unit, whose file changed and which was failed (its last run was
-# the refusal); it forgets that state, as it does of every failed unit.
-runs, starts = lines(), manager('Starting Haystack store migration')
+# (c) The generation with storage = "clickhouse" is the one in use since the activation that came too early, and the
+# migration has ended since: the server is started, which runs set-up on ClickHouse first.
 started = time.monotonic()
-host.succeed(base + '/specialisation/on-clickhouse/bin/switch-to-configuration test')
+host.succeed('systemctl start ' + HAYSTACK)
 serving(CLICKHOUSE + [SETUP, HAYSTACK])
-observed('the-activation-that-selects-clickhouse', seconds=round(time.monotonic() - started))
-assert lines() == runs and manager('Starting Haystack store migration') == starts == 3 and show(MIGRATION, 'ActiveState') == 'inactive', (starts, ended())
+observed('the-start-of-the-server-on-clickhouse', seconds=round(time.monotonic() - started))
 assert ' -Xmx256m migrate-store ' in show(MIGRATION, 'ExecStart')
 rendered = configuration()
 assert rendered['storage'] == 'clickhouse' and 'database' in rendered, sorted(rendered)

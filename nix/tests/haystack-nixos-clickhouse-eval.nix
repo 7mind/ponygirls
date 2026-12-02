@@ -200,6 +200,7 @@ let
     # The migration's unit exists only where it is asked for, and without the option the server's unit has neither a
     # runtime directory nor an assertion: both sections alone render the units they rendered.
     migration-unit-only-when-asked-for = lib.all (config: !(units config ? haystack-migrate-store) && !((units config).haystack.serviceConfig ? RuntimeDirectory)
+        && !((units config).haystack.serviceConfig ? RuntimeDirectoryPreserve) && !((units config).haystack.serviceConfig ? ExecCondition)
         && !((units config).haystack.unitConfig ? AssertPathExists) && starters config == [ ]) [ onClickhouse withDatabase onPostgresql alone external everything ]
       && lib.all (config: units config ? haystack-migrate-store) [ migratingOnPostgresql migratingOnClickhouse migratingBounded migratingExternal ];
     # What it runs: migrate-store on the file the server serves from, as the service's user, a oneshot without a bound
@@ -208,7 +209,9 @@ let
       && (units migratingOnPostgresql).haystack.serviceConfig.ExecStart == "${package} serve ${rendered migratingOnPostgresql}"
       && rendered migratingOnPostgresql == rendered onPostgresql
       && (let service = (migration migratingOnPostgresql).serviceConfig; in service.Type == "oneshot" && service.User == "haystack" && service.DynamicUser
-        && service.TimeoutStartSec == "infinity" && !(service ? RemainAfterExit) && !(service ? Restart) && !(service ? ExecStartPre)
+        && service.TimeoutStartSec == "infinity" && !(service ? RemainAfterExit) && !(service ? Restart)
+        # Before the command, the question to the manager about the server's unit.
+        && lib.hasSuffix "-migrate-store-while-the-server-is-stopped" service.ExecStartPre
         && service.User == (units migratingOnPostgresql).haystack.serviceConfig.User);
     # What it loads: everything the server loads and the password of the store that is not selected, whichever store
     # is; the units that set up and serve still load the selected store's alone.
@@ -237,10 +240,15 @@ let
     migration-unit-never-beside-the-server = lib.all (config:
         (migration config).unitConfig.AssertPathExists == "!/run/haystack-serving" && (migration config).serviceConfig.RuntimeDirectory == "haystack-migrating"
         && (units config).haystack.unitConfig.AssertPathExists == "!/run/haystack-migrating" && (units config).haystack.serviceConfig.RuntimeDirectory == "haystack-serving"
+        # The server's mark outlives its automatic restarts, and its own condition is tested at each of them.
+        && (units config).haystack.serviceConfig.RuntimeDirectoryPreserve == "restart"
+        && (units config).haystack.serviceConfig.ExecCondition == "${pkgs.coreutils}/bin/test ! -e /run/haystack-migrating"
+        && !((migration config).serviceConfig ? RuntimeDirectoryPreserve)
         && (migration config).conflicts == [ ] && (units config).haystack.conflicts == [ ])
       [ migratingOnPostgresql migratingOnClickhouse migratingBounded migratingExternal ]
       # The server's unit is otherwise the unit it is without the option.
-      && without [ "AssertPathExists=!/run/haystack-migrating" "RuntimeDirectory=haystack-serving" ] migratingOnPostgresql "haystack.service" == without [ ] onPostgresql "haystack.service"
+      && without [ "AssertPathExists=!/run/haystack-migrating" "RuntimeDirectory=haystack-serving" "RuntimeDirectoryPreserve=restart"
+          "ExecCondition=${pkgs.coreutils}/bin/test ! -e /run/haystack-migrating" ] migratingOnPostgresql "haystack.service" == without [ ] onPostgresql "haystack.service"
       && text migratingOnPostgresql "haystack.service" != text onPostgresql "haystack.service";
     # The heap bound: no argument without the option; with it `-Xmx<n>m` before serve and before migrate-store, and
     # not before check-config and migrate; the configuration file does not hold it.

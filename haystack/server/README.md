@@ -964,11 +964,29 @@ The option asks for both sections (an assertion), and `storage` may select eithe
   systemd makes when the unit starts and removes when it has stopped, and each asserts that the other's is absent
   (`AssertPathExists=!…`). So a start of the migration's unit while the server runs is refused by systemd
   (`Assertion failed on job for haystack-migrate-store.service.`): the command does not run, and the server is not
-  touched. While the migration runs, a start of the server is refused the same way, whoever asks for it. `Conflicts=`
-  was not used: by it a start of the migration stops the server, so a start by mistake is an outage and a migration,
-  and on a host that has been cut over it stops the serving server for a run that ends `target-complete`; and a
-  start of the server, which every activation asks for, stops a running migration. A deployment without the option
-  has neither the directories nor the assertions: its units are what they were.
+  touched; and while the migration runs, a start of the server by hand or by an activation is refused the same way.
+  An assertion alone leaves three cases open, and each is closed beside it:
+  - *The server waits for an automatic restart* (after a failed exit: 5 s under Home Manager, 100 ms on NixOS; a
+    server in a loop of out-of-memory exits is in that wait again and again). Its directory is kept over the wait
+    (`RuntimeDirectoryPreserve=restart`), so the migration's unit is refused then as while the server runs. Without
+    that the directory is gone in the wait, the unit is admitted, and the restart starts the server beside the run:
+    systemd tests no assertion for a unit that is already `activating` (seen on systemd 262 before the correction).
+  - *An automatic restart of the server.* The server's unit tests the migration's directory with a condition of its
+    own as well (`ExecCondition=`), which runs at every start, automatic ones included, where an assertion does not:
+    with the directory there the restart is skipped, the unit is `inactive` with the result `exec-condition`, not
+    failed, and nothing tries again.
+  - *A server without its directory, and both units started at once.* Before its command the migration's unit asks
+    the service manager for the state of the server's unit and goes on only if that is `inactive` or `failed`
+    (`migrate-store refused: haystack.service is active, …`, the unit `failed`, the command not run). That holds
+    whatever directory there is (a server that step 1's activation did not restart has none: Home Manager restarts
+    changed units only with `systemd.user.startServices = "sd-switch"`), and for a server that is being started in
+    the same moment: the migration's own directory exists before it asks, and the server's unit is `activating`
+    from the moment its start is taken up, so one of the two sees the other.
+
+  `Conflicts=` was not used: by it a start of the migration stops the server, so a start by mistake is an outage and
+  a migration, and on a host that has been cut over it stops the serving server for a run that ends
+  `target-complete`; and a start of the server, which every activation asks for, stops a running migration. A
+  deployment without the option has none of this: its units are what they were.
 - A `clickhouse` section that names the managed key of another service is refused at evaluation, with or without
   the option: the key that the store section of Manure, Blabber or Chronicle names (as
   `ponygirls-database-<key>.service` or `ponygirls-clickhouse-database-<key>.service`) is that service's under both
@@ -1003,8 +1021,9 @@ The procedure is the operator's, and each step is a deployment or a command:
 3. **Deploy `storage = "clickhouse"`.** Both sections and the option may stay. The activation runs the set-up unit
    on ClickHouse and starts the server, whose first start projects every item ("After" above); nothing is started by
    hand. If the run had not ended, the target is in the middle of the migration: the set-up unit fails with the
-   marker's line ("The target's marker") and the server does not start. Start the migration's unit, which finishes,
-   and then the server; or deploy the generation of step 1 again. A NixOS activation forgets the `failed` state of
+   marker's line ("The target's marker"), the activation ends with status 4 for that failed unit, the server is
+   not started and nothing tries again, and a run that is under way is left as it is. Start the migration's unit
+   (or let it end), then the server; or deploy the generation of step 1 again. A NixOS activation forgets the `failed` state of
    every unit (`reset-failed` is part of it): a migration's unit whose last run ended with a refusal (a second
    start on a completed target, `target-complete`) is `inactive` after it, and not started; its lines stay in the
    journal.
@@ -1123,18 +1142,23 @@ nix build .#checks.x86_64-linux.hm-haystack-migrate-store-unit-graph-vm   # the 
   native server on the managed PostgreSQL and the managed ClickHouse, under real systemd in one VM. Items of several
   revisions by two authors, a refused write, a person's sign-in and a token that the session issues are written
   through the service on PostgreSQL; the generation with both sections serves on and starts nothing; the
-  migration's unit is refused while the server runs, and the server while the unit runs; the unit is stopped in the
-  middle of a run (every statement to a store slowed for it), ends with exit status 1 and `code=interrupted`,
-  goes on at the next start after the piece it had copied and ends with status 0; a further start ends
-  `target-complete`; the activation of the generation with `storage = "clickhouse"` starts the server without a
-  start by hand and does not start the failed unit whose file it changed; the server then answers the same items,
-  history, session and tokens, each retried write with its recorded outcome, and new writes from the carried
-  revisions; no secret is in the journal. The executable runs under `maxHeapMb = 256` there.
+  migration's unit is refused while the server runs, by the assertion and, with the server's directory taken away,
+  by its own question to systemd (asked as the service's dynamic user); the server is refused while the unit runs;
+  the generation with `storage = "clickhouse"` is activated too early, beside the run (every statement to a store
+  slowed for it): the running unit is left as it is though its file changed, the set-up unit fails on the marker's
+  line, the server stays down with no restart; the run is then stopped, ends with exit status 1 and
+  `code=interrupted`, goes on at the next start after the pieces it had copied and ends with status 0; a further
+  start ends `target-complete`; the server is started and answers the same items, history, session and tokens,
+  each retried write with its recorded outcome, and new writes from the carried revisions; no secret is in the
+  journal. The executable runs under `maxHeapMb = 256` there.
   `hm-haystack-migrate-store-unit-graph-vm`: the unit of the Home Manager module in the user manager of a lingering
   user, with a stand-in for the executable and for the stores' readiness units (its graph, no store): nothing starts
-  it; the two refusals; a start brings up both readiness units first; the command's exit status; a start after a
-  failure; a restart of a readiness unit and a switch that changes its file start nothing, and a switch leaves a
-  running one as it is; the heap bound before the command. The evaluation checks (`haystack-nixos-eval`,
+  it; the two refusals; the unit refused while the server waits for its automatic restart after a failed exit, and
+  the server back alone; that restart skipped while the migration's directory is there; the unit refused by its
+  question to the manager for a server whose directory was taken away; both units started in one request, of which
+  one runs; a start brings up both readiness units first; the command's exit status; a start after a
+  failure; a restart of a readiness unit and a switch that changes its file start nothing (a failed unit among
+  them), and a switch leaves a running one as it is; the heap bound before the command. The evaluation checks (`haystack-nixos-eval`,
   `agentic-services-hm-eval`) hold the unit's shape in both families, the assertions and the heap bound's values,
   and `haystack-module-config` gives the unit's file, with exactly what the unit loads, and its command line up to
   the command to the native `check-config`.
