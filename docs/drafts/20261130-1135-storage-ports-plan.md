@@ -15,9 +15,28 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-02 00:55 UTC, host clock)
+## State and how to resume (2026-12-02 03:05 UTC, host clock)
 
-- **Update 2026-12-02 01:45 UTC (read this first): `main` is `291d7e19`**, landed at 01:41 UTC (Log). Where the
+- **Update 2026-12-02 03:05 UTC (read this first).** `main` is `379535db`: the third landing of this work
+  (`291d7e19`, 01:41 UTC) and eight commits of another session on top of it. The integration branch
+  `agent/storage-ports-2` (head `dfd5d4f5` before this document's commit) descends from it and holds beyond it,
+  each reviewed: the follow-ups of F6a (`eaa75d2c`, and F6a-2 at `274502b0`), of X2+X4 (`8ff09e3a`) and of S2-AP2
+  (`a045b581`); F8c (Q282, `f980f7fb`) with its two review advisories (`dfd5d4f5`); the design of Blabber on the
+  engine, S2-BD (`7962ebe6`), whose section 13 holds its review's advisories as binding amendments. **Running**
+  (ids in the Log entries of 01:58, 02:47, 02:59 and 03:00 UTC): S2-M-merge (Haystack's migration tool), H7 (the
+  sampling defect of "A3 parallel", Q287), G4 (Q280), X2b (the engine's request limits), X1a (collection, Q278),
+  F6c (Q288), S2-MD-2 (Manure's design revised by a new author for the third review's blocker), B2 (Blabber's
+  remaining PostgreSQL pieces behind ports). **To start next:** R1 (the retrieval port's `purgeAll` and a query's
+  id prefixes), X3 (group commit, Q277) after X1a on the same core, L1 and C1 of U0 (Q281), S2-M2 after
+  S2-M-merge, S2-PM after S2-MD-2 is approved and Manure's questions are answered, then Blabber's slices by its
+  design's section 8. **Owner decisions pending:** Q292 (the same sampling defect in the helper `awaitServer`),
+  and Blabber's Q293 (one serving process), Q294 (identities kept longer than their chat data), Q295 (R2 before
+  the native lanes), Q296 (a read-only count of production), Q297 (the suites' bounds on a ClickHouse leg). R2
+  waits for Q295, S2-PB3 for Q294, S2-B1 for Q297. **Until Q292 is answered and H7 is merged, a landing run that
+  fails only in `TransientPublicationTest` at line 81 or at line 235 is that known sampling defect: it is
+  recorded and not re-run.** A landing of the integration head is due once a batch of the running slices is
+  merged; the Chronicle runners on `dfd5d4f5` were running when this was written (Log, 02:57 UTC).
+- **Earlier update, 01:45 and 02:00 UTC (superseded by the bullet above where they differ): `main` is `291d7e19`**, landed at 01:41 UTC (Log). Where the
   bullets below say that something is "not on `main`" or that a landing run is in progress, that is over: all of
   it is on `main` except the follow-ups of F6a and of X2+X4 (merged on the integration branch at `eaa75d2c` and
   `8ff09e3a`). Running now: S2-M-merge, F8c, S2-MD and S2-BD (designs, in review), S2-AP2's follow-up (in
@@ -1294,6 +1313,124 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 - Still running: S2-M-merge `d01a2508-…` / `73d0b741-…`; F8c `9cf65987-…` / `849f3d60-…`; S2-MD `679c1b28-…` /
   `161d47ac-…` (review round 2); S2-BD `5e877462-…` / `9b239dd0-…` (in review); H7 `b4369893-…` / `f9415d88-…`;
   F6a-2 `18bc46d3-…` / `d533869a-…`. Last `wait_agent` cursor about 49431.
+- 2026-12-02 02:35 UTC: **Q292 asked** (pending). H7's author found, and the integrator confirmed by reading,
+  that the helper `awaitServer` of `TransientPublicationTest` (lines 77-82) samples twice as line 235 did: a
+  `def holds`, a loop until it holds, then `assert(holds, what)`. Two of its three callers wait on a
+  `pg_sleep(0.01)` loop's `PgSleep` (line 227 inside "A3 parallel", "range A waits before its commit"; line 259
+  in the 55P03 staging-lock case, "the earlier attempt's statement runs"); the third waits for a `Lock` wait,
+  which does not flicker. Observed: unforced 1 of 20 runs of "A3 parallel" at line 81; forced 20 of 20 for each
+  of the two cases at line 81; line 235 itself forced 40 of 40 and unforced 4 of 125. H7 corrects line 235 only
+  (Q287); a tested patch for the helper is kept in H7's evidence, not committed. **Until Q292 is answered: a
+  landing run that fails only in `TransientPublicationTest` at line 81 (either message) or at line 235 is this
+  known sampling defect; it is recorded and not re-run.**
+- 2026-12-02 02:41 UTC: **S2-BD merged** (tip `f6b451ec`, approved in round 2 after three blockers in round 1;
+  documents and one experiment): `docs/drafts/20261202-0055-blabber-clickhouse-design.md`. Its verdict: Blabber
+  fits the engine as the ports stand and no sentence of a port is weakened, on the condition that an
+  acknowledgement written later than its answer is the reach decided in the answer's state (min(cursor, the
+  answer's head)), never the cursor. Step 1 for Blabber (B2) is five PostgreSQL pieces behind one
+  `BlabberStorage`, not three. Every pull read writes a row version (a room of 64 reads in 9 ms, in 65 ms after
+  an idle day), so bodiless rows and an hourly collection before production. The suites do not fit their bounds
+  on ClickHouse (1,001 posts take 75 to 95 s under 60 s; the wire lane exceeds three bounds): the cases stay, the
+  bounds are the owner's (Q-B7). Search at one source a message needs two slices in the shared retrieval adapter
+  (R1 `purgeAll` and id prefixes; R2 the worker's claim over a queue of due jobs). Slices: B2 ∥ R1 ∥ R2 →
+  S2-PB3 → S2-B1 → S2-B2 ∥ S2-B3 ∥ S2-B5 → S2-B4 → S2-B6 ∥ S2-BM; X1 before production. **The review's eight
+  advisories are the design's section 13, binding on the slices it names** (integrator commit `5a4e43c9`): a
+  cold copy of a shared state root holds Blabber's messages past their retention (Q-B8 before S2-B6); a room's
+  participants read in pages; the one-way cut-over is the owner's decision (Q-B9 before S2-BM); rates in Q-B5's
+  count and the correction that nothing planned raises the post ceiling; three corrections on a pull decided
+  again in a step; retention's range past its own tombstones; the migration's verification compares typed
+  columns; R2's step for stores that exist. Not verified by the design: no adapter exists; the figures are
+  scripted engine-shaped statements over one part at a load of 50 to 63; the suites' times are counted, not run.
+- 2026-12-02 02:44 UTC: **Blabber's design questions put to the owner** (pending): Q293 (the design's Q-B1: one
+  `serve` per database, recommended), Q294 (Q-B3: may the ClickHouse store keep a name reserved after its chat
+  data expired; recommended yes, with option 3 "both stores" named as the way to have no difference), Q295
+  (Q-B4: R2 before the native lanes, recommended), Q296 (Q-B5: a read-only count of production, with the rates
+  the review added; the owner to name the place and four configuration values), Q297 (Q-B7: bounds declared by
+  the leg and the lane, as Q265, recommended). Not yet asked, by the design's section 13: Q-B2 (the collection
+  period, with X1's measured cost), Q-B6 (only if S2-B5's measurement calls for a change), Q-B8 (a cold copy of a
+  shared state root holds Blabber's messages; before S2-B6), Q-B9 (the one-way cut-over; before S2-BM).
+  B2 and R1 wait for no answer and start when the session has agent capacity; R2 waits for Q295; S2-PB3 for
+  Q294; S2-B1 for Q297.
+- 2026-12-02 02:46 UTC: **F6a-2 merged** (tip `ba79aeaa`, approved in one round; tests, Scaladoc and the
+  inventory; PostgreSQL's statement trace identical on `eaa75d2c`, `deb561df` and the tip: 5,951 lines). The
+  inventory's upload rows are corrected; what a second intent gets is asserted on PostgreSQL (while the attempt
+  is live: another intent's `open` and an `ingest` are `upload-busy`; once its lease ended or it ended: `gone`);
+  the pass compares (attempt, phase) as whole records (a per-source attempt number passed the old form and fails
+  now); what is kept after an attempt's end is restated in `UploadStore` and `sweepUploads` (the step is the
+  latest moment, a store may remove earlier), with the before-sweep moment as a PostgreSQL-only case. Runs on the
+  tip: `test-fast` 78 suites / 866 cases; `test-postgres` 223 / 2,248. The review's one advisory (the class
+  comment of `StorageMaintenance` still promised that an ended upload's staging stays until a step) is applied by
+  an integrator commit, Scaladoc only.
+- 2026-12-02 02:49 UTC: `main` had moved to `379535db` (eight commits of another session: the instruction-flow
+  pilot under `scripts/instruction-flow-pilot/`, `nix/pkg/llm-contexts/`, one line of `README.md` and of
+  `nix/tests/general-context-hm-eval.nix`; nothing of the services). Merged into the integration branch at
+  `348adb2c` without conflict.
+- 2026-12-02 02:47 UTC: **F6c started** (Q288, option 1: the upload protocol accepts what direct ingest accepts;
+  the stored declaration takes ingest's projection, used for the binding comparison too) as a new task of
+  F6a-2's agent `18bc46d3-a897-4422-89ba-df04c11e4d12`, task run `15ad0062-045d-41cf-88a1-1a369bdee17a`, same
+  worktree `.worktrees/wt-ponygirls-chronicle-uploads-review2` and branch `agent/chronicle-uploads-review2`;
+  evidence in `.local/storage-ports/evidence/chronicle-upload-declaration/`. It stops and reports if ingest's
+  projection cannot be reused as it is or if a schema migration would be needed.
+- 2026-12-02 02:52 UTC: **F8c merged** (Q282; tip `ce807981`, approved in one round; `Test/compile` passed on
+  the merge `f980f7fb`). The domain of a session's start time is `SearchPolicy.places` (what PostgreSQL's
+  `timestamptz` reads of an instant's text: a year `0001` to `9999`, an offset under 16 hours, no second 60 with
+  a fraction). An ingest and an upload's open refuse a start outside it (`invalid`); a bound outside it is
+  `invalid`; a session whose stored start is outside it is, to a filter, a session without a start; the reading
+  statements are total over stored values (`CASE WHEN pg_input_is_valid(…) THEN cast END` in facets, tags and the
+  three search statements; the archive, Activity and the hints had no cast). Before the correction 22 cases
+  failed with 22007/22008/22009 for another reader's stored start. PostgreSQL: 16 statements of F8's trace
+  changed by one fragment, byte-identical after the substitution; cost over 4,000 sessions +4.5% to +12%, at
+  most +4.4 ms. The read-only check script `chronicle/scripts/check-start-time-domain.sql` (one entry in
+  `nix/pkg/chronicle/source.nix`) counts what earlier releases stored: **to be run on production after the
+  release that carries F8c is deployed** (operations.md says how). Runs on the tip: `test-fast` 78 suites / 876
+  cases, `test-postgres` 224 / 2,274, `chronicle-backend-full` built. Changed cases: two that admitted a storage
+  failure for a bound assert `invalid`; `MemorySearchRulesTest`'s two `projection` cases are the contract's and
+  answer. Found and not changed: an attempt an earlier server opened with such a start commits within its lease;
+  the collector can send a start the open refuses, without a retry (by reading); a second 60 without a fraction
+  is read one second apart by the filters and the archive (to remove it: every second 60 outside the domain, or
+  the stored last timestamps derived again; the owner's, not asked).
+- 2026-12-02 02:57 UTC: **F8c's two review advisories applied by an integrator commit** (`dfd5d4f5`). A1: the
+  port's sentences under ''Filters'' and ''Times'' name the two refusals that precede a filter's (`facets`'
+  `unavailable` while a publication is not in the current passage format; a semantic or hybrid search's
+  `unauthorized` and `unavailable`), on both stores, as the code orders them; Scaladoc only (validating first
+  would change PostgreSQL's answers in those two states and was not done). A2: the check script's form of an
+  instant's text was wider than `Instant.parse` (an unsigned year of five to ten digits; a second 60 at any time
+  of day), so `10000-01-01T00:00:00Z` and `2026-01-01T12:34:60Z` were counted `placed`; the form is tightened
+  and the planted case gets these two texts (`StartTimeDomainCheckTest`: revisions 13 → 15, with a start 12 →
+  14, outside 9 → 11, `other` 2 → 4; heads 12 → 14, 11 → 13, 8 → 10, 2 → 4; the rest unchanged). Shown before
+  the change on PostgreSQL 18.7 (`classify-postgres.txt`: both `placed` under the old form, `other` under the
+  new) and checked against the JVM: of 2,000,000 generated texts every one of the 22,629 that `Instant.parse`
+  reads is of the new form, the new form admits nothing the old did not, and of the 277,058 distinct texts of
+  the new form that `Instant.parse` does not read the cast reads none. Evidence:
+  `.local/storage-ports/evidence/chronicle-start-time-domain/integrator-a2/`. The Chronicle runners on
+  `dfd5d4f5` are running (background task; the result is recorded below when it ends).
+- 2026-12-02 02:59 UTC: **S2-MD ended at its review limit** (three rounds, the third a valid "revise"; tip
+  `427f7497`, not merged). Round 3's blocker B6: the inventory missed that `RootLease.run`
+  (`manure/server/src/main/scala/manure/storage/ConfinedDirectory.scala`) runs its body inside the lease's
+  monitor and the directory's, that one lease serves the process, and that every unit of every port and file
+  work outside units run inside it: one unit body at a time in a process today. The design kept the lease
+  around a unit's work on ClickHouse and still counted on read units together ("eight at a time", Q-M3 (a)), on
+  a chunk rate that needs no unit reading, and on reads that wait for no writer. No loss or deadlock was
+  constructed: it is more exclusion, not less; what fails is the read path that the verdict and S2-PM rest on.
+  The integrator confirmed the monitor by reading (`RootLease.run` is `synchronized` and the directory's
+  `lease()` wraps the body in `synchronized { checked(); body() }`). Two advisories: A7 (slice rows S2-M2,
+  S2-M3, S2-M6) and A8 (from the selection slice on a root can be bound by both stores without the tool, and
+  the left store's cleaner then removes every tree). The first author's context was spent (79%); its agent is
+  closed. **S2-MD-2 started** in the same worktree and on the same branch with a new author: agent
+  `62fd3db9-76f3-4db1-a404-dbd0efcd08a3`, task run `86e574f4-f33e-4153-9a8f-ab14014e5d98`; it verifies B6,
+  re-reads the inventory for anything else that orders work, decides what a unit on ClickHouse holds of the
+  monitor (an owner question if it changes root safety's mechanism or PostgreSQL's behaviour), carries it
+  through, applies A7 and A8, and adds the owner question on Manure's double reconciliation that S2-AP2's
+  follow-up found. Manure's owner questions (Q-M1 to Q-M8 and the new ones) are put to the owner after its
+  review passes.
+- 2026-12-02 03:00 UTC: **B2 started** on `dfd5d4f5` (Blabber's five remaining PostgreSQL pieces behind one
+  `BlabberStorage`, by the design's section 1.2; the identities' guarantee built as PostgreSQL gives it today,
+  whatever Q294 decides): branch `agent/blabber-storage-composition`, worktree
+  `.worktrees/wt-ponygirls-blabber-storage-composition`, agent `9eff981c-caec-46eb-abae-4fed59974195`, task run
+  `506e8022-4a5d-430b-9b7a-145ddd359a35`. Its brief is kept in
+  `.local/storage-ports/briefs/b2-blabber-storage-composition.md`. R1 (the retrieval port's `purgeAll` and a
+  query's id prefixes) is next when the session has agent capacity; it must design within the request's
+  1,000-field limit that X2b enforces.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
@@ -1369,8 +1506,8 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   `reseed-claim-order` may run beside `serve`.
 - Q280 (option 1): correct both findings of the account library: the token issue judges the master switch inside
   its unit; the derivations of signed-in users get a small gate of their own.
-- Pending: Q282 (the start-time defect of Chronicle's time-filtered facets and tags on PostgreSQL; recommended:
-  correct it now as its own slice, refusal at upload and statements that cannot fail).
+- Q282 (option 1): correct the start-time defect of Chronicle's time-filtered facets and tags now, as its own
+  slice (F8c): refusal at entry and statements that cannot fail. Merged on the integration branch at `f980f7fb`.
 - Q281 (option 2): the recommended set of U0's nine choices is accepted, and the assistant was allowed to run
   the read-only query of U0's section 4.6 on Chronicle's production database; run at 21:49 UTC, counts in the
   Log.
@@ -1388,6 +1525,19 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   (H5): canonical field order at commit, a contract case on three stores, the start-failure line names the
   index's code, the recovery by renaming the policy tried and documented.
 - Owner instruction: ClickHouse runs in Docker for development; `distage-framework-docker` may manage it.
+- Q283 (option 1): the boot guard of the two unit-graph VM checks is 600 s (H6, on `main`).
+- Q287 (option 1): the assertion of `TransientPublicationTest` "A3 parallel" uses the observation that ended its
+  wait (H7, running).
+- Q288 (option 1): the upload protocol accepts what direct ingest accepts, the stored declaration taking ingest's
+  projection, used for the binding comparison too (F6c, running).
+- **Pending, asked 2026-12-02 02:34 to 02:44 UTC:** Q292 (the helper `awaitServer` of the same test samples twice
+  as well: the same correction for the helper, recommended, or the one call, or leave it); Q293 (Blabber's Q-B1:
+  one `serve` per database on both stores, recommended); Q294 (Q-B3: may the ClickHouse store keep a name
+  reserved after its chat data expired: recommended yes; "both stores keep it" is the way to have no difference);
+  Q295 (Q-B4: the embedding worker's claim reworked, R2, before Blabber's native lanes, recommended); Q296 (Q-B5:
+  a read-only count of Blabber's production store, if one exists, with the place and four configuration values
+  given by the owner); Q297 (Q-B7: bounds declared by the leg and the lane on ClickHouse, as Q265, recommended).
+- Decision ids: other sessions took Q284 to Q286 and Q289 to Q291.
 
 ## Open points
 
