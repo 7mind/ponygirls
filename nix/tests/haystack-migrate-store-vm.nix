@@ -6,8 +6,16 @@
 # started; the last generation is activated too early, beside the run, which it leaves as it is while its set-up unit
 # fails on the target's marker and the server stays down; the run is stopped in the middle (as an operator's stop or a
 # shutdown would), started again (it goes on where the run stopped) and ends; a further start ends `target-complete`;
-# the server is started on ClickHouse and answers the same items, history and credentials. The executable runs under a
-# heap bound (maxHeapMb) in the last two generations. The API token, the stores' passwords and the browser's password
+# the server is started on ClickHouse and answers the same items, history and credentials. Then what the run's
+# retirement of PostgreSQL makes of the old habits, and the way back: the generation on PostgreSQL, activated again,
+# is refused by the store (the set-up unit fails with the line that names the ClickHouse store, once for each
+# attempt, and the server is not started); the generation on ClickHouse serves what it served; the units of the way
+# back are refused while the server runs; with the server stopped `haystack-revert-store.service` runs `revert-store`
+# (its three lines); a start by hand on the store it left is refused by the executable; the generation on PostgreSQL
+# serves what it held before the migration, without the write made on ClickHouse; the unit that is named for an
+# unreachable target runs the executable with its word, and the README's line by hand where the ClickHouse
+# password's file is gone; the generation on ClickHouse is refused as a store that was left. The executable runs under
+# a heap bound (maxHeapMb) in the last two generations. The API token, the stores' passwords and the browser's password
 # are generated inside the VM and never printed. No host activation, store/dir/socket sharing or network.
 { pkgs, haystackModule, haystackPackage }:
 let
