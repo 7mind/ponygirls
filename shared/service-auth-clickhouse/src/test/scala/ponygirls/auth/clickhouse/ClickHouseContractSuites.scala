@@ -2,8 +2,10 @@ package ponygirls.auth.clickhouse
 
 import cats.effect.unsafe.implicits.global
 import java.time.Clock
-import ponygirls.auth.{AccountContract, AccountRepository, AccountStorage, AccountStorageContract, Accounts, ImperativeAccountContract, ImperativeBackend,
-  ImperativeUserRepository, IndexingPolicy, IndexingPreferences, IndexingPreferencesContract, IndexingService, StoredSession, StoredToken, StoredUser}
+import ponygirls.auth.{AccountContract, AccountRepository, AccountRules, AccountStorage, AccountStorageContract, AccountUser, Accounts, CheckedInstallation, DeclaredDirectory,
+  ImperativeAccountContract, ImperativeBackend, ImperativeUserRepository, IndexingPolicy, IndexingPreferences, IndexingPreferencesContract, IndexingService, StoredSession,
+  StoredToken, StoredUser}
+import ponygirls.auth.http4s.PlaneSnapshot
 import scala.util.{Failure, Success, Try}
 
 /** The account contract on ClickHouse: [[AccountRows]] under `Accounts`. A case runs in one unit of work of the engine,
@@ -74,4 +76,9 @@ final class ClickHouseIndexingPreferencesSuite extends IndexingPreferencesContra
 /** [[AccountStorage]]'s own contract on ClickHouse: units of work side by side, those that only read at snapshots. */
 final class ClickHouseAccountStorageSuite extends AccountStorageContract {
   protected def withStorage(body: AccountStorage => Unit): Unit = TestStores.storage(Clock.systemUTC())(body)
+  protected def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit = TestStores.engine { (_, engine) =>
+    val storage = new ClickHouseAccountStorage(engine, Clock.systemUTC(), (_, fingerprints) => fingerprints, rules)
+    storage.initialize.unsafeRunSync()
+    body(storage, CheckedInstallation(storage.checked[PlaneSnapshot]((_, _) => ())))
+  }
 }
