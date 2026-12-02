@@ -70,7 +70,7 @@ test("the /agents command says what it is for, in at most 60 characters and with
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-command-"));
   try {
     const { commands } = await loadExtension(agentDir);
-    assert.deepEqual([...commands], [["agents", "Subagents: tree, transcripts, messages, controls"]]);
+    assert.deepEqual([...commands], [["agents", "Subagents: tree, tools, transcripts, messages, controls"]]);
     assert.ok(commands.get("agents")!.length <= 60);
   } finally { rmSync(agentDir, { recursive: true, force: true }); }
 });
