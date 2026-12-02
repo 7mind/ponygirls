@@ -201,7 +201,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
       applied: () => refresh(ctx),
       showPath: path => {
         const inProject = relative(ctx.cwd, path);
-        return inProject.startsWith('..') || isAbsolute(inProject) ? homeRelative(path, home) : inProject;
+        return inProject === '' || inProject.startsWith('..') || isAbsolute(inProject) ? homeRelative(path, home) : inProject;
       },
       inputQuestion: (scope, signal) => ctx.ui.input(`New ${scope} Cuckoo standing question`, 'Asked at every checkpoint', { signal }),
       editQuestion: (scope, current) => ctx.ui.editor(`Edit ${scope} Cuckoo standing question`, current),

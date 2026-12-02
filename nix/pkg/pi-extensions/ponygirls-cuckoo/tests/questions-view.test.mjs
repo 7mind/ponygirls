@@ -273,6 +273,40 @@ test('d on a new row marks it removed in its place and d restores it; the neighb
   assert.equal(q.writes.length, writes); assert.doesNotMatch(p.lines(108).join('\n'), /Nor this one|unsaved/);
 });
 
+test('a new row that was removed stays removed when another tab is saved', async () => {
+  const q = mockupQuestions(); const p = pane(q);
+  p.inputs.push('Added and removed before the other save?');
+  await p.press(TAB, 'a', 'd');
+  assert.match(rowOf(p.lines(108), 'Added and removed'), /project   removed •  off · project$/);
+  await p.press(TAB, ' ', SAVE);
+  assert.deepEqual(q.writes, ['/home/owner/.pi/agent/cuckoo-questions.json']);
+  await p.press(LEFT, END);
+  assert.match(rowOf(p.lines(108), 'Added and removed'), /^▌ \[ \] Added and removed before the other save\?\s+project   removed •  off · project$/);
+  assert.match(p.lines(108).at(-1), /d restore/);
+  await p.press(SAVE);
+  assert.deepEqual(q.project.read().questions, [PROJECT_QUESTION]); assert.equal(q.writes.length, 1);
+  assert.doesNotMatch(p.lines(108).join('\n'), /Added and removed|unsaved/);
+});
+
+test('d restore is offered only while the layer has room for the row to come back', async () => {
+  const q = mockupQuestions();
+  q.global.write({ questions: Array.from({ length: MAX_QUESTIONS - 1 }, (_, index) => ({ id: `q-${index}`, question: `Question ${index}?` })), enabled: {} });
+  const p = pane(q);
+  p.inputs.push('First addition?', 'Second addition?');
+  await p.press(TAB, TAB, 'a', 'd');
+  assert.equal(p.lines(108).at(-1), '↑↓ select  tab scope  d restore  a add  ^S save  esc discard and close');
+  await p.press('a', UP);
+  assert.match(rowOf(p.lines(108), 'First addition?'), /^▌ \[ \] First addition\?\s+global    removed •  off · global$/);
+  assert.equal(p.lines(108).at(-1), '↑↓ select  tab scope  ^S save  esc discard and close');
+  await p.press('d');
+  assert.match(rowOf(p.lines(108), 'First addition?'), /removed •/); assert.doesNotMatch(p.lines(108).join('\n'), /Draft unchanged|At most/);
+  // Room returns with the removal of another row.
+  await p.press(DOWN, 'd', UP);
+  assert.equal(p.lines(108).at(-1), '↑↓ select  tab scope  d restore  a add  ^S save  esc discard and close');
+  await p.press('d', SAVE);
+  assert.equal(q.global.read().questions.length, MAX_QUESTIONS); assert.equal(q.global.read().questions.at(-1).question, 'First addition?');
+});
+
 test('d on a saved row whose text was edited stages its removal, and restoring it brings the edit back', async () => {
   const q = mockupQuestions(); const p = pane(q);
   p.edits.push('Is anything of this work deployed that is not verified?');
