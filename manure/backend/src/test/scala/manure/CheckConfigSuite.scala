@@ -29,7 +29,8 @@ final class CheckConfigSuite extends FunSuite:
     * on this wait: the case's 30 s begin before any child's, so the case fails as "test timed out after 30 seconds".
     * Measured with a `check-config` that opens the token's `hashFile`: the case fails that way after 30 s; under a
     * longer bound of the case it fails at the assertion, with the assertion's message, after 30 s. The same default
-    * holds the 17 children together (22 s at 1.3 s a child), so it also fails a case whose children take 1.8 s each. */
+    * holds the 17 children together, 22 to 24 s at 1.3 to 1.4 s a child, so it also fails a case whose children take
+    * 1.8 s each. */
   private val maximumChildSeconds = 30L
 
   test("check-config validates current config without referenced credential or external IO") {
