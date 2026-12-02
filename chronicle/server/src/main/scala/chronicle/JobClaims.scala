@@ -25,7 +25,8 @@ enum ClaimOutcome {
   * '''Whom a claim asks.''' The owners in `scope` that are enabled, whose indexing is on and whose target profile is one
   * of `profiles`, each as the claim finds it: with its target profile, its target epoch and its indexing epoch. The
   * claim and a change of such an owner (it is disabled, its target moves, its indexing choice changes) take effect one
-  * after the other, and a claim may wait for such a change: no job is taken under a target or an indexing epoch that is
+  * after the other, and a claim may wait for such a change, or be refused for it by a store that cannot make the later
+  * of two units of work wait (''Failures of the store''): no job is taken under a target or an indexing epoch that is
   * not its owner's at the take.
   *
   * '''What it may take.''' A ''candidate'' is the job of such an owner's target profile for the head revision of one of
@@ -42,15 +43,25 @@ enum ClaimOutcome {
   * of them; today's order: up to the owner whose job it takes) it also ends Failed `lease-exhausted` a head job whose
   * Running attempt of the owner's indexing epoch has an ended lease and was the job's last (ClaimRule.leaseExhausted),
   * in the unit of its take: a claim that fails has ended none, one that takes nothing has. Both only for sources that are
-  * free; a later claim ends what this one could not.
+  * free; a later claim ends what this one could not. A claim that finds nothing to end and no candidate to take writes
+  * nothing: a store may run such a claim as a unit of work that only reads.
   *
-  * '''Free, and never waiting for a claim.''' To select and to take, a claim waits for no unit of work that holds a
-  * source or a job (another claim, a write of a claim, a revision switch, a retry): what is held when the claim asks is
-  * not free, and the claim goes on to its next candidate. A claim never waits for another claim. A candidate whose
-  * source is held is not seen at all. A candidate the claim found and could not take, because another claim took it
-  * first or its job is held, is ''passed''; ClaimRule.maxProbes bounds how many a claim passes (per owner in today's
-  * order, in all in the waiting order). An archive whose claims run one at a time and beside nothing else (an in-memory
-  * one) never finds a candidate held: it passes none, reaches no bound and never ends `Contended`.
+  * '''Free, and never held up by a claim.''' No claim is held up for as long as another attempt's work lasts, and a
+  * job that is free is taken by the first claim that asks for it. How a claim meets the units of work beside it is
+  * the store's way of keeping two units apart, of which the port allows two:
+  *  - ''A store on which a unit of work holds the sources and jobs it works on'' (PostgreSQL). To select and to
+  *    take, a claim waits for no unit of work that holds a source or a job (another claim, a write of a claim, a
+  *    revision switch, a retry): what is held when the claim asks is not free, and the claim goes on to its next
+  *    candidate. A claim never waits for another claim. A candidate whose source is held is not seen at all. A
+  *    candidate the claim found and could not take, because another claim took it first or its job is held, is
+  *    ''passed''; ClaimRule.maxProbes bounds how many a claim passes (per owner in today's order, in all in the
+  *    waiting order).
+  *  - ''A store that holds nothing and orders its units of work that write'' (an in-memory archive; a store without
+  *    row locks). In one process a claim waits for the units in front of it and for nothing else, and each of them is
+  *    short: a unit lasts no longer than the store lets one unit last ([[StorageFailureClass.DeadlineExceeded]]).
+  *    Between processes it never waits: a claim that the commit of another process's unit overtook is refused
+  *    ([[StorageFailureClass.ConflictWithWriter]]), has taken and ended nothing, and its caller makes it again. Such
+  *    a store never finds a candidate held: it passes none, reaches no bound and never ends `Contended`.
   *
   * '''Exclusive.''' The take is one atomic unit: the job is Running under a new fence, in its owner's indexing epoch,
   * leased until `leaseSeconds` after the store's clock at the take, its window counts cleared; one attempt is charged,
@@ -67,7 +78,15 @@ enum ClaimOutcome {
   * from its ingest as fresh work; the job a revision switch queues inherits the time and the class of the unfinished
   * job it replaces (Jobs.successorOrder), else waits from the switch as fresh work; the owner's retry of one job queues
   * it from the retry as fresh work; a bulk retry and an owner rebuild queue their jobs from one time, the apply's, as
-  * bulk work; a claim, a deferral, a hold, a failure record and a reclaim keep both. */
+  * bulk work; a claim, a deferral, a hold, a failure record and a reclaim keep both.
+  *
+  * '''Failures of the store.''' A claim that the store itself fails ([[StorageFailure]]) gave its caller no job. After a
+  * failure of the class [[StorageFailureClass.ConflictWithWriter]] (another writer committed first), of
+  * [[StorageFailureClass.DeadlineExceeded]] (the unit ran longer than the store lets one unit last, `unit-too-long`) or
+  * of [[StorageFailureClass.UnitTooLarge]] (it would change more than the store lets one unit change, as a claim that
+  * ends very many jobs on its way can) nothing of the claim's take exists: no job was taken and none charged; after
+  * any other failure a job may have been taken, and its claim then runs out with its lease. What the claim ended as
+  * a unit of its own before it failed stays. */
 trait JobClaims {
   /** A claim of today's order (`indexing.claimOrder` "source-id"): the owners in `scope`, in the order of their ids, are each
     * asked for a job the claim may take (claimable, of a profile in `profiles`, a large one as `large` says) until one is

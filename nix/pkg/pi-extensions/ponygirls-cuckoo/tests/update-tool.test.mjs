@@ -19,7 +19,7 @@ function fixture(enabled = true) {
     sendMessage() {}, appendEntry: (type, data) => manager.appendCustomEntry(type, data) };
   const ctx = { cwd: '/fixture', isProjectTrusted: () => false, sessionManager: manager, isIdle: () => true, mode: 'rpc', model: { provider: 'fixture', id: 'fixture' },
     getContextUsage: () => ({ tokens, contextWindow: 200000, percent: tokens / 2000 }), ui: { notify: (...args) => notifications.push(args), setWidget() {} } };
-  registerCuckoo(pi, preferences, { path: 'memory:questions', read: () => [], write() { assert.fail('standing questions write not expected'); } }, inertNetworkServices());
+  registerCuckoo(pi, preferences, { place: 'memory:questions', read: () => ({ questions: [], enabled: {} }), write() { assert.fail('standing questions write not expected'); } }, [], inertNetworkServices());
   handlers.get('session_start')({}, ctx);
   const call = async params => {
     const result = await tools.get(UPDATE_TOOL).execute('update-call', params, undefined, undefined, ctx);

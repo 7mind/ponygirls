@@ -2,13 +2,13 @@ package ponygirls.auth.clickhouse
 
 import cats.effect.IO
 import java.time.Clock
-import ponygirls.auth.{AccountReads, AccountSnapshot, AccountStorage, AccountStore, DeclaredInstallation, IdentityHistory}
+import ponygirls.auth.{AccountReads, AccountRules, AccountSnapshot, AccountStorage, AccountStore, DeclaredInstallation, IdentityHistory}
 import ponygirls.clickhouse.{ClickHouseEngine, ReadView, WriteView}
 
 /** [[AccountStorage]] on the ClickHouse engine: `transaction` is one unit of work of the engine that may write, `read`
   * one that only reads. The account logic and its rows are [[ClickHouseAccounts]]'s. `clock` stamps the creation time
   * of an issued token; `history` adds the service's own retained identities to the fingerprint rows, read through the
-  * unit's view.
+  * unit's view; `rules` are the service's choices about its tokens (`AccountRules`), without them the standard ones.
   *
   * What the port states, and how it holds here:
   *  - '''Whole or not at all.''' The rows a transaction writes are one block of the engine's log: every reader sees all
@@ -36,13 +36,14 @@ import ponygirls.clickhouse.{ClickHouseEngine, ReadView, WriteView}
   * `work` runs on the engine's thread of the unit and must not start another unit of this storage and wait for it: a
   * transaction would wait for itself.
   */
-final class ClickHouseAccountStorage(engine: ClickHouseEngine, clock: Clock, history: (ReadView, IdentityHistory) => IdentityHistory) extends AccountStorage {
+final class ClickHouseAccountStorage(engine: ClickHouseEngine, clock: Clock, history: (ReadView, IdentityHistory) => IdentityHistory, rules: AccountRules) extends AccountStorage {
+  def this(engine: ClickHouseEngine, clock: Clock, history: (ReadView, IdentityHistory) => IdentityHistory) = this(engine, clock, history, AccountRules.standard)
   /** The engine's tables, where they do not exist yet, and the layout of the account kinds
     * ([[ClickHouseAccounts.initialize]]). Repeatable. A service that composes several adapters creates the tables once,
     * with its staged ones, and records each adapter's layout in a unit that the service runs. */
   def initialize: IO[Unit] = engine.createTables(Nil) *> engine.write(ClickHouseAccounts.initialize)
-  def transaction[A](work: AccountStore => A): IO[A] = engine.write(view => ClickHouseAccounts.writing(view, clock, history(view, _))(work))
-  def read[A](work: AccountReads => A): IO[A] = engine.read(view => ClickHouseAccounts.reading(view, clock)(work))
+  def transaction[A](work: AccountStore => A): IO[A] = engine.write(view => ClickHouseAccounts.writing(view, clock, history(view, _), rules)(work))
+  def read[A](work: AccountReads => A): IO[A] = engine.read(view => ClickHouseAccounts.reading(view, clock, rules)(work))
   def afterCommit(failure: Throwable): Boolean = false
 
   /** The installation of a declared directory with the service's own rule on what is being installed, as
@@ -53,7 +54,7 @@ final class ClickHouseAccountStorage(engine: ClickHouseEngine, clock: Clock, his
   def checked[S <: AccountSnapshot[S]](check: (WriteView, S) => Unit): DeclaredInstallation[S] = DeclaredInstallation.Own(s =>
     engine.write { view =>
       val rows = new UnitRows(view, Some(view))
-      ClickHouseAccounts.store(rows, clock, history(view, _)).installChecked(s.declared, s.users)(check(view, s))
+      ClickHouseAccounts.store(rows, clock, history(view, _), rules).installChecked(s.declared, s.users)(check(view, s))
       rows.verify()
     })
 }
