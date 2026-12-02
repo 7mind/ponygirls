@@ -426,6 +426,34 @@ offset under 16 hours and no second 60 with a fraction of a microsecond or more.
   its lease (an hour, which each part renews), and the script's `uploads.open.outside` counts those that can.
 - **Rollback.** The previous release reads the same rows and fails as before while such a start is stored.
 
+## The shared account tables, before the credential store moves
+
+Chronicle keeps its browser sessions and its tokens in tables of its own (`ch_sessions`, `ch_tokens`). A later release
+moves the sessions, and one after it the tokens, into the tables of the shared account library that Haystack, Manure
+and Blabber use (`ponygirls_account_users`, `ponygirls_account_sessions`, `ponygirls_account_tokens`, with the ledger
+`ponygirls_account_schema`); each move is an offline step and gets its own section here.
+
+- **This release** makes those tables at a start, in the start's first transaction, and leaves them empty: no sign-in,
+  session, token or start reads or writes a row of them yet. No migration number, and no stored row changes.
+- **Rollback.** The previous release starts on a database that has the tables and ignores them. Nothing is to be removed.
+- **What the moves will find.** `psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/check-shared-credentials.sql` counts
+  the sessions and tokens that the moves carry and those they do not, and the users whose id or login the shared
+  library's rule refuses (read-only; counts only: no id, login, owner, name or hash; its header names every line). Run
+  it before the release that moves the sessions and again before the one that moves the tokens.
+  - `tokens.not_carriable` is to be 0: the release that moves the tokens refuses its start while a token row cannot be
+    carried (a name, scopes, a creation time or a hash that the shared tables do not take; no row that the server wrote
+    is one). `-v mode=list` prints, beside the same counts, one line `CSC.list.token|<id>` for each such row, and
+    nothing else of it. The remedy is to remove the listed rows by id with the server stopped (`DELETE FROM ch_tokens
+    WHERE id='<id>'`): those tokens stop working, and the receipts of job operations that name one keep its id.
+  - `sessions.not_carried` counts the sessions that end with the move: those past their end and those of disabled
+    users, which a start deletes today, and rows whose hash no cookie can match. Every other session is carried, with
+    its cookie.
+  - `users.id_empty`, `users.id_over_128`, `users.login_empty` and `users.outside_library_rule` count over every user
+    the table holds, declared now or not; compare a count above 0 with the configuration. From the release that moves
+    the sessions on, a start is refused while a declared user, enabled or not, has such an id or login. A login is
+    remedied by another login for that user in the configuration, which the next start writes; an id is not: it is the
+    key of everything the user owns, so do not take that release while such a user is declared.
+
 ## Provider back-off (`indexing.providerBackoff`)
 
 - **Off (default)** every model-provider failure is recorded as before: the job is Queued again at once, its attempt

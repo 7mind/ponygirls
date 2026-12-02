@@ -2,7 +2,7 @@ package chronicle
 
 import java.sql.Connection
 import scala.util.Using
-import ponygirls.auth.{AccountFailure,ImperativeAccountSql,IndexingPreferenceSql}
+import ponygirls.auth.{AccountFailure,AccountSql,ImperativeAccountSql,IndexingPreferenceSql}
 
 /** [[ArchiveLifecycle]] on PostgreSQL: the start that migrates `db` and reconciles it with a declaration, the reseed and
   * the diagnostics. `config` is the deployment's, for what the declaration does not carry and only this backend builds
@@ -16,7 +16,12 @@ import ponygirls.auth.{AccountFailure,ImperativeAccountSql,IndexingPreferenceSql
   * never spans the start. Each batch of the backfill takes a lock of its own (`archive-projection-backfill`); nothing
   * but the table locks of their statements orders a batch and another process's first phase. A statement that waits
   * longer than the pool's lock timeout fails its transaction, which then leaves nothing. Every statement of the
-  * migrations is written to be run again. */
+  * migrations is written to be run again.
+  *
+  * The first phase also creates the tables of the shared account library (`ponygirls_account_*`, AccountSql.initialize)
+  * before those of the imperative accounts, as the other services' migrations do. They are empty and stay so: no
+  * statement of Chronicle reads or writes them until its sessions and tokens move there (the design of that move,
+  * docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md, 4.1). An earlier release ignores them. */
 final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexBytes: Long) extends ArchiveLifecycle {
   def this(db: Database,config: Config) = this(db,config,Database.startupCandidateIndexBytes)
   private def migrate(c: Connection,name: String): Unit = {
@@ -83,6 +88,8 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     // The declaration's profiles, registered by this adapter's own statements (as IndexProfileCatalog.register runs them).
     declaration.profiles.profiles.foreach(IndexProfiles.register(c,_))
     val configured=declaration.users
+    try AccountSql.initialize(c)
+    catch { case failure: AccountFailure => throw DomainError(failure.code,"the shared account tables of this database are of a schema version that this release does not know") }
     try {
       ImperativeAccountSql.initialize(c)
       // A configured id or login equal to an imperative account that has been active fails closed, with the
