@@ -38,7 +38,9 @@ private[clickhouse] object Stored {
 /** How the rows of one kind are written and read: `row` is the row of a value and `value` the value of a stored row,
   * so that `value(row(a)) == a`. A body is one line of JSON with its fields in a fixed order, so equal values have
   * equal rows and a unit can tell an unchanged row by comparing; the typed columns repeat what a statement of the
-  * adapter filters or orders by, and are never read back in place of the body where the body holds the value. */
+  * adapter filters or orders by, and are never read back in place of the body where the body holds the value, but by
+  * a statement that must not fetch the body: a revision's, which holds megabytes ([[RevRow.extent]],
+  * `Reads.described`). */
 private[clickhouse] trait RowCodec[A] {
   def kind: Kind
   def row(value: A): Row
@@ -172,6 +174,11 @@ private[clickhouse] object SourceRow {
   def source(row: Row): UUID = Stored.id(kind, row.body)
 }
 
+/** What a read of a revision's content needs of the revision, and no more: the epoch its content is in, how many of
+  * the epoch's segments it holds, the first that many, and its count of messages. The typed columns of the revision's
+  * row hold it ([[RevRow.extent]]), so that a read which pages or locates a revision's messages asks for it without
+  * the row's body, which holds the envelope. */
+private[clickhouse] final case class RevisionExtent(source: UUID, epoch: UUID, segments: Int, messages: Int)
 /** A raw file of a revision: its path, the digest the request gave for it and its UTF-8 bytes. */
 private[clickhouse] final case class StoredFile(path: String, sha256: String, bytes: Long)
 /** A revision as the store keeps it ([[ChronicleKinds.Rev]]). Put once, by the unit that makes it the head, and never
@@ -192,6 +199,8 @@ private[clickhouse] final case class StoredFile(path: String, sha256: String, by
   * @param envelope the request as it is stored, without messages and files */
 private[clickhouse] final case class StoredRevision(source: UUID, revision: Int, binding: UUID, epoch: UUID, segments: Int, messages: Int, records: Int, messageBytes: Long,
   fragments: Long, files: List[StoredFile], chain: String, rawState: Option[String], messageTime: Option[String], described: Long, envelope: Json) {
+  /** Where the revision's content is and how much of it there is: what its row's typed columns hold. */
+  def extent: RevisionExtent = RevisionExtent(source, epoch, segments, messages)
   /** The envelope as a request without messages and files. */
   def request: IngestRequest = Wire.decode(IngestRequest.codecJson, envelope.deepMerge(Json.obj("messages" -> Json.arr(), "files" -> Json.arr())))
 }
@@ -223,7 +232,15 @@ private[clickhouse] object RevRow extends RowCodec[StoredRevision] {
     "fragments" -> Json.fromLong(value.fragments),
     "files" -> Json.fromValues(value.files.map(file => Json.obj("path" -> Json.fromString(file.path), "sha256" -> Json.fromString(file.sha256), "bytes" -> Json.fromLong(file.bytes)))),
     "chain" -> Json.fromString(value.chain), "rawState" -> maybe(value.rawState), "messageTime" -> maybe(value.messageTime), "described" -> Json.fromLong(value.described),
-    "envelope" -> value.envelope).noSpaces, Columns.empty.copy(s1 = value.epoch.toString, n1 = value.messages.toLong, n2 = value.described))
+    "envelope" -> value.envelope).noSpaces, Columns.empty.copy(s1 = value.epoch.toString, s2 = value.segments.toString, n1 = value.messages.toLong, n2 = value.described))
+  /** The extent of the revision whose row is under `key`, from the row's typed columns as a statement answered them:
+    * `s1` the epoch, `s2` the count of segments in digits, `n1` the count of messages, as [[row]] wrote them. A row
+    * that holds anything else there is a broken row: one of the layout before this one has no count of segments. */
+  def extent(key: String, epoch: String, segments: String, messages: Long): RevisionExtent = {
+    val held = segments.toIntOption.filter(count => count >= 0 && count.toString == segments).getOrElse(broken(kind))
+    if (messages < 0 || !messages.isValidInt) broken(kind)
+    RevisionExtent(id(kind, parts(kind, key)(0)), id(kind, epoch), held, messages.toInt)
+  }
   def value(row: Row): StoredRevision = {
     val key = parts(kind, row.key)
     val body = fields(kind, row.body)

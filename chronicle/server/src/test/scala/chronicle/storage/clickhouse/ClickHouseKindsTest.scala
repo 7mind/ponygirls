@@ -188,7 +188,11 @@ final class ClickHouseKindsTest extends munit.FunSuite {
       Some("2026-01-01T00:00:01Z"), 321L, Json.obj("requestId" -> Json.fromString(job.toString), "digest" -> Json.fromString("\"quoted\"\n")))
     List(revision, revision.copy(rawState = None, messageTime = None, files = Nil)).foreach { value =>
       assertEquals(RevRow.value(RevRow.row(value)), value)
-      assertEquals((RevRow.row(value).key, RevRow.row(value).columns), (s"$source/0000000012", Columns.empty.copy(s1 = epoch.toString, n1 = 40L, n2 = 321L)))
+      val row = RevRow.row(value)
+      assertEquals((row.key, row.columns), (s"$source/0000000012", Columns.empty.copy(s1 = epoch.toString, s2 = "3", n1 = 40L, n2 = 321L)))
+      // The typed columns are what a page reads of a revision, in place of its row.
+      assertEquals(RevRow.extent(row.key, row.columns.s1, row.columns.s2, row.columns.n1), RevisionExtent(source, epoch, 3, 40))
+      assertEquals(value.extent, RevisionExtent(source, epoch, 3, 40))
     }
     val segment = StoredSegment(source, epoch, 11, 100, 20, List(RawRange(0, 1000L, 2000L), RawRange(1, 0L, 5L)), 30, 21, 44, Vector("m", "", "k", "f"))
     assertEquals(SegRow.value(SegRow.row(segment)), segment)
@@ -205,6 +209,14 @@ final class ClickHouseKindsTest extends munit.FunSuite {
       () => SrcRow.value(Row("ch.src", "not-an-id", SrcRow.row(StoredSource(source, "a", "k", 1, epoch, None, false)).body, Columns.empty)),
       () => RevRow.value(Row("ch.rev", s"$source/12", RevRow.row(revision).body, Columns.empty)),
       () => RevRow.value(Row("ch.rev", s"$source/0000000012", "{}", Columns.empty)),
+      // The typed columns of a revision's row as the layout before this one wrote them, without a count of segments.
+      () => RevRow.extent(s"$source/0000000012", epoch.toString, "", 40L),
+      () => RevRow.extent(s"$source/0000000012", epoch.toString, "03", 40L),
+      () => RevRow.extent(s"$source/0000000012", epoch.toString, "-1", 40L),
+      () => RevRow.extent(s"$source/0000000012", epoch.toString, "3", -1L),
+      () => RevRow.extent(s"$source/0000000012", epoch.toString, "3", Int.MaxValue + 1L),
+      () => RevRow.extent(s"$source/0000000012", "not-an-id", "3", 40L),
+      () => RevRow.extent("not-a-key", epoch.toString, "3", 40L),
       () => SegRow.value(SegRow.row(segment).copy(columns = Columns.empty.copy(a1 = Vector("one")))),
       () => JobRows.value(Job, JobRows.body(StoredJob(job, source, "a", 1, "p", JobState.Queued, 0L, epoch, 0, None, None, None, 0, None, 0L, 0L, Some(0L), Some(false), 0)).replace("Queued", "Waiting")),
       () => ReceiptRow.value(Row("ch.receipt", "k", """{"digest":"d","receipt":{}}""", Columns.empty)))
