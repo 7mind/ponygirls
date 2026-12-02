@@ -35,7 +35,9 @@ object MemoryMonitor {
   * it reads must not wait for a transaction of this storage. `monitor`: the lock its units of work run under, its own
   * unless a service composes it with in-memory stores of its own, which then give all of them the one lock of the
   * composition ([[MemoryMonitor]]); a unit of another store of the composition reads the account rows through
-  * [[held]]. `rules` are the service's choices about its tokens ([[AccountRules]]); without them the standard ones:
+  * [[held]]. `rules` are the service's choices about its tokens ([[AccountRules]]), stated with the monitor (a storage of its own
+  * lock is given `MemoryMonitor.alone()`: there is no form with rules and without a monitor, beside which a history
+  * written as a function could not be told apart); without them the standard ones:
   * every unit of this storage, its installation ([[checked]]) and the reads through [[held]] run under them, over the
   * same rows and under the same lock. `clock` is also the rows' clock, by which the end of a session is judged:
   * PostgreSQL judges it by the database's clock, this storage by the one it is given.
@@ -62,7 +64,6 @@ object MemoryMonitor {
   *    as given. */
 final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => IdentityHistory, monitor: MemoryMonitor, rules: AccountRules) extends AccountStorage {
   def this(clock: Clock, history: IdentityHistory => IdentityHistory, monitor: MemoryMonitor) = this(clock, history, monitor, AccountRules.standard)
-  def this(clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules) = this(clock, history, MemoryMonitor.alone(), rules)
   def this(clock: Clock, history: IdentityHistory => IdentityHistory) = this(clock, history, MemoryMonitor.alone(), AccountRules.standard)
   def this(clock: Clock) = this(clock, fingerprints => fingerprints)
   private val rows = new MemoryAccounts(clock)

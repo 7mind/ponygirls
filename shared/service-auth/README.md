@@ -240,7 +240,7 @@ rule. PostgreSQL keeps an end to the microsecond, as a creation time.
 
 **The rules**, one value given where the service builds its account storage (`AccountSql.under(rules)`,
 `new SharedAccountStorage(transactions, history, rules)`, `new SharedAccountSessions(c, ownerKey, directory, rules)`,
-`new MemoryAccountStorage(clock, history, rules)` or, in a composition, `(clock, history, monitor, rules)`, the ClickHouse
+`new MemoryAccountStorage(clock, history, monitor, rules)` (`MemoryMonitor.alone()` for a storage of its own lock), the ClickHouse
 storage and `writing`/`reading` with `rules`). There is
 no default: a service states every rule, or the standard value.
 

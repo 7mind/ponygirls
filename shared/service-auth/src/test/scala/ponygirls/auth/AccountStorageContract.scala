@@ -191,7 +191,7 @@ abstract class AccountStorageContract extends munit.FunSuite {
 final class MemoryAccountStorageSuite extends AccountStorageContract {
   protected def withStorage(body: AccountStorage => Unit): Unit = body(new MemoryAccountStorage(Clock.systemUTC()))
   protected def withRules(rules: AccountRules)(body: (AccountStorage, (DeclaredDirectory, Vector[AccountUser]) => Unit) => Unit): Unit = {
-    val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, rules)
+    val storage = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => fingerprints, MemoryMonitor.alone(), rules)
     body(storage, CheckedInstallation(storage.checked[PlaneSnapshot](_ => ())))
   }
 
