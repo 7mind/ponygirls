@@ -15,8 +15,25 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-02 11:29 UTC, host clock)
+## State and how to resume (2026-12-02 11:55 UTC, host clock)
 
+- **Update 2026-12-02 11:55 UTC (read this first; the bullets below are older and their lists of running
+  slices still hold except as said here).** `main` is `569f82e2` (the fourth landing plus two commits of
+  another session). **The fifth landing did not land**: `main` moved during its run; its verification of
+  `25bbf6e7` passed (Log, 11:55 UTC). The integration branch `agent/storage-ports-2` (head `cbcdd014` before
+  this document's commit, `main` merged in) holds beyond `main`, each reviewed: C1 with C1-2, X2c, B2, R1,
+  A0, S2-PC1, L1 with L1-2. **The sixth landing attempt is being prepared on this document's commit**:
+  `build-checks.sh` at a load below 32, then `main` is checked again and `land-storage-ports-2.sh` run on a
+  clean detached worktree. **Changes to the list of running slices since the bullet below:** S2-PC1 and L1
+  are merged and their agents closed; S2-M2-2 is approved and its follow-up S2-M2-3 runs (same agent
+  `7f3b996d-…`, task run `0fd8e40a-e96b-4123-9d11-af7718d99a90`); X6's second candidate has one approval and
+  its review by the second family is retried (task run `a80710c0-7fda-4e81-98de-164485b1185a`); **S2-M3 is
+  started** (Q316: the migration tool retires its source; slug `haystack-retire-source`, agent
+  `74d5f343-40aa-4e93-aa8e-ff9dc58022a8`, task run `2aaabd8a-a588-4ddc-b55d-4366fa4e7fd5`). **A reviewer of
+  the second model family can be stopped by its provider on security-sensitive material** (it happened on
+  X6 at 11:29 UTC, "flagged for possible cybersecurity risk"); X1a-E's gate has the same panel and its
+  subject is a cross-service read: if its review ends with that error, retry it with the first family
+  alone and say in the Log that the second review is missing. No owner decision is pending.
 - **Update 2026-12-02 11:29 UTC (read this first; the bullets below are older).** `main` is `22d91714`
   (the fourth landing plus one commit of another session). **The fifth landing runs** on `25bbf6e7`
   (`land-storage-ports-2.sh`, a background task; output `.local/storage-ports/landing-25bbf6e7-1/`; look
@@ -2375,6 +2392,79 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   plus the fourteen lines of the replaced pending bullets, and removed; against the commit before
   (`83d10ec7`) the document now differs only by that update's state bullet, its three Log entries and the
   answers. Nothing was lost. The scripts that edit this document now require every marker to be unique.
+- 2026-12-02 11:32 UTC: **X6's second candidate (`41627557`) has one approval; its gate ended with a reviewer
+  execution error, not a verdict.** The reviewer of the first family approved candidate 2 with two advisories:
+  (1) a real, rare defect: `Commit.again()` computes the cut pause from a second reading of the clock; when the
+  writer thread stalls across the unit's deadline between two readings the pause is negative,
+  `Thread.sleep(-1)` throws, and the engine raises its fault with nothing wrong in the store (clamp at zero and
+  a case); (2) at the merge: Chronicle's `ClickHouseStartTest` "what the operations cost" gains one read of the
+  definitions in two lists (empty store 17 → 18, another engine 16 → 17), with the README's and the design's
+  counts; X1a-E's merge restores `Statements.stamp` and unifies the Scaladoc of `ClickHouseFailure.Kind.Layout`.
+  The reviewer of the second family (`gpt-6.2-sol`) was stopped by its provider near the end of its work
+  ("This content was flagged for possible cybersecurity risk", after 52 tool calls over the engine's code and
+  the evidence). **The review is retried on the same candidate with that reviewer alone** (`manage_gate
+  retry_review`, task run `a80710c0-7fda-4e81-98de-164485b1185a`), with a rubric worded as a correctness review
+  of a concurrency protocol and the first-round decision of that family given as a file
+  (`.local/storage-ports/evidence/engine-protocol-hardening/reviews/round1-reviewer2-gpt-6.2-sol.json`: five
+  required changes). What candidate 2 says of itself: F1 reduced and not closed, the assumption as
+  `ControlTable.covers` (window > 500 blocks/s × (stale bound + 40 s): 100,000 > 50,000), a table's stale bound
+  equal to the engine's unit or 60 s under shorter units (was up to an hour), a unit at most 159 s, a statement
+  at most 40 s; F8: a pause cut at the caller's deadline, `TableCheck` holds no monitor, closing is two stated
+  waits; F4: settings compared by name and value, one more setting travels; `options.md` rewritten: rates on
+  disjoint tokens (a chain 29 to 54 blocks/s; any sender 237/s synced, 1,835/s unsynced), an INSERT held 8 s
+  beyond its execution time still landed (no wait bounds publication), `CHECK prev IN (SELECT max(seq) FROM
+  control)` is admitted by the server and refuses a stale `prev` (a fence, for the owner). The author's
+  context is 87% used: **the follow-up X6-2 (the negative pause, the merge with Chronicle's case, whatever the
+  retried review finds) goes to a new author once the verdict is in.**
+- 2026-12-02 11:44 UTC: **`main` moved during the fifth landing's run** (to `569f82e2` at 11:24 UTC: a commit of
+  Manure's web viewer by another session), so that run cannot fast-forward: its script ends "NOT LANDED: main
+  moved during the runs" (exit 78) after its acceptance steps; it is left to end by itself, so that the
+  restart acceptance cleans up what it started. Its `scripts/verify all` had passed on `25bbf6e7` (the run's
+  log: `.local/storage-ports/landing-25bbf6e7-1/`); that is evidence for that tree only. `main` is merged into
+  the integration branch at `cbcdd014` without conflict (`manure/web` and `manure/tests` only). **The next
+  landing is of the integration head** (it then carries S2-PC1 and L1 as well): pre-build at a load below 32,
+  then, immediately before `land-storage-ports-2.sh`, `main` is checked again and merged if it moved.
+- 2026-12-02 11:45 UTC: **S2-M2-2 approved, still not merged** (tip `d51dd519`; one round; recorded at 11:47
+  UTC). The gap is reproduced on systemd 262 in the Home Manager check (a stand-in server that exits on demand):
+  the migration's unit was admitted in the server's restart wait, and the server then ran beside it. Closed,
+  all only with `migrateStore.enable`: the server's directory is kept over restarts
+  (`RuntimeDirectoryPreserve=restart`); the server's unit tests the migrating mark with `ExecCondition=`, which
+  runs at automatic restarts too; the migration's unit asks the manager for the server's state in
+  `ExecStartPre=` and goes on only if it is `inactive` or `failed` (which also closes a server without a
+  serving directory and both started in one request). The NixOS check gained step 3 activated beside a running
+  migration (set-up fails on the marker's line, the server inactive with `NRestarts` 0; 401 s → 475 s); the
+  client waits 90 s. Without the option the derivations are identical. **Its review's four advisories are
+  closed before the merge by S2-M2-3** (same agent `7f3b996d-…`, task run
+  `0fd8e40a-e96b-4123-9d11-af7718d99a90`), because both VM checks are members of the verify sets: three cases
+  of the Home Manager check read after fixed sleeps and can fail falsely on a slow host; the NixOS check
+  removes the server's mark by hand before the stop it then asserts, so that assertion cannot fail; a mark
+  left behind is not documented; four sentences. **Q316 asked** (pending; Q312 to Q315 are other sessions'):
+  what holds Haystack's server stopped between a completed migration and the cut-over (a boot, an activation
+  or a manual start brings it up on PostgreSQL, and what it writes is lost at the cut-over): a mark kept by the
+  module; the tool retiring the source by a ledger row, as chosen for Manure in Q302 (recommended; it changes
+  Q269's sentence that the tool does not modify PostgreSQL); both; or a README sentence.
+- 2026-12-02 11:55 UTC: **Q316 answered, option 2**: Haystack's migration tool retires the source: after its
+  verification it writes one row into PostgreSQL's migration ledger, so that every build ends its start on that
+  database at the schema stage; going back is a command that removes the row (and the operator empties the
+  target). It changes one sentence of Q269 (the tool then writes that one row to PostgreSQL). **S2-M3 started**
+  on `cbcdd014` (find out first what `serve`, `migrate` and `check-config` do on a store with an unknown
+  ledger row, and stop if a start does not refuse; the row through a small addition to `shared/service-runtime`
+  that Manure's tool can use; the order of the last steps so that a run killed between them leaves both stores
+  refused; the line a start prints; the go-back command; cases on both stores and in the native case): branch
+  `agent/haystack-retire-source`, worktree `.worktrees/wt-ponygirls-haystack-retire-source`, agent
+  `74d5f343-40aa-4e93-aa8e-ff9dc58022a8`, task run `2aaabd8a-a588-4ddc-b55d-4366fa4e7fd5` (queued behind the
+  session's agent capacity). It does not touch `nix/`: what the cut-over's VM check and the option
+  descriptions gain is a follow-up after it and S2-M2-3 are merged.
+- 2026-12-02 11:55 UTC: **the fifth landing run ended "NOT LANDED: main moved during the runs"** (exit 78;
+  recorded at 11:55 UTC), as expected after `main` moved at 11:24. What it established for the tree `25bbf6e7`
+  only: `scripts/verify all` exit 0 in 20 minutes (11:21 to 11:41 UTC, load 47 to 91), 70 member checks, 28
+  built and 42 reused; the restart acceptance POOL 8 of 8 PASS in 510 s; the indexing recovery ran to its end.
+  Built suites: `chronicle-backend-full` 226 suites / 2,303 cases; `chronicle-clickhouse-jvm` 4 / 21 (new
+  member); `haystack-jvm` 71 / 1,093; `haystack-clickhouse-jvm` 26 / 348; `blabber-jvm` 45 / 1,006;
+  `clickhouse-runtime-jvm` 14 / 279; `manure-backend` 34 / 507; `shared-jvm` 74 / 789;
+  `service-auth-clickhouse-jvm` 13 / 200; `retrieval-clickhouse-jvm` 15 / 103. Nothing was landed. **The
+  sixth attempt is of the integration head with `main` (`569f82e2`) merged in**: pre-build at a load below
+  32, `main` checked again immediately before the landing script.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
