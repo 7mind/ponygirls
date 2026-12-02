@@ -17,7 +17,8 @@ final case class Outstanding(projection: Set[String],attribution: Set[String])
   * namespace. [[RetrievalUnit]]'s Scaladoc is the contract of every call here too: scope, account-controlled indexing,
   * what keeps a claim current, order and refusals. Each call answers from one state of the index: every other unit of
   * work took effect in it as a whole or not at all, and every one that had ended when the call began did; in a unit
-  * that also writes, what that unit wrote before the call is part of the state. */
+  * that also writes, what that unit wrote before the call is part of the state. (`outstanding` gives less on a store
+  * whose unit of work reads each statement at a state of its own: its Scaladoc says what.) */
 trait RetrievalReads {
   /** The vectors accepted for chunks `firstOrdinal` until `firstOrdinal + count` of the current claim's job, by this
     * claim or an earlier one; None unless every one of them was accepted. */
@@ -67,7 +68,15 @@ trait RetrievalReads {
     * those for which `backfillPublishedOwners` calls `ownersForVersion`. Empty in an index without account control.
     *
     * Each of `sources` is asked for by itself, as if it were the only one projected, and its id is given once, else
-    * `invalid`. A store answers for many sources with reads of many rows each, not with reads for each source. */
+    * `invalid`.
+    *
+    * '''One state, and where it is not.''' On a store whose units of work are snapshots or run one at a time (the
+    * in-memory index, ClickHouse) the answer is from one state, as every call here. On a store whose unit of work
+    * reads each statement at a state of its own (PostgreSQL) the answer for a source is from one state only while
+    * no other unit of work writes that source: for a source that one writes while the call runs, the parts of the
+    * answer may be from before and from after that write. A caller there asks only while nothing else writes the
+    * sources it asks about. What the answer costs is each store's own: reads of many sources at a time (the
+    * in-memory index, ClickHouse) or statements for each source (PostgreSQL). */
   def outstanding(sources: Seq[SourceProjection]): Outstanding
 }
 /** The retrieval index of one namespace inside one unit of work of its caller, whatever stores it. An index has at most

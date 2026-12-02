@@ -148,7 +148,15 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     * committed as a complete start leaves them: the next start finds them so and goes on with the rest. A unit that
     * another writer's commit refused (`conflict-with-writer`) has left nothing: its page is decided again from its
     * first read, with half as many items, [[ClickHouseItemRepository.ConflictRepeats]] times at the most, after
-    * which the start fails with that refusal. Every other failure of a unit ends the start. */
+    * which the start fails with that refusal. Every other failure of a unit ends the start.
+    *
+    * '''Which failure a start meets first.''' A page's items are all read and decoded before the index is asked, and
+    * a page is up to [[ClickHouseItemRepository.SettledItems]] items. An item whose stored text cannot be read
+    * therefore fails its whole page (`unavailable`) before any of the page is projected, also ahead of an item
+    * earlier in that page which the index would refuse (`conflict`). And what a refused or an unreadable item holds
+    * back is the items of its unit that had something to do, up to
+    * [[ClickHouseItemRepository.ProjectionItems]] less one, anywhere in its page: they stay unprojected at every
+    * start until the fault is gone. */
   def initializeProjection(): IO[Unit] = projection.fold(IO.unit) { shared =>
     /** One unit: the page of at most `rows` items after `after`. Where the next page begins and how many items it
       * may hold; none when no item follows. */
