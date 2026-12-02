@@ -368,14 +368,17 @@ assert allAssertions (extend { haystack = { enable = lib.mkForce false; agentTok
 # The migration between the stores as a unit. Without the option no such unit exists, and the server's unit has neither
 # a runtime directory nor an assertion: both sections alone render the units they rendered.
 assert lib.all (config: !(haystackUnits config ? ivm-haystack-migrate-store) && !((haystackUnits config).ivm-haystack.Unit ? AssertPathExists)
-  && !((haystackUnits config).ivm-haystack.Service ? RuntimeDirectory)) [ cfg onClickhouse bothOnClickhouse bothOnPostgresql externalClickhouse managedClickhouse ];
+  && !((haystackUnits config).ivm-haystack.Service ? RuntimeDirectory) && !((haystackUnits config).ivm-haystack.Service ? RuntimeDirectoryPreserve)
+  && !((haystackUnits config).ivm-haystack.Service ? ExecCondition)) [ cfg onClickhouse bothOnClickhouse bothOnPostgresql externalClickhouse managedClickhouse ];
 assert allAssertions migratingOnPostgresql && allAssertions migratingOnClickhouse && allAssertions migratingBounded && allAssertions migratingExternal;
 assert builtins.attrNames (haystackUnits migratingOnPostgresql) == [ "ivm-haystack" "ivm-haystack-backup" "ivm-haystack-migrate" "ivm-haystack-migrate-store" ];
 assert builtins.attrNames (haystackUnits migratingOnClickhouse) == [ "ivm-haystack" "ivm-haystack-migrate" "ivm-haystack-migrate-store" ];
 # What it runs: migrate-store on the file the server serves from (which names both password files), a oneshot without
 # a bound of time that does not stay active.
-assert lib.all (config: (migrationOf config).Service == { Type = "oneshot"; ExecStart = "${haystackCommand config} migrate-store ${haystackFile config}";
-  RuntimeDirectory = "ivm-haystack-migrating"; UMask = "0077"; NoNewPrivileges = true; TimeoutStartSec = "infinity"; }) [ migratingOnPostgresql migratingOnClickhouse migratingExternal ];
+assert lib.all (config: builtins.removeAttrs (migrationOf config).Service [ "ExecStartPre" ] == { Type = "oneshot"; ExecStart = "${haystackCommand config} migrate-store ${haystackFile config}";
+  RuntimeDirectory = "ivm-haystack-migrating"; UMask = "0077"; NoNewPrivileges = true; TimeoutStartSec = "infinity"; }
+  # Before the command, the question to the manager about the server's unit.
+  && lib.hasSuffix "-migrate-store-while-the-server-is-stopped" (migrationOf config).Service.ExecStartPre) [ migratingOnPostgresql migratingOnClickhouse migratingExternal ];
 assert haystackFile migratingOnPostgresql == haystackFile bothOnPostgresql && haystackFile migratingOnClickhouse == haystackFile bothOnClickhouse;
 assert (haystackValue migratingOnPostgresql).database.passwordFile == "/run/secrets/haystack-database" && (haystackValue migratingOnPostgresql).clickhouse.passwordFile == "/run/secrets/haystack-clickhouse";
 # What starts it: nothing. It has no Install section, no unit of the stack names it, and a switch keeps a running one.
@@ -394,7 +397,9 @@ assert lib.all (config: builtins.attrNames (migrationOf config).Unit == [ "After
 # Never beside the server: each unit has a runtime directory and asserts that the other's is absent; no Conflicts.
 assert lib.all (config: (migrationOf config).Unit.AssertPathExists == "!%t/ivm-haystack-serving"
   && (haystackUnits config).ivm-haystack.Unit == (haystackUnits bothOnPostgresql).ivm-haystack.Unit // { AssertPathExists = "!%t/ivm-haystack-migrating"; }
-  && (haystackUnits config).ivm-haystack.Service == (haystackUnits bothOnPostgresql).ivm-haystack.Service // { RuntimeDirectory = "ivm-haystack-serving"; }
+  # The server's mark outlives its automatic restarts, and its own condition is tested at each of them.
+  && (haystackUnits config).ivm-haystack.Service == (haystackUnits bothOnPostgresql).ivm-haystack.Service // { RuntimeDirectory = "ivm-haystack-serving";
+    RuntimeDirectoryPreserve = "restart"; ExecCondition = "${pkgs.coreutils}/bin/test ! -e %t/ivm-haystack-migrating"; }
   && (haystackUnits config).ivm-haystack.Install == units.ivm-haystack.Install) [ migratingOnPostgresql ];
 assert (haystackUnits migratingOnClickhouse).ivm-haystack.Unit.AssertPathExists == "!%t/ivm-haystack-migrating" && (haystackUnits migratingOnClickhouse).ivm-haystack.Service.RuntimeDirectory == "ivm-haystack-serving";
 # Every other unit of the stack is the unit it is without the option.

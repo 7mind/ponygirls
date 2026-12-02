@@ -561,7 +561,13 @@ in
           Unit = { Description = "Agentic services native Haystack"; After = setupDeps ++ [ "${cfg.unitPrefix}-haystack-migrate.service" ]; Wants = setupDeps; Requires = [ "${cfg.unitPrefix}-haystack-migrate.service" ]; }
             # Not while the migration runs: what a server writes to PostgreSQL then is not carried.
             // lib.optionalAttrs haystackMigration { AssertPathExists = "!%t/${haystackMigrating}"; };
-          Service = base.Service // lib.optionalAttrs haystackMigration { RuntimeDirectory = haystackServing; };
+          # The directory is kept while the server waits for an automatic restart, and the condition is tested at
+          # every start, automatic ones included (nix/nixos/haystack.nix says why an assertion alone is not enough).
+          Service = base.Service // lib.optionalAttrs haystackMigration {
+            RuntimeDirectory = haystackServing;
+            RuntimeDirectoryPreserve = "restart";
+            ExecCondition = "${pkgs.coreutils}/bin/test ! -e %t/${haystackMigrating}";
+          };
         };
     }
     # `migrate-store` on the same file, for an operator to start: it has no Install section, and a switch leaves it as
@@ -578,7 +584,15 @@ in
           AssertPathExists = "!%t/${haystackServing}";
           X-SwitchMethod = "keep-old";
         };
-        Service = { Type = "oneshot"; ExecStart = haystackServer "migrate-store"; RuntimeDirectory = haystackMigrating; UMask = "0077"; NoNewPrivileges = true; TimeoutStartSec = "infinity"; };
+        Service = {
+          Type = "oneshot";
+          ExecStartPre = "${store.serverStoppedCheck { inherit pkgs; systemctl = "${pkgs.systemd}/bin/systemctl --user"; server = "${cfg.unitPrefix}-haystack.service"; }}";
+          ExecStart = haystackServer "migrate-store";
+          RuntimeDirectory = haystackMigrating;
+          UMask = "0077";
+          NoNewPrivileges = true;
+          TimeoutStartSec = "infinity";
+        };
       };
     }
     # PostgreSQL's dump: only while PostgreSQL is Haystack's store.

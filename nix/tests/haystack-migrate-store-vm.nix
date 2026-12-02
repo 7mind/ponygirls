@@ -3,9 +3,10 @@
 # unit (migrateStore.enable), then the generation with `storage = "clickhouse"`, with the real native server and both
 # real stores under real systemd in one owned VM. Items, a browser session and a token it issued are written through
 # the service on PostgreSQL; the migration's unit is refused while the server runs; with the server stopped it is
-# started, stopped in the middle of its run (as an operator's stop or a shutdown would), started again (it goes on
-# where the run stopped) and ends; a further start ends `target-complete`; the activation of the last generation
-# starts the server on ClickHouse, which answers the same items, history and credentials. The executable runs under a
+# started; the last generation is activated too early, beside the run, which it leaves as it is while its set-up unit
+# fails on the target's marker and the server stays down; the run is stopped in the middle (as an operator's stop or a
+# shutdown would), started again (it goes on where the run stopped) and ends; a further start ends `target-complete`;
+# the server is started on ClickHouse and answers the same items, history and credentials. The executable runs under a
 # heap bound (maxHeapMb) in the last two generations. The API token, the stores' passwords and the browser's password
 # are generated inside the VM and never printed. No host activation, store/dir/socket sharing or network.
 { pkgs, haystackModule, haystackPackage }:
@@ -16,6 +17,8 @@ let
   # While this is on the loopback interface, every statement to either store takes two of it: the run that is stopped
   # in the middle lasts long enough for the stop to arrive, on a fast host as on an emulated one.
   delay = "250ms";
+  # And while an activation is made beside that run, so that the run outlasts it.
+  slower = "1000ms";
   # The generation of (a) of the procedure: both sections and the migration's unit.
   bothSections = { config, ... }: {
     ponygirls.serviceClickhouse = { enable = true; databases.haystack = { passwordFile = "${created}/password"; createPassword = true; }; };
@@ -97,6 +100,7 @@ in pkgs.testers.runNixOSTest {
     SECRETS = "${secrets}"
     PASSWORD = "${created}/password"
     DELAY = "${delay}"
+    SLOWER = "${slower}"
     exec(compile(open("${./haystack-migrate-store-vm.py}").read(), "haystack-migrate-store-vm.py", "exec"))
   '';
 }

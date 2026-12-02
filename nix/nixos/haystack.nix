@@ -87,6 +87,12 @@ let
   # that the other's is absent. So a start of either is refused while the other runs, and neither is stopped by a start
   # of the other (`Conflicts=` would stop the server whenever the migration is started, also by mistake and on a host
   # that has been cut over, and would stop a running migration whenever anything starts the server).
+  # Three things an assertion alone leaves open are closed beside it. The server's directory is kept while the server
+  # waits for an automatic restart (RuntimeDirectoryPreserve=restart; without it the directory is gone in that wait,
+  # the migration is admitted, and the restart then starts the server beside it: systemd tests no assertion for a unit
+  # that is already activating). The server's unit tests the migration's directory with a condition of its own
+  # (ExecCondition), which runs at every start, automatic ones included, and skips the start without failing the unit.
+  # And the migration's unit asks the manager for the server's state before its command (store.serverStoppedCheck).
   serving = "haystack-serving";
   migrating = "haystack-migrating";
   # What a server loads, and the password of the store that is not selected: migrate-store reads both sections.
@@ -325,7 +331,11 @@ in
           PrivateTmp = true;
           CapabilityBoundingSet = "";
           LoadCredential = credentials;
-        } // lib.optionalAttrs cfg.migrateStore.enable { RuntimeDirectory = serving; };
+        } // lib.optionalAttrs cfg.migrateStore.enable {
+          RuntimeDirectory = serving;
+          RuntimeDirectoryPreserve = "restart";
+          ExecCondition = "${pkgs.coreutils}/bin/test ! -e /run/${migrating}";
+        };
       } // lib.optionalAttrs cfg.migrateStore.enable {
         # Not while the migration runs: what a server writes to PostgreSQL then is not carried.
         unitConfig.AssertPathExists = "!/run/${migrating}";
@@ -344,6 +354,7 @@ in
         unitConfig.AssertPathExists = "!/run/${serving}";
         serviceConfig = {
           Type = "oneshot";
+          ExecStartPre = store.serverStoppedCheck { inherit pkgs; systemctl = "${config.systemd.package}/bin/systemctl"; server = "haystack.service"; };
           ExecStart = server "migrate-store";
           User = "haystack";
           DynamicUser = true;
