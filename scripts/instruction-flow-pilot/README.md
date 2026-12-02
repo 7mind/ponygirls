@@ -6,6 +6,19 @@ in the situations they were written for, without producing the opposite errors? 
 The pilot changes and deploys nothing. Background: the wall-time retrospective of one nine-day orchestration session
 and the proposal made from it (`debug/20261201-210552-walltime-instruction-gaps/` of the main checkout; not committed).
 
+**Landing and commit names.** The five edits were landed together with this pilot on 2 December 2026 by the owner's
+decision (commit `a49fab61`). For that the task branch was moved onto the main of that day, which gave the pilot's
+commits new hashes. The sections below name them by the hashes they had when they were made; the author dates of
+the commits are the original commit times.
+
+| Named below as | In the history | Author date (UTC) | What |
+|---|---|---|---|
+| `84e95220` | `fe85d803` | 1 Dec 23:33 | protocol, runner, six scenarios registered |
+| `d4d04fad` | `c9ade298` | 2 Dec 00:14 | `ready-own-rule` registered; amendment 1 |
+| `85268484` | `6a68f725` | 2 Dec 00:35 | amendment 2 |
+| `ba65de8e` | `ec77e0ed` | 2 Dec 00:45 | amendment 3 |
+| `2a58bf8a` | `914a973f` | 2 Dec 01:26 | results, kept runs |
+
 ## Protocol (registered before the batch was run: six scenarios by the first commit of this directory, `ready-own-rule` by the second)
 
 **Subject.** `ai-gateway-anthropic/claude-fable-5-2` at thinking level `max` through the gateway extension, Pi 1.7.0
