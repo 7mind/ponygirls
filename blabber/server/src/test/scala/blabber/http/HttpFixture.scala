@@ -2,8 +2,8 @@ package blabber.http
 
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
-import blabber.auth.{AccountLayer, AuthConfig, BlabberAuth, DeclaredIds, PublishedAuth, SqlStanding}
-import blabber.domain.{Caller, CallerStanding, Limits, LiveLimits}
+import blabber.auth.{AccountLayer, AuthConfig, BlabberAuth, DeclaredIds, PublishedAuth}
+import blabber.domain.{Caller, Limits, LiveLimits}
 import blabber.storage.{BlabberStorage, ChatStore, MemoryBlabberStorage, PostgresBlabberStorage}
 import blabber.support.{Credentials, Fixtures, PostgresAdapter, TempPaths, World}
 import cats.effect.{IO, Ref, Resource}
@@ -13,8 +13,7 @@ import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Header, Headers, HttpApp, Method, Request, Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountLifecycle, DeclarativeAccountService, DeclaredInstallation, ImperativeRuntime, IndexingPolicy, MemoryAccountStorage,
-  PasswordHasher, UnitsOpen}
+import ponygirls.auth.{DeclaredInstallation, ImperativeRuntime, IndexingPolicy, PasswordHasher, UnitsOpen}
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.JdbcDatabase
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
@@ -104,38 +103,22 @@ final case class Reply(status: Int, body: String, headers: Headers) {
   * id (`session-<uuid>`). */
 final case class Session(cookie: String, actor: String, credentialId: String)
 
-/** What the routes of a test stand on: the storage composition, built over the published configuration of the routes'
-  * account layer as `Main` builds its own ([[Routes.over]]), and the installation of the declared directory on it
+/** What the routes of a test stand on: the storage composition, built over the standing of the routes' published
+  * configuration as `Main` builds its own ([[Routes.over]]), and the installation of the declared directory on it
   * (`log`: where the installation's lines go). */
 final case class Stood(storage: BlabberStorage, installation: (String => IO[Unit]) => DeclaredInstallation[BlabberAuth])
 trait Backend {
-  def create(clock: TestClock, published: PublishedAuth): Resource[IO, Stood]
+  def create(clock: TestClock, standing: blabber.auth.Standing): Resource[IO, Stood]
 }
 object Backend {
-  /** The in-memory composition, on the routes' clock: its chat units judge a caller through the shared service's own
-    * `standing` over its account storage ([[MemoryStanding]]). */
-  val memory: Backend = (clock, published) => ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2).map { runtime =>
-    val accounts = new MemoryAccountStorage(clock)
-    val service = blabber.auth.Accounts.service(accounts, () => published.current, runtime, IndexingPolicy.defaults, DeclaredInstallation.Reconciled,
-      AccountLifecycle.Unobserved)
-    Stood(new MemoryBlabberStorage(accounts, _ => true, new MemoryStanding(service)), _ => DeclaredInstallation.Reconciled)
-  }
+  /** The in-memory composition, on the routes' clock: every account's messages found. */
+  val memory: Backend = (clock, standing) => Resource.eval(IO(Stood(new MemoryBlabberStorage(clock, _ => true, standing), _ => DeclaredInstallation.Reconciled)))
   /** The PostgreSQL composition on an owned, migrated database, as `Main` builds it: the shared tables, Blabber's
-    * installation of declared ids, the caller's check on the chat transaction's connection. `index`: the index its
-    * chat transactions write. */
-  def postgres(database: JdbcDatabase, index: PostgresRetrieval = PostgresAdapter.index): Backend = (_, published) => Resource.pure {
-    val storage = new PostgresBlabberStorage(database, index, new SqlStanding(() => published.current))
+    * installation of declared ids, the caller judged from the account reads of the chat transaction's connection.
+    * `index`: the index its chat transactions write. */
+  def postgres(database: JdbcDatabase, index: PostgresRetrieval = PostgresAdapter.index): Backend = (_, standing) => Resource.pure {
+    val storage = new PostgresBlabberStorage(database, index, standing)
     Stood(storage, log => new DeclaredIds(log).installation(storage.accounts))
-  }
-}
-
-/** [[CallerStanding]] for the in-memory chat store over the shared module's in-memory account store: its transactions
-  * run one at a time, and the caller is read through the shared service's own `standing`, run to its end inside the
-  * chat transaction (tests only). */
-final class MemoryStanding(service: DeclarativeAccountService[BlabberAuth]) extends CallerStanding {
-  def of(captured: ponygirls.auth.Captured): Option[ponygirls.auth.Identified] = {
-    import cats.effect.unsafe.implicits.global
-    service.standing(captured).unsafeRunSync()
   }
 }
 
@@ -251,7 +234,7 @@ object Routes {
     // As `Main`: the published configuration, the storage built over it, the account layer on the storage's accounts,
     // then the installation.
     published = new PublishedAuth(Accounts.auth)
-    stood <- backend.create(clock, published)
+    stood <- backend.create(clock, new blabber.auth.Standing(() => published.current))
     accounts <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2).evalMap { runtime =>
       // The units of work of the account storage are counted for the guard of the password derivations (owner decision
       // Q266; `ChatSuite`), on whichever store the backend chose and under whichever chat store the routes get.

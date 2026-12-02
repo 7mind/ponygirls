@@ -1,6 +1,6 @@
 package blabber.storage
 
-import blabber.auth.ChatIdentityHistory
+import blabber.auth.{ChatIdentityHistory, Standing}
 import blabber.domain.ConfigFault
 import blabber.retrieval.{ProjectionPolicy, SearchIndex}
 import cats.effect.IO
@@ -18,13 +18,13 @@ import ponygirls.runtime.{JdbcDatabase, Migration}
   * the pool; retention, the live hints' reads, the projection at start and the embedding worker on its background
   * admission.
   *
-  * `retrieval`: the index of the database, whose rows the chat transactions write. `standing`: how a chat transaction
-  * judges its caller, on its own connection. */
-final class PostgresBlabberStorage(database: JdbcDatabase, retrieval: PostgresRetrieval, standing: ConnectionStanding) extends BlabberStorage {
+  * `retrieval`: the index of the database, whose rows the chat transactions write. `standing`: the rule by which a
+  * chat transaction judges its caller, from the account reads of its own connection. */
+final class PostgresBlabberStorage(database: JdbcDatabase, retrieval: PostgresRetrieval, standing: Standing) extends BlabberStorage {
   val accounts: SharedAccountStorage =
     new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
-  val chat: ChatStore = new PostgresChatStore(database, retrieval, standing)
-  val background: ChatStore = new PostgresChatStore(database.background, retrieval, standing)
+  val chat: ChatStore = new PostgresChatStore(database, retrieval, standing, accounts)
+  val background: ChatStore = new PostgresChatStore(database.background, retrieval, standing, accounts)
   /** The library's units of work on the background admission, beside retention: requests never wait behind the
     * worker. */
   val index: Option[RetrievalStore] = Option.when(retrieval.profile.nonEmpty)(retrieval.units(new RetrievalTransactions {
@@ -43,7 +43,7 @@ object PostgresBlabberStorage {
 
   /** The storage as a server opens it: with the index of [[index]]. */
   def apply(database: JdbcDatabase, policy: ProjectionPolicy, space: Option[EmbeddingSpace], indexing: IndexingPolicy,
-    standing: ConnectionStanding): PostgresBlabberStorage = new PostgresBlabberStorage(database, index(policy, space, indexing), standing)
+    standing: Standing): PostgresBlabberStorage = new PostgresBlabberStorage(database, index(policy, space, indexing), standing)
 
   /** The shared retrieval library in Blabber: one index of room and direct messages (owner decision Q207) in the
     * namespace `blabber` of the library's tables (`pony_retrieval_*`), in the library's account-controlled form with
