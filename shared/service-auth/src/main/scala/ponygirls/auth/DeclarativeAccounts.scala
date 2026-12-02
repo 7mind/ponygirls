@@ -255,6 +255,11 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
       check(c, s)
       AccountSql.reconcile(c, s.users)
     }))
+  /** [[AccountReads]] on `connection`, in the transaction its owner runs: for a transaction of the service's own on the
+    * database of the shared tables that reads the accounts beside its own rows (a unit of the service that judges its
+    * caller), with the statements of a unit of work that only reads. Nothing is committed, rolled back or closed here:
+    * the transaction is the caller's, and under read committed each statement reads the state at its own start. */
+  def reads(connection: Connection): AccountReads = new Reads(connection)
   private class Reads(c: Connection) extends AccountReads {
     def directory(settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser] = ImperativeAccountSql.directory(c, settings, declared)
     def activeImperativeUsers(): Int = Using.resource(c.prepareStatement("SELECT count(*) FROM ponygirls_imperative_users WHERE status='active'")) { statement =>
