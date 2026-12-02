@@ -321,9 +321,9 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
     assert(latch.await(2 * handOver, TimeUnit.SECONDS), s"not reached: $what")
 
   /** A thread of a scenario. A daemon: one that a wrong lease holds for ever does not keep the process. */
-  private final class Actor(label: String, work: () => Unit):
+  private final class Actor(label: String, work: () => Unit, make: (Runnable, String) => Thread):
     @volatile private var failure: Option[Throwable] = None
-    private val thread = new Thread((() => try work() catch case error: Throwable => failure = Some(error)): Runnable, label)
+    private val thread = make(() => try work() catch case error: Throwable => failure = Some(error), label)
     thread.setDaemon(true)
     thread.start()
     private def failed(): Unit = failure.foreach(error => throw new AssertionError(s"failed: $label", error))
@@ -352,7 +352,15 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
         assert(System.nanoTime() < deadline, s"not waiting: $label")
         Thread.`yield`()
 
-  private def actor(label: String)(work: => Unit): Actor = new Actor(label, () => work)
+  private def actor(label: String)(work: => Unit): Actor = new Actor(label, () => work, new Thread(_, _))
+  /** Threads that are equal to each other, and whose hash a body can change: an entrant of a lease is the thread
+    * itself all the same.
+    */
+  private final class Alike(work: Runnable, label: String) extends Thread(work, label):
+    @volatile var hash = 1
+    override def hashCode: Int = hash
+    override def equals(other: Any): Boolean = other.isInstanceOf[Alike]
+  private def alike(label: String)(work: => Unit): Actor = new Actor(label, () => work, new Alike(_, _))
   /** A scenario of the lease runs on a thread of its own, which its case waits for with a bound longer than any
     * wait inside it: whatever a wrong lease blocks, and wherever, the case fails and the cases after it run.
     */
@@ -605,6 +613,75 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
       finally
         releaseFirst.countDown()
         releaseSecond.countDown()
+    }
+  }
+
+  leaseTest("shared lease: of two threads that are equal to each other the one inside enters again while a close waits, and the other is refused") {
+    fixture { temp =>
+      val directory = ConfinedDirectory.open(temp, bridge)
+      val lease = directory.lease(RootLeaseKind.Shared)
+      val events = new ConcurrentLinkedQueue[String]
+      val inside, closeWaits = new CountDownLatch(1)
+      try
+        val body = alike("the thread inside") {
+          lease.run {
+            // From here on its hash is another one: the lease finds its entrant again all the same.
+            Thread.currentThread().asInstanceOf[Alike].hash = 2
+            inside.countDown()
+            held(closeWaits, "a close waits for the body")
+            events.add(lease.run("entered while the close waits"))
+            events.add("the body ended")
+          }
+        }
+        reached(inside, "the body is inside")
+        val close = actor("the close") { lease.close(); events.add("the close returned") }
+        close.waits()
+        // Equal to the thread inside, with the hash that thread came in with, and another thread: not a re-entry.
+        alike("a thread equal to the one inside") {
+          intercept[ClosedChannelException](lease.run(events.add("the equal thread was entered")))
+        }.ended()
+        closeWaits.countDown()
+        body.ended()
+        close.ended()
+        assertEquals(events.asScala.toVector, Vector("entered while the close waits", "the body ended", "the close returned"))
+        directory.close()
+      finally closeWaits.countDown()
+    }
+  }
+
+  leaseTest("shared lease: a close asked with the directory's monitor held is refused; it does not wait for a body that needs that monitor") {
+    fixture { temp =>
+      val directory = ConfinedDirectory.open(temp, bridge)
+      val exclusive = directory.lease()
+      val shared = directory.lease(RootLeaseKind.Shared)
+      val inside, refused = new CountDownLatch(1)
+      try
+        val body = actor("the body of the shared lease") {
+          shared.run {
+            inside.countDown()
+            held(refused, "the close is refused")
+            // Behind a closer that waited for this body with the monitor held, this would wait for ever.
+            directory.createDirectory(name("made"))
+          }
+        }
+        reached(inside, "the body is inside")
+        // A body of an exclusive lease of the same directory holds the directory's monitor.
+        actor("a close asked from inside a body of the exclusive lease") {
+          exclusive.run(intercept[IllegalStateException](shared.close()))
+        }.ended()
+        directory.synchronized(intercept[IllegalStateException](shared.close()))
+        refused.countDown()
+        body.ended()
+        assert(Files.isDirectory(temp.resolve("made")))
+        // Refused with no body in progress as well: the caller's order fails every time, not by a race. And the
+        // refusals changed nothing: a body runs, and a close asked without the monitor returns.
+        directory.synchronized(intercept[IllegalStateException](shared.close()))
+        assertEquals(shared.run(17), 17)
+        closes(shared)
+        intercept[ClosedChannelException](shared.run(1))
+        closes(exclusive)
+        directory.close()
+      finally refused.countDown()
     }
   }
 

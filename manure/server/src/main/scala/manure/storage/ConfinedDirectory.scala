@@ -79,13 +79,31 @@ private[storage] final class ExclusiveRootLease(
   *
   * `run` counts its thread in, validates by the directory's check (`checked`) without the directory's monitor, runs
   * the body and counts the thread out, also when the validation or the body fails. Any number of threads are inside
-  * at once, and an entry waits for nothing. An entry by a thread that is inside already is admitted whatever waits:
-  * a closer that held it back would wait for the body that waits for it. `close` holds the lease alone. From the
-  * moment it is asked no thread enters that is not inside already: such an entry is refused at once
-  * (`ClosedChannelException`), it does not wait for the close. `close` returns only after every body in progress has
-  * ended and after the directory's count of this lease was given back, which happens once. Asked by a thread that is
-  * inside a body of this lease it could never return: it is refused (`IllegalStateException`) and changes nothing.
-  * Its wait is not ended by an interrupt, as the wait for a monitor is not; the interrupt is kept for the caller.
+  * at once, and an entry waits for nothing. A thread is the thread object itself, whatever `equals` and `hashCode`
+  * its class defines. An entry by a thread that is inside already is admitted whatever waits: a closer that held it
+  * back would wait for the body that waits for it.
+  *
+  * `close` holds the lease alone. It marks the lease as closing under the monitor of the counts, before it waits.
+  * A thread that is not counted in by then is refused at once (`ClosedChannelException`): it does not wait for the
+  * close. A thread that was counted in before the mark is a body in progress, also where its validation or its body
+  * only begins after the mark, and the close waits for it. `close` returns only after every body in progress has
+  * ended and after the directory's count of this lease was given back, which happens once. Its wait is not ended by
+  * an interrupt, as the wait for a monitor is not; the interrupt is kept for the caller.
+  *
+  * `close` waits with nothing of this lease held, but with whatever its caller holds. Two holds would close a cycle
+  * through this module alone; with either the close is refused before it changes anything (`IllegalStateException`),
+  * whether or not a body is in progress:
+  *
+  *  - the caller is inside a body of this lease: the close would wait for its own caller;
+  *  - the caller holds the directory's monitor (`ownsDirectory`), as it does inside a body of an exclusive lease of
+  *    the same directory: a body in progress that then asked for a directory operation would wait for the closer
+  *    that waits for it.
+  *
+  * What this lease cannot see is the caller's to keep in order. A `close` asked from inside a body of another lease
+  * (a shared lease, or an exclusive lease of another directory), or with another directory's monitor held, puts
+  * that lease or directory before this lease: no body of this lease may then wait for it, which it would by closing
+  * that lease, by entering it where it is exclusive, or by an operation of that directory. Two exclusive leases are
+  * under the same rule. A `close` asked from outside every body keeps it.
   *
   * The invariants of the root, and what keeps each under this kind:
   *
@@ -114,42 +132,47 @@ private[storage] final class ExclusiveRootLease(
   * Locks. The monitor of `inside` guards the counts and `closing`; nothing is called under it, and a closer's wait
   * releases it. The monitor of `closers` orders the closers and is held while the count is given back, which takes
   * the directory's monitor: lease, then directory, the order of the exclusive kind. No directory operation calls a
-  * lease, so nothing takes them in the other order.
+  * lease, and a closer that holds the directory's monitor is refused, so nothing takes them in the other order.
   */
 private[storage] final class SharedRootLease(
   checked: () => Unit,
+  ownsDirectory: () => Boolean,
   released: () => Unit
 ) extends RootLease:
   def kind: RootLeaseKind = RootLeaseKind.Shared
-  /** The threads inside a body, each with the number of its entries. */
-  private val inside = scala.collection.mutable.HashMap.empty[Thread, Int]
+  /** The threads inside a body, each with the number of its entries. By identity: two threads are never one
+    * entrant, and a thread is found again whatever its class makes of `equals` and `hashCode`.
+    */
+  private val inside = new java.util.IdentityHashMap[Thread, Integer]
   private var closing = false // under the monitor of `inside`
   private val closers = new Object
   private var closed = false // under the monitor of `closers`
   def run[A](body: => A): A =
     val thread = Thread.currentThread()
     inside.synchronized {
-      val entries = inside.getOrElse(thread, 0)
+      val entries = Option(inside.get(thread)).fold(0)(_.intValue)
       if closing && entries == 0 then throw new ClosedChannelException
-      inside(thread) = entries + 1
+      inside.put(thread, entries + 1)
     }
     try
       checked()
       body
     finally inside.synchronized {
-      val entries = inside(thread) - 1
-      if entries != 0 then inside(thread) = entries
+      val entries = inside.get(thread).intValue - 1
+      if entries != 0 then inside.put(thread, entries)
       else
-        inside -= thread
+        inside.remove(thread)
         if inside.isEmpty then inside.notifyAll()
     }
   override def close(): Unit =
+    if ownsDirectory() then
+      throw new IllegalStateException("close refused: called with the directory's monitor held")
     inside.synchronized {
-      if inside.contains(Thread.currentThread()) then
+      if inside.containsKey(Thread.currentThread()) then
         throw new IllegalStateException("close refused: called from inside a body of this lease")
       closing = true
       var interrupted = false
-      while inside.nonEmpty do
+      while !inside.isEmpty do
         try inside.wait()
         catch case _: InterruptedException => interrupted = true
       if interrupted then Thread.currentThread().interrupt()
@@ -222,7 +245,8 @@ final class ConfinedDirectory private (
 
   /** A lease of the kind named; the exclusive one is what `lease()` makes. A shared lease is counted and given back
     * as the exclusive one is. It validates by the same `checked()`, which it calls outside this directory's monitor:
-    * [[SharedRootLease]] says why that is sound.
+    * [[SharedRootLease]] says why that is sound. It is told whether its caller holds this monitor, and refuses to
+    * close for one that does.
     */
   def lease(kind: RootLeaseKind): RootLease = kind match
     case RootLeaseKind.Exclusive => lease()
@@ -231,6 +255,7 @@ final class ConfinedDirectory private (
       leases += 1
       new SharedRootLease(
         () => checked(),
+        () => Thread.holdsLock(this),
         () => synchronized { leases -= 1 }
       )
     }

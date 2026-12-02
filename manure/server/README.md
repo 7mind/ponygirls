@@ -78,15 +78,17 @@ path still names the inode it was opened with) before it runs its body. The leas
 | | `RootLeaseKind.Exclusive` | `RootLeaseKind.Shared` |
 |---|---|---|
 | `run` | holds the lease's monitor and, inside it, the directory's, across the validation and the body: one body at a time, and none beside another thread's directory operation | validates by the same check without the directory's monitor and holds the lease shared: bodies beside each other, and beside a directory operation in progress |
-| A second entry by the thread inside a body | the monitors' own re-entry | admitted, also while a `close` waits |
-| `close` | waits for the body in progress (the lease's monitor) | holds the lease alone: it returns only after every body in progress has ended. From the moment it is asked, an entry by a thread that is not inside is refused at once (`ClosedChannelException`); asked from inside a body it is refused (`IllegalStateException`) |
+| A second entry by the thread inside a body | the monitors' own re-entry | admitted, also while a `close` waits; the entrant is the thread object itself, whatever `equals` its class defines |
+| `close` | waits for the body in progress (the lease's monitor) | holds the lease alone: it marks the lease as closing, then waits, and returns only after every body in progress has ended. A thread that is not counted in by the mark is refused at once (`ClosedChannelException`); one that was counted in before it is a body in progress. Asked from inside a body of the lease, or with the directory's monitor held (as inside a body of an exclusive lease of the same directory), it is refused (`IllegalStateException`) and changes nothing |
 | File work | serialised by the body | each directory operation is still one `synchronized` call of the directory with its own validation; the callers keep apart the bodies whose file work must not interleave |
 
 The exclusive kind is the lease as it was before it had kinds. No caller asks for the shared one yet: it is for a
 store whose unit of work makes its statements inside the body, where the exclusive kind would run one unit at a
 time. Under either kind the validation is a check at an instant: a body that is inside when the root is replaced
-is refused at its next entry and at its next directory operation, not interrupted. The Scaladoc of
-`SharedRootLease` states each invariant of the root and what keeps it, and the locks and their order.
+is refused at its next entry and at its next directory operation, not interrupted. Ask for `close` from outside
+every body: asked from inside a body of another lease it waits with that lease held, and it is then the caller
+that keeps the two leases in one order. The Scaladoc of `SharedRootLease` states each invariant of the root and
+what keeps it, the locks and their order, and that rule.
 
 ## Identical JVM/native behavior contracts
 
@@ -97,7 +99,7 @@ or actual static native process. The probe exits **0** only after every scenario
 passes; there is no old `REFUSED`/exit-2 gate. It exposes no server routes and uses
 synthetic temporary storage (plus read-only `/dev/null` type rejection).
 
-The 43 active, specified/regression-origin scenarios cover literal Unicode and
+The 45 active, specified/regression-origin scenarios cover literal Unicode and
 malformed-input policy, IO/EOF/ranges/size/truncate, fsync/mkdir/rename, safe existing read/write
 and readonly handles, symlink roots/ancestors/parents/leaves, root replacement,
 pinned file lifetime, no release on failed root close, raw invalid-UTF8 cleanup and
@@ -112,7 +114,8 @@ scenario runs on a daemon thread that its case waits 27 seconds for, so a lease 
 and the cases after it run. For both kinds: the claim retained without an open file, a body's second entry and one
 more while a `close` waits for the body, a root replaced under a body that is inside. For the shared kind: a second
 body beside the first, a body entered and ended while the directory's monitor is held (what every directory operation
-holds), `close` after every body in progress. For the exclusive kind: a second body, a body beside a held directory
+holds), `close` after every body in progress, two threads that are equal to each other told apart, a `close` asked
+with the directory's monitor held refused. For the exclusive kind: a second body, a body beside a held directory
 operation, and another thread's directory operation beside a body, each observed to wait.
 Special-file tests execute in killable children with 15-second deadlines; readiness
 output and process waits are bounded. These are controlled real-OS
