@@ -238,7 +238,12 @@ JSON body.
   filters (44 characters each, whatever the labels' length), the keys of the owners one statement of `putAll` or
   `outstanding` asks the preferences of (1 000 at the most, 64 characters each with the account adapter's keys).
 - **One answer is bounded** by the engine's answer bound (64 MiB in production): a page of hits with its chunks, a page
-  of 500 chunks of a claim.
+  of 500 chunks of a claim, and a range of `purgeAll`'s accepted rows. That range is 1 000 rows from the first named
+  source on, whatever they weigh and whichever sources they belong to (`acceptedOf`), where `purge` of each id reads
+  only its own source's rows. An accepted row holds a digest of 64 characters for each vector of its accept, about
+  75 bytes a vector: with accepts near the 1 024 vectors the worker admits, a row is about 75 KB and one range about
+  75 MB, beyond the bound; the unit then fails `store-unavailable` at every repeat while `purge` of each id is
+  answered. With the worker's batch of 4 and one source a message a range is about 0.3 MB. Not bounded by weight yet.
 - **`accepted` of a claim of another profile's job** is `unavailable` ("no profile for the claim"), as `accept` is in
   every store: the vectors are in the table of the profile's dimension, which an index of another profile does not
   read. The in-memory index and PostgreSQL return them.
@@ -307,7 +312,7 @@ its statements.
 
 By `scripts/measure-scope.sh 100000 20 30` (`MeasureScope` in the test sources), 2026-12-02, the same server and
 host, through `index.units(engine)` with the engine's production bounds. The program waits while the host's
-1-minute load is 64 or more; the load was 22 to 64 when each block below began (94 for the member of 256 rooms),
+1-minute load is 64 or more; the load was 22 to 64 when each block below ended (94 for the member of 256 rooms),
 and a second run agrees with the first. One host at one time, not a benchmark.
 
 The corpus: 100 000 sources of one chunk of 20 words (a word of the 2 000 is in 1 % of them) in 1 024 rooms: four
@@ -357,6 +362,11 @@ such sources, each in one unit that writes, in turn on rooms of one size (eight 
 
 The unit of the purges one after another holds the writers' queue for ten seconds; a retention part of 256 messages
 through `purgeAll` holds it for a tenth of a second.
+
+The purged sources of this measurement hold a source row only: the index has no profile, so there is no job, no
+publication and no accepted row. The seven statements are the same with them (counted in
+`ClickHousePurgedTogetherSuite`); the time with a profile was not measured (the block then holds three to four times
+the row versions and the accepted range returns up to 1 000 rows).
 
 ## Tests
 

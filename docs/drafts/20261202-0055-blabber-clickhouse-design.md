@@ -1424,3 +1424,26 @@ named here is briefed with its item.
 the order of R2 wait for them). Q-B2 with X1's measured cost of a pass; Q-B6 only if S2-B5's measurement calls for
 a change (its recommendation is to change nothing); Q-B8 before S2-B6; Q-B9 before S2-BM. The plan's "Owner
 decisions" records the numbers they get there and the answers.
+
+## 14. What slice R1 measured (added by the integrator, 2026-12-02; binding on S2-B3, S2-B5 and retention)
+
+R1 (the shared retrieval port's `purgeAll` and a query's id prefixes, `RetrievalQuery.under`) is merged on the
+integration branch at `abc33ce2`. Its figures replace this document's estimates in sections 2.8 (item 6) and 5;
+they are of the adapter through the engine at 100 000 sources in 1 024 rooms, lexical, on an index without a
+profile, at a host load of 22 to 64 (`shared/retrieval-clickhouse/README.md`, "An index with a source for each
+message of a chat").
+
+- **Retention.** `purgeAll` of 256 neighbouring sources is 7 statements and a median of 92 ms of the writers' queue;
+  256 `purge`s are 1 027 statements and 9.6 s. So a retention part may be 256 messages through `purgeAll`. With a
+  profile (jobs, publications, accepted rows) the statements are the same and the time was not measured: S2-B3
+  measures it before it fixes the part's size.
+- **The scope hint.** A member of 3 rooms: 161 ms without the hint, 76 ms with it. Of 128 rooms: 262 and 215 ms. Of
+  256 rooms: 781 and 779 ms. Of 512 rooms (half of the namespace): 2 008 and 2 115 ms. The hint halves a query of a
+  member of few rooms and buys nothing from about 256 rooms spread over the namespace on. **A member of 512 rooms
+  waits about two seconds for a search either way**: the cost grows with the scope, which the hint does not touch.
+  S2-B5 states that figure in the README and decides with it whether the search's deadline and the 512-room bound
+  stand on this store; a change of either is the owner's.
+- **The namespace without a hint** costs 0.16 s at this size, not "of the order of a second" (section 5).
+- **A source id's length.** The retrieval port does not bound a source's id; Blabber's ids are 69 bytes at the most.
+  Whether the port gets a bound is with the owner (the plan's "Owner decisions").
+- The hint is a hint and never a filter (R1's contract): Blabber's authorization of a hit stays where it is.
