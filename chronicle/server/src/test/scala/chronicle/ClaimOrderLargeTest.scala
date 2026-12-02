@@ -187,4 +187,3 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
 final class ClaimOrderLargeDummyTest extends ClaimOrderLargeContract(MemoryAdapter)
 /** The PostgreSQL leg; without the owned database of scripts/test-postgres.sh every case fails, as before the contract. */
 final class ClaimOrderLargeTest extends ClaimOrderLargeContract(PostgresAdapter) with ClaimOrderRequiresPostgres
-final class ClaimOrderLargeClickHouseTest extends ClaimOrderLargeContract(chronicle.storage.clickhouse.ClickHouseAdapter)

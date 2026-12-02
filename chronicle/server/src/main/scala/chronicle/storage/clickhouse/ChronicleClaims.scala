@@ -97,7 +97,7 @@ private[clickhouse] object Claims {
   /** The pairs one statement asks for: each is 64 characters of one parameter. */
   val PairsAsked = 1500
   private val asked = "has(splitByChar(',', {pairs:String}), a1[7])"
-  private val running = s"SELECT key, a1[1] AS source, toUInt8(1) AS state FROM (SELECT key, a1 FROM q WHERE n1 = 1 AND $asked ORDER BY key ASC LIMIT {running:UInt64})"
+  private val running = s"SELECT key, a1[1] AS source, toUInt8(1) AS state FROM (SELECT key, a1 FROM q WHERE n1 = 1 AND $asked ORDER BY key ASC LIMIT {bound:UInt64})"
   /** The Queued jobs that a claim may take as far as the queue's row tells: due, with attempts left, of an asked
     * owner's target profile, and with no Running job of their source and profile (which is of an older revision);
     * of those that `filter` admits the first in `order`. */
@@ -124,7 +124,7 @@ private[clickhouse] object Claims {
       val selected = asking.grouped(PairsAsked).toVector.flatMap { group =>
         val found = view.select(SnapshotQuery(text, List(SnapshotTable("q", JobQ.name, "")), List("pairs" -> Parameter.Text(group.map(of => JobRows.pair(of.owner, of.profile)).mkString(",")),
           "now" -> Parameter.Whole(Math.multiplyExact(view.stamp, 1000L)), "limit" -> Parameter.Whole(Jobs.attemptLimit.toLong), "most" -> Parameter.Whole(ClaimRule.maxProbes.toLong),
-          "running" -> Parameter.Whole(RunningJobs + 1L))))(record => (Stored.id(JobQ, record.text("key")), Stored.id(JobQ, record.text("source")), record.whole("state")))
+          "bound" -> Parameter.Whole(RunningJobs + 1L))))(record => (Stored.id(JobQ, record.text("key")), Stored.id(JobQ, record.text("source")), record.whole("state")))
         Check(found.count(_._3 == 1L) <= RunningJobs, "internal", s"more than $RunningJobs jobs of the asked owners are Running")
         found
       }.distinctBy(_._1)

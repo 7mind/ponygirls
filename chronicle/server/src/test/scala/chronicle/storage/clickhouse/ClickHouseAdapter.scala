@@ -277,17 +277,15 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
     view.get(JobRows.kind.name, JobRows.kind.key(job)).map(row => JobRows.value(JobRows.kind, row.body)).getOrElse(throw new NoSuchElementException(s"no job $job"))
   private def stage(job: StoredJob): Option[IndexingStage] = job.failureStage.map(IndexingStage.valueOf)
   private def rowsOf(view: ReadView, kind: Kind, job: UUID): Vector[ponygirls.clickhouse.Row] = Users.rest(view, kind, view.range(kind.page(job)(None, Users.PageRows)))
-  def queueRow(job: UUID): QueueRow = storage.reading { view =>
-    val row = stored(view, job)
+  private def queueRow(row: StoredJob): QueueRow =
     QueueRow(row.state, row.attempts, row.fence, row.until.map(instant), row.indexingEpoch, row.waitingSince.map(instant), row.bulk, row.total, row.completed, row.error, row.consecutive)
-  }
-  /** The job's rows written as `change` makes them, through the one place that writes a job: the queue's row follows. */
-  def plant(job: UUID)(change: QueueRow => QueueRow): Unit = {
-    val row = change(queueRow(job))
-    storage.writing { view =>
-      JobRows.put(view, stored(view, job).copy(state = row.state, attempts = row.attempts, fence = row.fence, until = row.until.map(_.toEpochMilli), indexingEpoch = row.indexingEpoch,
-        waitingSince = row.waitingSince.map(_.toEpochMilli), bulk = row.bulk, total = row.total, completed = row.completed, error = row.error, consecutive = row.consecutive))
-    }
+  def queueRow(job: UUID): QueueRow = storage.reading(view => queueRow(stored(view, job)))
+  /** The job's rows written as `change` makes them of the row as one unit reads it, through the one place that writes a
+    * job: the queue's row follows. */
+  def plant(job: UUID)(change: QueueRow => QueueRow): Unit = storage.writing { view =>
+    val kept = stored(view, job); val row = change(queueRow(kept))
+    JobRows.put(view, kept.copy(state = row.state, attempts = row.attempts, fence = row.fence, until = row.until.map(_.toEpochMilli), indexingEpoch = row.indexingEpoch,
+      waitingSince = row.waitingSince.map(_.toEpochMilli), bulk = row.bulk, total = row.total, completed = row.completed, error = row.error, consecutive = row.consecutive))
   }
   def job(id: UUID): JobRecord = storage.reading { view => val row = stored(view, id); JobRecord(row.state, row.attempts, row.error, stage(row), row.consecutive, row.until.map(instant)) }
   def failureStage(job: UUID): Option[IndexingStage] = storage.reading(view => stage(stored(view, job)))
