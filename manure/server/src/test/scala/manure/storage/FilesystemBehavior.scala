@@ -307,12 +307,18 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
   // a thread hands over through a latch, and "it waits" is the thread's state, read, not a pause that is assumed.
 
   /** Seconds a scenario waits for a hand-over before it fails. A hand-over that comes is taken at once; the bound
-    * only ends a scenario whose lease is wrong with a failure, where it would hang otherwise.
+    * only ends a scenario whose lease is wrong with a failure, where it would hang otherwise. Three of them, the
+    * longest a scenario lasts, are less than the 30 seconds MUnit gives a case, so that the failure is the scenario's.
     */
-  private val handOver = 30L
+  private val handOver = 9L
 
   private def reached(latch: CountDownLatch, what: String): Unit =
     assert(latch.await(handOver, TimeUnit.SECONDS), s"not reached: $what")
+  /** A body that is kept inside waits for its release longer than a hand-over is waited for: a scenario whose lease
+    * is wrong then fails with what did not happen, not with the body that gave up being held.
+    */
+  private def held(latch: CountDownLatch, what: String): Unit =
+    assert(latch.await(2 * handOver, TimeUnit.SECONDS), s"not reached: $what")
 
   /** A thread of a scenario. A daemon: one that a wrong lease holds for ever does not keep the process. */
   private final class Actor(label: String, work: () => Unit):
@@ -321,10 +327,14 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
     thread.setDaemon(true)
     thread.start()
     private def failed(): Unit = failure.foreach(error => throw new AssertionError(s"failed: $label", error))
+    /** The thread has ended; what it failed with, if it did. */
+    def result(seconds: Long): Option[Throwable] =
+      thread.join(TimeUnit.SECONDS.toMillis(seconds))
+      assert(!thread.isAlive, s"not ended: $label")
+      failure
     /** The thread has ended, and without a failure. */
     def ended(): Unit =
-      thread.join(TimeUnit.SECONDS.toMillis(handOver))
-      assert(!thread.isAlive, s"not ended: $label")
+      result(handOver)
       failed()
     /** The thread waits for another one: blocked at a monitor, or waiting for a signal without a bound (a hand-over
       * of the scenario's own is a wait with one, and is not taken for it).
@@ -342,15 +352,19 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
         Thread.`yield`()
 
   private def actor(label: String)(work: => Unit): Actor = new Actor(label, () => work)
-  /** A close that a wrong lease would never return from fails the scenario instead. */
-  private def closes(lease: RootLease): Unit = actor("close")(lease.close()).ended()
+  /** A scenario of the lease runs on a thread of its own, which its case waits for with a bound longer than any
+    * wait inside it: whatever a wrong lease blocks, and wherever, the case fails and the cases after it run.
+    */
+  private def leaseTest(label: String)(body: => Unit): Unit =
+    test(label)(actor(label)(body).result(3 * handOver).foreach(throw _))
+  private def closes(lease: RootLease): Unit = actor("a close")(lease.close()).ended()
   private def named(kind: RootLeaseKind): String = kind match
     case RootLeaseKind.Exclusive => "exclusive"
     case RootLeaseKind.Shared => "shared"
 
   Vector(RootLeaseKind.Exclusive, RootLeaseKind.Shared).foreach { kind =>
     // What "metadata and worker lease retains physical claim without an open file" holds, for a lease of each kind.
-    test(s"${named(kind)} lease retains physical claim without an open file") {
+    leaseTest(s"${named(kind)} lease retains physical claim without an open file") {
       fixture { temp =>
         val root = Files.createDirectory(temp.resolve("root"))
         val directory = ConfinedDirectory.open(root, bridge)
@@ -367,15 +381,15 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
           intercept[IOException](lease.run { touched = true })
           assert(!touched, "root validation must precede DB effects")
         finally
-          closes(lease)
-          closes(lease)
+          lease.close()
+          lease.close()
           directory.close()
         intercept[ClosedChannelException](lease.run(1))
         Using.resource(ConfinedDirectory.open(temp.resolve("renamed"), bridge))(_.forceRootDirectory())
       }
     }
 
-    test(s"${named(kind)} lease: a body enters again, also while a close waits for it; then the body ends, then the close returns") {
+    leaseTest(s"${named(kind)} lease: a body enters again, also while a close waits for it; then the body ends, then the close returns") {
       fixture { temp =>
         val directory = ConfinedDirectory.open(temp, bridge)
         val lease = directory.lease(kind)
@@ -391,7 +405,7 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
               // A second entry that fails leaves the body inside: the close below waits all the same.
               intercept[IllegalStateException](lease.run(throw new IllegalStateException("second entry")))
               inside.countDown()
-              reached(closeWaits, "a close waits for the body")
+              held(closeWaits, "a close waits for the body")
               events.add(lease.run("entered while the close waits"))
               events.add("the body ended")
             }
@@ -408,9 +422,55 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
         finally closeWaits.countDown()
       }
     }
+
+    leaseTest(s"${named(kind)} lease: a replaced root refuses the next body before it runs, and a body inside at its next entry and directory operation") {
+      fixture { temp =>
+        val root = Files.createDirectory(temp.resolve("root"))
+        val directory = ConfinedDirectory.open(root, bridge)
+        val lease = directory.lease(kind)
+        val ran = new ConcurrentLinkedQueue[String]
+        val inside, replaced = new CountDownLatch(1)
+        try
+          val body = actor("the body inside") {
+            lease.run {
+              inside.countDown()
+              held(replaced, "the root is replaced")
+              intercept[RootReplaced](lease.run(ran.add("the second entry")))
+              intercept[RootReplaced](lease.validate())
+              intercept[RootReplaced](directory.createFile(name("new")))
+              intercept[RootReplaced](directory.removeTree(name("sentinel"), 10000, 64))
+            }
+          }
+          reached(inside, "the body is inside")
+          Files.move(root, temp.resolve("old-root"))
+          Files.createDirectory(root)
+          Files.writeString(root.resolve("sentinel"), "untouched")
+          val next = actor("the next body")(intercept[RootReplaced](lease.run(ran.add("the next body"))))
+          // Refused beside the body inside where the lease is shared; after it where the lease is exclusive.
+          kind match
+            case RootLeaseKind.Shared => next.ended()
+            case RootLeaseKind.Exclusive => next.waits()
+          replaced.countDown()
+          body.ended()
+          next.ended()
+          assertEquals(ran.asScala.toVector, Vector.empty)
+          assertEquals(Files.readString(root.resolve("sentinel")), "untouched")
+          assert(!Files.exists(root.resolve("new")))
+          // The claim stays on the root that was opened, and a failed validation has left the lease: with the
+          // root put back a body runs, and the close returns.
+          intercept[OpenRootLeases](directory.close())
+          Files.delete(root.resolve("sentinel"))
+          Files.delete(root)
+          Files.move(temp.resolve("old-root"), root)
+          assertEquals(lease.run(17), 17)
+          closes(lease)
+          directory.close()
+        finally replaced.countDown()
+      }
+    }
   }
 
-  test("exclusive lease: a second body and another thread's directory operation wait while the first body is inside") {
+  leaseTest("exclusive lease: a second body and another thread's directory operation wait while the first body is inside") {
     fixture { temp =>
       val directory = ConfinedDirectory.open(temp, bridge)
       val lease = directory.lease()
@@ -419,7 +479,7 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
       val inside, release = new CountDownLatch(1)
       try
         val first = actor("the first body") {
-          lease.run { inside.countDown(); reached(release, "the first body is let go"); events.add("the first body ended") }
+          lease.run { inside.countDown(); held(release, "the first body is let go"); events.add("the first body ended") }
         }
         reached(inside, "the first body is inside")
         val second = actor("the second body")(lease.run(events.add("the second body was entered")))
@@ -440,7 +500,7 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
     }
   }
 
-  test("exclusive lease: a body is not entered while a directory operation is held") {
+  leaseTest("exclusive lease: a body is not entered while a directory operation is held") {
     fixture { temp =>
       val directory = ConfinedDirectory.open(temp, bridge)
       val lease = directory.lease(RootLeaseKind.Exclusive)
@@ -459,13 +519,13 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
     }
   }
 
-  test("shared lease: a second body is entered and ends, and another thread's directory operation is made, while the first body is inside") {
+  leaseTest("shared lease: a second body is entered and ends, and another thread's directory operation is made, while the first body is inside") {
     fixture { temp =>
       val directory = ConfinedDirectory.open(temp, bridge)
       val lease = directory.lease(RootLeaseKind.Shared)
       val inside, release = new CountDownLatch(1)
       try
-        val first = actor("the first body")(lease.run { inside.countDown(); reached(release, "the first body is let go") })
+        val first = actor("the first body")(lease.run { inside.countDown(); held(release, "the first body is let go") })
         reached(inside, "the first body is inside")
         actor("a second body, entered while the first is inside")(assertEquals(lease.run(17), 17)).ended()
         actor("another thread's directory operation, made while the first body is inside")(directory.createDirectory(name("made"))).ended()
@@ -478,7 +538,7 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
     }
   }
 
-  test("shared lease: a body is entered and ends while a directory operation is held; its own directory operation waits") {
+  leaseTest("shared lease: a body is entered and ends while a directory operation is held; its own directory operation waits") {
     fixture { temp =>
       val directory = ConfinedDirectory.open(temp, bridge)
       val lease = directory.lease(RootLeaseKind.Shared)
@@ -497,7 +557,7 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
     }
   }
 
-  test("shared lease: close returns only after every body in progress has ended; a body asked for meanwhile or after it is refused") {
+  leaseTest("shared lease: close returns only after every body in progress has ended; a body asked for meanwhile or after it is refused") {
     fixture { temp =>
       val directory = ConfinedDirectory.open(temp, bridge)
       val lease = directory.lease(RootLeaseKind.Shared)
@@ -507,7 +567,7 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
       def body(label: String, release: CountDownLatch): Actor = actor(label) {
         lease.run {
           inside.countDown()
-          reached(release, s"$label is let go")
+          held(release, s"$label is let go")
           // Asked from inside a body, a close could never return: it is refused, and the body is inside as before.
           intercept[IllegalStateException](lease.close())
           events.add(s"$label ended")
@@ -537,47 +597,6 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
       finally
         releaseFirst.countDown()
         releaseSecond.countDown()
-    }
-  }
-
-  test("shared lease: a replaced root refuses the next body before it runs, and a body inside at its next entry and directory operation") {
-    fixture { temp =>
-      val root = Files.createDirectory(temp.resolve("root"))
-      val directory = ConfinedDirectory.open(root, bridge)
-      val lease = directory.lease(RootLeaseKind.Shared)
-      val ran = new ConcurrentLinkedQueue[String]
-      val inside, replaced = new CountDownLatch(1)
-      try
-        val body = actor("the body inside") {
-          lease.run {
-            inside.countDown()
-            reached(replaced, "the root is replaced")
-            intercept[RootReplaced](lease.run(ran.add("the second entry")))
-            intercept[RootReplaced](lease.validate())
-            intercept[RootReplaced](directory.createFile(name("new")))
-            intercept[RootReplaced](directory.removeTree(name("sentinel"), 10000, 64))
-          }
-        }
-        reached(inside, "the body is inside")
-        Files.move(root, temp.resolve("old-root"))
-        Files.createDirectory(root)
-        Files.writeString(root.resolve("sentinel"), "untouched")
-        intercept[RootReplaced](lease.run(ran.add("the next body")))
-        replaced.countDown()
-        body.ended()
-        assertEquals(ran.asScala.toVector, Vector.empty)
-        assertEquals(Files.readString(root.resolve("sentinel")), "untouched")
-        assert(!Files.exists(root.resolve("new")))
-        // The claim stays on the root that was opened, and a failed validation has left the lease: with the
-        // root put back a body runs, and the close returns.
-        intercept[OpenRootLeases](directory.close())
-        Files.delete(root.resolve("sentinel"))
-        Files.delete(root)
-        Files.move(temp.resolve("old-root"), root)
-        assertEquals(lease.run(17), 17)
-        closes(lease)
-        directory.close()
-      finally replaced.countDown()
     }
   }
 
