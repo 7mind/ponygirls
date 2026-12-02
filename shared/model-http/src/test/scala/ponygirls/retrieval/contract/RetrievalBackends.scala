@@ -89,7 +89,7 @@ private[retrieval] final class IndexUnderTest(val store: RetrievalStore) {
   def visible(query: RetrievalQuery,id: String): Boolean = read(_.visible(query,id))
 }
 /** A call of the index that a unit of work makes. */
-private[retrieval] enum IndexCall { case Put, BackfillPublishedOwners, Remove, Purge, Claim, Renew, Accepted, Accept, Publish, Fail, RequireCurrent, Search, Visible }
+private[retrieval] enum IndexCall { case Put, BackfillPublishedOwners, Remove, Purge, Claim, Renew, Accepted, Accept, Publish, Fail, RequireCurrent, Search, Visible, Outstanding }
 /** Where a failure of the store falls. */
 private[retrieval] enum FailurePoint {
   /** The store runs `work` to its end and then refuses the unit: nothing of it exists. */
@@ -122,9 +122,11 @@ private[retrieval] final class FailingStore(inner: RetrievalStore) extends Retri
     def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = { made(IndexCall.Search); view.search(query,vector) }
     def visible(query: RetrievalQuery,id: String): Boolean = { made(IndexCall.Visible); view.visible(query,id) }
     def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = { made(IndexCall.Visible); view.visible(query,hit) }
+    def outstanding(sources: Seq[SourceProjection]): Outstanding = { made(IndexCall.Outstanding); view.outstanding(sources) }
   }
   private final class Whole(view: RetrievalUnit,made: IndexCall => Unit) extends Reads(view,made) with RetrievalUnit {
     def put(source: SourceProjection): Unit = { made(IndexCall.Put); view.put(source) }
+    def putAll(sources: Seq[SourceProjection]): Unit = { made(IndexCall.Put); view.putAll(sources) }
     def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = { made(IndexCall.BackfillPublishedOwners); view.backfillPublishedOwners(id)(ownersForVersion) }
     def remove(id: String): Unit = { made(IndexCall.Remove); view.remove(id) }
     def purge(id: String): Unit = { made(IndexCall.Purge); view.purge(id) }
