@@ -537,7 +537,7 @@ export class CuckooView {
         }
 
         /** Header without the report title, body and footer; `titles` are the report's titles, none when there is no checkpoint. */
-        private compose(width: number): { parts: PanelParts; titles: readonly string[]; nodes: readonly LineRange[] } {
+        private compose(width: number): { parts: PanelParts & { header: string[] }; titles: readonly string[]; nodes: readonly LineRange[] } {
           const w = Math.max(1, width);
           // Another width wraps the report anew: a remembered line is no longer the same place.
           if (w !== lastWidth) { returnTop = null; if (leaving !== null) leaving = { ...leaving, top: null }; }

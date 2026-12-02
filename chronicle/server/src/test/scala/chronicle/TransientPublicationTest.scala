@@ -73,12 +73,15 @@ final class TransientPublicationTest extends munit.FunSuite {
     val raw=values.map(m => io.circe.Json.obj("id"->io.circe.Json.fromString(m.id),"text"->io.circe.Json.fromString(m.text)).noSpaces+"\n").mkString
     Fixtures.snapshot().copy(messages=values,files=List(RawFile("source.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
   }
-  /** Polls the server until `condition` holds (a state inside PostgreSQL the test cannot latch on). */
+  /** Polls the server until `condition` holds (a state inside PostgreSQL the test cannot latch on). The assertion is of the
+    * sample that ended the wait, not of another one: a condition such as a backend's PgSleep in a loop of sleeps does not
+    * hold between two sleeps. */
   private def awaitServer(db: Database,condition: String,what: String): Unit = {
     val deadline=Deadline.now+10.seconds
     def holds: Boolean = db.transaction(c => Sql.one(c,s"SELECT $condition")(_.getBoolean(1)).get)
-    while(!holds && deadline.hasTimeLeft()) Thread.sleep(10)
-    assert(holds,what)
+    var seen=holds
+    while(!seen && deadline.hasTimeLeft()) { Thread.sleep(10); seen=holds }
+    assert(seen,what)
   }
   /** What a port raises while PostgreSQL cannot connect now: the runtime's failure, classified at the boundary. */
   private val unavailable=PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57P03")))
