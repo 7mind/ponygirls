@@ -22,7 +22,8 @@
 --     `offset`: with an offset of 16 hours or more. `second_60`: with a second 60 (refused with a fraction of a
 --     microsecond or more). `other`: any other, which is no instant's text as the releases admitted them
 --     (java.time.Instant.parse) and was written by other means; the filters of PostgreSQL compare such a text where the
---     cast reads it.
+--     cast reads it (a date alone, an unsigned year of five digits, a second 60 that is not 23:59:60), and it is
+--     counted here all the same.
 --   owners.outside, owners.outside.heads, owners.outside.published: the owners of the sources of each set's starts outside
 --     the domain.
 --   uploads.open.outside: the upload attempts that can still commit (phase Open, the lease not ended) whose declared
@@ -53,9 +54,11 @@ SET lock_timeout = '5s';
 BEGIN TRANSACTION READ ONLY ISOLATION LEVEL REPEATABLE READ;
 SELECT 'STD.database', current_database();
 -- `kind` of a start: NULL for none, 'placed' inside the domain, else the first kind that applies. An instant's text is
--- what java.time.Instant.parse reads: a year of four digits or, with a sign, of up to ten; a date; T; a time with its
--- seconds and at most nine digits of a fraction; Z or an offset with minutes and, optionally, seconds; the letters in
--- either case. Nested CASE: SQL does not fix the order in which AND evaluates, CASE does.
+-- what java.time.Instant.parse reads: a year of four digits, or of four to ten after a minus, or of five to ten after
+-- a plus; a date; T; a time with its seconds, a second 60 only as 23:59:60, and at most nine digits of a fraction; Z
+-- or an offset with minutes and, optionally, seconds; the letters in either case. The form below admits every such
+-- text and some that are none (a date or a time out of range, a year beyond the instants'): those the cast does not
+-- read, so none of them is 'placed'. Nested CASE: SQL does not fix the order in which AND evaluates, CASE does.
 WITH starts AS MATERIALIZED (
   SELECT 'revision' AS source, s.owner, s.revision = i.revision AS head,
          g.id IS NOT NULL AND g.revision = i.revision AS published, i.metadata->>'startedAt' AS started
@@ -65,7 +68,7 @@ WITH starts AS MATERIALIZED (
 ), judged AS MATERIALIZED (
   SELECT v.*, CASE
       WHEN v.started IS NULL THEN NULL
-      WHEN v.started ~ '^[+-]?[0-9]{4,10}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{0,9})?([Zz]|[+-][0-9]{2}:[0-9]{2}(:[0-9]{2})?)$' THEN
+      WHEN v.started ~ '^([0-9]{4}|-[0-9]{4,10}|\+[0-9]{5,10})-[0-9]{2}-[0-9]{2}[Tt]([0-9]{2}:[0-9]{2}:[0-5][0-9]|23:59:60)(\.[0-9]{0,9})?([Zz]|[+-][0-9]{2}:[0-9]{2}(:[0-9]{2})?)$' THEN
         CASE
           WHEN pg_input_is_valid(v.started, 'timestamptz') THEN 'placed'
           WHEN v.started !~ '^[0-9]{4}-' OR v.started ~ '^0000-' THEN 'year'

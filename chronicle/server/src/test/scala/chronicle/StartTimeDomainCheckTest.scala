@@ -58,8 +58,10 @@ final class StartTimeDomainCheckTest extends munit.FunSuite {
     // A second 60 with a fraction, published; and a text of two kinds, counted under the first (the year).
     published("c",store.ingestLegacy("c",request(Some("2026-02-03T23:59:60.5Z"))))
     store.ingestLegacy("c",request(Some("0000-01-01T00:00:00+17:00")))
-    // Texts that no release admitted, written into stored rows: one the cast reads and one it does not.
-    List("2026-01-01","not a time").foreach { text =>
+    // Texts that no release admitted, written into stored rows: three the cast reads (a date alone; an unsigned year
+    // of five digits and a second 60 that is not 23:59:60, which have an instant's shape and are none) and one it
+    // does not.
+    List("2026-01-01","10000-01-01T00:00:00Z","2026-01-01T12:34:60Z","not a time").foreach { text =>
       val receipt=store.archive.ingest("a",request(Some("2026-04-01T00:00:00Z")))
       store.db.transaction { c => Sql.exec(c,"UPDATE ch_revision_info SET metadata=jsonb_set(metadata,'{startedAt}',to_jsonb(?::text)) WHERE session_id=? AND revision=?",text,receipt.sessionId,receipt.revision); () }
     }
@@ -74,10 +76,10 @@ final class StartTimeDomainCheckTest extends munit.FunSuite {
     val ran=checked(store.config)
     assertEquals((ran.exit,ran.lines.map(_.takeWhile(_!='|')),ran.lines.last),(0,keys,"STD.result|complete"),ran.err)
     assertEquals(ran.counters--List("STD.database","STD.result"),Map(
-      "STD.revisions"->"13","STD.revisions.without_projection"->"0","STD.revisions.with_start"->"12","STD.revisions.outside"->"9",
-      "STD.revisions.outside.year"->"4","STD.revisions.outside.offset"->"2","STD.revisions.outside.second_60"->"1","STD.revisions.outside.other"->"2",
-      "STD.heads"->"12","STD.heads.with_start"->"11","STD.heads.outside"->"8",
-      "STD.heads.outside.year"->"4","STD.heads.outside.offset"->"1","STD.heads.outside.second_60"->"1","STD.heads.outside.other"->"2",
+      "STD.revisions"->"15","STD.revisions.without_projection"->"0","STD.revisions.with_start"->"14","STD.revisions.outside"->"11",
+      "STD.revisions.outside.year"->"4","STD.revisions.outside.offset"->"2","STD.revisions.outside.second_60"->"1","STD.revisions.outside.other"->"4",
+      "STD.heads"->"14","STD.heads.with_start"->"13","STD.heads.outside"->"10",
+      "STD.heads.outside.year"->"4","STD.heads.outside.offset"->"1","STD.heads.outside.second_60"->"1","STD.heads.outside.other"->"4",
       "STD.published"->"4","STD.published.with_start"->"4","STD.published.outside"->"3",
       "STD.published.outside.year"->"1","STD.published.outside.offset"->"1","STD.published.outside.second_60"->"1","STD.published.outside.other"->"0",
       "STD.owners.outside"->"3","STD.owners.outside.heads"->"3","STD.owners.outside.published"->"3",
