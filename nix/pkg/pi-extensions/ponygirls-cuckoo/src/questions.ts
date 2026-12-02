@@ -1,8 +1,11 @@
-import { join } from 'node:path';
+import { rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { readJsonPreferences, sessionSetting, writeJsonPreferences } from '@ponygirls/pi-settings';
 import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 
 export const QUESTIONS_FILE = 'cuckoo-questions.json';
+/** The on/off switches of a file layer, beside its questions file. */
+export const SWITCHES_FILE = 'cuckoo-question-switches.json';
 /** The session layer: one whole layer per record; the latest on the current branch holds. */
 export const QUESTIONS_TYPE = 'cuckoo.questions';
 export const MAX_QUESTIONS = 32;
@@ -131,21 +134,47 @@ export function validateAskedQuestions(value: unknown): readonly AskedQuestion[]
   return Object.freeze(questions);
 }
 
-function validateFile(value: unknown): QuestionLayerContent {
-  const data = object(value);
-  // Version 1 had no switches; it is rewritten as version 2 when its layer is next saved.
-  if (data.version === 1) { exact(data, ['version', 'questions']); return Object.freeze({ questions: validateQuestions(data.questions), enabled: EMPTY_LAYER.enabled }); }
-  if (data.version !== 2) throw new Error('Invalid Cuckoo standing questions version');
-  exact(data, ['version', 'questions', 'enabled']);
-  return Object.freeze({ questions: validateQuestions(data.questions), enabled: validateSwitches(data.enabled) });
+function validateFile(value: unknown): readonly StandingQuestion[] {
+  const data = object(value); exact(data, ['version', 'questions']);
+  if (data.version !== 1) throw new Error('Invalid Cuckoo standing questions version');
+  return validateQuestions(data.questions);
 }
 
+function validateSwitchesFile(value: unknown): QuestionSwitches {
+  const data = object(value); exact(data, ['version', 'enabled']);
+  if (data.version !== 1) throw new Error('Invalid Cuckoo standing question switches version');
+  return validateSwitches(data.enabled);
+}
+
+/** The switches file of the layer whose questions file is `path`. */
+export function questionSwitchesPath(path: string): string {
+  return join(dirname(path), SWITCHES_FILE);
+}
+
+/**
+ * A layer in two files of one directory. The questions file keeps the format that sessions of the extension from
+ * before the switches read, so it holds definitions only; the switches are in a file beside it, absent when there are
+ * none. Each file is replaced only when its content changes. The two replacements are not one transaction.
+ */
 export class FileQuestionStore implements QuestionStore {
   readonly path: string;
-  constructor(path: string) { this.path = path; }
+  readonly switchesPath: string;
+  constructor(path: string) { this.path = path; this.switchesPath = questionSwitchesPath(path); }
   get place(): string { return this.path; }
-  read(): QuestionLayerContent { return readJsonPreferences(this.path, () => EMPTY_LAYER, validateFile, 'Cuckoo standing questions'); }
-  write(value: QuestionLayerContent): void { writeJsonPreferences(this.path, { version: 2, ...validateLayer(value) }); }
+  read(): QuestionLayerContent {
+    return Object.freeze({
+      questions: readJsonPreferences(this.path, () => EMPTY_LAYER.questions, validateFile, 'Cuckoo standing questions'),
+      enabled: readJsonPreferences(this.switchesPath, () => EMPTY_LAYER.enabled, validateSwitchesFile, 'Cuckoo standing question switches'),
+    });
+  }
+  write(value: QuestionLayerContent): void {
+    const next = validateLayer(value), stored = this.read();
+    if (JSON.stringify(next.questions) !== JSON.stringify(stored.questions)) writeJsonPreferences(this.path, { version: 1, questions: next.questions });
+    const ids = Object.keys(next.enabled);
+    if (ids.length === Object.keys(stored.enabled).length && ids.every(id => Object.hasOwn(stored.enabled, id) && stored.enabled[id] === next.enabled[id])) return;
+    if (ids.length === 0) rmSync(this.switchesPath, { force: true });
+    else writeJsonPreferences(this.switchesPath, { version: 1, enabled: next.enabled });
+  }
 }
 
 export type SessionQuestionRecords = Pick<ExtensionContext['sessionManager'], 'getBranch' | 'getSessionId'>;
@@ -236,7 +265,8 @@ export function applyQuestionChanges(layer: QuestionLayerContent, scope: Questio
 }
 
 export function questionsText(snapshot: QuestionSnapshot): string {
-  const stores = `Global: ${snapshot.paths.global}\nProject: ${snapshot.paths.project}${snapshot.projectTrusted ? '' : ' (ignored: untrusted project)'}\nSession: the records of ${snapshot.paths.session}`;
+  const files = (path: string): string => `${path}; switches: ${questionSwitchesPath(path)}`;
+  const stores = `Global: ${files(snapshot.paths.global)}\nProject: ${files(snapshot.paths.project)}${snapshot.projectTrusted ? '' : ' (ignored: untrusted project)'}\nSession: the records of ${snapshot.paths.session}`;
   if (snapshot.visible.length === 0) return `No Cuckoo standing questions.\n${stores}`;
   const rows = snapshot.visible.map(item => `  ${item.id} (${item.scope}, ${item.enabled ? 'on' : 'off'} · ${item.origin}): ${item.question}`);
   return `Cuckoo standing questions: ${snapshot.effective.length} of ${snapshot.visible.length} asked at every checkpoint\n${rows.join('\n')}\n${stores}`;
@@ -298,7 +328,7 @@ export class StandingQuestions {
   }
 
   /**
-   * Apply `changes` to the layer of `scope` as it is stored now and save it in one write. A switch must name a question
+   * Apply `changes` to the layer of `scope` as it is stored now and save it once: one session record, or the files of the layer that changed. A switch must name a question
    * that the layer can see. Overrides left without a question are dropped from the saved layer.
    */
   apply(ctx: QuestionContext, scope: QuestionScope, changes: readonly QuestionChange[]): QuestionSnapshot {

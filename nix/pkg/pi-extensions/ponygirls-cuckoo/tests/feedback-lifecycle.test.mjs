@@ -188,8 +188,8 @@ test('on, off and inherit switch a question for the session unless a scope word 
     '  review-loop (built-in, on · session): Which review pass is it?',
     `  ${everywhere} (global, on · global): Asked everywhere?`,
     `  ${here} (session, on · session): Asked only here?`,
-    'Global: memory:questions',
-    `Project: ${join(f.cwd, CONFIG_DIR_NAME, 'cuckoo-questions.json')} (ignored: untrusted project)`,
+    'Global: memory:questions; switches: cuckoo-question-switches.json',
+    `Project: ${join(f.cwd, CONFIG_DIR_NAME, 'cuckoo-questions.json')}; switches: ${join(f.cwd, CONFIG_DIR_NAME, 'cuckoo-question-switches.json')} (ignored: untrusted project)`,
     'Session: the records of this session',
   ].join('\n'));
   await f.command('inquire now');
@@ -207,7 +207,8 @@ test('on, off and inherit switch a question for the session unless a scope word 
   assert.match(said(), /switched off in the session scope; it is off · session: Asked everywhere\?$/);
   f.trust(true);
   await f.command('project questions on limit');
-  assert.deepEqual(JSON.parse(readFileSync(join(f.cwd, CONFIG_DIR_NAME, 'cuckoo-questions.json'), 'utf8')), { version: 2, questions: [], enabled: { limit: true } });
+  assert.equal(existsSync(join(f.cwd, CONFIG_DIR_NAME, 'cuckoo-questions.json')), false, 'a switch does not create the questions file');
+  assert.deepEqual(JSON.parse(readFileSync(join(f.cwd, CONFIG_DIR_NAME, 'cuckoo-question-switches.json'), 'utf8')), { version: 1, enabled: { limit: true } });
   f.trust(false);
   const state = JSON.stringify([f.switches(), f.questions(), sessionLayer()]);
   for (const [invalid, reason] of [['questions on', /Usage: /], ['questions off two words', /Usage: /], ['questions inherit', /Usage: /], ['questions switch limit', /Usage: /],
@@ -256,7 +257,7 @@ test('project questions live in the trusted project directory and are asked afte
   f.trust(true);
   await f.command('project questions add Project question?');
   const stored = JSON.parse(readFileSync(path, 'utf8'));
-  assert.equal(stored.version, 2); assert.deepEqual(stored.questions.map(item => item.question), ['Project question?']);
+  assert.deepEqual(Object.keys(stored), ['version', 'questions']); assert.equal(stored.version, 1); assert.deepEqual(stored.questions.map(item => item.question), ['Project question?']);
   f.boundary(assistant('work')); await f.command('inquire now');
   const pending = stateOnBranch(f.manager.getBranch()).pending.questions;
   assert.deepEqual(pending.map(item => [item.scope, item.question]), [['global', 'Global question?'], ['project', 'Project question?']]);
@@ -487,6 +488,33 @@ test('an unreadable question store does not hide saved reports: status and the p
   f.breakQuestions(null);
   f.ctx.mode = 'rpc'; await f.command('status');
   assert.doesNotMatch(f.notifications.at(-1)[0], /unavailable/); assert.match(f.notifications.at(-1)[0], /Standing questions: 0 asked/);
+});
+
+test('a malformed switches file is the same visible fault as a malformed questions file: no inquiry is issued, saved reports stay', async t => {
+  for (const [file, description] of [['cuckoo-questions.json', 'Cuckoo standing questions'], ['cuckoo-question-switches.json', 'Cuckoo standing question switches']]) {
+    const f = fixture(t); f.trust(true); f.ctx.mode = 'rpc';
+    f.boundary(assistant('baseline')); await f.checkpointed(plainReport);
+    const path = join(f.cwd, CONFIG_DIR_NAME, file);
+    mkdirSync(join(f.cwd, CONFIG_DIR_NAME), { recursive: true });
+    writeFileSync(path, '{"version":1,"questions":[],"enabled":{}}');
+    const fault = `Invalid ${description} in ${path}: `;
+    const before = f.notifications.length;
+    await f.command('status');
+    const status = f.notifications.slice(before).map(args => args[0]).join('\n');
+    assert.ok(status.includes(`Error: Standing questions are unavailable: Error: ${fault}`), `${file}: ${status}`);
+    assert.match(status, /Standing questions: unavailable; no inquiry is issued until this is corrected/, file);
+    assert.match(status, /1\. Ship Cuckoo\n   Progress: Testing/, file);
+    f.handlers.get('turn_start')({}, f.ctx);
+    assert.ok(f.notifications.some(args => args[1] === 'error' && args[0].includes(fault) && /automatic inquiries stopped/.test(args[0])), file);
+    const sent = f.sent.length;
+    await f.command('inquire now');
+    assert.equal(f.notifications.at(-1)[1], 'error', file); assert.ok(f.notifications.at(-1)[0].includes(fault), file); assert.equal(f.sent.length, sent, file);
+    await f.command('on'); f.tokens(40000);
+    assert.equal(f.boundary(assistant('work')), undefined, file);
+    rmSync(path);
+    await f.command('status');
+    assert.doesNotMatch(f.notifications.at(-1)[0], /unavailable/, file);
+  }
 });
 
 test('the same question id in both stores is reported with the id and both files', async t => {

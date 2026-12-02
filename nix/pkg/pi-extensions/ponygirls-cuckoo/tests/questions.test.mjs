@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CONFIG_DIR_NAME, SessionManager } from '@earendil-works/pi-coding-agent';
-import { BUILT_IN_QUESTIONS, FileQuestionStore, MAX_QUESTIONS, MAX_QUESTION_CHARS, QUESTIONS_FILE, QUESTIONS_TYPE, SessionQuestionStore, StandingQuestions, questionText, questionsText, resolveQuestions, validateAskedQuestions, validateLayer } from '../src/questions.ts';
+import { BUILT_IN_QUESTIONS, FileQuestionStore, MAX_QUESTIONS, MAX_QUESTION_CHARS, QUESTIONS_FILE, QUESTIONS_TYPE, SWITCHES_FILE, SessionQuestionStore, StandingQuestions, questionText, questionsText, resolveQuestions, validateAskedQuestions, validateLayer } from '../src/questions.ts';
 import { EMPTY_RECORD, INQUIRY, inquiryText, stateOnBranch, STATE_TYPE } from '../src/state.ts';
 import { REPORT_TYPE, answeredCheckpoint, capturedCheckpoint, checkpoint, checkpoints, historyText, parseAnsweredReport, parseReport, reportText } from '../src/report.ts';
 import { checkpointDetail } from '../src/presentation.ts';
@@ -43,7 +43,7 @@ test('standing questions are durable in global and trusted-project files and ask
   assert.deepEqual(first, { id: 'q-aaaaaaaa', question: 'What did you verify?', scope: 'global' });
   const second = f.standing.add(f.ctx, 'project', 'Which assumption is least tested?');
   assert.equal(second.scope, 'project');
-  assert.deepEqual(JSON.parse(readFileSync(f.global.path, 'utf8')), { version: 2, questions: [{ id: 'q-aaaaaaaa', question: 'What did you verify?' }], enabled: {} });
+  assert.deepEqual(JSON.parse(readFileSync(f.global.path, 'utf8')), { version: 1, questions: [{ id: 'q-aaaaaaaa', question: 'What did you verify?' }] });
   assert.deepEqual(JSON.parse(readFileSync(f.projectPath, 'utf8')).questions.map(item => item.id), [second.id]);
   // A second instance over the same files observes the same questions: nothing lives in process memory.
   const reopened = new StandingQuestions([], new FileQuestionStore(f.global.path), path => new FileQuestionStore(path), f.session, () => 'unused');
@@ -53,7 +53,7 @@ test('standing questions are durable in global and trusted-project files and ask
   assert.deepEqual(f.standing.read(f.ctx).effective, [first]);
   assert.throws(() => f.standing.remove(f.ctx, 'project', first.id), /No project standing question/);
   assert.deepEqual(f.standing.remove(f.ctx, 'global', first.id), first);
-  assert.deepEqual(JSON.parse(readFileSync(f.global.path, 'utf8')), { version: 2, questions: [], enabled: {} });
+  assert.deepEqual(JSON.parse(readFileSync(f.global.path, 'utf8')), { version: 1, questions: [] });
   assert.match(questionsText(f.standing.read(f.ctx)), /No Cuckoo standing questions/);
 });
 
@@ -97,29 +97,64 @@ test('malformed question files fail visibly instead of silently asking nothing',
   for (const content of ['not JSON', '[]', '{"version":2,"questions":[]}', '{"version":1}', '{"version":1,"questions":[{"id":"q-1"}]}',
     '{"version":1,"questions":[{"id":"bad id","question":"Q?"}]}', '{"version":1,"questions":[{"id":"q-1","question":"line\\nbreak"}]}',
     '{"version":1,"questions":[{"id":"q-1","question":"A?"},{"id":"q-1","question":"B?"}]}', '{"version":1,"questions":[],"extra":true}',
-    '{"version":1,"questions":[],"enabled":{}}', '{"version":3,"questions":[],"enabled":{}}', '{"version":2,"enabled":{}}', '{"version":2,"questions":[],"enabled":[]}',
-    '{"version":2,"questions":[],"enabled":{"q-1":"on"}}', '{"version":2,"questions":[],"enabled":{"q-1":null}}', '{"version":2,"questions":[],"enabled":{"bad id":true}}',
-    '{"version":2,"questions":[],"enabled":{},"extra":true}', '{"version":2,"questions":[{"id":"q-1","question":"A?","enabled":true}],"enabled":{}}']) {
+    '{"version":1,"questions":[],"enabled":{}}', '{"version":2,"questions":[],"enabled":{}}', '{"version":1,"questions":[{"id":"q-1","question":"A?","enabled":true}]}']) {
     writeFileSync(f.global.path, content);
-    assert.throws(() => f.standing.read(f.ctx), /Invalid Cuckoo standing questions/, content);
+    assert.throws(() => f.standing.read(f.ctx), error => error.message.startsWith(`Invalid Cuckoo standing questions in ${f.global.path}: `), content);
   }
+  writeFileSync(f.global.path, '{"version":1,"questions":[]}');
+  // The switches beside the questions file are read as strictly, and a malformed file is the same fault.
+  const switches = join(f.global.path, '..', SWITCHES_FILE);
+  for (const content of ['not JSON', '[]', '{}', '{"version":1}', '{"version":2,"enabled":{}}', '{"version":1,"enabled":[]}', '{"version":1,"enabled":{"q-1":"on"}}',
+    '{"version":1,"enabled":{"q-1":null}}', '{"version":1,"enabled":{"bad id":true}}', '{"version":1,"enabled":{},"extra":true}', '{"version":1,"enabled":{},"questions":[]}']) {
+    writeFileSync(switches, content);
+    assert.throws(() => f.standing.read(f.ctx), error => error.message.startsWith(`Invalid Cuckoo standing question switches in ${switches}: `), content);
+    assert.throws(() => f.standing.add(f.ctx, 'global', 'Not while the switches cannot be read?'), /Invalid Cuckoo standing question switches/, content);
+  }
+  assert.equal(readFileSync(f.global.path, 'utf8'), '{"version":1,"questions":[]}');
+  rmSync(switches);
   assert.throws(() => f.global.write({ questions: [{ id: 'q-1', question: '' }], enabled: {} }), /standing question/);
   assert.throws(() => f.global.write({ questions: [], enabled: { 'q-1': 'yes' } }), /booleans/);
+  assert.equal(existsSync(switches), false);
 });
 
-test('a version 1 file is read without switches and becomes version 2 only when its layer is saved', t => {
+test('a file layer keeps its questions file in the format of before and its switches in a file beside it', t => {
   const f = stores(t, { value: true }, catalog);
+  const switches = join(f.global.path, '..', SWITCHES_FILE);
+  const questionsFile = () => JSON.parse(readFileSync(f.global.path, 'utf8'));
+  const present = () => { assert.deepEqual(Object.keys(questionsFile()), ['version', 'questions']); assert.equal(questionsFile().version, 1); };
   mkdirSync(join(f.global.path, '..'), { recursive: true });
-  const legacy = '{"version":1,"questions":[{"id":"q-old","question":"Kept from before?"}]}\n';
-  writeFileSync(f.global.path, legacy);
+  const before = '{"version":1,"questions":[{"id":"q-old","question":"Kept from before?"}]}\n';
+  writeFileSync(f.global.path, before);
   assert.deepEqual(f.global.read(), { questions: [{ id: 'q-old', question: 'Kept from before?' }], enabled: {} });
-  assert.deepEqual(states(f.standing.read(f.ctx)), ['limit built-in on default', 'review-loop built-in off default', 'q-old global on global']);
-  // Reading, and saving another layer, leave the file as it was.
+  // A switch is written beside the questions file, which is not touched: a session of the extension as it was reads it as ever.
+  const untouched = statSync(f.global.path).ino;
   f.standing.switch(f.ctx, 'session', 'q-old', false);
-  assert.equal(readFileSync(f.global.path, 'utf8'), legacy);
-  f.standing.switch(f.ctx, 'global', 'review-loop', true);
-  assert.deepEqual(JSON.parse(readFileSync(f.global.path, 'utf8')), { version: 2, questions: [{ id: 'q-old', question: 'Kept from before?' }], enabled: { 'review-loop': true } });
-  assert.deepEqual(new FileQuestionStore(f.global.path).read(), { questions: [{ id: 'q-old', question: 'Kept from before?' }], enabled: { 'review-loop': true } });
+  assert.equal(existsSync(switches), false, 'another layer\'s save writes neither file');
+  f.standing.switch(f.ctx, 'global', 'review-loop', true); f.standing.switch(f.ctx, 'global', 'q-old', false);
+  assert.equal(readFileSync(f.global.path, 'utf8'), before); assert.equal(statSync(f.global.path).ino, untouched);
+  assert.deepEqual(JSON.parse(readFileSync(switches, 'utf8')), { version: 1, enabled: { 'review-loop': true, 'q-old': false } });
+  // A second instance over the same directory reads the switches back.
+  assert.deepEqual(new FileQuestionStore(f.global.path).read(), { questions: [{ id: 'q-old', question: 'Kept from before?' }], enabled: { 'review-loop': true, 'q-old': false } });
+  // Every kind of save leaves the questions file with its two keys; one that changes no switch leaves the switches file alone.
+  const kept = statSync(switches).ino;
+  const added = f.standing.add(f.ctx, 'global', 'Added now?'); present();
+  f.standing.apply(f.ctx, 'global', [{ kind: 'edit', id: added.id, question: 'Added and edited?' }]); present();
+  assert.equal(statSync(switches).ino, kept);
+  f.standing.apply(f.ctx, 'global', [{ kind: 'add', id: 'q-both', question: 'Added switched off?' }, { kind: 'switch', id: 'q-both', enabled: false }]); present();
+  assert.deepEqual(JSON.parse(readFileSync(switches, 'utf8')).enabled, { 'review-loop': true, 'q-old': false, 'q-both': false });
+  f.standing.remove(f.ctx, 'global', 'q-old'); present();
+  assert.deepEqual(questionsFile().questions, [{ id: added.id, question: 'Added and edited?' }, { id: 'q-both', question: 'Added switched off?' }]);
+  assert.deepEqual(JSON.parse(readFileSync(switches, 'utf8')), { version: 1, enabled: { 'review-loop': true, 'q-both': false } }, 'a removed question takes its switch with it');
+  // Without a switch left there is no switches file.
+  const settled = statSync(f.global.path).ino;
+  f.standing.switch(f.ctx, 'global', 'review-loop', null); f.standing.switch(f.ctx, 'global', 'q-both', true);
+  assert.equal(existsSync(switches), false); assert.equal(statSync(f.global.path).ino, settled); present();
+  assert.deepEqual(states(f.standing.read(f.ctx)).slice(0, 2), ['limit built-in on default', 'review-loop built-in off default']);
+  // The project's layer is kept the same way.
+  const project = f.standing.add(f.ctx, 'project', 'Project question?'); f.standing.switch(f.ctx, 'project', 'limit', false);
+  assert.deepEqual(JSON.parse(readFileSync(f.projectPath, 'utf8')), { version: 1, questions: [{ id: project.id, question: 'Project question?' }] });
+  assert.deepEqual(JSON.parse(readFileSync(join(f.projectPath, '..', SWITCHES_FILE), 'utf8')), { version: 1, enabled: { limit: false } });
+  assert.match(questionsText(f.standing.read(f.ctx)), new RegExp(`\nGlobal: ${f.global.path}; switches: ${switches}\nProject: ${f.projectPath}; switches: ${join(f.projectPath, '..', SWITCHES_FILE)}\nSession: the records of this session$`));
 });
 
 test('the questions that ship with Cuckoo: one switched on, three switched off, with these exact texts', () => {
@@ -220,7 +255,7 @@ test('a question is on by the narrowest layer that says so, else by its default;
   f.standing.switch(f.ctx, 'session', global.id, null);
   const text = questionsText(f.standing.read(f.ctx));
   assert.match(text, /^Cuckoo standing questions: 2 of 5 asked at every checkpoint\n  limit \(built-in, off · session\): What limits delivery\?\n  review-loop \(built-in, off · project\): /);
-  assert.match(text, /\nGlobal: .*\nProject: .*\nSession: the records of this session$/);
+  assert.match(text, /\nGlobal: .*; switches: .*\nProject: .*; switches: .*\nSession: the records of this session$/);
 });
 
 test('a layer cannot switch a question that only a narrower layer defines, and nothing can remove a built-in one', t => {
@@ -279,14 +314,15 @@ test('changes of one save are applied in order onto the layer as it is stored, i
   const snapshot = f.standing.apply(f.ctx, 'project', [{ kind: 'remove', id: removed.id }, { kind: 'edit', id: edited.id, question: ' After\tthe edit? ' },
     { kind: 'add', id: 'q-new', question: 'Added and switched off?' }, { kind: 'switch', id: 'q-new', enabled: false }, { kind: 'switch', id: 'review-loop', enabled: true }]);
   const stored = { questions: [kept, { id: edited.id, question: 'After the edit?' }, { id: 'q-new', question: 'Added and switched off?' }].map(({ id, question }) => ({ id, question })), enabled: { 'q-new': false, 'review-loop': true } };
-  assert.deepEqual(JSON.parse(readFileSync(f.projectPath, 'utf8')), { version: 2, ...stored });
+  const saved = () => ({ questions: JSON.parse(readFileSync(f.projectPath, 'utf8')).questions, enabled: JSON.parse(readFileSync(join(f.projectPath, '..', SWITCHES_FILE), 'utf8')).enabled });
+  assert.deepEqual(saved(), stored);
   assert.deepEqual(snapshot.layers.project, stored);
   assert.deepEqual(snapshot.effective.map(item => item.id), ['limit', 'review-loop', kept.id, edited.id]);
   for (const changes of [[{ kind: 'edit', id: 'q-missing', question: 'Nothing to edit?' }], [{ kind: 'remove', id: 'limit' }], [{ kind: 'edit', id: kept.id, question: 'After the edit?' }],
     [{ kind: 'add', id: 'q-new', question: 'Same id?' }], [{ kind: 'add', id: 'limit', question: 'A built-in id?' }], [{ kind: 'add', id: 'q-other', question: 'Kept as it is?' }],
     [{ kind: 'switch', id: 'review-loop', enabled: false }, { kind: 'edit', id: kept.id, question: 'two\u0000' }, { kind: 'edit', id: kept.id, question: '' }]]) {
     assert.throws(() => f.standing.apply(f.ctx, 'project', changes), /standing question/i, JSON.stringify(changes));
-    assert.deepEqual(JSON.parse(readFileSync(f.projectPath, 'utf8')), { version: 2, ...stored }, 'a refused save writes nothing');
+    assert.deepEqual(saved(), stored, 'a refused save writes nothing');
   }
 });
 
