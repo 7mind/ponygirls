@@ -1,0 +1,535 @@
+# Blabber on the ClickHouse engine: design, the remaining port work, migration and a slice plan
+
+Slice S2-BD of `docs/drafts/20261130-1135-storage-ports-plan.md`. Branch `agent/blabber-clickhouse-design`, base
+`291d7e19` (the integration branch `agent/storage-ports-2`). Documents and one experiment only; no product or test
+code is changed. Started 2026-12-02 00:55 UTC.
+
+**How statements are marked.**
+
+- `[R path:line]`: read in code or in a document at that place. Short forms: `BS/` is
+  `blabber/server/src/main/scala/blabber/`, `BT/` is `blabber/server/src/test/scala/blabber/`; `[E n]` is line `n`
+  of `shared/clickhouse-runtime/README.md`; `[D n]` is section `n` of the engine's design
+  (`docs/drafts/20261130-1730-clickhouse-storage-design.md`); `[P 9.n]` is that section of the record of ports
+  (`docs/drafts/20261130-2100-ports-for-second-store.md`); `[CD n]` is section `n` of the Chronicle design
+  (`docs/drafts/20261201-1717-chronicle-clickhouse-design.md`); `[Plan n]` is line `n` of the plan.
+- `[O 01 A]` … `[O 01 D]`: observed in this design's experiment 01, parts A to D (section 11; raw output
+  `20261202-0055-blabber-clickhouse-design/results/01_reads_and_ack_batches.txt`).
+- `[I]`: inferred from what was read or observed; not run.
+
+A figure that another design measured is given with that design's mark and was not measured again.
+
+## 0. Summary
+
+**Verdict.**
+
+1. Blabber fits the engine as its ports now stand: every sentence of `ChatStore`, `ChatReads`, `ChatTransaction`
+   and `ChatStore.pull` can be kept by one-block units, snapshot reads and the batched acknowledgements that
+   `PullRule.atSnapshot` and `Decided.written` were written for (2.5). No sentence has to be weakened. Three
+   sentences need the wording the last review asked for (2.6), one sentence about retained identities is the owner's
+   to weaken or not (Q-B3), and one primitive is to be added so that a start does not cost a statement for each
+   message (`indexSources`, 2.8).
+2. First: **B2** (1.2). Three pieces of Blabber still take a `java.sql.Connection`: the binding of declared ids, the
+   identities chat data retains, and the caller's standing inside a chat unit. Each gets a port, an in-memory side
+   and a contract. `SearchIndex.scala`, `Migrations.scala`, `Main.scala` and `Config.scala` name JDBC types too and
+   move behind one composition, `BlabberStorage`, as Haystack has `HaystackStorage`. `Http.scala` names none.
+3. Then the port slice S2-PB3 (2.6, 2.8), then the storage (S2-B1 to S2-B4), the configuration, the native lanes
+   and the module (S2-B5, S2-B6), and the migration tool (S2-BM): section 8.
+4. **What Blabber adds to the engine's load that Haystack did not have.** Every read of a pull writes a row version
+   (its sight). A session that only waits makes two such reads for each `pullMaxWaitMs`, 6 912 a day at the
+   default. Every read that takes several participants at once reads all their versions: a room of 64 participants
+   costs 9 ms to read with one version each, 65 ms after a day of idle polling and 132 ms after three, with the
+   acknowledged state kept in rows of its own without a body; with the whole participant in one row it is 306 ms
+   after one day `[O 01 A]`. So the layout splits what an acknowledgement writes from the rest (2.2), and
+   **collection (X1, Q278) is a condition of production use, with a pass every hour and not every day** (4.4,
+   Q-B2).
+5. **What was not sized by any existing adapter: search at one source for each message** (5). The retrieval
+   adapter's statements read every source row of the namespace for each query and for each poll of the embedding
+   worker `[R shared/retrieval-clickhouse/README.md:197-206]`; Haystack holds thousands of sources, a chat holds
+   one for each message. Lexical search at Blabber's size needs the scope restricted by the sources' id prefix
+   (the engine design's P16, which names Blabber), and semantic search needs the worker's claim reworked. Both are
+   work in `shared/retrieval-clickhouse`, sized by the production store, which was not read (Q-B5).
+
+**The numbers** (this host, 128 cores, 1-minute load 50 to 63, one merged part, the nixpkgs server 26.10.4.207;
+section 11):
+
+- A pull's reading unit (the opening read, its three rows in one statement, the messages above its cursor): 39 ms
+  at the median, outside the writer queue `[O 01 B]`. With production's bound of 8 reading units at once
+  `[R shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:36-37]` that is about
+  200 pull reads a second before any acknowledgement is written: Blabber needs a readers' admission of its own
+  (3.3).
+- The unit that writes N acknowledgements: 49 ms for one, 73 ms for 64 of one room, 136 ms for 256 of four rooms;
+  165 ms for 64 of 64 different rooms `[O 01 C]`. So one queue carries 20 acknowledgements a second one by one
+  (the engine design measured 26 to 45 `[D 5.9]`), and 880 to 1 900 a second in batches of 64 to 256 where the
+  participants are neighbours, 390 to 490 where each is of another room (4.2).
+- A post is 8 to 13 statements, about 95 ms by this run's statement costs (the engine design: 53 to 107 ms
+  `[D 5.9]`): one process stores about ten posts a second with nothing else in the queue. Posts, not
+  acknowledgements, are what bounds a busy deployment (4.3).
+
+**Decisions asked of the owner** (section 9): one serving process for each database (Q-B1); an hourly collection
+pass (Q-B2); whether a store may retain an identity longer than its chat data (Q-B3); lexical search first, and
+whether semantic search must work at the first selection (Q-B4); a read-only count of the production store (Q-B5).
+
+## 1. The inventory
+
+### 1.1 What the tables hold, and which port carries each
+
+The schema is `blabber/migrations/0001-initial.sql`, applied through the shared runtime's ledger, followed by the
+shared account tables and the retrieval library's tables `[R BS/storage/Migrations.scala:12-27]`,
+`[R BS/retrieval/SearchIndex.scala:33-35]`.
+
+| Table | Holds | Port | What callers and clients rely on | Contract, and its legs |
+|---|---|---|---|---|
+| `rooms` `[R blabber/migrations/0001-initial.sql:3]` | id, topic, retention days, the head `last_seq`, creator and creation time, the archive (when, by whom) | `ChatReads.room`, `roomIds`, `rooms`, `readable`, `readableRooms`, `memberRooms`; `ChatTransaction.lockRoom`, `lockOrCreateRoom`, `setTopic`, `setArchived`, `appendMessage` | the head is the sequence of the newest message and sequence order is commit order; writes of one room are serial; a room is never deleted `[R blabber/README.md:626-631, 672-677]` | `ChatContract` (attach, post, archive, room list…), `ChatStoreContract`: memory, PostgreSQL, batching; `PostgresSemanticsSuite` (row locks, commit order): PostgreSQL only |
+| `participants` `[R …/0001-initial.sql:18-71]` | an agent session or the person of an account in a room: id (identity column), owner, nick, kind, display name, the agent's self-description, session key, about, state, accept; **acknowledged sequence** (a person's read mark), **last sight**, **activity**, a person's **report**; active since, left at | `participants`, `participantBySession`, `person`, `roster`; `insertParticipant`, `reattach`, `rejoin`, `leave`, `absent`, `expire`; the acknowledgements `seen`, `markRead`, `touch`, `withdraw`; `ChatStore.pull` | one participant for a room, owner and session key; one person for a room and owner; one active holder of a handle; an acknowledgement is visible when its unit or its pull has ended (roster, a returning session's cursor, the room list's counts, the outlooks of a post, the absence sweep) `[P 9.3]` | the same; `ChatPullContract` (8 cases a store), `BatchingPullSuite` (11, batching only) |
+| `messages`, `message_recipients` `[R …/0001-initial.sql:73, 117]` | a Chat or System message: sequence, actor, sender (participant id, handle, kind, agent description then), body, reply target, request id, the outlooks reported to the sender, creation time; the addressees of a direct message with owner and handle then | `message`, `postByRequest`, `pending`, `history`, `visibleMessage`, `chatMessages`, `chatMessagesOf`; `appendMessage`, `expire` | a request id of a sender is stored once and replayed with its first result; a pull returns what is deliverable above its cursor and not above its head; history is by visibility; retention deletes by creation time, and a kept message keeps the owner, handle and agent of a deleted participant | `ChatContract`, `ChatStoreContract`, `StoreFailureContract` (10), `StoreFailureHttpContract` (4): three legs |
+| `declared_ids` `[R …/0001-initial.sql:130]` | every declared account id ever installed, when first, and when it left the configuration | **none**: `blabber.auth.DeclaredIds` on a `Connection` `[R BS/auth/DeclaredIds.scala:36-75]` | an id names one principal for the life of the instance: a removed id, or a new one that owns chat data, returns only through `auth.reinstatedIds` | `PostgresDeclaredIdsSuite` (3 cases): PostgreSQL only `[R BT/http/PostgresDeclaredIdsSuite.scala:15]` |
+| the shared account tables (`ponygirls_account_*`, `ponygirls_imperative_*`, `ponygirls_indexing_preferences`) | sessions, issued tokens, fingerprints of the declared directory, imperative accounts and enrollments, indexing preferences | `ponygirls.auth.AccountStorage` (shared), with two additions of Blabber that are not behind it: the retained chat identities and the standing on the chat connection (1.2) | a credential that ended is refused by the unit that would act for it; a session and a token stay valid until ended | `AccountsContract` (the route table, 16 cases on batching): three legs; `PostgresAccountRacesSuite`: PostgreSQL only |
+| the retrieval library's tables (`pony_retrieval_*`), namespace `blabber` | one source for each Chat message, its chunks, jobs, vectors, publications | `ChatReads.searchIndex`, `deliverable`; `ChatTransaction.indexSource`, `purgeSource`; the worker over `RetrievalStore` | a message is searchable from the commit that stores it; visibility is decided inside the index's statement; an owner's indexing preference is read by every query, claim, acceptance and publication `[R BS/retrieval/MessageIndexer.scala:6-17]` | `SearchContract` (lexical): memory and PostgreSQL; `PostgresSearchSuite`, `PostgresIndexingPreferenceSuite` (semantic, hybrid, the worker, the preference): PostgreSQL only |
+
+In the process, and not in any store `[R blabber/README.md:660-666]`: the post limiter's windows, the room signals,
+the live hub's sockets and reports, the commit listener's batch. They start empty at a start.
+
+### 1.2 PostgreSQL outside `ChatStore`: the specification of slice B2
+
+Found by reading every file under `BS/` for `java.sql`, `Jdbc`, `Postgres` and `Connection`:
+
+| Where | What it is | JDBC type it names |
+|---|---|---|
+| `auth/DeclaredIds.scala` `[R :13-75]` | `ChatData.owns`, `ChatIdentityHistory`, `DeclaredIds.check` and `installation` | `Connection`; SQL over `rooms`, `participants`, `messages`, `message_recipients`, `declared_ids` |
+| `auth/Accounts.scala` `[R :161-177, 224]` | `SqlStanding`, `AccountLayer.sqlStanding` | `Connection`; `AccountSql`, `ImperativeAccountSql` |
+| `storage/PostgresChatStore.scala` `[R :48-50]` | the trait `ConnectionStanding`, declared beside the PostgreSQL adapter and implemented in `blabber.auth` | `Connection` |
+| `retrieval/SearchIndex.scala` `[R :29-43]` | `create` returns `PostgresRetrieval`; `initialize` and `worker` take `JdbcDatabase` | `Connection`, `JdbcDatabase`, `PostgresRetrieval`, `RetrievalTransactions`, `SemanticScan` |
+| `storage/Migrations.scala` `[R :12-27]` | the schema through the ledger and the account initialisers | `JdbcDatabase` |
+| `Main.scala` `[R :34-38, 93-116]` | the database wait, the pool, `SharedAccountStorage(ConnectionTransactions.jdbc(database), …)`, both `PostgresChatStore`s, the worker on `database.background` | `JdbcDatabase`, `JdbcPoolSizing`, `PostgresRetrieval` |
+| `Config.scala` `[R :31-33, 168-177]` | `database: JdbcConfig`, the pool's sizing, the start wait | `JdbcConfig`, `JdbcLimits`, `JdbcPoolSizing` |
+| `http/Http.scala` | **nothing**: its one `Connection` is the HTTP header's name `[R BS/http/Http.scala:64]`; a failure is classified through `StoreFailures` only `[R :43-53]` | none |
+
+`Main` and `Config` are wiring, which rule R6 lets name an adapter `[Plan 149]`; they change in step 3 (6). The first
+five rows are B2. The plan's row names three pieces `[Plan 185]`; the index's construction and the schema are a
+fourth and fifth of the same kind, and one composition carries all of them.
+
+**The composition.** `blabber.storage.BlabberStorage` (new; the name is a proposal), built by `Main` for the selected
+store, as `haystack.storage.HaystackStorage` is `[R haystack/server/src/main/scala/haystack/storage/clickhouse/ClickHouseStorage.scala:56-80]`:
+
+```scala
+trait BlabberStorage {
+  def chat: ChatStore                      // requests
+  def background: ChatStore                // retention, the live hints' reads, the projection at start
+  def accounts: AccountStorage             // the shared account storage, with the chat data's retained identities
+  def declared(rule: DeclaredIds): DeclaredInstallation[BlabberAuth]   // an installation with the binding of declared ids
+  def index: Option[RetrievalStore]        // for the embedding worker; none where the store has no profile
+  def migrate: IO[Unit]                    // the layout of the chat data, the accounts and the index
+}
+```
+
+The chat stores judge a caller through the rule of piece 3, which each backend runs over its unit's account reads.
+`BlabberStorage` states no guarantee of its own beyond its members' and one sentence: *what must change together is
+one unit of work of the store* (an installation with its declared-id records; a chat unit with its judgement of the
+caller; an account unit with its reading of the chat data's identities).
+
+**Piece 1: the binding of declared ids.**
+
+- *Today.* `DeclaredIds.check(c, s)` runs inside `SharedAccountStorage.checked`: in the installation's transaction,
+  after the shared check against imperative accounts and before the reconciliation
+  `[R shared/service-auth/src/main/scala/ponygirls/auth/DeclarativeAccounts.scala:253-257]`. It reads every row of
+  `declared_ids` `FOR UPDATE`, asks `ChatData.owns` for each declared id the table does not hold, refuses the
+  installation when an id returns that `auth.reinstatedIds` does not list, and writes: a row for a new id, the
+  removal undone for a reinstated one, `removed_at = now()` for an id that left `[R BS/auth/DeclaredIds.scala:47-66]`.
+  The times are the database's clock and nothing reads them.
+- *The port.* The rule stays in `DeclaredIds` and loses its SQL. It asks a row store of the installing unit:
+
+  ```scala
+  /** The record of declared ids in the unit of work of one installation of the declared directory. */
+  trait DeclaredIdRecords {
+    /** Every id ever installed, with whether it is recorded as removed: one state, the unit's. */
+    def recorded: Map[String, Boolean]
+    def install(id: String): Unit      // an id new to the record
+    def reinstate(id: String): Unit    // a removed id that returns
+    def remove(id: String): Unit       // an id that left the configuration
+    /** Whether chat data names the id (piece 2). */
+    def ownsChatData(id: String): Boolean
+  }
+  ```
+- *Guarantee.* The rule's reads, its refusal and its writes are one unit of work with the shared check and the
+  reconciliation: a refused installation writes nothing, of the record or of the directory. Of two installations
+  one takes effect after the other and reads the record the earlier left, or one fails `conflict-with-writer`
+  (the sentence of `AccountStore.installDeclared`
+  `[R shared/service-auth/src/main/scala/ponygirls/auth/DeclarativeAccounts.scala:173-177]`). PostgreSQL keeps it
+  by the directory lock and `FOR UPDATE`, as now.
+- *In memory.* `MemoryAccountStorage` gets `checked(check: S => Unit)`, over `RepositoryAccountStore.installChecked`,
+  which the ClickHouse storage already uses
+  `[R shared/service-auth/src/main/scala/ponygirls/auth/RepositoryAccountStore.scala:75]`,
+  `[R shared/service-auth-clickhouse/src/main/scala/ponygirls/auth/clickhouse/ClickHouseAccountStorage.scala:53-58]`;
+  the records are a map inside the in-memory `BlabberStorage`, replaced only when the installing unit ends. This is
+  the one edit of `shared/` in B2, so B2 is verified with `scripts/verify all`.
+- *Contract.* `DeclaredIdsContract` on memory and PostgreSQL: the three cases of `PostgresDeclaredIdsSuite`
+  `[R BT/http/PostgresDeclaredIdsSuite.scala:33-92]` with the record read through `recorded` in a unit that only
+  reads, and the chat data of an id the record does not hold made by the adapter's own seeding (the PostgreSQL
+  suite inserts a room by SQL `[R :77]`). New cases: a refused installation leaves the record and the directory as
+  they were; two installations at once.
+
+**Piece 2: the identities chat data retains.**
+
+- *Today.* `ChatIdentityHistory(c, fingerprints).retained(username)` is the account library's fingerprint history or
+  `ChatData.owns(c, username)`: one statement of five `EXISTS` over `rooms.created_by`, `rooms.archived_by`,
+  `participants.owner`, `messages.sender_owner`, `message_recipients.owner`, on the connection of the account
+  transaction that asks `[R BS/auth/DeclaredIds.scala:13-27]`. It is asked when an imperative account takes a name
+  `[R shared/service-auth/src/main/scala/ponygirls/auth/ImperativeAccounts.scala:144-145]` and by piece 1.
+- *The port.* No new trait: the hook exists in each account storage (`SharedAccountStorage(…, history: (Connection,
+  IdentityHistory) => IdentityHistory)`, `MemoryAccountStorage(clock, history)`,
+  `ClickHouseAccountStorage(engine, clock, history: (ReadView, IdentityHistory) => IdentityHistory)`). What is new is
+  that the function behind it is the backend's, not `blabber.auth`'s: `BlabberStorage.accounts` is built with it.
+- *Guarantee, as PostgreSQL gives it.* True exactly while a room, a participant, a message or a recipient row names
+  the id, read in the unit that asks. Retention deletes messages and participants, so an id that never created or
+  archived a room stops being retained by chat data once its last row is gone. **Whether a store may go on
+  answering true is Q-B3** (2.2, the kind `blabber.identity`): the purpose, design 4.3, is that an id names one
+  principal for the life of the instance.
+- *In memory.* The in-memory chat state answers it from its rooms, participants and messages, in the lock of the
+  in-memory storage's unit.
+- *Contract.* `ChatIdentitiesContract` on memory and PostgreSQL: each of the five places retains the id; a sign-up
+  under such a name is `username-unavailable` through the account plane; what retention removed (the answer Q-B3
+  decides) and that a room's creator stays.
+
+**Piece 3: the caller's standing inside a chat unit.**
+
+- *Today.* `ChatReads.standing` is the port `[R BS/storage/ChatStore.scala:231-239]`. Behind it PostgreSQL has
+  `ConnectionStanding.standing(connection, captured)`, implemented by `SqlStanding`: a configured token is decided
+  from the published configuration; otherwise `ImperativeAccountSql.directory`, `AccountSql.browser` or `bearer`,
+  and for a browser session `ImperativeAccountSql.administrator`, on the chat transaction's connection
+  `[R BS/auth/Accounts.scala:161-177]`. The in-memory legs use a test class that runs the account service's own
+  unit inside the chat unit (`MemoryStanding`, `[R BT/http/HttpFixture.scala:115-120]`).
+- *The port.* The decision is written once over the account library's reads of one unit, which all three account
+  storages have (`AccountReads`: `directory`, `browser`, `bearer`, `administrator`
+  `[R shared/service-auth/src/main/scala/ponygirls/auth/DeclarativeAccounts.scala:142-153]`):
+
+  ```scala
+  /** The caller's standing as a unit of work of the chat store reads it: `reads` are the account reads of that unit. */
+  final class Standing(current: () => BlabberAuth) { def in(reads: AccountReads): CallerStanding }
+  ```
+
+  A chat store is built with `Standing` and supplies `reads` from its own unit: PostgreSQL the reads on the
+  transaction's connection (an accessor `SharedAccountStorage.reads(connection)` beside its private class
+  `[R …/DeclarativeAccounts.scala:258-268]`: the same three calls, so the same statements), ClickHouse
+  `ClickHouseAccounts.reading(view, clock)` `[R shared/service-auth-clickhouse/README.md:19]`, memory the in-memory
+  storage's reads taken synchronously inside the chat unit. `ConnectionStanding` and `SqlStanding` go.
+- *Guarantee.* The port's sentence as it stands: judged in the state the unit reads when the judgement is asked; a
+  store may read the parts at different states; in a unit that may write it follows every exclusion taken
+  `[R BS/storage/ChatStore.scala:231-239]`.
+- *Contract.* `StandingContract` on memory and PostgreSQL: a configured token, an issued token, a browser session,
+  each ended, a disabled account, the administrator's role on a browser session only, another authority under the
+  same secret, a reload between two judgements. The cases of `AccountsContract` on callers "that stood at the
+  route's last check and are refused by the store's transaction" `[R blabber/README.md:881-884]` then run on the
+  product's rule on every leg. PostgreSQL's statements are to be shown unchanged by the trace S2-PB used
+  `[P 9.5]`.
+
+**Pieces 4 and 5.** `SearchIndex` keeps `Namespace`, `clients` and a `worker(store: RetrievalStore, …)`
+(`IndexingWorker` takes a `RetrievalStore` already `[R BS/retrieval/SearchIndex.scala:41-43]`); `create`,
+`initialize` and `Migrations` move into the PostgreSQL side of `BlabberStorage` (`migrate`). In memory `index` is
+empty (the in-memory store's index is lexical only `[R BS/storage/MemorySearchIndex.scala:6-13]`) and `migrate`
+does nothing.
+
+**What B2 leaves.** `blabber.auth`, `blabber.retrieval` and `blabber.application` name no `java.sql` type; the
+PostgreSQL classes are `PostgresChatStore` and one `PostgresBlabberStorage`; `MemoryBlabberStorage` is main code.
+No configuration key and no statement of PostgreSQL changes.
+
+### 1.3 The suites, and what each leg is
+
+`blabber/scripts/test-postgres.sh` runs 38 suites and 970 cases `[Plan 1163]`; `blabber-contract-native` runs the
+wire contract's 140 real-server cases against the native executable `[R blabber/README.md:921-927]`.
+
+| Suite (abstract class) | Legs today | A ClickHouse leg shows |
+|---|---|---|
+| `ChatContract` (the service's behaviour: attach, post, pull, history, detach, room list, visibility, outlooks, refusals, archive, limits, people, retention, search by words) `[R BT/application/ContractBase.scala:40-48]` | memory, PostgreSQL, batching | every rule of the service over the adapter |
+| `ChatStoreContract`, `ChatPullContract` `[R BT/storage/ChatStoreContract.scala:251-253]`, `[R BT/storage/ChatPullContract.scala:264-266]` | the same three | the port's sentences |
+| `StoreFailureContract`, `StoreFailureHttpContract` `[R BT/application/StoreFailureContract.scala:285-287]` | the same three (a failing store under the batching one) | the callers' handling of the four classes |
+| `LiveContract`, `AccountsContract` `[R BT/http/LiveContract.scala:559-561]`, `[R BT/http/AccountsContract.scala:782-784]` | the same three | the live hints' reads, the standing in the unit |
+| `HttpContract` `[R BT/http/HttpSuite.scala:480-482]` | memory, batching | the routes |
+| `BatchingPullSuite`, `BatchingRoutesSuite` | the test store only | on the adapter: the same cases with its steps held (2.6) |
+| `PostgresSemanticsSuite`, `PostgresSearchSuite`, `PostgresIndexingPreferenceSuite`, `PostgresAccountRacesSuite`, `PostgresDeclaredIdsSuite` | PostgreSQL only | their counterparts are ClickHouse-only suites: two engines over one database, a unit held after its opening read, the server killed (as `ClickHouseAccountRaceSuite` stands for `AccountRaceSuite` `[R shared/service-auth-clickhouse/README.md:257]`) |
+| `LiveSuite`, `EmberSuite`, `WebRootSuite`, `ConfigSuite`, `AuthSuite`, `OutlookRuleSuite`, `PostLimiterSuite`, `ProjectionSuite` | one store or none | nothing of a store; `ConfigSuite` gets the selector's cases (6) |
+
+"Batching" is `BatchingPullStore` over the in-memory store: it reads a pull's answer in one state and writes the
+acknowledgements that wait in one later unit `[R BT/support/BatchingPullStore.scala:9-22]`. It is the stand-in for
+the adapter of this design, and stays as the leg that needs no server.
+
+## 2. The mapping onto the engine: the specification of S2-B
+
+### 2.1 Rules
+
+- **B1. One engine, three adapters.** `blabber.storage.clickhouse` is a package of the server, as Haystack's is
+  `[R haystack/server/README.md:243-247]`. One `ClickHouseEngine` for the process and the database; the chat rows
+  (kinds `blabber.*`), the shared account adapter (`account.*`) and the shared retrieval adapter (`retrieval.*`)
+  share its `control` table and the index's staged tables. Blabber has no staged table of its own: a message is one
+  row, at most `limits.bodyBytes` (1 MiB at the most `[R BS/Config.scala:198]`) against a block of 256 MiB `[E 84]`.
+- **B2. A unit of work is a unit of the engine.** `ChatStore.transaction` is `engine.write`, `ChatStore.read` is
+  `engine.read`, and `ChatStore.pull` is one `engine.read` and a share of one `engine.write` (2.3). No unit opens
+  another: the caller's standing and the index are read and written through the same view.
+- **B3. A unit remembers what it read.** Every read of a unit is of one state `[E 46-49]`, so the adapter answers a
+  second read of a row from the first, and by-id calls (`seen(id, …)`, `leave(id, …)`) from the participant the
+  unit read before by its session or its room. This is what makes an operation a handful of statements where the
+  service makes a dozen calls.
+- **B4. A call that excludes is the occasion to read.** `lockRoom`, `lockOrCreateRoom` and `lockParticipants` take
+  nothing: every two writing units are ordered, by the queue in the process and by the slot between processes
+  `[D 6.5, the row P2, P17]`. `lockRoom` and `lockOrCreateRoom` read, in one statement, the room and its
+  participants, which every caller asks for next (`getAll`: two keys and two ranges).
+- **B5. Uniqueness is a read at the head** `[CD 2.1, M5]`: each unique key of the schema is a row keyed by the
+  unique value (the session, the person, the request id), and a handle's one active holder is decided over the
+  room's participants, which the unit has.
+- **B6. What is rewritten often has no body and a kind of its own.** A read of several keys or of a range reads
+  every version of them that nothing collected `[O 01 A]`. The acknowledged state of a participant and the head of
+  a room are rewritten by every pull read and every post, so each is a row of typed columns only, apart from the
+  description it belongs to (2.2; the cost with and without the split is in 4.4).
+- **B7. What a statement selects by is in the key** `[CD 2.1, M8]`: messages by room and sequence, with a bucket of
+  1 024 sequences so that a statement over typed columns can name the buckets it needs; what retention selects by
+  (the creation time) and what the room list selects by (the account) are index rows.
+- **B8. Ids are a counter row.** A participant's id is a `Long` that messages keep (`sender_id`, the recipients);
+  it never reaches the wire (`Wire.scala` writes handles, not ids). The identity column becomes the row
+  `blabber.counter`, read and written by the unit that inserts a participant.
+- **B9. A page is bounded by weight.** A range of messages is read in pages of at most 256 rows and at most the
+  engine's answer bound divided by six times `limits.bodyBytes` (JSON can write a byte as six `[E 208]`), at
+  least one: at the default 256 rows, at a body limit of 1 MiB ten.
+- **B10. The service's times are kept as given**; no rule of the chat data reads the store's clock (`view.stamp`).
+  The two times of a declared id's record, which nothing reads, are the stamp of the installing unit.
+
+Keys. A room id, an account id and a session key hold no `/` `[R BS/domain/Model.scala:270-288]`, so `/` separates
+the parts of a key; a request id may hold one and comes last. A session key always holds a colon, so the word
+`human` in its place names the person of an account. Numbers in keys are written in a fixed number of digits (a
+sequence 10, a bucket 7, an id 19, a time in milliseconds 13), so keys order as the numbers do.
+
+### 2.2 Row kinds
+
+| Kind | Key | Body | Typed columns | Written by | PostgreSQL |
+|---|---|---|---|---|---|
+| `blabber.layout` | `version` | the layout's number (`1`; `1/importing` during a migration, 7) | | `migrate` | the ledger `blabber` |
+| `blabber.room` | `<room>` | topic, retention days, creator, creation time, the archive | | `lockOrCreateRoom`, `setTopic`, `setArchived` | `rooms` but `last_seq` |
+| `blabber.head` | `<room>` | none | `n1` the head | `lockOrCreateRoom` (0), `appendMessage` | `rooms.last_seq` |
+| `blabber.counter` | `participant` | none | `n1` the next id | `insertParticipant` | the identity column |
+| `blabber.participant` | `<room>/<owner>/<session key, or human>` | id, nick, kind, display name, the agent's description, about, state, accept, active since, left at | `n1` the id; `n2` the count of writes that are no acknowledgement (2.6); `s1` the nick; `s2` `active` or `left` | `insertParticipant`, `reattach`, `rejoin`, `leave`, `absent`; deleted by `expire` | `participants` but four columns; its two `UNIQUE`s |
+| `blabber.seen` | the same key | none | `n1` the acknowledged sequence; `t1` the last sight and `a1` whether there is one; `s1` the activity; `n2` the report's time in ms, −1 for none | `insertParticipant`, `reattach`, `seen`, `markRead`, `touch`, `withdraw`; deleted with the participant | `acked_seq`, `last_seen_at`, `activity`, `reported_at` |
+| `blabber.participant-id` | `<id>` | the participant's key | | `insertParticipant`; deleted with it | the primary key |
+| `blabber.member` | `<owner>/<room>` | none | `n1` how many participants of the owner the room has, active or left | `insertParticipant`; `expire` (deleted at 0) | the `EXISTS` of `Readable` `[R BS/storage/PostgresChatStore.scala:146-147]` |
+| `blabber.message` | `<room>/<sequence div 1024>/<sequence>` | the message with its recipients, its request id and the outlooks | `s1` the actor; `s2` `chat`, or the event of a System message; `n1` the sender's id, 0 for none; `n2` the body's UTF-8 bytes; `t1` the creation time; `a1` the recipients' ids; `a2` their owners | `appendMessage`; deleted by `expire` | `messages`, `message_recipients` |
+| `blabber.request` | `<sender id>/<request id>` | the room and the sequence | | `appendMessage`; deleted by `expire` | `UNIQUE (sender_id, request_id)` |
+| `blabber.due` | `<room>/<creation time, ms>/<sequence>` | none | `n1` the sender's id; `s1` the request id | `appendMessage`; deleted by `expire` | `WHERE created_at < ?` |
+| `blabber.identity` | the SHA-256 of the account id, as the account adapter keys an owner `[R shared/service-auth-clickhouse/README.md:94]` | none | | the first unit that names the account as creator, archiver, owner or actor | `ChatData.owns` (Q-B3) |
+| `blabber.declared-id` | `<id>` | when first installed, when removed | `n1` 1 while removed | the installation (1.2) | `declared_ids` |
+| `blabber.import` | `state` | where a migration's records come from, its content and progress (7) | | `migrate-store` | none |
+
+What the schema refuses, the adapter refuses, by the rules the in-memory store already has
+(`MemoryChatStore.shaped` and its neighbours `[R BS/storage/MemoryChatStore.scala:54-60]`), moved to one object
+that both use, as the account library's `RowChecks` is shared `[R shared/service-auth-clickhouse/README.md:36-39]`.
+
+Why two kinds for a participant and two for a room is B6, measured in 4.4. Why the session is in the key:
+`participantBySession` and `person` are then one point read, and a pull reads the participant's two rows and its
+room's two rows in one statement. Why `blabber.due`: retention selects by creation time, which the service's clock
+gives and which need not rise with the sequence; a range over this kind from its beginning returns what is due
+first whatever the clock did, and reads only what it returns (a range with a limit read 1 633 rows of a prefix of
+100 000 `[O 01 D]`). Why a bucket in a message's key: a statement of the adapter over a declared table reads every
+row under its prefix whatever it filters (`[E 165]`; 252 ms for a count above a mark over a room of 100 000
+messages, 27 ms over its two newest buckets `[O 01 D]`), and the room list counts unread messages for every room
+of its reader. Ranges are not affected by the bucket: the keys order by sequence across buckets.
+
+### 2.3 One unit of work for each operation
+
+Statements are counted with B3 and B4. "+3" is the caller's standing when its credential is in the account rows
+(an issued token, a browser session): the merged directory and two point reads
+`[R shared/service-auth-clickhouse/README.md:181]`; a configured token is decided without a read
+`[R BS/auth/Accounts.scala:166-169]`. Every writing unit ends with its block and the read-back; a unit that puts
+nothing sends neither and takes no slot `[R shared/service-auth-clickhouse/README.md:59-61]`.
+
+| Operation `[R BS/application/ChatService.scala]` | Unit | Statements | Rows put |
+|---|---|---|---|
+| Attach, with the room's creation and a topic change (`:88`) | one writing unit: `lockOrCreateRoom` reads the room, its head, the counter and the room's participants in one statement; the standing; the participant is inserted (counter, `participant`, `seen`, `participant-id`, `member`) or written again (`participant` with its count raised, `seen`); a topic is the room's row, the head, a message and its `due` row | 4, +3 | 3 to 9 |
+| Join (`:139`) | the same with the person's rows | 7 | 3 to 9 |
+| Detach, leave (`:187`, `:221`) | one writing unit: the room and its participants; the standing; `leave` writes the participant | 4, +3 | 1 |
+| Post, say (`:240`) | one writing unit: the room and its participants; the standing; the request row by a point read (`:260`); the reply's target by one more; `appendMessage` puts the head, the message, its request and `due` rows and an identity not yet recorded; `indexSource` is the index's `put` in the same unit: the source's row, the owners' preferences, one staged `INSERT` of the chunks, the job's row `[R shared/retrieval-clickhouse/README.md:103-105]` | 8 to 10, +3 | 4 to 6, and the index's 1 or 2 |
+| Pull (`:320`; `ChatStore.pull`) | **a unit that only reads**: the participant's two rows and the room's two in one statement; the standing; the messages above the cursor by a range, none when the cursor is the head. Then **its share of one writing unit** with the pulls that wait (below) | 2 or 3, +3; and a share of 4 | 1 (`seen`) |
+| A pull without an active participant, or refused by the judgement | the reading unit alone | 2, +3 | 0 |
+| Read mark (`:360`) | one writing unit: the person's two rows and the room's head; the standing; `markRead` puts `seen` | 7 | 1 |
+| A person's report (`:432`) | one writing unit: the same reads; `touch` puts `seen` unless a recent report stands, and then the unit puts nothing | 7, or 5 without a block | 1 or 0 |
+| Its end (`:452`) | one writing unit: the same reads without the standing; `withdraw` puts `seen` if a report stood | 4, or 2 | 1 or 0 |
+| Archive, reopen (`:463`) | one writing unit: the room and its participants; the standing; the room's row, the head, a System message with its `due` row, and for an archive every active participant ended (at most `participantsPerRoom`, 1 024 at the most `[R BS/Config.scala:198]`) | 7 | 4, and 1 for each participant ended |
+| Retention (`:502-530`) | a reading unit for the room ids (a range of `blabber.room`, 1 000 a statement); for each room one writing unit a part: the room and its participants; `absent` puts the participants it marks; `expire` reads `blabber.due` from its beginning (a range with a limit one above the part's size), deletes each due message's three rows and purges its source in the index, and deletes the participants that left before the cutoff with their rows; `more` while a due row or such a participant is left | 4 and the index's purges (2.8, 5) | a tombstone for each row deleted |
+| The projection after a post | inside the post's unit | | |
+| The projection at start (`SearchService.reproject` `[R BS/application/SearchService.scala:144-158]`) | a reading unit for the messages too large to project (one statement over `n2` of every message); a reading unit for the room ids; for each room and batch of 256 messages one writing unit: the room, a range of its messages, and the index asked which of the batch's projections it does not hold (`outstanding`: two ranges) before `putAll` of those alone (2.8). A batch that changed nothing puts nothing and takes no slot | 5 a batch that changed nothing; one staged `INSERT` more for each message projected | none, or the index's |
+| The reload of the accounts (every `authReloadMs`, `[R BS/Main.scala:80-91]`) | one writing unit: the shared check, the declared-id records (a range of `blabber.declared-id`), the reconciliation. Unchanged, it puts nothing | 4 or 5 | 0 |
+
+**The pull, step by step.**
+
+1. *The answer.* `engine.read(view => PullRule.atSnapshot(reads(view), pull, judge))`
+   `[R BS/storage/PullRule.scala:148-161]`: the participant, the judgement, the room's head and the messages are
+   one state, the snapshot's. The adapter keeps with the `Decided` the count `n2` of the participant's description
+   row as that state has it (2.6).
+2. *The queue.* The `Decided` waits in the adapter, which admits as many as the service has connections. The pull
+   is not cancelable from here to its step's end `[P 9.9, ADV-2]`.
+3. *A step.* One at a time; a step takes what waits when it starts, in the order of arrival, at most 256. It is one
+   `engine.write`: one `getAll` for the description, the `seen` row and the room's head of every pull it took (at
+   most 768 keys of the call's 1 024 `[E 204]`); then for each pull, inside a scope of the unit,
+   `decided.written(unit, judge, since)` (2.6), which puts the `seen` row or decides the pull again; then the
+   block and its read-back. Pulls of one participant in one step are applied one after another over the unit's
+   own puts, and the block holds the last version.
+4. *The answers.* When the block is committed each pull is answered what `written` gave it: its answer, nothing
+   (its participant had ended), or what its judgement threw. A step that the engine refuses for another writer is
+   made again from its opening read, `written` run again for each pull, at most three times; then, and after
+   every other failure of the step, each of its pulls fails with the step's failure, as the test store's do
+   `[R BT/support/BatchingPullStore.scala:39-43]`. A step in which every pull came out empty puts nothing.
+5. *For the tests.* The adapter's constructor takes a gate that a step passes before it starts (nothing in
+   production), so that `BatchingPullSuite`'s cases hold the adapter's steps as they hold the test store's
+   `[P 9.8, "For the ClickHouse adapter"]`.
+
+When group commit exists (X3, Q277 `[Plan 1238]`), a step is one member of a group with its reads declared, and
+shares its block with the posts and read marks that wait `[CD 4.5]`; nothing of the adapter changes.
+
+### 2.4 Which reads are snapshots
+
+Every unit the service makes through `ChatStore.read`: history, the roster, the room list, the members and readable
+rooms of the live hints, the room ids of a retention pass, the first read and each page of a search, the two reads
+before the projection at start `[P 9.2, "Moved to read"]`; and the read of every pull. Each is one `engine.read`:
+one state, outside the queue, beside the units that write and beside each other up to the readers' admission.
+
+| Read | Statements after the opening read |
+|---|---|
+| `history` | the room, its head and the reader's `member` row in one; then a range: from the top or below a sequence backwards, above a sequence forwards, repeated while fewer than `limit` of a page are visible and more is left (10 to 13 ms a range of a room of 100 000 messages `[O 01 D]`) |
+| `roster` | one: the room, the `member` row and two ranges (the descriptions and the `seen` rows of the room) |
+| `rooms` (the room list) | the reader's rooms (a range of `blabber.member` under its account, or of `blabber.room` for an administrator); one statement of the adapter over the participants of those rooms (a declared table of several prefixes, `[E 167-170]`) for the four counts and the reader's own mark; one over the messages' buckets above each mark for the unread counts (a count stops at 1 000, so two buckets a room unless what is in them does not count) and over each room's newest bucket for `lastVisibleAt`. 128 prefixes a table: 40 to 60 rooms a statement |
+| `readableRooms`, `memberRooms` | a range of `blabber.member`, then the rooms' heads or rows in one |
+| `members(rooms)` | one statement over the keys of the participants of those rooms |
+| `visibleMessage`, `message`, `postByRequest` | one point read (the message's key follows from the room and the sequence; a request row names them) |
+| `chatMessages` | ranges forward, pages by B9 |
+| `chatMessagesOf(bytes)` | one statement over `n2` of the kind (2.5 µs a message by `[O 01 D]`: 100 000 messages 0.25 s) |
+| a search page (`SearchService.attempt`) | the scope; the index's query; then one `getAll` for the hits' messages and their `member` rows, made by `searchIndex` itself so that the `visibleMessage` of each hit that follows is answered from it (B3); `deliverable` of a hit of the page the same unit read with the same query is true without a statement, because the unit is one state `[D 6.5, the row P3]`; the second read of the scope likewise |
+
+### 2.5 The ports' sentences, one by one
+
+Against `[P 9.1]`, `[P 9.2]`, `[P 9.8]` and `[P 9.9]`. "Kept" means by the mechanism named; none is weaker than the
+sentence.
+
+| Sentence | How the adapter keeps it |
+|---|---|
+| P1. A unit is atomic and isolated; `work` runs once; after `conflict-with-writer`, `unit-too-long`, `unit-too-large` nothing exists; any other failure leaves the whole unit or nothing; `outcome-unknown` is a store that knows it could not tell `[R BS/storage/ChatStore.scala:8-26]` | one block or none `[E 44-45]`; the engine's four classes pass through; `store-unavailable`, `store-fault` and the queue's failures carry no class, which the callers take for an unknown outcome `[E 95-108]`. A post sent again after an unknown outcome finds its request row |
+| P2, P17. `lockRoom`, `lockOrCreateRoom`, `lockParticipants`: of two units one takes effect after the other and reads what the earlier left, or one fails `conflict-with-writer`; an absent room excludes nothing; of two creators one creates | every two writing units are ordered: the queue, the slot `[E 46-51]`. Coarser than the sentence, never weaker |
+| `standing`: judged in the state the unit reads; follows every exclusion | the account adapter's reads over the unit's view: one state, the unit's |
+| P3. `read`: sees what ended units wrote; each call one state; waits for no writer where the store can | `engine.read`; every call the same state |
+| Acknowledgements: each writes its participant alone, as it is when written, against a head the room had no later; the sequence only grows; every later unit reads it `[R BS/storage/ChatStore.scala:302-317]` | the participant and the head are of the unit's one state, so the head is the room's when the participant is written, also for `withdraw`, whose unit names nobody: on this store the head it announces is never older than one announced before (`[P 9.6]` found the opposite on PostgreSQL). `Acknowledgement.sequence` is evaluated by the adapter as the in-memory store evaluates it |
+| `seen`: from this call to the unit's end no other unit's change of the participant takes effect | no other writing unit runs or commits beside this one |
+| `absent`: a sight that an acknowledgement records in a unit that ends first counts | the queue's order; a pull whose answer was read before the sweep and whose step comes after it is decided again there and comes out empty `[P 9.8, the table of callers]` |
+| P19. A store may bound a unit's duration | 60 s from the opening read. No unit of a request does more than the table of 2.3; the longest are a batch of the projection (4.5) and a retention part, whose size the adapter chooses |
+| P20. A store may bound what a unit changes; `expire` may delete a part and answers `more`, having deleted something | a part is a number of due messages and left participants the adapter is constructed with; `more` is true only when the range returned a row beyond the part or a participant is left, so a call that answers `more` has deleted |
+| `expire`: a remaining message keeps the owner, handle and agent of a deleted sender or recipient | they are in the message's body |
+| Pull: the participant, the judgement, the head and the messages `[R BS/storage/ChatStore.scala:43-58]` | the snapshot of the reading unit: one state for all four, where the port asks one for the first two and the same or a later one for the others |
+| Pull: the answer's state holds what every unit and every pull that ended before the call began wrote | the reading unit opens after the call began, and a snapshot holds every block acknowledged before its opening read `[D 2.3]`; on one node |
+| Pull: the acknowledgement is decided in the answer's state: the larger of what the participant has when it is written and the smaller of `after` and the answer's head | `atSnapshot` decides; `seen` in the step takes the larger against the row as the step reads it |
+| Pull: one step for its participant `[R BS/storage/ChatStore.scala:65-85]` | `Decided.written` in the step: 2.6 |
+| Pull: empty without an active participant; nothing of an empty pull exists | no `Decided`, or `seen` answers empty in the step and nothing is put for that pull |
+| Pull: when the call returns, the acknowledgement is recorded as durably as a unit's writes | the pull is answered after the read-back of its step's block |
+| Pull: pulls of one participant at once all take effect in the store's order; the sight is that of the one written last, the activity the one given last | the order in which steps take them and, inside a step, the order of arrival over the unit's own puts |
+| Pull: failures are a unit's; a pull may be made again | a step's failure is each of its pulls' |
+| Pull: a cancelled pull leaves its whole acknowledgement or nothing and never an answer without it | not cancelable from the read to the step's end |
+| `ChatTransaction`: a store refuses a write that breaks an invariant `[R BS/storage/ChatStore.scala:290-295]` | B5 and the shared row checks; a refusal is thrown inside `work`, so nothing of the unit exists |
+| `searchIndex`, `deliverable` | the retrieval adapter over the unit's view; ranking and the query language are this store's (Q254; 5) |
+
+**Sentences that cannot be kept: none.** Two things a caller can observe on this store and not on PostgreSQL are
+permitted by the sentences as they stand: a unit refused `conflict-with-writer` (only while a second process
+writes, 3.2) and the two bounds. One thing is stronger: a unit that only reads sees one state.
+
+### 2.6 The three items the review of S2-PB2's follow-up left `[Plan 1289-1293]`
+
+**(a) A unit that names the participant and changes nothing a pull reads.** `Decided.written` lets the answer stand
+where the participant is as the answer's state had it in everything but what acknowledgements write
+(`Acknowledgement.alone`) and the room's head is the answer's `[R BS/storage/PullRule.scala:133-145]`. The head is
+asked because a session that attaches again as it is changes no value of its participant `[P 9.9, "Found"]`. The
+cost: every post between a pull's answer and its step makes that pull be decided again inside the writer queue, the
+standing and the messages read once more. In a room where posts follow each other closer than a step, a step of 64
+pulls then adds 64 ranges, about 0.7 s by `[O 01 D]`, to the queue. `[I]`
+
+*Proposal: the store's own mark.*
+
+- The row `blabber.participant` carries a count (`n2`) that every put of that row raises: `insertParticipant`,
+  `reattach` (also when it changes no value), `rejoin`, `leave`, `absent`. Acknowledgements put `blabber.seen` and
+  leave it.
+- `PullRule` gets what a store that writes later knows of the participant between the two states:
+
+  ```scala
+  enum Since { case Unknown, OnlyAcknowledgements, Written }
+  def written(unit: ChatTransaction, judgement: CallerStanding => Unit, since: Since): Either[Throwable, Option[Pending]]
+  ```
+
+  `Unknown` is today's form (the test store keeps it and its cases). `OnlyAcknowledgements`: the store vouches
+  that no unit wrote the participant otherwise than by an acknowledgement since the answer's state; the answer
+  stands whatever the head, and `seen` writes. `Written`: the pull is decided again. The adapter says
+  `OnlyAcknowledgements` when the count in the step equals the count the snapshot had, `Written` otherwise.
+- The port's sentence "One step for its participant" then speaks of *a unit of work that writes its participant
+  otherwise than by an acknowledgement (an attach of its session, also one that changes no value of it; a detach,
+  an archive, the absence sweep, retention's deletion)*, and of naming only where it says what a store that waits
+  does. `reattach` says that it counts as such a write whatever it changes.
+- *Why that is enough, and the one condition it puts on callers.* A unit that names a participant and writes
+  nothing of it can be told from a pull only through what it answers of that participant's acknowledged state or
+  of the head. Read in `ChatService`: the units that call `lockParticipants` for an agent session and can end
+  without writing it are a refused attach or detach (the refusal names neither) and an archive that finds the room
+  as requested (it answers the room, and no acknowledgement) `[R BS/application/ChatService.scala:104-112, 204-212, 470-474]`;
+  the one unit that answers a participant's acknowledged sequence, an attach of its session, writes it (`:120-128`).
+  The port gets the sentence: *a unit of work that answers from a participant's acknowledged state and is to be
+  ordered with that participant's pulls writes the participant.* `[I]`
+- *The held cases*, on the adapter with its steps held (2.3, step 5) and on no other store: a message stored
+  between a pull's answer and its step leaves the answer standing, is neither returned nor passed, and the
+  judgement is asked once; an attach of the session as it is, with and without a message before it, has the pull
+  decided again and judged twice; the three cases of `BatchingPullSuite` that place a detach, an archive and the
+  end of a credential there `[P 9.9, ADV-1]` hold unchanged.
+
+**(b) The precondition of `Decided.written`, and a block made again.** To be said in its Scaladoc:
+
+- `unit` is a unit of work whose reads of the participant and of the room and whose write of the acknowledgement
+  take effect as of one state, or that fails `conflict-with-writer`. The engine's writing unit is that (it commits
+  in the slot after the head it read, or not at all). A unit of PostgreSQL is that only after `lockParticipants`
+  for the participant, which `written` does not call: `written` is for a store that orders its units where it
+  writes.
+- A store that makes the writing unit again after a refusal runs `written` again for every pull in the new unit;
+  what an earlier run returned is void, and `judge` may be asked once for each run. The port's "once more where a
+  store decides the pull again" `[R BS/storage/ChatStore.scala:45-47]` becomes "each time a store decides the pull
+  again".
+
+**(c) The batching leg of the failure contract for retention in parts.** The case builds its store that deletes
+row by row over the leg's store, `new RowByRowExpiryStore(f.store)` `[R BT/application/StoreFailureContract.scala:177]`,
+so on the batching leg the store that writes later is no longer on top. It is to take the store through
+`adapter.around(new RowByRowExpiryStore(_))`, as the failing store is taken since ADV-3
+`[R BT/support/BatchingPullStore.scala:70-73]`, `[R BT/application/StoreFailureContract.scala:20]`; the case of
+`ChatStoreContract` likewise `[R BT/storage/ChatStoreContract.scala:198]`. On the ClickHouse leg the adapter itself
+deletes in parts: its fixture constructs it with a part of one row, and the case's count of units (one for the room
+ids, one a part) holds without the test store.
+
+### 2.7 Where the scope and the several reads are used
+
+- **`view.attempt`** `[E 58-65]`: around each pull's `written` in a step. What a pull's work throws after it put
+  something (a row the checks refuse, a fault of decoding) is that pull's answer alone, and the step commits the
+  others. A read that fails inside a scope fails the step `[E 65]`, and then every pull of it. Nowhere else: a
+  message that the index refuses at start ends the start, as on PostgreSQL.
+- **`view.getAll`** `[E 183-230]`: `lockRoom` and `lockOrCreateRoom` (keys and two ranges); a pull's read; a
+  step's read of all its pulls; the person's rows of a read mark and a report; the roster; history's first
+  statement; a search page's hits; a retention part.
+- **A declared table of several prefixes** `[E 167-170]`: the room list's two statements; `members(rooms)`.
+- **Ranges with a limit** for every page of messages and for `blabber.due`. Observed, and not what `[E 193]` says of
+  a range inside `getAll`: the canned range statement read 1 633 to 9 889 rows of a prefix of 100 000, forwards
+  above a bound and backwards with and without one `[O 01 D]`; one merged part, so to be seen again on a table of
+  several parts (10).
+
+### 2.8 Port changes this design proposes (slice S2-PB3, and R1 for the shared index)
+
+PostgreSQL's statements are unchanged by each; a trace shows it, as for S2-PB `[P 9.5]`.
+
+1. `PullRule.Since` and the third parameter of `Decided.written`; the wording of 2.6 (a), (b).
+2. **`ChatTransaction.indexSources(sources: Vector[SourceProjection]): Unit`**: `indexSource` of each in order, as
+   one call; a store may ask its index which of them it holds as projected and write the others.
+   `SearchService.reproject` calls it once a batch in place of `indexSource` for each message
+   `[R BS/application/SearchService.scala:152-153]`. PostgreSQL: `sources.foreach(index.put(c, _))`, the statements
+   it runs now. Without it the projection at start is a point read for each retained message at every start (5).
+3. The arrangement of 2.6 (c).
+4. The row checks of the in-memory store as one object for two stores.
+5. If Q-B3 is answered so: the sentence of the retained identities.
+6. **R1, the shared retrieval port** (`shared/retrieval-core`, three stores): `purgeAll(ids)`, as `putAll` is to
+   `put` `[R shared/retrieval-core/src/main/scala/ponygirls/retrieval/RetrievalUnit.scala:157-161]`: a purge on
+   ClickHouse is three point reads and a range for each source
+   `[R shared/retrieval-clickhouse/src/main/scala/ponygirls/retrieval/clickhouse/RetrievalViews.scala:437-442]`,
+   so a retention part of 256 messages would hold the queue for about a thousand statements; with it a part is a
+   few ranges, because a room's sources are neighbours in the index's key order (`SearchSource`
+   `[R BS/storage/ChatStore.scala:186-193]`). Until it exists a part is 8 messages (about 0.25 s of the queue).
+   And the scope hint of section 5.
