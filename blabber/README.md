@@ -549,7 +549,13 @@ endpoint (design section 8; rulings R37 to R48 in the model's comments; `applica
   work of at most 256 messages, and a unit gives the store the projections of its messages in one call, in their
   order (`ChatTransaction.indexSources`): what the index holds afterwards is what a call for each message would
   leave, and a store may first ask its index which of them it already holds as projected. PostgreSQL does not ask:
-  it runs the index's statements for each message, as before the port had that call. Before it, a retained message that the
+  it runs the index's statements for each message, as before the port had that call. The call is made once a batch,
+  or once for each part of a batch that is heavier than the bound: a batch whose bodies weigh more than 1 MiB
+  together (`MessageIndexer.PartBodyBytes`, the largest body `limits.bodyBytes` permits) is handed over in parts
+  of at most that weight, or of one message, in the batch's one unit of work and in the order of the messages, each
+  part's projections built, passed and released before the next part's are built. So a start holds the projections
+  of at most as much text as one projection could be, and not those of 256 large bodies at once; a batch of
+  ordinary messages (256 bodies of 4 KiB weigh the bound) is one call. Before it, a retained message that the
   library could not accept under the configured `maxChunkBytes` (more than 100000 chunks; possible after a lower
   `bodyBytes` and `maxChunkBytes`) refuses the start (F10): `blabber failure stage=projection code=config ...
   message="retrieval.maxChunkBytes: a retained message needs N chunks, at most 100000"`, without text or ids.
@@ -893,7 +899,7 @@ kind of caller against every kind of message, direct messages in an archived roo
 `othersDirect` setting on and off, `total` and `pending` included), the comparison of every answer a non-party gets with
 and without a direct message between others, the order of the refusals (R38), the scope limit, paging, expiry and
 retention, a rolled-back post, the configured answer off, blankness and NUL (R37), the units of work of a start and the one call
-of the index each makes for its messages, and equal scores across a digit
+of the index each makes for its messages (and the calls of a batch heavier than the bound, a part each), and equal scores across a digit
 boundary with and without a hidden message before them (F5); `storage.PostgresSearchSuite` holds the same table (both settings) and
 comparison for Semantic and Hybrid with a scripted endpoint (before and after the worker), hidden sources nearer to the
 query than every visible one and more than a small ranking window, the statements of a semantic query (no count of the
