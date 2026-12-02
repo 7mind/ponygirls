@@ -84,10 +84,15 @@ object Stage {
 /** Opens stages. Usable inside a unit of work and outside one (design 5.7: a batch can take minutes and must not hold
   * the queue). */
 final class Staging private[clickhouse] (client: ClickHouseClient, ids: () => String) {
-  /** A stage under a fresh id for rows of `source` in `namespace`. Nothing is sent until its first [[Stage.insert]]. */
+  /** A stage under a fresh id for rows of `source` in `namespace`. Nothing is sent until its first [[Stage.insert]].
+    * The namespace and the source are ones that [[ReadView.staged]] can name, as a kind and a key are
+    * ([[WriteView.put]]): a longer one is refused here with an `IllegalArgumentException` that names the limit. The
+    * stage's id is the engine's. */
   def open(table: StagedTable, namespace: String, source: String): Stage = {
     Rows.requireText(namespace)
     Rows.requireText(source)
+    client.requests.nameable("namespace", namespace)
+    client.requests.nameable("source", source)
     new Stage(client, table, namespace, source, ids())
   }
 }
