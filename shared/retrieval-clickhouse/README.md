@@ -109,6 +109,23 @@ chunks each, a unit that projects 32 items again sends ten statements beside its
 the index's (two ranges for `outstanding`; a range of the sources, the owners' preferences and a range of the jobs
 for `putAll`).
 
+## Sources purged together
+
+`purgeAll(ids)` is for a caller that deletes many sources in one unit, as a retention pass deletes a part of a room's
+old messages. A `purge` reads three keys (the source's row, its job, its publication) and one range (the rows of its
+job's accepted vectors): four statements a source, in a unit that holds the writers' queue. `purgeAll` reads the same
+rows as the rows of many sources are read above (`RetrievalViews.held`): the sources' rows, their jobs and their
+publications by ranges of keys with a limit, and the accepted rows by ranges of 1 000 rows from the first source on
+(`acceptedOf`: a source's accepted rows are neighbours, in the order of the sources).
+
+- Sources that no other row of the namespace lies between cost four ranges, whatever their number up to 1 000 (and
+  up to 1 000 accepted rows from the first of them on). A room's messages are such neighbours where a service gives
+  them ids that begin with the room and go on with the message's number, as Blabber's `SearchSource` does.
+- A source that other rows separate from the one before it costs one range more of a kind at the most, and of a kind
+  only where a row of that kind lies between: never more statements than the purges one after another.
+- Only rows of the sources named are deleted. A range also returns the rows of sources that lie between them, and
+  those are passed over. An id given twice is one source; no id is no statement.
+
 ## Search rules of this store
 
 The port leaves the lexical query language and ranking to the store (owner decision Q254); these are this store's.
@@ -176,7 +193,8 @@ JSON body.
 
 - **A unit is bounded** (60 s, 1 048 448 row versions, 256 MiB: the engine). `put`, `remove`, `purge`, a claim and a
   publication write a handful of rows. A `purge` and a new head delete one `accepted` row for each `accept` of the
-  source's job.
+  source's job; a `purgeAll` deletes the rows of each of its sources in the one block of its unit (256 published
+  sources: about a thousand row versions).
 - **What travels as a parameter travels in the request line** (`http_max_uri_size`, 1 MiB by default): a source id (the
   engine's point reads have the same bound), the words of a query, its vector, the terms of its principals and
   filters (44 characters each, whatever the labels' length), the keys of the owners one statement of `putAll` or
@@ -287,6 +305,12 @@ they fail without its environment.
   the sources' rows, one statement over the owners' preferences and 40 staged `INSERT`s; of 40 heads that are kept,
   the one range and no block; of 40 new versions, the jobs' range and for each head its staged `INSERT` and the
   range of its earlier job's accepted rows.
+- **Sources purged together** (`ClickHousePurgedTogetherSuite`, one case, beside the contract's `PurgeTest`): the
+  statements of a unit, read on the engine's wire. `purgeAll` of 20 neighbours (three of them given again) is the
+  unit's opening read, one range each of the sources' rows, the jobs, the publications and the accepted rows, the
+  block and its read-back; of five sources with four others between each two, five ranges of the sources' rows and
+  five of the jobs (5, 4, 3, 2 and 1 rows), two of the publications and one of the accepted rows; `purge` of three
+  sources is three keys and a range each; `purgeAll` of no id is the opening read alone.
 - **The search rules** (`ClickHouseSearchSuite`): `words-v1` and the ranking of a corpus held against the in-memory
   index query by query (hits, totals, `pending`, scores); texts of 63 to 409 words, by words and in a hybrid query,
   held against it the same way; account control over preference rows of both shapes. `RetrievalStatementsTest` reads
