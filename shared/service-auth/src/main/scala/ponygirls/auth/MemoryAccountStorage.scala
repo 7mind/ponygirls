@@ -113,4 +113,20 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
       holding(reads.administrator(settings, declared, userId))
   }
+
+  /** The rows for a migration ([[AccountExport]]), with the indexing preferences of `service`: all of them as the last
+    * unit of work that ended left them, read at once under the monitor, so that every piece is of that one state
+    * whatever is written while the pieces are taken. It waits for a unit that is running, of this storage or of another
+    * store of its composition, and is not called inside a transaction of this storage. */
+  def exported(service: IndexingService): AccountExport =
+    monitor.unit(RepositoryAccountExport.of(RepositoryAccountExport.all(rows, imperativeUsers, preferences.stored, service)))
+  /** One piece of an account import as one transaction, as [[transaction]] is one: under the monitor, after the unit
+    * that is running, and refused inside a unit of this storage. Every record is stored through the rows' own calls, or
+    * the piece is refused ([[AccountImportRefused]]) and no row of it is kept. */
+  def imported(records: Vector[AccountRecord]): Unit =
+    unit(rows.transaction(imperativeUsers.transaction(preferences.transaction(new RepositoryAccountImport(rows, imperativeUsers, preferences.stored).take(records)))))
+  /** Whether the storage holds no row: nothing was ever installed, signed in, issued, registered or chosen, or all of
+    * it is gone. Read under the monitor, as [[exported]] is: of the rows as the last unit that ended left them. */
+  def holdsNothing: Boolean = monitor.unit(rows.allUsers.isEmpty && rows.sessions.isEmpty && rows.allTokens.isEmpty && imperativeUsers.users.isEmpty &&
+    imperativeUsers.enrollments.isEmpty && preferences.isEmpty)
 }
