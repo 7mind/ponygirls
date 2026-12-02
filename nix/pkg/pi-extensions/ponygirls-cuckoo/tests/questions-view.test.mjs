@@ -81,7 +81,7 @@ test('from 60 columns the three tabs are in the title, with or without unsaved c
   const frame = () => renderLayoutFrame(p.panel, 60, 24, () => {}).lines.map(line => line.replace(/\x1b\[[0-9;]*m/g, '').trimEnd());
   frame(); const title = frame()[0];
   p.panel.handleMouse({ type: 'click', button: 'left', x: title.indexOf('global') + 1, y: 0, screenX: 0, screenY: 0, width: 60, height: 24, shift: false, alt: false, ctrl: false });
-  assert.equal(frame().some(line => line.startsWith('Saved to ~/.pi/agent/cuckoo-questions.json')), true);
+  assert.equal(frame().some(line => line.startsWith('Saved to ~/.pi/agent')), true);
 });
 
 test('what the pane says as the settings pane does, it says in the same words', async () => {
@@ -89,7 +89,7 @@ test('what the pane says as the settings pane does, it says in the same words', 
     let layers = { global: {}, project: {}, session: {} };
     const fields = { flag: scopedBooleanField('Flag', 'A switch') };
     const controller = new ScopedSettingsController({ fields, order: ['flag'], inactive: () => '', adapter: {
-      read: () => ({ defaults: { flag: false }, managed: {}, ...layers, projectTrusted: true, targets: { global: '~/.pi/agent/cuckoo-questions.json', project: '.pi/x.json', session: 's' } }),
+      read: () => ({ defaults: { flag: false }, managed: {}, ...layers, projectTrusted: true, targets: { global: '~/.pi/agent', project: '.pi', session: 's' } }),
       apply(scope, changes) { layers = { ...layers, [scope]: changes[0].op === 'set' ? { flag: changes[0].value } : {} }; }, applied() {} } });
     const panel = new ScopedSettingsPanel({ title: 'Settings', controller, theme: PLAIN_THEME, keys, requestRender() {}, cancel() {}, runAction() {} });
     return { controller, lines: () => { panel.invalidate(); return panel.render(108).map(line => line.replace(/\x1b\[[0-9;]*m/g, '').trimEnd()); } };
@@ -117,8 +117,8 @@ test('what the pane says as the settings pane does, it says in the same words', 
   await p.press(TAB, 'r', UP, 'r', TAB);
   theirs = s.lines(); ours = p.lines(108);
   assert.ok(theirs.includes('A session setting overrides this scope (off here).'));
-  assert.ok(theirs.includes('Saved to ~/.pi/agent/cuckoo-questions.json'));
-  assert.ok(ours.includes('Saved to ~/.pi/agent/cuckoo-questions.json. A session setting overrides this scope (off here).'));
+  assert.ok(theirs.includes('Saved to ~/.pi/agent'));
+  assert.ok(ours.includes('Saved to ~/.pi/agent. A session setting overrides this scope (off here).'));
   assert.deepEqual(cells(rowOf(ours, 'Which actions')).slice(-2), cells(theirs[2]).slice(-2)); assert.deepEqual(cells(theirs[2]).slice(-2), ['inherit', 'on · session']);
 });
 
@@ -174,7 +174,7 @@ test('a adds to the layer of the selected tab and e edits a question there; both
     '────────────────────────────────────────────────────────────────────────────────────────────────────────────',
     'Is anything of this work deployed that is not on main or not verified?',
     'q-19d3b5f2 · project question, edited (not saved).',
-    'Saved to .pi/cuckoo-questions.json',
+    'Saved to .pi',
     '2 unsaved changes in project',
     '↑↓ select  tab scope  space toggle  e edit  d remove  a add  ^S save  esc discard and close',
   ]);
@@ -251,7 +251,7 @@ test('d on a new row marks it removed in its place and d restores it; the neighb
     '────────────────────────────────────────────────────────────────────────────────────────────────────────────',
     'Added, removed and restored?',
     'q-abc00000 · project question, removed (not saved).',
-    'Saved to .pi/cuckoo-questions.json',
+    'Saved to .pi',
     '1 unsaved change in project',
     '↑↓ select  tab scope  d restore  a add  ^S save  esc discard and close',
   ]);
@@ -396,7 +396,7 @@ test('a click selects a tab, toggles a row and runs a hint; a press alone does n
   assert.match(lines[row], /^▌ \[ \] Which actions .*inherit   off · default$/);
   p.panel.handleMouse(click(lines[0].indexOf('global') + 1, 0)); lines = frame();
   assert.equal(lines.some(line => line.includes(SESSION_QUESTION.question)), false);
-  assert.ok(lines.includes('Saved to ~/.pi/agent/cuckoo-questions.json'));
+  assert.ok(lines.includes('Saved to ~/.pi/agent'));
   p.panel.handleMouse(click(10, row)); lines = frame();
   p.panel.handleMouse(click(lines[lines.findIndex(line => line.includes('^S save'))].indexOf('^S save') + 1, lines.findIndex(line => line.includes('^S save'))));
   assert.deepEqual(q.global.read().enabled, { 'human-waits': true });

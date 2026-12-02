@@ -155,7 +155,8 @@ global shows built-in and global questions, project adds the project's, session
 shows all. The columns are the question, the layer that defines it (`From`),
 what the selected scope says (`Here`: `on`, `off` or `inherit`) and the state in
 effect with the scope it comes from (`Effective`). The detail under the list
-shows the selected question in full, its ID and layer, where the scope is saved,
+shows the selected question in full, its ID and layer, the directory in which the
+scope is saved,
 and a scope that overrides the selected one. The title shows how many questions
 are asked as saved, where the terminal is wide enough. Where it is too narrow
 for all columns the `From` column is dropped and named, then the `Here` column.
