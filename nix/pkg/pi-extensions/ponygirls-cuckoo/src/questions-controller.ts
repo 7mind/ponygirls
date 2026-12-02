@@ -11,7 +11,7 @@ export interface QuestionsHost {
   read(): QuestionSnapshot;
   /** An unused id for a question that is staged but not saved; `reserved` are the ids of other staged questions. */
   newId(reserved: ReadonlySet<string>): string;
-  /** Save one layer: the changes applied onto the layer as it is stored, in one write. */
+  /** Save one layer: the changes applied onto the layer as it is stored, in one save. */
   apply(scope: QuestionScope, changes: readonly QuestionChange[]): void;
   /** Called after a save and the reread that follows it. */
   applied(scope: QuestionScope): void;

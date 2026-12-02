@@ -15,11 +15,11 @@ import { EDIT_TYPE, currentSet } from '../src/current.ts';
 const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 /**
  * `shippedQuestions` false switches the built-in question that ships switched on off again in the scratch agent directory,
- * so that the scripted replies of a test are complete without an answer to it; true leaves the directory without a questions file.
+ * so that the scripted replies of a test are complete without an answer to it; true leaves the directory without a questions or a switches file.
  */
 async function configuredFixture(t, enableMemory, loadDirectory, terminal, shippedQuestions, extensionFactories = []) {
   const dir = mkdtempSync(join(tmpdir(), 'cuckoo-host-')); const previous = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = dir;
-  if (!shippedQuestions) writeFileSync(join(dir, 'cuckoo-questions.json'), JSON.stringify({ version: 2, questions: [], enabled: { limit: false } }));
+  if (!shippedQuestions) writeFileSync(join(dir, 'cuckoo-question-switches.json'), JSON.stringify({ version: 1, enabled: { limit: false } }));
   const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const entry = process.env.PI_CUCKOO_EXTENSION === undefined ? resolve(import.meta.dirname, '../index.ts') : process.env.PI_CUCKOO_EXTENSION;
   const loader = new sdk.DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager: settings,
@@ -463,7 +463,8 @@ test('real Pi standing questions are stored in a durable file, asked, validated,
   const store = new FileQuestionStore(join(f.dir, 'cuckoo-questions.json'));
   const [question] = store.read().questions;
   assert.equal(question.question, 'What did you verify since the last checkpoint?');
-  assert.deepEqual(JSON.parse(readFileSync(store.path, 'utf8')), { version: 2, questions: [question], enabled: { limit: false } });
+  assert.deepEqual(JSON.parse(readFileSync(store.path, 'utf8')), { version: 1, questions: [question] });
+  assert.deepEqual(JSON.parse(readFileSync(store.switchesPath, 'utf8')), { version: 1, enabled: { limit: false } }, 'the fixture\'s switch is kept');
   f.replies.push({ text: 'Baseline', tokens: 20000 }); await f.session.prompt('Work');
   const answered = JSON.stringify({ ...JSON.parse(report), answers: [{ id: question.id, answer: 'Only the decoder tests ran.' }] });
   f.replies.push({ text: answered, tokens: 20100 });
@@ -504,7 +505,7 @@ test('real Pi standing questions are stored in a durable file, asked, validated,
 test('real Pi without a questions file asks the built-in question that ships switched on, and none of the three others', { timeout: 20000 }, async t => {
   const f = await configuredFixture(t, false, false, false, true);
   const file = join(f.dir, 'cuckoo-questions.json');
-  assert.equal(existsSync(file), false);
+  assert.equal(existsSync(file), false); assert.equal(existsSync(join(f.dir, 'cuckoo-question-switches.json')), false);
   const [limit, ...others] = BUILT_IN_QUESTIONS;
   assert.equal(limit.id, 'limit'); assert.deepEqual(others.map(item => item.id), ['human-waits', 'own-rules', 'review-loop']);
   f.replies.push({ text: 'Baseline', tokens: 20000 }); await f.session.prompt('Work');

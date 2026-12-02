@@ -118,7 +118,7 @@ A question is defined in exactly one of four layers:
 
 | | Built-in | Global | Project | Session |
 |---|---|---|---|---|
-| Where it lives | the extension | `<agentDir>/cuckoo-questions.json` | `<cwd>/<CONFIG_DIR_NAME>/cuckoo-questions.json` (normally `.pi/cuckoo-questions.json`) | the session's own records |
+| Where it lives | the extension | `<agentDir>/cuckoo-questions.json` and `cuckoo-question-switches.json` | `<cwd>/<CONFIG_DIR_NAME>/cuckoo-questions.json` and `cuckoo-question-switches.json` (normally in `.pi/`) | the session's own records |
 | Add, edit, remove | no | global scope | project scope | session scope |
 | Switch on or off | in every scope | in every scope | project and session scopes | session scope |
 | Asked in | every session | every session | this project, if trusted | the current branch of this session |
@@ -176,7 +176,7 @@ are asked as saved, where the terminal is wide enough. Below 77 columns the
 The footer lists only the keys that apply to the selected row. Changes are
 drafts, marked `•` on their row and `*` on their tab, until `^S` saves the
 selected scope: the staged changes are applied to that layer as it is stored at
-that moment and written in one write. The drafts of the other scopes stay. A
+that moment and saved once. The drafts of the other scopes stay. A
 new question is on and shows `new •`; a question staged for removal stays in
 its place, dimmed, as `removed •`. Tabs, rows and footer keys also take mouse
 clicks. In an untrusted project the project tab says that project questions
@@ -184,16 +184,20 @@ are ignored and changes nothing.
 
 ### Storage
 
-- The two files are small versioned JSON documents,
-  `{ "version": 2, "questions": [{ "id", "question" }], "enabled": { "<id>": true | false } }`,
-  written by atomic replacement (not a cross-process transaction). They survive
-  sessions, reloads and restarts. Home Manager does not manage or overwrite them.
-  A version 1 file (`{ "version": 1, "questions": [...] }`) is read as one
-  without switches and is rewritten as version 2 when its layer is next saved.
+- The global and the project layer each keep two small JSON files in one
+  directory. `cuckoo-questions.json` holds the definitions,
+  `{ "version": 1, "questions": [{ "id", "question" }] }`, and is written only
+  when a definition changes. `cuckoo-question-switches.json` beside it holds the
+  switches, `{ "version": 1, "enabled": { "<id>": true | false } }`; it is
+  written only when a switch changes and is absent when the layer has none.
+  Each file is written by atomic replacement. The two replacements of one save
+  are not one transaction, and neither is a cross-process transaction. The files
+  survive sessions, reloads and restarts. Home Manager does not manage or
+  overwrite them.
 - The session layer is a `cuckoo.questions` entry in the session's records with
-  the same content. The latest entry of this session on the current branch
+  the questions and the switches together. The latest entry of this session on the current branch
   holds; an entry copied into another session does not configure it.
-- The project file is neither read nor written without Pi's project trust: an
+- The project files are neither read nor written without Pi's project trust: an
   untrusted checkout cannot add text to the inquiry or switch a question.
 - Limits: 32 questions per layer, one line of at most 2000 characters each;
   control characters are removed on entry.
