@@ -885,6 +885,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = 0
 }
 abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   /** A case's archive and configuration, and its store for what the archive's port does not read. */
   def withArchive(f: (SessionArchive,Config,ContractStore) => Unit): Unit = adapter.store(Fixtures.config())(store => f(store.archive,store.config,store))
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
