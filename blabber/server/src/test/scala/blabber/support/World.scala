@@ -3,16 +3,17 @@ package blabber.support
 import blabber.application.*
 import blabber.domain.*
 import blabber.http.LiveCommits
-import blabber.retrieval.{MessageIndexer, ProjectionPolicy, SearchIndex}
-import blabber.storage.{ChatStore, ConnectionStanding, MemoryChatStore, Migrations, PostgresChatStore, RoomSummary}
+import blabber.retrieval.{MessageIndexer, ProjectionPolicy}
+import blabber.auth.Standing
+import blabber.storage.{ChatReads, ChatStore, ChatTransaction, MemoryBlabberStorage, PostgresBlabberStorage, PostgresChatStore, RoomSummary}
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
 import java.nio.file.Path
 import java.time.{Duration, Instant}
 import java.util.concurrent.atomic.AtomicLong
-import ponygirls.auth.{Captured, Identified, IndexingPolicy}
-import ponygirls.retrieval.{CandidatePolicy, EmbeddingClient, RetrievalMode}
-import ponygirls.retrieval.postgres.PostgresRetrieval
+import ponygirls.auth.IndexingPolicy
+import ponygirls.retrieval.{CandidatePolicy, EmbeddingClient, RetrievalMode, RetrievalStore}
+import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions}
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
@@ -149,16 +150,16 @@ trait StoreAdapter {
     * around another, `inside` goes under it, so that what it does meets the units the outer store makes. */
   def around[S <: ChatStore](inside: ChatStore => S): Resource[IO, (ChatStore, S)] = store.map { plain => val made = inside(plain); (made, made) }
 }
-/** In place of the account system for a store of a test without one, whose callers are read as they were admitted
+/** In place of the account system for a storage of a test without one, whose callers are read as they were admitted
   * ([[CallerCheck.Admitted]]) and never judged: a judgement asked of such a store is a fault of the test's wiring. */
-object NoAccounts extends CallerStanding with ConnectionStanding {
-  private def unwired: Nothing = throw new IllegalStateException("test wiring: a caller's standing was asked of a chat store without an account system")
-  def of(captured: Captured): Option[Identified] = unwired
-  def standing(connection: java.sql.Connection, captured: Captured): Option[Identified] = unwired
-}
+val NoAccounts: Standing = new Standing(() =>
+  throw new IllegalStateException("test wiring: a caller's standing was asked of a chat store without an account system"))
 object MemoryAdapter extends StoreAdapter {
   val label = "memory"
-  def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = Resource.eval(IO(new MemoryChatStore(_ => indexing.defaultEnabled, NoAccounts)))
+  /** The in-memory composition of a test without an account system: its chat store judges nobody. */
+  def storage(indexing: IndexingPolicy): MemoryBlabberStorage =
+    new MemoryBlabberStorage(java.time.Clock.systemUTC(), _ => indexing.defaultEnabled, NoAccounts)
+  def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = Resource.eval(IO(storage(indexing).chat))
 }
 /** The production adapter on an owned synthetic database. Without the environment of `blabber/scripts/test-postgres.sh`
   * its cases fail: they never skip. */
@@ -169,15 +170,28 @@ object PostgresAdapter extends StoreAdapter {
   def config: JdbcConfig = JdbcConfig(required("BLABBER_TEST_JDBC"), required("BLABBER_TEST_DB_USER"), Path.of(required("BLABBER_TEST_DB_PASSWORD_FILE")),
     JdbcLimits(16, 64, 10.seconds, 5.seconds, 15.seconds, 10.seconds, 15.seconds, 20.seconds))
   /** The search index without an embedding profile: the server without an endpoint, under the example's policy. */
-  val index: PostgresRetrieval = SearchIndex.create(Fixtures.Projection, None, IndexingPolicy.defaults)
+  val index: PostgresRetrieval = PostgresBlabberStorage.index(Fixtures.Projection, None, IndexingPolicy.defaults)
+  /** The PostgreSQL composition of a test without an account system, over `index`: its chat stores judge nobody. */
+  def storage(database: JdbcDatabase, index: PostgresRetrieval = index): PostgresBlabberStorage = new PostgresBlabberStorage(database, index, NoAccounts)
   /** The store of a test without an account system. */
-  def chatStore(database: JdbcDatabase): ChatStore = chatStore(database, NoAccounts)
-  /** The store whose transactions judge a caller by `accounts`: the account layer's `sqlStanding`, as `Main` wires it. */
-  def chatStore(database: JdbcDatabase, accounts: ConnectionStanding): ChatStore = new PostgresChatStore(database, index, accounts)
+  def chatStore(database: JdbcDatabase): ChatStore = storage(database).chat
+  /** The same over another index (one with an embedding profile, or another indexing policy). */
+  def chatStore(database: JdbcDatabase, index: PostgresRetrieval): ChatStore = storage(database, index).chat
+  /** The primitives on `connection`, whose transaction the case owns, for a store of its own around the statements. */
+  def on(database: JdbcDatabase, connection: java.sql.Connection, index: PostgresRetrieval = index): ChatTransaction =
+    PostgresChatStore.on(connection, index, NoAccounts, storage(database, index).accounts)
+  def reads(database: JdbcDatabase, connection: java.sql.Connection): ChatReads = PostgresChatStore.reads(connection, index, NoAccounts, storage(database).accounts)
+  /** Registers `index`'s profile on a migrated database: the library's own initialisation, in one transaction, as the
+    * storage's `migrate` ends. */
+  def registered(index: PostgresRetrieval)(database: JdbcDatabase): IO[Unit] = database.transaction(index.initialize)
+  /** The units of work of `index` on `database`'s transactions (the request admission), for a worker a case drives. */
+  def units(index: PostgresRetrieval, database: JdbcDatabase): RetrievalStore = index.units(new RetrievalTransactions {
+    def transaction[A](run: java.sql.Connection => A): IO[A] = database.transaction(run)
+  })
   /** A migrated, empty database: Blabber's tables and the retrieval library's, which hold no row (and no profile). */
   def database(config: JdbcConfig): Resource[IO, JdbcDatabase] = database(config, JdbcPoolSizing.compatible(config.limits))
-  def database(config: JdbcConfig, sizing: JdbcPoolSizing): Resource[IO, JdbcDatabase] = JdbcDatabase.resource(config, sizing).evalTap(Migrations.initialize)
-    .evalTap(SearchIndex.initialize(_, index)).evalTap(_.transaction { connection =>
+  def database(config: JdbcConfig, sizing: JdbcPoolSizing): Resource[IO, JdbcDatabase] = JdbcDatabase.resource(config, sizing)
+    .evalTap(storage(_).migrate).evalTap(_.transaction { connection =>
       val statement = connection.createStatement()
       try {
         statement.execute("TRUNCATE message_recipients, messages, participants, rooms, declared_ids RESTART IDENTITY")
@@ -195,5 +209,5 @@ object PostgresAdapter extends StoreAdapter {
       ()
     })
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] =
-    database(config).map(new PostgresChatStore(_, SearchIndex.create(Fixtures.Projection, None, indexing), NoAccounts))
+    database(config).map(chatStore(_, PostgresBlabberStorage.index(Fixtures.Projection, None, indexing)))
 }
