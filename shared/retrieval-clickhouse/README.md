@@ -320,8 +320,12 @@ JSON body.
   publication write a handful of rows. A `purge` and a new head delete one `accepted` row for each `accept` of the
   source's job; a `purgeAll` deletes the rows of each of its sources in the one block of its unit (256 published
   sources: about a thousand row versions).
-- **What travels as a parameter travels in the request line** (`http_max_uri_size`, 1 MiB by default): a source id (the
-  engine's point reads have the same bound), the words of a query, its vector, the terms of its principals and
+- **What travels as a parameter travels in the request line** (`http_max_uri_size`, 1 MiB by default): a source id (at
+  most 8 192 bytes by the port's bound, `RetrievalChecks.MaxSourceIdBytes`: its key is the namespace's key, `/` and
+  at most 10 923 letters, about 11 KiB of the 131 072 bytes the engine takes of a key in a read, so the engine refuses
+  no key of an id the port admits; a longer id is `invalid` before anything is sent, where before the bound its key
+  travelled, and from about 98 000 bytes of id on the engine refused it with a bare argument error), the words of a
+  query, its vector, the terms of its principals and
   filters (44 characters each, whatever the labels' length), the keys of the owners one statement of `putAll` or
   `outstanding` asks the preferences of (1 000 at the most, 64 characters each with the account adapter's keys).
 - **One answer is bounded** by the engine's answer bound (64 MiB in production): a page of hits with its chunks, a page
@@ -567,6 +571,13 @@ they fail without its environment.
   travels (97 fit a query by words, 48 a query by vectors); which sources a query leaves out whose prefixes do not
   hold its scope, for prefixes of four, five and six bytes. `RetrievalStatementsTest` holds, without a server, that
   the key of every source under a prefix begins with the prefix's beginning of keys, whatever its bytes.
+- **The bound of a source id** (`ClickHouseSourceIdBoundSuite`, one case, beside the three of the contract's
+  `RetrievalContractTest`): the statements of a unit, read on the engine's wire. A call that is refused for an id
+  beyond the bound (`put`, `putAll`, `remove`, `purge`, `purgeAll`, `backfillPublishedOwners`, `visible` for an id
+  and for a hit, the six calls with a claim), in a unit that writes and in one that only reads, sends the unit's
+  opening read and nothing else, for an id of 8 193 bytes and for one of 200 000, beyond what a read of the engine
+  takes of a key; `putAll` of such a source among two others reads the rows of the two by one range before `put`'s
+  refusal; `outstanding` of a held source and such a source sends what it sends for the held source alone.
 - **The search rules** (`ClickHouseSearchSuite`): `words-v1` and the ranking of a corpus held against the in-memory
   index query by query (hits, totals, `pending`, scores); texts of 63 to 409 words, by words and in a hybrid query,
   held against it the same way; account control over preference rows of both shapes. `RetrievalStatementsTest` reads
