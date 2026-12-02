@@ -1266,3 +1266,42 @@ Not made: this task changes only its own files.
 - *The inventory, 7.1, 7.3, 7.4.* The sentences of C1 and C2.
 - *The plan.* The slices of section 7; "Before production use of ClickHouse": collection is designed here, and
   group commit joins the list for Chronicle.
+
+## 11. Amendments from the slices that build this design (added by the integrator; binding where the body differs)
+
+**From A0 (the skeleton, merged 2026-12-02, `f94bc0fe`) and its review.**
+
+- **2.2, keys.** A text in a key is escaped (`%` as `%25`, `/` as `%2F`, the empty text as `%`): Chronicle bounds no
+  user id, and a separator inside a component would let two kinds' ranges overlap. Ids and numbers are as the table
+  gives them.
+- **2.2, three layouts are not settled** (the review's advisory; marked in `ChronicleKinds.scala`):
+  `ch.att` = `<job>/<epoch>/<window>/<attempt>` and `ch.partial` = `<job>/<window>` leave out the run, by which both
+  existing stores key these rows (PostgreSQL's primary key of the attempts is job, run, retry epoch, window,
+  attempt; the partials are read by job, run, retry epoch, window). A rebuild queues an existing job again under a
+  new run without advancing its retry epoch (`ReindexCohort.scala:69`), so as declared the new run would find the old
+  run's authorizations under its prefix: a window that starts with a spent budget or ends
+  `annotation-input-changed`, where both stores start an empty ledger. `ch.cohort` = `<request>/<source>` leaves out
+  the owner of PostgreSQL's (owner, request, source). **A2 puts the run into the keys of `ch.att` and `ch.partial`
+  (and the retry epoch into `ch.partial`), A5 the owner into `ch.cohort`, or each states at the kind what its unit
+  does instead; the layout number is raised with the change.**
+- **2.4, the security epoch** advances by one for each changed user, as PostgreSQL's trigger does, not once a unit.
+- **Row A0 of section 7.** Of the 17 cases of the two contracts, 2 need no later part and run on three legs; the
+  other 15 join the ClickHouse leg with content (A1), jobs (A2), publications (A3) and accounts (A5)
+  (`not-on-clickhouse.txt` in the slice's evidence lists them). A start whose declaration the store holds writes
+  nothing; the first phase has no jobs, tokens, sessions or imperative accounts yet, and the reseed and the two
+  counts raise `NotBuilt` until their slices.
+- **Costs as built:** `security()` and `indexing()` are one reading unit of 2 statements; a start is 12 `CREATE
+  TABLE IF NOT EXISTS` and one unit: 17 statements on an empty store, 14 on a laid-out one, 16 with a changed user.
+
+**From the engine slices, for every adapter slice.**
+
+- A request is bounded at 1,000 fields; a field's value, and so a kind or key, at 131,072 bytes as it travels (14,563
+  characters always fit); a row's JSON line at 536,870,848 bytes; `getAll` at 256 keys and 64 ranges (X2b, X2c:
+  `shared/clickhouse-runtime/README.md`).
+- **The keys of one ClickHouse server are not isolated from each other** (found 2026-12-02; `nix/clickhouse/README.md`,
+  its head): nothing in this design may rest on another service being unable to read Chronicle's database on a shared
+  server. Where the boundary goes is the owner's decision Q309.
+- Collection (section 3) is built in the engine without any grant; who runs a pass follows from Q309. 3.3's deletes
+  name what goes by `IN` with their own `SETTINGS`; a pass waits by `system.mutations`; stage ids without a clock are
+  never collected; the floor rule assumes a server clock that does not step (X1a's findings; the engine's README has
+  the two schedules under "What remains believed").
