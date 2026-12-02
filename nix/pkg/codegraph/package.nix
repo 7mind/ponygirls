@@ -34,7 +34,7 @@ buildNpmPackage {
   npmDeps = fetchNpmDeps {
     inherit src;
     # Hash of the pinned main rev's package-lock.json closure. Refresh on bumps.
-    hash = "sha256-8Jj2u885Qsv/FOwxJbIovFWcMVkOQl2ata+CN1qs/m4=";
+    hash = "sha256-Y2t+Ayb4Hc3CqaxKwY9a8y2DxG44ThaYhX/XfKLAabo=";
   };
 
   nodejs = nodejs_24;
