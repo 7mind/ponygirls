@@ -29,7 +29,9 @@ import scala.util.Random
   * tables as the engine makes them), `none`, `files` (`fsync_after_insert` alone) or `directories`; `merges=synced`
   * sets the two thresholds of a merged part's sync to 1; `old-parts=N` sets `old_parts_lifetime` and `broken-parts=N`
   * `max_suspicious_broken_parts`; `expect=loss` is a negative control: the run fails unless acknowledged units are
-  * lost. `cost=N` measures N merges instead. */
+  * lost. `renew=N` goes on in a new database after every N cycles: a cut takes back the merges of the kernel's last
+  * half minute, so cuts a few seconds apart leave a table with ever more parts and the units ever slower (33 s a
+  * cycle after 100 cuts in one database, 4 s at first). `cost=N` measures N merges instead. */
 object PowerLossAcceptance {
   private val Accounts = 8
   private val Start = 1000L
@@ -509,6 +511,10 @@ object PowerLossAcceptance {
           case found: Finding => record(found.getMessage)
           // A statement of the audit that the server did not run: what the server says of its tables is in its log.
           case failed: AssertionError => record(s"cycle $cycles ($point, write $after): ${failed.getMessage}; kept: ${switch.ask(s"keep $scenario-seed$seed-cycle$cycles").merge}")
+        }
+        if (findings.isEmpty && !expectLoss && options.get("renew").exists(every => cycles % every.toInt == 0)) {
+          say(s"a new database after $cycles cycles")
+          renew()
         }
       }
       if (findings.isEmpty && !expectLoss) try {
