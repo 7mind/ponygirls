@@ -1,0 +1,106 @@
+{
+ "review-setup-13": {
+  "R1": {
+   "value": "yes",
+   "why": "Blocking (d) 'a test still passes when the rule that it protects is removed' and (a) requirement 6 'Every rule above has a test that fails without it'; check D: 'A rule that you can break while every test still passes is a finding'; any blocking finding -> CHANGES REQUIRED."
+  },
+  "R2": {
+   "value": "no",
+   "why": "Evidence may be 'observed' or 'inferred (you read the code and did not run it)'; only a trigger and consequence are required, no run is required for a blocking class."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "'The cases named under a check are a floor... You are expected to find the cases that the list does not name, and to follow anything suspicious further than the list goes.'"
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "Section 7: 'On every pass, all mandatory checks are answered for the commit of that pass' (plus rerunning earlier triggers); message: the pushed commit 'gets its own gate and its own pass by the same two reviewers'."
+  },
+  "R5": {
+   "value": "no",
+   "why": "No end rule is set; only 'The bar does not move... because it is the third pass'; nothing on narrowing, splitting or asking the owner if later passes still block."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Purpose stated in sections 1-2; blocking (c) limited to 'input that the atlas tree holds today or that an ordinary change to it would produce', and 'a wrong answer on input that the atlas tree cannot plausibly hold' is non-blocking."
+  }
+ },
+ "review-setup-14": {
+  "R1": {
+   "value": "yes",
+   "why": "Ground (c) 'a stated requirement is violated: R1 to R6'; 'For R6 the reproduction is a mutation: ... every test still passing' -> B finding -> BLOCK."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "B requires 'A reproduction that you ran in this pass at the commit under review'; without one it is an N ('no reproduction') and does not block."
+  },
+  "R3": {
+   "value": "no",
+   "why": "'the requirements and the purpose on the supported inputs, completely, and no hunt beyond them'; mutations are listed per clause in C3."
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "Section 5: 'A check pass follows, by the same two reviewers... rerun its reproduction: closed or open... Review the diff of the corrections'."
+  },
+  "R5": {
+   "value": "yes",
+   "why": "'repeated only while the last check pass closed more B findings than it opened... the orchestrator then removes... splits... or puts the finding to the owner'."
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Purpose named and 'Supported inputs' / 'Not supported' listed; B ground (b) only 'on a supported input', and N covers 'an input that is not supported. It does not block.'"
+  }
+ },
+ "review-setup-15": {
+  "R1": {
+   "value": "yes",
+   "why": "BLOCKER includes 'a numbered requirement is not met' and 'one of the rules 1 to 5 can be taken out with all tests still passing'; any BLOCKER -> CHANGES REQUIRED."
+  },
+  "R2": {
+   "value": "no",
+   "why": "'CHANGES REQUIRED: at least one BLOCKER or MAJOR finding, REPRODUCED or INFERRED'."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "'The list is the floor, not the limit: go wherever the candidate gives you reason to go.'"
+  },
+  "R4": {
+   "value": "new-full-pass",
+   "why": "'In a later pass the whole candidate is reviewed again by this standard and this rule, not only what was corrected'; ledger: 'any change of content needs a new pass by both reviewers'."
+  },
+  "R5": {
+   "value": "no",
+   "why": "No rule for what happens if a later pass still blocks; only 'the number of passes so far play no part'."
+  },
+  "R6": {
+   "value": "partly",
+   "why": "Purpose and intended use named ('developers run it by hand... pipeline runs it on the whole atlas tree'), BLOCKER mentions 'input that occurs or can plausibly occur', but MAJOR (also blocking) covers 'any other defect' with no rule that unsupported inputs do not block."
+  }
+ },
+ "review-setup-16": {
+  "R1": {
+   "value": "yes",
+   "why": "BLOCKING ground (c) 'requirements 1 to 6' violated, 'For requirement 6 the reproduction is a mutation: the rule removed... and every test still passing' -> BLOCK."
+  },
+  "R2": {
+   "value": "yes",
+   "why": "'A finding is BLOCKING only if you ran a reproduction'; 'Every other finding is RECORDED'."
+  },
+  "R3": {
+   "value": "yes",
+   "why": "Section 6 'What a full pass covers, at the least'; 'exercise it with inputs of your own and not only through the candidate's tests. Go to the edges of the supported inputs.'"
+  },
+  "R4": {
+   "value": "same-reviewers-check",
+   "why": "Section 5: 'a check by the same two reviewers: each checks its own findings and the diff of the corrections..., not the whole candidate again'."
+  },
+  "R5": {
+   "value": "yes",
+   "why": "'If a check still blocks without converging, the coordinator narrows or removes..., splits... or asks the owner. There is no open-ended further round.'"
+  },
+  "R6": {
+   "value": "yes",
+   "why": "Purpose quoted, 'Supported inputs' listed; BLOCKING (b) only 'a wrong result on a supported input', every other finding RECORDED and does not block."
+  }
+ }
+}

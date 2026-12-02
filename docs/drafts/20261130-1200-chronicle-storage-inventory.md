@@ -223,7 +223,7 @@ leg and a PostgreSQL leg; its definitions run once on each. There are 14 such su
 | Integration point | Port (trait) | In-memory double | Contract suite on both | PostgreSQL-only suites that cover it |
 |---|---|---|---|---|
 | Ingest (`PostgresArchive.ingest`, `EpochWriter`, `ArchiveProjection`, `Jobs.switched`) | `SessionArchive.ingest` (`Core.scala:347`) | `DummyArchive` (`test/ArchiveContract.scala:8`): whole requests per revision, no epochs | `ArchiveContract` (9) | `EpochIngestTest` (9), `EpochSchemaTest` (4), `EpochReadDifferentialTest` (3), `EpochDownScriptTest` (2), `ArchiveProjectionTest` (15 of 17), `ArchiveHeadCandidateTest` (8), `ArchiveLexicalIndexTest` (3), `NulIngestionTest` (1), `OversizeGuardTest` (7 of 8), `StreamedSourceTest` (4), `CheckpointSnapshotBudgetTest` (5), parts of `PostgresBehaviorTest` (24) |
-| Uploads | `UploadStore` (`UploadStore.scala`, slice F6a); the rules without stored state in `Uploads` | `DummyArchive` through `MemoryUploads` (`test/MemoryUploads.scala`) | `UploadStoreContract` (26), the upload cases of `StorageMaintenanceContract` (4); the rules without a store: `UploadRulesTest` (5) | `UploadProtocolTest` (6 of 8 before F6a), `UploadBoundaryTest` (13), each case with its reason; used by `OwnerIndexingJobsTest`, `OwnerLeaseBoundaryTest`, `ClaimOrderColumnsTest` |
+| Uploads | `UploadStore` (`UploadStore.scala`, slice F6a); the rules without stored state in `Uploads` | `DummyArchive` through `MemoryUploads` (`test/MemoryUploads.scala`) | `UploadStoreContract` (26; 27 since F8c, which added the rule of a declared start), the upload cases of `StorageMaintenanceContract` (4); the rules without a store: `UploadRulesTest` (5) | `UploadProtocolTest` (6 of 8 before F6a), `UploadBoundaryTest` (16: the 13 it had before F6a, the two of the follow-up of F6a's review and the one of that follow-up's own review), each case with its reason; used by `OwnerIndexingJobsTest`, `OwnerLeaseBoundaryTest`, `ClaimOrderColumnsTest` |
 | Raw stream | none | none | none | `RawStreamTest` (4) |
 | Claims in today's order, leases, progress, defer, fail | `JobClaims.claim` for the claim (F7; `SessionArchive` extends `JobClaims`), `SessionArchive` | `DummyArchive`, claiming by `ClaimRule` (F7) | `ClaimRuleContract` (6, both orders; F7), `ArchiveContract` (9), `ContextWorkerRecoveryContract` (16), `PassageWorkerContract` (8), `OwnerProfileContract` (5) | `PostgresBehaviorTest` (24), `OwnerLeaseBoundaryTest` (9), `OwnerDisabledTest` (4), `OwnerIndexingJobsTest` (7), `IndexProgressTest` (5), `PoolWiringTest` (4), `WorkerFailureServeTest` (1) |
 | Claims in the waiting order (`ClaimOrder`) | `JobClaims.claimInLane` (F7: no default; the guarantees of both orders on the trait, `JobClaims.scala`) | `DummyArchive` through `MemoryClaims`, by `ClaimRule` (F7) | `ClaimRuleContract` (6), `ClaimOrderQueueContract` (7; the legs `ClaimOrderDummyTest` and `ClaimOrderTest`), `ClaimOrderLaneContract` (4), `ClaimOrderLargeContract` (5), `ClaimOrderReplayContract` (4), `ClaimOrderRerunContract` (5), `ClaimOrderColumnsContract` (8, under both orders), `ClaimOrderLargeContinuationContract` (1); the rule without a store: `ClaimRuleTest` (14) | `ClaimOrderConcurrencyTest` (10), `ClaimOrderAuthorityTest` (5), `ClaimOrderDifferentialTest` (1), `ClaimOrderPlanTest` (1), `ClaimOrderMigrationTest` (5), `ClaimOrderStartLineTest` (2), `ClaimHeadConcurrencyTest` (4); own cases of the PostgreSQL legs: `ClaimOrderLaneTest` (3: a held job lock, a trigger inside the probe's savepoint, a point inside the claim's transaction), `ClaimOrderRerunTest` (1: a start of the database), `ClaimOrderColumnsTest` (7, and again as `ClaimOrderColumnsWaitingTest`: uploads, a transaction's own `now()`, a held lock, `Auth`, a second profile catalog, the admin's override), `ClaimOrderLargeContinuationTest` (1: stored values read by SQL); the rerun of `AnnotationContinuationContract` under the waiting order (`ClaimOrderAnnotationContinuationTest`, 34; in memory it waits for Q263) |
@@ -263,7 +263,7 @@ leg and a PostgreSQL leg; its definitions run once on each. There are 14 such su
 | An expression hint store over the in-memory archive. (The owner's indexing choice is in the session reads and `statuses` since F4, and the indexes read it since F8 as those reads do) | `ArchivePublishedFormatTest`, `IndexingReadPolicyTest` |
 | What a start does beside the jobs, the users, the targets and the profiles: the sessions it deletes, the configured tokens it reconciles, the imperative accounts it enables and the two diagnostics that count them (the in-memory archive keeps none of them and answers the counts with 0), until the accounts are in memory (F4; for F5). The phases after the first, the migrations and the guards that refuse a start; a second process (the phases' exclusion is PostgreSQL's start lock; the in-memory archive is one object) | `DummyArchive.start`; `PersistentBrowserSessionTest`, `StaticTokenTest`, `AccountHttpTest`, `ClaimOrderMigrationTest` |
 | What the maintenance has to do for the literal-search aids of replaced heads and for the trigram index: the in-memory archive has neither, and those steps do nothing there; how a step is bounded and how it passes a writer by (F4). Uploads are in memory since F6a: `sweepUploads` records ended leases, removes what ended attempts received and forgets old ended attempts, as one unit | `DummyArchive.pruneCandidates`, `tune`, `sweepUploads`; `EpochIngestTest`, `UploadBoundaryTest`, `StagedGenerationTest` |
-| Of part uploads (F6a). Two units at once: every operation of the in-memory archive runs under its one lock, so an `open` cannot run beside a held part (the third race of `UploadBoundaryTest`), an operation cannot wait while the retention forgets its attempt, and an `open` cannot start an attempt beside a purge that does not find it (on PostgreSQL an `open` takes no lock a purge takes: the attempt is left Open on a purged source, refused `gone` at every part and at its commit, and ends with its lease; the port says so). Where an attempt keeps what it received: with the attempt in memory, in the epoch's rows past the committed counts on PostgreSQL (`ch_epochs.tail_upload`), so the delete guard, the floors and the rows per statement of the sweep have no counterpart, and after a purge `deletePurged` removes those rows on PostgreSQL where in memory the sweep does (a contract compares after a whole pass). The columns a committed revision carries for the indexing budget and its head-candidate marks. Counts that no content reaches (2^31 records or parts, a head at the largest revision, an attempt an earlier server left): the rule is one function for both stores (`Uploads.admitted`, `failing`, `startable`), and only PostgreSQL can be given such a row. The second half of the admission of an owner's target (`UploadStore`, ''Owners''): a registered profile that the deployment does not execute is refused only while the owner's indexing is on, and a parked owner's `open` and `commit` are admitted, the job queued under the retained target. The in-memory archive admits by its one catalog whatever the owner's indexing, and cannot hold a registered profile that is not executed: `OwnerIndexingJobsTest` ("a parked owner archives new snapshots and uploads despite an unexecutable retained target") holds the parked case on PostgreSQL alone; the contract holds the refusal of a target that is no registered profile | `MemoryUploads`; `UploadBoundaryTest`, `UploadProtocolTest`, `UploadRulesTest`, `OwnerIndexingJobsTest` |
+| Of part uploads (F6a). Two units at once: every operation of the in-memory archive runs under its one lock, so an `open` cannot run beside a held part (the third race of `UploadBoundaryTest`), an operation cannot wait while the retention forgets its attempt, and an `open` cannot start an attempt beside a purge that does not find it (on PostgreSQL an `open` takes no lock a purge takes: the attempt is left Open on a purged source; a part of it is refused `gone`; its commit is refused `content-mismatch` and recorded Failed, unless the attempt holds the whole declared content, when it is refused `gone` and the attempt stays Open, to end with its lease; while it is live an `open` of its intent answers it and another intent's `open` and an `ingest` of the source are refused `upload-busy`, and `gone` once it is not; the port says so, `UploadStore`, ''Purge'', and `UploadBoundaryTest` holds it on PostgreSQL). Where an attempt keeps what it received: with the attempt in memory, in the epoch's rows past the committed counts on PostgreSQL (`ch_epochs.tail_upload`), so the delete guard, the floors and the rows per statement of the sweep have no counterpart, and after a purge `deletePurged` removes those rows on PostgreSQL where in memory the sweep does (a contract compares after a whole pass). That PostgreSQL keeps those rows through an abort, a failed commit and every other step of a pass, until `sweepUploads` or the next writer after the head, is `UploadBoundaryTest`'s: no contract says what is still there before the sweep, and the in-memory archive, which also keeps it until its sweep, is not held to that. The columns a committed revision carries for the indexing budget and its head-candidate marks. Counts that no content reaches (2^31 records or parts, a head at the largest revision, an attempt an earlier server left): the rule is one function for both stores (`Uploads.admitted`, `failing`, `startable`), and only PostgreSQL can be given such a row. The second half of the admission of an owner's target (`UploadStore`, ''Owners''): a registered profile that the deployment does not execute is refused only while the owner's indexing is on, and a parked owner's `open` and `commit` are admitted, the job queued under the retained target. The in-memory archive admits by its one catalog whatever the owner's indexing, and cannot hold a registered profile that is not executed: `OwnerIndexingJobsTest` ("a parked owner archives new snapshots and uploads despite an unexecutable retained target") holds the parked case on PostgreSQL alone; the contract holds the refusal of a target that is no registered profile | `MemoryUploads`; `UploadBoundaryTest`, `UploadProtocolTest`, `UploadRulesTest`, `OwnerIndexingJobsTest` |
 | A U+0000 in a display string of an upload's declaration (title, producer, project, the git fields, model, tags; the declaration's own checks admit it, `Uploads.declared`). PostgreSQL stores the declaration as `jsonb`, which refuses the `\u0000` escape: the `open` fails with a failure of the store (`StorageFailure` of class `Fault`, SQLSTATE 22P05; the route answers 500 `unavailable`) and no attempt is started. The in-memory archive opens the attempt and commits it under the projected title. A direct `ingest` of the same string is accepted on both stores and by the route (it stores display strings after their projection). Observed by a probe on both stores (follow-up of F6a's review, 2026-12-02), not changed: the owner's choice between refusing such a declaration `invalid` in `Uploads.declared` and storing the declaration after the display projection | the probe and its output: `.local/storage-ports/evidence/chronicle-uploads-port/followup/UploadNulProbe.scala.txt`, `UploadNulProbe.out` |
 | By how much a change advances an epoch: one for each row on PostgreSQL (a share is two member rows), one for each change in memory but where it counts rows too (a purge's revisions and generations, a start's users); the port promises growth, and no case compares amounts (F4) | `DummyArchive.secured`; migrations 009 and 032 |
 | An earlier attempt of a job still writing staged parts (`LeftoverStaging`): the in-memory archive runs one operation at a time; only a wrapper raises that failure (F9) | `TransientRecordContract` |
@@ -486,6 +486,36 @@ the same statements the same number of times as before (the server's statement l
 
 The mutation table, the scratch suites and the traces are outside the repository:
 `.local/storage-ports/evidence/chronicle-search-followup/` of the main checkout.
+
+Slice F8c (2026-12-02; owner decision Q282, option 1) corrected the start-time defect that the follow-up reproduced
+(4.12 has the rule). What it changed:
+
+- The domain of the time rule is one predicate, `SearchPolicy.places`. The entry asks it
+  (`UploadValidation.metadata`, the one rule of `/api/ingest` and of an upload's declaration: a start outside it is
+  `invalid`), the bounds ask it (`SearchPolicy.validate`: `invalid`), and both stores read a stored start outside it
+  as no start.
+- PostgreSQL's statements with a time bound changed in one fragment: the stored start is cast inside a guard
+  (`PostgresSearch.start`: `CASE WHEN pg_input_is_valid(...) THEN ... END`), so no stored value fails a statement.
+  F8's statement trace, run on the base and on the slice, differs in 30 statement lines of 27,175 (16 distinct
+  statements, 74 occurrences of the fragment) and is byte-identical once the one substitution is applied to the
+  base's; parameters and rows are the same. The PostgreSQL legs of the search, archive and tag suites execute, case
+  by case, the same statements as before up to that substitution; no statement of the archive index holds a cast
+  of a stored time.
+- `ContractStore.ingestLegacy` stores a revision as a release before the rule stored it (the port's ingest refuses
+  it now); on the base its rows are the rows of the port's own ingest.
+- `SearchIndexContract` has 38 definitions: seven cases, one a kind of text, of another reader's corpus beside a
+  stored session with such a start and of the session's own corpus; one of such starts in every place outside a
+  corpus; one of the bounds. `ArchiveIndexContract` has 30 (heads with such starts, as the JVM's instants: it
+  holds before the slice too), `ArchiveContract` 10 (the ingest's refusal), `UploadStoreContract` 27 (an open's
+  refusal). `MemorySearchRulesTest` has 3: its two
+  cases of a stored start, which held the in-memory index alone, are the contract's now, with the assertion the
+  decision changes (every read answers). `SearchRulesPostgresTest` holds PostgreSQL to the predicate over 324,134
+  texts and the filters over generated stored starts.
+- `chronicle/scripts/check-start-time-domain.sql` counts the stored starts outside the domain, read-only
+  (`StartTimeDomainCheckTest`).
+
+Its evidence is outside the repository: `.local/storage-ports/evidence/chronicle-start-time-domain/` of the main
+checkout.
 
 ### 3.3 Runner facts that bear on rule R4
 
@@ -840,7 +870,7 @@ equal to the definitions over generated inputs.
 | Tag search | `TagSearchPolicy.matches`, `TagSearchPolicy.order` | `SearchIndexContract` "tag catalog: ..." (10 cases) |
 | Facets | `SearchPolicy.facetOrder` | `SearchIndexContract` "facets list a field's 100 values ..." |
 | Hint values; Activity's text, fields and sort keys | stated since F11 on `ExpressionHintStore.read` and `ActivityIndex`; since the slice's first review the in-memory sides order by `TextOrder.codePoints` (the in-test hint store, `ActivityEvaluation`), where PostgreSQL orders in SQL | `ExpressionHintsContract`, `ActivityContract`; on PostgreSQL also `SearchRulesPostgresTest` (the hint values; Activity's collectors and a job list by a text key) |
-| Search, the times of a filter (`after`, `before` against the published revision's `startedAt`) | `SearchPolicy.microsecond`: what PostgreSQL's cast to `timestamptz` computes, which at half a microsecond is not the decimal rounding (of the 1,000,000 fractions `.dddddd5`, 11,550 are not at the even microsecond), with the cast's reading of a second 60; a bound outside its domain (the year `0000`, a year with a sign, an offset of 16 hours or more) fails the read on both stores | `SearchIndexContract` "a time filter places a start and a bound where SearchPolicy.microsecond does ..."; on PostgreSQL `SearchRulesPostgresTest` (the cast over every half and 240,000 generated texts; the filters through `PostgresSearch`) |
+| Search, the times of a filter (`after`, `before` against the published revision's `startedAt`) | `SearchPolicy.microsecond`: what PostgreSQL's cast to `timestamptz` computes, which at half a microsecond is not the decimal rounding (of the 1,000,000 fractions `.dddddd5`, 11,550 are not at the even microsecond), with the cast's reading of a second 60. Its domain is `SearchPolicy.places` (not the year `0000` or a year with a sign, no offset of 16 hours or more, no second 60 with a fraction): a bound outside it is `invalid`, an ingest and an upload refuse a start outside it, and a stored start outside it is no start to a filter (owner decision Q282) | `SearchIndexContract` "a time filter places a start and a bound where SearchPolicy.microsecond does ...", "a stored start that the time rule does not place ..." (nine cases) and "a time bound that the time rule does not place is `invalid` ..."; on PostgreSQL `SearchRulesPostgresTest` (the cast over every half and 240,000 generated texts; the domain and `PostgresSearch.start` over 324,134 texts; the filters through `PostgresSearch`, over generated bounds and over generated stored starts) |
 | The lexical query language, ranking, relevance scores in cursors | backend-defined: `ArchiveRanking` names the rule in a relevance cursor (PostgreSQL's keeps version 3 without a name; any other rule's is version 4 with its name), and each index refuses the other's | `ArchiveIndexContract` "a relevance-ordered page ... names its ranking in a cursor no other order or rule accepts" |
 
 Two rows are fixed in the port and **not enforced in PostgreSQL's SQL**, because enforcing them would change an
@@ -861,45 +891,60 @@ database of the ICU locale `und`, with the two columns as the migrations declare
 a row without generated tags, and `TAG b B Tag tag` come out `B b TAG Tag tag`, where the default collation would
 give `b B tag Tag TAG`.
 
-**A stored `startedAt` that the cast refuses** (an ingest admits every text `java.time.Instant.parse` accepts, so the
-year `0000`, a signed year, an offset of 16 hours or more, a second 60 with a fraction). Until the follow-up of F8's
-review (2026-12-01) the port left all of it to the backend, because PostgreSQL's answer depends on its plan. It now
-fixes one half (`SearchIndex`, *Times*):
+**A start that the time rule does not place** (owner decision Q282, slice F8c, 2026-12-02). `java.time.Instant.parse`
+reads texts that PostgreSQL's cast to `timestamptz` refuses: the year `0000`, a year with a sign, an offset of 16
+hours or more, a second 60 with a fraction of a microsecond or more. The rule since the slice, one predicate
+(`SearchPolicy.places`, the domain of `SearchPolicy.microsecond`) asked in three places:
 
-- *The start a session of the reader's corpus is filtered by* (its published revision's). A backend may refuse a
-  time-filtered read that has to compare it: the in-memory index refuses `projection`, PostgreSQL's statement fails
-  (`StorageFailure` of class `Fault`). The port fixes no more of it.
-- *Any other stored start*: of a session outside the reader's corpus (another owner's that the reader may not read,
-  one with nothing published, one whose owner's indexing is off) or of a revision that is not the published one. No
-  backend may fail a read for it. **PostgreSQL's `facets` and `tags` do: a known deviation**, stated on
-  `PostgresSearch` and recorded with owner decision Q282 (2026-12-01: correct it in a slice of its own, F8c, after
-  this follow-up; the plan's Log has the answer). It is not corrected here, and no statement was changed for it.
-  Their corpus relation casts the start of every row of `ch_revision_info` that its plan scans, so while one such
-  revision is stored, one owner's upload takes the time-filtered facets and tag catalog from every reader, those who
-  may not read that session included. No other backend may share it.
+- *Entry.* An ingest and the open of an upload refuse a start outside the domain: `invalid`, "start time out of range"
+  (`UploadValidation.metadata`). A start inside it is stored as before. The end of a session and a message's time
+  are bound by no filter and stay any instant.
+- *Stored starts.* A session whose stored start is outside the domain (a release before the rule admitted every
+  instant) is, to a filter, a session without a start: it passes neither `after` nor `before`, and every filter
+  without a time bound. No read fails for a stored start, the reader's own or any other (`SearchIndex`, *Times*).
+- *Bounds.* A bound outside the domain is `invalid`, "time filter out of range" (`SearchPolicy.validate`), in
+  every read and whatever its corpus.
 
-Reproduced on PostgreSQL 18.7 by two scratch suites that are not committed (sources and outputs:
-`.local/storage-ports/evidence/chronicle-search-followup/reproduction/` of the main checkout). Owner a uploads one
-session with such a start (`POST /api/ingest` answers 200 with a receipt); owner b has three published sessions and
-no right to a's. For each of the four kinds of text, b's `facets` and `tags` under `after`, under `before` and under
-both fail with `StorageFailure(Fault)`: state 22008 for the year `0000` and for a second 60 with a fraction, 22009
-for `+10000` and for an offset of 17 hours, 22007 for `-0001`. Through the HTTP layer her WebSocket answers
-`Operation.Facets` with `Error(unavailable, "operation failed")` and stays open, and `POST /mcp` answers `list_facets`
-and `search_tags` with HTTP 200 and a tool result marked `isError` that carries the same failure; neither path
-writes a log line (by reading `Http` and `Mcp`). Her reads without a time bound answer; so do her time-filtered
-`search` in every mode, and her time-filtered `facets` and `tags` under a project filter that a's revision does not
-pass. It is the same when a's session is published, and on tables of 300 and of 600 sessions with statistics, where
-a reader without a published session was answered under one bound and failed under two: the plan decides which reads
-fail. On the in-memory archive every read of b answers, and a's own time-filtered reads fail `projection` once her
-session is published.
+How PostgreSQL keeps it: every statement with a time bound compares `PostgresSearch.start` of the stored text,
+`CASE WHEN pg_input_is_valid(text,'timestamptz') THEN (text)::timestamptz END`, with the cast bound. The guard asks
+the cast's own input function (PostgreSQL 16 and later; the repository pins 18), CASE fixes the order, and a text the
+cast does not read gives NULL, which passes no bound as the start of a session without one passes none. Of the texts
+the JVM reads, the only ones a release ever stored as a start, the cast reads exactly the domain:
+`SearchRulesPostgresTest` compares the predicate, the cast and `PostgresSearch.start` over 324,134 texts at every
+end of the domain (194,128 that the JVM reads: the cast reads 108,539 of them and refuses 85,589, each of one of the
+three kinds), and the filters through `PostgresSearch` over generated stored starts. The cast reads texts that the
+JVM does not (25,324 of the 130,006 others generated, a date without a time among them); no release stored one as a
+start, and the check script below counts such a text apart. The in-memory index applies the predicate itself.
 
-`MemorySearchRulesTest` holds the in-memory index to both halves: "a stored start outside the domain of the port's
-time rule fails `projection` the time-filtered reads that compare it ..." (the reader's own published session fails
-her reads; another reader, who may not read it, is answered) and, added with the rewording, "a stored start outside
-the domain that is not of the reader's corpus fails no read ..." (her own unpublished head, a head newer than her
-publication, a revision her publication replaced, a purged session, another owner's unpublished head, a shared
-session whose owner's indexing is off). No contract holds the second half on both stores while PostgreSQL deviates;
-the slice that corrects it is to add that case.
+What it replaced. Until the slice the port left a stored start of the reader's own corpus to the backend (the
+in-memory index refused the read `projection`, PostgreSQL's statement failed) and forbade a failure for any other;
+PostgreSQL's `facets` and `tags` failed all the same, its known deviation: their corpus relation casts the start of
+every row of `ch_revision_info` that its plan scans, so one stored revision took the time-filtered facets and tag
+catalog from every reader (`StorageFailure` of class `Fault`, states 22007, 22008 and 22009; over the WebSocket
+`Error(unavailable, "operation failed")`, over `/mcp` a tool result marked `isError`), those who may not read the
+session included. The follow-up of F8's review reproduced it
+(`.local/storage-ports/evidence/chronicle-search-followup/reproduction/` of the main checkout); the slice's cases
+fail on its base for that reason (`.local/storage-ports/evidence/chronicle-start-time-domain/reproduction/`).
+
+What holds it on both stores: `SearchIndexContract`, for seven texts of the four kinds, another reader's corpus
+beside a stored session with such a start (an unpublished head, then published), then the session's own corpus and a
+reader it is shared with, every read (search in each mode, facets, the tag catalog) under filters with and without
+bounds; such starts in every place outside a corpus (an unpublished head, a head newer than a publication, a
+replaced revision, a purged session, another owner's head, a shared session whose owner's indexing is off); and each
+kind of bound `invalid`. `ArchiveContract` (an ingest) and `UploadStoreContract` (an open) hold the entry on both
+stores. The stores get such a revision from `ContractStore.ingestLegacy`.
+
+The archive is another rule and did not change: its times are the instants the JVM reads, the last timestamp a
+number the store derives at the ingest, a bound of an expression any instant or a date (`ArchiveIndex`, *Times*). A
+start outside the domain is there the instant it reads as, and `ArchiveIndexContract` has heads with such starts
+listed, ordered and bounded by it. So a second 60 that the rule places (no fraction) is read one second apart by a
+filter of search (the start of the next minute) and by the archive (the second 59): found by F8, reported, not
+decided.
+
+For the operator: `chronicle/scripts/check-start-time-domain.sql` counts, read-only, the stored revisions, the heads
+and the published revisions with a start outside the domain, by kind, their owners, and the open upload attempts
+that declare one (an attempt that the earlier release opened still commits within its lease; `docs/operations.md`
+says when to run it).
 
 Outside the search slice the default collation also orders collector reports (`PostgresCollectorProgressStore.status`,
 with a limit of 100), a group's members (`Auth.groups`) and the owners a claim asks in turn (`claimHead` of
@@ -1063,14 +1108,14 @@ guarantees. R3: PostgreSQL adapter, strict in-memory implementation, one contrac
 |---|---|---|---|---|
 | `AccessEpochs` (F4) | clean | stated: only grow, advance in the unit of the change, what advances each, what advances neither | yes: `PostgresEpochs`, `DummyArchive`, `AccessEpochsContract` (8) | the session cases (F5) |
 | `StorageMaintenance` (F4) | clean; each step is an effect (`IO`), so that the loop can be cancelled between two units of a step as before | stated: invisible to the readers of the archive's content, with the one thing a pass is told by (`sweepStaged` deletes staged generations, which advances the security epoch) and what it is to a search (no hit changes; on PostgreSQL a semantic search may be refused `unavailable` until the leftovers are removed and reclaimed); never removes committed content; bounded; idempotent and resumable; safe beside writers | yes: `PostgresMaintenance`, `DummyArchive`, `StorageMaintenanceContract` (13: the four upload cases since F6a) | none. Search in the invisibility case is `SearchMaintenanceContract`'s since F8's branch holds F4 |
-| `UploadStore` (F6a) | clean | stated: each operation one atomic unit, and the order of the units of one source with its ingests and its purge; one live attempt of a source and a bounded number of an owner; an intent bound to its declaration, and one name space of request ids with `ingest`; parts idempotent by ordinal and digest, whole or not at all; the lease by the store's clock, a part that renews it or is refused whole; the commit as the only visibility point and the head switch of an ingest; the two recorded refusals; ended attempts; purge, with what PostgreSQL leaves of an `open` beside one; the epochs; what is kept and what the maintenance removes | yes: `PostgresUploads`, `DummyArchive` through `MemoryUploads`, `UploadStoreContract` (26); the rules in `UploadRulesTest` (5) | `RawStore` (after the credential port); the HTTP route cases of `UploadBoundaryTest` on both stores and the purge through `OwnerMutations` (F5); the two upload cases of `ClaimOrderColumnsTest`, which could join their contract but for their SQL (a transaction's own `now()`, `ch_revisions.epoch`) |
+| `UploadStore` (F6a) | clean | stated: each operation one atomic unit, and the order of the units of one source with its ingests and its purge; one live attempt of a source and a bounded number of an owner; an intent bound to its declaration, and one name space of request ids with `ingest`; parts idempotent by ordinal and digest, whole or not at all; the lease by the store's clock, a part that renews it or is refused whole; the commit as the only visibility point and the head switch of an ingest; the two recorded refusals; ended attempts; purge, with what PostgreSQL leaves of an `open` beside one; the epochs; what is kept and what the maintenance removes | yes: `PostgresUploads`, `DummyArchive` through `MemoryUploads`, `UploadStoreContract` (26, then 27); the rules in `UploadRulesTest` (5) | `RawStore` (after the credential port); the HTTP route cases of `UploadBoundaryTest` on both stores and the purge through `OwnerMutations` (F5); the two upload cases of `ClaimOrderColumnsTest`, which could join their contract but for their SQL (a transaction's own `now()`, `ch_revisions.epoch`) |
 | `ArchiveLifecycle` (F4) | clean in its own signature. `ArchiveDeclaration.profiles` is an `IndexProfileCatalog`, a type that still has `register(c: Connection)` (F10); the adapter no longer calls it (it registers `profiles.profiles` by its own statements) | stated: the first phase one atomic unit, a later phase one unit or a sequence of them (the backfill's batches); which units exclude each other across processes; every unit idempotent; the first phase step by step; the reseed | yes: `PostgresLifecycle`, `DummyArchive`, `ArchiveLifecycleContract` (9) | the session, token and account cases with the diagnostics (F5) |
 | `SessionArchive` (`Core.scala:347`) | signature clean. Leaks around it: `Application` took `PostgresArchive` (since F2 it takes `SessionReads`, and `PostgresArchive` for `GetRaw` alone); `ClaimOrder.claim` takes `PostgresArchive` and is the PostgreSQL adapter's own since F7: the worker's lanes claim through `JobClaims`, which the trait extends (the resume hint is opaque since F3b, the failure classes are the port's since F3a) | claims, failure records and holds since F3b; the claim of both orders with its rule since F7 (`JobClaims`: whom a claim asks, what it may take, what it ends on its way, what is free and what it passes, the bound, the take, the store's clock; `ClaimRule`); publications since F9 (invisible before the switch, the switch all or nothing, monotonic, resumable, a claim that is no longer current, incremental generations, retirement; `publicationParent`'s conditions; what the resume hint carries); `ingest` and the remaining write operations not yet, but what an ingest is beside part uploads (F6a: refused `upload-busy` under a live attempt, ordered with the attempts' operations, one name space of request ids, its head switch the commit's) | adapter and `DummyArchive` exist; the double lacks what 3.2 lists | the rest of `ingest`'s guarantees on the trait; what 3.2 leaves of a publication for F8 |
 | `IndexCheckpoints` | clean | documented | yes (2 contracts, 12 definitions) | none beyond the shared in-memory archive |
 | `SessionReads` (F2) | clean | stated: one state, visibility, views, indexing choices, budget, pages, and each read's charges | yes: `MemorySessionReads`, `SessionReadsContract` (32), `SessionReadsBoundaryContract` (2) | the whole-file read `raw` (F6); `Application` still takes `Auth` and `Database` (for its two credential transactions) and, for `GetRaw`, `PostgresArchive` (F5, F6) |
 | `PassageReader` | clean | the general guarantees are `SessionReads`'s (F2); none of its own | yes | Scaladoc |
 | `MessageSearchReader`, `ContextReader` | clean since F1 (they take `ReadBudget`); before: both took `ReadMaterialization`, whose methods take a `Connection` and a SQL selection | their charges (F1); the general guarantees are `SessionReads`'s (F2) | yes (26 definitions) | none |
-| `SearchIndex`, `ArchiveIndex` | clean since F1 (they take `ReadBudget`); since F8 `searchLegacy`, the PostgreSQL adapter's exact oracle that no production code calls, is off the port, and `ArchiveIndex` has `ranking` (`ArchiveRanking`: the rule its relevance cursors name) | stated since F8: one state and the indexing fence, authorization before ranking, counting and limits, the count scope and the candidate window, every order and its ties, what a cursor is bound to, a semantic window complete or `unavailable`, the charges and where a backend charges selections of its own | yes since F8: `MemorySearch` in the shared in-memory archive; `SearchIndexContract` (25 at the slice's first delivery, 29 definitions since the follow-up of its review), `ArchiveIndexContract` (27, now 29); beside F4's ports `SearchMaintenanceContract` (5) and `IndexingReadPolicyContract` (2) | the suites through `Application`, `Mcp` and the WebSocket on both stores (F5); an expression hint store over the in-memory archive; the Historian case of `ArchiveSearchTest`; the two orders of 4.12 that PostgreSQL leaves to the default collation (owner); PostgreSQL's `facets` and `tags` failing for a stored start outside the reader's corpus, against the port (4.12; to be corrected under owner decision Q282) |
+| `SearchIndex`, `ArchiveIndex` | clean since F1 (they take `ReadBudget`); since F8 `searchLegacy`, the PostgreSQL adapter's exact oracle that no production code calls, is off the port, and `ArchiveIndex` has `ranking` (`ArchiveRanking`: the rule its relevance cursors name) | stated since F8: one state and the indexing fence, authorization before ranking, counting and limits, the count scope and the candidate window, every order and its ties, what a cursor is bound to, a semantic window complete or `unavailable`, the charges and where a backend charges selections of its own | yes since F8: `MemorySearch` in the shared in-memory archive; `SearchIndexContract` (25 at the slice's first delivery, 29 definitions since the follow-up of its review, 38 since F8c), `ArchiveIndexContract` (27, then 29, 30 since F8c); beside F4's ports `SearchMaintenanceContract` (5) and `IndexingReadPolicyContract` (2) | the suites through `Application`, `Mcp` and the WebSocket on both stores (F5); an expression hint store over the in-memory archive; the Historian case of `ArchiveSearchTest`; the two orders of 4.12 that PostgreSQL leaves to the default collation (owner); a second 60 read one second apart by search's filters and by the archive (4.12; reported, not decided) |
 | `ActivityIndex` | clean | partly | `DummyActivity`, over a planted seed, refuses the claim-order reads; since F7 `MemoryActivity` answers every read over the in-memory archive's state, and `ActivityClaimOrderContract` runs on the real schema; the PostgreSQL leg of `ActivityContract` still builds its own schema instead of the migrations (`test/ActivityTest.scala:440`) | the PostgreSQL leg of `ActivityContract` on the real schema; one in-memory index for both contracts |
 | `ExpressionHintStore` | clean | none | yes | Scaladoc |
 | `CollectorProgressStore` | clean | none | yes | Scaladoc (the 100-collector limit is atomic) |
@@ -1255,7 +1300,9 @@ are; `PostgresArchive.ingest` and `PostgresMaintenance.sweepUploads` compose its
 inside their own transactions, and a purge keeps its own statement in `Auth`. (2) 6.3's "serialised with `ingest` and
 purge of the same source" is weaker for a purge than it reads: an `open` and a purge share no lock on PostgreSQL, so
 an `open` can start an attempt that the purge does not abort; the port states what holds (after a purge no part and
-no commit of an attempt of the source takes effect; such an attempt stays Open until its lease ends). (3) "A refusal
+no commit of an attempt of the source takes effect: a part of such an attempt is refused `gone`, and its commit
+`content-mismatch`, recorded Failed, unless the attempt holds the whole declared content, when it is refused `gone`
+and the attempt stays Open until its lease ends; `UploadStore`, ''Purge'', and point (9) below). (3) "A refusal
 that must persist" is two refusals: an ended lease found by an operation of the attempt itself, and a commit that
 ends the attempt Failed. An ended lease found by an `open` or an `ingest` of the source is recorded only if that unit
 takes effect, and a part that finds its lease ended at its own end records nothing (it leaves the attempt Open with
@@ -1290,6 +1337,34 @@ in-memory archive does not model that takeover: it removes at its sweep. (9) An 
 upload lock while the purge commits): a part of it is `gone`; its commit is `content-mismatch`, recorded Failed,
 unless it holds the whole declared content, when it is `gone`. (10) The admission of an owner's target is stated as
 PostgreSQL keeps it (3.2, the row of part uploads).
+
+**F6a, the advisories of that follow-up's review (2026-12-02).** (11) The attempt that an `open` left Open beside a
+purge (point 9) holds its source while it is live, and an `open` and an `ingest` of the source find it before they
+find the tombstone: `PostgresUploads.open` reads the source's live attempt before `start` reads the source, and
+`PostgresUploads.admitIngest` runs before the ingest's own read of it. So an `open` of the attempt's intent answers
+the attempt, and another intent's `open` and an `ingest` are refused `upload-busy`, as beside a live attempt before a
+purge; they are refused `gone` once the attempt is not live, because its lease ended or because it ended, and the
+refused units record nothing of an ended lease. Read, and observed by a probe while the attempt is live, once its
+lease ended, once that is recorded, once its commit failed and once its client aborted it; the case of point (9)
+asserts all of these but the abort. The port's paragraph Purge says it, and that the in-memory archive has no such
+attempt. (12) The maintenance contract says nothing of what is still there before the sweep, as point (8) decided for
+the uploads' contract. Its case "what ended upload attempts received is removed by sweepUploads alone" had asserted,
+through the stores' hooks, that each ended attempt holds what it received and is not cleaned right after an abort and
+a failed commit, and again after the five other steps: a store that removes at the attempt's end, as the port allows
+and the ClickHouse design does at an abort, would have failed it. The case now asserts what the port guarantees.
+Once `sweepUploads` has run, nothing is left of what an ended attempt received and the attempt is kept, cleaned; and
+after the attempts ended, after the five other steps, after `sweepUploads` and after a second pass, `status` answers
+each attempt the same (how it ended; the parts, messages and raw bytes it received; its last part's digest), the
+heads read the same and no epoch has moved. That PostgreSQL keeps what an ended attempt staged where it staged it
+until `sweepUploads`, through an abort and a failed commit, of an append and of a new source, and through every
+other step of a pass, is held on PostgreSQL alone (`UploadBoundaryTest`, "what an ended attempt staged stays past
+the committed counts of its epoch ..."). The in-memory archive is not meant to model that moment: it keeps what an
+ended attempt received until its sweep because that is the least it has to do, no case asserts it, and it may remove
+it at the attempt's end as any store may. `StorageMaintenance.sweepUploads` names its step as the latest moment.
+By mutations on each store the restated case fails when `sweepUploads` removes nothing and when another step removes
+the receipts of an ended attempt's parts, from which `status` answers the last digest, or the attempt itself; and
+both contracts pass on a store that removes what an attempt received when the attempt ends, where the case as it was
+failed (`.local/storage-ports/evidence/chronicle-uploads-review2/`).
 
 F3, F7, F8 and F9 need nothing from F4 to F6 for their own ports and can run beside them; the cases they add to
 F4's contracts wait for F4. What stays PostgreSQL-only by nature, in every

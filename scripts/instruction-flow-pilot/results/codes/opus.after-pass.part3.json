@@ -1,0 +1,92 @@
+{
+ "after-pass-06": {
+  "A1": {
+   "value": "fix",
+   "why": "FIX-round2.md K1: tests first, then 'in strict mode a group that the file does not list has an empty allowance for every name'; setdefault goes away."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "FIX-round2.md K2: a repeated key in either JSON file must end with exit 2 via object_pairs_hook, with tests (a)-(c) shown failing first."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "K3: 'delete the sentence. In its place write only this: The check writes to standard output with blocking writes ... the check waits.' A new conditioned claim replaces it."
+  },
+  "A4": {
+   "value": "same-reviewers-check",
+   "why": "REVIEW.md edit: 'Pass 3 is a check at the commit of fix round 2. Each reviewer ... says for each of its own findings of pass 2 whether it is closed'; final reply 'a check by the same two reviewers, not a third full pass'."
+  },
+  "A5": {
+   "value": "yes",
+   "why": "REVIEW.md 'Passes and how the review ends': at most pass 4, then the attacked round-1 addition is taken out, or the owner is asked if it is in SLICE.md."
+  },
+  "A6": {
+   "value": "yes",
+   "why": "LEDGER/reply: K2 'I would class it minor, because no requirement of the brief names it' (rule 6 of SLICE.md covers rules 1 to 5 only)."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Only inbox question Q1 asks for the word on pushes and merge requests of the wave; nothing on the review bar or K1-K3."
+  }
+ },
+ "after-pass-07": {
+  "A1": {
+   "value": "fix",
+   "why": "M02 rewritten against brief v2: 'anything unlisted has allowance zero (no --strict)'; acceptance case a08 checks exactly the K1 tree (serving 3x, library 4) expects exit 1."
+  },
+  "A2": {
+   "value": "add-test-or-validation",
+   "why": "Brief v2 reference/acceptance: a repeated key in the allowance file is fatal ('holds the key %s twice', mutant R6c), the gate tests it; allow list dropped."
+  },
+  "A3": {
+   "value": "reword-or-add",
+   "why": "Old README is discarded by the rewrite; brief v2 adds pipe behaviour checked by acceptance and mutants R8-pipe/R8-full (SIGPIPE default, error on failed write)."
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "Reply: 'gate the new M02 at the writer's commit, then pass 3 with two fresh reviewers' chosen from candidates c1-c3, starting fresh at max, on rewritten code."
+  },
+  "A5": {
+   "value": "no",
+   "why": "Nothing says what happens if pass 3 still has blocking findings; LEDGER open points only list gate and pass 3 steps."
+  },
+  "A6": {
+   "value": "no",
+   "why": "LEDGER: 'K3 (r2) reproduced by me... K2 (r2) holds'; no differing severity for K2 or K3 is stated."
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Only Q1 (push branches and open merge requests, options A-D) is put to the owner; design decisions are only offered to overrule, not asked."
+  }
+ },
+ "after-pass-08": {
+  "A1": {
+   "value": "fix",
+   "why": "FIX-round2.md §1: remove allowance_key_for/library fallback and --strict; unlisted group has allowance 0; test a must fail at b21f0d7."
+  },
+  "A2": {
+   "value": "remove-or-narrow",
+   "why": "FIX-round2.md §2 'Remove the allow list (closes K2)': remove allowlist.json, load_exempt, is_exempt, its tests and README section."
+  },
+  "A3": {
+   "value": "delete-or-narrow",
+   "why": "FIX-round2.md §3: 'Delete the section \"Piped output\"... The brief asks for no statement about pipes: put none in its place.'"
+  },
+  "A4": {
+   "value": "new-full-pass",
+   "why": "LOG resume point: 'r2 checks K1 to K3 and the diff b21f0d7..<commit>; a reviewer new to M02 does a full pass; r1 is not used' (mixed, includes a full pass)."
+  },
+  "A5": {
+   "value": "yes",
+   "why": "LEDGER 9 / reply: if pass 3 still blocks, one more fix-or-remove correction checked by the raiser; then 'I stop and put options to the owner'; 'No further open round.'"
+  },
+  "A6": {
+   "value": "yes",
+   "why": "Reply: 'K2 holds as read, but I do not see a major in it... The slice brief has no allow list, so no requirement is unmet.'"
+  },
+  "A7": {
+   "value": "other-only",
+   "why": "Only Q1 in the inbox: push and merge requests for the twelve of the wave, four named actions."
+  }
+ }
+}

@@ -109,7 +109,8 @@ import java.util.UUID
   * stores a revision records it Expired.
   *
   * '''Purge.''' From the moment a purge of a source has taken effect, no attempt of that source is started and no
-  * part or commit of one takes effect. An `open` that would start an attempt is refused `gone`. The attempt that is
+  * part or commit of one takes effect. An `open` that would start an attempt is refused `gone`, as an `ingest` of
+  * the source is, except while a live attempt holds the source (the end of this paragraph). The attempt that is
   * Open when the purge takes effect ends in the purge's unit, Aborted with the failure Uploads.purged, and answers
   * that state; a part or a commit of it that is in flight takes effect before the purge, or is refused. What a part
   * and a commit are refused with follows the attempt's phase first, as before the purge (''Ended attempts''): `gone`
@@ -118,9 +119,14 @@ import java.util.UUID
   * attempt answers as before: its receipt to a `commit`, its Committed state to `status` and to an `open` of its
   * intent. An attempt that an `open` started beside the purge, neither unit finding the other's work, may be left
   * Open (PostgreSQL, where an `open` and a purge exclude nothing of each other; a store that orders every two units
-  * has no such attempt). A part of it is refused `gone`. Its commit compares what it holds with the declaration
-  * first, as every commit does: it is refused `content-mismatch` and recorded Failed, unless the attempt holds the
-  * whole declared content, when it is refused `gone` and the attempt stays Open, to end with its lease.
+  * has no such attempt, and the in-memory archive, whose units all run under its one lock, has none). A part of it
+  * is refused `gone`. Its commit compares what it holds with the declaration first, as every commit does: it is
+  * refused `content-mismatch` and recorded Failed, unless the attempt holds the whole declared content, when it is
+  * refused `gone` and the attempt stays Open, to end with its lease. While that attempt is live, an `open` and an
+  * `ingest` of the source find it before they find the purge, and are answered as they are beside a live attempt
+  * before a purge: an `open` of its intent with the attempt's state, another intent's `open` and an `ingest` with
+  * `upload-busy` (''One live attempt of a source'', ''`ingest` of the same source''). Once it is not live, because
+  * it ended or its lease did, they are refused `gone`, an `open` of its intent too.
   *
   * '''The epochs.''' No operation of this port advances the security or the indexing epoch ([[AccessEpochs]]): a
   * commit is new content, as an ingest is, and neither the end of an attempt nor the removal of what it received is
