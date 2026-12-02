@@ -9,6 +9,7 @@ import { inertNetworkServices } from './fixtures/task-network.mjs';
 import { checkpoints, historyText } from '../src/report.ts';
 import { COMMENT_RESPONSE, COMMENT_RESPONSE_TYPE, COMMENT_TYPE, COMMENTS_TYPE, savedComments, undeliveredComments } from '../src/comments.ts';
 import { INQUIRY, INQUIRY_TYPE, RESUME_TYPE, STATE_TYPE, stateOnBranch } from '../src/state.ts';
+import { QuestionsPanel } from '../src/questions-view.ts';
 
 const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const assistant = (text, stopReason = 'stop') => ({ role: 'assistant', content: [{ type: 'text', text }], stopReason, usage, api: 'openai-completions', provider: 'fixture', model: 'fixture', timestamp: 1 });
@@ -99,7 +100,7 @@ function fixture(t) {
 // Specified Behavioral-Active / Blackbox-Group: public extension events and commands over the real in-memory session tree.
 test('questions commands add, list and remove durable questions without touching cadence state', async t => {
   const f = fixture(t);
-  await f.command('questions');
+  await f.command('questions list');
   assert.match(f.notifications.at(-1)[0], /No Cuckoo standing questions/);
   await f.command('questions add   What did you verify   since the last checkpoint? ');
   assert.equal(f.questions().length, 1); assert.equal(f.questions()[0].question, 'What did you verify since the last checkpoint?');
@@ -131,6 +132,32 @@ test('questions commands add, list and remove durable questions without touching
   assert.equal(f.completions('questions add '), null, 'question text is user input, not a preset');
 });
 
+test('questions without a further word opens the pane in a terminal and prints the list elsewhere', async t => {
+  const f = fixture(t);
+  await f.command('questions add Asked everywhere?');
+  const shown = f.command('questions'); await tick();
+  assert.equal(f.views.length, 1); assert.equal(f.views[0].closed, false);
+  const pane = f.views[0].component;
+  assert.ok(pane instanceof QuestionsPanel);
+  const text = () => pane.render(108).map(line => line.replace(/\x1b\[[0-9;]*m/g, '').trimEnd());
+  assert.match(text()[0], /^── Cuckoo standing questions   session   project   global  ─+ 1 asked at every checkpoint ──$/);
+  assert.match(text()[2], /^▌ \[x\] Asked everywhere\?\s+global  inherit   on · global$/);
+  // Switched off for this session and saved: the session's records take it, the global store is not written.
+  const notified = f.notifications.length;
+  pane.handleInput(' '); pane.handleInput('\x13');
+  assert.match(text()[0], /0 asked at every checkpoint/);
+  assert.deepEqual(f.manager.getBranch().at(-1).data.enabled, { [f.questions()[0].id]: false });
+  assert.equal(f.notifications.length, notified, 'the pane shows the result; no notice is added');
+  pane.handleInput(ESCAPE); await shown;
+  assert.equal(f.views[0].closed, true);
+  f.boundary(assistant('work')); await f.command('inquire now');
+  assert.deepEqual(stateOnBranch(f.manager.getBranch()).pending.questions, [], 'the next inquiry asks what is on now');
+  f.ctx.mode = 'rpc';
+  await f.command('questions');
+  assert.equal(f.views.length, 1);
+  assert.match(f.notifications.at(-1)[0], /^Cuckoo standing questions: 0 of 1 asked at every checkpoint\n  q-\w+ \(global, off · session\): Asked everywhere\?\n/);
+});
+
 test('interactive add and remove prompt for the missing argument; cancelling changes nothing', async t => {
   const f = fixture(t);
   f.inputs.push(undefined); await f.command('questions add'); assert.equal(f.questions().length, 0);
@@ -160,7 +187,7 @@ test('project questions live in the trusted project directory and are asked afte
   const pending = stateOnBranch(f.manager.getBranch()).pending.questions;
   assert.deepEqual(pending.map(item => [item.scope, item.question]), [['global', 'Global question?'], ['project', 'Project question?']]);
   f.trust(false);
-  await f.command('questions');
+  await f.command('questions list');
   assert.doesNotMatch(f.notifications.at(-1)[0], /Project question\?/); assert.match(f.notifications.at(-1)[0], /ignored: untrusted project/);
   await f.command(`questions remove ${stored.questions[0].id}`);
   assert.equal(f.notifications.at(-1)[1], 'error');

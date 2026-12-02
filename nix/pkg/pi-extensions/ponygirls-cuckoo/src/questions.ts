@@ -226,8 +226,11 @@ export function applyQuestionChanges(layer: QuestionLayerContent, scope: Questio
       defined(change.id);
       questions = questions.filter(item => item.id !== change.id);
       delete enabled[change.id];
-    } else if (change.enabled === null) delete enabled[storedId(change.id)];
-    else enabled[storedId(change.id)] = change.enabled;
+    } else {
+      // A question is on in its own layer unless that layer switches it off: there, on is the absence of a switch.
+      const inherit = change.enabled === null || (change.enabled && questions.some(item => item.id === change.id));
+      if (inherit) delete enabled[storedId(change.id)]; else enabled[storedId(change.id)] = change.enabled;
+    }
   }
   return validateLayer({ questions, enabled });
 }
