@@ -50,7 +50,7 @@ final class RowChecksSuite extends munit.FunSuite {
   }
 
   test("a message: an agent's description exactly when an agent session sent it; a Chat message has a sender and no event; a System message has an event, no recipient and no reply, a sender exactly when it records a topic and a body only then; each recipient once") {
-    assertEquals(Vector(said, said.copy(to = Vector(toBob)), spoken, topic, archived, archived.copy(event = Some(SystemEvent.Unarchived))).map(RowChecks.message), Vector.fill(6)(None))
+    assertEquals(Vector(said, said.copy(to = Vector(toBob)), spoken, topic, archived, archived.copy(event = Some(SystemEvent.Unarchived))).map(RowChecks.message(_, None)), Vector.fill(6)(None))
     val departures = Vector(
       "a Chat message without a sender" -> said.copy(sender = None, agent = None),
       "a Chat message with an event" -> said.copy(event = Some(SystemEvent.Topic)),
@@ -63,7 +63,14 @@ final class RowChecksSuite extends munit.FunSuite {
       "an archive's message with a sender" -> topic.copy(event = Some(SystemEvent.Archived), body = ""),
       "an archive's message with a body" -> archived.copy(body = "words"),
       "a topic's message without a sender" -> topic.copy(sender = None, agent = None))
-    assertEquals(departures.map((what, row) => what -> RowChecks.message(row)), departures.map((what, _) => what -> Some("message columns do not match its kind")))
-    assertEquals(RowChecks.message(spoken.copy(to = Vector(toBob, toBob))), Some("recipient named twice"))
+    assertEquals(departures.map((what, row) => what -> RowChecks.message(row, None)), departures.map((what, _) => what -> Some("message columns do not match its kind")))
+    assertEquals(RowChecks.message(spoken.copy(to = Vector(toBob, toBob)), None), Some("recipient named twice"))
+  }
+
+  test("the three clauses of the review: an acknowledged sequence is not below zero; a participant has a time at which it left exactly when it has left; a request id is a Chat message's") {
+    assertEquals(Vector(session, person).map(row => RowChecks.participant(row.copy(ackedSeq = -1))), Vector.fill(2)(Some("acknowledged sequence below zero")))
+    assertEquals(Vector(session, person.copy(reportedAt = None)).map(row => RowChecks.participant(row.copy(leftAt = Some(Start)))), Vector.fill(2)(Some("a time at which it left without having left")))
+    assertEquals(Vector(said, spoken).map(RowChecks.message(_, Some("request"))), Vector(None, None))
+    assertEquals(Vector(topic, archived).map(RowChecks.message(_, Some("request"))), Vector.fill(2)(Some("message columns do not match its kind")))
   }
 }

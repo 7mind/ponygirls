@@ -203,7 +203,7 @@ object MemoryChatStore {
       (message.sender.map(_.participantId).toVector ++ message.to.map(_.participantId)).foreach { id =>
         if (existingParticipant(id).room != room.id) refuse("participant of another room")
       }
-      RowChecks.message(message).foreach(refuse)
+      RowChecks.message(message, requestId).foreach(refuse)
       if (requestId.exists(id => message.sender.exists(sender => postByRequest(sender.participantId, id).nonEmpty))) refuse("request id taken")
       state = state.copy(
         rooms = state.rooms.updated(room.id, room.copy(lastSeq = message.seq)),

@@ -296,6 +296,28 @@ abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
     } yield ()
   }
 
+  check("a store refuses, by throwing, an agent session inserted with an acknowledged sequence below zero and a System message that carries a request id, and nothing of either unit of work exists; with the sequence at zero and without the request id each is kept") { store =>
+    val session = NewParticipant(MainRoom, "carol", "worker", ParticipantKind.Agent, "", Some(agentOf("pi:x1")), Some("pi:x1"), "", Accept.Room, -1, None, Start)
+    val archived = Message(MainRoom, 0, MessageKind.System, "root", None, None, Some(SystemEvent.Archived), Vector.empty, "", None, Start)
+    def appended(requestId: Option[String])(t: ChatTransaction): Unit = {
+      val found = t.lockRoom(MainRoom).getOrElse(fail("the room is absent"))
+      t.appendMessage(archived.copy(seq = found.lastSeq + 1), requestId, Vector.empty)
+    }
+    for {
+      alice <- agent(store, MainRoom, "alice", "pi:a1", "api")
+      _ <- store.transaction(append(_, MainRoom, alice, "harbour kept", Start))
+      everything = (state(store, MainRoom, "harbour"), store.read(_.room(MainRoom).map(_.topic))).tupled
+      before <- everything
+      below <- store.transaction { t => t.lockRoom(MainRoom); t.setTopic(MainRoom, "refused"); t.insertParticipant(session); () }.attempt
+      requested <- store.transaction { t => t.setTopic(MainRoom, "refused"); appended(Some("refused-1"))(t) }.attempt
+      after <- everything
+      _ = assertEquals((below.isLeft, requested.isLeft, after), (true, true, before))
+      _ <- store.transaction { t => t.insertParticipant(session.copy(ackedSeq = 0)); appended(None)(t) }
+      kept <- store.read(t => (t.participants(MainRoom).map(p => (p.handle.text, p.ackedSeq)), t.room(MainRoom).map(_.lastSeq)))
+      _ = assertEquals(kept, (Vector(("alice/api", 0), ("carol/worker", 0)), Some(2)))
+    } yield ()
+  }
+
   check("a unit that the store refused for another writer, as too long or as too large leaves nothing: no room, participant, message, row of the index or acknowledgement") { plain =>
     val store = new FailingChatStore(plain)
     for {

@@ -650,9 +650,12 @@ replica), like the pull signals.
   every unit of its chat store and of its account storage under one lock, as a store with one writer does, so that a
   chat unit reads the account rows and an account unit the chat state without a unit of the other store. What the
   schema refuses of a room, a participant or a message by the row alone (a room out of shape, columns that do not
-  match the kind, a recipient named twice), the in-memory store refuses through `storage.RowChecks`, one object for
-  every store that has no schema of its own; what takes other rows to decide (uniqueness, the head) each store keeps
-  itself.
+  match the kind, a time of leaving that does not match the state, an acknowledged sequence below zero, a request id
+  on a System message, a recipient named twice), the in-memory store refuses through `storage.RowChecks`, one object
+  for every store that has no schema of its own; what takes other rows to decide (uniqueness, the head) each store
+  keeps itself. The object is not the whole schema: it does not refuse text that holds U+0000, which PostgreSQL's
+  text cannot keep and the service refuses before the store, and a store that uses it adds what its own layout can
+  break.
 - **The store behind a port.** The service, the routes and the live hub know the chat store as `ChatStore` only
   (`server/src/main/scala/blabber/storage/ChatStore.scala`), whose sentences name guarantees and no mechanism: a unit of
   work that may write (`transaction`), one that only reads (`read`, over a view without a write: history, the roster,
