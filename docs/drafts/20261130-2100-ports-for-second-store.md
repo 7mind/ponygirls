@@ -978,7 +978,7 @@ both trees run the same suites in the same groups).
   statements of two more failed writes in each of the two PostgreSQL suites of `AnnotationContinuationContract`,
   whose case "SWITCH S7" goes through one class more (`UnitTooLarge`). That is the one difference that is the
   slice's: a case's, not a statement's of the product.
-- **By unit shape** (about 6,500 in all groups). Two runs of the base differ in 14 to 67 shapes and in the counts of
+- **By unit shape** (about 6,500 in all groups). Two runs of the base differ in 14 to 71 shapes and in the counts of
   85 to 97 (rows visited in the order of random ids inside one transaction; statements of the archive's search whose
   combination follows the time of day; racing cases and the fixtures' polls). The slice differs from the base by as
   much and by the same kinds, and every unit shape of a slice's run that no run of the base has is made of statements
