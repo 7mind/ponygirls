@@ -144,7 +144,9 @@ assert (after['MainPID'], after['InvocationID'], after['ActiveState']) == (serve
 assert in_clickhouse('EXISTS TABLE control') == '0'
 # A server that runs without its mark (as one that no activation restarted): the unit asks systemd for the server's
 # state before its command, as the service's user, and is refused by that.
-host.succeed('rmdir /run/haystack-serving')
+# (The mark of a unit with a dynamic user that keeps its directory over restarts is a link into /run/private.)
+assert host.succeed('readlink /run/haystack-serving').strip() == 'private/haystack-serving'
+host.succeed('rm /run/haystack-serving')
 status, output = host.execute('systemctl start ' + MIGRATION + ' 2>&1')
 asked = [line for line in host.succeed('journalctl -b --no-pager -o cat _SYSTEMD_UNIT=' + MIGRATION).splitlines() if 'refused' in line]
 assert status != 0 and asked == ["migrate-store refused: haystack.service is active, and the migration runs only while the server's unit is stopped (inactive or failed)"], (status, output, asked)
