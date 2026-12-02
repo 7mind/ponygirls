@@ -390,6 +390,8 @@
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # The server nix/tests/with-owned-clickhouse.py owns for the suites of shared/clickhouse-runtime.
           CLICKHOUSE_BIN = "${pkgs.clickhouse}/bin/clickhouse";
+          # What nix/tests/with-power-loss-clickhouse.py needs besides the server (the engine's power-loss acceptance, on demand).
+          PONYGIRLS_POWER_LOSS_TOOLS = "${import ./nix/tests/power-loss/tools.nix { inherit pkgs; }}";
           # The managed provider's manifest for the server nix/tests/with-provisioned-clickhouse.py starts (the provisioned lane).
           PONYGIRLS_CLICKHOUSE_MANIFEST = "${(import ./nix/tests/provisioned-clickhouse-fixture.nix { inherit pkgs; }).manifest}";
         });
