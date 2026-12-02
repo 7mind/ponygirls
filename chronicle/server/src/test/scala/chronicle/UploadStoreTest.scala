@@ -559,9 +559,14 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
   test("a purge of the source ends its live attempt Aborted with the failure purged: every part, the commit and an open on the source are gone from then on") { store { s =>
     val uploads=s.uploads(s.config,UploadPolicy.production); val archive=s.archive
     val (identity,receipt)=ingested(s)
+    // An attempt that its client aborted before the purge: it answers by its phase afterwards too.
+    val earlier=uploads.open("a",declaration(identity,1,head++answer,Some(head))).uploadId
+    send(uploads,"a",earlier,part(0,answer))
+    uploads.abort("a",earlier)
     val upload=uploads.open("a",declaration(identity,1,head++answer++more,Some(head))).uploadId
     send(uploads,"a",upload,part(0,answer))
     s.purge(receipt.sessionId)
+    assertEquals(List(code(send(uploads,"a",earlier,part(1,more))),code(uploads.commit("a",earlier)),uploads.status("a",earlier).failure.toString),List("conflict","conflict","None"),"an attempt that ended before the purge")
     assertEquals(s.uploadRecord(upload).map(_.phase),Some(UploadPhase.Aborted),"in the purge's own unit")
     val aborted=uploads.status("a",upload)
     assertEquals((aborted.phase,aborted.failure,aborted.receivedParts),(UploadPhase.Aborted,Some(Uploads.purged),1))

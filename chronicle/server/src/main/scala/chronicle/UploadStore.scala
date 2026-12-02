@@ -107,13 +107,18 @@ import java.util.UUID
   * stores a revision records it Expired.
   *
   * '''Purge.''' From the moment a purge of a source has taken effect, no attempt of that source is started and no
-  * part or commit of one takes effect: an `open` that would start an attempt, and a part or the commit of an attempt
-  * that is not Committed, are refused `gone`. The attempt that is Open when the purge takes effect ends in the
-  * purge's unit, Aborted with the failure Uploads.purged, and answers that state; a part or a commit of it that is in
-  * flight takes effect before the purge, or is refused. What an upload committed before the purge is purged with the
-  * source, and its attempt answers as before: its receipt to a `commit`, its Committed state to `status` and to an
-  * `open` of its intent. An attempt that an `open` started beside the purge, neither unit finding the other's work,
-  * may be left Open: its parts and its commit are refused `gone` all the same, and it ends with its lease.
+  * part or commit of one takes effect. An `open` that would start an attempt is refused `gone`. The attempt that is
+  * Open when the purge takes effect ends in the purge's unit, Aborted with the failure Uploads.purged, and answers
+  * that state; a part or a commit of it that is in flight takes effect before the purge, or is refused. What a part
+  * and a commit are refused with follows the attempt's phase first, as before the purge (''Ended attempts''): `gone`
+  * for the attempt that the purge ended, `conflict` for one that its client had aborted or whose commit had failed,
+  * `upload-expired` for an Expired one. What an upload committed before the purge is purged with the source, and its
+  * attempt answers as before: its receipt to a `commit`, its Committed state to `status` and to an `open` of its
+  * intent. An attempt that an `open` started beside the purge, neither unit finding the other's work, may be left
+  * Open (PostgreSQL, where an `open` and a purge exclude nothing of each other; a store that orders every two units
+  * has no such attempt). A part of it is refused `gone`. Its commit compares what it holds with the declaration
+  * first, as every commit does: it is refused `content-mismatch` and recorded Failed, unless the attempt holds the
+  * whole declared content, when it is refused `gone` and the attempt stays Open, to end with its lease.
   *
   * '''The epochs.''' No operation of this port advances the security or the indexing epoch ([[AccessEpochs]]): a
   * commit is new content, as an ingest is, and neither the end of an attempt nor the removal of what it received is
