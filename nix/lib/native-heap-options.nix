@@ -6,8 +6,8 @@
 let
   # Below this the executable does not serve: measured, a server on an empty store keeps about 20 MB of heap in use.
   minMb = 32;
-  # 1 TiB: above any machine the modules are deployed to, and a number `-Xmx` reads.
-  maxMb = 1048576;
+  # The executable refuses a larger bound: its image addresses a heap of 32 GB at the most (compressed references).
+  maxMb = 32768;
 in
 {
   inherit minMb maxMb;
