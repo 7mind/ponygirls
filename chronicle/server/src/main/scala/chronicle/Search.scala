@@ -387,7 +387,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     }
     // Under a scope the leg ranks the scope's pieces exactly: complete, whatever the vector index could reach.
     val rows=if(!semanticLeg) execute(LegPass.Index).map((total,reference,_) => (total,reference))
-      else if(within.isDefined) execute(LegPass.Exact).map((total,reference,_) => (total,reference)) else
+      else if(within.isDefined) SemanticLeg.scoped(execute(LegPass.Exact)).map((total,reference,_) => (total,reference)) else
       SemanticLeg.complete(c,budget,List(()))(passes => execute(passes.getOrElse((),LegPass.Index)))(rows => Map(() -> rows.head._3))(_ => visibleCount(c,reader,q))
         .map((total,reference,_) => (total,reference))
     materialization.admit(ReadSources.sum(rows.map((total,reference) => referenceBytes(total,reference))))
