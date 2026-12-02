@@ -260,6 +260,143 @@ await check("markdown renders headings, GFM and both fenced diagrams without exe
   assert.ok(uploaded && uploaded.x >= 0 && uploaded.x + uploaded.width <= 375, "timestamp fits a narrow preview viewport");
 }, true);
 
+// Specified: use the actual viewer geometry and browser storage in both content-origin modes.
+await check("Markdown width menu resizes the rendered column and remembers the choice per origin", async (page) => {
+  const desktop = { width: 1200, height: 800 };
+  const notes = 'notes.md';
+  const trigger = page.getByRole('button', { name: 'Document width', exact: true });
+  const menu = page.getByRole('menu', { name: 'Document width', exact: true });
+  const option = name => menu.getByRole('menuitemradio', { name, exact: true });
+  const preview = page.locator('#markdown-preview');
+  const fixed = 'Fixed (reading width)';
+  const key = 'ui.manure.viewer-width';
+  const widthIs = async (target, pixels) => {
+    const box = await target.boundingBox();
+    assert.ok(box && Math.abs(box.width - pixels) < 1, `expected width ${pixels}, got ${box?.width}`);
+  };
+  const choose = async name => {
+    await trigger.click();
+    await option(name).click();
+    assert.equal(await menu.isVisible(), false);
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+  };
+  const viewportWidth = () => page.evaluate(() => document.documentElement.clientWidth);
+  await page.setViewportSize(desktop);
+  await open(page, 'formats', notes);
+  await page.getByRole('heading', { name: 'Notes', exact: true }).waitFor();
+  assert.equal(await page.getByRole('heading', { name: 'Viewer width', exact: true }).getAttribute('id'), 'viewer-width');
+  assert.ok(await trigger.isVisible(), 'rendered Markdown has a Document width action in the top bar');
+  const top = page.getByRole('banner');
+  const copy = top.getByRole('button', { name: 'Copy raw', exact: true });
+  const download = top.getByRole('link', { name: 'Download original', exact: true });
+  const theme = top.getByRole('button', { name: 'Theme', exact: true });
+  for (const action of [copy, download, top.getByRole('button', { name: 'Document width', exact: true })]) {
+    assert.equal((await action.innerText()).trim(), '', 'top bar action is icon-only');
+    assert.ok(await action.getAttribute('title'), 'icon has a tooltip');
+    await action.locator('svg').waitFor();
+  }
+  await widthIs(preview, 768); // existing 720 px reading column + two desktop gutters
+  const diagram = page.getByAltText('Rendered diagram', { exact: true });
+  await imagesRendered(page, 1, 'article.markdown img[alt="Rendered diagram"]');
+  const diagramWidth = (await diagram.boundingBox()).width;
+  await trigger.press('Enter');
+  assert.equal(await option(fixed).getAttribute('aria-checked'), 'true');
+  assert.equal(await option(fixed).evaluate(el => el === document.activeElement), true);
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await option('50%').evaluate(el => el === document.activeElement), true);
+  await widthIs(preview, 768); // focusing an option does not select it
+  await page.keyboard.press('Enter');
+  await widthIs(preview, (await viewportWidth()) * 0.5);
+  assert.equal(await trigger.evaluate(el => el === document.activeElement), true);
+  for (const fraction of [0.75, 1, 0.9]) {
+    await choose(`${fraction * 100}%`);
+    await widthIs(preview, (await viewportWidth()) * fraction);
+  }
+  assert.ok((await diagram.boundingBox()).width > diagramWidth, 'the fitted diagram grows with the column');
+  await page.waitForFunction(() => {
+    const image = document.querySelector('.diagram img');
+    const percentage = Math.round(image.getBoundingClientRect().width / image.naturalWidth * 100);
+    return image.parentElement.querySelector('.tool-value').textContent === `${percentage} %`;
+  });
+  await page.setViewportSize({ ...desktop, height: 200 });
+  await choose('100%'); // even the last option must be reachable beneath the sticky header
+  await widthIs(preview, await viewportWidth());
+  await page.setViewportSize(desktop);
+  await choose(fixed);
+  await widthIs(preview, 768);
+  await choose('90%');
+  await trigger.click();
+  assert.equal(await option('90%').getAttribute('aria-checked'), 'true');
+  await menu.getByText('Document width', { exact: true }).click();
+  await page.keyboard.press('Escape');
+  assert.equal(await menu.isVisible(), false, 'Escape dismisses the menu even after clicking its noninteractive heading');
+  assert.equal(await trigger.evaluate(el => el === document.activeElement), true);
+  await theme.press('Enter');
+  const themeMenu = top.getByRole('menu', { name: 'Theme', exact: true });
+  await themeMenu.waitFor();
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await trigger.evaluate(el => el === document.activeElement), true);
+  await page.keyboard.press('ArrowDown');
+  await menu.waitFor();
+  assert.equal(await themeMenu.isVisible(), false, 'the previous top-bar menu does not cover the width menu');
+  await page.getByRole('heading', { name: 'Notes', exact: true }).click();
+  assert.equal(await menu.isVisible(), false, 'clicking outside dismisses the menu');
+
+  await page.getByRole('button', { name: 'Raw', exact: true }).click();
+  assert.equal(await trigger.isVisible(), false, 'no width control in Raw');
+  const source = page.getByLabel('Raw Markdown', { exact: true });
+  await widthIs(source, 1120);
+  assert.equal(await source.textContent(), expected('formats', notes).toString('utf8'));
+  await page.getByRole('button', { name: 'Rendered', exact: true }).click();
+  await widthIs(preview, (await viewportWidth()) * 0.9);
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Notes', exact: true }).waitFor();
+  await widthIs(preview, (await viewportWidth()) * 0.9);
+  await trigger.click();
+  assert.equal(await option('90%').getAttribute('aria-checked'), 'true', 'the saved choice is selected after reload');
+  await page.setViewportSize({ width: 320, height: 800 });
+  await trigger.waitFor({ state: 'hidden' });
+  await widthIs(preview, await viewportWidth());
+  const pdf = top.getByRole('button', { name: 'Download PDF', exact: true });
+  for (const action of [copy, download, pdf, theme]) {
+    await action.waitFor();
+    const box = await action.boundingBox();
+    assert.ok(box && box.x >= 0 && box.x + box.width <= 320, `${await action.getAttribute('aria-label')} fits at 320 px`);
+  }
+  await page.setViewportSize(desktop);
+  await trigger.waitFor();
+  assert.equal(await menu.isVisible(), false, 'resizing out and back must not reopen the menu');
+  await widthIs(preview, (await viewportWidth()) * 0.9);
+
+  await open(page, 'sibling', 'README.md');
+  await page.getByRole('heading', { name: 'Sibling artifact destination', exact: true }).waitFor();
+  await widthIs(preview, input.mode === 'path' ? (await viewportWidth()) * 0.9 : 768);
+  await page.goto(viewer('sibling'), { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Sibling artifact destination', exact: true }).waitFor();
+  assert.equal(await trigger.count(), 0, 'embedded directory README has no width control');
+  await widthIs(preview, (await page.getByRole('region', { name: 'README preview', exact: true }).boundingBox()).width);
+  await open(page, 'code');
+  await page.getByLabel('File text', { exact: true }).waitFor();
+  assert.equal(await trigger.count(), 0, 'other viewer kinds have no width control');
+
+  await open(page, 'formats', notes);
+  await page.evaluate(key => localStorage.setItem(key, 'invalid'), key);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: 'Notes', exact: true }).waitFor();
+  await widthIs(preview, 768);
+  await page.addInitScript(() => Object.defineProperty(window, 'localStorage', {
+    get() { throw new DOMException('Storage blocked by browser policy', 'SecurityError'); },
+  }));
+  await open(page, 'formats', notes);
+  await page.getByRole('heading', { name: 'Notes', exact: true }).waitFor();
+  await widthIs(preview, 768);
+  await choose('90%');
+  await widthIs(preview, (await viewportWidth()) * 0.9);
+  await page.getByText('The width changed for this page only. The browser could not save it.', { exact: true }).waitFor();
+}, false);
+
 await check("Markdown downloads a paginated, selectable PDF directly from Raw", async (page, context) => {
   const key = "pdf-export", name = "docs/guide ü.MARKDOWN";
   const pdfWorker = assetURL(key, "markdown-pdf-worker.js");
