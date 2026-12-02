@@ -358,7 +358,7 @@ section 3.2 (three rows a grant, one a receipt).
 | a step of `reproject` | a listed row and the index's rows for each artifact of the step | the adapter's own batch (section 4) |
 
 One-time grants have no bound an artifact: a holder of a credential makes one with each `createGrant`, 600 a minute
-at the default rate limit `[R Http.scala:105]` `[R Config.scala:185]`, and they leave with the sweep. So the slice adds a check at
+at the default rate limit `[R Http.scala:102-107]` `[R Config.scala:185]`, and they leave with the sweep. So the slice adds a check at
 start, for a store that names a bound: `3 * max_grants_per_artifact + max_artifact_bytes / chunk_bytes +
 max_files_per_artifact` must be below half the bound (`config` otherwise), and `delete` is left as one unit. A
 `delete` refused `unit-too-large` all the same (hundreds of thousands of unredeemed one-time grants of one artifact)
@@ -417,3 +417,213 @@ read again `[R RootMigrationPlan.scala:36, 58-60]`.
 - **The gate**: the contract suites on memory once more with the *shared* kind, so that the kind ClickHouse will
   run is exercised before the store exists: a deletion beside readers of the same artifact answers `200` or `404`,
   never a failure.
+
+## 3. The mapping onto the engine
+
+`manure.storage.clickhouse`, a package of the backend beside `Main`, as Haystack's is of its server
+`[R haystack/server/README.md:243-247]`: one object over one `ClickHouseEngine` that implements the four ports, with
+the account adapter (`ClickHouseAccounts`) and the retrieval adapter (`ClickHouseRetrieval`) in the same units.
+
+### 3.1 Rules
+
+- **N1. A unit of work is a unit of the engine.** `transaction` and `exclusive` are `engine.write`; `read`,
+  `snapshot` and `observe` are `engine.read`. `work` runs once, on the engine's thread, inside `root.run`, as it
+  runs inside the JDBC callback today `[R shared/clickhouse-runtime/README.md:33-34]` `[R plugins/ManurePlugin.scala:15]`.
+- **N2. Every read is of one state.** A unit that writes reads at the head it opened at and lands only in the next
+  slot (I6) `[R shared/clickhouse-runtime/README.md:43-46]`: this one mechanism replaces the advisory lock, every
+  `FOR UPDATE`, every unique key and every compare-and-set of section 1.
+- **N3. What a constraint or a cascade does, the unit does.** A foreign key's refusal is a read of the artifact's
+  head in the unit; a cascade is a tombstone for each dependent row in the block of the delete.
+- **N4. A kind that a statement filters or orders stays small** `[C 2.1 M8]`. A statement over a kind reads every
+  version of every key under its prefix `[R shared/clickhouse-runtime/README.md:144]`. The head of an artifact is
+  rewritten by every chunk (its activity), so what the catalogue, the admission and the creator check read is a
+  row of its own, `manure.listed`, written only when its content changes.
+- **N5. What never changes is written once.** The manifest is fixed at `init` (no operation changes it:
+  `ArtifactPatch` is name, visibility, expiry `[R Domain.scala:163]`) and is up to megabytes: it is a row of its
+  own, so a chunk's unit writes a head of a few hundred bytes and not the manifest again, as the upsert of the
+  whole row does on PostgreSQL `[R Metadata.scala:180-191]`.
+- **N6. The adapter reads a row once in a unit.** A read of the engine is a statement whatever it returns
+  `[R shared/clickhouse-runtime/README.md:402]`; the storage keeps what a unit has read and written (the state at
+  one head does not change), so `put` after `artifact(id)` reads nothing.
+- **N7. No secret travels as a statement's text or parameter.** The recoverable external password is in a row's
+  body only; grants are stored and looked up by the SHA-256 of their secret, as in the tables
+  `[R Artifacts.scala:286, 295]`; ids and digests are the only parameters.
+- **N8. The process's clock judges time**, as on PostgreSQL `[R Artifacts.scala:9-12]`. No row of Manure's own
+  kinds carries a lease; `view.stamp` and `relyOnLease` are used by the retrieval adapter's claims alone.
+
+### 3.2 Row kinds of `control`
+
+Every kind of Manure's own begins with `manure.`; the account adapter owns `account.*`
+`[R shared/service-auth-clickhouse/README.md:75-93]` and the retrieval adapter `retrieval.*` under the namespace
+`manure` `[R shared/retrieval-clickhouse/README.md:47-63]`. A binary64 time is stored as the 16 hexadecimal digits of
+its bits where it is compared as text, and as the bits in a number column where it is compared as a number: for
+the non-negative times the service has, both order as the number does `[O 02 A]`. An id is 32 hexadecimal digits;
+`<h(x)>` is the SHA-256 of `x` in hexadecimal, so that a key has one reading whatever a path or a user id holds.
+
+| Kind | Key | Body | Typed columns | PostgreSQL |
+|---|---|---|---|---|
+| `manure.layout` | `version` | the layout's number; `<n>/importing` while a store migration fills the store (section 8) | | the migration ledger |
+| `manure.store` | `identity` | a number of 63 bits drawn when the row is first written | | the database's OID (5.3) |
+| `manure.root` | `binding` | the binding's bytes, hexadecimal | | `root_owner` |
+| `manure.root` | `receipt` | the plan's bytes (base64), its hash, both bindings | `s1` `pending` or `applied`; `s2` the plan's hash | `root_identity_migrations` |
+| `manure.root` | `destination` | the import's record as JSON | | `manure_offline.destination` |
+| `manure.artifact` | `<id>` | every field of `Artifact` but the manifest, as JSON; texts exactly, times as bits | | `artifacts` |
+| `manure.manifest` | `<id>` | `manifestJson`, byte for byte | | `artifacts.manifest_json` |
+| `manure.listed` | `<id>` | empty | `a1` = name, visibility, state, kind, creator, hostname or empty, project path or empty, reserved bytes, then the tags; `a2` = the folds of name, hostname, project path, then of the tags; `n1` total bytes; `n2` file count; `s1` creation; `s2` expiry or empty | the `*_match` and `*_value` columns, `artifact_tags`, the nine catalogue indexes |
+| `manure.password` | `<id>` | the recoverable password | | `external_passwords` |
+| `manure.receipt` | `<id>/<h(path)>/<offset, 20 digits>` | path, offset, length, SHA-256 | | `receipts` |
+| `manure.onetime`, `manure.content` | `<grant hash>` | every field of the grant | `n1` expiry; `n2` creation; `s1` the artifact; `s2` the credential's key | `one_time_grants`, `content_grants` |
+| `manure.onetime-of`, `manure.content-of` | `<id>/<grant hash>` | empty | `n2` creation; `s2` the credential's key | their scans by `artifact_id` |
+| `manure.onetime-by`, `manure.content-by` | `<h(h(user) h(token id))>/<grant hash>` | empty | | their scans by `user_id, token_id` |
+| `manure.search-version` | `<id>/<version>` | the snapshot's text | | `search_versions` |
+
+Keys of one artifact's receipts order by file and then by offset, so `receipts(id, path)` is one range read in the
+port's order (8 ms for the 12 receipts of a file `[O 02 C]`). A grant made by no credential (an unlock by password)
+has no `-by` row.
+
+**Staged tables**: none of Manure's own. The retrieval adapter's `retrieval_chunks`, `retrieval_parked` and
+`retrieval_vectors_<dimensions>` hold the chunks of the artifacts' names, paths and tags and their vectors
+`[R shared/retrieval-clickhouse/README.md:65-73]`. A manifest stays a row of `control`: it is at most one request
+long (`max_request_body_bytes`, 4 MiB by default `[R Config.scala:158]`), it must be whole or absent with its head,
+and one read returns it (16 ms for a row of 1 MiB fetched whole `[C 6, experiment 05 B]`). The limits check of 2.5
+also refuses a `max_request_body_bytes` above a quarter of the engine's answer bound (64 MiB
+`[C 6, experiment 05 B]`). `[I]`
+
+### 3.3 The catalogue, the admission and the creator check as statements
+
+Three reads of today's SQL are statements of the adapter over `manure.listed` at the unit's snapshot
+(`view.select`), since the engine has no canned read for a filter, an order or an aggregate
+`[R shared/clickhouse-runtime/README.md:403-405]`:
+
+- **A catalogue page**: the filters, the keyset boundary, the order and `LIMIT limit + 1` of `CatalogueSql.page`
+  `[R Metadata.scala:103-160]`, over the typed columns. ClickHouse compares `String`s by their bytes and
+  `position` searches bytes: held equal to a model of `CataloguePolicy.select` for all nine sorts in both
+  directions under sixteen filters, page by page, over names with U+0000, U+FFFF beside U+10000 (where UTF-16 and
+  UTF-8 order differently), adjacent binary64 values, counts beyond 2^53, absent expiries, superseded versions and
+  tombstones: 576 walks, 5 526 statements, none differs `[O 02 A]`. The values of a query (the folded needle, a
+  boundary) travel as parameters in the engine's escaping, U+0000 and a backslash included `[O 02 A]`. The page's
+  artifacts are then read whole (head and manifest), because the port returns `Artifact`s: with the engine as
+  built that is two point reads an artifact; with X2's `getAll` `[C 4.4]` one statement for a page, cut where the
+  manifests of a piece would pass the answer bound (their sizes follow from `n2`).
+- **The admission**: the quota sum and the two session counts of `init` in one statement
+  (`sum(reserved)`, `countIf(state)`, `countIf(state and creator)`), equal to the model `[O 02 A]`.
+- **The creator check** of the imperative accounts (`EXISTS … WHERE created_by_user = ?` `[R Auth.scala:160]`): one
+  statement with `LIMIT 1`; it is handed to the account adapter as its identity history, as Haystack hands the
+  identities its items name `[R shared/service-auth-clickhouse/README.md:11]`.
+
+Cost in section 6.3. The catalogue's rule (`CataloguePolicy.Id`, the cursor's format, the fold) is the port's and
+does not change (Q254): a cursor made on PostgreSQL is valid on ClickHouse, and the reverse `[I]`.
+
+### 3.4 Each operation as units of the engine
+
+"Credential" is `Auth.live`: `reconciled` (one range read of `account.user`), the merged directory (one more range
+with imperative accounts on) and, for a session or an issued token, its row by digest; a configured token is
+judged from its file and reads no row `[R Auth.scala:106-108]` `[R shared/service-auth-clickhouse/README.md:75-91]`:
+one to four statements `[I]`. Every unit also has its opening read; a unit that writes has its block and its
+read-back; a unit that changes nothing sends no block and takes no slot `[R shared/service-auth-clickhouse/README.md:59-61]`.
+
+| Operation | Units | Reads beside the credential | Rows of the block |
+|---|---|---|---|
+| A request's credential | 1 read | | |
+| `init` | 1 write, alone in its group (the manifest) | the admission statement | head, listed, manifest, password |
+| `putChunk` | 1 write | head; manifest (kept by the process, below); the file's receipts (a range) | head, receipt |
+| `finish` | 1 read; 1 write; file work; 1 write (`ready`) | (2) head, manifest. (3) head, the keys of the artifact's receipts (one statement: 51 ms for 12 000 `[O 02 C]`); the index's reads for a new head (the source, the owners' preferences, the job) and the staged `INSERT` of its chunks; the snapshot | (2) head, listed. (3) head, listed, a tombstone a receipt, the index's rows, the snapshot |
+| `delete`, a sweep's deletion | 1 write, then the files | head, manifest; the keys of its receipts, of its grants (two ranges of the `-of` kinds), of its snapshots; the index's source, job and accepted rows | tombstones for all of them |
+| `patch`, `rotate` | 1 write | head, manifest; the grants' ranges when they are revoked; the index's reads when the head is ready | head; listed if its content changed; password; the index's rows; a snapshot for a new version |
+| `createGrant` | 1 write | head, manifest | three rows |
+| `redeem`, `unlock` | 1 write | head, manifest; the one-time grant; one statement over the artifact's `content-of` rows that returns the grants beyond the newest `max - 1` (`trimContent`'s `OFFSET`) | the grant's rows, the trimmed ones' tombstones |
+| `info`, `downloadable`, `status`, `externalPassword`, `externalInfo`, `contentInfo`, `openContent` | 1 read, the reading side of the gate | head, manifest; a grant by its hash; a file's receipts for `status` | |
+| `catalogue`; `snapshot` and the page reads of start-up and of the sweep | 1 read | 3.3; a page of heads is one range read (17 to 68 ms for 1 000 `[O 02 B]`), the manifests by ranges of the same keys | |
+| Sign-in, sign-out, token issue and revocation, the imperative dispatcher | 1 write for each unit of the operation | the account adapter's; `revokeCredential` is two ranges of the `-by` kinds | the account rows; the grants' tombstones |
+| A query | 2 reads | section 4 | |
+| The worker | the shared worker's units | the retrieval adapter's | |
+| `sweepGrants` | 1 write a part | one statement over each of `manure.onetime` and `manure.content` (`n1 <= now`, a `LIMIT`) | three tombstones a grant |
+| `cleanupOrphans` | 1 write that writes nothing | the keys of every head, by ranges | none: no slot |
+| `observe` | `laidOut`, then 1 read | binding, receipt, destination, whether a head exists (a range of one row) | |
+| `migrate` | `createTables`, then 1 write | layout, identity | layout and identity when absent; the account layout |
+| `initialize` | 1 write | the binding | the binding when the store has none |
+| `snapshot`, `read` of the root commands | 1 read | identity, binding, destination, receipt | |
+| `exclusive` | 1 write | the same | `begin`: the receipt. `finish`: binding and receipt |
+| `reproject` | the adapter's own steps (section 4) | | listed rows that differ; the index's rows |
+
+Two things the adapter may do because the engine's reads cost a statement each, both invisible at the ports:
+
+- *The manifest is kept by the process.* A manifest never changes while its artifact exists and ids are 128 random
+  bits `[R Auth.scala:14-15]`, so a manifest read once is the manifest of every later unit whose state holds the
+  artifact's head; a deletion in this process drops it. A bounded cache (by bytes) then saves the manifest's read
+  in each chunk's unit and each file request. `[I]`
+- *A chunk's unit asks the index nothing.* `put` of an artifact that is not ready hides its source
+  (`index.remove`), a point read on this store. When the head the unit read was not ready either, the source is
+  hidden already and the call can be left out. To be held by a case that counts a chunk's statements. `[I]`
+
+### 3.5 The payload and its metadata
+
+**What couples them today** `[R Artifacts.scala:35-58, 128-133, 144-164, 175-221, 243-253]` `[R Payloads.scala:54-150]`:
+the payload bytes are never in the database and no step is atomic across the two. The coupling is an order of
+writes, a state machine that every crash window resumes, and one cleaner.
+
+| Step | Order | A crash or a failed commit in between leaves | Resumed or cleaned by |
+|---|---|---|---|
+| `init` | in the unit: stage the directories and the sidecar on the root (synced), then the row | a staging tree no row names. With a commit whose answer was lost: an upload nobody has the id of | `cleanupOrphans`; the idle sweep after `incomplete_session_ttl_s`. The tree is never removed on a failed commit: "committed state may own these bytes" `[R Artifacts.scala:55-56]` |
+| `putChunk` | in the unit: write and sync the bytes, the file's directories, then receipt and activity; the answer only after the commit | bytes no receipt names | the next attempt writes them again; `repair` truncates beyond the last receipt and drops a receipt whose bytes do not hash to it `[R Artifacts.scala:165-174]` |
+| `finish` | unit: hash the staged tree, mark `publishing`. Then on the root: sync the tree, rename it to `live/<id>`, sync both parents. Unit: mark `ready`, drop the receipts. Then remove the staging rest | `publishing` with the tree staged, or live, or neither whole | `recover`, at the next `finish` and at every start: live whole, then `ready`; staged whole, then publish and `ready`; else repair and back to `uploading` `[R Artifacts.scala:183-194]` |
+| `delete`, the sweep | unit: remove the rows. Then remove the trees | trees no row names | `cleanupOrphans` |
+| `cleanupOrphans` (every start, every sweep) | one unit: read every id, then remove from `live/` and `staging/` every child that no id names, **inside the unit** | | it is the cleaner |
+
+What the cleaner needs is that no artifact can come to exist whose tree it removes: between its reads and its
+removal no `init` may commit, and none that was sent before may still land. PostgreSQL gives that by the advisory
+lock, which the cleaner's transaction holds and which a transaction whose `COMMIT` is in doubt holds until the
+server has decided it. In a process the gate gives it too.
+
+**On the engine the same order holds, by three properties and one residue.**
+
+1. *A block is whole or absent* (I1): a row and everything that goes with it (the receipt with the activity, the
+   state with the dropped receipts) exist together or not at all, for every reader and after a crash of either
+   process. Every "then the row" above is one block `[R shared/clickhouse-runtime/README.md:41-42]`.
+2. *`work` runs once*, and its file work is done before its block is sent: the engine sends the block after `work`
+   returned and never runs `work` again, also when it sends the block again `[R shared/clickhouse-runtime/README.md:33-34]`
+   `[D 5.4]`. So "bytes synced before the receipt" is kept as it is written. Under group commit (X3) the members'
+   works run one after another, each once `[C 4.5]`; a member whose work passes a member's bounds (2 s, 2 MiB) is
+   given back to be submitted alone, which runs its work a second time: every file step of Manure is the same when
+   made twice (a write at an offset, `mkdir`, the sidecar by rename), and the storage submits `init`, `ready`,
+   `delete` and `cleanupOrphans` alone from the start. `[I]`
+3. *A unit that may write is ordered after every commit in doubt.* In a process such units run one at a time, each
+   after the one before it is resolved, and while a commit is in doubt the engine starts no other
+   `[R shared/clickhouse-runtime/README.md:47-48, 70]`. So the cleaner, run as `engine.write` although it writes
+   nothing (2.2), reads its ids at a head taken after every earlier unit of the process was decided, and no unit
+   of the process commits while it removes trees. A unit of `read` would not do: it reads at once, beside a commit
+   in doubt.
+4. *The residue: another process.* A second live process cannot hold the same root on the same kernel (the claim,
+   1.3). What remains is a process that died with a block in flight: the server finishes an `INSERT` its client
+   gave up `[D 2.8]`, so within the bound of 60 s after that unit's opening read a block of the dead process can
+   still land, after the next process's cleaner has read its ids. PostgreSQL has no such window: the dying
+   session keeps the advisory lock until its transaction is decided. What it can leave, case by case:
+   an `init`'s row without its staging tree (nobody was given the id; a chunk's unit makes the directories it
+   needs again, `repair` stages again, the idle sweep removes it `[R Payloads.scala:80-87]` `[R Artifacts.scala:166]`);
+   a deletion's rows gone after start-up recovered the artifact (its trees are removed by the next sweep's
+   cleaner); a `ready` that lands beside start-up's own `ready` for the same artifact (one of the two is refused
+   `conflict-with-writer`, the start ends in the stage `reconcile`, and the next start finds the artifact ready).
+   None serves wrong bytes or loses acknowledged ones: an acknowledged chunk's bytes were synced before its block
+   was sent, and a ready artifact's tree is never a child the cleaner removes while its head exists. `[I]`
+
+After a restart of the ClickHouse server the first writing unit of the process fails `store-unavailable` and
+nothing of it exists `[R shared/service-auth-clickhouse/README.md:113-115]`: for Manure one request answered `503`,
+whose file work, if it had any, is the same when made again.
+
+### 3.6 Each guarantee of section 1, and how it is kept
+
+| Guarantee | PostgreSQL | On the engine |
+|---|---|---|
+| A change of several tables is whole or absent (artifact with its projection, password, grants' revocation, receipts) | one transaction | one block (I1) |
+| The quota and the session limits are exact | the advisory lock, then `SUM` and `COUNT` | the admission statement at the unit's head; the unit lands only if nothing committed since (I6); in a process the queue |
+| A one-time grant is redeemed once | `FOR UPDATE`, then `used` | the grant read at the head, `used` in the block (I6) |
+| At most one binding; `finish` a compare-and-set | the singleton key; `UPDATE … WHERE identity = ?` | one key; the row read at the head and compared; the slot |
+| One receipt for ever, `pending` then `applied` | keys, checks, the trigger and the check of the trigger | the adapter writes the key twice at the most and refuses a `begin` on a store that has one. The store keeps no guard of its own: the port's "where the store keeps a guard" is conditional `[R RootBindingStore.scala:91-92]` |
+| A second receipt of a chunk, a second grant under one hash | the primary key fails the transaction | a read of the key in the unit; the unit fails as a store's own failure |
+| A receipt, grant, password or snapshot of an unknown artifact | the foreign key fails the transaction (memory: a refusal `[R manure/backend/src/test/scala/manure/MemoryMetadata.scala:136, 142, 148, 154, 158]`) | a read of the head in the unit (N3, N6) |
+| A deletion takes the dependent rows | `ON DELETE CASCADE` and the explicit deletes | tombstones in the block (N3) |
+| Bytes kept exactly, NUL included | `bytea` | `String` columns and JSON bodies `[D 3]`; observed for names, tags, hostnames and creators with U+0000 in typed columns and parameters `[O 02 A]` |
+| The catalogue's order and matching | `bytea` comparison, `position` | 3.3 `[O 02 A]` |
+| A unit's reads follow every earlier unit's writes | the advisory lock under read committed | one state a unit; the queue; the slot |
+| A query delivers no hit of another version | the confirmation of each hit in the unit `[R Search.scala:156-160]` | the same calls, all of one state |
+| Durable when the answer is given | `COMMIT` | the synced part and the read-back; power loss not tested |
