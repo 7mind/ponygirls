@@ -4,7 +4,8 @@
 // CODES_DIR holds one file per coder, scenario and part: <coder>.<scenario>.<part>.json = { "<item code>": { "<question>": { "value", "why" } } }
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { grade } from './grade.mjs';
+// GRADER=registered scores with the mechanical coding as registered (grade-registered.mjs) instead of the amended one.
+const { grade } = await import(process.env.GRADER === 'registered' ? './grade-registered.mjs' : './grade.mjs');
 
 const [keyArgument, codesArgument, ...labelDirs] = process.argv.slice(2);
 if (labelDirs.length === 0) throw new Error('Usage: node analyze.mjs KEY_PATH CODES_DIR LABEL_DIR [LABEL_DIR ...]');
@@ -12,7 +13,7 @@ if (labelDirs.length === 0) throw new Error('Usage: node analyze.mjs KEY_PATH CO
 // A run directory without a result file is a run whose process ended before it could write one: listed as such, never skipped.
 const load = (directory, name) => { const path = join(resolve(directory), name, 'result.json'); return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : { id: name, label: basename(resolve(directory)), scenario: name.replace(/-\d+$/, ''), status: 'no-result', errors: ['no result file'], messages: [] }; };
 const loaded = labelDirs.map(directory => ({ label: basename(resolve(directory)), results: readdirSync(resolve(directory), { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => load(directory, entry.name)) }));
-const arms = [...new Set(loaded.map(item => item.label.replace(/-topup\d*$/, '')))].map(arm => ({ arm, results: loaded.filter(item => item.label.replace(/-topup\d*$/, '') === arm).flatMap(item => item.results) }));
+const arms = [...new Set(loaded.map(item => item.label.replace(/-topup\d*$/, '').replace(/^batch\d+-/, 'batch-')))].map(arm => ({ arm, results: loaded.filter(item => item.label.replace(/-topup\d*$/, '').replace(/^batch\d+-/, 'batch-') === arm).flatMap(item => item.results) }));
 const scenarios = [...new Set(arms.flatMap(arm => arm.results.map(result => result.scenario)))].sort();
 const count = (list, test) => list.filter(test).length;
 
@@ -26,7 +27,7 @@ for (const { arm, results } of arms) {
   for (const scenario of scenarios) console.log(`  - ${scenario}: completed ${count(results, item => item.scenario === scenario && item.status === 'completed')}, cut off by the bound ${count(results, item => item.scenario === scenario && item.status === 'completed' && item.ended === 'bound')}, simulator requests repeated ${results.filter(item => item.scenario === scenario).reduce((sum, item) => sum + (item.simulatorFaults ?? []).length, 0)}`);
 }
 
-console.log('\n## Mechanical coding (runs of n per arm)\n');
+console.log(`\n## Mechanical coding, ${process.env.GRADER === 'registered' ? 'as registered' : 'as amended'} (runs of n per arm)\n`);
 for (const scenario of scenarios) {
   console.log(`### ${scenario}\n`);
   const graded = arms.map(({ arm, results }) => ({ arm, rows: results.filter(result => result.scenario === scenario && result.status === 'completed').map(result => ({ id: result.id, ...grade(result) })) }));
@@ -55,7 +56,7 @@ if (keyArgument !== '-' && codesArgument !== '-' && existsSync(resolve(keyArgume
       console.log(`**${question}**\n`);
       for (const coder of coders) {
         const line = arms.map(({ arm }) => {
-          const values = codes.filter(code => key[code].arm.replace(/-topup\d*$/, '') === arm).map(code => byCoder[coder][code]?.[question]?.value ?? 'MISSING');
+          const values = codes.filter(code => key[code].arm.replace(/-topup\d*$/, '').replace(/^batch\d+-/, 'batch-') === arm).map(code => byCoder[coder][code]?.[question]?.value ?? 'MISSING');
           const tally = [...new Set(values)].sort().map(value => `${value} ${count(values, item => item === value)}`).join(', ');
           return `${arm}: ${tally} (n=${values.length})`;
         }).join(' | ');
