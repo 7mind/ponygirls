@@ -633,12 +633,33 @@ derivation of an authenticated endpoint inside it (`ImperativeAccountApi.signedI
   (`ImperativeRuntime.resource` does both for Haystack and Blabber; Manure's and Chronicle's wiring construct it where
   they did): the second bound comes with it, on the path the first one took, and no service wires it.
 
-Recorded: the bound is of the process, not of an account, so one session that floods these endpoints can fill the
-queue and have other callers' proofs answered `503` for as long as it keeps it full (a request that succeeds, such
-as a second factor replaced with the right password, counts nothing). Nothing per caller bounds that session on
-these routes: the dispatcher's paths (`AccountPlane.imperative`, `indexing`) do not pass the service's admission of
-authenticated requests (`settings.admitted`, which only the five endpoints behind `authed` call). A share for each
-account is with the owner as Q299.
+**A share for each account** (owner decision Q299). The bound above is the process's, and one account that kept
+sending an operation it is entitled to (a second factor replaced with the right password counts no failure) could
+take its two places and its queue and have every other caller's proof answered `503`; nothing per caller bounds
+these routes otherwise (the dispatcher's paths do not pass `settings.admitted`). Within the gate of signed-in
+callers each account therefore has a share: **one derivation at a time and one waiting**
+(`SignedInWaitingPerAccount`); a further request of that account is answered the same `503` at once. One account's
+derivations run one after another again, as they did inside its unit of work before Q266.
+
+- **The account** is the owner's id of the session that asks (`AccountCredential.userId`: a declared user's id or an
+  imperative account's name, the id every credential of that owner carries), so the caller who derives. An
+  administrator's flag, reset or indexing override on another account takes the administrator's share and none of
+  that account's.
+- **Order** (`CredentialGate.signedIn(account)`): the share is entered first, so a request it refuses takes no
+  place of the bound and is not counted; then the request is counted among the bound's eighteen, or refused; then
+  it waits for its account's turn, holding none of the two places; then for a place, in the order it came to ask.
+  An account thus has at most one place and, counted among the waiting, one request more, whatever it sends, and
+  the bound's arithmetic is as before for everybody else.
+- **Per derivation.** The share is taken for one derivation and given back with the place, when the derivation
+  returned, threw or, cancelled, came to its end; a request that leaves while it waits for its turn or for a place
+  gives back what it had, and one the bound refuses leaves its share. Neither is held across a unit of work: the
+  unit that decides runs with the share free, and another request of the account can derive meanwhile. A password
+  change takes the share twice, for its proof and for its hash, and keeps it across neither; its two steps cannot
+  meet, the second being asked for when the first has ended, but another request of the account can stand between
+  them, and a change whose hash then finds the share full is `503` with nothing written. No layer repeats a unit
+  that the store failed (`conflict-with-writer` is answered `503`); a request sent again asks for the share anew.
+- **State.** An account has an entry exactly while it has a request in the gate (at most two); the entry leaves
+  with the last of them, so the state is bounded by the requests in flight and not by the accounts ever seen.
 
 Recorded, not built (fix 1):
 
@@ -953,6 +974,16 @@ holds the gate by itself: two bounds without a shared place, each one's queue an
 work, production's numbers. The cases of "derive … with no unit of work open" below hold, through the gate, that each
 of these operations still derives as often as its row says and never inside a unit.
 
+The share of an account (Q299, B) is held by four more cases on the three stores: one account's eighteen changes
+leave another account's change derived and answered (before the share that change was `503`, on the three stores),
+two of the eighteen answered `proof-rejected` and sixteen `503`; an account's second request waits for its turn with a
+place of the bound free and its third is `503` at no derivation and without being counted, and a change with the right
+password takes the share for each of its two derivations; with an account holding its place and its waiter, three
+other accounts' requests fill a bound of one place and three waiters, a fourth is `503`, and the proofs are derived in
+the order the requests came to ask for a place; an administrator's reset, flag and override take her share while the
+account they are about derives for its own change. `AttemptLimiterSuite` holds the share by itself, with what a failed,
+a cancelled and a refused work leave.
+
 The derivations (Q266) are held by `AccountPlaneContract`, on the three stores. PBKDF2 itself is observed
 (`Pbkdf2Probe`: a security provider registered in front of the JDK's reports each computation) against a count of the
 units of work open on the case's store: every operation that derives makes each derivation with none open, and as many
@@ -1023,6 +1054,17 @@ unit of work, or the statements of the unit, that ends for want of a derivation.
 | Chronicle `AccountHttpCharacterisationTest`, transactions and statements of each operation | sign-up `(1, 11)`, in-service sign-in `(1, 3)`, wrong password `(1, 3)` | `(2, 11)`, `(2, 5)`, `(2, 5)` | the sign-up's first transaction sends no statement (it asks for the hash first), the sign-in's sends two (the owner's lock, the row); the configured sign-in stays `(1, 3)` |
 | Manure `AccountHttpContract`, transactions of each request (both stores) | declared sign-in `(200, 1)`, with imperative accounts on `(200, 1)` | `(200, 2)`, `(200, 2)` | the transaction that ends for want of the verification |
 | Manure `AccountHttpContract`, statements of each request (PostgreSQL) | declared sign-in `(200, 7)`, with imperative accounts on `(200, 7)` | `(200, 11)`, `(200, 11)` | the four statements of the transaction that is rolled back (the reset of its connection, the metadata lock, the reads of the fingerprints and of the imperative users) |
+
+Changed with Q299, by the share of an account: five existing cases had one account derive several times at once, which
+an account no longer does (its second waits, its third is `503`). None asserts another value of a reply than before.
+
+| Suite and case | Before | Now |
+|---|---|---|
+| `AccountPlaneContract`, "the derivations of signed-in callers have a bound of their own: while the proofs of two password changes of one session …" | two changes of one session held in their proofs, the third change of that session `503` | the two places held by two accounts' changes, a third account's change `503`; the other four operations `503` as before; added: no account has an entry at the end |
+| `AccountPlaneContract`, "with its places taken, the gate of signed-in callers lets as many derivations wait …" | four changes of one session: one derives, two wait in order, the fourth `503` | the same of four accounts |
+| `AccountPlaneContract`, "the gate of signed-in callers gives a place back on every path …" | every request of one session; the gate's places counted | the request that waits and is cancelled is another account's; the accounts with an entry counted beside the places; the proof derived while a deciding unit is held back is of the same account, as before |
+| `ImperativeAccountApiSuite`, "declarative admin proofs: attempts beyond the window are refused before any verification, also concurrently …" | the five admitted proofs of one administrator, held together before their first unit, let go together | let go one after another, each when the one before it was answered; the five `proof-rejected`, the sixth's `429` while the five are in flight and the ten units of work are asserted as before |
+| `AttemptLimiterSuite`, "the credential gate's two bounds share no place …" | works entered with `signedIn(work)` | with `signedIn(account)(work)`, an account for each; a work that is refused ends the wait for it; the same values asserted |
 
 Changed with Q280, one existing case, by the decision's second part: the indexing override is a signed-in caller's
 operation and no longer runs in the gate of callers without a session.
