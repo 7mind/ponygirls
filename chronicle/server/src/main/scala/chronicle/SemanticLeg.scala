@@ -26,6 +26,14 @@ enum LegPass { case Index, Exact }
 private[chronicle] object SemanticLeg {
   val incompleteDetail = "semantic candidates incomplete: the vector index scan ended before it reached the nearest matching chunks " +
     "(index entries being published or not yet vacuumed, or a narrow filter); retry later, narrow the filters or use lexical mode"
+  val scopeDeadlineDetail = "semantic candidates incomplete: the pieces of the scope's sessions could not be ranked within the statement deadline; " +
+    "name fewer sessions or use lexical mode"
+  /** A leg under a scope of sessions: `execute` ranks the scope's pieces exactly, so its window is complete or the
+    * read is refused. A statement that the read's deadline ends (the transaction's statement timeout: the ranking is
+    * linear in the scope's pieces) is `unavailable` with [[scopeDeadlineDetail]], never a partial window. */
+  def scoped[A](execute: => A): A = try execute catch {
+    case error if PostgresFailures.statementCancelled(error) => throw DomainError("unavailable",scopeDeadlineDetail)
+  }
   def configure(c: Connection,budget: SemanticLegBudget): Unit = {
     SearchPolicy.configure(c)
     Sql.exec(c,s"SET LOCAL hnsw.max_scan_tuples = ${budget.firstScanTuples}")
