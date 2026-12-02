@@ -336,6 +336,7 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
     def ended(): Unit =
       result(handOver)
       failed()
+    def interrupt(): Unit = thread.interrupt()
     /** The thread waits for another one: blocked at a monitor, or waiting for a signal without a bound (a hand-over
       * of the scenario's own is a wait with one, and is not taken for it).
       */
@@ -577,8 +578,14 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
         val first = body("the first body", releaseFirst)
         val second = body("the second body", releaseSecond)
         reached(inside, "both bodies are inside")
-        val close = actor("the close") { lease.close(); events.add("the close returned") }
+        val close = actor("the close") {
+          lease.close()
+          events.add(if Thread.interrupted() then "the close returned, its interrupt kept" else "the close returned")
+        }
         close.waits()
+        // An interrupt does not end the close's wait, as it would not end the wait for a monitor: the close
+        // is seen to wait again below, and returns after the bodies.
+        close.interrupt()
         // Refused at once: an entry does not wait for the close, which waits for the bodies.
         intercept[ClosedChannelException](lease.run(1))
         intercept[OpenRootLeases](directory.close())
@@ -590,7 +597,8 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
         releaseSecond.countDown()
         second.ended()
         close.ended()
-        assertEquals(events.asScala.toVector, Vector("the first body ended", "the second body ended", "the close returned"))
+        assertEquals(events.asScala.toVector,
+          Vector("the first body ended", "the second body ended", "the close returned, its interrupt kept"))
         intercept[ClosedChannelException](lease.run(1))
         closes(lease)
         directory.close()
