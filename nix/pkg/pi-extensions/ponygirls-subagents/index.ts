@@ -26,7 +26,7 @@ import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/gove
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
 import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
 import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
-import { AgentsScreen, agentsBadge, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
+import { AgentsScreen, agentPaneRows, agentsBadge, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -644,7 +644,7 @@ export default function (pi: ExtensionAPI): void {
         ctx.ui.notify(`${widgetLine(views)}\n${renderHeadless(views)}`, "info");
         return;
       }
-      await binding.pane[action](ctx.ui, (tui, theme, _kb, done) => {
+      await binding.pane[action](ctx.ui, (tui, theme, keys, done) => {
         const style = themeStyle(theme);
         const render = (): void => tui.requestRender();
         const requestId = (): string => `ui:${randomUUID()}`;
@@ -735,12 +735,15 @@ export default function (pi: ExtensionAPI): void {
             }
           })();
         };
+        const rows = (): number => agentPaneRows(tui, screen);
         const screen = new AgentsScreen({
+          keys,
           list: () => sub.list("user"),
           describe: (agentId) => {
             const read = sub.read("user", agentId, "result", 0, 1, null);
             return { result: read.result?.text || null, question: read.status.openQuestion?.text ?? null };
           },
+          inspectTools: typeof sub.inspectTools === "function" ? (agentId) => sub.inspectTools(agentId, pi.getAllTools().map(({ name }) => name)) : null,
           transcript: (agentId, back) => ({
             view: () => sub.list("user").find((v) => v.id === agentId) ?? null,
             source: () => sub.transcript("user", agentId),
@@ -752,7 +755,7 @@ export default function (pi: ExtensionAPI): void {
             },
             back,
             requestRender: render,
-            rows: () => tui.terminal.rows,
+            rows,
             reader: fileSessionReader,
             style,
             theme,
@@ -760,7 +763,7 @@ export default function (pi: ExtensionAPI): void {
           onAction: handleAction,
           onClose: finish,
           requestRender: render,
-          rows: () => tui.terminal.rows,
+          rows,
           theme,
         });
         poll = setInterval(() => {
@@ -772,7 +775,7 @@ export default function (pi: ExtensionAPI): void {
   };
 
   pi.registerCommand("agents", {
-    description: "Subagents: tree, transcripts, messages, controls",
+    description: "Subagents: tree, tools, transcripts, messages, controls",
     handler: (args, ctx) => openAgents(args, ctx, "open"),
   });
 
