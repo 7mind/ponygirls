@@ -34,7 +34,7 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
   private def started(run: (Config,Database) => Unit): Unit = OwnedDatabase.created("shared_credentials")(config => service(config) { db => db.initialize(); run(config,db) })
   private val counts=List("CSC.sessions.total","CSC.sessions.owners","CSC.sessions.with_an_end","CSC.sessions.not_carried","CSC.sessions.past_their_end","CSC.sessions.of_disabled_owners",
     "CSC.sessions.hash_not_sha256","CSC.tokens.total","CSC.tokens.issued_active","CSC.tokens.issued_revoked","CSC.tokens.configured","CSC.tokens.with_job_operations","CSC.tokens.of_disabled_owners",
-    "CSC.tokens.not_carriable","CSC.tokens.not_carriable.name","CSC.tokens.not_carriable.scopes","CSC.tokens.not_carriable.created_at","CSC.tokens.not_carriable.hash","CSC.tokens.info_id_differs",
+    "CSC.tokens.not_carriable","CSC.tokens.not_carriable.name","CSC.tokens.not_carriable.scopes","CSC.tokens.not_carriable.created_at","CSC.tokens.not_carriable.hash","CSC.tokens.not_carriable.operate_jobs_text","CSC.tokens.info_id_differs",
     "CSC.tokens.name_control_char","CSC.tokens.most_active_of_one_owner","CSC.tokens.most_revoked_of_one_owner","CSC.tokens.scope.Ingest","CSC.tokens.scope.Read","CSC.tokens.scope.Raw",
     "CSC.tokens.scope.other","CSC.receipts.naming_a_token","CSC.users.total","CSC.users.enabled","CSC.users.id_empty","CSC.users.id_over_128","CSC.users.login_empty","CSC.users.outside_library_rule",
     "CSC.users.credential_not_pbkdf2","CSC.shared.tables_present")
@@ -166,6 +166,7 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
       "CSC.tokens.with_job_operations"->"5","CSC.tokens.of_disabled_owners"->"1",
       "CSC.tokens.not_carriable"->"25","CSC.tokens.not_carriable.name"->"6","CSC.tokens.not_carriable.scopes"->"13",
       "CSC.tokens.not_carriable.created_at"->"8","CSC.tokens.not_carriable.hash"->"3",
+      "CSC.tokens.not_carriable.operate_jobs_text"->"1",                 // the row with the right's scope and the right
       "CSC.tokens.info_id_differs"->"3","CSC.tokens.name_control_char"->"1",
       // a: every token but the three of b and of the disabled owner, less its revoked one. Revoked: one of a, one of b.
       "CSC.tokens.most_active_of_one_owner"->"33","CSC.tokens.most_revoked_of_one_owner"->"1",
@@ -236,6 +237,24 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
       }
     }
   }
+
+  // Only a hand-written row holds the text: the server keeps the right in the column `operate_jobs`, its typed decode of
+  // a token's scopes knows no such value, and a job operation asks the column. The shared tables keep the right as that
+  // text among the scopes, so a copy of the stored list would give the row without the column a right it does not have.
+  // Until the move's design says what its copy does with such a row, the check does not call it carriable.
+  test("the text OperateJobs among a row's scopes: the row cannot be carried, with the right or without it, under a part of its own, and mode=list names it; the right beside typed scopes alone is carried") { started { (config,db) =>
+    val (without,withRight,carried)=db.transaction { c => (plant(c,"[\"Read\",\"OperateJobs\"]"),plant(c,"[\"Read\",\"OperateJobs\"]",jobs=true),plant(c,jobs=true)) }
+    val ran=checked(config,Some("list"))
+    assertEquals(ran.exit,0,ran.err)
+    assertEquals(ran.listed,List(without,withRight).map(_.toString).sorted)
+    assert(!ran.listed.contains(carried.toString))
+    // Three tokens of a, each with Read; two hold the text. With the right the carried list would hold it twice: that
+    // row is under the scopes' part too; the one without the right is under the text's part alone.
+    assertEquals(numbers(ran),(counts++shared).map(_ -> "0").toMap++Map("CSC.tokens.total"->"3","CSC.tokens.issued_active"->"3","CSC.tokens.with_job_operations"->"2",
+      "CSC.tokens.not_carriable"->"2","CSC.tokens.not_carriable.scopes"->"1","CSC.tokens.not_carriable.operate_jobs_text"->"2",
+      "CSC.tokens.most_active_of_one_owner"->"3","CSC.tokens.scope.Read"->"3","CSC.tokens.scope.other"->"2",
+      "CSC.users.total"->"3","CSC.users.enabled"->"3","CSC.shared.tables_present"->"3"))
+  }}
 
   test("a mode that is neither count nor list is refused, and nothing is counted: CSC.result|refused-unknown-mode, exit 3") { started { (config,_) =>
     List("ids","LIST","").foreach { mode =>

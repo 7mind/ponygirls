@@ -44,8 +44,12 @@
 --     distinct, not empty and without a control character; with the job-operation right, of at most 15, none of them
 --     `OperateJobs` (the carried list, the right appended, is then within the same rule). Its creation time
 --     (`info.createdAt`) is a text in the form the server writes (`2026-12-01T10:00:00Z`, with up to nine decimals of a
---     second) that names a time. Its hash is 64 lower-case hexadecimal digits. No row that the server wrote is one.
+--     second) that names a time. Its hash is 64 lower-case hexadecimal digits. And its scopes do not hold the text
+--     `OperateJobs`, with the right or without it: the server keeps the right in a column of its own and never
+--     writes that text among the scopes, where the shared tables read it as the right, so a copy of such a row could
+--     give a token a right that it does not have today. No row that the server wrote is one.
 --   tokens.not_carriable.name, .scopes, .created_at, .hash: of them, by what the row lacks; a row under each that applies.
+--   tokens.not_carriable.operate_jobs_text: of them, the rows whose scopes hold the text `OperateJobs`.
 --   tokens.info_id_differs: rows whose `info.id` is not the row's id (the move takes the row's).
 --   tokens.name_control_char: names with a control character: carried as they are; a new token may have none.
 --   tokens.most_active_of_one_owner, tokens.most_revoked_of_one_owner: the largest number of tokens that are not
@@ -150,6 +154,7 @@ WITH judged AS MATERIALIZED (
         ELSE false END
       ELSE false END AS created_ok,
     t.hash ~ '^[0-9a-f]{64}$' AS hash_ok,
+    CASE WHEN jsonb_typeof(t.info->'scopes') = 'array' THEN t.info->'scopes' @> '["OperateJobs"]'::jsonb ELSE false END AS right_text,
     coalesce(u.enabled, false) AS owner_enabled
   FROM ch_tokens t LEFT JOIN ch_users u ON u.id = t.owner
 ), scopes AS MATERIALIZED (
@@ -163,11 +168,12 @@ SELECT count(*) AS t_total,
   count(*) FILTER (WHERE static_config) AS t_configured,
   count(*) FILTER (WHERE operate_jobs) AS t_jobs,
   count(*) FILTER (WHERE NOT owner_enabled) AS t_disabled,
-  count(*) FILTER (WHERE NOT (name_ok AND scopes_ok AND created_ok AND hash_ok)) AS t_not,
+  count(*) FILTER (WHERE NOT (name_ok AND scopes_ok AND created_ok AND hash_ok AND NOT right_text)) AS t_not,
   count(*) FILTER (WHERE NOT name_ok) AS t_not_name,
   count(*) FILTER (WHERE NOT scopes_ok) AS t_not_scopes,
   count(*) FILTER (WHERE NOT created_ok) AS t_not_created,
   count(*) FILTER (WHERE NOT hash_ok) AS t_not_hash,
+  count(*) FILTER (WHERE right_text) AS t_not_right_text,
   count(*) FILTER (WHERE info->>'id' IS DISTINCT FROM id::text) AS t_id_differs,
   count(*) FILTER (WHERE CASE WHEN jsonb_typeof(info->'name') = 'string' THEN info->>'name' ~ '[\u0001-\u001F\u007F-\u009F]' ELSE false END) AS t_name_control,
   (SELECT coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM judged WHERE NOT revoked GROUP BY owner) x) AS t_most_active,
@@ -176,7 +182,7 @@ SELECT count(*) AS t_total,
   (SELECT count(*) FROM scopes WHERE scope = 'Read') AS t_scope_read,
   (SELECT count(*) FROM scopes WHERE scope = 'Raw') AS t_scope_raw,
   (SELECT count(*) FROM scopes WHERE scope NOT IN ('Ingest', 'Read', 'Raw')) AS t_scope_other,
-  coalesce(string_agg('CSC.list.token|' || id::text, E'\n' ORDER BY id) FILTER (WHERE NOT (name_ok AND scopes_ok AND created_ok AND hash_ok)), '') AS t_listed
+  coalesce(string_agg('CSC.list.token|' || id::text, E'\n' ORDER BY id) FILTER (WHERE NOT (name_ok AND scopes_ok AND created_ok AND hash_ok AND NOT right_text)), '') AS t_listed
 FROM judged \gset csc_
 SELECT count(*) AS r_token FROM ch_mutations WHERE token IS NOT NULL \gset csc_
 SELECT count(*) AS u_total, count(*) FILTER (WHERE enabled) AS u_enabled,
@@ -218,6 +224,7 @@ COMMIT;
 \echo CSC.tokens.not_carriable.scopes|:csc_t_not_scopes
 \echo CSC.tokens.not_carriable.created_at|:csc_t_not_created
 \echo CSC.tokens.not_carriable.hash|:csc_t_not_hash
+\echo CSC.tokens.not_carriable.operate_jobs_text|:csc_t_not_right_text
 \echo CSC.tokens.info_id_differs|:csc_t_id_differs
 \echo CSC.tokens.name_control_char|:csc_t_name_control
 \echo CSC.tokens.most_active_of_one_owner|:csc_t_most_active
