@@ -115,19 +115,27 @@ print('HM_HAYSTACK_MIGRATE_STORE_UNIT_GRAPH_OBSERVED a-start-of-the-migration-wh
 assert around[0] == around[1] and 'auto-restart' in around[0].split(), 'read too late: the request was not made within one wait of the server: ' + json.dumps(around)
 assert verdict == ['asserted'] and show(MIGRATION, 'ActiveState') == 'inactive', verdict
 fixture('crash')
-until(lambda: show(HAYSTACK, 'SubState') == 'running', 'the server did not come back')
+until(lambda: show(HAYSTACK, 'SubState') == 'running', 'the server did not come back', seconds=60)
+# The line of the start that stays, before the next case counts the server's lines: a start of the loop of failures
+# ends with another line ('serve ends with status 1').
+until(lambda: said(HAYSTACK)[-1] == 'serve', 'the server that came back wrote no line', seconds=60)
 assert answered(since, 'migration') == ['asserted'] and runs() == 0
+# systemd counts every start of the server, also the automatic and the skipped ones, against the unit's start limit
+# (five in ten seconds by default): the count is cleared between the cases, where no later read is of what that
+# clears (the restart counter and the result of the last run), so that a fast host does not meet the limit.
+ctl('reset-failed ' + HAYSTACK)
 # The automatic restart itself does not start the server while the migration's mark is there (put there by hand, before
 # the server fails, since no run can be started beside it): systemd tests no assertion at such a restart, the unit's
 # own condition does. The server is down afterwards, not failed, and nothing tries again.
 user('sh -c ' + shlex.quote('mkdir "$XDG_RUNTIME_DIR/ivm-haystack-migrating"'))
 since = answers()
 fixture('crash', '')
-until(lambda: show(HAYSTACK, 'ActiveState') in ('inactive', 'failed') or 'ran' in answered(since, 'server'), 'the server was neither left down nor started again')
+until(lambda: show(HAYSTACK, 'ActiveState') in ('inactive', 'failed') or 'ran' in answered(since, 'server'), 'the server was neither left down nor started again', seconds=60)
 fixture('crash')
 skipped = {name: show(HAYSTACK, name) for name in ('ActiveState', 'Result')}
 assert skipped == {'ActiveState': 'inactive', 'Result': 'exec-condition'} and 'ran' not in answered(since, 'server'), (skipped, answered(since, 'server'), said(HAYSTACK)[-2:])
 until(lambda: answered(since, 'server') == ['skipped'], 'the manager wrote no line of the skipped start')
+ctl('reset-failed ' + HAYSTACK)
 user('sh -c ' + shlex.quote('rmdir "$XDG_RUNTIME_DIR/ivm-haystack-migrating"'))
 ctl('start ' + HAYSTACK)
 active(MIGRATE, HAYSTACK)
@@ -140,6 +148,7 @@ until(lambda: [line for line in own(MIGRATION) if 'refused' in line] == ["migrat
     'the unit did not write its refusal')
 # Both started in one request: never both. Each start is waited for until the manager has answered it.
 ctl('stop ' + HAYSTACK)
+ctl('reset-failed ' + HAYSTACK)
 since = answers()
 ctl('start --no-block ' + HAYSTACK + ' ' + MIGRATION)
 until(lambda: answered(since, 'server') and answered(since, 'migration') and show(HAYSTACK, 'ActiveState') != 'activating', 'the manager did not answer both starts')
@@ -154,6 +163,7 @@ active(MIGRATE, HAYSTACK)
 # A restart of the server whose start does not come (its migrate unit fails meanwhile): the stop of a restart keeps the
 # server's directory, and it stays behind. The migration's unit is then refused by its assertion though the server is
 # down; a start and a stop of the server take the directory away.
+ctl('reset-failed ' + HAYSTACK)
 fixture('fail-migrate', '')
 refused('restart ' + MIGRATE + ' ' + HAYSTACK)
 until(lambda: show(HAYSTACK, 'ActiveState') in ('inactive', 'failed') and ctl('list-jobs --no-legend').strip() == '', 'the restart did not end')
@@ -161,6 +171,7 @@ left = home.execute(PREFIX + 'sh -c ' + shlex.quote('test -d "$XDG_RUNTIME_DIR/i
 before = runs()
 assert left and show(HAYSTACK, 'ActiveState') == 'inactive' and REFUSED + MIGRATION in refused('start ' + MIGRATION) and runs() == before, (left, show(HAYSTACK, 'ActiveState'))
 fixture('fail-migrate')
+ctl('reset-failed ' + HAYSTACK)
 ctl('start ' + HAYSTACK)
 active(MIGRATE, HAYSTACK)
 ctl('stop ' + HAYSTACK)
@@ -235,3 +246,5 @@ ctl('start ' + HAYSTACK)
 active(MIGRATE, HAYSTACK)
 assert said(HAYSTACK)[-1] == 'serve'
 milestone('a-switch-neither-starts-a-failed-migration-nor-touches-a-running-one')
+# At no speed did the server's starts meet its start limit.
+assert manager(HAYSTACK, 'Start request repeated too quickly') == 0
