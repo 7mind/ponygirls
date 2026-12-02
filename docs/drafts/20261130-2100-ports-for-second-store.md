@@ -1348,8 +1348,17 @@ account rows before and after: about 50 statements a request) took 240 s at a lo
 check `blabber-clickhouse-jvm`. Twenty-two of those statements were this slice's own fixture reading the account
 rows a kind a statement; read in one statement, the case is 200 s at a load of 42 to 56. What is left is the
 contract's own reading of the chat around each request and the request's units: at a moderate load the case takes
-two thirds of the declared bound, and under a heavy one it can fail by it. "unread counts stop at 1000" is 116 to
-141 s (the design: 75 to 95 s); no other case is above 91 s.
+two thirds of the declared bound, and under a heavy one it can fail by it. Whether the bound of this case stays is
+put to the owner (Q327). "unread counts stop at 1000" is 116 to 141 s (the design: 75 to 95 s); no other case is
+above 91 s. The table that 6.6 lacks:
+
+| The accounts' route table, where run | Load of the host | Seconds | The bound |
+|---|---|---|---|
+| the lane on the host (`2319db5a5`), the fixture reading the account rows a kind a statement | 53 to 58 | 238 (the suite's 266 less its other cases' 28) | 300 |
+| the same lane (`61f75e1ea`) | 58 at its start, 70 to 140 during | 289 | 300 |
+| the check `blabber-clickhouse-jvm` in the sandbox, its first build (`61f75e1ea`) | 46 at its start, 100 to 230 during | 301: beyond the bound, the check failed | 300 |
+| the suite alone on the host, the fixture reading the account rows in one statement | 42 to 56 | 200 | 300 |
+| on PostgreSQL, the whole suite of 17 cases | 26 to 80 | 41 to 51 | 60 a case |
 
 **`ClickHouseStorageSuite`** (15 cases): what PostgreSQL's unique keys refuse; the layout; two processes creating one
 room, posting on one head, and a pull against a detach (one commits, the other fails `conflict-with-writer` and
