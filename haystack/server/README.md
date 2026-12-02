@@ -543,7 +543,7 @@ for the storage's profile, a head that was not removed, and no parked head whose
 
 **A start costs one statement beside its pages.** The first page's unit reads the store's layout row by its key,
 after its opening read and before its items, and while the row says that a migration into the store has not ended
-(`2/importing`: "Migrating a PostgreSQL store to ClickHouse") the unit fails as the configuration fault `migrate`
+(`3/importing`: "Migrating a PostgreSQL store to ClickHouse") the unit fails as the configuration fault `migrate`
 ends with; it has read no item then and writes nothing. The row is read in that unit, and not in a unit of its own
 before the pages (two statements, and another state than the first page's), so that the refusal and the first read
 of items are of one state. No later page reads it: a migration begins only in a store that holds nothing, so a
@@ -913,6 +913,19 @@ PostgreSQL (the ledger is read by a start alone: stop the server, step 4 of "Bef
 backup taken before the run, which has no such row; and the Node server that the Scala one replaced on 2026-11-03,
 which read no row it did not write.
 
+**With which build.** A retired store is *completed* by the build that retired it, and *taken back* by that build
+or any later one:
+
+| A store that an earlier build retired, met by a later build (one with a further migration of PostgreSQL, a higher version of the account tables, or a higher layout number on ClickHouse) | |
+|---|---|
+| `serve`, `migrate` on PostgreSQL | refused as on every retired store, with the line above |
+| `migrate-store`, after a completed run or one that ended between `retire` and `complete` | `haystack failure stage=source code=source-retired error=TransferRefused message="the source is retired, and laid out by an earlier build of this server: this binary does not go on from it; the store it was migrated to is the one to start, and the way back is revert-store"`, exit 1, before the target is asked. To finish that run, use the build that began it |
+| `revert-store` | goes back as below: it asks of PostgreSQL's ledger only that its rows are migrations of this binary, not necessarily all of them, and the one row of the retirement, and it leaves the ClickHouse store by this build's own mark (`3/retired`) whichever number its layout row holds, ended (`2`) or in the middle (`2/importing`). Then `migrate` on PostgreSQL brings its layout up as for any earlier store |
+
+A ledger that holds any other row (a later build's migration, a second row of a retirement's form) is refused by
+all three, `source-not-current` or `unknown database migration`, as before: a build never takes back what a later
+one retired. A ClickHouse store that a build of any layout number left (`N/retired`) stays left for every build.
+
 **A failed or interrupted run** leaves the target in the middle of the migration, which no server starts on, and
 PostgreSQL as it was, unless the run came as far as `retire`: then PostgreSQL is retired for this target, and the
 next run completes. Run the command again: it reads the source's content again and, if the target's marker names the
@@ -975,13 +988,16 @@ the row the migration wrote, under the schema lock. Afterwards: set `"storage": 
 and start the server. On the ClickHouse store `serve` and `migrate` end `haystack failure stage=migrate code=config
 error=Fault message="the store was left for the store it was migrated from, postgresql/<cluster>/<database>/<first
 migration>, which is served again: empty this store before a new migration"`, exit 1 (an earlier build: `unknown
-database migration`), and `migrate-store` refuses it as `target-not-empty`: before a new migration, empty it (`DROP
+database migration`), and `migrate-store` refuses it, also after a run of `revert-store` that ended between its two
+steps: `haystack failure stage=target code=target-retired error=StoreMigrationRefused message="the target was left
+for the store it was migrated from and takes no migration: if that store is still retired, finish going back with
+revert-store; empty the target store before a new migration"`, exit 1. Before a new migration, empty it (`DROP
 DATABASE`, then `CREATE DATABASE`).
 
 | Refusal (one line, exit 1, nothing done) | When |
 |---|---|
 | `stage=source code=source-not-retired` | the PostgreSQL store is not retired: there is nothing to go back from (also a second run) |
-| `stage=source code=source-retired`, with the store's name | it was retired for another store than the section `clickhouse` names: give the command that store |
+| `stage=source code=source-retired`, `message="the source was retired by a migration to <name>, which is not the store of this file's section clickhouse: nothing was done; give the command the file that names that store"` | it was retired for another store than the section `clickhouse` names |
 | `stage=source code=source-not-current` | its ledger holds a row that is neither a migration of this binary nor the one row of a retirement |
 | `stage=target code=target-other-source` | the ClickHouse database holds something else than the migration the source was retired for (another source's, or what a server laid out): it is not the store to leave. If the migrated store is gone, empty the database and run again |
 | `stage=target code=target-unreachable`, after `haystack revert-store target not reached code=<what the wait met>` | the ClickHouse server did not accept statements within `clickhouse.startWaitMs` (away, a wrong password, a database that was dropped): the target cannot be left, so nothing is done |
@@ -1086,7 +1102,7 @@ nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a
   `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`, ten statements to open, two for each piece of
   revisions, one for each piece of recorded writes and of account rows, every one a range of a primary key with a
   `LIMIT`, the same texts at 3 items and at 60.
-- **`BothStoresMigrateStoreTest`** (9 cases): the commands as `Main` runs them in a child JVM. A server on
+- **`BothStoresMigrateStoreTest`** (11 cases): the commands as `Main` runs them in a child JVM. A server on
   PostgreSQL takes writes, a sign-in and an issued token through HTTP, answers every request that changes nothing,
   and is stopped; the command's lines and exit code; of PostgreSQL every row version of a carried table is the one
   that was there and the ledger holds one row more; `serve` and `migrate` on PostgreSQL end with the line of a
@@ -1103,7 +1119,12 @@ nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a
   row version it had before the migration, its server answering as before it and holding nothing of what
   ClickHouse was given since; a second run; a run that died between its two steps; and a ClickHouse server that is
   not reached (the proxy the migration went through is gone), without `--target-unreachable` (refused, the source
-  still retired) and with it (the target, reached directly, still laid out as a server's).
+  still retired) and with it (the target, reached directly, still laid out as a server's). And a store that an
+  earlier build retired, met by this build (the ledger without its last migration, and the account tables at the
+  version before; the target's layout row the earlier build's), after the completed cut-over and after a run that
+  ended between `retire` and `complete`: the three commands of "With which build", then `migrate`.
+  `ClickHouseRetiredLayoutTest` (2 cases, `ClickHouseSuites`) has the layout rows of other builds: an import an
+  earlier build made is left by this build's mark, and a store left under any number stays left.
   And the runs that are disturbed, each held at a request to ClickHouse by the engine's fault proxy until the
   disturbance is made: a signal (its line at once, `code=interrupted`, exit 1, and the next run goes on); another
   text put under a copied revision before the run reads the target back (`verify content differs in revisions`,

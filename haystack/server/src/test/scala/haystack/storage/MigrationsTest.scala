@@ -135,6 +135,8 @@ class MigrationsTest extends ContractSuite {
     _ <- storage.retire(retirement)
     _ <- (snapshot(db), ledger).tupled.map(assertEquals(_, retired))
     _ <- storage.exporting(PieceBounds.production)(view => IO.pure(view.retirement)).map(assertEquals(_, Some(retirement)))
+    origin <- storage.exporting(PieceBounds.production)(view => IO.pure(view.origin))
+    _ <- storage.standing.map(assertEquals(_, StoreStanding(origin, Some(retirement))))
     other = Retirement.of("http://clickhouse.example:8123/another", "content")
     _ <- refusal(storage.retire(other)).map(assertEquals(_, Some(TransferRefusal.SourceRetired)))
     _ <- refusal(storage.restore(other)).map(assertEquals(_, Some(TransferRefusal.SourceRetired)))
@@ -152,9 +154,35 @@ class MigrationsTest extends ContractSuite {
     _ <- db.transaction(c => Sql.update(c, "INSERT INTO schema_migrations(version) VALUES('9999-future')"))
     _ <- refusal(storage.retire(retirement)).map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
     _ <- refusal(storage.restore(retirement)).map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
+    _ <- refusal(storage.standing.void).map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
     // Beside such a row, a row of the retirement's form is told as every unknown row is.
     _ <- db.transaction(c => Sql.update(c, "INSERT INTO schema_migrations(version) VALUES(?)", "migrated-to=http://clickhouse.example:8123/haystack content=" + retirement.content))
     unknown <- expectFault(Migrations.initialize(db, Activity), "config"); _ = assertEquals(unknown.message, "unknown database migration")
+    _ <- refusal(storage.standing.void).map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
+    _ <- refusal(storage.restore(retirement)).map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
+  } yield () }) }
+
+  test("a store that an earlier build laid out and retired, its ledger short of this binary's later migrations: it says for what it is retired and is taken back as it is, and the next start applies what is missing; it is not exported, which says that it is retired and names the way back, and not retired anew; an unretired store of an earlier layout is told as before") { run(emptyDatabase.use { db => for {
+    _ <- legacy(db, throughFive)
+    storage = postgres.PostgresStorage(db, TransferSupport.policy, None, TransferSupport.indexing)
+    refusal = (unit: IO[Unit]) => unit.attempt.map(_.left.toOption.collect { case TransferRefused(found) => found })
+    exported = refusal(storage.exporting(PieceBounds.production)(_ => IO.unit))
+    retirement = Retirement.of("http://clickhouse.example:8123/haystack", "content")
+    // Not retired, of an earlier layout: nothing new.
+    _ <- exported.map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
+    _ <- refusal(storage.retire(retirement)).map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
+    earlier <- storage.standing; _ = assertEquals(earlier.retirement, None)
+    // As the earlier build retired it: its migrations and the one row.
+    _ <- db.transaction(c => Sql.update(c, "INSERT INTO schema_migrations(version) VALUES(?)", "migrated-to=http://clickhouse.example:8123/haystack content=" + retirement.content))
+    _ <- storage.standing.map(assertEquals(_, StoreStanding(earlier.origin, Some(retirement))))
+    _ <- exported.map(assertEquals(_, Some(TransferRefusal.SourceRetiredEarlier)))
+    _ <- refusal(storage.retire(retirement)).map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
+    fault <- expectFault(Migrations.initialize(db, Activity), "config"); _ = assert(fault.message.startsWith("the store was migrated to http://clickhouse.example:8123/haystack at "), fault.message)
+    _ <- storage.restore(retirement)
+    versions <- db.transaction(c => Sql.rows(c, "SELECT version FROM schema_migrations ORDER BY version")(_.getString(1))); _ = assertEquals(versions, throughFive)
+    _ <- Migrations.initialize(db, Activity)
+    _ <- storage.standing.map(assertEquals(_, StoreStanding(earlier.origin, None)))
+    _ <- storage.exporting(PieceBounds.production)(view => IO.pure(view.retirement)).map(assertEquals(_, None))
   } yield () }) }
 
   test("injected cutover ledger failure rolls back schema changes and successful retry installs once") { run(emptyDatabase.use { db => for {

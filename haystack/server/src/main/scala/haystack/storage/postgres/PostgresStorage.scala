@@ -2,7 +2,7 @@ package haystack.storage.postgres
 
 import cats.effect.IO
 import haystack.retrieval.ProjectionPolicy
-import haystack.storage.{ExportView, HaystackStorage, PieceBounds, Retirement, StoreExport, StoreRetirement}
+import haystack.storage.{ExportView, HaystackStorage, PieceBounds, Retirement, StoreExport, StoreRetirement, StoreStanding}
 import ponygirls.auth.{AccountStorage, ConnectionTransactions, IdentityHistory, IndexingPolicy, IndexingService, SharedAccountStorage}
 import ponygirls.retrieval.{CandidatePolicy, RetrievalProfile, RetrievalStore}
 import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions, SemanticScan}
@@ -49,6 +49,7 @@ final class PostgresStorage(database: JdbcDatabase, policy: ProjectionPolicy, re
   def exporting[A](bounds: PieceBounds)(work: ExportView => IO[A]): IO[A] = PostgresExport.open(database, bounds, items.decodeOutcome)(work)
   /** The retirement is one row of the schema's ledger, which every build's `migrate` reads first and refuses
     * ([[Migrations]]): written and removed in a transaction of its own under the schema lock. */
+  def standing: IO[StoreStanding] = Migrations.standing(database)
   def retire(retirement: Retirement): IO[Unit] = Migrations.retire(database, retirement)
   def restore(retirement: Retirement): IO[Unit] = Migrations.restore(database, retirement)
 }

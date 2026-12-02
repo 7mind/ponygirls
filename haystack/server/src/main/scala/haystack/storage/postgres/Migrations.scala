@@ -2,7 +2,7 @@ package haystack.storage.postgres
 
 import cats.effect.IO
 import haystack.domain.{Fault,ItemKey,OperationDigest,QualifiedId}
-import haystack.storage.{Retirement,TransferRefusal,TransferRefused}
+import haystack.storage.{Retirement,StoreStanding,TransferRefusal,TransferRefused}
 import java.sql.{Connection,PreparedStatement}
 import java.time.temporal.ChronoUnit
 import java.util.Locale
@@ -33,12 +33,27 @@ object Migrations {
   /** What the recorded versions say of a database: none when it is not one this binary reads without changing its
     * layout (the migrations of this binary, all of them, and besides them nothing but the one row that retires it);
     * otherwise for what it is retired, if it is. */
-  private[postgres] def laidOut(applied: Set[String]): Option[Option[Retirement]] =
-    if (!versions.forall(applied)) None else (applied -- versions).toList match {
-      case Nil => Some(None)
-      case List(Retired(successor, content)) => Some(Some(Retirement(successor, content)))
-      case _ => None
-    }
+  private[postgres] def laidOut(applied: Set[String]): Option[Option[Retirement]] = if (!versions.forall(applied)) None else known(applied)
+  /** The same of a database that this binary or an earlier build of it laid out: migrations of this binary, not
+    * necessarily all of them, and besides them nothing but the one row that retires it. None when the ledger holds
+    * any other row: a later build's migration, a second retirement, a row nobody knows. A database an earlier build
+    * retired is taken back by this one ([[standing]], [[restore]]); it is not exported and not retired by it. */
+  private def known(applied: Set[String]): Option[Option[Retirement]] = (applied -- versions).toList match {
+    case Nil => Some(None)
+    case List(Retired(successor, content)) => Some(Some(Retirement(successor, content)))
+    case _ => None
+  }
+  /** Whether the recorded versions are of a database that is retired and that this binary does not export: an
+    * earlier build laid it out and retired it. */
+  private[postgres] def retiredEarlier(applied: Set[String]): Boolean = known(applied).exists(_.nonEmpty)
+  /** The database's name as an export gives it and for what it is retired, in one transaction that only reads: the
+    * ledger must be one this binary or an earlier build of it wrote ([[known]]), or the database is refused. */
+  def standing(database: JdbcDatabase): IO[StoreStanding] = database.transaction { c =>
+    def notCurrent(): Nothing = throw TransferRefused(TransferRefusal.SourceNotCurrent)
+    if (!Sql.rows(c,"SELECT to_regclass('schema_migrations') IS NOT NULL")(_.getBoolean(1)).head) notCurrent()
+    val retirement = known(recorded(c)).getOrElse(notCurrent())
+    StoreStanding(PostgresExport.origin(c).getOrElse(notCurrent()),retirement)
+  }
   /** Why a start refuses a ledger that holds `unknown` besides this binary's migrations. A store the migration tool
     * retired is told as that, with the row's time read from the ledger once more; every other row as a build always
     * told it. */
@@ -66,10 +81,11 @@ object Migrations {
   })
   /** Takes a retired database back: removes exactly the row of `retirement`, under the schema lock. A database that
     * is not retired is left as it is; one that is retired otherwise, or holds another row no migration wrote, is
-    * refused, and nothing is removed. */
+    * refused, and nothing is removed. The ledger need not hold every migration of this binary ([[known]]): a database
+    * an earlier build retired is taken back as that build left it, and the next start applies what is missing. */
   def restore(database: JdbcDatabase, retirement: Retirement): IO[Unit] = IO(row(retirement)).flatMap(text => database.transaction { c =>
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
-    laidOut(recorded(c)) match {
+    known(recorded(c)) match {
       case Some(Some(held)) if held == retirement => Sql.update(c,"DELETE FROM schema_migrations WHERE version=?",text)
       case Some(None) => ()
       case Some(Some(_)) => throw TransferRefused(TransferRefusal.SourceRetired)
