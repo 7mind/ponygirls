@@ -30,6 +30,10 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   * participant's owner, or as a message's account or a recipient's, puts the row `blabber.identity` of that account;
   * no unit deletes it. An account that owns a participant of the room has its row, so a post asks nothing.
   *
+  * '''The index.''' A message's source is put through the retrieval adapter over this unit's view ([[indexSource]]).
+  * A batch of projections ([[indexSources]]) asks the index which of them it does not hold as projected and writes
+  * those alone: a batch that changes nothing reads two ranges of the index's keys and puts nothing.
+  *
   * `index`: the retrieval adapter, which writes a message's source through this unit's view. */
 private[clickhouse] final class ClickHouseChatWrites(unit: ChatUnit, view: WriteView, shape: StoreShape, index: ClickHouseRetrieval, standing: CallerStanding)
     extends ClickHouseChatReads(unit, shape, index, standing) with ChatTransaction {
@@ -163,8 +167,19 @@ private[clickhouse] final class ClickHouseChatWrites(unit: ChatUnit, view: Write
   }
 
   def indexSource(source: SourceProjection): Unit = writing.put(source)
-  // The index's `put` for each source, in the order given: this slice asks the index nothing beforehand.
-  def indexSources(sources: Vector[SourceProjection]): Unit = sources.foreach(indexSource)
+  /** The index is asked which of the sources it does not hold as `put` would leave them (`outstanding`: ranges of its
+    * keys, two for sources that are neighbours as a room's are, whatever their number), and those alone are written,
+    * in their order and in one call (`putAll`, which makes every check of `put`, so what the index refuses it
+    * refuses there). For every other source `put` would change nothing, so the index holds afterwards what the
+    * calls one after another would leave. A batch that names a source twice is the calls one after another: the
+    * index answers for each source as if it were the only one. */
+  def indexSources(sources: Vector[SourceProjection]): Unit =
+    if (sources.map(_.id).distinct.size != sources.size) sources.foreach(indexSource)
+    else if (sources.nonEmpty) {
+      val changed = writing.outstanding(sources).projection
+      val written = sources.filter(source => changed(source.id))
+      if (written.nonEmpty) writing.putAll(written)
+    }
   def purgeSource(id: String): Unit = writing.purge(id)
 
   def absent(room: String, seenBefore: Instant, at: Instant): Int = {
