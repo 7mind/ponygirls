@@ -180,6 +180,13 @@ const SPOOL_FILE = 'spool.sqlite';
 /** How long a statement of the spool waits for a lock that another connection holds before it gives up: a control
  * command or the daemon waits for a short transaction of another process instead of failing. */
 const SPOOL_BUSY_TIMEOUT_MS = 10_000;
+/** SQLite's result code for a database that another connection keeps locked; an extended result code holds it in its low byte. */
+const SQLITE_BUSY = 5;
+/** Whether `error` is SQLite giving up on a statement of the spool after that wait. node:sqlite throws a failure of
+ * SQLite as an Error with `code` ERR_SQLITE_ERROR and SQLite's extended result code in `errcode`; the storage lets it
+ * through as it is. */
+export const spoolBusy = (error: unknown): boolean => error instanceof Error && 'code' in error && error.code === 'ERR_SQLITE_ERROR'
+  && 'errcode' in error && typeof error.errcode === 'number' && (error.errcode & 0xff) === SQLITE_BUSY;
 export class SqliteStorage implements Storage {
   private readonly db: DatabaseSync;
   /** `create` makes and secures the directory, database and table when absent; `read-only` opens an existing database and changes nothing. */
