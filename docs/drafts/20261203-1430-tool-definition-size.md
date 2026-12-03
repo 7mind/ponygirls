@@ -1,86 +1,176 @@
-# Tool definitions: what they cost in context, and a rework to reduce it
+# Tool definitions: what they cost in context, what could be cut, and what could not
 
-Status: in progress (2026-12-03). Branch `agent/tool-definition-size`, worktree
-`.worktrees/wt-ponygirls-tool-definition-size`, from `main` at `ae730d4bd`.
+Finished 2026-12-03. Branch `agent/tool-definition-size`. Sizes are for this host's configuration and for Claude
+models; "main" is `9ff3ffe0d`.
 
-## Question
+## Outcome
 
-Several of our tools have definitions of more than a thousand tokens. Every declared tool is sent with every
-request, so the size of a definition is paid on each turn. Which definitions can say what the model needs in less,
-and does the model still call the tools correctly afterwards?
+- **Size.** Our declared tools cost 16,328 tokens per request before and 15,067 after (7.7% less); every declared
+  tool of a session together 22,754 and 21,431. Eight tools are 4% to 35% smaller.
+- **Why not more.** Half of our declared tokens are four tools (`spawn_agent` 2,852, `cuckoo_update` 1,990,
+  `send_message` 1,430, `manage_gate` 1,027). Every shorter text of them made at least one of six models call the
+  tool worse in a live comparison, so they are as main has them (for `spawn_agent` the runs point both ways, see
+  below). The first candidate was 22% smaller; the
+  comparisons took two thirds of that back.
+- **Three defects**, which matter more than the tokens: two tools reached Claude models without any parameters; one
+  parameter was described as a question and sent as a CSS selector; one description gave a stale default.
+- **Third person.** What an assistant writes for the Cuckoo record, for checkpoint answers and for the decision
+  inbox now names "the assistant" and "the user" (the user's request during this work). Texts with I or you fell
+  from about half of the sessions, or nearly all inbox questions, to almost none, for six models.
+- **With others.** A patch for the corporate Crawl4AI module would save another 1,371 tokens per request; it is a
+  proposal and not applied. Chronicle's MCP catalog (about 7,500 tokens when loaded) is handed to the storage-ports
+  session with a prompt.
 
 ## How size is measured
 
-The estimate of `ponygirls-tools-explorer` (`src/tokens.ts`, calibrated 2026-11-27 for Claude models): the JSON of
-one declaration `[{name, description, parameters}]` at 2.7 characters per token, plus the tool's lines in the system
-prompt (`- name: snippet`, `- guideline`) at 3.1. It is a size to compare with, not what a provider bills. GPT
-models count about half as many tokens for the same text (5.4 and 5.0 characters per token).
-
-Source of the numbers: pi's own registry of a real session, written by a throwaway extension command
-(`/dump-tools`) of `./pi-test`, which runs pi with a checkout's extensions and this host's configuration.
-
-## Baseline (main at `ae730d4bd`, this host's configuration)
-
-203 tools registered, 37 declared: about 22,500 tokens per request. Ours (extensions and search hub): 18 declared,
-about 16,100 tokens; the rest is pi's built-in tools (2,100), Crawl4AI's seven MCP tools (3,570) and CodeGraph (670).
-The MCP tools of Chronicle, Haystack, Manure, Linear, GitLab, Atlassian and Onyx are deferred: they cost nothing
-until a session loads them with `tool_search`.
-
-## What makes a definition large
-
-1. **A fact said twice**: in the description and again on the parameter (which action takes which field, defaults,
-   limits), or in the description and in a guideline.
-2. **The same nested schema on several tools**: the gate specification (reviewers, checks, promised outputs, about
-   1,900 characters) was declared on `spawn_agent.gate`, `send_message.gate` and `manage_gate.gate`, and most of it
-   once more on `spawn_agent.review`.
-3. **Unions of literals** (`anyOf: [{type, const}, ...]`), about twice the characters of `{type, enum}`.
-4. **Schema keywords the tool checks itself** (`minLength`, `maxLength`, `minimum`, `maximum` on every field),
-   where the tool's own validation refuses the same values with a message that names the field.
-5. **Implementation detail and configuration advice** in descriptions and guidelines (scheduler tiers, cache
-   refresh intervals, where credentials are read from, how to edit `search.json`).
-6. **Stale or wrong text**, which costs tokens and misleads (below).
-
-## Defects found on the way
-
-- `paper_research` and `context_recall` declared a union at the root of their parameters. pi's Anthropic adapter
-  keeps only the root's `properties` (`convertTools` in pi-ai's `anthropic-messages.js`: Anthropic refuses a root
-  `anyOf`), so Claude models were sent `properties: {}` for both tools and had to guess every argument from the
-  description. Both now declare one flat object and check the fields of each action in the tool.
-- `web_read.objective` was described as "a concrete question" in the tool's description and in a guideline, and as
-  a CSS selector on the parameter. The reader sends it as Jina's `x-target-selector`. Observed 2026-12-03: with
-  `What is this domain for?` Jina answers `Unmatched selector: ?` and that reader fails. The text now says selector
-  in all places.
-- `close_agent` gave the cap on open agents as 32; the default is 48 since `ae815eb2e` and the value is
-  configuration. The descriptions now give no number.
+The estimate of `ponygirls-tools-explorer` (`src/tokens.ts`, calibrated 2026-11-27): the JSON of one declaration
+`[{name, description, parameters}]` at 2.7 characters per token, plus the tool's lines in the system prompt at 3.1.
+It is a size to compare with, not what a provider bills. GPT models count about half as many tokens for the same
+text. The numbers come from pi's own registry of a real session (`./pi-test` with a throwaway `/dump-tools` command),
+once for main and once for the branch.
 
 ## What changed
 
-(Table of before and after per tool: to be filled from the final dump.)
+| Tool | Declared | Before | After | Change |
+|---|---|---:|---:|---:|
+| `paper_research` | yes | 1,207 | 855 | -29% |
+| `web_search` | yes | 810 | 529 | -35% |
+| `tokemon` | yes | 583 | 386 | -34% |
+| `web_read` | yes | 580 | 455 | -22% |
+| `bg_task` | yes | 1,001 | 846 | -15% |
+| `cuckoo_recall` | yes | 808 | 693 | -14% |
+| `decisions` | yes | 1,046 | 998 | -5% |
+| `context_recall` | yes | 492 | 470 | -4% |
+| `cuckoo_update` | yes | 1,956 | 1,990 | +2% |
+| `cuckoo_memory` | no | 1,615 | 1,415 | -12% |
+| `blabber` | no | 1,716 | 1,616 | -6% |
+| **ours, declared** | | **16,328** | **15,067** | **-7.7%** |
+| every declared tool of the session | | 22,754 | 21,431 | -5.8% |
 
-Not changed, and why:
+Unchanged: the eight subagent tools (6,721 tokens), `ast_grep_search`, the three goal tools, `cuckoo_transfer` and
+`cuckoo_search`. `decisions` and `cuckoo_update` each gained the sentence on the third person.
 
-- `cuckoo_update` (about 1,960 tokens): its description and guidelines are the wording adopted by batch 2 of
-  `scripts/cuckoo-record-pilot` and pinned by a test. Owner decision Q345.
-- Chronicle's MCP tools (about 7,500 tokens when all ten are declared, of which about 2,960 are parameters
-  repeated verbatim on several tools): the repetition is specified (CH-M1) and the text waits for its
-  live-provider leg in the storage-ports campaign. Owner decision Q347.
-- Which tools are declared by default (Crawl4AI's `execute_js` and `ask`, our rarely used tools): owner decision
-  Q346.
-- Haystack's four MCP tools (about 750 tokens) and Manure's nine (about 1,520, of which the search syntax is 570):
-  already compact; the syntax text is the only place a model learns the expression language.
-- The goal tools, `ast_grep_search`, `cuckoo_transfer`, `cuckoo_search`: small, and their text is what the tool
-  depends on.
+What the reductions are:
 
-## Does the model still call the tools correctly?
+- **One `enum` node instead of a union of constants** (`anyOf: [{type, const}, ...]` is about twice the characters).
+- **One flat object instead of a union of objects at the schema root**, each parameter naming the action that takes
+  it and the tool checking the fields per action (`paper_research`, `context_recall`).
+- **No schema keywords for bounds the tool checks itself** with a message that names the field. One bound stayed:
+  `bg_task`'s label of 200 characters, which models exceeded in 27 of 1,927 real calls.
+- **A fact said once**, in tools whose call is one flat set of arguments: which action takes which field, defaults
+  and limits were in the description and again on the parameters.
+- **No advice for a human who configures the tool** (how to edit `search.json`, scheduler tiers, cache intervals,
+  where credentials are read from).
 
-(Pilot: to be written. Protocol in `scripts/tool-definition-pilot/README.md`.)
+## Defects found on the way
 
-## State for resuming
+1. **`paper_research` and `context_recall` reached Claude models with an empty parameter list.** Both declared a
+   union of objects at the schema root; pi's Anthropic adapter keeps only the root's `properties`, because Anthropic
+   refuses a root `anyOf`. Seen in the request as built, then in saved sessions (4 of 16 `paper_research` calls by
+   Claude models refused by the argument check, three of them with an invented argument name), then in the
+   comparison: with main's text three Claude models made the right `paper_research` call in 0 of 36 sessions, with
+   the flat schema in 36 of 36. GPT models were sent the union and were not affected.
+2. **`web_read.objective`** was called "a concrete question" in the description and in a guideline. The reader sends
+   it to Jina as a CSS selector, and a question makes that reader fail (`Unmatched selector: ?`, observed). In saved
+   sessions 38 of 40 values could not be a selector. The text now says selector everywhere; the scenario for it
+   went from 0 to 4 of 4 for `claude-sonnet-5-5` and `gpt-6.2-sol`.
+3. **`close_agent`** named a default cap of 32 open agents; the scheduler's default is 48 since `ae815eb2e`. The
+   description now takes the number from the scheduler, and a test that fails on main's text compares both.
 
-- Candidate B is in the worktree; extension checks run per extension with `nix build .#checks.x86_64-linux.<name>`.
-- Throwaway tools (ignored `debug/`): `20261203-133900-dump-tools.ts` (`/dump-tools PATH`),
-  `20261203-134000-tool-sizes.py`, `20261203-135500-capture-tools.mjs`, `20261203-141500-changed-checks.sh`;
-  dumps under `debug/dumps/` (`base-checkout.json`, `new-1.json`, `chronicle-catalog-base.json`).
-- 36 flake checks differ from main with this change (list in `/tmp/tooldefs/changed-checks.txt`): the extension
-  checks, `pi-search-hub`, `pi-claude-code-subagents`, `pi-codegraph-wiring`, the two blabber contract checks, and
-  Chronicle's checks, because the pi extensions are an input of them.
+Found and corrected in the candidate itself: `context_recall` refused a `find` whose optional arguments a model had
+filled with null; it reads a null as an argument left out.
+
+## What was tried and did not hold
+
+Each row is one attempt at a shorter text, the observation that counted against it, and the consequence the
+protocol had registered beforehand. Details and counts: `scripts/tool-definition-pilot/README.md`, amendments 2 to
+8, and `scripts/cuckoo-record-pilot/README.md`, batch 3.
+
+| Shorter text | What happened | Consequence |
+|---|---|---|
+| The gate's fields declared once, on `spawn_agent.gate`; `review` and the gates of `send_message` and `manage_gate` as open objects that name that declaration | `claude-sonnet-5-5` sent `review: {}` in 2 of 4 sessions; another model left the review out | fields declared in every place again |
+| The gate's fields in every place, without their descriptions on `send_message` and `manage_gate` | one model put a reviewer's thinking level inside `model`, which the gate refuses, in 5 of 11 gates (0 of 56 with main's text over four batches); the three Claude models were right in 23 of 23 | descriptions back |
+| Main's gate declaration with shorter tool descriptions and the sentence on the gate moved onto the argument | the same misplacement in 4 of 27 gates, all through `send_message` and `manage_gate` | both tools as main has them |
+| A shorter `spawn_agent` (about 2,470 instead of 2,850 tokens) | `claude-sonnet-5-5` wrote the arguments of a call with a review as invalid JSON in 4 of 8 sessions, 0 of 4 with main's text | `spawn_agent` as main has it; see the note below the table |
+| Shorter `list_agents`, `read_agent`, `close_agent` (176 tokens together) | two delegation scenarios came out lower for two models; runs added afterwards showed that two runs of main's own text differ as much (4 and 9 of 24) | returned all the same, as registered; no fault of theirs is shown |
+| `cuckoo_update`'s description without what its guidelines also say (245 instead of 567 tokens) | `claude-sonnet-5-5` kept the record right in 44 of 96 sessions against 65 | not adopted |
+| The same description without what its parameters also say (396 tokens) | passed the reading agreed with the user, but in one scenario `claude-sonnet-5-5` entered the deliverable it starts with in 39 of 60 sessions against 54 | not adopted |
+
+**`spawn_agent` is not settled.** Counted over all kept runs after the decisions were made (exploratory, not a
+registered reading): in the scenario with a gated writer `claude-haiku-5-5` wrote the arguments as invalid JSON in 9
+of 20 sessions with main's text of `spawn_agent` and in 0 of 20 with the shorter texts; in the scenario with an
+advisory panel `claude-sonnet-5-5` did so in 1 of 20 with main's text, 0 of 12 with the first three shorter texts
+and 4 of 8 with the last. So main's text, which the registered rule returned to, has a fault of its own for the
+small model, and the shorter text was dropped on 8 sessions. Each text is worse for one model in one scenario; a
+comparison of this one tool with more sessions would have to decide (put to the user as Q364).
+
+What this suggests, as a hypothesis from one piece of work: repetition is not idle where an argument is a nested
+object, where the call is long, or where the text decides whether and when the model calls the tool at all. The
+tools that could be shortened are the ones a user's request drives directly and whose arguments are flat.
+
+## The third person in Cuckoo and in the decision inbox
+
+The user asked that an assistant write neither I nor you for itself or the user in what a person reads apart from
+the conversation. In saved sessions since 2026-11-20, Claude models wrote the first or second person in 94% of 270
+checkpoint answers and in 540 of 559 inbox questions; an option such as "I prepare the patch" reads as the user's
+own words.
+
+- **Cuckoo**: one sentence as the second of `cuckoo_update`'s description, and a clause in the checkpoint request;
+  the built-in standing question says "the assistant" and "the user". Sessions holding such a text, without and
+  with the wording: `claude-sonnet-5-5` 57 and 1 of 120, `claude-fable-5-2` 42 and 1 of 60, `claude-haiku-5-5` 57
+  and 2 of 108, `gpt-6.2-sol` 62 and 0 of 120. The record was kept no worse by the agreed reading. A first placement
+  of the sentence, at the end of the description, went with a worse record for the small model and was dropped.
+- **Decision inbox**: one sentence in the description of `decisions`. Questions holding such a text, without and
+  with it: `claude-fable-5-2` 35 of 35 and 0 of 34, `claude-sonnet-5-5` 40 of 40 and 0 of 40, `claude-haiku-5-5` 201
+  of 235 and 2 of 236, a fourth model 39 of 39 and 3 of 36, `gpt-6.2-sol` 36 of 36 and 0 of 36, `gpt-6-luna` 35 of
+  35 and 6 of 36. What remains is an option written as the user's own words.
+
+The panel's label for a rule the assistant adopted itself stays "assistant" (decision Q356).
+
+## How it was checked
+
+Two live comparisons, each with its protocol, rules and consequences written down before the runs, every amendment
+recorded, and the graded runs kept in the repository.
+
+- **`scripts/tool-definition-pilot`**: 6,968 sessions. A session is a fresh pi session with the tools as one commit
+  declares them and one request a user might type; every tool call is refused and recorded, and the session ends
+  with the first call of the tool the request is about. 31 requests for sixteen tools, written by a subagent that
+  saw only main's declarations, plus six requests for an inbox question. Subjects: `claude-fable-5-2`,
+  `claude-sonnet-5-5`, `claude-haiku-5-5`, one model behind an OpenAI-compatible API, and, after the user allowed
+  them, `gpt-6.2-sol` and `gpt-6-luna`. The last text that was run as a whole (the merged text with three shorter
+  subagent descriptions, which went back to main's afterwards) against main, good sessions of 124 per model: 124
+  and 109, 121 and 102, 115 and 92, 111 and 102, 124 and 118, 102 and 100. The merged text itself was compared
+  with main as built requests: it differs from main in the eight changed tools, which are byte for byte those of
+  that run, and in the number in `close_agent`.
+- **`scripts/cuckoo-record-pilot`**, batches 3 to 5: 3,129 sessions of four user turns each, graded for whether the
+  record is kept as specified and for the person of every text written.
+
+Limits: one request and a few responses per session, so nothing shows how a model recovers from a refusal, pages a
+result or behaves in a long session with a larger tool menu; the requests were reused across batches; the counts
+belong to these models and this pi version.
+
+Two things the assistant got wrong and corrected on the way, both in how results are read: a rule proposed to the
+user for "no worse" would have rejected an unchanged text about 6 times in 10 (found by resampling stored runs
+before anything ran; the user chose another reading, Q353), and two per-scenario margins of the tool-definition
+pilot fired on differences that two runs of one text also show.
+
+## Verification
+
+VERIFICATION_PLACEHOLDER
+
+## Handed over, and what is left
+
+- **Crawl4AI exposure** (decision Q346): `docs/drafts/20261203-1600-paddock-crawl4ai-exposure.patch` hides
+  `execute_js`, which the corporate deployment refuses with 403, and defers `ask` in pi; tried in a pi session with
+  only that server configured: 3,567 tokens declared before, 2,196 after. It applies to paddock at `e373374` and is
+  for the user to apply.
+- **Chronicle's MCP catalog** (decision Q347): `docs/drafts/20261203-1605-chronicle-catalog-prompt.md` is the prompt
+  for the storage-ports session, with the measurements (ten tools, about 7,500 tokens, about 2,960 of them
+  parameters repeated verbatim on several tools).
+- **Deployment**: the change is in this repository only. The running pi takes its extensions from a Home Manager
+  generation, so the saving arrives with the next lock update of the consuming flakes and a switch.
+- **Not looked at**: Haystack's four MCP tools (about 750 tokens) and Manure's nine (about 1,520) are compact;
+  the tools of Linear, GitLab, Atlassian and Onyx are other people's and are deferred.
+- **Open**, if more is wanted: the subagent tools are 6,700 tokens and the comparisons say how not to shorten
+  them, not how to. The next attempt should be one larger comparison of that group alone, with a baseline run twice
+  first to learn its noise.

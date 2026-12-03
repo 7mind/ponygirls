@@ -481,6 +481,25 @@ differences that two runs of one text show (4 and 9 of 24; 33 and 28 of 40). A b
 before the first comparison would have shown it. And one tool group was corrected four times at about 250 sessions
 per subject each, where one larger comparison of the group alone would have cost less.
 
+## Read afterwards (2026-12-03; exploratory, not a registered reading, decides nothing)
+
+Calls whose arguments were not valid JSON, counted over every kept run by the text of `spawn_agent` the arm
+carried (arm F carries main's):
+
+| Subject and scenario | main's text | shorter texts |
+|---|---|---|
+| `claude-haiku-5-5`, `spawn-gated-writer` | 9 of 20 (2, 0, 2, 2 of 4 in arm A of the four batches, 3 of 4 in arm F) | 0 of 20 |
+| `claude-sonnet-5-5`, `spawn-reader-advisory-panel` | 1 of 20 | 0 of 12 with the texts of batches 1 to 3, 4 of 8 with batch 4's |
+| the fourth subject, `spawn-gated-writer` | 1 of 32 | 1 of 32 |
+
+The registered rule returned `spawn_agent` to main's text on the second row (amendment 6). The first row was not
+looked for at the time: main's text goes with invalid arguments for the small model, in the scenario where the call
+is longest, and no shorter text did (a one-sided exact probability of 0.0006 for 9 of 20 against 0 of 20, found by
+looking, so not a test). The good sessions of that scenario did not show it as a difference between arms because
+the rules compare arm B with arm A, and arm B was the better one. So the choice between main's `spawn_agent` and
+the shorter one is open: each is worse for one model in one scenario, and a comparison of this tool alone, with
+main's text run twice and 20 or more sessions per scenario, would have to decide.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the

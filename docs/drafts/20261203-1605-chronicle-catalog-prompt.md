@@ -15,7 +15,7 @@ observations and suggestions, not as the owner's requirements: the owner asked o
 ## What was measured
 
 From `Mcp.tools` of `chronicle/server/src/main/scala/chronicle/Mcp.scala` at `ae730d4bd` (unchanged on `main`
-at `a51164ae8`), by the estimate of `ponygirls-tools-explorer` for Claude models: the JSON of one declaration
+at `9ff3ffe0d`), by the estimate of `ponygirls-tools-explorer` for Claude models: the JSON of one declaration
 `[{name, description, parameters}]` at 2.7 characters per token, with the name as pi registers it
 (`mcp__chronicle__<tool>`).
 
@@ -71,20 +71,32 @@ Together about 7,990 characters, or about 2,960 of the 7,500 tokens.
 
 ## Evidence from the other session's pilot that bears on how to shorten
 
-`scripts/tool-definition-pilot` compared old and new definitions of sixteen pi tools on four models, three batches
-of 992 sessions (its README has the protocol, the amendments and the counts). Three results transfer:
+`scripts/tool-definition-pilot` compared old and new definitions of sixteen pi tools on six models (three Claude
+models, one behind an OpenAI-compatible API, two GPT models), about 7,000 sessions in four batches and a
+confirmation; its README has the protocol, the amendments and the counts, and
+`docs/drafts/20261203-1430-tool-definition-size.md` the summary. What transfers:
 
 1. Saying a thing once and pointing to it from other places did not work. A nested argument declared as an empty
    object whose description named the place of its fields was sent as `{}` by a mid-sized Claude model in 2 of 4
    sessions, and left out by another model. So "see `search_sessions` for the id rules" on `list_facets` is a risk
    beyond the tool being loaded alone.
-2. Declaring the same fields without their descriptions was filled correctly by three Claude models (23 of 23)
-   and wrongly by a fourth model in 5 of 10 (a value put inside the neighbouring object). Descriptions on nested
-   fields carry weight for weaker models.
-3. What did work everywhere: one fact in one place within a tool (not in the description and again on the
-   parameter), no schema keywords for bounds the tool checks itself with a message that names the field, and
-   `enum` instead of unions of constants. A root-level union reaches Claude models through pi as an empty
-   parameter list; Chronicle's schemas have none.
+2. Descriptions on nested fields carry weight for weaker models. The same fields declared without their
+   descriptions were filled correctly by three Claude models (23 of 23) and wrongly by a fourth model in 5 of 10 (a
+   value put inside the neighbouring object); with the fields described again but the tools' descriptions
+   shortened, the same model did it in 4 of 27, against 0 of 56 with the old text.
+3. Repetition was not idle in the long tools. Every shorter text of the four largest tools (nested arguments, long
+   calls, or text that decides whether the model calls the tool at all) made at least one of the six models call
+   worse, and those four are unchanged. What got shorter and held on all six: tools whose call is one flat set of
+   arguments that a user's request drives directly. The first candidate was 22% smaller; 7.7% remained.
+4. What held in those tools: one fact in one place within a tool (not in the description and again on the
+   parameter); no schema keywords for bounds the tool checks itself with a message that names the field, except a
+   bound that models do exceed in saved sessions; one `enum` node instead of a union of constants (in five tools;
+   in two others it was one of four changes made together after which one model misplaced a field, so it is not
+   shown harmless there). A root-level union reaches Claude models through pi as an empty parameter list;
+   Chronicle's schemas have none.
+5. On reading such a comparison: at 4 to 36 sessions per scenario, two runs of one text differed by as much as two
+   texts did (4 and 9 of 24; 22 and 13 of 36). Run the old text twice in the same batch and read every difference
+   against that pair; a rule's rate of rejecting an unchanged text belongs beside the rule before the runs.
 
 ## Suggested unit of work
 
