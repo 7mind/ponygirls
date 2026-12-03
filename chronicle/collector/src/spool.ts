@@ -189,13 +189,14 @@ export const spoolBusy = (error: unknown): boolean => error instanceof Error && 
   && 'errcode' in error && typeof error.errcode === 'number' && (error.errcode & 0xff) === SQLITE_BUSY;
 export class SqliteStorage implements Storage {
   private readonly db: DatabaseSync;
-  /** `create` makes and secures the directory, database and table when absent; `read-only` opens an existing database and changes nothing. */
-  constructor(directory: string, access: 'create' | 'read-only' = 'create') {
+  /** `create` makes and secures the directory, database and table when absent; `read-only` opens an existing database and changes nothing.
+   * `busyTimeoutMs` is the wait of its statements for another connection's lock: the commands give none, a test may give a short one. */
+  constructor(directory: string, access: 'create' | 'read-only' = 'create', busyTimeoutMs: number = SPOOL_BUSY_TIMEOUT_MS) {
     const path = join(directory, SPOOL_FILE);
-    if (access === 'read-only') { rejectSymlinks(path); this.db = new DatabaseSync(path, { readOnly: true }); this.db.exec(`PRAGMA busy_timeout=${SPOOL_BUSY_TIMEOUT_MS};`); return; }
+    if (access === 'read-only') { rejectSymlinks(path); this.db = new DatabaseSync(path, { readOnly: true }); this.db.exec(`PRAGMA busy_timeout=${busyTimeoutMs};`); return; }
     secureDirectory(directory);
     secureFile(path); this.db = new DatabaseSync(path);
-    this.db.exec(`PRAGMA busy_timeout=${SPOOL_BUSY_TIMEOUT_MS}; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS kv (bucket TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(bucket,key));`);
+    this.db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS kv (bucket TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(bucket,key));`);
   }
   initialized(): boolean { return this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv'").get() !== undefined; }
   get<T>(bucket: string, key: string): T | undefined {
@@ -501,7 +502,8 @@ class DurableSpool implements Spool {
   close(): void { this.storage.close(); }
 }
 export class MemorySpool extends DurableSpool { constructor() { super(new InMemoryStorage()); } }
-export class SqliteSpool extends DurableSpool { constructor(directory: string) { super(new SqliteStorage(directory)); } }
+/** `busyTimeoutMs` as for `SqliteStorage`. */
+export class SqliteSpool extends DurableSpool { constructor(directory: string, busyTimeoutMs?: number) { super(new SqliteStorage(directory, 'create', busyTimeoutMs)); } }
 /** The spool in `directory` opened read-only: nothing is created, initialised or chmod-ed and writes fail; null when there is no initialised spool. */
 export function readOnlySpool(directory: string): Spool | null {
   if (!existsSync(join(directory, SPOOL_FILE))) return null;

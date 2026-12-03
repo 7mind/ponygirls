@@ -1,13 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
-import { spoolBusy, SqliteSpool } from '../src/spool.ts';
+import { CollectorError } from '../src/domain.ts';
+import { spoolBusy, SqliteSpool, SqliteStorage } from '../src/spool.ts';
 
 const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
@@ -98,4 +99,46 @@ test('SpoolWait the commands open the spool with a wait of 10,000 ms, creating a
       assert.deepEqual({ status, stderr }, { status: 0, stderr: '{"database":"spool.sqlite","busyTimeout":10000}\n' }, args.join(' '));
     }
   } finally { rmSync(dir, { recursive: true }); }
+});
+
+// A short wait, given through the constructor parameter: everything else is what a command runs.
+test("SpoolWait a statement of a spool that stays locked gives up with SQLite's busy error, not before its wait, and changes nothing", () => {
+  const WAIT_MS = 100;
+  const { dir, state, spoolFile } = fixture();
+  const spool = new SqliteSpool(state, WAIT_MS), other = new DatabaseSync(spoolFile);
+  const givesUp = (statement: string, operation: () => unknown): void => {
+    const started = performance.now(); let error: unknown;
+    try { operation(); assert.fail(`${statement}: did not give up`); } catch (thrown) { error = thrown; }
+    const ms = performance.now() - started;
+    // SQLite's own error, as the command line's last handler reads it.
+    assert.ok(error instanceof Error && !(error instanceof CollectorError) && spoolBusy(error), `${statement}: ${String(error)}`);
+    assert.deepEqual({ code: 'code' in error && error.code, errcode: 'errcode' in error && error.errcode }, { code: 'ERR_SQLITE_ERROR', errcode: 5 }, statement);
+    assert.ok(ms >= WAIT_MS, `${statement}: gave up after ${ms} ms, before its wait of ${WAIT_MS} ms`);
+  };
+  const whileOther = (holds: () => void, run: () => void): void => { holds(); try { run(); } finally { other.exec('ROLLBACK'); } };
+  try {
+    whileOther(() => other.exec('BEGIN IMMEDIATE'), () => {
+      givesUp('BEGIN IMMEDIATE of a mutation', () => spool.exclude(join(dir, 'project')));
+      givesUp('a write outside a transaction', () => spool.diagnostic({ rootId: 'root', pathId: 'path', code: 'code' }));
+      givesUp('the creating open, BEGIN IMMEDIATE for its namespace', () => new SqliteSpool(state, WAIT_MS));
+    });
+    whileOther(() => other.exec('BEGIN EXCLUSIVE'), () => {
+      givesUp('a read in a read transaction', () => spool.controls());
+      givesUp('a read outside a transaction', () => spool.head('source'));
+      givesUp('the creating open, its pragmas', () => new SqliteSpool(state, WAIT_MS));
+      const readOnly = new SqliteStorage(state, 'read-only', WAIT_MS);
+      try { givesUp('the read-only open, its first read', () => readOnly.initialized()); } finally { readOnly.close(); }
+    });
+    whileOther(() => { other.exec('BEGIN'); other.prepare('SELECT count(*) FROM kv').get(); }, () => {
+      givesUp('COMMIT of a mutation', () => spool.setPaused(true));
+    });
+    assert.deepEqual(spool.controls(), { paused: false, exclusions: [] }); assert.deepEqual(spool.diagnostics(), []);
+    // First use: the spool file has no table yet and another connection holds its write lock.
+    const fresh = join(dir, 'fresh'); mkdirSync(fresh);
+    const first = new DatabaseSync(join(fresh, 'spool.sqlite'));
+    try {
+      first.exec('BEGIN IMMEDIATE');
+      givesUp('the creating open at first use, CREATE TABLE', () => new SqliteSpool(fresh, WAIT_MS));
+    } finally { first.close(); }
+  } finally { other.close(); spool.close(); rmSync(dir, { recursive: true }); }
 });
