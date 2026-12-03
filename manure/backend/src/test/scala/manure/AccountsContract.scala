@@ -406,5 +406,31 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
     yield ()
   }}
 
+  test("a declaration that holds both an id UTF-8 cannot encode and an id an imperative account holds fails startup config, whichever comes first: the collision is judged under the directory's exclusion, before any id is given its owner key") { run { f =>
+    val key = Files.writeString(f.rootPath.resolveSibling("accounts.key"),Secrets.generate())
+    val settings = AccountsConfig(true,Some(key),AccountSignupConfig(true,false,100),AccountsConfig.defaultEnrollment,"Manure (fixture)",Vector.empty)
+    val users = f.config.users.map(u => if u.id == "loginonly" then u.copy(admin=true) else u)
+    val auth = new Auth(users,Some(settings))
+    val accounts = new Accounts(f.metadata,auth)
+    val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
+    // An unpaired surrogate has no UTF-8 encoding, so the id has no owner key.
+    val unencodable = UserConfig("unencodable-\ud800","human",Vector.empty,"",login=Some("unencodable-login"),passwordHashFile=users.head.passwordHashFile)
+    val dave = UserConfig("dave","human",Vector.empty,"",login=Some("dave-login"),passwordHashFile=users.head.passwordHashFile)
+    CredentialGate.resource.use { gate =>
+      val plane = new AccountPlane(f.metadata,auth,accounts,gate,FastPasswordHasher,f.clock,f.config.loginRatePerMinutePerIp)
+      for
+        _ <- accounts.initialize()
+        signedUp <- plane.handle(AccountRequest("POST","/signup",Some(io.circe.parser.parse(
+          s"""{"username":"dave","email":"dave@example.test","password":"synthetic account password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}""").toOption.get),
+          Vector.empty,None,None,"192.0.2.1")).map(_.status)
+        _ <- IO(assertEquals(signedUp,200))
+        _ <- rejected(new Accounts(f.metadata,new Auth(users :+ unencodable :+ dave,Some(settings))).initialize(),"config")
+        _ <- rejected(new Accounts(f.metadata,new Auth(users :+ dave :+ unencodable,Some(settings))).initialize(),"config")
+        _ <- accounts.initialize()
+      yield ()
+    }
+  }}
+
 final class AccountsMemorySuite extends AccountsContract(false)
 final class AccountsPostgresSuite extends AccountsContract(true)
