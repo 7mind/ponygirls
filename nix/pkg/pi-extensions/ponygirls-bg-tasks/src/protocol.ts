@@ -210,20 +210,22 @@ export const BG_TASK_ACTIONS = ["spawn", "list", "read", "signal", "terminate", 
  * union above. A top-level union reaches Anthropic models as an empty object
  * (pi-ai anthropic-messages convertTools keeps only top-level properties), and
  * a nested `request` object was sent as a JSON string by mimo-v2.6-pro, so
- * every parameter is a top-level primitive.
+ * every parameter is a top-level primitive. Which action takes which fields is
+ * said once, in the tool's description; a parameter says only what that list
+ * does not, and the bounds of a value are the per-action schema's to check.
  */
 export const BgTaskParamsSchema = Type.Object({
-  action: Type.Enum(BG_TASK_ACTIONS, { description: "spawn | list | read | signal | terminate | notify | clear" }),
-  label: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_LABEL_CHARS, description: "spawn: short human-readable label" })),
-  command: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_COMMAND_BYTES, description: "spawn: shell command, run with bash --noprofile --norc -c in its own PTY and process group" })),
-  cwd: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_CWD_CHARS, description: "spawn: absolute working directory" })),
-  notify: Type.Optional(Type.Boolean({ description: "spawn (required): true posts a completion notice and wakes you; false sends none" })),
-  cursor: Type.Optional(Type.Union([Type.String(), Type.Null()], { description: "list: null (default) for the newest page, else nextCursor from the previous page" })),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_READ_BYTES, description: `list: page size 1..${MAX_LIST_ITEMS} (default ${DEFAULT_LIST_LIMIT}); read: raw log bytes 1..${MAX_READ_BYTES}` })),
-  id: Type.Optional(Type.String({ minLength: 1, description: "read/signal/terminate/notify/clear: exact task ID" })),
-  offset: Type.Optional(Type.Union([Type.Integer({ minimum: 0 }), Type.Literal("tail")], { description: "read: byte offset into the terminal log, or \"tail\"" })),
-  signal: Type.Optional(Type.Enum(SIGNAL_NAMES, { description: "signal: POSIX signal for the task's process group" })),
-  enabled: Type.Optional(Type.Boolean({ description: "notify: completion notices on or off" })),
+  action: Type.Enum(BG_TASK_ACTIONS),
+  label: Type.Optional(Type.String({ description: "Short human-readable label" })),
+  command: Type.Optional(Type.String({ description: "Shell command, run with bash --noprofile --norc -c" })),
+  cwd: Type.Optional(Type.String({ description: "Absolute working directory" })),
+  notify: Type.Optional(Type.Boolean({ description: "true posts a completion notice and wakes you; false sends none: inspect the task yourself" })),
+  cursor: Type.Optional(Type.Union([Type.String(), Type.Null()], { description: "nextCursor from the previous page; null (default): the newest page" })),
+  limit: Type.Optional(Type.Integer({ description: `list: page size 1..${MAX_LIST_ITEMS} (default ${DEFAULT_LIST_LIMIT}); read: raw log bytes 1..${MAX_READ_BYTES}` })),
+  id: Type.Optional(Type.String({ description: "Exact task ID" })),
+  offset: Type.Optional(Type.Union([Type.Integer({ minimum: 0 }), Type.Literal("tail")], { description: "Byte offset into the terminal log, or \"tail\" for its last `limit` bytes" })),
+  signal: Type.Optional(Type.Enum(SIGNAL_NAMES)),
+  enabled: Type.Optional(Type.Boolean({ description: "Completion notice on or off" })),
 }, { additionalProperties: false });
 export type BgTaskParams = Static<typeof BgTaskParamsSchema>;
 

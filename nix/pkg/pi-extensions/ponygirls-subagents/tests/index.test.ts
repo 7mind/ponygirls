@@ -162,12 +162,14 @@ test("capacity tool descriptions explain descendant authority and reclaimable op
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-capacity-tools-"));
   try {
     const { descriptions } = await loadExtension(agentDir);
-    assert.match(descriptions.get("spawn_agent")!, /48-agent cap counts open identities/);
+    assert.match(descriptions.get("spawn_agent")!, /Open agents, nested ones and reviewers included, count against a cap: close_agent frees their slots/);
     assert.match(descriptions.get("send_message")!, /any ordinary open descendant, including nested agents/);
     assert.match(descriptions.get("close_agent")!, /governing session may target any descendant/);
-    assert.match(descriptions.get("close_agent")!, /releases one open-agent admission slot/);
+    assert.match(descriptions.get("close_agent")!, /releases one open-agent slot/);
     assert.match(descriptions.get("close_agent")!, /cumulative usage.*preserved/);
     for (const name of ["spawn_agent", "send_message", "close_agent"]) assert.doesNotMatch(descriptions.get(name)!, /lifetime.*cap|cannot refund/);
+    // The cap is configuration (maxOpenAgents): a number in the text goes stale when the default moves.
+    for (const name of ["spawn_agent", "send_message", "close_agent"]) assert.doesNotMatch(descriptions.get(name)!, /\d+-agent cap|cap \d+/);
   } finally { rmSync(agentDir, { recursive: true, force: true }); }
 });
 
@@ -404,28 +406,41 @@ test("the governing model is told about gate checks and promised outputs", async
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-ext-"));
   try {
     const { schemas } = await loadExtension(agentDir);
-    for (const tool of ["spawn_agent", "manage_gate", "send_message"]) {
-      const gate = schemas.get(tool)!.properties!["gate"]!;
-      const check = gate.properties!["checks"]!.items!;
-      assert.deepEqual(Object.keys(check.properties!).sort(), ["command", "id", "timeoutMs"], tool);
-      assert.ok(gate.properties!["promisedOutputs"], `${tool} lacks promisedOutputs`);
+    // The gate's fields are declared once, on spawn_agent; the two other tools that take a gate name that declaration.
+    const gate = schemas.get("spawn_agent")!.properties!["gate"]!;
+    const check = gate.properties!["checks"]!.items!;
+    assert.deepEqual(Object.keys(check.properties!).sort(), ["command", "id", "timeoutMs"]);
+    assert.ok(gate.properties!["promisedOutputs"], "spawn_agent lacks promisedOutputs");
+    for (const tool of ["manage_gate", "send_message"]) {
+      const referred = schemas.get(tool)!.properties!["gate"]! as Schema & { type?: string; description?: string };
+      assert.equal(referred.type, "object", tool);
+      assert.deepEqual(referred.properties, {}, `${tool} repeats the gate's fields`);
+      assert.match(referred.description ?? "", /the fields of spawn_agent's gate/, tool);
     }
   } finally {
     rmSync(agentDir, { recursive: true, force: true });
   }
 });
 
-test("the governing send_message forwards the spawn gate schema and does not expose it to children", async () => {
+test("the governing send_message checks its gate against the spawn gate schema and does not expose it to children", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-followup-schema-"));
-  const { schemas, tools, handlers, ctx } = await loadExtension(agentDir);
+  const { tools, handlers, ctx } = await loadExtension(agentDir);
   try {
-    assert.deepEqual(schemas.get("send_message")!.properties!["gate"], schemas.get("spawn_agent")!.properties!["gate"]);
     assert.equal((childToolSpec<TSchema>(Type, "send_message").parameters as Schema).properties?.["gate"], undefined);
-    const result = await tools.get("send_message")!("id", {
-      target: "missing", mode: "note", message: "not a task", gate: { model: { provider: "p", id: "m" }, thinkingLevel: "low", prompt: "rubric" },
-    }, undefined, undefined, ctx);
+    const send = (gate: unknown) => tools.get("send_message")!("id", { target: "missing", mode: "note", message: "not a task", gate }, undefined, undefined, ctx);
+    // A well-formed gate passes the schema and reaches the supervisor's own rules.
+    const result = await send({ model: { provider: "p", id: "m" }, thinkingLevel: "low", prompt: "rubric" });
     assert.equal(result.isError, true);
     assert.match(result.content[0]!.text, /INVALID: gate requires mode=task/);
+    // A malformed one is refused by the schema, with the place of the fault.
+    const noCommand = await send({ model: { provider: "p", id: "m" }, thinkingLevel: "low", prompt: "rubric", checks: [{ id: "tests" }] });
+    assert.equal(noCommand.isError, true);
+    assert.match(noCommand.content[0]!.text, /INVALID: Validation failed for tool "send_message gate":\n\s+- checks\.0\.command: /);
+    const noProvider = await send({ reviewers: [{ model: { id: "m" } }], thinkingLevel: "low", prompt: "rubric" });
+    assert.match(noProvider.content[0]!.text, /INVALID: Validation failed for tool "send_message gate":\n\s+- reviewers\.0\.model\.provider: /);
+    // The coercions pi applies to declared arguments apply here too: a numeric string is the number it spells.
+    const coerced = await send({ model: { provider: "p", id: "m" }, thinkingLevel: "low", prompt: "rubric", maxRounds: "2" });
+    assert.match(coerced.content[0]!.text, /INVALID: gate requires mode=task/);
   } finally {
     await handlers.get("session_shutdown")!({}, ctx);
     rmSync(agentDir, { recursive: true, force: true });
@@ -435,17 +450,27 @@ test("the governing send_message forwards the spawn gate schema and does not exp
 test("review panels and advisory dispatch are exposed by the governing schemas", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-ext-"));
   try {
-    const { schemas } = await loadExtension(agentDir);
-    const spawn = schemas.get("spawn_agent")!.properties!;
-    for (const review of [spawn["gate"]!, spawn["review"]!, schemas.get("manage_gate")!.properties!["gate"]!]) {
-      assert.ok(review.properties!["prompt"]);
-      assert.ok(review.properties!["model"]);
-      const slot = review.properties!["reviewers"]!.items!.properties!;
-      assert.deepEqual(Object.keys(slot).sort(), ["model", "prompt", "thinkingLevel"]);
+    const { schemas, tools, handlers, ctx } = await loadExtension(agentDir);
+    try {
+      // What is declared by reference is checked against the full schema by the tool that takes it.
+      const reviewed = await tools.get("spawn_agent")!("reviewed", { task_name: "reviewed", message: "m", profile: "reader", isolation: "none", review: { thinkingLevel: "low", prompt: "rubric", reviewers: [{ model: "p/m" }] } }, undefined, undefined, ctx);
+      assert.equal(reviewed.isError, true);
+      assert.match(reviewed.content[0]!.text, /INVALID: Validation failed for tool "spawn_agent review":\n\s+- reviewers\.0\.model: /);
+      const retried = await tools.get("manage_gate")!("retried", { target: "run", action: "retry_review", candidate_id: "candidate", gate: { model: { provider: "p", id: "m" }, thinkingLevel: "low", prompt: "rubric", checks: [{ command: "true" }] } }, undefined, undefined, ctx);
+      assert.equal(retried.isError, true);
+      assert.match(retried.content[0]!.text, /INVALID: Validation failed for tool "manage_gate gate":\n\s+- checks\.0\.id: /);
+    } finally {
+      await handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
     }
-    assert.equal(spawn["review"]!.properties!["maxRounds"], undefined);
-    assert.equal(spawn["review"]!.properties!["checks"], undefined);
-    assert.equal(spawn["review"]!.properties!["promisedOutputs"], undefined);
+    const spawn = schemas.get("spawn_agent")!.properties!;
+    const gate = spawn["gate"]!;
+    assert.ok(gate.properties!["prompt"]);
+    assert.ok(gate.properties!["model"]);
+    assert.deepEqual(Object.keys(gate.properties!["reviewers"]!.items!.properties!).sort(), ["model", "prompt", "thinkingLevel"]);
+    // review takes the gate's reviewer fields and says so, instead of repeating them.
+    const review = spawn["review"]! as Schema & { description?: string };
+    assert.deepEqual(review.properties, {});
+    assert.match(review.description ?? "", /One-shot advisory reviewers instead of a gate, without gating or automatic repairs: gate's model or reviewers, thinkingLevel and prompt, but no maxRounds, checks or promisedOutputs/);
   } finally {
     rmSync(agentDir, { recursive: true, force: true });
   }
@@ -490,8 +515,9 @@ test("repo_path is exposed only by the governing schema and mapped to source sel
   const extension = await loadExtension(agentDir);
   const ctx = { ...(extension.ctx as object), cwd: projects };
   try {
-    assert.ok(extension.schemas.get("spawn_agent")!.properties!["repo_path"]);
-    assert.match(extension.descriptions.get("spawn_agent")!, /repo_path selects a committed Git top-level/);
+    const repoPath = extension.schemas.get("spawn_agent")!.properties!["repo_path"] as (Schema & { description?: string }) | undefined;
+    assert.ok(repoPath);
+    assert.match(repoPath.description ?? "", /absolute path of a committed Git top-level at or below your working directory, the source of the child's managed worktree; it is never edited in place/);
     const childSchema = childToolSpec<TSchema>(Type, "spawn_agent").parameters as Schema;
     assert.equal(childSchema.properties!["repo_path"], undefined);
     const spawn = extension.tools.get("spawn_agent")!;

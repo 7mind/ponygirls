@@ -649,6 +649,15 @@ each with its own timeout (default 120 s, at most 600 s); a non-zero exit
 forbids approval. `promisedOutputs` (writers only) name files the
 deliverable must contain; they are part of the reviewed candidate.
 
+The model is given the gate's fields once, on `spawn_agent`'s `gate`. The
+three other places that take a specification (`review` of `spawn_agent`, and
+`gate` of `send_message` and `manage_gate`) are declared as open objects whose
+description names that declaration, so that a request carries the fields once
+and not four times. Each of them checks its value against the full schema
+before use, with the coercions pi applies to declared arguments, and refuses a
+malformed one with the place of the fault (`INVALID: Validation failed for tool
+"send_message gate": - checks.0.command: ...`).
+
 The main execution settling records a *candidate*, not success. Each managed
 reviewer reads the paused workspace and returns one structured decision
 through `submit_gate_decision`. Terminal outcomes are `passed`,

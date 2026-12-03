@@ -54,6 +54,14 @@ export interface TypeBuilder<S> {
 }
 
 /**
+ * A string with a fixed set of values, as one `enum` node. A union of literals says the same in about twice the
+ * characters, and some providers do not read `const`.
+ */
+function oneOf<S>(T: TypeBuilder<S>, values: readonly string[], options: Record<string, unknown> = {}): S {
+  return T.String({ ...options, enum: [...values] });
+}
+
+/**
  * System-prompt guidelines for whoever delegates (governing session and
  * nesting children): a subagent's view of external state is what its owner
  * observed and relayed, so relayed values carry their source and age.
@@ -161,7 +169,7 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
         parameters: T.Object({
           schemaVersion: T.Integer({ description: "Always 1" }),
           candidateId: T.String({ description: "The candidate id named in the review prompt" }),
-          decision: T.Union([T.Literal("approve"), T.Literal("revise"), T.Literal("blocked")]),
+          decision: oneOf(T, ["approve", "revise", "blocked"]),
           blockers: T.Optional(T.Array(finding)),
           advisories: T.Optional(T.Array(finding)),
           reason: T.Optional(T.String()),
@@ -171,69 +179,87 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
     }
     case "send_message":
       return {
-        description: "Send a durable attributed message. target is 'parent' or an agent id in your own subtree. mode note persists without starting work; steer affects a running generation; task schedules a new task run for a descendant. request_reply asks a question (then call wait_agent for the answer); reply_to answers one. Reuse any settled ordinary open descendant at the open-agent cap, not just direct children. Closing an unneeded descendant subtree instead releases its open-agent admission slots without erasing history or usage. Optional model explicitly switches a settled non-gated descendant for its task; requires root allowlist approval and current checkpoint, rejects busy/queued/closed targets. Root model changes never update retained children automatically.",
+        description: "Send a durable attributed message to your parent or to an agent in your subtree. mode note persists without starting work; steer reaches a running generation; task starts a new task run of a descendant. A task can reuse any settled ordinary open descendant, not only your direct children, and takes no new agent slot.",
         parameters: T.Object({
           target: T.String({ description: "'parent' or a descendant agent id" }),
           message: T.String(),
-          mode: T.Union([T.Literal("note"), T.Literal("steer"), T.Literal("task")]),
-          request_reply: T.Optional(T.Boolean()),
-          reply_to: T.Optional(T.String()),
-          model: T.Optional(T.Object({ provider: T.String(), id: T.String(), thinkingLevel: T.Optional(T.String()) })),
+          mode: oneOf(T, MESSAGE_MODES),
+          request_reply: T.Optional(T.Boolean({ description: "Ask a question; call wait_agent for the answer" })),
+          reply_to: T.Optional(T.String({ description: "Id of the question this message answers" })),
+          model: T.Optional(T.Object({ provider: T.String(), id: T.String(), thinkingLevel: T.Optional(T.String()) }, { description: MODEL_SWITCH })),
         }),
       };
     case "wait_agent":
       return {
-        description: "Wait for durable events after a cursor; returns a bounded batch, messages addressed to you (with text), and a new cursor. condition activity, any_settled, or all_settled (targets capture exact task-run ids). Your runnable slot is released while you wait.",
+        description: "Wait for events after a cursor; returns a bounded batch, the messages addressed to you with their text, and the cursor to pass next time. Your runnable slot is released while you wait.",
         parameters: waitParameters(T),
       };
     case "list_agents":
-      return { description: "List the agents visible to you (your parent and your subtree), including model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed), and the shared runnable/resident/open capacity.", parameters: T.Object({}) };
+      return { description: `List the agents visible to you (your parent and your subtree) with their state and model, and the capacity in use, which the whole tree shares. ${THINKING_LEVEL_NOTE}`, parameters: T.Object({}) };
     case "read_agent":
-      return { description: "Read status, a result, all reviewer feedback (view=reviews after task settlement), or bounded events. Status includes model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed). Result/review text is paged with offset and nextOffset.", parameters: readParameters(T) };
+      return { description: READ_DESCRIPTION, parameters: readParameters(T) };
     case "spawn_agent":
       return {
-        description: "Delegate a task to a new child agent in your subtree. Returns immediately with its id, task-run id, model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed); use wait_agent to join it. You must wait for (or close) your children before finishing. The default 48-agent cap counts open identities, including nested agents and reviewers; close_agent releases slots. A child is never less isolated than you; it can receive only skills and context files you have.",
+        description: `Delegate a task to a new child agent and return at once, without waiting for it: join it with wait_agent. Wait for your children, or close them, before you finish. A child is never less isolated than you and can get only skills and context files you have. ${OPEN_AGENT_CAP}`,
         parameters: spawnParameters(T, {}),
       };
     case "interrupt_agent":
       return { description: "Interrupt a descendant's active task run (and its descendants).", parameters: T.Object({ target: T.String() }) };
     case "close_agent":
-      return { description: "Permanently close any descendant subtree after interruption/cleanup and release each closed identity's open-agent admission slot. Closed identities cannot resume. Sessions, results, worktrees, and cumulative usage are preserved; closing does not resolve uncertain external effects.", parameters: T.Object({ target: T.String() }) };
+      return { description: `Permanently close a descendant with its subtree, interrupting active work first. ${CLOSED_AGENT}`, parameters: T.Object({ target: T.String() }) };
     default:
       throw err("INVALID", `no child tool named ${name}`);
   }
 }
 
+/** send_message modes, of the governing tool and of a child's. */
+export const MESSAGE_MODES = ["note", "steer", "task"] as const;
+
+/** What a model override of send_message does, said on the parameter. */
+export const MODEL_SWITCH = "mode task only: switch a settled, ungated agent to this allowlisted model before the run; needs its current checkpoint. A model change of yours never reaches retained agents on its own";
+
+/** The cap on open agents, as spawn_agent states it to the governing session and to a nesting child. */
+export const OPEN_AGENT_CAP = "Open agents, nested ones and reviewers included, count against a cap: close_agent frees their slots.";
+
+/** What closing does to an agent, as both close_agent descriptions state it. */
+export const CLOSED_AGENT = "Each closed agent releases one open-agent slot and cannot resume. Sessions, results, worktrees and cumulative usage are preserved; closing neither deletes retained files nor resolves uncertain external effects.";
+
+/** The one place a tool description explains the two thinking levels of a status. */
+export const THINKING_LEVEL_NOTE = "thinkingLevel is the effective level, unresolved until the worker confirms it.";
+
+/** What read_agent reads; the parameters say which view takes which of them. */
+export const READ_DESCRIPTION = "Read one agent. View status: its state. result: the final text of a task run. reviews: every review and reviewer error of a gated or reviewed run, in panel order across all rounds, once the run has settled. events: a bounded page of its events. Result and reviews text is paged: continue with offset = nextOffset until nextOffset is null.";
+
 /** spawn_agent arguments shared by the governing tool and child delegation. */
 export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>): S {
   return T.Object({
     task_name: T.String({ description: "Short task name; becomes part of the canonical path" }),
-    message: T.String({ description: "Initial task text (the child sees only this, not your conversation)" }),
-    profile: T.Union([T.Literal("reader"), T.Literal("writer")], { description: "reader: read/grep/find/ls; writer: adds write/edit/bash" }),
-    isolation: T.Optional(T.Union([T.Literal("none"), T.Literal("worktree"), T.Literal("sandbox")], {
-      description: "worktree (default, or your own isolation if stricter): host tools; a writer edits its own git worktree of your checkout, whose changes stay there (workdir in the result) and are never merged back; none: host tools in your working directory, writers edit it in place; sandbox: bubblewrap view of a registered repository (repo_id), no network",
+    message: T.String({ description: "Task text: all the child sees of your conversation, beside the skills and context files you pass" }),
+    profile: oneOf(T, ["reader", "writer"], { description: "reader: read/grep/find/ls; writer: adds write/edit/bash" }),
+    isolation: T.Optional(oneOf(T, ["none", "worktree", "sandbox"], {
+      description: "worktree (default, or your own isolation if stricter): host tools; a writer edits its own git worktree of your checkout (workdir in the result), never merged back; none: host tools, a writer edits your working directory in place; sandbox: bubblewrap view of a registered repository (repo_id), no network",
     })),
-    repo_id: T.Optional(T.String({ description: "Registered repository id (sandbox only; required for sandboxed writers)" })),
-    base_commit: T.Optional(T.String({ description: "Commit a worktree/sandbox writer starts from (default HEAD; required when the checkout is dirty)" })),
-    result_limit: T.Optional(T.Integer({ description: `Characters of the child's final text kept as each task run's result (default ${RESULT_TEXT_MAX}, at most ${RESULT_TEXT_HARD_MAX}; outside that range is refused); read a long result page by page with read_agent offset` })),
-    skills: T.Optional(T.Array(T.String(), { description: "Names of your skills to pass to the child (omitted: none)" })),
-    all_skills: T.Optional(T.Boolean({ description: "Pass every skill you have (instead of listing skills)" })),
-    context_files: T.Optional(T.Array(T.String(), { description: "Paths of your context files (AGENTS.md and the like, as shown in your project context) to pass to the child (omitted: none)" })),
-    all_context_files: T.Optional(T.Boolean({ description: "Pass every context file you have (instead of listing context_files)" })),
+    repo_id: T.Optional(T.String({ description: "sandbox: registered repository id (required for writers)" })),
+    base_commit: T.Optional(T.String({ description: "Commit a worktree or sandbox writer starts from (default HEAD; required when the checkout is dirty)" })),
+    result_limit: T.Optional(T.Integer({ description: `Characters of final text kept as each task run's result (default ${RESULT_TEXT_MAX}, at most ${RESULT_TEXT_HARD_MAX}); read_agent pages a long result` })),
+    skills: T.Optional(T.Array(T.String(), { description: "Names of your skills to pass (omitted: none)" })),
+    all_skills: T.Optional(T.Boolean({ description: "Pass every skill you have" })),
+    context_files: T.Optional(T.Array(T.String(), { description: "Paths of your context files (AGENTS.md and the like, as your project context shows them) to pass (omitted: none)" })),
+    all_context_files: T.Optional(T.Boolean({ description: "Pass every context file you have" })),
     ...extra,
   });
 }
 
 function reviewProperties<S>(T: TypeBuilder<S>): Record<string, S> {
-  const model = T.Object({ provider: T.String(), id: T.String() }, { description: "Reviewer model (must be allowlisted)" });
+  const model = (description: string): S => T.Object({ provider: T.String(), id: T.String() }, { description });
   return {
-    model: T.Optional(model),
+    model: T.Optional(model("The one reviewer's model (allowlisted); for several, reviewers")),
     thinkingLevel: T.Optional(T.String({ description: "Shared thinking level; required here or for every reviewer" })),
     prompt: T.Optional(T.String({ description: "Shared frozen rubric; required here or for every reviewer" })),
     reviewers: T.Optional(T.Array(T.Object({
-      model,
+      model: model("Allowlisted model"),
       thinkingLevel: T.Optional(T.String()),
-      prompt: T.Optional(T.String({ description: "Independent rubric, replacing the shared prompt for this reviewer" })),
+      prompt: T.Optional(T.String({ description: "Own rubric, replacing the shared prompt" })),
     }), { minItems: 1, description: "Reviewer panel, instead of model. All evaluate the same candidate independently; feedback is concatenated in this order" })),
   };
 }
@@ -243,8 +269,8 @@ export function reviewParameters<S>(T: TypeBuilder<S>): S {
   return T.Object(reviewProperties(T));
 }
 
-/** A validation gate specification (spawn_agent and manage_gate retry_review). */
-export function gateParameters<S>(T: TypeBuilder<S>): S {
+/** A validation gate specification (spawn_agent, send_message and manage_gate retry_review). */
+export function gateParameters<S>(T: TypeBuilder<S>, options: Record<string, unknown> = {}): S {
   return T.Object({
     ...reviewProperties(T),
     maxRounds: T.Optional(T.Union([T.Integer({ minimum: 1 }), T.Null()], { description: "Review rounds (default 3; null: unlimited if policy allows)" })),
@@ -254,27 +280,36 @@ export function gateParameters<S>(T: TypeBuilder<S>): S {
       timeoutMs: T.Optional(T.Integer({ minimum: 1, maximum: BASH_MAX_TIMEOUT_MS, description: `Default ${BASH_DEFAULT_TIMEOUT_MS}` })),
     }), { description: "Writers only: commands the controller runs before every review; a non-zero exit forbids approval" })),
     promisedOutputs: T.Optional(T.Array(T.String(), { description: "Writers only: workspace-relative files the deliverable must contain; part of the reviewed candidate" })),
-  });
+  }, options);
+}
+
+/**
+ * A nested argument whose shape another declaration already gives the model (`description` names it). Declared open,
+ * so that the shape is sent once per request and not once per tool; the tool that takes it checks the value against
+ * the full schema before use.
+ */
+export function declaredElsewhere<S>(T: TypeBuilder<S>, description: string): S {
+  return T.Object({}, { description });
 }
 
 export function waitParameters<S>(T: TypeBuilder<S>): S {
   return T.Object({
-    cursor: T.Optional(T.Integer({ minimum: 0 })),
-    timeout_ms: T.Optional(T.Integer({ minimum: 100, maximum: 300000 })),
-    targets: T.Optional(T.Array(T.Object({ agentId: T.String(), taskRunId: T.Union([T.String(), T.Null()]) }))),
-    condition: T.Optional(T.Union([T.Literal("activity"), T.Literal("any_settled"), T.Literal("all_settled")])),
+    cursor: T.Optional(T.Integer({ minimum: 0, description: "Events after this cursor (default 0)" })),
+    timeout_ms: T.Optional(T.Integer({ minimum: 100, maximum: 300000, description: "Default 30000" })),
+    targets: T.Optional(T.Array(T.Object({ agentId: T.String(), taskRunId: T.Union([T.String(), T.Null()]) }), { description: "Task runs to wait for; taskRunId null: the agent's current run. Without targets: every unfinished run" })),
+    condition: T.Optional(oneOf(T, ["activity", "any_settled", "all_settled"], { description: "activity (default): any event; any_settled, all_settled: until one or all of the targets settle" })),
   });
 }
 
 export function readParameters<S>(T: TypeBuilder<S>): S {
   return T.Object({
     target: T.String(),
-    view: T.Union([T.Literal("status"), T.Literal("result"), T.Literal("reviews"), T.Literal("events")]),
-    task_run_id: T.Optional(T.String({ description: "result/reviews view: a specific earlier task run (default: the latest)" })),
-    offset: T.Optional(T.Integer({ minimum: 0, description: "result/reviews view: character offset into the text (default 0); continue with nextOffset until null" })),
-    length: T.Optional(T.Integer({ minimum: 1, description: "result/reviews view: at most this many characters (default: as many as fit one reply)" })),
-    cursor: T.Optional(T.Integer({ minimum: 0 })),
-    limit: T.Optional(T.Integer({ minimum: 1, maximum: 100 })),
+    view: oneOf(T, ["status", "result", "reviews", "events"]),
+    task_run_id: T.Optional(T.String({ description: "result, reviews: an earlier task run (default: the latest)" })),
+    offset: T.Optional(T.Integer({ minimum: 0, description: "result, reviews: character offset into the text (default 0)" })),
+    length: T.Optional(T.Integer({ minimum: 1, description: "result, reviews: at most this many characters (default: as many as fit one reply)" })),
+    cursor: T.Optional(T.Integer({ minimum: 0, description: "events: after this cursor (default 0)" })),
+    limit: T.Optional(T.Integer({ minimum: 1, maximum: 100, description: "events: page size (default 20)" })),
   });
 }
 
