@@ -20,7 +20,6 @@ import scala.concurrent.duration.*
   * provider (behavior, not relevance quality).
   */
 abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
-  private def postgres: Boolean = !leg.memory
   protected val keyword = "prefneedle"
   private val filePath = "file.txt"
   private val payload = Exact.utf8("payload is never embedded\n")

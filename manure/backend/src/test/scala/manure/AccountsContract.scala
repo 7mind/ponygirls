@@ -12,7 +12,6 @@ import ponygirls.auth.{AccountFailure,AccountRequest,CredentialGate,DerivationRe
   * handwritten metadata dummy and production PostgreSQL/root/FS adapter.
   */
 abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
-  private def postgres: Boolean = !leg.memory
   private def run(body: BackendFixture => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
   private def code(error: Throwable): String = error match
     case e: DomainError => e.code

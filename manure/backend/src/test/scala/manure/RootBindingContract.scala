@@ -10,7 +10,6 @@ import java.nio.file.Path
   * store itself is asserted as a failure that is no [[DomainError]], whatever its class is on that store.
   */
 abstract class RootBindingContract(leg: StoreLeg) extends munit.FunSuite:
-  private def postgres: Boolean = !leg.memory
   private val empty = RootOwnershipState(None,None,true,None)
   private val other = PhysicalRootBinding(0x1234L,0x5678L)
   private val volume = RootVolumeWitness(RootVolume("storage.example.test","computedisk-original"),"pod","claim","volume",Path.of("/data"))

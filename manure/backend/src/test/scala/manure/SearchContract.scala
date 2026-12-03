@@ -18,7 +18,6 @@ import scala.concurrent.duration.*
   * store's own.
   */
 abstract class SearchContract(leg: StoreLeg) extends FunSuite:
-  private def postgres: Boolean = !leg.memory
   private def run(body: BackendFixture => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
   /** `config` with an embedding model: its space names the index's profile; its endpoint is never called. */
   private def modelled(config: Config): Config = config.copy(embedding=Some(EmbeddingSettings(

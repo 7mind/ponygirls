@@ -11,7 +11,6 @@ import java.nio.file.Files
   * by the fixture; what the store holds afterwards is read through the port's observation.
   */
 abstract class RootBindingPolicyContract(leg: StoreLeg) extends munit.FunSuite:
-  private def postgres: Boolean = !leg.memory
   private def configured(base: Config,mode: String): Config =
     val path=base.dataDir.getParent.resolve("config.json")
     val json=CurrentWire.parse(Files.readString(path))
