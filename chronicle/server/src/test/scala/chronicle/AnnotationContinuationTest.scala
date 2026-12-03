@@ -24,6 +24,10 @@ import ProblemPassages.{Carry,Decision,Part,Point,Window}
   * whenever it does. */
 abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(5.minutes)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  /** The parts every case here needs: it drives a worker, whose job is claimed and published. */
+  private val worked=List(StorePart.Content,StorePart.Jobs,StorePart.Publications)
   /** The claim order of the suite's claims and worker iterations, through ClaimOrderFixtures (ClaimOrderContinuationRerun:
     * the same cases under the waiting order, every job at most LargeJobs.windows windows: the claims of a fresh lane);
     * `claimTrace` records the claims of the waiting order. */
@@ -137,7 +141,7 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     assertEquals(job(f,receipt.jobId).state,"Complete")
     receipt
   }
-  test("G2-T2(a,c): kept, rejected and kept answers share the five non-final answers; a rejected rest is asked again unchanged") { withStore { (config,f,archive) =>
+  on(worked*)("G2-T2(a,c): kept, rejected and kept answers share the five non-final answers; a rejected rest is asked again unchanged") { withStore { (config,f,archive) =>
     // (a) kept at 10, noncanonical, kept at 20, range, then a fifth boundary stop: exhausted after exactly five answers.
     val exhausted=archive.ingest("a",source(texts(64)))
     val five=new Provider((n,window,_) => IO(n match {
@@ -154,7 +158,7 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     rejectedRest(f,config,archive)
   }}
 
-  test("G2-T2(b): interrupted authorizations, kept and rejected answers across fresh workers: every claim resumes the rest, ten authorizations end the window") { withStore { (config,f,archive) =>
+  on(worked*)("G2-T2(b): interrupted authorizations, kept and rejected answers across fresh workers: every claim resumes the rest, ten authorizations end the window") { withStore { (config,f,archive) =>
     val receipt=archive.ingest("a",source(texts(64))); val id=receipt.jobId
     // Per claim: its answers, then an interrupted call (SMALL holds the job and refunds the claim; the fourth claim's
     // worker is killed instead and the store's time moved past its lease).
@@ -172,7 +176,7 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     assertEquals(ledger(f,id),List("continued","none","annotation-partition-incomplete","none","continued","none","none","annotation-partition-range","none","none"))
   }}
 
-  test("G2-T2(d) + G2-T17: the fifth boundary stop is the fifth non-final answer, recorded without a partial; a crash before the failure record ends exhausted on the next claim") { withStore { (config,f,archive) =>
+  on(worked*)("G2-T2(d) + G2-T17: the fifth boundary stop is the fifth non-final answer, recorded without a partial; a crash before the failure record ends exhausted on the next claim") { withStore { (config,f,archive) =>
     val receipt=archive.ingest("a",source(texts(64))); val id=receipt.jobId
     val stops=new Provider((n,_,_) => IO.pure(upTo(10,n>0)))
     // The process dies after the fifth reason commits and before the failure is recorded: the job keeps its lease.
@@ -225,7 +229,7 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     assertEquals(readable(f,"a",receipt.sessionId),readable(f,"b",reference.sessionId))
     (receipt,reference)
   }
-  test("G2-T4: a worker lost while the rest is asked leaves what a kill leaves; a fresh worker resumes the same rest") { withStore { (config,f,archive) =>
+  on(worked*)("G2-T4: a worker lost while the rest is asked leaves what a kill leaves; a fresh worker resumes the same rest") { withStore { (config,f,archive) =>
     resumedRest(f,config,archive)
     // The kept answer's write fails before it commits: nothing is kept and the next claim asks the whole window.
     val lost=archive.ingest("a",source(texts(64)))
@@ -248,7 +252,7 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     })
   /** The whole window is kept at (10,0), its rest answered whole. */
   protected def tenThenRest(n: Int,window: Window,previous: Option[Carry]): IO[Decision] = IO.pure(if(window.fragments.size==64) upTo(10,false) else whole(window,previous))
-  test("G2-T8(b,c,d): paid writes on SMALL's path: an ambiguous acceptance, an ambiguous continuation and a write after a re-claim; no rest before its kept answer commits") { withStore { (config,f,archive) =>
+  on(worked*)("G2-T8(b,c,d): paid writes on SMALL's path: an ambiguous acceptance, an ambiguous continuation and a write after a re-claim; no rest before its kept answer commits") { withStore { (config,f,archive) =>
     // (b) The acceptance commits and its acknowledgement is lost: the next claim finds the window accepted, no call.
     val b=archive.ingest("a",source(texts(64)))
     val ambiguous=new ForwardingArchive(archive) {
@@ -291,16 +295,16 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
       if(n==0) IO.pure(upTo(10,false)) else IO.blocking(archive.ingest("a",append(request,texts(65),1))).as(rest(window,previous))))
     receipt
   }
-  test("G2-T14 (accept): a complete rest answered after a newer revision arrived is not accepted; the job ends superseded") { withStore { (config,f,archive) =>
+  on(worked*)("G2-T14 (accept): a complete rest answered after a newer revision arrived is not accepted; the job ends superseded") { withStore { (config,f,archive) =>
     val receipt=staleRest(archive,config,whole)
     assertEquals((job(f,receipt.jobId).error,ledger(f,receipt.jobId),f.partials(receipt.jobId)),(Some(Jobs.supersededRevision),List("continued","none"),Nil))
     assertEquals(f.acceptedParts(receipt.jobId,IndexingStage.Annotation),0)
   }}
-  test("G2-T14 (reject): a rejected rest answered after a newer revision arrived records no rejection; the job ends superseded") { withStore { (config,f,archive) =>
+  on(worked*)("G2-T14 (reject): a rejected rest answered after a newer revision arrived records no rejection; the job ends superseded") { withStore { (config,f,archive) =>
     val receipt=staleRest(archive,config,(_,_) => Decision(Vector(problem(Point(0,0),Point(0,1),true))))
     assertEquals((job(f,receipt.jobId).error,ledger(f,receipt.jobId),f.partials(receipt.jobId)),(Some(Jobs.supersededRevision),List("continued","none"),Nil))
   }}
-  test("G2-T14 (load miss): a newer revision arriving before an older leased job loads a window without a partial leaves today's authority: the window is annotated and the job publishes") { withStore { (config,f,archive) =>
+  on(worked*)("G2-T14 (load miss): a newer revision arriving before an older leased job loads a window without a partial leaves today's authority: the window is annotated and the job publishes") { withStore { (config,f,archive) =>
     val request=source(texts(128)); val receipt=archive.ingest("a",request)
     val appending=new ForwardingArchive(archive) {
       override def loadPartial(c: Claim,key: CheckpointKey): PartialLoad = {
@@ -312,7 +316,7 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     assertEquals((job(f,receipt.jobId).state,ledger(f,receipt.jobId,1),archive.session("a",receipt.sessionId).indexedRevision),("Complete",List("accepted(0)"),Some(1)))
   }}
 
-  test("G2-T15: an acceptance after a resumed rest is progress: a transient failure that follows is the first of a new streak") { withStore { (config,f,archive) =>
+  on(worked*)("G2-T15: an acceptance after a resumed rest is progress: a transient failure that follows is the first of a new streak") { withStore { (config,f,archive) =>
     val receipt=kept(f,archive,config,"a",List(upTo(10,false)))
     // The streak one short of its limit: after the hold `kept` left (the first), a transient failure recorded for each of
     // the next claims, which commit nothing, and each hold's end reached.
@@ -333,7 +337,7 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     assertEquals((job(f,receipt.jobId).copy(attempts=0),ledger(f,receipt.jobId)),(Job("Queued",Some(Jobs.transientCode),0,1),List("continued","none","accepted(1)")))
   }}
 
-  test("SWITCH (ii): a job that ends superseded loses its partials and chain markers: on, held when a newer revision arrives; off, kept while its claim is leased, deleted when its transient failure ends it superseded") { withStore { (config,f,archive) =>
+  on(worked*)("SWITCH (ii): a job that ends superseded loses its partials and chain markers: on, held when a newer revision arrives; off, kept while its claim is leased, deleted when its transient failure ends it superseded") { withStore { (config,f,archive) =>
     def keptAt10(request: IngestRequest): IngestReceipt = {
       val receipt=archive.ingest("a",request)
       once(archive,config,new Provider((n,_,_) => if(n==0) IO.pure(upTo(10,false)) else interrupted))
@@ -403,7 +407,7 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     assertEquals((armed.get,job(f,id).state),(false,"Complete"),failure.name)
     (WriteOutcome(outcome,row.copy(until=None),row.until.nonEmpty,state._1,state._2,state._3,next.seen.map(a => (a.position,a.fragments))),observed)
   }
-  test("SWITCH S7: a failed continueAnnotation is the failed write of an accepted answer (acceptAnnotation, continuations 0), per failure class: same job row, held/failed/raised, log lines (no window failed line), resume hint and next claim, which asks the whole window: the kept answer is lost with its write") { withStore { (config,f,archive) =>
+  on(worked*)("SWITCH S7: a failed continueAnnotation is the failed write of an accepted answer (acceptAnnotation, continuations 0), per failure class: same job row, held/failed/raised, log lines (no window failed line), resume hint and next claim, which asks the whole window: the kept answer is lost with its write") { withStore { (config,f,archive) =>
     // The resume hint a failed write leaves (where a stopped publication of the job would resume: none here) is read
     // right after the failure, of both writes.
     val outcomes=writeFailures.map { failure =>
@@ -426,7 +430,7 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
   /** An archive whose publications are roots, as under `indexing.incrementalPublication` off: its worker reads every
     * window, the accepted ones by reuse. */
   protected def rooted(archive: SessionArchive): SessionArchive = new ForwardingArchive(archive) { override def publicationParent(c: Claim): Option[PublicationParent] = None }
-  test("G2-T5: a continued window is reused by a root republication and by an append's incremental publication, which reads as a root publication of the same content; a retry drops a Failed job's partial") { withStore { (config,f,archive) =>
+  on(worked++List(StorePart.Accounts)*)("G2-T5: a continued window is reused by a root republication and by an append's incremental publication, which reads as a root publication of the same content; a retry drops a Failed job's partial") { withStore { (config,f,archive) =>
     val first=source(texts(64)); val receipt=archive.ingest("a",first)
     def answer(n: Int,window: Window,previous: Option[Carry]): IO[Decision] = IO(if(window.fragments.size==64 && window.fragments.head.messagePosition%64==0 && n%2==0) upTo(30,previous.nonEmpty) else whole(window,previous))
     once(archive,config,new Provider(answer))
@@ -459,7 +463,7 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     once(archive,config,full)
     assertEquals((full.seen.map(a => (a.position,a.fragments)),job(f,failed.jobId).state),(List((0,64)),"Complete"))
   }}
-  test("G2-T11: a window's kept parts are never published or visible; a new revision supersedes the job and asks the window in full") { withStore { (config,f,archive) =>
+  on(worked*)("G2-T11: a window's kept parts are never published or visible; a new revision supersedes the job and asks the window in full") { withStore { (config,f,archive) =>
     val first=source(texts(64)); val receipt=archive.ingest("a",first)
     once(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
     def visible: (ContentView,Int,(List[PassageInfo],List[Chunk])) = { val view=archive.session("a",receipt.sessionId).view; (view,f.chunks("a",receipt.sessionId,view).total,readable(f,"a",receipt.sessionId)) }
@@ -482,7 +486,7 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     assertEquals((job(f,third.jobId).error,job(f,fourth.jobId).state),(Some(Jobs.supersededRevision),"Complete"))
     assertEquals((full.seen.map(a => (a.position,a.fragments)),logged(log,"annotation partial")),(List((128,64),(192,1)),Nil))
   }}
-  test("SWITCH (iii) off then on: a window accepted with continuations off is reused with no call by a later run with them on; a new acceptance carries its marker") { withStore { (config,f,archive) =>
+  on(worked++List(StorePart.Accounts)*)("SWITCH (iii) off then on: a window accepted with continuations off is reused with no call by a later run with them on; a new acceptance carries its marker") { withStore { (config,f,archive) =>
     val earlier=archive.ingest("a",source(texts(64)))
     once(archive,ModelFixtures.continuations(config,false),new Provider((n,window,previous) => IO.pure(if(n==0) upTo(10,false) else whole(window,previous))))
     assertEquals(job(f,earlier.jobId).state,"Complete")
@@ -1164,3 +1168,4 @@ final class ClaimOrderAnnotationContinuationDummyTest extends AnnotationContinua
 /** The PostgreSQL leg: AnnotationContinuationTest's cases, its PostgreSQL-only ones too, under the waiting order; without the
   * owned database of scripts/test-postgres.sh every case fails. */
 final class ClaimOrderAnnotationContinuationTest extends AnnotationContinuationTest with ClaimOrderContinuationRerun with ClaimOrderRequiresPostgres
+final class AnnotationContinuationClickHouseTest extends AnnotationContinuationContract(chronicle.storage.clickhouse.ClickHouseAdapter)

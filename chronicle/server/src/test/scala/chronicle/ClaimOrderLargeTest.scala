@@ -19,7 +19,8 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
   private def on(needed: StorePart*)(options: munit.TestOptions)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(options)(body)
   import ClaimOrderFixtures.*
-  /** The bound of the case whose body this thread is starting, where a leg declared one for it ([[restartFlagOffBound]]). */
+  /** The bound of the case whose body this thread is starting, where a leg declared one for it ([[restartFlagOffBound]],
+    * [[restartFlagOnBound]]). */
   private val startingBound=new ThreadLocal[Duration]
   /** The bound of a case of this suite: the suite's own, 5 minutes (sources of up to 9,600 messages indexed through
     * the worker, and queues of 702 sources), or, for the one case that a leg gives a bound of its own, that bound;
@@ -42,11 +43,18 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   /** The bound that a leg declares for that case in the place of the suite's (None: the suite's). A leg states it as a
     * named value, with what was measured and who decided it. */
   protected def restartFlagOffBound: Option[FiniteDuration] = None
-  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+ new TestTransform("a leg's own bound of the case of the restart's queue under today's order",test =>
-    if(test.tags(RestartFlagOff)) test.withBody(() => restartFlagOffBound match {
-      case None => test.body()
-      case Some(bound) => startingBound.set(bound); try test.body() finally startingBound.remove()
-    }) else test)
+  /** Marks the case of the restart's queue under the waiting order ("T11 (25 Nov restart), flag on"), as [[RestartFlagOff]]
+    * marks the other. */
+  private object RestartFlagOn extends munit.Tag("RestartFlagOn")
+  /** The bound that a leg declares for that case in the place of the suite's (None: the suite's), as [[restartFlagOffBound]]. */
+  protected def restartFlagOnBound: Option[FiniteDuration] = None
+  /** `test` under the bound a leg declares for it, read when the case starts. */
+  private def bounded(test: Test,declared: => Option[FiniteDuration]): Test = test.withBody(() => declared match {
+    case None => test.body()
+    case Some(bound) => startingBound.set(bound); try test.body() finally startingBound.remove()
+  })
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+ new TestTransform("a leg's own bound of a case of the restart's queue",test =>
+    if(test.tags(RestartFlagOff)) bounded(test,restartFlagOffBound) else if(test.tags(RestartFlagOn)) bounded(test,restartFlagOnBound) else test)
   private val large=LargeJobs.windows+1
   protected def deferrals(log: WorkerLog): List[String] = log.lines.filter(_.startsWith("large job deferred"))
   protected def claimLine(log: WorkerLog,job: UUID): List[String] = log.lines.filter(_.startsWith(s"job claimed jobId=$job"))
@@ -181,7 +189,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
     (small.jobId,big,lower.map(_.jobId).toList,younger)
   }
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T11 (25 Nov restart), flag on: the small lease-ended head is taken at the bulk lane's next claim; the 150-window one is deferred by a class lane (lane 0 held back until the deferral commits), then taken by lane 0 before younger sized jobs; its age never changes") { store(adapter) { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T11 (25 Nov restart), flag on: the small lease-ended head is taken at the bulk lane's next claim; the 150-window one is deferred by a class lane (lane 0 held back until the deferral commits), then taken by lane 0 before younger sized jobs; its age never changes".tag(RestartFlagOn)) { store(adapter) { s =>
     val c=s.config; val a=s.archive
     val (small,big,lower,younger)=restartQueue(s)
     val age=s.queueRow(big).waitingSince
@@ -233,4 +241,17 @@ final class ClaimOrderLargeClickHouseTest extends ClaimOrderLargeContract(chroni
     * keep the suite's bound. */
   private val restartFlagOffOnClickHouse: FiniteDuration=20.minutes
   override protected def restartFlagOffBound: Option[FiniteDuration] = Some(restartFlagOffOnClickHouse)
+  /** The bound of "T11 (25 Nov restart), flag on…" on this leg: 15 minutes, by the owner's standing rule for a contract
+    * case that does not fit this leg's bound (Q328: "that one case gets a declared bound there of three times its time
+    * measured at a load of about 50, rounded up to a multiple of 5 minutes, stated beside it with the measurement").
+    *
+    * Measured, the case run alone on this leg and to its end under a scratch bound of 30 minutes, where it passed:
+    * 282.6 s at a 1-minute load of 29 to 58 during the run (mean 42), and 268.0 s at a load of 27 to 39 (mean 31).
+    * Three times 282.6 s is 848 s: 15 minutes. In the lane's run that first had the case on this leg (slice A3: it
+    * drives a worker, whose job is published), at a load of 60 to 128, it ran for 406.8 s and the suite's 5 minutes
+    * failed it. The case builds the queue of the restart, 702 sources and their jobs, as the case under today's order
+    * does, and then has the worker's lanes index a head of 150 windows: on this store a window is 24 statements and
+    * a claim 11. Nothing of the case is changed; the in-memory and the PostgreSQL leg keep the suite's bound. */
+  private val restartFlagOnOnClickHouse: FiniteDuration=15.minutes
+  override protected def restartFlagOnBound: Option[FiniteDuration] = Some(restartFlagOnOnClickHouse)
 }
