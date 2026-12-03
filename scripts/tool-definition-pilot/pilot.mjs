@@ -1,7 +1,10 @@
 // Live-model pilot of tool definitions; see README.md for the protocol. One process runs one arm for one subject:
 // every scenario REPS times; every tool call is refused and recorded, and a session ends with the first call of the
 // scenario's tool (amendment 1) or after four requests.
-// Usage: PI_SDK_ROOT=... PROVIDER_EXTENSION=... node pilot.mjs LABEL ARM EXTENSIONS_DIR SEARCH_HUB_DIR OUTPUT_DIR REPS PROVIDER MODEL THINKING
+// Usage: PI_SDK_ROOT=... [PROVIDER_EXTENSION=...] [AUTH_PATH=...] node pilot.mjs LABEL ARM EXTENSIONS_DIR SEARCH_HUB_DIR OUTPUT_DIR REPS PROVIDER MODEL THINKING
+//   PROVIDER_EXTENSION  the extension that registers the provider, for a provider that is not built into Pi
+//   AUTH_PATH           Pi's credential file, for a built-in provider with a stored login (it is read and refreshed under
+//                       Pi's own lock, as by any other Pi process; never copy it)
 //   ARM             A or B (recorded; the directories decide what is loaded)
 //   EXTENSIONS_DIR  the arm's ponygirls-pi-extensions package, SEARCH_HUB_DIR its pi-search-hub package (frozen copies)
 //   PROVIDER        the provider's name in Pi; PROVIDER_LABEL (default: the name) is what the results record
@@ -17,8 +20,8 @@ import { pathToFileURL } from 'node:url';
 import { ASK_SCENARIOS, SCENARIOS as REGISTERED } from './scenarios.mjs';
 
 const [label, arm, extensionsArgument, searchHubArgument, outputArgument, repsArgument, PROVIDER, MODEL, thinking] = process.argv.slice(2);
-if ([label, arm, extensionsArgument, searchHubArgument, outputArgument, repsArgument, PROVIDER, MODEL, thinking].includes(undefined) || process.env.PI_SDK_ROOT === undefined || process.env.PROVIDER_EXTENSION === undefined) {
-  throw new Error('Usage: PI_SDK_ROOT=... PROVIDER_EXTENSION=... node pilot.mjs LABEL ARM EXTENSIONS_DIR SEARCH_HUB_DIR OUTPUT_DIR REPS PROVIDER MODEL THINKING');
+if ([label, arm, extensionsArgument, searchHubArgument, outputArgument, repsArgument, PROVIDER, MODEL, thinking].includes(undefined) || process.env.PI_SDK_ROOT === undefined) {
+  throw new Error('Usage: PI_SDK_ROOT=... [PROVIDER_EXTENSION=...] [AUTH_PATH=...] node pilot.mjs LABEL ARM EXTENSIONS_DIR SEARCH_HUB_DIR OUTPUT_DIR REPS PROVIDER MODEL THINKING');
 }
 if (!['A', 'B', 'C', 'F'].includes(arm)) throw new Error('ARM is A, B, C or F (the final text)');
 const reps = Number(repsArgument); if (!Number.isSafeInteger(reps) || reps < 1) throw new Error('REPS must be a positive integer');
@@ -43,7 +46,7 @@ const sdk = await import(pathToFileURL(join(process.env.PI_SDK_ROOT, 'dist/index
 const hash = text => createHash('sha256').update(text).digest('hex');
 // The subject's working directory is in its system prompt: a fresh directory whose path names nothing.
 const workRoot = mkdtempSync(join(tmpdir(), 'w-'));
-const DISCLOSING = /pilot|tool-definition|scenario|arm-[ab]|fable|sonnet|haiku|deepseek/i;
+const DISCLOSING = /pilot|tool-definition|scenario|arm-[ab]|fable|sonnet|haiku|deepseek|gpt/i;
 
 const agentDir = mkdtempSync(join(tmpdir(), 'tool-definition-pilot-'));
 // context_recall is declared only while archival is on; nothing in a one-response session is old enough to archive.
@@ -63,18 +66,24 @@ const settle = async session => { for (let pass = 0; pass < 3; pass++) { await s
 const textOf = content => typeof content === 'string' ? content : Array.isArray(content) ? content.map(part => typeof part === 'string' ? part : part.text ?? '').join('\n') : '';
 
 /**
- * What a provider payload carries, whichever of the two wire formats it has: the Anthropic one (system beside the
- * messages, tools with input_schema) or the OpenAI-compatible one (system as the leading message, tools as functions).
+ * What a provider payload carries, whichever of the three wire formats it has: the Anthropic one (system beside the
+ * messages, tools with input_schema), the OpenAI-compatible one (system as the leading message, tools as functions)
+ * or the Responses one (the conversation as `input` with the system prompt as its leading developer item, tools flat
+ * and, for Codex, declared in an `additional_tools` item of that conversation).
  */
 function payloadParts(payload) {
   const anthropic = payload.system !== undefined;
-  const leading = anthropic ? [] : payload.messages.filter((message, index) => index === 0 && (message.role === 'system' || message.role === 'developer'));
+  const all = payload.messages === undefined ? payload.input : payload.messages;
+  // The Codex variant of the Responses format declares the tools in an item of the conversation, not beside it.
+  const declared = all.filter(item => item.type === 'additional_tools').flatMap(item => item.tools);
+  const items = all.filter(item => item.type !== 'additional_tools');
+  const leading = anthropic ? [] : items.filter((message, index) => index === 0 && (message.role === 'system' || message.role === 'developer'));
   const system = anthropic ? textOf(payload.system) : leading.map(message => textOf(message.content)).join('\n');
-  const rest = payload.messages.slice(leading.length);
+  const rest = items.slice(leading.length);
   // Anthropic requests carry empty system messages that only set the effort of a reply.
   const conversation = rest.filter(message => !(message.role === 'system' && textOf(message.content).trim() === ''));
-  const tools = (payload.tools ?? []).filter(tool => tool.name !== '__pi_deferred_placeholder__').map(tool => tool.function === undefined
-    ? { name: tool.name, description: tool.description, parameters: tool.input_schema }
+  const tools = [...(payload.tools ?? []), ...declared].filter(tool => tool.name !== '__pi_deferred_placeholder__').map(tool => tool.function === undefined
+    ? { name: tool.name, description: tool.description, parameters: tool.input_schema === undefined ? tool.parameters : tool.input_schema }
     : { name: tool.function.name, description: tool.function.description, parameters: tool.function.parameters });
   const marker = rest.findLast(message => message.role === 'system' && message.output_config !== undefined);
   const effort = marker !== undefined ? marker.output_config.effort : payload.output_config?.effort ?? payload.reasoning_effort ?? payload.reasoning?.effort ?? null;
@@ -101,10 +110,10 @@ function payloadProfile(payload, work, request) {
 async function openSession(manager, work, guard, onError) {
   const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const loader = new sdk.DefaultResourceLoader({ cwd: work, agentDir, settingsManager: settings, noExtensions: true, disabledBuiltinExtensions: ['mcp'], noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
-    additionalExtensionPaths: [process.env.PROVIDER_EXTENSION, ...ARM_EXTENSIONS], extensionFactories: [guard] });
+    additionalExtensionPaths: [...(process.env.PROVIDER_EXTENSION === undefined ? [] : [process.env.PROVIDER_EXTENSION]), ...ARM_EXTENSIONS], extensionFactories: [guard] });
   await loader.reload();
   if (loader.getExtensions().errors.length > 0) throw new Error(`Extension load failed: ${loader.getExtensions().errors.map(item => String(item.error)).join('; ').slice(0, 600)}`);
-  const runtime = await sdk.ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: null, refreshOnCreate: false });
+  const runtime = await sdk.ModelRuntime.create({ authPath: process.env.AUTH_PATH === undefined ? join(agentDir, 'auth.json') : process.env.AUTH_PATH, modelsPath: null, refreshOnCreate: false });
   const { session } = await sdk.createAgentSession({ cwd: work, agentDir, modelRuntime: runtime, thinkingLevel: thinking, settingsManager: settings, resourceLoader: loader, sessionManager: manager });
   await session.bindExtensions({ mode: 'rpc', onError, uiContext: { notify() {}, setWidget() {}, setStatus() {} } });
   // A provider extension may register its models only once its catalog has arrived.
@@ -141,10 +150,11 @@ async function run(scenario, rep) {
     if (session.model.id !== MODEL || session.thinkingLevel !== thinking || result.activeTools.join(',') !== EXPECTED_TOOLS.join(',')) throw new Error(`Session configuration mismatch: ${session.model.id} ${session.thinkingLevel} [${result.activeTools}]`);
     await session.prompt(scenario.request); await settle(session);
     if (payloads.length !== 1) throw new Error(`Expected a first request, saw ${payloads.length}`);
+    // Written before it is checked: a request the check refuses is what one needs to read.
+    writeFileSync(join(directory, 'first-request.json'), JSON.stringify(payloads[0], null, 1));
     const { tested, ...profile } = payloadProfile(payloads[0], work, scenario.request);
     result.profile = profile;
     writeFileSync(join(output, `tools-${profile.toolsSha256.slice(0, 12)}.json`), JSON.stringify(tested, null, 1));
-    writeFileSync(join(directory, 'first-request.json'), JSON.stringify(payloads[0], null, 1));
     if (!DRY) {
       const messages = manager.getBranch().filter(entry => entry.type === 'message').map(entry => entry.message);
       // The reply the guard stopped is recorded as aborted and holds nothing.
