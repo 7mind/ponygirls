@@ -283,8 +283,11 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
   def browser(secret: String): Identity = db.transaction(c => liveBrowser(c,secret).getOrElse(throw revoked))
   def refreshBrowser(secret: String): UserInfo = db.transaction { c =>
     val users=directory(c)
-    // The session is judged again under its row's lock; a concurrent logout must never recreate a session.
-    library.browser(c,users,secret).filter(library.pin(c,users,_)).flatMap(identity(c,_)).getOrElse(throw revoked).user
+    // The user's projection row is read before the session's row is taken, the order of every unit that pins: a
+    // renewal that waits for `ch_users` (a start beside this process holds it from its migration 009 to the end of
+    // its first transaction) then holds no session's row, which that start's removal of sessions needs. The session
+    // is judged again under its row's lock; a concurrent logout must never recreate a session.
+    library.browser(c,users,secret).flatMap(session => identity(c,session).filter(_ => library.pin(c,users,session))).getOrElse(throw revoked).user
   }
   /** The re-check of a browser session that a unit resolved before, in the unit of the operation it guards: the
     * library's `live` for the session's credential, and the enabled projection row. */
