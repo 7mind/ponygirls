@@ -33,6 +33,8 @@ final class ClickHouseSearchSuite extends ChatSuite {
   private val Production = StoreShape.production(64L * 1024 * 1024, 8192)
   /** A person may opt out and in again. */
   private val Choosing = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
+  /** The configuration's answer off: nobody's messages are found or embedded. */
+  private val Off = IndexingPolicy(defaultEnabled = false, allowOptIn = false, allowOptOut = false)
   /** The configuration's answer off, with a person's choice to be indexed. */
   private val OffUnlessChosen = IndexingPolicy(defaultEnabled = false, allowOptIn = true, allowOptOut = true)
   private val BatchSize = 4
@@ -140,7 +142,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
     })
   }
 
-  test("a part of retention deletes its messages with their sources in one call of the index, nine statements whatever the part holds, and its range of what is due begins beyond the last row that the storage's earlier parts deleted: the first part of a storage reads from the beginning of the room's rows, each later one from where the one before stopped") {
+  test("a part of retention deletes its messages with their sources in one call of the index, in nine statements where its sources hold no more rows of a kind than one range of the index reads, and its range of what is due begins beyond the last row that the storage's earlier parts deleted: the first part of a storage reads from the beginning of the room's rows, each later one from where the one before stopped") {
     run(recorded.use { (engine, wire) =>
       val cutoff = Start.plusSeconds(100)
       for {
@@ -155,7 +157,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
         _ = assertEquals(parts.map(_._1), Vector((3, true), (3, true), (1, false), (0, false)))
         _ = assertEquals(parts.take(3).map((_, statements) => names(statements)).distinct, Vector(List("opening read", "several reads", "range of blabber.due",
           "index: range of retrieval.source", "index: range of retrieval.job", "index: range of retrieval.publication", "index: range of retrieval.accepted", "block", "read-back")),
-          "the room with its participants, the range of what is due, the index's four ranges for the part's sources, the block")
+          "the room with its participants, the range of what is due, the index's four ranges for the part's sources (a thousand rows a range: these sources hold one row each), the block")
         _ = assertEquals(parts.flatMap((_, statements) => dueFrom(statements)), Vector(None, Some(dueKey(3, 3)), Some(dueKey(6, 6)), Some(dueKey(7, 7))))
         _ = assertEquals((before("source"), after("source"), left), (8, 1, Vector("harbour 8")), "no source of a deleted message is left in the index")
         found <- storage.chat.read(_.searchIndex(RetrievalQuery(Principals.one(Labels.room(MainRoom)), Common, RetrievalMode.Lexical, Vector.empty, true, 0, 10,
@@ -178,6 +180,106 @@ final class ClickHouseSearchSuite extends ChatSuite {
         _ = assertEquals(left, Some(Vector(300)))
         oldest <- storage.chat.read(_.message(MainRoom, 257).map(_.body))
         _ = assertEquals(oldest, None)
+      } yield ()
+    })
+  }
+
+  test("a call of one source is the index's put of that source: a start whose indexer hands every message over by itself reads each unchanged source's row once, by its key, and puts nothing; a message stored since is written by the same call") {
+    run(recorded.use { (engine, wire) =>
+      for {
+        storage <- built(engine, Production)
+        // An indexer whose every call holds one projection, as a server's does for a batch of the largest bodies.
+        world <- World.create(storage.chat, storage.chat, limits, PostLimiter.Capacity, othersDirectAllowed = true, SearchSetup.lexical, Start, PartBounds(bodyBytes = 1, chunks = 1))
+        alice <- storage.chat.transaction(session(_, "alice", "pi:a1"))
+        _ <- storage.chat.transaction(unit => (1 to 3).foreach(n => append(unit, alice, s"harbour $n", Start)))
+        (_, nothing) <- sent(wire)(world.search.reproject)
+        _ <- storage.chat.transaction(append(_, alice, "harbour stored since", Start, indexed = false))
+        (_, one) <- sent(wire)(world.search.reproject)
+        found <- world.find(Alice, "harbour", limit = 1)
+        byKey = "index: key of retrieval.source"
+        _ = assertEquals(units(nothing).drop(2), List(List("opening read", "several reads", "range of blabber.message", byKey, byKey, byKey),
+          List("opening read", "several reads", "range of blabber.message")),
+          "the room's batch: each source's row by its key, no range of the index and no block; then the unit that finds no more")
+        _ = assertEquals((names(one).count(_ == byKey), names(one).count(_.startsWith("index: range of ")), names(one).count(_ == "index: staged insert"), names(one).count(_ == "block")), (4, 0, 1, 1))
+        _ = assertEquals(found.total, 4L)
+      } yield ()
+    })
+  }
+
+  test("a start writes what the index holds otherwise, and not only what it lacks: messages stored under the configuration's answer off and without an endpoint are found by words, counted as pending and embedded after a start under the answer on with an endpoint; after a start under another chunk size each is found by a chunk of that size and embedded again; a second start under the same policy writes nothing") {
+    run(recorded.use { (engine, wire) =>
+      val small = blabber.retrieval.ProjectionPolicy(8)
+      def spans(world: World): IO[Set[Int]] = world.find(Alice, Common).map(_.hits.map(hit => hit.chunkEnd - hit.chunkStart).toSet)
+      for {
+        at <- IO.realTimeInstant.map(_.truncatedTo(ChronoUnit.MILLIS))
+        // A first run whose answer is off and which has no endpoint: the messages are projected, and nobody finds them.
+        first <- built(engine, index = index(Off, embedded = false))
+        before <- World.create(first.chat, first.chat, limits, PostLimiter.Capacity, othersDirectAllowed = true, SearchSetup.lexical, at)
+        _ <- before.attach(Alice, "pi:a1", "api") *> before.attach(Bob, "pi:b1", "reviewer")
+        _ <- before.post(Alice, "pi:a1", "harbour first run") *> before.post(Bob, "pi:b1", "harbour first run for alice", to = Vector("alice/api"))
+        hidden <- before.find(Alice, Common)
+        _ = assertEquals(hidden.total, 0L)
+        // The next start: the answer on, and an endpoint. The index holds both sources, as the first run left them.
+        _ <- embeddedOver(engine, wire, IndexingPolicy.defaults, at) { e => for {
+          (_, start) <- sent(wire)(e.world.search.reproject)
+          lexical <- e.world.find(Alice, Common)
+          pending <- answers(e.world, Alice, Common)
+          embeddedNow <- e.drain
+          semantic <- answers(e.world, Alice, Common)
+          whole <- spans(e.world)
+          (_, again) <- sent(wire)(e.world.search.reproject)
+          idle <- e.drain
+          _ = assertEquals((names(start).count(_ == "index: staged insert"), names(start).count(_ == "block")), (2, 1), "both sources are written again, in the room's one unit")
+          _ = assertEquals((lexical.total, pending, embeddedNow, semantic), (2L, Vector.fill(2)((Set.empty[Int], 0L, 2L)), 2, Vector.fill(2)((Set(1, 2), 2L, 0L))))
+          _ = assertEquals(whole, Set("harbour first run".length, "harbour first run for alice".length), "a message of this size is one chunk under the example's chunk size")
+          _ = assertEquals((names(again).count(_ == "index: staged insert"), names(again).count(_ == "block"), idle, e.embedding.sent.size), (0, 0, 0, 2), "projecting again changes nothing and queues nothing")
+        } yield () }
+        // A start under another chunk size: every source is held, under the other policy.
+        _ <- embeddedOver(engine, wire, IndexingPolicy.defaults, at, projection = small) { e => for {
+          (_, start) <- sent(wire)(e.world.search.reproject)
+          cut <- spans(e.world)
+          pending <- answers(e.world, Alice, Common)
+          embeddedNow <- e.drain
+          semantic <- answers(e.world, Alice, Common)
+          _ = assertEquals(names(start).count(_ == "block"), 1)
+          _ = assert(cut.nonEmpty && cut.forall(_ <= small.maxChunkBytes), s"each message is found by a chunk of at most ${small.maxChunkBytes} bytes: $cut")
+          _ = assertEquals((pending, embeddedNow, semantic), (Vector.fill(2)((Set.empty[Int], 0L, 2L)), 2, Vector.fill(2)((Set(1, 2), 2L, 0L))))
+        } yield () }
+      } yield ()
+    })
+  }
+
+  test("a part that is more than a unit of the engine may change is refused with its class, and the room is not refused the same way again: the sweep leaves that room to its next pass and deletes the other room's messages in the same pass; the room's next parts name half as many and delete it; once nothing of it is left, its part is the store's again") {
+    run(ClickHouseAdapter.database.flatMap { database =>
+      // A unit of this engine changes at most 24 rows: a part of 8 messages, each with its request row, its due row
+      // and its source, is 32.
+      Resource.eval(IO(new RecordingWire(database.wire()))).flatMap(wire => ponygirls.clickhouse.Engines.over(database, ponygirls.clickhouse.Engines.Units.copy(rows = 24), wire).map(_ -> wire))
+    }.use { (engine, wire) =>
+      val (heavy, other) = ("a-room", "b-room")
+      /** Of each range of what is due among the statements: the room, and how many rows it asked for, which is a part and one. */
+      def asked(requests: List[WireRequest]): List[(String, Int)] = requests.filter(request => ClickHouseStorageSuite.named(request) == "range of blabber.due")
+        .map(request => (request.query.toMap.apply("param_prefix").stripSuffix("/"), request.query.toMap.apply("param_limit").toInt))
+      for {
+        storage <- built(engine, ClickHouseAdapter.Shape.copy(expiryPart = 8))
+        world <- World.create(storage.chat, limits.copy(postsPerMinute = 6000))
+        _ <- world.attach(Alice, "pi:a1", "api", room = heavy) *> world.attach(Alice, "pi:a1", "api", room = other)
+        _ <- (1 to 12).toVector.traverse(n => world.post(Alice, "pi:a1", s"harbour $n", room = heavy))
+        _ <- (1 to 3).toVector.traverse(n => world.post(Alice, "pi:a1", s"harbour $n", room = other))
+        _ <- world.time.advance(RetentionDays.days + 1.milli)
+        // Alice's sessions are seen, so that the sweep does not take them for absent.
+        _ <- world.pull(Alice, "pi:a1", 0, room = heavy) *> world.pull(Alice, "pi:a1", 0, room = other)
+        (first, firstPass) <- sent(wire)(world.service.sweepRooms)
+        between <- (bodies(storage, heavy), bodies(storage, other), held(engine)).tupled
+        (second, secondPass) <- sent(wire)(world.service.sweepRooms)
+        after <- (bodies(storage, heavy), held(engine)).tupled
+        (third, thirdPass) <- sent(wire)(world.service.sweepRooms)
+        _ = assertEquals((first.expired.messages, first.left), (3, Vector(heavy -> ponygirls.storage.StorageFailureClass.UnitTooLarge)),
+          "the refused part's class reaches the sweep, which goes on with the other room")
+        _ = assertEquals((asked(firstPass), between._1.size, between._2, between._3("source")), (List(heavy -> 9, other -> 9), 12, Vector.empty[String], 12), "nothing of the refused unit exists")
+        _ = assertEquals((second.expired.messages, second.left), (12, Vector.empty[(String, ponygirls.storage.StorageFailureClass)]))
+        _ = assertEquals(asked(secondPass), List(heavy -> 5, heavy -> 5, heavy -> 5, other -> 9), "the room's parts name four messages, half of what was refused; the other room's part is the store's")
+        _ = assertEquals((after._1, after._2("source")), (Vector.empty[String], 0))
+        _ = assertEquals((third.expired.messages, asked(thirdPass)), (0, List(heavy -> 9, other -> 9)), "after the part that left nothing of the room, its part is the store's again")
       } yield ()
     })
   }
@@ -267,18 +369,21 @@ final class ClickHouseSearchSuite extends ChatSuite {
     def choose(owner: String, choice: IndexingChoice): IO[Unit] = storage.accounts.transaction(_.indexing(IndexingService.Blabber, policy).setChoice(owner, choice)).void
     def sent: Set[String] = embedding.sent.toSet
   }
-  private def embedded[A](policy: IndexingPolicy, othersDirectAllowed: Boolean = true)(body: Embedded => IO[A]): IO[A] = recorded.use { (engine, wire) =>
+  private def embedded[A](policy: IndexingPolicy, othersDirectAllowed: Boolean = true)(body: Embedded => IO[A]): IO[A] =
+    recorded.use((engine, wire) => IO.realTimeInstant.flatMap(at => embeddedOver(engine, wire, policy, at.truncatedTo(ChronoUnit.MILLIS), othersDirectAllowed)(body)))
+  /** The same over an engine that is there: a start of a process on its store, under `policy` and `projection`, its
+    * clock at `at`. */
+  private def embeddedOver[A](engine: ClickHouseEngine, wire: RecordingWire, policy: IndexingPolicy, at: Instant, othersDirectAllowed: Boolean = true,
+    projection: blabber.retrieval.ProjectionPolicy = Projection)(body: Embedded => IO[A]): IO[A] =
     for {
-      storage <- built(engine, index = index(policy, embedded = true))
-      at <- IO.realTimeInstant.map(_.truncatedTo(ChronoUnit.MILLIS))
+      storage <- built(engine, index = ClickHouseBlabberStorage.index(projection, Some(ScriptedEmbedding.space), policy))
       embedding = new ScriptedEmbedding
-      world <- World.create(storage.chat, storage.chat, limits, PostLimiter.Capacity, othersDirectAllowed, SearchSetup(Some(embedding.client), CandidatePolicy.candidatesPerLeg, Projection), at)
+      world <- World.create(storage.chat, storage.chat, limits, PostLimiter.Capacity, othersDirectAllowed, SearchSetup(Some(embedding.client), CandidatePolicy.candidatesPerLeg, projection), at)
       events = new ConcurrentLinkedQueue[IndexingEvent]
       worker = SearchIndex.worker(storage.index.getOrElse(fail("a storage with a profile has the worker's index")), embedding.client, BatchSize, LeaseSeconds, PollInterval, world.time.now,
         event => IO(events.add(event)).void)
       answer <- body(new Embedded(world, storage, engine, wire, embedding, worker, events, policy))
     } yield answer
-  }
   private val semantic = Vector(RetrievalMode.Semantic, RetrievalMode.Hybrid)
   /** What `caller` gets for the query in each mode by meaning: the sequences found, the total and the pending count. */
   private def answers(world: World, caller: Caller, query: String): IO[Vector[(Set[Int], Long, Long)]] =
