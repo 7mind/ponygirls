@@ -1,0 +1,210 @@
+package blabber
+
+import blabber.http.Wire
+import blabber.support.MainChild
+import cats.effect.unsafe.implicits.global
+import io.circe.Json
+import java.net.URI
+import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.nio.file.{Files, Path}
+import java.time.Duration as JavaDuration
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, EngineConfig, Engines, OwnedServer, Row, TestDatabase}
+import scala.concurrent.duration.*
+import scala.util.Using
+
+/** ClickHouse only: the server as `Main` runs it, in a child JVM as deployed, from a configuration file that selects
+  * ClickHouse and has no `database` section: `check-config`, `migrate`, `serve` on a database that holds nothing and
+  * on the store an earlier process left, requests through HTTP, and each start that this store refuses with its line.
+  * A case's database is one of its own on the server the runner owns (the engine's fixture), named in the file as a
+  * deployment names its own. What the storage does behind the ports has its own suites (the contract suites' ClickHouse
+  * legs, `ClickHouseStorageSuite`); these cases hold that `Main` selects it and that a start proceeds and fails as a
+  * start on PostgreSQL does, with this store's codes. */
+final class ClickHouseMainSuite extends munit.FunSuite {
+  /** The bound of a case of the ClickHouse leg (owner decision Q297); a case here is a few child JVMs and ends well
+    * within it. */
+  override val munitTimeout = 5.minutes
+  /** A command that ends by itself does so within seconds; the bound only stops a hung child. */
+  private val ExitBound = 60.seconds
+  /** A server is ready well within this; the bound only ends a case whose server never is. */
+  private val ServingBound = 120.seconds
+  /** What is not the service's on the stderr of a child that came to serve. */
+  private val Serving = MainChild.KnownJvmNotices ++ MainChild.BoundListenerNotices
+  /** The kind and the key of the row that holds the chat data's layout, and the row as this binary writes it in
+    * production: as they are in the store, not as the storage's code names them. */
+  private val Layout = "blabber.layout"
+  private val LayoutRow = "version" -> """{"layout":1,"bucket":1024}"""
+
+  /** A directory and a database of the case's own. */
+  private val store = FunFixture[(Path, TestDatabase)](
+    _ => (Files.createTempDirectory("blabber-clickhouse-main-"), new TestDatabase(OwnedServer.required)),
+    { case (dir, db) => try db.close() finally Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder()).forEach(Files.delete(_))) })
+  private def freePort(): Int = Using.resource(new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")))(_.getLocalPort)
+  private val token = blabber.support.Credentials.token()
+  /** The section `clickhouse` for the case's database on the owned server; `members` are added to it or replace its
+    * own. */
+  private def section(db: TestDatabase, members: (String, Json)*): Json = Json.fromFields(Vector("url" -> Json.fromString(db.server.uri.toString),
+    "database" -> Json.fromString(db.name), "user" -> Json.fromString(db.server.user)) ++ db.server.passwordFile.map(file => "passwordFile" -> Json.fromString(file.toString)) ++ members)
+  /** The example configuration as one that selects ClickHouse and has no section `database`: `section`, a listener on
+    * `port` whose own origin is the allowed one, credential files of the case, and the accounts reloaded five times a
+    * second. */
+  private def configuration(dir: Path, section: Json, port: Int): String = {
+    def file(name: String, content: String): Json = Json.fromString(Files.writeString(dir.resolve(name), content).toString)
+    val example = io.circe.parser.parse(Files.readString(Path.of("..", "docs", "config.example.json"))).fold(throw _, identity)
+    val origin = Json.arr(Json.fromString(s"http://127.0.0.1:$port"))
+    val users = example.hcursor.downField("auth").downField("users")
+    val credentialed = users.downArray.downField("passwordHashFile").set(file("operator.pbkdf2", ponygirls.auth.Password.hash("synthetic operator password".toCharArray) + "\n")).up.up
+      .downN(1).downField("tokens").downArray.downField("hashFile").set(file("ci.sha256", ponygirls.auth.Secrets.digest(token) + "\n")).top.get
+    val auth = credentialed.hcursor.downField("auth").withFocus(_.mapObject(_.add("cookieSecure", Json.False).add("allowedHosts", Json.arr(Json.fromString("127.0.0.1")))
+      .add("allowedOrigins", origin).add("insecureHttpOrigins", origin))).top.get
+    Files.writeString(dir.resolve("blabber.json"), auth.mapObject(_.remove("database").add("storage", Json.fromString("clickhouse")).add("clickhouse", section)
+      .add("listenPort", Json.fromInt(port)).add("authReloadMs", Json.fromInt(200))).noSpaces).toString
+  }
+  /** The rows of a kind as the ClickHouse server holds them: key and body of every version, in key order. */
+  private def held(db: TestDatabase, kind: String): Vector[(String, String)] =
+    db.rows(s"SELECT key, body FROM control WHERE kind = '$kind' ORDER BY key, seq").map(row => row.text("key") -> row.text("body"))
+  /** The units of work that committed to the database. */
+  private def committed(db: TestDatabase): Long = db.rows("SELECT count() AS units FROM control WHERE kind = 'commit'").head.whole("units")
+  private def tables(db: TestDatabase): Long = db.rows("SELECT count() AS tables FROM system.tables WHERE database = currentDatabase()").head.whole("tables")
+  private def eventually[A](what: String)(probe: => Option[A]): A = {
+    val deadline = System.nanoTime() + ServingBound.toNanos
+    var found = probe
+    while (found.isEmpty && System.nanoTime() < deadline) { Thread.sleep(50); found = probe }
+    found.getOrElse(fail(s"$what did not happen within $ServingBound"))
+  }
+  private def ready(server: MainChild.Child): Unit = eventually("the server's ready line") {
+    if (!server.alive) fail("the server ended before it was ready: " + server.errors.mkString(" | "))
+    Option.when(server.output.linesIterator.contains("blabber: ready"))(())
+  }
+  /** What a server that served and was stopped has said besides its access log, one JSON object for each request. */
+  private def said(server: MainChild.Child): List[String] = server.output.linesIterator.filterNot(_.startsWith("{")).toList
+
+  private val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(JavaDuration.ofSeconds(5)).build()
+  /** One request of the configured token of the service account `ci`; the status and the body. */
+  private def post(port: Int, operation: String, body: Json): (Int, Json) = {
+    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/$operation")).timeout(JavaDuration.ofSeconds(60))
+      .header("Content-Type", "application/json").header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
+    val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
+    answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$operation answered ${answer.statusCode} without JSON"), identity)
+  }
+  private val Room = "selection"
+  private val Session = "pi:m1"
+  private def attach(port: Int): Int = post(port, "attach", Wire.encode(api.AttachRequest.codecJson,
+    api.AttachRequest(Room, Session, api.AgentInfo("tester", "host-1.example", "pi", "m1", "anthropic/claude-sonnet-4-5", "medium"), "main", "", api.Accept.Room, None)))._1
+  /** A post of the attached session: the status, and of an answered one the sequence and whether it was a replay. */
+  private def say(port: Int, body: String, requestId: String): (Int, Option[(Int, Boolean)]) = {
+    val answer = post(port, "post", Wire.encode(api.PostRequest.codecJson, api.PostRequest(Room, Session, Nil, body, None, requestId)))
+    (answer._1, Option.when(answer._1 == 200)(Wire.decode(api.PostResult.codecJson, answer._2)).map(result => result.seq -> result.replayed))
+  }
+  /** The room's Chat messages as the history route answers them: sequence and body. */
+  private def history(port: Int): (Int, List[(Int, String)]) = {
+    val answer = post(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)))
+    (answer._1, if (answer._1 != 200) Nil else Wire.decode(api.HistoryResult.codecJson, answer._2).messages.filter(_.kind == api.MessageKind.Chat).map(message => message.seq -> message.body))
+  }
+
+  store.test("serve on a database that holds nothing lays it out with production's bucket and answers an attach, a post and a history through HTTP from that database; SIGTERM ends it with exit 0; a second start on the store it left writes no layout again and serves what the first stored") { case (dir, db) =>
+    val port = freePort()
+    val path = configuration(dir, section(db), port)
+    assertEquals(tables(db), 0L)
+    val first = MainChild.start(dir, "serve", path)
+    val stored = try {
+      ready(first)
+      assertEquals(held(db, Layout), Vector(LayoutRow))
+      assertEquals(attach(port), 200)
+      val posted = say(port, "stored on ClickHouse", "request-1")
+      assertEquals((posted._1, posted._2.map(_._2)), (200, Some(false)))
+      val seq = posted._2.map(_._1).getOrElse(fail("the post's sequence"))
+      assertEquals(history(port), (200, List(seq -> "stored on ClickHouse")))
+      // The message is a row of the database the configuration names.
+      assert(held(db, "blabber.message").exists(_._2.contains("stored on ClickHouse")), "the message's row")
+      first.terminate()
+      assertEquals((first.exited(ExitBound), first.errors(Serving), said(first)), (Some(0), Nil, List("blabber: ready")))
+      seq
+    } finally first.close()
+    val second = MainChild.start(dir, "serve", path)
+    try {
+      ready(second)
+      assertEquals(held(db, Layout), Vector(LayoutRow))
+      assertEquals(history(port), (200, List(stored -> "stored on ClickHouse")))
+      // The post sent again under its request id is the stored one, replayed; a new one follows it.
+      assertEquals(attach(port), 200)
+      assertEquals(say(port, "stored on ClickHouse", "request-1"), (200, Some(stored -> true)))
+      assertEquals(say(port, "after the restart", "request-2")._1, 200)
+      assertEquals(history(port)._2.map(_._2), List("stored on ClickHouse", "after the restart"))
+      second.terminate()
+      assertEquals((second.exited(ExitBound), second.errors(Serving), said(second)), (Some(0), Nil, List("blabber: ready")))
+    } finally second.close()
+  }
+
+  store.test("check-config reaches no store; migrate lays out the database the configuration names and a second migrate writes nothing; serve starts on the store migrate left") { case (dir, db) =>
+    val port = freePort()
+    val path = configuration(dir, section(db), port)
+    assertEquals(MainChild.run(dir, ExitBound, "check-config", path), (0, Nil, ""))
+    assertEquals(tables(db), 0L)
+    assertEquals(MainChild.run(dir, ExitBound, "migrate", path), (0, Nil, ""))
+    assertEquals(held(db, Layout), Vector(LayoutRow))
+    val migrated = committed(db)
+    assertEquals(MainChild.run(dir, ExitBound, "migrate", path), (0, Nil, ""))
+    assertEquals((held(db, Layout), committed(db), migrated), (Vector(LayoutRow), 1L, 1L))
+    val server = MainChild.start(dir, "serve", path)
+    try {
+      ready(server)
+      assertEquals((attach(port), held(db, Layout)), (200, Vector(LayoutRow)))
+      server.terminate()
+      assertEquals((server.exited(ExitBound), server.errors(Serving), said(server)), (Some(0), Nil, List("blabber: ready")))
+    } finally server.close()
+  }
+
+  store.test("a serving process whose engine meets its fault, a log that contradicts itself, ends by itself: one failure line of the stage serve with the code store-fault, and exit 1") { case (dir, db) =>
+    val port = freePort()
+    val server = MainChild.start(dir, "serve", configuration(dir, section(db), port))
+    try {
+      ready(server)
+      assertEquals(attach(port), 200)
+      // A header that names another prev than the head before it: what a slot written twice would leave.
+      Engines.breakChain(db)
+      // The next unit of the process that may write meets it: the reload of the accounts, within its interval.
+      assertEquals(server.exited(ExitBound), Some(1))
+      assertEquals(server.errors(Serving), List("blabber failure stage=serve code=store-fault error=ClickHouseFailure message=\"store-fault\""))
+    } finally server.close()
+  }
+
+  // Real time: the start wait of the configuration, given short.
+  store.test("a start whose ClickHouse server does not answer waits clickhouse.startWaitMs and ends with the wait's line, one failure line of the stage database-wait and exit 1") { case (dir, db) =>
+    // Nothing listens at the port.
+    val away = configuration(dir, section(db, "url" -> Json.fromString("http://127.0.0.1:1"), "startWaitMs" -> Json.fromInt(1000)), freePort())
+    Vector("serve", "migrate").foreach { command =>
+      val started = System.nanoTime()
+      assertEquals(MainChild.run(dir, ExitBound, command, away), (1, List("blabber database-wait code=clickhouse-unreachable",
+        "blabber failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure message=\"database-wait-timeout\""), ""), command)
+      assert((System.nanoTime() - started).nanos >= 1.second, command)
+    }
+    assertEquals(tables(db), 0L)
+  }
+
+  store.test("a password the ClickHouse server refuses, and a database it does not have, end a start at once, in the stage database-wait, with the server's code and exit 1; no line holds the password") { case (dir, db) =>
+    val wrong = "synthetic-wrong-password-not-a-secret"
+    val refused = configuration(dir, section(db, "passwordFile" -> Json.fromString(Files.writeString(dir.resolve("wrong.password"), wrong).toString)), freePort())
+    val absent = configuration(Files.createDirectory(dir.resolve("absent")), section(db, "database" -> Json.fromString(db.name + "_absent")), freePort())
+    Vector("migrate", "serve").foreach { command =>
+      val (exit, errors, output) = MainChild.run(dir, ExitBound, command, refused)
+      assert(!errors.exists(_.contains(wrong)) && !output.contains(wrong), command)
+      assertEquals((exit, errors, output), (1, List("blabber failure stage=database-wait code=clickhouse-194 error=ClickHouseWaitFailure message=\"database-unavailable\""), ""), command)
+      assertEquals(MainChild.run(dir, ExitBound, command, absent),
+        (1, List("blabber failure stage=database-wait code=clickhouse-81 error=ClickHouseWaitFailure message=\"database-unavailable\""), ""), command)
+    }
+    assertEquals(tables(db), 0L)
+  }
+
+  store.test("a store of a layout this binary does not know ends migrate and serve in the stage migrate as a configuration fault, with exit 1, and nothing is written to it") { case (dir, db) =>
+    val path = configuration(dir, section(db), freePort())
+    val other = "version" -> """{"layout":2,"bucket":1024}"""
+    ClickHouseEngine.resource(EngineConfig.production(db.endpoint)).use { engine =>
+      engine.createTables(Nil) *> engine.write(_.put(Row(Layout, other._1, other._2, Columns.empty)))
+    }.unsafeRunSync()
+    Vector("migrate", "serve").foreach { command =>
+      assertEquals(MainChild.run(dir, ExitBound, command, path),
+        (1, List("blabber failure stage=migrate code=config error=ConfigFault message=\"unknown database migration\""), ""), command)
+    }
+    assertEquals((held(db, Layout), committed(db)), (Vector(other), 1L))
+  }
+}
