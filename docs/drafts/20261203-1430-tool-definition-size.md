@@ -156,7 +156,29 @@ pilot fired on differences that two runs of one text also show.
 
 ## Verification
 
-VERIFICATION_PLACEHOLDER
+Source: commit `0888c7386`, tree clean, with main `9ff3ffe0d` merged in. The commit that adds this section changes
+this document only; that it changes no check was confirmed by evaluating every flake check at both commits.
+
+- **Which checks.** The derivations of all flake checks were evaluated at main and at the commit; 26 differ: the
+  extension checks, `pi-search-hub` and its evaluation, `pi-claude-code-subagents`, `pi-codegraph-wiring` and the
+  two Blabber contract checks. No check of Chronicle, Haystack, Manure or `shared/` differs from main's.
+- **Command.** `nix build --keep-going` of those 26 checks: exit 0. Then `scripts/verify blabber` (the Blabber
+  extension is a member of that target): exit 0.
+- **Built in that run**: 21 of the 26, with 4,101 test cases, none failed: `ponygirls-subagents` 892,
+  `ponygirls-cuckoo` 713, `blabber-contract-suite` 637, `ponygirls-blabber` 488, `ponygirls-bg-tasks` 264,
+  `ponygirls-tools-explorer` 250, `ponygirls-historian` 196, `pi-claude-code-subagents` 153 and its composition 10,
+  `blabber-contract-native` 140, `ponygirls-pi-ui` 80, `ponygirls-model-picker` 63, `ponygirls-model-stats` 52,
+  `ponygirls-usage` 36, `ponygirls-codex-limits` 27, `ponygirls-codex-risk-retry` 25, `ponygirls-ast-grep` 24,
+  `ponygirls-pi-settings` 23, `ponygirls-openai-fast` 20, `ponygirls-quirk-kimi-401-retry` 7, `ponygirls-yolo-badge`
+  1; `pi-codegraph-wiring` has no test runner. Six cases were skipped: Windows-only launcher cases of
+  `pi-claude-code`'s own tests, which run inside `pi-claude-code-subagents` and which this change does not touch.
+- **Reused** (built earlier in this work on the same inputs): `pi-search-hub` (622 cases when built),
+  `pi-search-hub-eval`, `ponygirls-decisions`, `ponygirls-context-archive`, `ponygirls-tokemon`.
+- **`scripts/verify blabber`**: 16 member checks, all reused at that point; three of them
+  (`blabber-contract-native`, `blabber-contract-suite`, `ponygirls-blabber`) had been built by the command before
+  it, on the same commit.
+- **Not run**: the on-demand checks (nothing they guard changed). **Not verified**: anything after deployment; the
+  live comparisons above are evidence about how models call the tools, not about a running installation.
 
 ## Handed over, and what is left
 
