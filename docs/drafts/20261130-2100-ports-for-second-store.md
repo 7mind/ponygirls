@@ -1716,6 +1716,20 @@ cases of `AccountHttpContract`) it is the whole reconciliation that unit made an
 directory's and the owners' locks, the fingerprints written, the sessions and tokens read and a session ended, 16
 or 17 statements each. A declared sign-in is 10 statements where it was 11.
 
+Two cases were added to `AccountsContract`, on both stores, for what the slice builds; no existing case, arrangement
+or assertion of the two contracts changed, and the one assertion that did is PostgreSQL's count of a sign-in's
+statements in `AccountHttpPostgresSuite` (11 to 10). The added cases: a token's credential judged by owner, id and
+digest against the directory presented with it (`AuthTxn.live`); and a declared sign-in's two transactions at the
+port, the first reading the directory and reconciling nothing, the second reconciling first, for a right password,
+a wrong one and a login that selects nobody (in memory too, where the double answered an unknown login in one).
+
+Mutations, each on the clean tree and reverted: no reconciliation in the deciding unit of a sign-in (3 cases fail in
+memory, 5 on PostgreSQL); `live` by owner, id and digest without the fingerprint (1 and 2 of Manure's, and 2 of the
+library's row-level contract on each of its three stores); Q304 undone (1 in memory, the case at the port, and 2
+on PostgreSQL, with the count); the owner keys swapped for two owners where the directory is keyed (17 and 20);
+the creators' history answering no in memory (1, in memory). The in-memory form of Manure's own account rows has
+no refusal that could be dropped: the mutation of that kind is the last one.
+
 ### 11.3 The guard
 
 `AccountsContract` and `AccountHttpContract` now run under `DerivationsOutsideUnits` on both legs, with every unit
