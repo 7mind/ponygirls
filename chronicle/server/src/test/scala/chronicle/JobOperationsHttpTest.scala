@@ -244,6 +244,32 @@ class JobOperationsHttpTest extends munit.FunSuite {
     assertEquals(f.job(job),("Failed",7L)); assertEquals(f.receipts,0)
   }}
 
+  // Design amendment A4 of the credential store's move, on PostgreSQL. Nothing revokes a token for its owner's state
+  // (OwnerTokens.Gated), and the shared account library judges a token's owner by the directory of the process that
+  // checks, without the owner's fingerprint: a process whose declaration is older than the last start's, and still
+  // has the owner enabled, is not fenced by the library. Chronicle's gate fences it: the owner's projection row, which
+  // the installing start writes for every process and every check reads (Auth.bearer, Auth.currentToken).
+  test("after a start with another declaration disabled the owner, a process that still declares the owner enabled refuses the owner's token at its resolution, at every job operation and at a job mutation authenticated before that start, and nothing is revoked; after a start that declares the owner enabled again the same token operates") { withFixture { f =>
+    val job=f.failed("a","a1")
+    val (secret,id)=f.operator("a")
+    val authenticated=f.auth.bearer(secret)
+    def stored: Option[String] = f.services.database.transaction(c => Sql.one(c,"SELECT owner||' '||revoked||' '||array_to_string(scopes,',') FROM ponygirls_account_tokens WHERE id=?",id.toString)(_.getString(1)))
+    assertEquals(stored,Some("a false Read,OperateJobs"))
+    // Another process's start, whose declaration has `a` disabled. This process, the fixture's routes and its Auth,
+    // keeps the declaration it began with, in which `a` is enabled.
+    Fixtures.initialize(f.config.copy(users=f.config.users.map(user => if(user.id=="a") user.copy(enabled=false) else user)))
+    assert(f.config.users.exists(user => user.id=="a" && user.enabled))
+    assertEquals(intercept[DomainError](f.auth.bearer(secret)),DomainError("unauthorized","invalid agent credential"))
+    assertEquals(intercept[DomainError](f.auth.mutate(authenticated,ClientEnvelope(UUID.randomUUID(),Operation.RetryJob(job)))),DomainError("unauthorized","invalid agent credential"))
+    operations(job).foreach(operation => assertEquals(f.operate(secret,operation).status,Status.Unauthorized))
+    assertEquals((f.job(job),f.receipts,stored),(("Failed",7L),0,Some("a false Read,OperateJobs")))
+    // A start that declares the owner enabled again: the token is as it was.
+    Fixtures.initialize(f.config)
+    val retry=ClientEnvelope(UUID.randomUUID(),Operation.RetryJob(job))
+    assertEquals(f.result(f.post(secret,retry)),Result.Mutation(MutationReceipt(retry.requestId,"RetryJob",Some(job))))
+    assertEquals((f.job(job),f.actor(retry.requestId)),(("Queued",8L),Some(id)))
+  }}
+
   test("R-f S6: each operation's budget per owner and window is charged before any effect, replays are free, browser sessions are not counted") { withFixture { f =>
     val job=f.failed("a","a1")
     val browser=f.auth.browser(f.login("a"))
