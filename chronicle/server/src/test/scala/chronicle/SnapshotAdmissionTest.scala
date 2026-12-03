@@ -67,7 +67,7 @@ final class SnapshotAdmissionTest extends munit.FunSuite {
       ChronicleInjector().produceGet[SnapshotAdmissionGraph](module).use { graph => for {
         token <- IO.blocking {
           graph.services.database.initialize()
-          graph.services.database.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations CASCADE"); () })
+          graph.services.database.transaction(x => { Sql.exec(x,"TRUNCATE ponygirls_account_tokens,ch_mutations CASCADE"); () })
           val auth=new Auth(graph.services.database,c); val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))
           auth.mutate(auth.browser(cookie),ClientEnvelope(UUID.randomUUID(),Operation.MintToken("test",List(Scope.Ingest)))).asInstanceOf[Result.Token].result.secret.get
         }

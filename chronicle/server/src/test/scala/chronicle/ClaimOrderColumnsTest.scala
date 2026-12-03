@@ -307,8 +307,7 @@ class ClaimOrderColumnsTest extends ClaimOrderColumnsContract(PostgresAdapter) {
     val auth=new Auth(db,s.config)
     val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic")); val browser=auth.browser(cookie)
     val secret=Wire.secret()
-    db.transaction(c => Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info,operate_jobs) VALUES(?,'a',?,?::jsonb,true)",UUID.randomUUID(),Wire.hash(secret),
-      Wire.encode(TokenInfo.codecJson,TokenInfo(UUID.randomUUID(),"operator",List(Scope.Read),Instant.now().toString,false)).noSpaces))
+    db.transaction(c => Fixtures.plantToken(c,TokenInfo(UUID.randomUUID(),"operator",List(Scope.Read),Instant.now().toString,false),"a",Wire.hash(secret),operateJobs=true))
     val bearer=auth.bearer(secret)
     for(identity <- List(browser,bearer)) {
       val receipt=new Source(archive,"a").ingest()

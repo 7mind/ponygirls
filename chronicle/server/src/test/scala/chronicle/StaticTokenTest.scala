@@ -26,7 +26,7 @@ class StaticTokenTest extends munit.FunSuite {
   test("BG GoodCommunication: reconciliation rotates without changing creation, forbids revoke, removes mappings and protects issued collisions") {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped") }
     val c=Fixtures.config(); val db=new Database(c,IndexProfileCatalog.current(c)); db.initialize()
-    db.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations,ponygirls_account_sessions CASCADE"); () })
+    db.transaction(x => { Sql.exec(x,"TRUNCATE ponygirls_account_tokens,ch_mutations,ponygirls_account_sessions CASCADE"); () })
     val old=Wire.secret(); val t=token("a",old); val managed=c.copy(staticTokens=List(t)); managed.validate()
     Fixtures.initialize(managed); val auth=new Auth(db,managed)
     assertEquals(auth.bearer(old).user.scopes,List(Scope.Ingest))
@@ -70,14 +70,15 @@ class StaticTokenTest extends munit.FunSuite {
   private def started(run: (Config,Database) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped") }
     val c=Fixtures.config(); val db=new Database(c,IndexProfileCatalog.current(c)); db.initialize()
-    try { db.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations,ponygirls_account_sessions CASCADE"); () }); run(c,db) } finally { try db.initialize() finally db.close() }
+    try { db.transaction(x => { Sql.exec(x,"TRUNCATE ponygirls_account_tokens,ch_mutations,ponygirls_account_sessions CASCADE"); () }); run(c,db) } finally { try db.initialize() finally db.close() }
   }
-  // Pinned before the credential store's move (slice C1; row 3 of section 3 of its design). A token is judged by `NOT t.revoked
-  // AND u.enabled` (Auth.bearer) and by nothing else, and no statement of a start touches the tokens of a user it disables
-  // (PostgresLifecycle.start: `UPDATE ch_users SET enabled=false`, then each declared user written with its declared state;
-  // StaticTokens.reconcile writes the configured rows whatever their owner's state). So a token is kept, refused while its
-  // owner's row is disabled, and works again once a start declares the owner enabled. A changed password hash, which ends the
-  // owner's sessions (PersistentBrowserSessionTest), ends no token.
+  // Pinned before the credential store's move (slice C1; row 3 of section 3 of its design). A token is judged by whether it
+  // is revoked and whether its owner is enabled (Auth.bearer: since the tokens moved, the shared account library's answer
+  // under OwnerTokens.Gated and the owner's enabled row in ch_users; before, `NOT t.revoked AND u.enabled`) and by nothing
+  // else, and a start touches no token of a user it disables (PostgresLifecycle.start: `UPDATE ch_users SET enabled=false`,
+  // then each declared user written with its declared state; the installation writes the configured rows whatever their
+  // owner's state). So a token is kept, refused while its owner's row is disabled, and works again once a start declares the
+  // owner enabled. A changed password hash, which ends the owner's sessions (PersistentBrowserSessionTest), ends no token.
   test("a configured owner's tokens, issued and configured, are refused while a start has the owner disabled or no longer declared, and work again as they were after a start that declares the owner enabled; a changed password hash keeps them") { started { (c,db) =>
     val configuredSecret=Wire.secret(); val t=token("b",configuredSecret); val managed=c.copy(staticTokens=List(t)); managed.validate()
     Fixtures.initialize(managed); val auth=new Auth(db,managed)
@@ -111,9 +112,10 @@ class StaticTokenTest extends munit.FunSuite {
     assertEquals(bearers,working)
   }}
   // Pinned before the credential store's move (slice C1). No operation of the server revokes a configured token (the case
-  // above: `forbidden`), so only a row written by other means is marked so. A start writes every configured row again as
-  // active, with the creation time it had (StaticTokens.reconcile: `INSERT INTO ch_tokens(...) ... ON CONFLICT(id) DO UPDATE
-  // SET hash=excluded.hash,info=excluded.info,revoked=false,operate_jobs=excluded.operate_jobs`).
+  // above: `forbidden`), so only a row written by other means is marked so. A start writes such a row again as active, with
+  // the creation time it had (since the tokens moved, the shared account library's installation of the configured tokens:
+  // a row that is not as the declaration has it is written again with its digest, name and scopes, and is active; before,
+  // StaticTokens.reconcile's `INSERT INTO ch_tokens(...) ... ON CONFLICT(id) DO UPDATE SET ... revoked=false ...`).
   test("a configured token whose row is marked revoked is refused and listed revoked, and is active again after a start, with its id, source and creation time") { started { (c,db) =>
     val secret=Wire.secret(); val t=token("a",secret); val managed=c.copy(staticTokens=List(t)); managed.validate()
     Fixtures.initialize(managed); val auth=new Auth(db,managed)
@@ -121,7 +123,7 @@ class StaticTokenTest extends munit.FunSuite {
     def listed: ListedToken = auth.tokens(owner).tokens match { case List(token) => token; case other => fail(s"one token was to be listed, not ${other.size}") }
     val before=listed
     assertEquals((before.info.id,before.source,before.info.revoked,auth.bearer(secret).token.map(_.id)),(t.id,TokenSource.StaticConfig,false,Some(t.id)))
-    assertEquals(db.transaction(x => Sql.exec(x,"UPDATE ch_tokens SET revoked=true WHERE id=?",t.id)),1)
+    assertEquals(db.transaction(x => Sql.exec(x,"UPDATE ponygirls_account_tokens SET revoked=true WHERE id=?",t.id.toString)),1)
     assertEquals(intercept[DomainError](auth.bearer(secret)).code,"unauthorized")
     assertEquals(listed,before.copy(info=before.info.copy(revoked=true)))
     Fixtures.initialize(managed)
@@ -136,12 +138,12 @@ class StaticTokenTest extends munit.FunSuite {
     assertEquals(granted.scopes,List(Scope.Read))
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped") }
     val c=Fixtures.config(); val db=new Database(c,IndexProfileCatalog.current(c)); db.initialize()
-    db.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations,ponygirls_account_sessions CASCADE"); () })
+    db.transaction(x => { Sql.exec(x,"TRUNCATE ponygirls_account_tokens,ch_mutations,ponygirls_account_sessions CASCADE"); () })
     val secret=Wire.secret(); val file=token("a",secret).tokenFile
     def start(t: StaticTokenConfig): (Boolean,String) = {
       val managed=c.copy(staticTokens=List(t)); val started=new Database(managed,IndexProfileCatalog.current(managed))
       try started.initialize() finally started.close()
-      db.transaction(x => Sql.one(x,"SELECT operate_jobs,info->>'createdAt' FROM ch_tokens WHERE id=?",t.id)(r => (r.getBoolean(1),r.getString(2))).get)
+      db.transaction(x => Sql.one(x,"SELECT 'OperateJobs'=ANY(scopes),created_at::text FROM ponygirls_account_tokens WHERE id=?",t.id.toString)(r => (r.getBoolean(1),r.getString(2))).get)
     }
     val (operating,created)=start(granted.copy(tokenFile=file))
     assert(operating); new Auth(db,c).bearer(secret).requireJobOperator()
