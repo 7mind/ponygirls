@@ -6,6 +6,7 @@ import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
 import blabber.retrieval.{EmbeddingClients, MessageIndexer, PartBounds, SearchIndex}
 import blabber.storage.{BlabberStorage, PostgresBlabberStorage}
+import blabber.storage.clickhouse.{ClickHouseBlabberStorage, StoreShape}
 import cats.effect.{ExitCode, IO, IOApp, Resource}
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host, Port}
@@ -15,6 +16,7 @@ import java.nio.file.Path
 import java.time.{Clock, Duration}
 import org.http4s.ember.server.EmberServerBuilder
 import ponygirls.auth.{ImperativeRuntime, PasswordHasher}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ClickHouseStart, ClickHouseWait, EngineConfig}
 import ponygirls.retrieval.CandidatePolicy
 import ponygirls.runtime.{CatsIOInjector, DatabaseWait, JdbcDatabase, JdbcPoolSizing, StartFailure}
 import scala.concurrent.duration.*
@@ -31,21 +33,12 @@ object Main extends IOApp {
         // The page's files are read once, here: check-config refuses what serve would refuse; migrate serves no page.
         (if (command == "migrate") IO.pure(None) else stage("web-root", WebRoot.load(config.webRoot))).flatMap { pages =>
         if (command == "check-config") IO.unit
-        else config.store match {
-          // The configuration selects a store from here on; this `Main` builds PostgreSQL's storage alone, and refuses
-          // the other selection until it builds that storage too.
-          case StoreConfig.ClickHouse(_) => stage("config", IO.raiseError(ConfigFault("invalid configuration: storage")))
-          case StoreConfig.Postgresql(section) =>
-        stage("database-wait", IO.interruptibleMany(DatabaseWait.await(section.database, section.startWait, line => System.err.println(s"$Service $line")))) *>
-          JdbcDatabase.service(section.database, poolSizing(section, address.nonEmpty)).adaptError(staged("database")).use { database =>
-            // What every caller is judged against, from the start on: the storage's chat transactions judge under it,
-            // and the account layer publishes every reload into it.
-            val published = new PublishedAuth(auth)
-            // A chat unit of work judges its caller from the account reads of its own unit: here the shared tables are
-            // in the chat database, on the chat transaction's connection.
-            val storage = PostgresBlabberStorage(database, config.retrieval.policy, config.retrieval.embedding.map(_.space), config.indexing,
-              new Standing(() => published.current))
-            stage("migrate", storage.migrate) *> address.fold(IO.unit)(serve(config, Path.of(path), auth, published, pages, storage, _))
+        else {
+          // What every caller is judged against, from the start on: the storage's chat units judge under it, and the
+          // account layer publishes every reload into it.
+          val published = new PublishedAuth(auth)
+          opened(config, new Standing(() => published.current), address.nonEmpty).use { store =>
+            stage("migrate", store.storage.migrate) *> address.fold(IO.unit)(serve(config, Path.of(path), auth, published, pages, store, _))
           }
         }
         }
@@ -57,8 +50,40 @@ object Main extends IOApp {
   /** Names the start step that failed; the innermost stage wins, a failure outside every stage is `start`. */
   private def staged(name: String, port: Option[Int] = None): PartialFunction[Throwable, Throwable] = { case error if !error.isInstanceOf[StageFailure] => StageFailure(name, port, error) }
   private def stage[A](name: String, work: => IO[A], port: Option[Int] = None): IO[A] = IO.defer(work).adaptError(staged(name, port))
-  /** A configuration fault's text is fixed text and member names. */
-  private val known: StartFailure.Known = { case fault: ConfigFault => ("config", fault.message) }
+  /** The storage of the selected store, and what ends a serving process from below the ports: `fault` fails when the
+    * store can no longer be continued from. The ClickHouse engine says so when its log contradicts itself or when it
+    * cannot tell what became of a unit whose block it sent (`store-fault`: every unit fails from then on, and the
+    * service must stop); PostgreSQL has no such state, and its `fault` never ends. */
+  private final class Opened(val storage: BlabberStorage, val fault: IO[Nothing])
+  /** The one place that names a backend: the storage of the store the configuration selects, opened for the process;
+    * everything after it knows the storage's ports only. Either store is first waited for, bounded (stage
+    * `database-wait`), and then opened (stage `database`): PostgreSQL as the process's one pool, ClickHouse as the
+    * process's one engine with its production bounds, which sends nothing before its first statement. The report lines
+    * of the wait and the stages are the same for both; the codes are each store's. `standing`: the rule by which a chat
+    * unit of work judges its caller, from the account reads of its own unit (on PostgreSQL the shared tables are in
+    * the chat database, on the chat transaction's connection; on ClickHouse the account rows are in the engine's
+    * table, read through the unit's view). */
+  private def opened(config: Config, standing: Standing, serving: Boolean): Resource[IO, Opened] = {
+    def waitLine(line: String): Unit = System.err.println(s"$Service $line")
+    val space = config.retrieval.embedding.map(_.space)
+    config.store match {
+      case StoreConfig.Postgresql(section) =>
+        Resource.eval(stage("database-wait", IO.interruptibleMany(DatabaseWait.await(section.database, section.startWait, waitLine)))) *>
+          JdbcDatabase.service(section.database, poolSizing(section, serving)).adaptError(staged("database"))
+            .map(database => new Opened(PostgresBlabberStorage(database, config.retrieval.policy, space, config.indexing, standing), IO.never))
+      case StoreConfig.ClickHouse(section) =>
+        // The engine's bounds are its production values: the readers' and the writers' admission are not derived from
+        // `maxConnections` here. The store's shape is production's for the engine's answer bound and the body limit.
+        val engine = EngineConfig.production(section.endpoint)
+        Resource.eval(stage("database-wait", IO.interruptibleMany(ClickHouseWait.await(section.endpoint, section.startWait, waitLine)))) *>
+          ClickHouseEngine.resource(engine).adaptError(staged("database"))
+            .map(opened => new Opened(ClickHouseBlabberStorage(opened, config.retrieval.policy, space, config.indexing, standing,
+              StoreShape.production(engine.maxAnswerBytes, config.limits.bodyBytes)), opened.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault))))
+    }
+  }
+  /** A configuration fault's text is fixed text and member names. The ClickHouse engine's own failures and its start
+    * wait's are named by the engine's module, by their codes. */
+  private val known: StartFailure.Known = ClickHouseStart.known.orElse { case fault: ConfigFault => ("config", fault.message) }
   private def failure(error: Throwable): IO[ExitCode] = {
     val (name, port, cause) = error match {
       case failed: StageFailure => (failed.stage, failed.port, failed.error)
@@ -76,10 +101,10 @@ object Main extends IOApp {
   private def listener(config: Config): (Host, Port) =
     (Host.fromString(config.listenHost).getOrElse(throw ConfigFault("invalid configuration: listenHost")), Port.fromInt(config.listenPort).getOrElse(throw ConfigFault("invalid configuration: listenPort")))
 
-  private def serve(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], storage: BlabberStorage,
+  private def serve(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], store: Opened,
     address: (Host, Port)): IO[Unit] =
     GracefulShutdown.resource.use(stop => (embeddingClient(config), ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2)).tupled
-      .use((embedding, runtime) => serveOwned(config, file, auth, published, pages, storage, embedding, runtime, address)).race(stop).void)
+      .use((embedding, runtime) => serveOwned(config, file, auth, published, pages, store, embedding, runtime, address)).race(stop).void)
   /** The configured endpoint's clients, or none: then nothing is embedded and only lexical search is served. */
   private def embeddingClient(config: Config): Resource[IO, Option[EmbeddingClients]] = config.retrieval.embedding match {
     case None => Resource.pure(None)
@@ -105,16 +130,17 @@ object Main extends IOApp {
     * projection, and for the projection at start the production bounds of one call of the index
     * ([[PartBounds.Production]]), whatever the configuration. The only place where the server builds one. */
   private[blabber] def messageIndexer(config: Config): MessageIndexer = new MessageIndexer(config.retrieval.policy, PartBounds.Production)
-  private def serveOwned(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], storage: BlabberStorage,
+  private def serveOwned(config: Config, file: Path, auth: BlabberAuth, published: PublishedAuth, pages: Option[WebRoot.Snapshot], store: Opened,
     embedding: Option[EmbeddingClients], runtime: ImperativeRuntime, address: (Host, Port)): IO[Unit] =
     (RoomSignals.create, Connections.create, LiveCommits.create).flatMapN { (signals, connections, commits) =>
+    val storage = store.storage
     val time = TimeSource.system
     val notice: String => IO[Unit] = line => IO.println(s"$Service: $line")
     AccountLayer.create(storage.accounts, new DeclaredIds(notice).installation(storage.declared), published, runtime, config.indexing,
       Http.json, Http.labelled, Http.BodyReadTimeout, notice).flatMap { accounts =>
     val indexer = messageIndexer(config)
-    // Requests through the storage's chat store; retention through its background one (the background admission of
-    // the same pool). The live hints learn of commits through `commits`.
+    // Requests through the storage's chat store; retention through its background one (where the store separates
+    // one: the background admission of the same pool on PostgreSQL). The live hints learn of commits through `commits`.
     val service = new ChatService(storage.chat, storage.background, signals,
       new PostLimiter(config.limits.postsPerMinute, Duration.ofMillis(config.limits.duplicateWindow.toMillis), PostLimiter.Capacity),
       time, config.limits, config.presenceWindow, config.retention.defaultDays, config.administrators.othersDirect, commits, indexer, notice)
@@ -149,7 +175,8 @@ object Main extends IOApp {
             // The listener refuses a frame whose declared length exceeds this before it reads the frame's payload.
             .withMaxWebSocketMessageSize(config.live.frameBytes).withHttpWebSocketApp(services.http.app).build.use { _ =>
             IO(unobserved.settle(None)) *> IO.println(s"$Service: ready") *>
-              stage("serve", (services.sweeper.run, worker, reloads(config, file, accounts, time, notice)).parTupled.void)
+              // Beside what serves, the store's fault: it ends the process when the store cannot be continued from.
+              stage("serve", (services.sweeper.run, worker, reloads(config, file, accounts, time, notice), store.fault).parTupled.void)
           }, Some(config.listenPort))
       })
     }
