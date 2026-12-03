@@ -169,12 +169,14 @@ FOR EACH ROW WHEN (
     s"ch_tokens holds $rows tokens that cannot be moved to the shared account tables; list them with chronicle/scripts/check-shared-credentials.sql (mode=list), remove them by id with the server stopped, then start again")
 
   // ---- the scripts, as the operator runs them ----
-  private def psql(file: Path,config: Config,variables: (String,String)*): (Int,List[String]) = {
+  private def psql(file: Path,config: Config,variables: (String,String)*): (Int,List[String]) = psqlAs(file,config,Map.empty,variables*)
+  /** `environment`: what the caller's session has beside its connection, as PGOPTIONS gives it a search path. */
+  private def psqlAs(file: Path,config: Config,environment: Map[String,String],variables: (String,String)*): (Int,List[String]) = {
     Check(Files.isRegularFile(file),"test",s"missing script $file")
     val psql=Path.of(sys.env.getOrElse("POSTGRES_HOME",throw DomainError("test","POSTGRES_HOME required (nix develop .#chronicle)")),"bin","psql").toString
     val address=config.jdbcUrl.stripPrefix("jdbc:postgresql://").takeWhile(_!='/')
     val connection=Map("PGHOST"->address.takeWhile(_!=':'),"PGPORT"->address.dropWhile(_!=':').drop(1),"PGUSER"->config.databaseUser,"PGPASSWORD"->Fixtures.databasePassword,"PGDATABASE"->OwnedDatabase.name(config))
-    val ran=CheckChild.run(List(psql,"-X","-q","-v","ON_ERROR_STOP=1")++variables.flatMap((key,value) => List("-v",s"$key=$value"))++List("-f",file.toString),sys.env,connection,CheckChild.limit)
+    val ran=CheckChild.run(List(psql,"-X","-q","-v","ON_ERROR_STOP=1")++variables.flatMap((key,value) => List("-v",s"$key=$value"))++List("-f",file.toString),sys.env,connection++environment,CheckChild.limit)
     (ran.exit,ran.out.linesIterator.toList)
   }
   private def down(config: Config,variables: (String,String)*): (Int,List[String]) = psql(script,config,variables*)
@@ -834,4 +836,32 @@ FOR EACH ROW WHEN (
     assertEquals(db.transaction(c => (under(c)._1,ledger(c),kept.map(instant(c,_)))),(Some("v"),true,instants))
     assertEquals(bearer(new Auth(db,config),hour24.secret),Right(("a",Some(hour24.id),List(Scope.Read),false)))
   }}
+
+  // The script addresses the schema public, whatever search path its caller has.
+  test("down-035 changes the schema public alone: run by a caller whose search path names a schema of its own first, which holds relations of the same names in the state the script takes back (the view of 035, its ledger row, a user and a token), it takes the move back in public and leaves that schema's relations as they were") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    val token=mint(auth,session(auth,"a"),"in public")
+    // The caller's own schema. Its view is made by the migration's own text, run with that schema first in the path.
+    db.transaction { c =>
+      exec(c,"CREATE SCHEMA own","SET LOCAL search_path=own,public","CREATE TABLE own.ch_schema_migrations(version integer PRIMARY KEY)","CREATE TABLE own.ch_users(id text PRIMARY KEY)","INSERT INTO own.ch_users VALUES('a')",
+        "CREATE TABLE own.ponygirls_account_tokens(LIKE public.ponygirls_account_tokens INCLUDING ALL)")
+      Sql.exec(c,"INSERT INTO own.ponygirls_account_tokens(id,owner,digest,name,created_at,scopes) VALUES(?,'a',?,'in the own schema',now(),'{Read}')",UUID.randomUUID().toString,Wire.hash(Wire.secret()))
+      migrate(c)
+    }
+    def own()=db.transaction(c => (Sql.one(c,"SELECT c.relkind::text FROM pg_class c WHERE c.relname='ch_tokens' AND c.relnamespace='own'::regnamespace")(_.getString(1)),Sql.one(c,"SELECT moved FROM own.ch_tokens")(_.getString(1)),
+      Sql.rows(c,"SELECT version FROM own.ch_schema_migrations")(_.getInt(1)),Sql.rows(c,"SELECT name FROM own.ponygirls_account_tokens")(_.getString(1))))
+    val ownBefore=own()
+    assertEquals(ownBefore,(Some("v"),Some(view),List(35),List("in the own schema")))
+    assertEquals(db.transaction(c => (under(c),ledger(c),held(c).map(_.name))),((Some("v"),Some(view)),true,List("in public")))
+    val caller=Map("PGOPTIONS"->"-c search_path=own,public")
+    val (preflightExit,preflight)=psqlAs(script,config,caller)
+    assertEquals((preflightExit,preflight.last,printed(preflight)("DOWN035.tokens.held")),(0,"DOWN035.result|preflight-complete","1"),preflight.mkString("\n"))
+    val (exit,lines)=psqlAs(script,config,caller,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->OwnedDatabase.name(config),"expect_plan"->printed(preflight)("DOWN035.plan"))
+    assertEquals((exit,lines.last),(0,"DOWN035.result|applied"),lines.mkString("\n"))
+    // public: the earlier release's table with the token, no ledger row, the library's table empty.
+    assertEquals(db.transaction(c => (kindUnder(c),ledger(c),Sql.one(c,"SELECT count(*) FROM public.ponygirls_account_tokens")(_.getInt(1)),Sql.rows(c,"SELECT id FROM public.ch_tokens")(_.getObject(1,classOf[UUID])))),
+      (Some("r"),false,Some(0),List(token.token.id)))
+    assertEquals(own(),ownBefore,"the caller's own schema is as it was")
+  }}}
 }
