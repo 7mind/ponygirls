@@ -1512,6 +1512,72 @@ backslash), 215 for each of `limits.recipients`, 116 for each of `limits.partici
 2 080 for the rest; limits whose heaviest row one answer cannot hold are refused when the store's shape is built. At
 the default 256 rows, at a body limit of 1 MiB eight." 13.5 (ii) then says eight where it says ten.
 
+**Follow-up of that review: a page of messages over starts (slice S2-B1-3, 2026-12-03).** The same branch; evidence
+`.local/storage-ports/evidence/blabber-message-page/followup-1/`. The review of S2-B1-2 approved it with two
+advisories; the integrator decided both, and this slice builds the decisions.
+
+*A2, the page counted from the limits of this start.* The one construction against the count needs two starts: a
+store served with bodies of 1 MiB holds heavy rows, `limits.bodyBytes` is lowered, and the next start counts a larger
+page (105 rows at 64 KiB) over those rows; every read of them then ends `store-unavailable`, where it was answered
+before and PostgreSQL answers ((i) of the first follow-up). Reproduced by a case of `ClickHouseStorageSuite` that
+failed before the change: bodies of 64 KiB on answers of 2 MiB, the storage built again for 8 KiB and migrated again;
+the history before the limit was lowered answered, and afterwards the history, the pull, the room list, the
+projection's read and the projection at start each `store-unavailable`. Decided as the reviewer's second way (a
+refused start would be a behaviour PostgreSQL does not have; bodies always counted at 1 MiB would make a page of
+eight rows for every installation). **The store records the largest `limits.bodyBytes` it was migrated with**, in its
+layout row beside the bucket (`{"layout":3,"bucket":1024,"bodyBytes":8192}`), and a page is counted from the larger
+of the record and the configured limit, where a process learns its layout: once, with its first unit that needs a
+message's key or a page, or from its own `migrate`. `migrate` raises the record where the configuration's limit is
+larger, in its unit, and puts nothing where it is not; nothing lowers it; no start is refused for a lowered limit. A
+process whose limit is above the record and which has not migrated is refused where it first needs the layout ("the
+store's record of limits.bodyBytes is N, below this configuration's: migrate it first"), as one on a store without a
+layout is, so no body above the record is stored. The recipients and the outlooks are not recorded: they are counted
+at the most a configuration admits, whatever the configuration says. **The layout's number is 3.** The first layout
+(1, the bucket alone) is refused and no step brings one over, since nothing was deployed on it; 2 is left out,
+because two suites hold `{"layout":2,…}` as a layout a binary must refuse (`ClickHouseStorageSuite`; S2-B5's
+`ClickHouseMainSuite`) and both stay true so. "A configuration in which one row cannot fit one answer is refused
+when the shape is built" holds for the larger of the two values: for the configured limit in `StoreShape`'s
+constructor ("limits.bodyBytes: a message it admits weighs up to N bytes in an answer of the store, and the store's
+engine takes answers of M bytes"), and for the record where the layout is learned and in `migrate`'s unit, which then
+writes nothing ("the store's record of limits.bodyBytes, R: a message it has admitted weighs up to N bytes …").
+
+*The shape's form, and no default parameter.* `StoreShape` holds the two values a page is counted from:
+`StoreShape(bucket, participantPage, messagePage, expiryPart, maxAnswerBytes, bodyBytes)`. `messagePage` is the most
+rows a statement reads, and `page(recorded)` the page of a store of that record. `StoreShape.production(maxAnswerBytes,
+bodyBytes)` has these two parameters and no other; the two defaulted ones are gone, and `Config`'s two bounds are
+named at the one place that counts a row (`Limits.MaxParticipantsPerRoom`, `Limits.MaxRecipients`). **`Main`'s call
+(S2-B5) stays as it is**, `StoreShape.production(bounds.maxAnswerBytes, config.limits.bodyBytes)`. What followed the
+form: one expected value of an existing case (`ClickHouseStorageSuite`, "production's bucket of 1 024":
+`StoreShape(1024, 256, 256, 8, 64L * 1024 * 1024, Fixtures.limits.bodyBytes)`, where it was `StoreShape(1024, 256,
+256, 8)`), the fixture `ClickHouseAdapter.Shape` (the two values, named), and of S2-B1-2's own: the helpers `serving`
+and `weighs`, the case of a page of the heaviest rows (their recipients and outlooks now at the most a configuration
+admits, as the count takes them), and `MessageWeightSuite`'s cases of the page and of the refusal. S2-B5's
+`ClickHouseMainSuite` pins the layout row a start writes as `{"layout":1,"bucket":1024}`: it becomes
+`{"layout":3,"bucket":1024,"bodyBytes":8192}` (the example's limit); its row of a layout to refuse,
+`{"layout":2,"bucket":1024}`, stays.
+
+*A1, the line of `Config.scala`*: accepted as it is. `ConfigSuite` holds `Limits.MaxRecipients` and
+`Limits.MaxParticipantsPerRoom` to `Config`'s bounds: 256 and 1 024 are admitted, 257 and 1 025 refused.
+
+*Mutations* (`followup-1/mutations/summary.txt`): the page counted from the configured limit alone; `migrate` not
+raising the record; `migrate` lowering it; a process of a larger limit serving without the record raised. *Found, not
+changed*: the page of a search ((iv) above), the shared adapter's: 50 hits of chunks above 223 696 bytes are 75 MiB
+against the 64 MiB of an answer.
+
+*The design's B9*, as it should read now, in two parts (it replaces the wording above): "**A page is bounded by
+weight, over starts.** *The weight of a row.* A range of messages is read in pages of at most 256 rows and at most
+the engine's answer bound divided by the weight of the heaviest row the store may hold in an answer: seven bytes for
+each byte of the body (a control character is `\u00XX` in the row's document, and the answer doubles its
+backslash), 215 for each of 256 recipients and 116 for each of 1 023 outlooks, the most a configuration admits
+whatever the configuration says, and about 2 080 for the rest. *The record over starts.* The body is counted at the
+larger of `limits.bodyBytes` and the store's record of it: the layout row holds the largest `limits.bodyBytes` the
+store was migrated with, `migrate` raises it and nothing lowers it, a process whose limit is above the record and
+which has not migrated is refused ('migrate first'), and no start is refused for a lowered limit. A limit, or a
+record, whose heaviest row one answer cannot hold is refused: the limit when the store's shape is built, the record
+when the layout is learned and at `migrate`. At the default 256 rows; eight for a store that took bodies of 1 MiB,
+whatever its limit is now." 13.5 (ii) then says eight where it says ten, and 2.2's row of `blabber.layout` gains the
+record and the number 3.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
