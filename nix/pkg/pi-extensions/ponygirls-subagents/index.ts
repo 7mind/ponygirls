@@ -25,7 +25,7 @@ import { GoverningModels } from "./src/parent-models.ts";
 import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts";
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
-import { CLOSED_AGENT, DELEGATION_GUIDELINES, READ_DESCRIPTION, THINKING_LEVEL_NOTE, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
+import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
 import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
 import { AgentsScreen, agentPaneRows, agentsBadge, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
@@ -501,7 +501,7 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "list_agents",
       label: "List subagents",
-      description: `List the subagent tree: each agent's state, model, workdir, usage, the external tools (MCP etc) it may call and any open question it asked you; and the capacity in use against the limits, which the whole tree shares. ${THINKING_LEVEL_NOTE}`,
+      description: "Return the subagent tree (agents: id, path, profile, model, requestedThinkingLevel, effective thinkingLevel (unresolved until confirmed), the external tools (MCP etc) it may call, observed state, pending intent, current task-run id, generation, outcome, usage, and any open question a child asked you) and capacity: runnable/resident/open use against the configured limits (maxRunnable, maxResidentWorkers, maxOpenAgents), shared by the whole tree.",
       parameters: Type.Object({}),
       async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
         try {
@@ -517,7 +517,7 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "read_agent",
       label: "Read subagent",
-      description: READ_DESCRIPTION,
+      description: "Read a subagent's status, task result, reviewer feedback (view=reviews after settlement), or bounded events. Status includes model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed). Results keep the main deliverable separate; reviews concatenates every review and error in panel order across all rounds. result/reviews use task_run_id for an earlier run and offset/length for paging; continue from nextOffset until null to receive all text. result.reviewCount says how many reviews are available.",
       parameters: readParameters<TSchema>(Type),
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         try {
@@ -582,7 +582,7 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "close_agent",
       label: "Close subagent",
-      description: `Permanently close an agent with its subtree and their managed reviewers, interrupting active work first. The governing session may target any descendant, nested agents included. ${CLOSED_AGENT}`,
+      description: `Permanently close any subordinate subtree, including nested agents, and its managed reviewers after interruption/cleanup. The governing session may target any descendant. Each closed identity releases one open-agent admission slot (default cap ${DEFAULT_LIMITS.maxOpenAgents}); repeated closes do not release extra slots. Closed identities cannot resume. Sessions, results, dirty worktrees, and cumulative usage are preserved; closing does not resolve uncertain external effects or delete retained files.`,
       parameters: Type.Object({ target: Type.String() }),
       executionMode: "sequential",
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {

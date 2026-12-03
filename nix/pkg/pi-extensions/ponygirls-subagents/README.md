@@ -728,16 +728,21 @@ each with its own timeout (default 120 s, at most 600 s); a non-zero exit
 forbids approval. `promisedOutputs` (writers only) name files the
 deliverable must contain; they are part of the reviewed candidate.
 
-The definitions of `spawn_agent`, `send_message` and `manage_gate` are long
-and repeat the gate's fields at four places. Shorter ones were compared with them
-on four models in `scripts/tool-definition-pilot` and are not used: with the
+The definitions of the subagent tools are long (`spawn_agent`, `send_message`
+and `manage_gate` about 2,850, 1,430 and 1,030 tokens for a Claude model) and
+repeat the gate's fields at four places. Shorter ones were compared with them
+on six models in `scripts/tool-definition-pilot` and are not used: with the
 gate declared once and referred to, a mid-sized model sent `review: {}`; with
 the fields declared without their descriptions, or with shortened tool
 descriptions, another model put a reviewer's thinking level inside `model`,
-which the gate refuses; and with a shortened `spawn_agent` a mid-sized model
+which the gate refuses; with a shortened `spawn_agent` a mid-sized model
 wrote the arguments of a call with a review as invalid JSON in 4 of 8 sessions
-(none of 4 with this text). `list_agents`, `read_agent` and `close_agent` are
-the shorter texts of that comparison.
+(none of 4 with this text). Shorter texts of `list_agents`, `read_agent` and
+`close_agent` showed no fault of their own; they went back with the group, as
+that comparison's rule says, when two delegation scenarios came out lower in
+its last run. What the comparison did change here: `close_agent` named a
+default cap of 32 after the scheduler's default had moved to 48, and now
+takes the number from the scheduler.
 
 The main execution settling records a *candidate*, not success. Each managed
 reviewer reads the paused workspace and returns one structured decision
