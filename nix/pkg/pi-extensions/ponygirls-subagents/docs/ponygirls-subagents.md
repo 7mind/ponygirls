@@ -578,7 +578,9 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   additions (appended system prompts, extension prompt sections) are not
   transferred. What applies of the owner's instructions therefore travels
   in the brief; a `spawn_agent` prompt guideline tells the delegating side
-  so (README, "Skills and context files").
+  so (README, "Skills and context files"). A further one says that a child
+  has no memory of earlier work: the records that bear on its task travel
+  in the brief, and what it learns comes back in its result.
 - **No manual approvals.** Every child tool call is decided by grants
   alone: a granted call runs, anything else fails with `POLICY_DENIED`.
   There is no `ask` setting or approval mechanism.
@@ -593,9 +595,11 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   `none`/`worktree` children receive approved concrete external names;
   `sandbox` and gate reviewers never do, and reserved names are never
   delegable. The default `allowedTools` is empty; Home Manager grants the
-  read-only `ast_grep_search` by default, and
+  read-only `ast_grep_search` by default,
   `mcp__codegraph__codegraph_explore` only when the `codegraph`
-  MCP server is configured. Arbitrary whitelisted tools are not magically
+  MCP server is configured, and Haystack's read tools (`get`, `search`,
+  `retrieve`) only when its client is enabled. Arbitrary whitelisted tools
+  are not magically
   read-only: reader/writer profiles do not bound external effects, only
   naming (the whitelist bounds *which* tools, not JS isolation).
 - **No diff view.** `read_agent` returns status, paged results, and events; a
