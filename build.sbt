@@ -186,10 +186,10 @@ lazy val haystackServer = project.in(file("haystack/server")).dependsOn(haystack
   assembly / mainClass := Some("haystack.Main"),
   assembly / assemblyJarName := "haystack-server.jar"
 )
-// Suites that run while no other test group runs: each of its 17 child JVMs must finish within 2 s, which failed in 2 of 11
-// grouped runs (CPU contention from the other groups) and is marginal even serially (1.5 s observed).
+// Suites that run while no other test group runs: each of its 17 child JVMs had to finish within 2 s (now 30 s), which failed in
+// 2 of 11 grouped runs (CPU contention from the other groups) and was marginal even serially (1.5 s observed).
 lazy val manureSerialSuites = Seq(
-  IsolatedSuite("manure.CheckConfigSuite", "17 child JVMs, each with a 2 s deadline; 19 s")
+  IsolatedSuite("manure.CheckConfigSuite", "17 child JVMs, each with a 30 s wait; about 20 s")
 )
 // Suites that get a group (and cluster) of their own: slow ones bound the grouped wall time.
 lazy val manureIsolatedSuites = manureSerialSuites ++ Seq(
