@@ -126,6 +126,178 @@ FOR EACH ROW WHEN (
     printed(applied)
   }
 
+  test("the move carries the earlier release's sessions: a live one with and without an end keeps its cookie and its end; one past its end, one of an owner whose row is disabled and a row whose hash is no digest are not carried; the table is gone, the view with its text is under the name, the ledger has row 34 and the three triggers are on the library's table") { left { (config,db) =>
+    val (plain,ending,ended,disabled)=db.transaction { c =>
+      // c's row is disabled by other means than a declaration: the start below declares c enabled, as before.
+      Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='c'")
+      Sql.exec(c,"INSERT INTO ch_sessions(hash,owner) VALUES('not-a-digest','a')")
+      Sql.exec(c,"INSERT INTO ch_sessions(hash,owner) VALUES(?,'a')",Wire.hash(Wire.secret()).toUpperCase)
+      (planted(c,"a"),planted(c,"b","clock_timestamp()+interval '1 hour'"),planted(c,"b","clock_timestamp()-interval '1 second'"),planted(c,"c"))
+    }
+    // The move alone, as the start's first phase runs it, before any installation: what it carries is its own doing.
+    val before=epoch(db)
+    db.transaction { c =>
+      migrate(c)
+      assertEquals((under(c),ledger(c),triggersOf(c,"ponygirls_account_sessions").map(_._1)),((Some("v"),Some(view)),true,triggers))
+      assertEquals(held(c,credentialOf(config)),List(("a",false,true),("b",true,true)),"two sessions, each under its owner's stored credential, with an id of the library's form")
+      assertEquals(Sql.rows(c,"SELECT s.digest=? OR s.digest=? FROM ponygirls_account_sessions s",Wire.hash(plain),Wire.hash(ending))(_.getBoolean(1)),List(true,true),"the digests are the rows' hashes")
+    }
+    assertEquals(epoch(db),before,"the move copies and drops: no session's trigger fires")
+    db.initialize()
+    val auth=new Auth(db,config)
+    assertEquals(db.transaction(c => (under(c),ledger(c),held(c,credentialOf(config)))),((Some("v"),Some(view)),true,List(("a",false,true),("b",true,true))))
+    assertEquals((auth.browser(plain).user.id,auth.browser(ending).user.id),("a","b"))
+    assert(refused(auth,ended) && refused(auth,disabled),"a session past its end and one of a disabled owner are gone, also with the owner enabled again")
+    // The carried end is the row's end: once it passes, the session is refused.
+    db.transaction(c => Sql.exec(c,"UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE owner='b'"))
+    assert(refused(auth,ending))
+  }}
+
+  test("the identity the move writes is the library's digest of the stored credential: PostgreSQL's SHA-256 of a text in UTF-8 is Secrets.digest of it, for a password hash and for a text beyond ASCII") { left { (config,db) =>
+    db.transaction { c =>
+      List(credentialOf(config)("a"),"pbkdf2-sha256$600000$salt$hash","Passwort-ä-ö-ü-ß","日本語 🙂","").foreach { text =>
+        assertEquals(Sql.one(c,"SELECT encode(sha256(convert_to(?,'UTF8')),'hex')",text)(_.getString(1)),Some(ponygirls.auth.Secrets.digest(text)))
+      }
+    }
+  }}
+
+  test("a repeated start changes nothing of the move: the same sessions under the same ids, the view, the ledger row, the triggers as they were made (none made again), and a session carried once works after every start") { left { (config,db) =>
+    val secret=db.transaction(planted(_,"a"))
+    db.initialize()
+    def state()=db.transaction(c => (Sql.rows(c,"SELECT id,owner,expires_at IS NULL FROM ponygirls_account_sessions ORDER BY id")(r => (r.getString(1),r.getString(2),r.getBoolean(3))),
+      under(c),ledger(c),triggersOf(c,"ponygirls_account_sessions"),Sql.rows(c,"SELECT id,enabled FROM ponygirls_account_users ORDER BY id")(r => (r.getString(1),r.getBoolean(2)))))
+    val first=state()
+    assertEquals((first._1.map(_._2),first._2._1,first._3,first._4.map(_._1),first._5),(List("a"),Some("v"),true,triggers,List(("a",true),("b",true),("c",true))))
+    val auth=new Auth(db,config)
+    assertEquals(auth.browser(secret).user.id,"a")
+    (1 to 2).foreach { _ => db.initialize(); assertEquals(state(),first); assertEquals(auth.browser(secret).user.id,"a") }
+  }}
+
+  test("a database of the layout before migration 020, where every session has an end: a session is carried with its end and is valid until it, one past its end is not carried") { OwnedDatabase.created("shared_sessions") { config => service(config) { db =>
+    db.initialize()
+    // That layout: the end is NOT NULL (001.sql), the triggers are those of 009; 020 has not run.
+    earlier(db,(earlierTable::earlierDeleteTrigger)++earlierTruncateTrigger++List("DROP TRIGGER IF EXISTS ch_security_session_update ON ch_sessions",
+      "CREATE TRIGGER ch_security_session_update AFTER UPDATE ON ch_sessions FOR EACH ROW WHEN (OLD IS DISTINCT FROM NEW) EXECUTE FUNCTION ch_advance_security_epoch()"))
+    val (live,expired)=db.transaction { c =>
+      Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=20")
+      assertEquals(Sql.one(c,"SELECT is_nullable FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='ch_sessions' AND column_name='expires'")(_.getString(1)),Some("NO"))
+      (planted(c,"a","clock_timestamp()+interval '1 hour'"),planted(c,"a","clock_timestamp()-interval '1 second'"))
+    }
+    db.transaction { c => migrate(c); assertEquals((under(c)._1,held(c,credentialOf(config))),(Some("v"),List(("a",true,true))),"the move alone: the deadline is kept, not converted, and the session past its end is not carried") }
+    db.initialize()
+    val auth=new Auth(db,config)
+    assertEquals(db.transaction(c => (under(c)._1,held(c,credentialOf(config)))),(Some("v"),List(("a",true,true))))
+    assertEquals(auth.browser(live).user.id,"a")
+    assert(refused(auth,expired))
+    db.transaction(c => Sql.exec(c,"UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()-interval '1 second'"))
+    assert(refused(auth,live))
+    db.initialize()
+    assertEquals(db.transaction(c => Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1))),Some(0),"a start deletes the session past its end")
+  }}}
+
+  test("a session is bound to the password it was made with through the move: a password hash changed before the migrating start ends the user's session, which stays ended when the old hash is back; another user's session is carried") { OwnedDatabase.created("shared_sessions") { base =>
+    val (config,hashFile)=withHash(base,"c","synthetic")
+    val before=Files.readString(hashFile)
+    val (changed,kept)=service(config) { db =>
+      db.initialize(); earlier(db)
+      db.transaction(c => (planted(c,"c"),planted(c,"a")))
+    }
+    // The hash file changes while the earlier release's database stands; this release's first start finds it changed.
+    Files.writeString(hashFile,Password.hash("another synthetic".toCharArray))
+    service(config) { db =>
+      db.initialize()
+      val auth=new Auth(db,config)
+      assert(refused(auth,changed),"the session made under the old password is gone after the migrating start")
+      assertEquals(auth.browser(kept).user.id,"a")
+      assertEquals(db.transaction(c => Sql.rows(c,"SELECT owner FROM ponygirls_account_sessions")(_.getString(1))),List("a"))
+    }
+    Files.writeString(hashFile,before)
+    service(config) { db =>
+      db.initialize()
+      val auth=new Auth(db,config)
+      assert(refused(auth,changed),"still gone with the old hash back")
+      assertEquals(auth.browser(kept).user.id,"a")
+    }
+  }}
+
+  test("the earlier release cannot use a moved database: its CREATE TABLE IF NOT EXISTS is skipped and leaves the view, its trigger statements and its ALTER of the end raise, and its session lookup, its sign-in's insert and its start's deletion raise instead of answering as for no session") { left { (config,db) =>
+    val secret=db.transaction(planted(_,"a"))
+    db.initialize()
+    connected(config) { c =>
+      c.setAutoCommit(false)
+      // 001.sql: a relation of that name exists, so nothing is made and nothing raised.
+      exec(c,earlierTable)
+      assertEquals(under(c),(Some("v"),Some(view)))
+      // 009 and 020: `ch_sessions` is a view; it takes no row trigger and no column change. (PostgreSQL: wrong_object_type.)
+      assertEquals(raisedUpdate(c,earlierDeleteTrigger(0)),None,"dropping a trigger that a view does not have is no error")
+      assertEquals(List(earlierDeleteTrigger(1),earlierUpdateTrigger(1),earlierNullableEnd).map(raisedUpdate(c,_)),List.fill(3)(Some("42809")))
+      // The server's statements: the columns they name do not exist (undefined_column), a view of a constant takes no row.
+      assertEquals(raised(c,earlierLookup,Wire.hash(secret)),Some("42703"),"the lookup raises; it does not answer an empty result")
+      assertEquals(raisedUpdate(c,earlierInsert,Wire.hash(Wire.secret()),"a"),Some("42703"))
+      assertEquals(raisedUpdate(c,earlierStartDeletion),Some("42703"))
+      c.rollback()
+    }
+    // The line that release's start ends with: its first phase fails at the trigger statement, in its stage `migrate`,
+    // and leaves nothing. (The code and the class are the runtime's for a statement the database refused.)
+    val failure=intercept[Throwable](db.transaction(c => exec(c,earlierDeleteTrigger(1))))
+    assertEquals(Main.failureLine(ponygirls.runtime.StartFailure.StageFailure("migrate",None,failure)),"chronicle failure stage=migrate code=jdbc-42809 error=JdbcFailure message=\"database-unavailable\"")
+    // And the session itself is where this release reads it.
+    assertEquals(new Auth(db,config).browser(secret).user.id,"a")
+  }}
+
+  test("the earlier release's table there again although the ledger has row 34: the next start ends every session the library held, whatever the user's state came back to, and carries the session made in between") { OwnedDatabase.created("shared_sessions") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    // What a start of this declaration advances the security epoch by when it ends no session.
+    val quiet={ val at=epoch(db); db.initialize(); epoch(db)-at }
+    // Sessions of this release, before the earlier one served: one of b, one of c.
+    val ofB=Fixtures.signIn(auth,LoginRequest("b","synthetic"))._2; val ofC=Fixtures.signIn(auth,LoginRequest("c","synthetic"))._2
+    assertEquals((auth.browser(ofB).user.id,auth.browser(ofC).user.id),("b","c"))
+    // The view removed by hand and the earlier release serving: its table is there, the ledger row and the library's
+    // sessions stay. Whatever that release revoked meanwhile (b disabled and enabled again, c's password hash changed
+    // and restored) did not reach the library's rows and left both users standing as they stood: nothing in the
+    // database tells this start that those sessions ended.
+    val between=db.transaction { c =>
+      exec(c,"DROP VIEW ch_sessions"); exec(c,earlierSessions*)
+      assert(ledger(c))
+      planted(c,"a")
+    }
+    val before=epoch(db)
+    db.initialize()
+    assert(refused(auth,ofB) && refused(auth,ofC),"every cookie from before is refused")
+    assertEquals(auth.browser(between).user.id,"a")
+    assertEquals(db.transaction(c => (under(c),ledger(c),Sql.rows(c,"SELECT owner FROM ponygirls_account_sessions")(_.getString(1)))),((Some("v"),Some(view)),true,List("a")))
+    assertEquals(epoch(db)-before,quiet+2,"each of the two ended sessions advanced the security epoch through its trigger")
+  }}}
+
+  test("Chronicle's triggers on the library's table: a deletion, a changed digest, owner or password identity, an end that is set, moved earlier or changed after it passed, and a TRUNCATE advance the security epoch in the statement's transaction; an insert, an end moved later or removed before it passed, and an update that changes nothing do not") { OwnedDatabase.created("shared_sessions") { config => service(config) { db =>
+    db.initialize()
+    db.transaction { c =>
+      def advanced(what: String,by: Long)(sql: String,args: Sql.Param*): Unit = {
+        val before=SecurityEpoch.current(c); Sql.exec(c,sql,args*); assertEquals(SecurityEpoch.current(c)-before,by,what)
+      }
+      val digest=Wire.hash(Wire.secret())
+      val before=SecurityEpoch.current(c); Fixtures.plantSession(c,"a",digest); assertEquals(SecurityEpoch.current(c),before,"an insert")
+      advanced("an update that changes nothing",0)("UPDATE ponygirls_account_sessions SET owner=owner WHERE digest=?",digest)
+      advanced("an end set",1)("UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()+interval '2 hours' WHERE digest=?",digest)
+      advanced("an end moved later",0)("UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()+interval '3 hours' WHERE digest=?",digest)
+      advanced("an end moved earlier",1)("UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()+interval '1 hour' WHERE digest=?",digest)
+      advanced("an end removed before it passed",0)("UPDATE ponygirls_account_sessions SET expires_at=NULL WHERE digest=?",digest)
+      advanced("an end set in the past",1)("UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE digest=?",digest)
+      advanced("an end changed after it passed",1)("UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()+interval '1 day' WHERE digest=?",digest)
+      advanced("an end removed after it passed",0)("UPDATE ponygirls_account_sessions SET expires_at=NULL WHERE digest=?",digest)
+      advanced("a changed owner",1)("UPDATE ponygirls_account_sessions SET owner='b' WHERE digest=?",digest)
+      advanced("a changed password identity",1)("UPDATE ponygirls_account_sessions SET password_identity=? WHERE digest=?",Wire.hash("another"),digest)
+      val other=Wire.hash(Wire.secret())
+      advanced("a changed digest",1)("UPDATE ponygirls_account_sessions SET digest=? WHERE digest=?",other,digest)
+      Fixtures.plantSession(c,"a",Wire.hash(Wire.secret()))
+      advanced("a deletion of two rows",2)("DELETE FROM ponygirls_account_sessions")
+      advanced("a deletion of none",0)("DELETE FROM ponygirls_account_sessions")
+      Fixtures.plantSession(c,"a",Wire.hash(Wire.secret()))
+      advanced("a TRUNCATE",1)("TRUNCATE ponygirls_account_sessions")
+    }
+  }}}
+
   test("down-034 takes the move back: it copies back the sessions that are valid by the rows alone, each with its end, and none that the library holds dead; it leaves the earlier release's table with its triggers, the library's table empty and without Chronicle's triggers, and no ledger row; the earlier release's statements work on it, and a start of this release moves again") { OwnedDatabase.created("shared_sessions") { base =>
     val (config,hashFile)=withHash(base,"c","synthetic")
     service(config) { db =>
