@@ -115,11 +115,13 @@ final class SharedAccountTablesTest extends munit.FunSuite {
   }}}
 
   test("a start that is refused after its first phase made the shared tables leaves none of them, nor anything else; the next start that is not refused makes them") { created { config =>
-    // The users step, which follows the account tables in the phase, is refused by the store itself: c is declared with
-    // the login that a, written before it, holds (ArchiveLifecycle, the first phase).
-    val refused=config.copy(users=config.users.map(user => if(user.id=="c") user.copy(login="a") else user))
+    // The token step, which follows the account tables in the phase, refuses the declaration: a configured token whose
+    // file cannot be read (ArchiveLifecycle, the first phase). Until the declared directory's rule, this case took its
+    // refusal from two declared users with one login, which the store refused in the users step; such a declaration
+    // is now refused before the tables are made (DeclaredDirectoryRule).
+    val refused=config.copy(staticTokens=List(StaticTokenConfig(UUID.randomUUID(),"a","synthetic",List(Scope.Read),java.nio.file.Files.createTempDirectory("chronicle-test-").resolve("absent").toString)))
     service(refused) { db =>
-      assertEquals(intercept[StorageFailure](db.initialize()).failureClass,StorageFailureClass.Fault)
+      assertEquals(intercept[DomainError](db.initialize()).code,"config")
     }
     connected(config) { c =>
       assertEquals(stored(c),Nil)
