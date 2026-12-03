@@ -196,21 +196,106 @@ model text and file lists.
 
 ## 4. Extension `ponygirls-compaction`
 
-Interface (panes, badge, command) per the mock-up the owner confirms; not specified here yet.
+Interface confirmed by the owner on 2026-12-03 (Q339: "Confirmed as drawn."). The mock-up's frames
+are the reference: `20261203-1150-compaction-bounds-mockup.txt` beside this file (drawn by the real
+pane components from synthetic data; the owner saw the same frames as a page). The extension shows
+statistics and supplies settings. It writes no summary: Pi does (section 3).
 
-- Scoped settings with `@ponygirls/pi-settings`: session → trusted project → global → managed →
-  default. Managed layer: what `ctx.getCompactionSettings()` returns (the Home Manager
-  `settings.json`). Global: `~/.pi/agent/compaction.json`; project: `.pi/compaction.json`; session:
-  custom entries.
-- Answers `compaction_settings` with the resolved values.
-- Records every attempt it sees (`session_before_compact` → `session_compact` /
-  `session_compact_failed`) as a custom entry with duration, usage, sizes and the settings in
-  force; statistics for earlier compactions come from the `compaction` entries.
+### 4.1 Settings
 
-## 5. Settings in `nix/hm/pi.nix`
+Four fields, resolved with `@ponygirls/pi-settings`: session (custom entries) → trusted project
+(`.pi/compaction.json`) → global (`~/.pi/agent/compaction.json`) → managed → Pi's defaults.
 
-`thinkingLevel`, `summaryTokens` and the threshold for 1M-window models: values per the owner's
-answer to the mock-up question.
+| field | values a user can set | given to Pi as |
+|---|---|---|
+| Compact at | a share of the window (`75%`) or tokens (`750k`) | `reserveTokens = window − threshold` |
+| Summary limit | tokens of 4 characters; `0` is none | `summaryTokens` |
+| Thinking for summaries | a thinking level, or `session` | `thinkingLevel` |
+| Keep recent | tokens | `keepRecentTokens` |
+
+- The managed layer is what Home Manager gives: the values of `settings.json` for the current model
+  (`ctx.getCompactionSettings()`, `event.base`), where a reserve or a keep-recent value equal to
+  Pi's built-in default counts as the default; and, for "Compact at", the entry for the model's id
+  in `~/.pi/agent/compaction-defaults.json` (5.2), which goes before `settings.json`'s reserve.
+- A "Compact at" value in tokens, from any layer, applies to a model only when its window can hold
+  it: value ≤ window − 16384 (Pi's built-in reserve). Otherwise that layer is passed over for this
+  model and the next one below decides; the panes say so. A share of the window always applies;
+  the threshold is the share of the window rounded down.
+- The handler of `compaction_settings` returns only what a layer above `settings.json` decides:
+  `reserveTokens` when "Compact at" comes from the session, the project, the global file or the
+  defaults file; the other three when they come from the session, the project or the global file.
+  A field nobody set is not returned, so `settings.json` stays in force for it. "Thinking for
+  summaries" = `session` returns nothing, except when `settings.json` itself sets a level: then the
+  session's current level is returned, since a handler cannot unset a level.
+- An unknown window (`contextWindow` ≤ 0) gives no `reserveTokens`.
+- A stored value that cannot be read (file, entry or defaults file) is a fault: the handler returns
+  nothing, the badge and the status pane show the fault with the file's path.
+
+### 4.2 Records
+
+One custom session entry (`ponygirls.compaction.attempt`) per compaction attempt the extension
+sees, written when the attempt ends: start and end time, trigger (`manual`, `threshold`,
+`overflow`), outcome (`ok`, `failed`, `aborted`), stop reason, cut-off retries, usage, context size
+before, model, thinking level and settings in force, whether the turn was split, sizes of the new
+summary (text the model wrote and the lists Pi appended, split by the rule of 3.9), the context
+size at which automatic attempts resume, an error text cut at 300 characters, and for a success
+the id of Pi's compaction entry. No summary text and nothing of the conversation.
+
+Compactions made before the extension was loaded are read from Pi's `compaction` entries on the
+branch, which hold no duration, no trigger and no failed attempts; the panes show a dot for what
+was not recorded. The clock is a parameter of the extension's registration function.
+
+### 4.3 Panes, badge, commands
+
+As in the mock-up, with these differences:
+
+1. The summary line compares the model's text with the limit, since the limit applies to it:
+   `model text 83.0k of 120k characters · file lists 11.1k`.
+2. The share of the model's output limit is stated for one request only when the attempt was one
+   request (`52% of the model's output limit`); for several requests Pi reports their sum, so the
+   line says `at most N% of the model's output limit in one request` (N capped at 100).
+3. "Compact at" names its managed source: `settings.json` or `default for <model id>`.
+4. The line "Next: automatic attempt when the context reaches N" comes from the failure event's
+   `resumeAtTokens` kept in memory and dropped on a success, a model change, a new session or a
+   branch change, as Pi drops its back-off; it is not shown after a restart. The badge and the
+   state "last automatic attempt failed" come from the records and survive a restart.
+5. The attempts table drops secondary columns at narrow widths and names them
+   (`hidden at this width: …`); number, time and result stay.
+
+Commands: `/compaction` (status pane; as text where there is no terminal UI), `/compaction settings`,
+`/compaction [project|default] at <75%|750k|inherit>`, `… limit <30k|0|inherit>`,
+`… thinking <level|session|inherit>`, with argument completion. The badge has its place in
+`BORDER_ORDER` and is shown only while the last automatic attempt on the branch failed, or on a
+fault.
+
+## 5. Values (owner, Q340, 2026-12-03)
+
+"A. Limit 30k tokens (120k characters); summaries think at the session's level; Anthropic
+1M-window models compact at 750k (per-model reserve of 250k), other models unchanged."
+
+### 5.1 `settings.json`
+
+`compaction.summaryTokens = 30000` in `nix/hm/pi.nix`. No `compaction.thinkingLevel`.
+`reserveTokens = 100000` and `keepRecentTokens = 20000` stay. This applies to every Pi process that
+reads the settings, with or without the extension.
+
+### 5.2 The threshold of the Anthropic 1M-window models
+
+`settings.json`'s per-model keys are `provider/id`, and the provider under which these models are
+used (`ai-gateway-anthropic`) is named in another repository. So the threshold is given to the
+extension instead, by model id:
+
+- option `programs.pi.compaction.compactAtTokens` (model id → tokens) in `nix/hm/pi.nix`; its
+  default gives 750000 to every model of the pinned catalogue
+  (`nix/pkg/pi-coding-agent/model-data/anthropic.json`) with a window of at least 1000000 tokens;
+- written, when not empty, to `~/.pi/agent/compaction-defaults.json` as
+  `{ "version": 1, "compactAtTokens": { "<model id>": 750000, … } }`;
+- read by the extension as part of its managed layer (4.1), under the rule that a token value
+  applies only where the window can hold it. On a 1M window this is the reserve of 250k.
+
+Consequences, stated: the threshold of 750k holds only in processes that load the extension
+(subagent workers do not, and keep 900k; the size limit of 5.1 holds for them too); a model that is
+not in the pinned catalogue keeps 900k until the catalogue is refreshed with a Pi upgrade.
 
 ## 6. Out of scope, named
 
