@@ -34,18 +34,33 @@ private[clickhouse] object Reads {
     val readable = found(0).map(SrcRow.value).filter(source => !source.tombstone && source.owner == reader && found(1).map(UserRow.value).exists(_.enabled))
     (readable.getOrElse(noSession), found(2).map(EpochRow.value).getOrElse(Epochs.indexing(view)))
   }
+  /** What a session shows of its published generation: nothing while nothing is published or while its owner's
+    * indexing is off (`allowed`). */
+  def published(source: StoredSource, allowed: Boolean): Option[PublishedGeneration] = source.published.filter(_ => allowed)
   /** What a read of a session charges first, the session's view: the head revision, and the published generation with
-    * its revision, which this store does not have before a publication (slice A3). */
-  def viewCharge(source: StoredSource): Long = JsonUtf8Size(Json.obj("revision" -> Json.fromInt(source.head), "published" -> Json.Null, "indexed" -> Json.Null))
-  /** The view a read answers of: the given one, or the default one, the head revision without a generation while
-    * nothing is published. Refused as the port orders it: a revision below 1; then a generation, which is no published
-    * generation of the session on a store that has published none. That the revision exists is [[extent]]'s and
-    * [[revision]]'s. */
-  def selected(source: StoredSource, selector: Option[ContentView]): ContentView = {
-    val view = selector.getOrElse(ContentView(source.head, None))
-    Check(view.revision > 0, "invalid", "content revision must be positive")
-    if (view.generationId.nonEmpty) noView
-    view
+    * its revision, both `null` while the session shows none ([[published]]). */
+  def viewCharge(source: StoredSource, allowed: Boolean): Long = {
+    val shown = published(source, allowed)
+    JsonUtf8Size(Json.obj("revision" -> Json.fromInt(source.head), "published" -> shown.fold(Json.Null)(of => Json.fromString(of.generation.toString)),
+      "indexed" -> shown.fold(Json.Null)(of => Json.fromInt(of.revision))))
+  }
+  /** The view a read answers of, with the row of its generation: the given view, or the default one, the published
+    * generation with its revision or, while the session shows none, the head revision without a generation. Refused
+    * as the port orders it: a revision below 1; a generation that is no published generation of this session and
+    * this revision (one still staged is none: its row is not published); one that an explicit rebuild retired; one
+    * that is not in a current format; any generation while the owner's indexing is off. The generation's row is one
+    * read by its key. That the revision exists is [[extent]]'s and [[revision]]'s. */
+  def selected(view: ReadView, source: StoredSource, selector: Option[ContentView], allowed: Boolean): (ContentView, Option[StoredGeneration]) = {
+    val shown = published(source, allowed)
+    val chosen = selector.getOrElse(ContentView(shown.fold(source.head)(_.revision), shown.map(_.generation)))
+    Check(chosen.revision > 0, "invalid", "content revision must be positive")
+    chosen -> chosen.generationId.map { id =>
+      val generation = view.get(Gen.name, GenRow.key(source.id, id)).map(GenRow.value).filter(stored => stored.published && stored.revision == chosen.revision).getOrElse(noView)
+      Check(!generation.retired, "indexed-view-retired", "indexed content view was retired by an explicit rebuild")
+      Check(generation.current, "unavailable", "indexed content view is not in the current passage format")
+      Check(allowed, "indexed-view-disabled", "indexing is off for this session")
+      generation
+    }
   }
   /** The revision of a view, its whole row, which holds the envelope: megabytes, at the most [[StorageLimits.rowBytes]].
     * It is fetched for a description alone, by its key, once the reader may read the source ([[source]]) and, in an
@@ -77,8 +92,8 @@ private[clickhouse] object Reads {
       Stored.number(Rev, Stored.parts(Rev, key)(1), 10) -> RevRow.extent(key, record.text("epoch"), record.text("segments"), record.whole("messages"))
     }.toMap
   }
-  def info(source: StoredSource, view: ContentView, revision: StoredRevision): SessionInfo = {
+  def info(source: StoredSource, view: ContentView, revision: StoredRevision, allowed: Boolean): SessionInfo = {
     val stored = revision.request
-    SessionInfo(view, source.id, source.owner, source.head, None, stored.metadata, stored.source, stored.completion, stored.redacted)
+    SessionInfo(view, source.id, source.owner, source.head, published(source, allowed).map(_.revision), stored.metadata, stored.source, stored.completion, stored.redacted)
   }
 }

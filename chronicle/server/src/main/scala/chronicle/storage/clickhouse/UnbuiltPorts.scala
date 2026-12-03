@@ -9,9 +9,6 @@ import java.util.UUID
   * takes it out of here. */
 private[clickhouse] trait UnbuiltPorts extends SessionArchive with SessionReads {
   private def later(what: String, slice: String): Nothing = throw new NotBuilt(what, slice)
-  // The passages a generation holds (A3).
-  def passages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView]): PassagesResult = later("PassageReader.passages", "A3")
-  def passageSpans(reader: String, id: UUID, passageId: UUID, offset: Int, limit: Int, selector: Option[ContentView]): PassageSpansResult = later("PassageReader.passageSpans", "A3")
   // Find and the context of a message (A4a).
   def searchSessionMessages(reader: String, id: UUID, view: ContentView, literal: String, cursor: Option[String], limit: Int, budget: ReadBudget): SessionMessageSearchResult =
     later("MessageSearchReader.searchSessionMessages", "A4a")
