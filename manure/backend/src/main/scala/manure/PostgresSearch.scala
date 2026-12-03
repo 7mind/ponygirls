@@ -28,7 +28,7 @@ final class PostgresSearch(engine: PostgresRetrieval,projection: SearchProjectio
   private[manure] def units(transactions: RetrievalTransactions): RetrievalStore = engine.units(transactions)
 
 private[manure] final class PostgresSearchTxn(c: Connection,engine: PostgresRetrieval) extends SearchTxn:
-  val accounts: AuthTxn = new PostgresAuthTxn(c)
+  val accounts: AuthTxn = PostgresAuthTxn(c)
   val index: RetrievalUnit = engine.on(c)
   def snapshot(id: String,version: String): Option[String] =
     Jdbc.rows(c,"SELECT metadata FROM manure.search_versions WHERE artifact_id=? AND version=?",Exact.utf8(id),Exact.utf8(version))(r => Exact.string(r.getBytes(1))).headOption

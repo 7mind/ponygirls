@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import ponygirls.auth.{AccountCredential, AccountIssued, AccountLogin, AccountReads, AccountStorage, AccountStore, AccountUser, Derived, DerivationsOutsideUnits, IndexingPolicy, UnitsOpen}
 import ponygirls.auth.clickhouse.AccountKinds
 import ponygirls.clickhouse.{ClickHouseEngine, Engines, FaultProxy, OwnedServer, SnapshotQuery, SnapshotTable, TestDatabase, UnitLimits, Wire, WireAnswer, WireLost, WireRequest}
-import ponygirls.retrieval.{CandidatePolicy, MemoryRetrieval, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit}
+import ponygirls.retrieval.{CandidatePolicy, MemoryRetrieval, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions}
 import ponygirls.runtime.{CredentialFile, JdbcConfig, JdbcDatabase, JdbcLimits}
@@ -194,6 +194,8 @@ object MemoryStorageAdapter extends StorageAdapter {
       export inner.{namespace, controlsIndexing, failureCode}
       def unit[A](work: RetrievalUnit => A): IO[A] = called *> inner.unit(work)
       def read[A](work: RetrievalReads => A): IO[A] = called *> inner.read(work)
+      // One call of a member of the storage, as every other: the store's own claim, whatever units it is made of.
+      def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = called *> inner.claim(leaseSeconds, now)
     }
     def storage(inner: HaystackStorage): HaystackStorage = new HaystackStorage {
       def migrate(activityProjectId: String): IO[Unit] = called *> inner.migrate(activityProjectId)

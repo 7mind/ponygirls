@@ -26,9 +26,11 @@ let
     "shared/service-auth-clickhouse/src/main" "shared/retrieval-clickhouse/src/main" ];
   manure = [ "manure/server/src" "manure/server/native-image" ];
   manureScripts = [ "scripts/manure-native-image.sh" "scripts/manure-probe-classpath.sh" ];
-  # The shared test-only password hasher, which Manure's suites give their account plane on both stores (sbt test->test
-  # dependency). The shared in-memory account stores are main sources and come with `shared`.
-  manureSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/FastPasswordHasher.scala" ];
+  # What Manure's suites take of the account module's test sources (sbt test->test dependency): the test-only password
+  # hasher, which they give their account plane on both stores, and the guard of the password derivations with the
+  # probe of PBKDF2 it rests on, which its two account suites run every case under. The shared in-memory account stores
+  # are main sources and come with `shared`.
+  manureSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/FastPasswordHasher.scala" ] ++ accountGuardTestFixtures;
   # The guard alone, which Blabber's suites run every case under (sbt test->test dependency): the guard and the probe of
   # PBKDF2 it rests on.
   accountGuardTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/UnitsOpen.scala"
@@ -55,7 +57,7 @@ let
     "chronicle/scripts/down-026-staged-generations.sql" "chronicle/scripts/down-027-window-reuse.sql" "chronicle/scripts/down-028-generation-lineage.sql"
     "chronicle/scripts/down-029-transient-failures.sql" "chronicle/scripts/down-031-annotation-partials.sql" "chronicle/scripts/down-033-claim-order.sql"
     "chronicle/scripts/annotation-counts.sql" "chronicle/scripts/check-start-time-domain.sql"
-    "chronicle/scripts/check-shared-credentials.sql" ];
+    "chronicle/scripts/check-shared-credentials.sql" "chronicle/scripts/down-034-shared-sessions.sql" ];
   sharedModuleTests = [ "shared/lossless-json/src/test"
     "shared/service-runtime/src/test" "shared/service-auth/src/test" "shared/model-http/src/test"
     "shared/retrieval-core/src/test" "shared/retrieval-postgres/src/test" ];

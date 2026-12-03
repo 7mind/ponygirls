@@ -14,10 +14,10 @@ abstract class ProjectedAgainTest extends BackendSuite {
   /** The heads a reader finds, each by its version, the head's own id and its first chunk. */
   private def heads(index: IndexUnderTest): Map[String,(String,String,InputChunk)] = index.search(everything).hits.map(hit => hit.id -> (hit.version,hit.generation,hit.chunk)).toMap
   /** Every job that is due, each claimed once, in the order of the claims. */
-  private def claims(index: IndexUnderTest): List[WorkClaim] = Iterator.continually(index.claim()).takeWhile(_.nonEmpty).flatten.toList
+  private def claims(index: IndexUnderTest)(using Claiming): List[WorkClaim] = Iterator.continually(index.claim()).takeWhile(_.nonEmpty).flatten.toList
   private def asked(index: IndexUnderTest,sources: Seq[SourceProjection]): Outstanding = index.read(_.outstanding(sources))
 
-  test("outstanding names the sources that put would change or refuse, and no other: one the index does not hold, another version, a version with other content, a removed source; asking changes nothing, and neither does put of a source it does not name") {
+  claimCase("outstanding names the sources that put would change or refuse, and no other: one the index does not hold, another version, a version with other content, a removed source; asking changes nothing, and neither does put of a source it does not name") {
     val index=fixture().index
     val (kept,versioned,reused,removed)=(text("kept"),text("versioned"),text("reused"),text("removed"))
     List(kept,versioned,reused,removed).foreach(index.put)
@@ -116,7 +116,7 @@ abstract class ProjectedAgainTest extends BackendSuite {
     assertEquals(controlled.search(query(RetrievalMode.Semantic)).hits.map(_.id),List("published"))
   }
 
-  test("putAll leaves what put of each source in its order leaves: heads that are kept, new versions, other scopes, new sources and a source given twice; and its refusal is the first refusal in that order, of a unit that keeps nothing") {
+  claimCase("putAll leaves what put of each source in its order leaves: heads that are kept, new versions, other scopes, new sources and a source given twice; and its refusal is the first refusal in that order, of a unit that keeps nothing") {
     val together=fixture()
     val apart=together.beside(together.profile)
     val first=List(text("kept"),text("versioned"),text("rescoped"))

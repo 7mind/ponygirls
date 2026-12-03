@@ -15,9 +15,4 @@ private[clickhouse] trait UnbuiltPorts extends SessionArchive with SessionReads 
   def retire(claim: Claim): Unit = later("SessionArchive.retire", "A3")
   def passages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView]): PassagesResult = later("PassageReader.passages", "A3")
   def passageSpans(reader: String, id: UUID, passageId: UUID, offset: Int, limit: Int, selector: Option[ContentView]): PassageSpansResult = later("PassageReader.passageSpans", "A3")
-  // Find and the context of a message (A4a).
-  def searchSessionMessages(reader: String, id: UUID, view: ContentView, literal: String, cursor: Option[String], limit: Int, budget: ReadBudget): SessionMessageSearchResult =
-    later("MessageSearchReader.searchSessionMessages", "A4a")
-  def readMessageContext(reader: String, id: UUID, view: ContentView, anchor: Span, beforeBytes: Int, afterBytes: Int, budget: ReadBudget): MessageContextResult =
-    later("ContextReader.readMessageContext", "A4a")
 }

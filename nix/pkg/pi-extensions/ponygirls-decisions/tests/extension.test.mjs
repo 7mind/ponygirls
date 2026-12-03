@@ -483,6 +483,62 @@ test("list paginates summaries, filter defaults pending, shutdown stops the watc
   assert.doesNotThrow(() => f.tick(), "stopped callback must not access disposed storage");
 });
 
+test("question lists prioritize the active session by creation time", async (t) => {
+  const start = Date.parse("2026-01-01T00:00:00Z");
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const f = fixture(t); f.start();
+  const store = new SqliteDecisionStore(f.path);
+  t.after(() => store.close());
+  for (const [index, [sessionId, minute]] of [["other", 1], ["origin", 4], ["other", 0], ["origin", 2], ["origin", 4], ["origin", 3]].entries()) {
+    t.mock.timers.setTime(start + minute * 60_000);
+    store.ask("project-a", { question: `Question ${index + 1}?`, context: "", options: [], recommendation: "", sessionId, toolCallId: `question-${index}` });
+  }
+  t.mock.timers.setTime(start + 5 * 60_000);
+  store.resolve("project-a", "Q4", 1, "answered", "Saved answer");
+
+  const pending = ["Q6", "Q2", "Q5", "Q1", "Q3"];
+  const all = ["Q4", ...pending];
+  await t.test("tool pagination applies to the ordered, status-filtered list", async () => {
+    const first = (await f.call({ action: "list", limit: 2 }, "first")).details;
+    assert.deepEqual(first.questions.map(q => q.id), pending.slice(0, 2));
+    assert.equal(first.nextOffset, 2);
+    const next = (await f.call({ action: "list", offset: first.nextOffset }, "next")).details;
+    assert.deepEqual(next.questions.map(q => q.id), pending.slice(2));
+    assert.equal(next.nextOffset, null);
+    const history = (await f.call({ action: "list", status: "all" }, "history")).details;
+    assert.deepEqual(history.questions.map(q => q.id), all);
+  });
+  await t.test("non-TUI command summaries", async () => {
+    await f.command("");
+    assert.deepEqual(Array.from(f.notifications.at(-1).message.matchAll(/^(Q\d+) \[/gm), m => m[1]), all);
+  });
+  await t.test("question-ID suggestions keep their status filters", () => {
+    assert.deepEqual(f.completions("q").map(item => item.label), all);
+    assert.deepEqual(f.completions("answer ").map(item => item.label), pending);
+  });
+  await t.test("both inbox tabs use the same order and the selection is retained on toggle", async () => {
+    f.ctx.mode = "tui";
+    const { theme } = mountedBadges(f);
+    let pane;
+    f.ctx.ui.custom = (factory) => new Promise((resolve) => {
+      pane = factory({ terminal: { rows: 40 }, requestRender() {} }, theme, {}, resolve);
+    });
+    const command = f.command("");
+    const screen = () => pane.render(120).join("\n");
+    const rowIds = () => Array.from(screen().matchAll(/^[▌ ]*(Q\d+)\s+(?:\? pending|✓ answered)/gm), m => m[1]);
+    try {
+      assert.deepEqual(rowIds(), pending);
+      assert.match(screen(), /▌ Q6/);
+      pane.handleInput("\t");
+      assert.deepEqual(rowIds(), all);
+      assert.match(screen(), /▌ Q6/);
+    } finally {
+      pane.handleInput("\x1b");
+      await command;
+    }
+  });
+});
+
 test("a failed session start never lets historical answers reach the provider", async (t) => {
   const f = fixture(t); f.start();
   await f.call({ action: "ask", question: "Proceed?" }, "question");

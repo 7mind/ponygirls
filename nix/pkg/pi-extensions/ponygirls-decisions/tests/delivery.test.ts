@@ -39,6 +39,28 @@ test("pending ordering uses creation time and resolutions use latest modificatio
   assert.match(update.content, /Answered in other sessions: Q2, Q20/);
 });
 
+test("current-session questions come first by creation instant in both compact indexes", async (t) => {
+  const rows = [
+    decision(1, { createdAt: "2026-03-01T00:00:00Z" }),
+    decision(2, { sessionId: "s", createdAt: "2026-03-02T03:00:00+01:00" }),
+    decision(3, { sessionId: "s", createdAt: "2026-03-02T02:30:00Z" }),
+    decision(4, { sessionId: "s", createdAt: "2026-03-02T01:00:00Z" }),
+    decision(5, { sessionId: "s", createdAt: "2026-03-02T02:00:00Z" }),
+    decision(6, { createdAt: "2026-03-01T01:00:00Z" }),
+  ];
+  await t.test("initial snapshot", () => {
+    const snapshot = indexMessage(rows, "s", empty()); assert.ok(snapshot);
+    assert.deepEqual(snapshot.records.map(q => q.id), ["Q4", "Q2", "Q5", "Q3", "Q1", "Q6"]);
+  });
+  await t.test("changes prioritize current-session questions before truncation", () => {
+    const first = indexMessage([decision(7, {})], "s", empty()); assert.ok(first);
+    const history = deliveryHistory([persisted(first)], "p", "s");
+    const changes = indexMessage(rows, "s", history); assert.ok(changes);
+    assert.deepEqual(changes.records.map(q => q.id), ["Q4", "Q2", "Q5", "Q3", "Q1"]);
+    assert.match(changes.content, /\+1 more changes/);
+  });
+});
+
 test("changes are revision-sensitive, bounded, and explicitly withdraw reopened answers", () => {
   const first = Array.from({ length: 9 }, (_, i) => decision(i + 1, { status: "answered", revision: 2, answer: "old" }));
   const one = indexMessage(first, "s", empty()); assert.ok(one);
