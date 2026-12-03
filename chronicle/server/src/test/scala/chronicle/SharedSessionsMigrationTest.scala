@@ -141,6 +141,9 @@ FOR EACH ROW WHEN (
       Sql.exec(c,"INSERT INTO ch_sessions(hash,owner) VALUES(?,'a')",Wire.hash(Wire.secret()).toUpperCase)
       (planted(c,"a"),planted(c,"b","clock_timestamp()+interval '1 hour'"),planted(c,"b","clock_timestamp()-interval '1 second'"),planted(c,"c"))
     }
+    // The end of the session that has one, as the earlier release's row holds it: an instant, to the microsecond.
+    val end=db.transaction(c => Sql.one(c,"SELECT expires FROM ch_sessions WHERE hash=?",Wire.hash(ending))(_.getObject(1,classOf[java.time.OffsetDateTime]).toInstant))
+    assert(end.exists(_.isAfter(java.time.Instant.now())))
     // The move alone, as the start's first phase runs it, before any installation: what it carries is its own doing.
     val before=epoch(db)
     db.transaction { c =>
@@ -148,6 +151,7 @@ FOR EACH ROW WHEN (
       assertEquals((under(c),ledger(c),triggersOf(c,"ponygirls_account_sessions").map(_._1)),((Some("v"),Some(view)),true,triggers))
       assertEquals(held(c,credentialOf(config)),List(("a",false,true),("b",true,true)),"two sessions, each under its owner's stored credential, with an id of the library's form")
       assertEquals(Sql.rows(c,"SELECT s.digest=? OR s.digest=? FROM ponygirls_account_sessions s",Wire.hash(plain),Wire.hash(ending))(_.getBoolean(1)),List(true,true),"the digests are the rows' hashes")
+      assertEquals(Sql.one(c,"SELECT expires_at FROM ponygirls_account_sessions WHERE digest=?",Wire.hash(ending))(_.getObject(1,classOf[java.time.OffsetDateTime]).toInstant),end,"the carried end is the row's end, the same instant")
     }
     assertEquals(epoch(db),before,"the move copies and drops: no session's trigger fires")
     db.initialize()
@@ -158,6 +162,32 @@ FOR EACH ROW WHEN (
     // The carried end is the row's end: once it passes, the session is refused.
     db.transaction(c => Sql.exec(c,"UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE owner='b'"))
     assert(refused(auth,ending))
+  }}
+
+  // The bound of 4.5: the move's lock on the earlier release's table is taken under the pool's lock timeout, and a
+  // start that cannot take it fails in its first phase, which leaves nothing. The start's own path runs, on a pool whose
+  // configuration gives it a short lock timeout (the production value, 35 s, is pinned by ChronicleJdbcRuntimeTest);
+  // the case asserts the kind of the failure and no duration.
+  test("a start whose move cannot take the earlier release's table within the pool's lock timeout fails by that timeout and leaves everything as it was: the table with its row and its triggers, no view, no ledger row 34, the library's table empty and without Chronicle's triggers; when the table is free again a start completes the move") { left { (config,db) =>
+    val secret=db.transaction(planted(_,"a"))
+    def state()=db.transaction(c => (kindUnder(c),ledger(c),Sql.one(c,"SELECT count(*) FROM ch_sessions")(_.getInt(1)),triggersOf(c,"ch_sessions").map(_._1),
+      Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1)),triggersOf(c,"ponygirls_account_sessions").map(_._1)))
+    val before=state()
+    assertEquals(before,(Some("r"),false,Some(1),triggers,Some(0),Nil))
+    // Another connection uses the table, as a serving earlier release would: a lock that the move's own waits for.
+    val holder=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
+    try {
+      holder.setAutoCommit(false)
+      exec(holder,"LOCK TABLE ch_sessions IN ACCESS SHARE MODE")
+      val bounded=config.copy(databaseLimits=config.databaseLimits.copy(lockTimeout=300.millis))
+      val failure=service(bounded)(starting => intercept[StorageFailure](starting.initialize()))
+      assertEquals((failure.failureClass,failure.state),(StorageFailureClass.LockTimeout,Some("55P03")))
+      assertEquals(state(),before)
+    } finally { try holder.rollback() finally holder.close() }
+    db.initialize()
+    assertEquals(db.transaction(c => (under(c),ledger(c),triggersOf(c,"ponygirls_account_sessions").map(_._1),Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1)))),
+      ((Some("v"),Some(view)),true,triggers,Some(1)))
+    assertEquals(new Auth(db,config).browser(secret).user.id,"a")
   }}
 
   test("the identity the move writes is the library's digest of the stored credential: PostgreSQL's SHA-256 of a text in UTF-8 is Secrets.digest of it, for a password hash and for a text beyond ASCII") { left { (config,db) =>
@@ -292,7 +322,10 @@ FOR EACH ROW WHEN (
       advanced("an end removed before it passed",0)("UPDATE ponygirls_account_sessions SET expires_at=NULL WHERE digest=?",digest)
       advanced("an end set in the past",1)("UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE digest=?",digest)
       advanced("an end changed after it passed",1)("UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()+interval '1 day' WHERE digest=?",digest)
-      advanced("an end removed after it passed",0)("UPDATE ponygirls_account_sessions SET expires_at=NULL WHERE digest=?",digest)
+      // The end is in the future again. It is put into the past by the row alone (moved earlier: one advance), and
+      // only then removed: an end removed after it passed, which is a change after it passed.
+      advanced("an end moved into the past",1)("UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE digest=?",digest)
+      advanced("an end removed after it passed",1)("UPDATE ponygirls_account_sessions SET expires_at=NULL WHERE digest=?",digest)
       advanced("a changed owner",1)("UPDATE ponygirls_account_sessions SET owner='b' WHERE digest=?",digest)
       advanced("a changed password identity",1)("UPDATE ponygirls_account_sessions SET password_identity=? WHERE digest=?",Wire.hash("another"),digest)
       val other=Wire.hash(Wire.secret())
