@@ -65,12 +65,23 @@ object ClickHouseAdapter extends StoreAdapter {
   def migrated(indexing: IndexingPolicy, shape: StoreShape = Shape): Resource[IO, ClickHouseBlabberStorage] =
     database.flatMap(engine(_)).evalMap { engine => val built = storage(engine, NoAccounts, indexing, shape = shape); built.migrate.as(built) }
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = migrated(indexing).map(_.chat)
+  /** The test store under the storage's steps and under every unit of work the case's service makes
+    * ([[HeldSteps.held]]): the storage writes the acknowledgements of its pulls in steps, so a failure that a case
+    * arms for a unit of work that may write meets a step, as on the legs of the test store. Nothing holds the
+    * steps. */
+  override def around[S <: ChatStore](inside: ChatStore => S): Resource[IO, (ChatStore, S)] =
+    database.flatMap(engine(_)).evalMap(ClickHouseHeld.built(_)).map { (storage, steps) => val held = steps.held(storage.chat, inside); (held, held.inner) }
 
   /** The storage composition over `engine` as the routes of a case stand on it: laid out by its own `migrate`, on the
     * routes' clock, judging by the routes' published configuration. */
   def backend(engine: ClickHouseEngine): Backend = new Backend {
     def create(clock: TestClock, standing: Standing): Resource[IO, BlabberStorage] =
       Resource.eval { val built = storage(engine, standing, clock = clock); built.migrate.as(built) }
+  }
+  /** The same composition with `steps` in the steps of its pulls. */
+  def backend(engine: ClickHouseEngine, steps: HeldSteps): Backend = new Backend {
+    def create(clock: TestClock, standing: Standing): Resource[IO, BlabberStorage] =
+      Resource.eval { val built = storage(engine, standing, clock = clock, hook = steps); steps.of(built); built.migrate.as(built) }
   }
   /** How many rows of one account kind a page of [[accountRows]] holds: more than a case leaves. */
   private val AccountPage = 1000

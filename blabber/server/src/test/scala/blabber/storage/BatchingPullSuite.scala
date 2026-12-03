@@ -485,3 +485,10 @@ abstract class BatchingPullCases(leg: HeldLeg) extends PullFixture {
 final class BatchingPullSuite extends BatchingPullCases(new BatchingHeld(marked = false))
 /** The form that goes by the store's own mark ([[BatchingPullStore.marking]]). */
 final class BatchingPullByMarkSuite extends BatchingPullCases(new BatchingHeld(marked = true))
+/** The same cases on Blabber's storage on ClickHouse, its steps held through the hook it is built with
+  * ([[blabber.support.ClickHouseHeld]]): the storage goes by its own mark, the count of the writes of a participant's
+  * description, so the cases are those of the form that goes by the mark. */
+final class ClickHouseHeldPullSuite extends BatchingPullCases(ClickHouseHeld) {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = ClickHouseAdapter.bound
+}

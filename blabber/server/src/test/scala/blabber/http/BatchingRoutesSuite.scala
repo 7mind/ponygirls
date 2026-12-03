@@ -40,3 +40,9 @@ abstract class BatchingRoutesCases(leg: HeldRoutes) extends ChatSuite {
 
 /** The test store over the in-memory composition ([[BatchingPullStore]]). */
 final class BatchingRoutesSuite extends BatchingRoutesCases(BatchingHeldRoutes)
+/** The same case on Blabber's storage on ClickHouse, the store that fails under its steps and the steps held through
+  * the hook it is built with ([[blabber.support.ClickHouseHeld]]). */
+final class ClickHouseHeldRoutesSuite extends BatchingRoutesCases(blabber.support.ClickHouseHeld) {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = blabber.support.ClickHouseAdapter.bound
+}
