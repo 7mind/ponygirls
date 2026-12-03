@@ -126,6 +126,8 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     override def live(users: Vector[AccountUser], credential: AccountCredential): Boolean = holding(reads.live(users, credential))
     override def grant(users: Vector[AccountUser], secret: String): Option[AccountGrant] = holding(reads.grant(users, secret))
     override def grant(users: Vector[AccountUser], bearer: AccountCredential): Option[AccountGrant] = holding(reads.grant(users, bearer))
+    override def live(users: Vector[AccountUser], owner: String, id: String, digest: String): Boolean = holding(reads.live(users, owner, id, digest))
+    override def reconciled(users: Vector[AccountUser]): Boolean = holding(reads.reconciled(users))
   }
 
   /** The rows for a migration ([[AccountExport]]), with the indexing preferences of `service`: all of them as the last
@@ -141,6 +143,5 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     unit(rows.transaction(imperativeUsers.transaction(preferences.transaction(new RepositoryAccountImport(rows, imperativeUsers, preferences.stored).take(records)))))
   /** Whether the storage holds no row: nothing was ever installed, signed in, issued, registered or chosen, or all of
     * it is gone. Read under the monitor, as [[exported]] is: of the rows as the last unit that ended left them. */
-  def holdsNothing: Boolean = monitor.unit(rows.allUsers.isEmpty && rows.sessions.isEmpty && rows.allTokens.isEmpty && imperativeUsers.users.isEmpty &&
-    imperativeUsers.enrollments.isEmpty && preferences.isEmpty)
+  def holdsNothing: Boolean = monitor.unit(memory.holdsNothing)
 }

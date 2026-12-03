@@ -2127,7 +2127,120 @@ declared bound for a case (`CaseBound`, 120 s, decision Q319) where the slice ad
 kept, the bound of the class as H9 wrote it and the cases unchanged. In this file S2-PC1-2 appended 10.7 where the
 slice appended section 11: both are kept, in that order.
 
-## 12. The worker's poll as a call of the store (slice R4, 2026-12-03)
+## 12. Manure's account port over the account library (slice G3+, 2026-12-03)
+
+`AuthTxn` stays Manure's port and has one implementation, `StoreAuthTxn`, over the account library's store of the
+unit (`ponygirls.auth.AccountStore`), whatever keeps the rows: PostgreSQL gives it `SharedAccountStorage.store` on
+the transaction's connection, the tests `MemoryAccountRows.store`, a ClickHouse adapter `ClickHouseAccounts.writing`.
+The hand-written double (`MemoryAuthTxn`, `MemoryAccountState`, `MemoryAccountRow`) is deleted. Owner decision Q304
+is built with it. The library's side is in `shared/service-auth/README.md`, "The store of a unit under a service's
+own account port"; evidence in `.local/storage-ports/evidence/manure-account-facade/`.
+
+### 12.1 The members, and where the two implementations differed
+
+"PostgreSQL" is `PostgresAuthTxn` as it was, "double" the deleted `MemoryAuthTxn`. Every difference is decided by
+"the in-memory implementation refuses what the tables refuse, and nothing else": the in-memory leg now runs the
+library's logic over rows that refuse what the tables refuse. None of them changes what Manure answers on
+PostgreSQL, and no case of `AccountsContract` or `AccountHttpContract` held a rule of the double: both pass on both
+legs as they were.
+
+| Member | PostgreSQL | Double | Differed in |
+|---|---|---|---|
+| `initialize` | `AccountSql.initialize`, `ImperativeAccountSql.initialize` | nothing | nothing to compare: a schema; now the store's own start-up, given to `StoreAuthTxn` |
+| `reconcile` | `AccountSql.reconcile` over the keyed users | its own scope, sessions and tokens | the double did not refuse a directory the library refuses (`config`: two users under one id or login, an id of more than 128 characters or with U+0000, a hash that is none), had no owner keys, and never removed revoked tokens beyond the newest 100 |
+| `directory`, `installDeclared` | `ImperativeAccountSql.directory`, `installDeclared` | the imperative core over `MemoryImperativeUsers` | none (the same core); `installDeclared` now takes the users it reconciles |
+| `imperative` | `SharedAccountSessions` under the keys, the creators' statement, `ImperativeAccountSql.accounts` | sessions of its own (`MemorySessions`) | `sessionOwner` answered the owner of a session outside the directory; `establish` judged the replaced session against the directory without the user being established; `lockOwners` did not refuse an owner named as declared and imperative at once; no pruning |
+| `indexingPreferences` | `IndexingPreferenceSql.store` | a map by user id | the double did not refuse an id that UTF-8 cannot encode (`invalid`) |
+| `loginReplacing` | `AccountSql.loginReplacing`, the credentials given their public ids back | its own selection and `establish` | the double had no refusal of the form (`invalid`: an empty login or password, more than 128 or 1024 characters), asked for no derivation when the login selects nobody (PostgreSQL: one, against the dummy hash, so one unit more), had none of the rules for a sign-in whose material changed between its units, and did not take the replaced session's owner |
+| `browser`, `bearer`, `live` | `AccountSql.browser`, `bearer`, `live` by owner, id and digest | filters of its rows | the directory's refusals (`config`), as under `reconcile` |
+| `logout` | `AccountSql.logout` | the row removed | none in what is answered |
+| `tokens` | `AccountSql.tokens`: not revoked first, then by creation time, then id | in the order of issue | the order of the list |
+| `issue` | `AccountSql.issue` | its own checks | the class and the order of refusals: a name that is refused was `bad-envelope` after the session was judged (the library: `invalid` before it, a control character included); a credential that is no session `unauthorized` (the library: `forbidden`) |
+| `revoke` | `AccountSql.revoke` | the row marked | a credential that is no session `unauthorized` (the library: `forbidden`); no pruning |
+
+**Manure's own in an account unit.** The owner keys are a function, not rows (`OwnerKeys`: a digest of the user id,
+which refuses an id UTF-8 cannot encode, two users under one key and a stored owner that no user of the directory
+has); they are applied by `StoreAuthTxn` on every store, so the in-memory rows are under the keys PostgreSQL has (the
+double kept the ids as they were). The one row of Manure's own that `AuthTxn` reads is the artifact's creator, for
+the identity history: `SELECT EXISTS(SELECT 1 FROM manure.artifacts WHERE created_by_user=?)` on PostgreSQL, as
+before, and the artifacts of the unit in memory, as the double had it. It is a read and refuses nothing a caller can
+reach (the imperative core asks it only for names of its own pattern). The store's start-up of the account rows is
+the schema on PostgreSQL and nothing in memory.
+
+### 12.2 Q304, and PostgreSQL's statements
+
+`Accounts.signIn` gives the transaction that holds no derivation what names the hash (`Auth.named`: the password
+files and the directory) and does not reconcile in it; every transaction that holds a derivation reconciles first, as
+before. Statement traces of `AccountsPostgresSuite` and `AccountHttpPostgresSuite` (47 cases, each in a database of
+its own, on an owned cluster with `log_statement=all`): two runs of the base are byte-identical; the commit that
+makes `AuthTxn` one implementation, without Q304, is byte-identical to the base; with Q304, 12 cases are identical
+and 35 differ in nothing but the units of a declared sign-in that hold no derivation, which lost their
+reconciliation: 143 units, 189 statements. In 140 of them that is the one read (`SELECT * FROM
+ponygirls_account_users`). In 3 (the first sign-in after the declared users or a password file changed, in three
+cases of `AccountHttpContract`) it is the whole reconciliation that unit made and rolled back before: the
+directory's and the owners' locks, the fingerprints written, the sessions and tokens read and a session ended, 16
+or 17 statements each. A declared sign-in is 10 statements where it was 11.
+
+Two cases were added to `AccountsContract`, on both stores, for what the slice builds; no existing case, arrangement
+or assertion of the two contracts changed, and the one assertion that did is PostgreSQL's count of a sign-in's
+statements in `AccountHttpPostgresSuite` (11 to 10). The added cases: a token's credential judged by owner, id and
+digest against the directory presented with it (`AuthTxn.live`); and a declared sign-in's two transactions at the
+port, the first reading the directory and reconciling nothing, the second reconciling first, for a right password,
+a wrong one and a login that selects nobody (in memory too, where the double answered an unknown login in one).
+
+Mutations, each on the clean tree and reverted: no reconciliation in the deciding unit of a sign-in (3 cases fail in
+memory, 5 on PostgreSQL); `live` by owner, id and digest without the fingerprint (1 and 2 of Manure's, and 2 of the
+library's row-level contract on each of its three stores); Q304 undone (1 in memory, the case at the port, and 2
+on PostgreSQL, with the count); the owner keys swapped for two owners where the directory is keyed (17 and 20);
+the creators' history answering no in memory (1, in memory). The in-memory form of Manure's own account rows has
+no refusal that could be dropped: the mutation of that kind is the last one.
+
+### 12.3 The guard
+
+`AccountsContract` and `AccountHttpContract` now run under `DerivationsOutsideUnits` on both legs, with every unit
+of both ports counted by the fixture. It sees every PBKDF2 computation (the declared sign-in's among them) and
+every hash and check of the planes' test hasher, which both suites pass through `UnitsOpen.hasher` (12.5; as
+delivered first the hasher was given as it is, and the guard saw nothing of it). The guard's two test sources of
+the account module (`UnitsOpen.scala`, `Pbkdf2Probe.scala`) are inputs of Manure's checks for it
+(`manureSharedTestFixtures` in `nix/pkg/chronicle/source.nix`, as Blabber's checks have them): without them the
+first `scripts/verify manure` of the slice failed to compile Manure's test sources.
+
+### 12.4 Found, and not changed
+
+- A declared sign-in still reads the imperative users in the unit that holds no derivation (the directory's read,
+  which also raises a declared id that an imperative account holds). Q304 removes the reconciliation alone.
+- `AccountReads.reconciled` has no caller yet: `AuthReads.reconciled` is slice S2-PM's.
+- The creators' part of the identity history compares the name with `created_by_user` exactly; a declared id is
+  retained under its owner key, so (unlike a service whose owner keys are its ids) a declared `Alice` does not
+  retain the imperative name `alice`. As before on PostgreSQL, and as the double had it.
+
+### 12.5 Follow-up of the review (slice G3+-2, 2026-12-03)
+
+- **The record ended in a merge-conflict marker** (`||||||| 3785928dd`, after 12.4): the resolution of the one
+  conflict of this section's merge had kept the base's marker of a diff3 conflict. Deleted; the file was the
+  integration branch's, then this section, and nothing else.
+- **The guard sees the planes' test hasher.** `AccountHttpContract`'s fixture helper `gatedHttp` passes
+  `FastPasswordHasher` through `UnitsOpen.hasher`, and `AccountsContract` binds the reported hasher once in the class
+  under the name its cases use, so no case's text changed. A mutation in which the account plane hashes with its
+  hasher inside the metadata transaction of each unit of an imperative operation failed no case before (in memory or
+  on PostgreSQL) and fails 2 + 8 cases in memory and 2 + 11 on PostgreSQL now.
+- **A declared id is given its owner key where the reconciliation judges it.** `StoreAuthTxn.installDeclared` mapped
+  the users to their keys before the store took the directory's exclusion and made the check against the imperative
+  accounts; the port before G3+ passed the reconciliation by name, so the mapping ran after both. A start whose
+  declaration holds an id that UTF-8 cannot encode therefore sent PostgreSQL two statements fewer before it failed
+  (the directory's lock and the read of the imperative users), and a declaration that also collided with an account
+  failed by the encoding where it was `config`. Restored on every store: the library's
+  `AccountStore.installDeclared(declared)(users)` asks for the users after the exclusion and the check (on a
+  connection it is `ImperativeAccountSql.installDeclared` with its reconciliation by name, as before), and
+  `StoreAuthTxn` gives it the mapping. The failing start sends the base's statements again, and one case of
+  `AccountsContract` on both stores holds that a declaration with both faults is `config` in either order of its
+  users: it passes on the base and failed on both stores before the change.
+- **Slice L2-3** (the installation is given the switch of the imperative accounts, `imperativeAccountsOn`) met this
+  slice in the library without a textual conflict: `ConnectionAccountStore.install`, which this slice had moved out
+  of `SharedAccountStorage`, takes the switch. `StoreAuthTxn` calls `installDeclared` and `reconcile`, which L2-3
+  did not change.
+
+## 13. The worker's poll as a call of the store (slice R4, 2026-12-03)
 
 Branch `agent/retrieval-claim-call`, from the integration branch at `1a6cdf526`. The embedding worker polled for a
 due job by a unit of work that it opened, `store.unit(_.claim(leaseSeconds, now))`. On ClickHouse every unit that may
@@ -2137,7 +2250,7 @@ its statement ran, whether or not a job was due: 36 ms each half second at 100 0
 specification is the sentences of the Blabber design on it (`docs/drafts/20261202-0055-blabber-clickhouse-design.md`,
 section 15, "R4, a poll that only reads"). No store's rows, keys or layout changed, and the engine is as it was.
 
-### 12.1 The sentence
+### 13.1 The sentence
 
 `RetrievalStore.claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]]` (`shared/model-http`). Its Scaladoc
 begins with the design's sentences as they are: "Claims as `RetrievalUnit.claim` does, in a unit of work of its own.
@@ -2158,13 +2271,13 @@ the next call." Made precise where those leave a caller to guess:
 
 `RetrievalUnit.claim` is as it was. The method has no default: every implementation says what its `claim` is.
 
-### 12.2 The three stores
+### 13.2 The three stores
 
 - **The in-memory index** (`RetrievalStore.memory`): `unit(_.claim(leaseSeconds, now))`.
 - **PostgreSQL** (`PostgresRetrieval.units`): `unit(_.claim(leaseSeconds, now))`, one transaction with the
   statements of `claim` and no look before it. A transaction that finds nothing due is one `SELECT` that finds no
   row to lock, and the claim's statements pass over rows that another transaction holds, so a look has nothing to
-  save there. The statements and the transactions are what they were (12.6).
+  save there. The statements and the transactions are what they were (13.6).
 - **ClickHouse** (`ClickHouseRetrieval.units`): the look, then a unit. A unit of the engine that only reads asks what
   a claim asks first: the claim's refusals in the claim's order (the lease; with a profile, the instant and the
   namespace's layout), then the claim's statement over the queue, at its snapshot and with the server's clock of its
@@ -2176,7 +2289,7 @@ the next call." Made precise where those leave a caller to guess:
   state: the first due job by id that it finds itself, or none. `units(engine, found)`, private to the adapter's
   package, is the same store with an effect between the two units, for the suites; a service's store has none.
 
-### 12.3 The worker, and the test doubles of the store
+### 13.3 The worker, and the test doubles of the store
 
 `IndexingWorker.once` asks `store.claim(leaseSeconds, now)` where it asked `store.unit(_.claim(leaseSeconds, now))`.
 Its events, its repeats and its codes are as they were: a failed claim reaches `events` as `ClaimFailed` under the
@@ -2193,7 +2306,7 @@ store's code and gives the worker no job.
 | Haystack's failing storage (`FailingStorage`) | the inner store's call under the armed failure of the index's unit operation, by `StoreFailures.call`: refused, the store is not asked | it exists to fail operations; a claim is a unit of the index to a case that arms one |
 | Haystack's counted index (`TestSupport.counted`) | the inner store's call, counted as one call of a member of the storage | it counts calls at the ports |
 
-### 12.4 The contract's parameter, and the cases
+### 13.4 The contract's parameter, and the cases
 
 `Claiming` (`InUnit`, `ByCall`) is how a case claims a job in a unit of work of its own: `store.unit(_.claim(...))`
 or `store.claim(...)`. `BackendSuite.claimCase(name)(body)` registers a case once for each: under `name` with the
@@ -2235,7 +2348,7 @@ the worker's poll is the store's own claim with the worker's lease and clock, an
 statements as a unit that claims, where nothing is due, where a job is and for a refused lease, and so is the
 worker's poll.
 
-### 12.5 ClickHouse's own cases
+### 13.5 ClickHouse's own cases
 
 `ClickHousePollSuite`, six cases, each within munit's default bound (10.6 s the suite, at a load of 41 to 65).
 
@@ -2265,7 +2378,7 @@ worker's poll.
   opening read of one unit and no registration of a writer; a namespace of the layout before the queue is refused
   `config` by the store's own claim, at each call, as by a claim in a unit.
 
-### 12.6 PostgreSQL: the statement trace
+### 13.6 PostgreSQL: the statement trace
 
 The method of the slices before (an owned cluster with `log_statement=all` and parameters, random ids replaced;
 `postgres-trace/` in the evidence). A probe makes one fixed sequence: the worker's poll that finds nothing due, a
@@ -2278,7 +2391,7 @@ On the slice the same sequence with the store's own claim in place of the claim 
 again, the namespace's key apart. `shared/retrieval-postgres`'s main sources differ from the base in the one line
 that defines `claim` and in a comment.
 
-### 12.7 Measured
+### 13.7 Measured
 
 `scripts/measure-queue.sh call 100000 30` (`MeasureQueue`'s third section, added), 2026-12-03, an owned server, the
 host's 1-minute load 32 to 42 at the lines (52 when the program began; the two sections it is compared with were
@@ -2296,7 +2409,7 @@ Thirty polls by the store's own claim were answered while another caller's unit 
 and 5.8 s. The look reads what the poll read (two statements; 42 378 and 376 085 rows): the read moved out of the
 queue and did not shrink.
 
-### 12.8 Mutations
+### 13.8 Mutations
 
 Seven, each applied to a copy of the slice's tree at `501a9dedb`, run against the suites named for it and taken back
 (`mutations/` in the evidence: the diff, the suites' output and the cases that failed; loads of 38 to 63).
@@ -2311,7 +2424,7 @@ Seven, each applied to a copy of the slice's tree at `501a9dedb`, run against th
 | PostgreSQL's claim in two transactions: one that only reads before the one that claims | 1: `PostgresRetrievalContractTest`'s case of the one transaction |
 | Beyond the brief's six: the look leaves the index nothing of what it found | 1: `ClickHousePollSuite`'s poll that finds nothing due (the bound, and the layout read again at each poll) |
 
-### 12.9 Found, and not changed
+### 13.9 Found, and not changed
 
 - **The look is a reader of the engine.** A poll takes one of the engine's reading slots for as long as its
   statement runs (8 at once and 64 waiting in production, beside the service's queries), where it took the one
@@ -2331,7 +2444,7 @@ Seven, each applied to a copy of the slice's tree at `501a9dedb`, run against th
   run, at a load of 41 to 65, where its declared bound's note says 41 to 47 s on a quiet host. Its claims are made
   in units of the caller as before (`publishAll`); the bound is 5 minutes.
 
-### 12.10 Evidence and verification
+### 13.10 Evidence and verification
 
 Under `.local/storage-ports/evidence/retrieval-claim-call/` (untracked; `verification.txt` is its index): the
 reproduction (the store's own claim made as the unit on ClickHouse: the poll waits behind the held unit and the case
@@ -2345,7 +2458,7 @@ Manure's backend. Their figures are in the evidence index and in the slice's rep
 slice's own tree: the gate of the three retrieval modules, 23 suites and 313 cases where the base has 229, and the
 ClickHouse lane of the retrieval adapter, 18 suites and 163 cases, none failed.
 
-### 12.11 Follow-up of the review (slice R4-2, 2026-12-03)
+### 13.11 Follow-up of the review (slice R4-2, 2026-12-03)
 
 The first review found no defect and could not approve without the Nix check of the adapter built at the head; the
 second asked for one revision, which the integrator traced in the code. Both are taken here, with the first
@@ -2376,7 +2489,7 @@ review's two advisories.
   worker's case "a claim the store refuses because another writer committed first …" refuses, and its last
   assertion held whatever a store keeps of such a unit. Refused, both are again a unit of the inner store that
   claims and is then refused inside it; the other points are the inner store's own call.
-- **The loads of the measurement** (A2): 12.7 and the README's section state the 1-minute load of the lines, 32 to
+- **The loads of the measurement** (A2): 13.7 and the README's section state the 1-minute load of the lines, 32 to
   42, with the 52 at the program's start and the 51 to 66 of the two sections it is compared with.
 - **Mutations**, each taken back: the bound used whatever state it was learned at fails the new case; an in-memory
   index that keeps a claim when its unit is refused fails the worker's case of the refused claim on the in-memory
@@ -2384,3 +2497,6 @@ review's two advisories.
 
 The evidence is under `followup-1/` of the slice's evidence, with the reproduction's log, the trace of PostgreSQL's
 statements taken again, and the verification on the final commit, the Nix check `retrieval-clickhouse-jvm` among it.
+
+This section was written as section 12 and is 13 since the merge of the integration branch at `9fe90c41e`, where the
+section of slice G3+ keeps 12: the slice's commits before that merge name it by the earlier number.
