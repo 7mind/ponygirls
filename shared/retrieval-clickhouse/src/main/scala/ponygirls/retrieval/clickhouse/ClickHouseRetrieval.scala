@@ -125,14 +125,15 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
   private val layoutFound = new AtomicBoolean(false)
   /** A head below which the queue of this index's profile holds no row, now and from now on ([[Queue]] says why a
     * bound that was once true stays true): a claim declares the queue from it on. 0 until a unit of [[units]] with
-    * a claim, or the look of the store's own claim, has ended well: then the claim reads the whole queue, once. It is
-    * what this object has seen and is
-    * kept nowhere else; another object over the same namespace has its own. It is the head of the oldest row that
-    * is left: while a job stays unfinished (its owner refuses, its source expired and was not purged, it fails on
-    * every attempt), the bound stays at that job's row, and every claim reads all that was put after it, with every
-    * version the table still holds. The look of the store's own claim reads the same, in a unit that only reads. */
+    * a claim, or the look of the store's own claim, has ended well: then the claim reads the whole queue, once. It
+    * is what this object has seen and is kept nowhere else; another object over the same namespace has its own. It
+    * is the head of the oldest row that is left: while a job stays unfinished (its owner refuses, its source expired
+    * and was not purged, it fails on every attempt), the bound stays at that job's row, and every claim reads all
+    * that was put after it, with every version the table still holds. The look of the store's own claim reads the
+    * same, in a unit that only reads. */
   private[clickhouse] def floor: Long = queueFloor.get
-  /** Whether a unit of [[units]] that ended well found the namespace laid out as this binary writes it. */
+  /** Whether a unit of [[units]] that ended well, the look of the store's own claim among them, found the namespace
+    * laid out as this binary writes it. */
   private[clickhouse] def verified: Boolean = layoutFound.get
   /** Takes what a unit found once the unit has ended well: only then is the state it read, with what it wrote, a state
     * of the store. A unit that failed may have read its own deletes, which no other unit will ever see. A unit that
