@@ -35,6 +35,7 @@ private[chronicle] trait IndexingReadPolicyFixtures { self: munit.FunSuite =>
   * Both cases came whole from IndexingReadPolicyTest, with their titles; what they arranged by SQL the store's hooks
   * arrange (`share`, `chooseIndexing`), and what they read beside the ports the hooks read (`activity`, `job`, `raw`). */
 abstract class IndexingReadPolicyContract(adapter: StoreAdapter) extends munit.FunSuite with IndexingReadPolicyFixtures {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   private def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   private def publish(s: ContractStore,owner: String,r: IngestRequest): IngestReceipt = {
     val a=s.archive

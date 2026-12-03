@@ -23,7 +23,7 @@ import ProblemPassages.{Carry,Decision,Part,Point,Window}
   * hold's end by moving the store's time forward, which moves every job of the store, so it has one unfinished job
   * whenever it does. */
 abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends munit.FunSuite {
-  override val munitTimeout=5.minutes
+  override val munitTimeout=adapter.caseBound(5.minutes)
   /** The claim order of the suite's claims and worker iterations, through ClaimOrderFixtures (ClaimOrderContinuationRerun:
     * the same cases under the waiting order, every job at most LargeJobs.windows windows: the claims of a fresh lane);
     * `claimTrace` records the claims of the waiting order. */

@@ -20,7 +20,7 @@ import scala.concurrent.duration.*
   * give it ([[RaisedAs]]). What the routes answer is StoreFailureHttpTest's. */
 abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuite {
   import PortOperation.*
-  override val munitTimeout=2.minutes
+  override val munitTimeout=adapter.caseBound(2.minutes)
   private def withStore(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). A case of a start
     * alone needs none. */

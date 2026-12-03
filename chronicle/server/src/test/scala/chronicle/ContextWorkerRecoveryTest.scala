@@ -57,6 +57,7 @@ class ForwardingArchive(delegate: SessionArchive) extends SessionArchive {
   * tries), ProviderHoldContract (the provider back-off's), AnnotationContinuationContract (a failure beside a kept
   * answer), over the records and holds that JobHoldsContract states at the archive's port. */
 abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   def withFixture(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   protected def request(values: List[(String,String)]): IngestRequest = {
     val original=Fixtures.snapshot(); val messages=values.zipWithIndex.map { case ((role,text),i) => Message(s"m$i",None,role,text,None,i) }
