@@ -1423,6 +1423,39 @@ abstract class HttpContract(postgres: Boolean) extends FunSuite:
     yield ()
   }}
 
+  // ---- The gate's two sides (slice S2-PM, design 2.2 and 2.8). ----
+
+  test("a deletion beside readers of the same artifact answers each of them 200 with the whole file or 404, never a failure") { run { (f,h) =>
+    val content = Exact.utf8("read beside a deletion")
+    val upload: IO[String] = for
+      a <- f.artifacts.init(f.identity,InitUpload("beside",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry("a.txt",false,content.length,SecretCodec.sha256(content))),None,Vector.empty,None,None))
+      _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"a.txt",0,content,SecretCodec.sha256(content))
+      ready <- f.artifacts.finish(f.identity,a.artifact.id)
+    yield ready.id
+    /** One read of the file: its status, and whether the answer is a whole file or no file at all. */
+    def read(id: String): IO[(Int,Boolean)] = h.app.run(request(Method.GET,s"/api/current/artifacts/$id/files/a.txt/content")).flatMap { response =>
+      response.body.compile.to(Array).map(bytes => (response.status.code,if response.status.code == 200 then java.util.Arrays.equals(bytes,content) else response.status.code == 404))
+    }
+    /** Reads until the deletion has ended, and once more after it. */
+    def reader(id: String,deleted: Deferred[IO,Unit]): IO[Vector[(Int,Boolean)]] =
+      def loop(seen: Vector[(Int,Boolean)]): IO[Vector[(Int,Boolean)]] = read(id).flatMap { answer =>
+        deleted.tryGet.flatMap(ended => if ended.isEmpty then loop(seen :+ answer) else read(id).map(last => seen :+ answer :+ last))
+      }
+      loop(Vector.empty)
+    (1 to 4).toVector.traverse_ { _ => for
+      id <- upload
+      deleted <- Deferred[IO,Unit]
+      readers <- (1 to 4).toVector.traverse(_ => reader(id,deleted).start)
+      _ <- f.artifacts.delete(f.identity,id)
+      _ <- deleted.complete(())
+      answers <- readers.traverse(_.joinWithNever)
+      _ <- IO {
+        assertEquals(answers.flatten.filterNot(_._2),Vector.empty)
+        assertEquals(answers.map(_.last),Vector.fill(4)((404,true)))
+      }
+    yield () }
+  }}
+
   // ---- The store's own failures at the routes (slice S2-PM, design 2.1). ----
 
   /** The adapter over stores that fail the units a case names ([[StoreFaults]]). */

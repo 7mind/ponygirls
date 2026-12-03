@@ -22,8 +22,16 @@ object NoFaults extends Faults:
   * windows; its resource and the validated root lease outlive every DB worker.
   */
 final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
-  clock: DomainClock, auth: Auth, root: RootLease, gate: Semaphore[IO], faults: Faults):
-  private def serialized[A](work: IO[A]): IO[A] = gate.permit.use(_ => work)
+  clock: DomainClock, auth: Auth, root: RootLease, gate: Gate, faults: Faults):
+  /** The service behind a gate of the single kind over `gate`, a semaphore of one permit: the gate as it was before
+    * it had sides ([[Gate.single]]). */
+  def this(metadata: Metadata, payloads: Payloads, limits: Limits, clock: DomainClock, auth: Auth, root: RootLease, gate: Semaphore[IO], faults: Faults) =
+    this(metadata,payloads,limits,clock,auth,root,Gate.single(gate),faults)
+  /** The gate's side of an operation that only reads: held from before its unit until its file, if any, is open. */
+  private def reading[A](work: IO[A]): IO[A] = gate.reading(work)
+  /** The gate's side of every other operation: held through its units and its file work. Every call of `payloads`
+    * but `open`, and but `initialize` at a start, is made inside it. */
+  private def mutating[A](work: IO[A]): IO[A] = gate.mutating(work)
   private def blocking[A](work: => A): IO[A] = IO.blocking(root.run(work))
   /** A unit of work that judges a credential and writes nothing: one that only reads, and again as one that may
     * write when it finds the declared directory changed ([[Reconciled]]). */
@@ -37,7 +45,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     val a = live(tx,id); a.requireOwner(user); a
   /** A start's recovery: the root's own directories, then [[reconcile]], whose answer it hands on. */
   def initialize(): IO[Int] = blocking(payloads.initialize()) *> reconcile()
-  def init(identity: Identity, request: InitUpload): IO[Initialized] = serialized {
+  def init(identity: Identity, request: InitUpload): IO[Initialized] = mutating {
     IO {
       UploadRules.name(request.name); UploadRules.ttl(request.expiresInSeconds)
       MetadataRules.validate(request.tags,request.hostname,request.projectPath)
@@ -61,7 +69,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       // these bytes. Startup/sweep cleans only freshly revalidated orphan trees.
     }
   }
-  def info(identity: Identity,id: String, includeExpired: Boolean = false): IO[Artifact] = serialized {
+  def info(identity: Identity,id: String, includeExpired: Boolean = false): IO[Artifact] = reading {
     read { tx =>
       Require(auth.live(tx,identity), "unauthorized")
       val a = get(tx,id); if !includeExpired then a.requireLive(clock.now); a
@@ -69,7 +77,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   }
   /** The artifact of a management download: the credential, then an existing, unexpired and ready artifact, in one
     * transaction. `info` followed by the management leg of `contentInfo` answers the same, each in its own. */
-  def downloadable(identity: Identity,id: String): IO[Artifact] = serialized {
+  def downloadable(identity: Identity,id: String): IO[Artifact] = reading {
     read { tx =>
       Require(auth.live(tx,identity), "unauthorized")
       val a = live(tx,id)
@@ -94,7 +102,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     * removes them in parts, a unit ends at the part it removed, with the artifact as it was, and the patch runs
     * again inside the gate: the visibility changes in the unit in which nothing is left to remove, so no grant of the
     * earlier visibility outlives the change. */
-  def patch(identity: Identity,id: String, patch: ArtifactPatch): IO[Initialized] = serialized {
+  def patch(identity: Identity,id: String, patch: ArtifactPatch): IO[Initialized] = mutating {
     def unit: IO[Initialized] = metadata.transaction { tx =>
       Require(auth.live(tx,identity), "unauthorized")
       val a = get(tx,id)
@@ -121,7 +129,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   /** The unit that stores the new password commits whatever is left of the grants: one that is left carries the
     * earlier password's hash and is honoured under no other. What is left is asked for again; the rotation stands
     * whatever comes of that. */
-  def rotate(identity: Identity,id: String): IO[String] = serialized {
+  def rotate(identity: Identity,id: String): IO[String] = mutating {
     metadata.transaction { tx =>
       Require(auth.live(tx,identity), "unauthorized")
       val a = get(tx,id)
@@ -135,7 +143,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   /** Like rotation, available in every state (including expired records) until
     * deletion. This read does not refresh activity, rotate or revoke grants.
     */
-  def externalPassword(identity: Identity,id: String): IO[Option[String]] = serialized {
+  def externalPassword(identity: Identity,id: String): IO[Option[String]] = reading {
     read { tx =>
       Require(auth.live(tx,identity), "unauthorized")
       val a = get(tx,id)
@@ -149,14 +157,14 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   /** The deletion is asked again inside the gate while the store answers that more is left; the files are removed
     * after the unit that removed the artifact. Interrupted between two parts, it leaves the artifact stored, with
     * fewer grants, and is completed when it is made again. */
-  def delete(identity: Identity,id: String): IO[Unit] = serialized {
+  def delete(identity: Identity,id: String): IO[Unit] = mutating {
     def unit: IO[Artifact] = metadata.transaction { tx =>
       Require(auth.live(tx,identity), "unauthorized")
       val a = get(tx,id); (a,tx.delete(id))
     }.flatMap((a,more) => if more then unit else IO.pure(a))
     unit.flatMap(a => blocking(payloads.cleanup(a)))
   }
-  def status(identity: Identity,id: String): IO[UploadProgress] = serialized {
+  def status(identity: Identity,id: String): IO[UploadProgress] = reading {
     read { tx =>
       Require(auth.live(tx,identity), "unauthorized")
       val a = live(tx,id)
@@ -166,7 +174,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       })
     }
   }
-  def putChunk(identity: Identity,id: String,path: String,offset: Long,bytes: Array[Byte],sha: String): IO[Long] = serialized {
+  def putChunk(identity: Identity,id: String,path: String,offset: Long,bytes: Array[Byte],sha: String): IO[Long] = mutating {
     IO {
       Manifest.path(path)
       Require(sha.matches("[a-fA-F0-9]{64}") && SecretCodec.sha256(bytes) == sha.toLowerCase(java.util.Locale.ROOT), "invalid-range")
@@ -217,7 +225,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
         }
       }
     }
-  def finish(identity: Identity,id: String): IO[Artifact] = serialized {
+  def finish(identity: Identity,id: String): IO[Artifact] = mutating {
     read { tx =>
       Require(auth.live(tx,identity), "unauthorized"); owned(tx,identity.userId,id)
     }.flatMap { a =>
@@ -257,7 +265,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     */
   def reconcile(): IO[Int] =
     def batch(after: Option[String],left: Int): IO[Int] = metadata.read(_.artifacts(after,limits.sweepBatch)).flatMap { rows =>
-      rows.traverse { a => serialized {
+      rows.traverse { a => mutating {
         (a.state match
           case UploadState.Publishing => recover(a).void
           case UploadState.Uploading =>
@@ -280,7 +288,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   /** The cleaner writes nothing to the store and is a unit of work that may write all the same: it removes from the
     * root every tree that no stored artifact names, so it has to be ordered after every unit that could have named
     * one, which a unit that only reads is not promised to be. It asks for the ids and nothing else of the artifacts. */
-  private def cleanupOrphans(metadata: Metadata): IO[Unit] = serialized(metadata.transaction { tx =>
+  private def cleanupOrphans(metadata: Metadata): IO[Unit] = mutating(metadata.transaction { tx =>
     var after: Option[String] = None
     var known = Set.empty[String]
     var more = true
@@ -300,7 +308,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   def sweep(): IO[Int] =
     val metadata = this.metadata.background
     def batch(after: Option[String],removed: Int): IO[Int] = metadata.read(_.due(after,limits.sweepBatch,clock.now)).flatMap { ids =>
-      ids.traverse { id => serialized {
+      ids.traverse { id => mutating {
         // Asked again while the store answers that more is left, each time on the artifact as it is then.
         def unit: IO[Option[Artifact]] = metadata.transaction { tx =>
           tx.artifact(id).filter { current =>
@@ -326,7 +334,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     val expiry = math.min(clock.now+limits.grantTtl,a.expiresAtSeconds.getOrElse(Double.PositiveInfinity))
     tx.putContent(ContentGrant(SecretCodec.sha256(value),a.id,expiry,clock.now,identity.map(_.userId),identity.map(_.tokenId),identity.map(_.tokenDigest),passwordHash))
     tx.trimContent(a.id,limits.maxGrantsPerArtifact,SecretCodec.sha256(value)); (value,expiry)
-  def createGrant(identity: Identity,id: String): IO[String] = serialized {
+  def createGrant(identity: Identity,id: String): IO[String] = mutating {
     metadata.transaction { tx =>
       Require(auth.live(tx,identity), "unauthorized")
       val a = live(tx,id)
@@ -337,7 +345,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
         Some(identity.userId),Some(identity.tokenId),Some(identity.tokenDigest))); value
     }
   }
-  def redeem(id: String,value: String): IO[(String,Double)] = serialized {
+  def redeem(id: String,value: String): IO[(String,Double)] = mutating {
     metadata.transaction { tx =>
       val a = live(tx,id)
       Require(a.state == UploadState.Ready && a.visibility == Visibility.Internal, "invalid-visibility")
@@ -350,7 +358,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       tx.putOneTime(g.copy(used=true)); issue(tx,a,Some(Identity(user,"",token,digest)),None)
     }
   }
-  def unlock(id: String,password: String): IO[(String,Double)] = serialized {
+  def unlock(id: String,password: String): IO[(String,Double)] = mutating {
     metadata.transaction { tx =>
       val a = get(tx,id)
       Require(a.state == UploadState.Ready && a.visibility == Visibility.External && !a.expired(clock.now) &&
@@ -361,11 +369,11 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   /** A bearer token's own logout ends no credential: it removes the grants the token made, part by part where the
     * store removes them so, and answers when none is left. After a failure in between the rest is as it was, and the
     * logout is made again. */
-  def logout(identity: Identity): IO[Unit] = serialized {
+  def logout(identity: Identity): IO[Unit] = mutating {
     def unit: IO[Unit] = metadata.transaction(_.revokeCredential(identity.userId,identity.tokenId)).flatMap(more => if more then unit else IO.unit)
     unit
   }
-  def logoutContent(value: String): IO[Unit] = serialized(metadata.transaction(_.deleteContent(SecretCodec.sha256(value))))
+  def logoutContent(value: String): IO[Unit] = mutating(metadata.transaction(_.deleteContent(SecretCodec.sha256(value))))
   private def authorized(tx: MetadataReads,id: String,grant: Option[String],password: Option[String],identity: Option[Identity]): Artifact =
     val a = get(tx,id)
     // External callers cannot distinguish absent/expired/incomplete private IDs.
@@ -382,13 +390,13 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       case Visibility.External => management || bound || password.exists(p => a.externalPasswordHash.exists(SecretCodec.verify(p,_)))
     Require(allowed, if a.visibility == Visibility.External then "password-required" else "grant-required")
     a
-  def externalInfo(id: String): IO[Artifact] = serialized(read { tx =>
+  def externalInfo(id: String): IO[Artifact] = reading(read { tx =>
     val a = get(tx,id)
     Require(a.state == UploadState.Ready && a.visibility == Visibility.External && !a.expired(clock.now), "not-found")
     a
   })
   def contentInfo(id: String,grant: Option[String],password: Option[String],identity: Option[Identity]): IO[Artifact] =
-    serialized(read(tx => authorized(tx,id,grant,password,identity)))
+    reading(read(tx => authorized(tx,id,grant,password,identity)))
   def openContent(id: String,path: String,grant: Option[String],password: Option[String],identity: Option[Identity]): Resource[IO,(Artifact,ConfinedFile)] =
     // The pinned file keeps ownership after the process gate is released for
     // streaming. The enclosing service lease outlives HTTP resource drainage.
@@ -396,7 +404,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     Resource.eval(IO(new java.util.concurrent.atomic.AtomicReference[ConfinedFile](null))).flatMap { acquired =>
       def cleanup: IO[Unit] = IO.blocking(Option(acquired.getAndSet(null)).foreach(_.close()))
       Resource.makeFull[IO,(Artifact,ConfinedFile)] { poll =>
-        val acquire = serialized(read { tx =>
+        val acquire = reading(read { tx =>
           val a = authorized(tx,id,grant,password,identity)
           val file = payloads.open(a,path)
           acquired.set(file) // Ownership established BEFORE JDBC commit can fail.

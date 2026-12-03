@@ -8,7 +8,7 @@ import izumi.distage.plugins.PluginDef
 import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcFailure,JdbcPoolSizing}
 import ponygirls.retrieval.EmbeddingClient
 import ponygirls.retrieval.postgres.PostgresRetrieval
-import manure.storage.{ConfinedDirectory,RootLease}
+import manure.storage.{ConfinedDirectory,RootLease,RootLeaseKind}
 import ponygirls.auth.PasswordHasher
 
 final class RuntimeTransactions(database: JdbcDatabase,root: RootLease) extends JdbcTransactions:
@@ -38,6 +38,11 @@ object StorageWiring:
       .map(database => new ModuleDef { make[JdbcDatabase].fromValue(database) })
   /** The store `config` reaches, as `plan-root-identity` and `migrate-root-identity` use it. */
   def migration(config: Config): Resource[IO,RootMigrationStore] = PostgresRootMigration.resource(config)
+  /** The kind of the root lease under which the selected store's units of work run (`RootDirectories.resource`).
+    * PostgreSQL keeps the exclusive kind, one body at a time: its units of `Metadata` run one at a time in the
+    * database in any case, and its other units and its file work between units go on waiting for each other as they
+    * did. A store whose units make their statements inside the body takes the shared kind, with the gate's. */
+  def lease: RootLeaseKind = RootLeaseKind.Exclusive
   /** Whether `error` is a failure of the store itself rather than a refusal with a domain code: the wiring's answer
     * for the store it selected, which names the stage of a start that fails outside every stage. PostgreSQL's own
     * failures are the JDBC runtime's and carry no class; the wiring of a store that classifies its failures
@@ -66,6 +71,9 @@ object ManurePlugin extends PluginDef:
   make[SearchStore].from[PostgresSearchStore]
   make[RootBindingStore].from[PostgresRootBinding]
   make[Payloads].from[FilesystemPayloads]
+  // The gate's kind goes with the store, as the lease's does (`StorageWiring.lease`): beside the PostgreSQL adapters
+  // the single kind, both of whose sides take the one permit the process makes.
+  make[Gate].from((permit: Semaphore[IO]) => Gate.single(permit))
   make[Artifacts]
   make[Accounts]
   make[AccountPlane].from { (metadata: Metadata,auth: Auth,accounts: Accounts,gate: ponygirls.auth.CredentialGate,hasher: PasswordHasher,clock: DomainClock,config: Config) =>

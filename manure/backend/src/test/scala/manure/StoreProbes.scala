@@ -131,3 +131,40 @@ final class StoreCalls(underlying: Metadata):
 object StoreCalls:
   /** One unit of work that ended: its kind and the watched calls of its view. */
   final case class Seen(kind: String,calls: Vector[String])
+
+/** A gate over the fixture's that tells which of its sides is held, for [[GatedPayloads]]. Nothing of the gate
+  * changes: who is admitted, and when, is the underlying gate's. */
+final class WatchedGate(underlying: Gate) extends Gate:
+  private val readers = new java.util.concurrent.atomic.AtomicInteger
+  private val mutators = new java.util.concurrent.atomic.AtomicInteger
+  def readingHeld: Boolean = readers.get > 0
+  def mutatingHeld: Boolean = mutators.get > 0
+  private def counted[A](count: java.util.concurrent.atomic.AtomicInteger,work: IO[A]): IO[A] =
+    IO { count.incrementAndGet(); () }.bracket(_ => work)(_ => IO { count.decrementAndGet(); () })
+  def reading[A](work: IO[A]): IO[A] = underlying.reading(counted(readers,work))
+  def mutating[A](work: IO[A]): IO[A] = underlying.mutating(counted(mutators,work))
+
+/** The payloads of the fixture's service, failing a call made while the gate's side for it is not held: the mutating
+  * side for everything but `open`, whose side is the reading one. `initialize` is let through: it is a start's,
+  * before anything else runs. This is the rule the shared root lease rests on, held on every store: where bodies of
+  * the lease run beside each other, the gate alone keeps the file work of two operations apart. */
+final class GatedPayloads(underlying: Payloads,gate: WatchedGate) extends Payloads:
+  private def mutating[A](call: String)(work: => A): A =
+    if !gate.mutatingHeld then throw new IllegalStateException("file work outside the gate's mutating side: " + call)
+    work
+  def initialize(): Unit = underlying.initialize()
+  def stage(a: Artifact): Unit = mutating("stage")(underlying.stage(a))
+  def sidecar(a: Artifact): Unit = mutating("sidecar")(underlying.sidecar(a))
+  def write(a: Artifact,path: String,offset: Long,bytes: Array[Byte]): Unit = mutating("write")(underlying.write(a,path,offset,bytes))
+  def receiptValid(a: Artifact,r: Receipt): Boolean = mutating("receiptValid")(underlying.receiptValid(a,r))
+  def truncateTo(a: Artifact,path: String,end: Long): Unit = mutating("truncateTo")(underlying.truncateTo(a,path,end))
+  def complete(a: Artifact,live: Boolean): Boolean = mutating("complete")(underlying.complete(a,live))
+  def structureComplete(a: Artifact,live: Boolean): Boolean = mutating("structureComplete")(underlying.structureComplete(a,live))
+  def publish(a: Artifact,fault: String => Unit): Unit = mutating("publish")(underlying.publish(a,fault))
+  def forceLive(a: Artifact,fault: String => Unit): Unit = mutating("forceLive")(underlying.forceLive(a,fault))
+  def cleanupStage(a: Artifact): Unit = mutating("cleanupStage")(underlying.cleanupStage(a))
+  def cleanup(a: Artifact): Unit = mutating("cleanup")(underlying.cleanup(a))
+  def cleanupOrphans(known: Set[String]): Unit = mutating("cleanupOrphans")(underlying.cleanupOrphans(known))
+  def open(a: Artifact,path: String): manure.storage.ConfinedFile =
+    if !gate.readingHeld then throw new IllegalStateException("file work outside the gate's reading side: open")
+    underlying.open(a,path)
