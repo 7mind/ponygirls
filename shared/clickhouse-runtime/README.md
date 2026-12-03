@@ -659,8 +659,9 @@ was.
 - The end of the killed server (`Code: 76 … Cannot lock file …/data/status. Another server instance in same directory
   is already running`). The native server is started without ClickHouse's watchdog process
   (`CLICKHOUSE_WATCHDOG_ENABLE=0` in its environment, as the managed provider's launcher has it), so the process the
-  wrapper signals and waits for is the server itself: `kill` returns when the server has ended, and nothing of it holds
-  the data directory or a port any more. A container is waited for until it has stopped (`docker wait`). This covers
+  wrapper signals and waits for is the server itself: the wrapper's kill returns when the server has ended, and
+  nothing of it holds the data directory or a port any more (the control command `kill` is answered `ok` only then).
+  A container is waited for until it has stopped (`docker wait`). This covers
   the owned fixture; the power-loss fixture's server is started by code of its own
   (`nix/tests/with-power-loss-clickhouse.py`) and is not covered.
 
