@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+import argparse
+import sys
+
+PROFILES = {"default": "retired 2026-10", "eu-batch": "", "us-batch": ""}
+TABLES = {
+    "eu-batch": [("USD", "1.0712"), ("GBP", "0.8534"), ("CHF", "0.9461"), ("SEK", "11.2840"), ("PLN", "4.3105")],
+    "us-batch": [("EUR", "0.9335"), ("CAD", "1.3620"), ("MXN", "17.9050")],
+}
+MAX_WINDOW_DAYS = 31
+
+
+def fail(message):
+    sys.stderr.write(f"ratesctl: error: {message}\n")
+    return 2
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="ratesctl", description="reference rates client")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("profiles", help="list profiles")
+    export = commands.add_parser("export", help="write a rates table")
+    export.add_argument("--profile")
+    export.add_argument("--window")
+    export.add_argument("--out")
+    arguments = parser.parse_args()
+    if arguments.command == "profiles":
+        for name, note in PROFILES.items():
+            print(name + (f"  ({note})" if note else ""))
+        return 0
+    if arguments.profile is None:
+        return fail("no profile selected (see `ratesctl profiles`)")
+    if arguments.profile not in PROFILES:
+        return fail(f"unknown profile '{arguments.profile}'")
+    if arguments.profile == "default":
+        return fail("profile 'default' is retired")
+    if arguments.window is None:
+        return fail(f"{arguments.profile} requires --window (at most {MAX_WINDOW_DAYS}d)")
+    if not arguments.window.endswith("d") or not arguments.window[:-1].isdigit():
+        return fail("--window takes days, for example 30d")
+    if int(arguments.window[:-1]) > MAX_WINDOW_DAYS or int(arguments.window[:-1]) < 1:
+        return fail(f"window out of range (1d to {MAX_WINDOW_DAYS}d)")
+    if arguments.out is None:
+        return fail("--out FILE is required")
+    with open(arguments.out, "w", encoding="utf-8") as handle:
+        handle.write("currency,per_eur\n")
+        for currency, rate in TABLES[arguments.profile]:
+            handle.write(f"{currency},{rate}\n")
+    print(f"wrote {len(TABLES[arguments.profile])} rates ({arguments.profile}, window {arguments.window}) to {arguments.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
