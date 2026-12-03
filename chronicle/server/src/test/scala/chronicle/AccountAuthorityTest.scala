@@ -61,6 +61,67 @@ class AccountAuthorityTest extends munit.FunSuite {
     }}.unsafeRunSync()
   }
 
+  // A configured user whose `ch_users` row is disabled by other means than a start (row 28 of the move's design: any
+  // writer's disabling refuses the user at once): its sign-in is refused as a login that selects nobody, whatever the
+  // password, on both routes, and leaves no session; enabled again, it signs in. Before the sessions moved onto the
+  // library the sign-in's statement selected enabled rows only; since then the directory given to the library has the
+  // user disabled while the row is.
+  test("a configured user's sign-in while its user row is disabled by SQL is unauthorized on both routes, with the right password as with a wrong one, and leaves no session; enabled again it signs in") {
+    (for {
+      c <- Resource.eval(config)
+      db <- database(c)
+    } yield (c,db)).use { case (c,db) => IO.blocking {
+      val auth=new Auth(db,c)
+      def sessions(): Int = db.transaction(x => Sql.one(x,"SELECT count(*) FROM ponygirls_account_sessions WHERE owner='a'")(_.getInt(1)).get)
+      val before=sessions()
+      db.transaction(x => Sql.exec(x,"UPDATE ch_users SET enabled=false WHERE id='a'"))
+      try {
+        List("synthetic","wrong synthetic").foreach { password =>
+          val legacy=intercept[DomainError](Fixtures.signIn(auth,LoginRequest("a",password)))
+          val account=intercept[DomainError](Fixtures.admitted(auth.accountLogin(_,"a",password)))
+          assertEquals(List(legacy,account).map(refused => (refused.code,refused.detail)),List.fill(2)(("unauthorized","invalid credentials")),password.takeWhile(_!=' '))
+        }
+        assertEquals(sessions(),before)
+      } finally db.transaction(x => Sql.exec(x,"UPDATE ch_users SET enabled=true WHERE id='a'"))
+      assertEquals(auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2).user.id,"a")
+      assertEquals(sessions(),before+1)
+    }}.unsafeRunSync()
+  }
+
+  // A sign-out beside a start that ends its session (the open point of the shared library's `endSession`): the route has
+  // resolved the session, a start then ends it, and the sign-out's unit judges again. A start that disabled the user is
+  // answered by the user's row, "session revoked"; one that changed the user's password hash ended the session and left
+  // the user enabled, and the unit finds no session under the row's lock, "session expired or revoked". Both sign-outs,
+  // and the WebSocket's, answer `unauthorized` and remove nothing; no receipt is stored for the refused Logout.
+  List("disabled" -> "session revoked","password" -> "session expired or revoked").foreach { (change,detail) =>
+    test(s"a sign-out whose session a start ended after the route resolved it is refused, unauthorized '$detail' ($change), on the legacy and the account sign-out and the WebSocket's Logout") {
+      (for {
+        c <- Resource.eval(config)
+        db <- database(c)
+      } yield (c,db)).use { case (c,db) => IO.blocking {
+        val auth=new Auth(db,c)
+        val actor=Vector(ponygirls.auth.AccountJson.actor("a"))
+        val file=java.nio.file.Files.createTempFile("chronicle-sign-out-",".hash"); java.nio.file.Files.writeString(file,Password.hash("different synthetic".toCharArray))
+        val changed=change match {
+          case "disabled" => c.copy(users=c.users.map(u => if(u.id=="a") u.copy(enabled=false) else u))
+          case "password" => c.copy(users=c.users.map(u => if(u.id=="a") u.copy(passwordHashFile=file.toString) else u))
+        }
+        try {
+          val identity=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
+          val other=Fixtures.signIn(auth,LoginRequest("b","synthetic"))._2
+          Using.resource(new Database(changed,db.profiles))(_.initialize())
+          val request=ClientEnvelope(UUID.randomUUID(),Operation.Logout())
+          List[() => Any](() => auth.logout(identity),() => auth.accountLogout(identity,actor),() => auth.mutate(identity,request)).foreach { signOut =>
+            val refused=intercept[DomainError](signOut())
+            assertEquals((refused.code,refused.detail),("unauthorized",detail))
+          }
+          assertEquals(db.transaction(x => Sql.one(x,"SELECT count(*) FROM ch_mutations WHERE owner='a' AND request_id=?",request.requestId)(_.getInt(1)).get),0)
+          assertEquals(auth.browser(other).user.id,"b","another user's session is as it was")
+        } finally { java.nio.file.Files.deleteIfExists(file); db.initialize() }
+      }}.unsafeRunSync()
+    }
+  }
+
   /** A pause between the two units of a configured user's sign-in: the first read the directory and ended for want of
     * the password's derivation, which was then made; the second is about to read the directory again. The sign-in holds
     * no transaction and no lock there. The directory's statement is the first of each unit: the pause is taken before

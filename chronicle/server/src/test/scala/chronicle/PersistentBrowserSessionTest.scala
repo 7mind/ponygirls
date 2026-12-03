@@ -258,6 +258,46 @@ class PersistentBrowserSessionTest extends munit.FunSuite {
     } yield () }.unsafeRunSync()
   }
 
+  // Two sign-outs that race for one session (the open point of the shared library's `endSession`: which of its answers
+  // follow a removal). Each route resolves the cookie first, and both units then wait for the session's row. The unit
+  // that takes the row removes the session and answers 200 with the cleared cookie; the other judges the session again
+  // under the row's lock, finds none and answers 401 without a cookie. So exactly one sign-out answers for the
+  // removal, on either route. The same before the sessions moved onto the library: the row's lock, then the re-check.
+  List(("the legacy route twice","/api/logout","/api/logout"),("the account route twice","/api/account/v1/logout","/api/account/v1/logout"),
+      ("the legacy route and the account route","/api/logout","/api/account/v1/logout")).foreach { (what,first,second) =>
+    test(s"two sign-outs of one session held behind its row, $what: one answers 200 and clears the cookie, the other 401 without a cookie, and the session is gone") {
+      fixture(2592000,false).use { f =>
+        def signOut(path: String,cookie: String): IO[Reply] =
+          if(path=="/api/logout") f.browserPost(path,cookie)
+          else f.post(path,List("Host"->java.net.URI.create(f.config.allowedOrigin).getRawAuthority,"Origin"->f.config.allowedOrigin,"Cookie"->cookie,"Content-Type"->"application/json","X-Account-Actor"->ponygirls.auth.AccountJson.actor("a")),"{}")
+        def held(holder: java.sql.Connection,path: String,cookie: String): Resource[IO,cats.effect.FiberIO[Reply]] =
+          Resource.make(signOut(path,cookie).start)(fiber => IO.blocking(holder.rollback()) *> fiber.cancel)
+        for {
+          logged <- f.login
+          replies <- sessionLock(f,logged.cookie).use { holder => held(holder,first,logged.cookie).use { one => for {
+            _ <- awaitBlocked(f,holder,1)
+            both <- held(holder,second,logged.cookie).use { other => for {
+              _ <- awaitBlocked(f,holder,2)
+              _ <- IO.blocking(holder.commit())
+              a <- one.joinWithNever
+              b <- other.joinWithNever
+            } yield List(a,b) }
+          } yield both }}
+          _ <- IO {
+            assertEquals(replies.map(_.status.code).sorted,List(200,401))
+            val (done,refused)=(replies.find(_.status==Status.Ok).get,replies.find(_.status==Status.Unauthorized).get)
+            assert(done.header("Set-Cookie").exists(cookie => cookie.startsWith("chronicle_session=;") && cookie.contains("Max-Age=0")),"the sign-out that removed the session clears the cookie")
+            assertEquals(refused.header("Set-Cookie"),None)
+            assert(refused.body.contains("unauthorized"),"the other is refused as a request without a session")
+          }
+          denied <- f.browserPost("/api/session/refresh",logged.cookie)
+          _ <- IO(assertEquals(denied.status,Status.Unauthorized))
+          _ <- IO.blocking(assertEquals(f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1)).get),0))
+        } yield ()
+      }.unsafeRunSync()
+    }
+  }
+
   test("Effectual GoodCommunication specified: expired disabled removed and password-changed sessions cannot be revived") {
     fixture(2592000,false).use { f =>
       List("expired","disabled","removed","password").traverse_ { mode => for {
