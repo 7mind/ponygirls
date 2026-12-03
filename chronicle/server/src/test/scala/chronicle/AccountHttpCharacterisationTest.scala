@@ -168,7 +168,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
   private def imperativeAccounts(key: java.nio.file.Path,requireApproval: Boolean): AccountsConfig =
     AccountsConfig(true,Some(key.toString),SignupConfig(true,requireApproval,AccountsConfig.defaultMaxUsers),EnrollmentConfig(false,AccountsConfig.defaultEnrollmentTtlSeconds),None,Nil)
   private def clearImperative(database: Database): Unit = database.transaction { c =>
-    List("ch_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
+    List("ponygirls_account_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
     Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
     Sql.exec(c,"DELETE FROM ponygirls_imperative_users")
   }
@@ -198,7 +198,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     }
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()
-      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ch_sessions,ch_mutations CASCADE"))
+      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
       services.database.initialize()
     })
     // Indexing choices outlive a fixture otherwise: every case starts and ends without any.
@@ -355,10 +355,11 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
 
   // The other half, which no case pinned before the credential store's move (slice C1): an in-service (imperative) account's
   // sign-in ends the live session its request presented, its own or another account's. The shared core hands the presented
-  // secret to Chronicle's sessions as `replaced` (ImperativeAccounts.establish), and AccountStore.establish (Auth.scala) runs,
-  // after its insert, `DELETE FROM ch_sessions s USING ch_users u WHERE s.hash=? AND u.id=s.owner AND <the session is live>`,
-  // which names no owner. Both routes hand the secret over: the dispatcher's request (`sessionSecret`) and Auth.legacyLogin
-  // (`previous`). A refused sign-in ends nothing, and no session but the presented one ends.
+  // secret to Chronicle's sessions as `replaced` (ImperativeAccounts.establish), and ChronicleSessions.establish (Auth.scala)
+  // passes it on to the library's, which after its insert ends the session of that secret when it is live, whoever owns
+  // it (before the sessions moved: `DELETE FROM ch_sessions s USING ch_users u WHERE s.hash=? AND u.id=s.owner AND <the
+  // session is live>`, which named no owner). Both routes hand the secret over: the dispatcher's request (`sessionSecret`)
+  // and Auth.legacyLogin (`previous`). A refused sign-in ends nothing, and no session but the presented one ends.
   test("an imperative account's sign-in with a live cookie ends that cookie's session, its own or a configured account's, on both routes; a refused sign-in ends none") {
     fixture(Settings(accounts=true,approval=false,secure=false)).use { f =>
       def account(name: String,password: String,cookie: String): IO[Reply] = f.post("/login",Some(cookie),None,s"""{"login":"$name","password":"$password"}""")
@@ -445,7 +446,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
   test("Retry-After on the sign-in window's 429, the dispatcher's 503 and a 503 raised outside the dispatcher, with its log line") {
     fixture(Settings(accounts=true,approval=false,secure=false)).use { f =>
       val unavailable=failureBody("unavailable")
-      val session="SELECT u.id,u.login FROM ch_sessions s JOIN ch_users u"
+      val session="SELECT * FROM ponygirls_account_sessions WHERE digest=?"
       for {
         name <- IO(username())
         signedUp <- f.signup(name)
@@ -639,10 +640,16 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
         // declared sign-in, sign-up, imperative sign-in, policy without and with a session, profile, e-mail change, user list,
         // indexing read and choice, a wrong password. The imperative core derives nothing from a password inside a transaction
         // (owner decision Q266): the transaction that lacks a derivation is rolled back, and the one that follows the derivation
-        // decides. So the sign-up takes a transaction without a statement before its eleven statements (it asks for the hash
-        // first), and the imperative sign-in, right or wrong, one with two statements (its owner's lock, its row) before its
-        // three. The declared sign-in is Chronicle's own: one transaction, its verification inside.
-        assertEquals((all:+wrong).map((_,seen) => work(seen)),List((1,3),(2,11),(2,5),(0,0),(1,1),(2,4),(2,5),(2,7),(2,7),(2,11),(2,5)))
+        // decides. So the sign-up takes a transaction without a statement before its statements (it asks for the hash
+        // first), and the imperative sign-in, right or wrong, one that takes its owner's locks and reads its row before the
+        // one that decides. The declared sign-in is the library's, in Chronicle's transactions: one that reads the directory
+        // and the user's projection row and ends for want of the derivation, and one that reads both again, takes the owner's
+        // exclusion, reads the fingerprint and inserts the session. Since the sessions are the library's rows (migration 034),
+        // the session of a request is resolved by the directory, the session's row, for a declared owner its fingerprint,
+        // and the projection row, where it was one statement; a sign-in also reads the directory, and Chronicle's sessions
+        // for the core take the library's exclusion beside the owner's mutex and read the projection row before a session
+        // is written. Before that move the numbers were (1,3),(2,11),(2,5),(0,0),(1,1),(2,4),(2,5),(2,7),(2,7),(2,11),(2,5).
+        assertEquals((all:+wrong).map((_,seen) => work(seen)),List((2,7),(2,16),(2,10),(0,0),(1,3),(2,9),(2,10),(2,14),(2,10),(2,14),(2,7)))
       }
     } yield () }.unsafeRunSync()
   }

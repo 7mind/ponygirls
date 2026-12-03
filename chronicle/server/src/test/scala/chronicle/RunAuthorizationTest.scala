@@ -167,14 +167,14 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
       for {
         _ <- IO.blocking(db.transaction { c =>
           val lifetime=if(change=="expired revival") "-interval '1 second'" else "+interval '1 day'"
-          Sql.exec(c,s"INSERT INTO ch_sessions VALUES(?,?,clock_timestamp()$lifetime)",hash,"a")
+          Fixtures.plantSession(c,"a",hash,s"clock_timestamp()$lifetime")
         })
         stamp <- f.authorization.capture(f.identity)
         _ <- IO.blocking(db.transaction { c => change match {
-          case "hash change" => Sql.exec(c,"UPDATE ch_sessions SET hash=? WHERE hash=?",Wire.hash(Wire.secret()),hash)
-          case "owner change" => Sql.exec(c,"UPDATE ch_sessions SET owner=? WHERE hash=?","c",hash)
-          case "expiry reduction" => Sql.exec(c,"UPDATE ch_sessions SET expires=clock_timestamp()+interval '1 hour' WHERE hash=?",hash)
-          case "expired revival" => Sql.exec(c,"UPDATE ch_sessions SET expires=clock_timestamp()+interval '1 day' WHERE hash=?",hash)
+          case "hash change" => Sql.exec(c,"UPDATE ponygirls_account_sessions SET digest=? WHERE digest=?",Wire.hash(Wire.secret()),hash)
+          case "owner change" => Sql.exec(c,"UPDATE ponygirls_account_sessions SET owner=? WHERE digest=?","c",hash)
+          case "expiry reduction" => Sql.exec(c,"UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()+interval '1 hour' WHERE digest=?",hash)
+          case "expired revival" => Sql.exec(c,"UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()+interval '1 day' WHERE digest=?",hash)
         }})
         rejected <- f.authorization.verify(stamp).attempt
         _ <- IO(rejected match {
@@ -189,10 +189,11 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
 
   // Pinned before the credential store's move (slice C1; row 9 of section 3 of its design). The deletion of a session, and of
   // what the account operations here do that alone, advances the security epoch: by one for each deleted row, inside the
-  // deleting transaction (009_transient_security_epoch.sql: `CREATE TRIGGER ch_security_sessions AFTER DELETE ON ch_sessions
-  // FOR EACH ROW EXECUTE FUNCTION ch_advance_security_epoch()`). A sign-out is one deletion (Auth.logout: `DELETE FROM
-  // ch_sessions WHERE hash=? AND owner=?`). A configured user's sign-in inserts a row, a renewal locks and reads one, and a
-  // mint and a revocation write `ch_tokens`, which has no trigger.
+  // deleting transaction (034_shared_sessions.sql: `CREATE TRIGGER ch_security_sessions AFTER DELETE ON
+  // ponygirls_account_sessions FOR EACH ROW EXECUTE FUNCTION ch_advance_security_epoch()`; before the sessions moved, the
+  // same trigger on ch_sessions). A sign-out is one deletion (Auth.logout: the library's `DELETE FROM
+  // ponygirls_account_sessions WHERE digest=?`). A configured user's sign-in inserts a row, a renewal locks and reads one,
+  // and a mint and a revocation write `ch_tokens`, which has no trigger.
   test("a session's deletion alone advances the security epoch: the sign-out of an unrelated session by one, which invalidates captured authority; a statement by one for each row it deletes, inside its transaction; a sign-in, a renewal, a mint, a revocation and a token list by nothing") { withDatabaseFixture { (f,db) =>
     val auth=new Auth(db,Fixtures.config())
     def epoch(): Long = db.transaction(SecurityEpoch.current)
@@ -220,9 +221,9 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
         List.fill(2)(Fixtures.signIn(auth,LoginRequest("c","synthetic")))
         db.transaction { c =>
           val first=SecurityEpoch.current(c)
-          val deleted=Sql.exec(c,"DELETE FROM ch_sessions WHERE owner='c'")
+          val deleted=Sql.exec(c,"DELETE FROM ponygirls_account_sessions WHERE owner='c'")
           val second=SecurityEpoch.current(c)
-          val none=Sql.exec(c,"DELETE FROM ch_sessions WHERE owner='c'")
+          val none=Sql.exec(c,"DELETE FROM ponygirls_account_sessions WHERE owner='c'")
           (deleted,second-first,none,SecurityEpoch.current(c)-second)
         }
       }
@@ -238,7 +239,7 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
 
   test("GoodCommunication: natural session expiry is checked even when the security epoch is unchanged") { withDatabaseFixture { (f,db) =>
     for {
-      _ <- IO.blocking(db.transaction(c => Sql.exec(c,"UPDATE ch_sessions SET expires=now()+interval '500 milliseconds' WHERE hash=?",f.identity.credentialHash)))
+      _ <- IO.blocking(db.transaction(c => Sql.exec(c,"UPDATE ponygirls_account_sessions SET expires_at=now()+interval '500 milliseconds' WHERE digest=?",f.identity.credentialHash)))
       stamp <- f.authorization.capture(f.identity)
       _ <- IO.sleep(600.millis)
       unchanged <- IO.blocking(db.transaction(SecurityEpoch.current))
@@ -255,7 +256,7 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
 
   test("GoodCommunication: reassigning a stored session hash cannot change a run's principal") { withDatabaseFixture { (f,db) =>
     for {
-      _ <- IO.blocking(db.transaction(c => Sql.exec(c,"UPDATE ch_sessions SET owner=? WHERE hash=?","c",f.identity.credentialHash)))
+      _ <- IO.blocking(db.transaction(c => Sql.exec(c,"UPDATE ponygirls_account_sessions SET owner=? WHERE digest=?","c",f.identity.credentialHash)))
       result <- f.authorization.capture(f.identity).attempt
       _ <- IO(result match {
         case Left(error: DomainError) => assertEquals(error.code,"unauthorized")

@@ -116,6 +116,9 @@ object ClickHouseFixture {
     }
     val what = if (held.nonEmpty) held.get else if (selected.contains(" FROM segs WHERE n2 = ")) "open segments" else if (selected.contains(" FROM revs WHERE position(")) "extents of revisions"
       else if (selected.contains(" FROM vers WHERE ")) "runs of the lineage's versions" else if (selected.contains(" FROM parts WHERE s2 != ''")) "parts that name vectors"
+      else if (selected.startsWith("SELECT count() AS collectors FROM c")) "collectors of an owner" else if (selected.contains("count() OVER () AS seen")) "a page of rows" else if (selected.contains("position(fold, {needle:String})")) "find" else if (selected.startsWith("SELECT ordinal, message_id FROM ch_messages WHERE")) "ids of a page"
+      else if (selected.contains(" AS valid, ")) "the anchor's message" else if (selected.contains(" AS remaining ")) "messages beside the anchor"
+      else if (selected.contains(" AS excerpt FROM ")) (if (selected.contains(" AS cost FROM (")) "costs of excerpts" else "excerpts")
       else if (selected.startsWith("SELECT body FROM jobs WHERE n1 IN")) "unfinished jobs" else if (selected.contains(" FROM q WHERE n1 = 1")) "candidates"
       else if (selected.contains("base64Encode(substring(value")) "a window of a value"
       else if (selected.startsWith("SELECT ordinal, value ")) "values"
@@ -208,19 +211,103 @@ object ClickHouseAdapter extends StoreAdapter {
     * the reads of a session's description and messages and the status page (slice A1); jobs, with their claims in
     * both orders, the operations of a claim, the failure records and holds, the annotation ledger and the accepted
     * work of a run (slice A2). */
-  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications)
+  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context)
   /** A piece is found by a search when a published generation holds it: a publication has no last phase here. */
   override val lastPhase: Boolean = false
   def store(config: Config)(run: ContractStore => Unit): Unit = ClickHouseFixture { fixture =>
     // The fault a case asks of its store is raised in every archive opened on it afterwards: one seam for all of them.
     val faults = new StoreFaults
     def opened(): ClickHouseStorage = fixture.storage(fixture.engine(), config, fixture.limits, faults)
-    val store = new ClickHouseStore(config, opened(), () => opened(), faults)
+    // Another deployment on the store: a storage of another catalog over the same database, which no start of its own
+    // prepared (ContractStore.activityOf).
+    val store = new ClickHouseStore(config, opened(), () => opened(), faults, catalog => new ClickHouseStorage(fixture.engine(), config, catalog, global, fixture.limits, faults))
     store.lifecycle.start(store.declaration(config), _ => ())
     run(store)
   }
-  def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = throw new NotBuilt("ActivityIndex", "A4a")
-  def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = throw new NotBuilt("ExpressionHintStore", "A4a")
+  /** Activity over a store that holds what `seed` plants: its heads, each a source with a row for every revision up
+    * to its head (a tombstoned one is not listed under its owner, as a purge leaves it), its jobs as their rows keep
+    * them, its collectors' reports; the users of the configuration, the seed's disabled ones disabled. The index
+    * observes at the seed's instant. */
+  def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = ClickHouseFixture { fixture =>
+    val config = Fixtures.config()
+    val catalog = IndexProfileCatalog.current(config)
+    val storage = fixture.storage(fixture.engine(), config, fixture.limits)
+    storage.start(ArchiveDeclaration.of(config, catalog), _ => ())
+    seed.disabled.foreach(user => storage.writing(Users.enable(_, user, false)))
+    storage.writing { view =>
+      seed.heads.foreach { head =>
+        val epoch = UUID.randomUUID()
+        (1 to head.revision).foreach { revision =>
+          val request = Fixtures.snapshot().copy(source = ActivityTestData.source(head, revision), metadata = ActivityTestData.metadata(head, revision), completion = Completion.Quiescent, redacted = false,
+            messages = Nil, files = Nil)
+          view.put(RevRow.row(StoredRevision(head.id, revision, UUID.randomUUID(), epoch, 0, 0, 0, 0L, 0L, Nil, "0" * 64, None, None, RevRow.described(request), chronicle.Wire.parse(EpochWriter.envelope(request)))))
+        }
+        view.put(SrcRow.row(StoredSource(head.id, head.owner, s"seed-${head.id}", head.revision, epoch, None, head.tombstone)))
+        if (!head.tombstone) view.put(SrcByRow.row(HeadDescription(head.owner, head.id, head.revision, 0, ActivityTestData.activity(head, head.revision).map(_.toString), "")))
+      }
+    }
+    seed.jobs.grouped(200).foreach(jobs => storage.writing { view =>
+      jobs.foreach(job => seed.heads.find(_.id == job.info.sessionId).foreach { head =>
+        JobRows.put(view, StoredJob(job.info.id, job.info.sessionId, head.owner, job.info.revision, job.profile, job.info.state, 1L, UUID.randomUUID(), job.info.attempts, job.lease.map(_.toEpochMilli),
+          job.info.error, job.info.failureStage.map(_.toString), job.info.completedWindows, job.info.totalWindows, 0L, 0L, None, None, 0))
+      })
+    })
+    storage.writing(view => seed.reports.foreach(report => view.put(CollectorRow.row(StoredReport(report.owner, report.value, report.received)))))
+    run(new ClickHouseActivity(storage, catalog, ActivityClaimOrderView.of(config), Clock.fixed(seed.observedAt, java.time.ZoneOffset.UTC)))
+  }
+  /** The hints of an expression over a store that holds what `seed` plants of what this storage has: its heads with
+    * every revision's description and time (a tombstoned one is not listed under its owner), its jobs with their
+    * reasons, its collectors' reports, every user of the seed with the seed's target profile, the disabled ones disabled. Not
+    * planted: the tags of a head's published generation (publications, slice A3) and what is shared (groups, slice
+    * A5); the cases that assert either are registered with those parts. The index observes at the seed's instant. */
+  def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = ClickHouseFixture { fixture =>
+    val config = Fixtures.config()
+    val catalog = IndexProfileCatalog.current(config)
+    val storage = fixture.storage(fixture.engine(), config, fixture.limits)
+    storage.start(ArchiveDeclaration.of(config, catalog), _ => ())
+    val clock = Clock.fixed(HintTestData.now, java.time.ZoneOffset.UTC)
+    def revision(view: ponygirls.clickhouse.WriteView, head: UUID, epoch: UUID, of: HintTestData.Revision): Unit = {
+      val request = Fixtures.snapshot().copy(source = of.source, metadata = of.metadata, completion = Completion.Quiescent, redacted = false, messages = Nil, files = Nil)
+      view.put(RevRow.row(StoredRevision(head, of.number, UUID.randomUUID(), epoch, 0, 0, 0, 0L, 0L, Nil, "0" * 64, None, Some(of.time), RevRow.described(request), chronicle.Wire.parse(EpochWriter.envelope(request)))))
+    }
+    def reported(view: ponygirls.clickhouse.WriteView, owner: String, collector: String, received: Instant): Unit = view.put(CollectorRow.row(StoredReport(owner,
+      CollectorProgressUpdate(collector, 1L, UUID.randomUUID(), CollectorPhase.Uploading, received.toString, CollectorCounters(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0L), 0L, 0L, None, None), received)))
+    val epochs = seed.heads.map(head => head.id -> UUID.randomUUID()).toMap
+    storage.writing { view =>
+      // The seed's users that the configuration does not declare are users of the store all the same, enabled.
+      val known = Users.all(view).map(_.id).toSet
+      seed.users.filterNot(known).foreach(user => Users.put(view, None, StoredUser(user, user, true, false, "seeded")))
+      seed.users.foreach(user => view.put(TargetRow.row(user -> OwnerTarget(HintTestData.target, 0L))))
+      seed.heads.foreach { head =>
+        head.revisions.foreach(revision(view, head.id, epochs(head.id), _))
+        view.put(SrcRow.row(StoredSource(head.id, head.owner, s"seed-${head.id}", head.current.number, epochs(head.id), None, head.tombstone)))
+        if (!head.tombstone) view.put(SrcByRow.row(HeadDescription(head.owner, head.id, head.current.number, 0, Some(head.current.time), "")))
+      }
+      seed.jobs.foreach(job => seed.heads.find(_.id == job.session).foreach(head =>
+        JobRows.put(view, StoredJob(job.id, job.session, head.owner, job.revision, job.profile, JobState.Failed, 1L, UUID.randomUUID(), 1, None, Some(job.reason), None, 0, None, 0L, 0L, None, None, 0))))
+      seed.reports.foreach(report => reported(view, report.owner, report.collector, report.received))
+    }
+    seed.disabled.foreach(user => storage.writing(Users.enable(_, user, false)))
+    var heads = seed.heads.map(head => head.id -> head).toMap
+    run(new HintFixture {
+      val index: ExpressionHintIndex = new CorpusExpressionHintIndex(new ClickHouseExpressionHints(storage, new ClickHouseActivity(storage, catalog, ActivityClaimOrderView.of(config), clock), clock))
+      def sharing(reader: String, owner: String, enabled: Boolean): Unit = throw new NotBuilt("groups and their members", "A5")
+      def enabled(user: String, value: Boolean): Unit = storage.writing(Users.enable(_, user, value))
+      def purge(id: UUID): Unit = throw new NotBuilt("OwnerMutations.purge", "A5")
+      def append(id: UUID, project: String): Unit = {
+        val head = heads(id)
+        val next = head.current.copy(number = head.current.number + 1, metadata = head.current.metadata.copy(project = Some(project)))
+        heads = heads.updated(id, head.copy(revisions = head.revisions :+ next))
+        storage.writing { view =>
+          revision(view, id, epochs(id), next)
+          view.put(SrcRow.row(StoredSource(id, head.owner, s"seed-$id", next.number, epochs(id), None, head.tombstone)))
+          if (!head.tombstone) view.put(SrcByRow.row(HeadDescription(head.owner, id, next.number, 0, Some(next.time), "")))
+        }
+      }
+      def report(owner: String, collector: String): Unit = storage.writing(reported(_, owner, collector, HintTestData.now))
+      def target(owner: String, profile: String): Unit = storage.writing(_.put(TargetRow.row(owner -> OwnerTarget(profile, 1L))))
+    })
+  }
   /** The bound of a case of a contract suite on this leg: 5 minutes (owner decision Q323: the bound of Chronicle's
     * contract suites is a value of the leg, munit's 30 s on the in-memory and the PostgreSQL leg as before, and on this
     * leg Q265's and Q297's value). munit fails a case that outlasts its bound and reports it when the case's body ends.
@@ -238,7 +325,8 @@ object ClickHouseAdapter extends StoreAdapter {
 
 /** One started store for one case. What a case arranges or observes beside the ports is read and written through the
   * storage's own units and building blocks, in this file and not in the suites. */
-final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, another: () => ClickHouseStorage, faults: StoreFaults = new StoreFaults) extends ContractStore {
+final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, another: () => ClickHouseStorage, faults: StoreFaults = new StoreFaults,
+  deployment: IndexProfileCatalog => ClickHouseStorage = _ => throw new IllegalStateException("this store's fixture opens no other deployment")) extends ContractStore {
   private def later(what: String, slice: String): Nothing = throw new NotBuilt(what, slice)
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
   val epochs: AccessEpochs = storage
@@ -416,9 +504,12 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   def search: SearchIndex = later("SearchIndex", "A4b")
   def archiveIndex: ArchiveIndex = later("ArchiveIndex", "A4b")
   def searchRows: SearchRows = later("SearchIndex", "A4b")
-  def collectors: CollectorProgressStore = later("CollectorProgressStore", "A4a")
-  def activity(view: ActivityClaimOrderView, clock: Clock): ActivityIndex = later("ActivityIndex", "A4a")
-  def activityOf(catalog: IndexProfileCatalog)(run: ((ActivityClaimOrderView, Clock) => ActivityIndex) => Unit): Unit = later("ActivityIndex", "A4a")
+  val collectors: CollectorProgressStore = new ClickHouseCollectorProgress(storage)
+  def activity(view: ActivityClaimOrderView, clock: Clock): ActivityIndex = new ClickHouseActivity(storage, catalog, view, clock)
+  def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView, Clock) => ActivityIndex) => Unit): Unit = {
+    val other = deployment(executed)
+    run((view, clock) => new ClickHouseActivity(other, executed, view, clock))
+  }
   // The account plane and the owner's mutations (A5).
   def reindex: OwnerReindex = later("OwnerReindex", "A5")
   def share(owner: String, reader: String): Unit = later("groups and their members", "A5")

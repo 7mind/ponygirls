@@ -5,7 +5,9 @@
 #     a token RetryJob receipt; base CLI × tree server: settings, tokens list/mint/revoke (the scoped and an unrelated
 #     token), whoami --auth bearer with a scoped token — all unchanged (typed scopes only, no header);
 #   base server, same configuration: refuses to start (OperateJobs is not a scope it knows);
-#   base server, OperateJobs removed from configuration (the rollback): starts, keeps the configured token's id and
+#   base server, OperateJobs removed from configuration: refuses to start in its migrate stage (the tree server moved the
+#     browser sessions onto the shared account tables, migration 034); then scripts/down-034-shared-sessions.sql;
+#   base server again (the rollback): starts, keeps the configured token's id and
 #     creation time, lists tokens, revokes an issued scoped token, reads both receipts, accepts the scoped tokens as Read,
 #     answers /api/jobs/v1 with a 404 without a Failure body; tree CLI × base server: the job commands with --auth bearer
 #     exit 6 with the old-server text (also the mutations: definitive, not uncertain), a mint of OperateJobs exits 2;
@@ -27,9 +29,10 @@ set -euo pipefail
 : "${BASE_SERVER:?set BASE_SERVER to the server executable built from dca197e2}"
 : "${BASE_CLI:?set BASE_CLI to the chronicle CLI built from dca197e2}"
 : "${PONYGIRLS_OWNED_FIXTURE_ROOT:?run via the owned with-service-postgres wrapper}"
+command -v psql >/dev/null || { echo 'psql (the with-service-postgres wrapper) is required' >&2; exit 2; }
 cd "$(dirname "$0")/../.."
 exec python3 -c "$(cat <<'PY'
-import hashlib, json, os, secrets, signal, socket, subprocess, tempfile, time, urllib.error, urllib.request, uuid
+import hashlib, json, os, re, secrets, signal, socket, subprocess, tempfile, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
 TREE_SERVER, TREE_CLI = Path(os.environ['CHRONICLE_SERVER']).resolve(strict=True), Path(os.environ['CHRONICLE_CLI']).resolve(strict=True)
@@ -93,6 +96,23 @@ class Server:
                 os.killpg(self.process.pid, signal.SIGKILL)
                 self.process.wait(timeout=5)
         self.log.close()
+
+
+def down034():
+    """The way back of migration 034 (the browser sessions' move onto the shared account tables), as the operator runs it
+    with the server stopped: the preflight, then the apply with the plan the preflight printed. The base server cannot
+    start on a database whose sessions have moved until this has run (docs/operations.md)."""
+    jdbc = re.fullmatch(r'jdbc:postgresql://([^:/]+):(\d+)/([^?]+).*', DATABASE['jdbcUrl'])
+    env = dict(os.environ, PGPASSWORD=Path(DATABASE['passwordFile']).read_text().strip())
+    base = ['psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-h', jdbc.group(1), '-p', jdbc.group(2), '-U', DATABASE['user'], '-d', jdbc.group(3)]
+    script = ['-f', 'chronicle/scripts/down-034-shared-sessions.sql']
+    preflight = subprocess.run(base + script, env=env, capture_output=True, text=True, timeout=60)
+    printed = dict(line.split('|', 1) for line in preflight.stdout.splitlines() if '|' in line)
+    check('down-034: the preflight completes on the moved database', preflight.returncode == 0 and printed.get('DOWN034.result') == 'preflight-complete', preflight.stdout + preflight.stderr)
+    applied = subprocess.run(base + ['-v', 'mode=apply', '-v', 'apply_irreversible=yes', '-v', f'confirm_database={jdbc.group(3)}', '-v', f"expect_plan={printed['DOWN034.plan']}"] + script,
+                             env=env, capture_output=True, text=True, timeout=60)
+    check('down-034: applied', applied.returncode == 0 and applied.stdout.splitlines()[-1:] == ['DOWN034.result|applied'], applied.stdout + applied.stderr)
+    print('   down-034:', {key: value for key, value in printed.items() if key.startswith('DOWN034.sessions')}, flush=True)
 
 
 def post(origin, path, token, body):
@@ -204,8 +224,16 @@ def main():
             check('base server: a configuration naming OperateJobs refuses the start at the configuration stage', refused.returncode != 0 and b'config' in log.read_bytes(), log.read_text()[-2000:])
             print('   base server refusal:', [line for line in log.read_text().splitlines() if 'config' in line][:2], flush=True)
 
-            # Without OperateJobs the base server starts on the same database.
+            # Without OperateJobs the base server passes its configuration stage, and is refused by the database: the tree
+            # server moved the browser sessions (migration 034) and left a view under the name of the base server's table.
             base_config, base = config('base', ['Read'])
+            log = root / 'base-moved.log'
+            with log.open('x') as output:
+                moved = subprocess.run([str(BASE_SERVER), 'serve-standby', str(base_config)], env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, timeout=REFUSAL_SECONDS)
+            check('base server: refuses to start on a database whose sessions have moved, in its migrate stage', moved.returncode != 0 and b'stage=migrate' in log.read_bytes(), log.read_text()[-2000:])
+            print('   base server refusal:', [line for line in log.read_text().splitlines() if 'stage=migrate' in line][:2], flush=True)
+            # The way back, then the base server starts on the same database.
+            down034()
             servers.append(Server(root, 'base', BASE_SERVER, base_config, env))
             login(BASE_CLI, base, 'base-cli')
             tokens = listed(BASE_CLI, base, 'base-cli')

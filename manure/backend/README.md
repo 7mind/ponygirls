@@ -298,7 +298,7 @@ the implementation PostgreSQL has.
 Suites that state behaviour of the service run on both stores, each an abstract `…Contract(postgres: Boolean)` with a
 memory and a PostgreSQL suite: `ArtifactsContract`, `AccountsContract`, `CatalogueContract`, `SearchContract`,
 `IndexingPreferenceSearchContract` (the started service with its worker, across restarts), `HttpContract`,
-`AccountHttpContract` (these two under the guard of owner decision Q266, `ponygirls.auth.DerivationsOutsideUnits`: the
+`AccountHttpContract` (this suite and `AccountsContract` under the guard of owner decision Q266, `ponygirls.auth.DerivationsOutsideUnits`: the
 fixture counts every unit of work of both ports, and a case in which PBKDF2 is computed on a thread that is running
 one fails, and so does one in which the planes' test hasher, which both suites pass through `UnitsOpen.hasher`, hashes
 or checks there), and for the payload root `RootBindingContract` (what the two root ports state),
