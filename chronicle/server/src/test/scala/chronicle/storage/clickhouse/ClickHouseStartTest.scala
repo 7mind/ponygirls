@@ -155,14 +155,16 @@ final class ClickHouseStartTest extends munit.FunSuite {
     val token = StaticTokenConfig(UUID.randomUUID(), "a", "synthetic", List(Scope.Read), Files.createTempDirectory("chronicle-test-").resolve("absent").toString)
     assertEquals(code(storage.start(declared(changed.copy(staticTokens = List(token))), reported)), "config")
     unchanged("unreadable tokens")
-    // A login another user holds: declared with it, and no longer declared.
+    // A login another user holds. Declared with it: two declared users with one login are refused by the declaration's
+    // rule, `config`, before a row is put (DeclaredDirectoryRule; until the start applied the rule, the store refused
+    // this one too, a Fault "login-held"). No longer declared: the store's own refusal.
     val twice = users(user => if (user.id == "b") user.copy(enabled = false) else if (user.id == "c") user.copy(login = "a") else user)
     val retained = declared(config.copy(users = config.users.filterNot(_.id == "c").map(user => if (user.id == "b") user.copy(login = "c") else user)))
-    List("declared with it" -> twice, "no longer declared" -> retained).foreach { (what, declaration) =>
-      val failure = intercept[StorageFailure](storage.start(declaration, reported))
-      assertEquals((failure.failureClass, failure.state), (StorageFailureClass.Fault, Some("login-held")), what)
-      unchanged(what)
-    }
+    assertEquals(code(storage.start(twice, reported)), "config")
+    unchanged("declared with it")
+    val failure = intercept[StorageFailure](storage.start(retained, reported))
+    assertEquals((failure.failureClass, failure.state), (StorageFailureClass.Fault, Some("login-held")), "no longer declared")
+    unchanged("no longer declared")
     // A registered profile and a registered space that the declaration describes otherwise.
     val profile = base.profiles.preferred
     val another = io.circe.Json.obj("another" -> io.circe.Json.fromInt(1))
