@@ -6,6 +6,7 @@ import java.sql.{Connection,SQLException}
 import java.nio.file.Path
 import cats.effect.{IO,Resource}
 import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountSession,AccountSessions,AccountFailure,AccountOutcome,AccountRejection,AccountReply,AccountRequest,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,FailurePath,IdentityHistory,IndexingAccountTransactions,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,LoginDecision,PasswordDerivations,PasswordHasher,SignedIn,TotpVault}
+import ponygirls.auth.{AccountEffects,AccountInstallation,AccountRules,AccountSql,AccountSqlOperations,BearerForm,OwnerTokens,SharedAccountSessions,TokenIds}
 
 /** Outcome of a password login. A rejection of an imperative account is a value: the transaction that counted
   * the failed attempt commits before the caller answers or raises it. */
@@ -36,11 +37,13 @@ final class AccountPlane private (val access: Option[ImperativeAccess],val decla
   val api = new ImperativeAccountApi(limiter,gate,Auth.derivations)
 }
 object AccountPlane {
-  /** `clock`: the clock of Chronicle's wiring, which the window reads. */
-  def resource(config: Config,access: Option[ImperativeAccess],clock: java.time.Clock): Resource[IO,AccountPlane] = for {
-    declared <- Resource.eval(IO.blocking(access.fold(DeclaredUsers.directory(DeclaredUsers.load(config)))(_.declared)))
+  /** `declared`: the declared users as the process's `Auth` has them (`Auth.declared`), read here when `Auth` has not
+    * read them yet, so that the plane and `Auth` judge by one declaration. `clock`: the clock of Chronicle's wiring,
+    * which the window reads. */
+  def resource(access: Option[ImperativeAccess],declared: => DeclaredDirectory,clock: java.time.Clock): Resource[IO,AccountPlane] = for {
+    directory <- Resource.eval(IO.blocking(declared))
     gate <- CredentialGate.resource
-  } yield new AccountPlane(access,declared,new AttemptLimiter(AttemptLimiter.Capacity,AttemptLimiter.RequestsPerAddress,clock),gate)
+  } yield new AccountPlane(access,directory,new AttemptLimiter(AttemptLimiter.Capacity,AttemptLimiter.RequestsPerAddress,clock),gate)
 }
 object DeclaredUsers {
   /** The configured users with the password hashes of their hash files. */
@@ -60,37 +63,71 @@ object DeclaredUsers {
     configured.collect { case (user,_) if user.admin => user.id }.toSet)
 }
 
-/** Chronicle's ports of the shared imperative-account core, on the caller's transaction. `ch_sessions` holds the
-  * browser sessions; `ch_users` is the effective directory, so an imperative account that has been active has a
-  * projection row there, and every row of it — configured, disabled or removed from configuration — is a
-  * retained identity that no new account may take. */
-private final class AccountStore(c: Connection,profile: String,pinBrowserSession: Boolean) extends AccountSessions with IdentityHistory {
-  import AccountStore.*
-  def lockOwners(declarative: Vector[String],imperative: Vector[String]): Unit =
+/** Chronicle on the shared account library (ponygirls.auth), whose table `ponygirls_account_sessions` holds Chronicle's
+  * browser sessions since migration 034 (docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md).
+  *
+  * '''The rules.''' An installation sweeps (AccountInstallation.Sweeping): a start ends every stored session that is not
+  * live under the directory it installs, the sessions of imperative accounts while the master switch is off among them.
+  * The three rules of tokens are stated for the tokens' own move, until which no token is a row of the library: nothing
+  * revokes a token for its owner's state (Gated: the installation reads and changes no token), an issued token's id is a
+  * UUID, and no list of scopes is admitted, so that nothing issues a token there before Chronicle states its scopes.
+  *
+  * '''The effects''' of a unit that serves a request are none: on PostgreSQL the triggers of migration 034 advance the
+  * security epoch in the transaction of every removal of a session, whoever removes it. A start's installation writes
+  * the projection in `installing` (PostgresLifecycle). */
+private[chronicle] object ChronicleAccounts {
+  val rules: AccountRules = AccountRules(_ => false,TokenIds.Uuid,OwnerTokens.Gated,BearerForm.Canonical,AccountInstallation.Sweeping)
+  /** The library's operations on the connection of a unit that serves a request. */
+  val serving: AccountSqlOperations = AccountSql.under(rules)
+  /** The same operations for a unit that installs: `effects` is told `installing`. */
+  def installing(effects: AccountEffects): AccountSqlOperations = AccountSql.under(rules,effects)
+}
+/** The projection of the directory, `ch_users`, as a unit reads it: one row for each user that was ever declared or
+  * active, with `enabled`, written in the unit of the account change it mirrors (a start's installation, the imperative
+  * core through ChronicleSessions). Chronicle judges every credential by the library's answer and by this row: a row
+  * that any writer disabled refuses its user's sessions and tokens at once, so that the stricter of the two decides. */
+private object Projection {
+  /** Whether the user's row is enabled, read without a lock: a plain check. */
+  def enabled(c: Connection,id: String): Boolean = Sql.one(c,"SELECT 1 FROM ch_users WHERE id=? AND enabled",id)(_ => true).nonEmpty
+  /** The login of the user's enabled row. */
+  def login(c: Connection,id: String): Option[String] = Sql.one(c,"SELECT login FROM ch_users WHERE id=? AND enabled",id)(_.getString(1))
+}
+
+/** Chronicle's sessions for the shared imperative-account core, on the caller's transaction: Chronicle's part of each
+  * call, and the library's sessions (SharedAccountSessions over `ponygirls_account_sessions`), to which the call passes
+  * on. `ch_users` is the projection of the directory, so an imperative account that has been active has a row there,
+  * and every row of it — configured, disabled or removed from configuration — is a retained identity that no new
+  * account may take. `directory` reads the merged directory on the connection; it is read again on every call, because
+  * an operation changes it within its transaction. With `pinBrowserSession` (the indexing transactions) the actor's
+  * session and its user's row are held until the commit.
+  *
+  * The order of what a unit takes (the design's 2.9): Chronicle's mutation mutex of an owner, the library's exclusion of
+  * the owner, the projection row, the session's row. */
+private final class ChronicleSessions(c: Connection,profile: String,pinBrowserSession: Boolean,directory: () => Vector[AccountUser]) extends AccountSessions with IdentityHistory {
+  import ChronicleSessions.*
+  private val library=new SharedAccountSessions(c,identity,directory,ChronicleAccounts.rules)
+  /** Chronicle's mutation mutex of each owner first, so that an operation of the core and a mutation of one owner never
+    * overlap; then the library's exclusion. */
+  def lockOwners(declarative: Vector[String],imperative: Vector[String]): Unit = {
     (declarative.sorted++imperative.sorted).foreach(owner => Sql.lock(c,s"mutation:$owner"))
-  def sessionOwner(secret: String): Option[String] = Sql.one(c,"SELECT owner FROM ch_sessions WHERE hash=?",Wire.hash(secret))(_.getString(1))
-  def live(session: AccountCredential): Boolean = {
+    library.lockOwners(declarative,imperative)
+  }
+  /** The library's answer: only for a canonical secret whose owner is in the directory. */
+  def sessionOwner(secret: String): Option[String] = library.sessionOwner(secret)
+  def live(session: AccountCredential): Boolean =
     // Legacy logout takes the user row and then the session row, without the owner advisory lock.
-    val pinned = !pinBrowserSession || (
-      Sql.one(c,"SELECT 1 FROM ch_users WHERE id=? AND enabled FOR SHARE",session.userId)(_ => true).nonEmpty &&
-      Sql.one(c,"SELECT 1 FROM ch_sessions WHERE hash=? AND owner=? FOR UPDATE",session.digest,session.userId)(_ => true).nonEmpty)
-    pinned && Sql.one(c,s"SELECT 1 FROM ch_sessions s JOIN ch_users u ON u.id=s.owner WHERE s.hash=? AND s.owner=? AND $liveSession",session.digest,session.userId)(_ => true).nonEmpty
-  }
+    if(pinBrowserSession) Sql.one(c,"SELECT 1 FROM ch_users WHERE id=? AND enabled FOR SHARE",session.userId)(_ => true).nonEmpty && ChronicleAccounts.serving.pin(c,directory(),session)
+    else ChronicleAccounts.serving.live(c,directory(),session) && Projection.enabled(c,session.userId)
+  /** Refused `unavailable` unless the projection row is enabled, before the library writes the session. */
   def establish(user: AccountUser,replaced: Option[String]): AccountSession = {
-    val secret=Wire.secret(); val hash=Wire.hash(secret)
-    exactlyOne(Sql.exec(c,"INSERT INTO ch_sessions(hash,owner) SELECT ?,id FROM ch_users WHERE id=? AND enabled",hash,user.id))
-    replaced.foreach(previous => Sql.exec(c,s"DELETE FROM ch_sessions s USING ch_users u WHERE s.hash=? AND u.id=s.owner AND $liveSession",Wire.hash(previous)))
-    AccountSession(AccountStore.credential(user.id,hash),secret)
+    if(!Projection.enabled(c,user.id)) throw AccountFailure("unavailable")
+    library.establish(user,replaced)
   }
-  // Startup takes `ch_users` rows before `ch_sessions` rows; so does every deletion here.
+  // Startup takes `ch_users` rows before the sessions' rows; so does every removal here.
   private def lockUser(id: String): Option[String] = Sql.one(c,"SELECT credential FROM ch_users WHERE id=? FOR NO KEY UPDATE",id)(_.getString(1))
   def revokeSessions(userId: String,keep: Option[AccountCredential]): Unit = {
     lockUser(userId)
-    keep.filter(_.userId==userId) match {
-      case Some(kept) => Sql.exec(c,"DELETE FROM ch_sessions WHERE owner=? AND hash<>?",userId,kept.digest)
-      case None => Sql.exec(c,"DELETE FROM ch_sessions WHERE owner=?",userId)
-    }
-    ()
+    library.revokeSessions(userId,keep)
   }
   /** Issued tokens are kept: a disabled owner's tokens are refused by the `ch_users.enabled` gate. */
   def revokeTokens(userId: String): Unit = ()
@@ -101,21 +138,20 @@ private final class AccountStore(c: Connection,profile: String,pinBrowserSession
     Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) VALUES(?,?)",user.id,profile)
     ()
   }
-  /** Update only, exactly the projection row; a changed credential or a disabled account loses its sessions. */
+  /** Update only, exactly the projection row. The sessions of a changed credential or of a disabled account are ended
+    * by the core, through `revokeSessions`, before it calls this. */
   def updated(user: AccountUser): Unit = {
     val credential=required(user.passwordHash)
-    val previous=required(lockUser(user.id))
-    if(!user.enabled || previous!=credential) Sql.exec(c,"DELETE FROM ch_sessions WHERE owner=?",user.id)
+    required(lockUser(user.id))
     exactlyOne(Sql.exec(c,"UPDATE ch_users SET credential=?,enabled=? WHERE id=?",credential,user.enabled,user.id))
   }
+  /** Chronicle's identity history, every row of `ch_users` by id or by login, beside the library's own (a fingerprint). */
   def retained(username: String): Boolean =
-    Sql.one(c,s"SELECT 1 FROM ch_users WHERE ${asciiLower("id")}=? OR ${asciiLower("login")}=? LIMIT 1",username,username)(_ => true).nonEmpty
+    Sql.one(c,s"SELECT 1 FROM ch_users WHERE ${asciiLower("id")}=? OR ${asciiLower("login")}=? LIMIT 1",username,username)(_ => true).nonEmpty || library.retained(username)
 }
-private object AccountStore {
-  val liveSession = "(s.expires IS NULL OR s.expires>clock_timestamp()) AND u.enabled"
+private object ChronicleSessions {
   // ASCII folding independent of the database locale, as `ImperativePolicy.fold` compares names.
   def asciiLower(column: String): String = s"translate($column,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')"
-  def credential(owner: String,hash: String): AccountCredential = AccountCredential(owner,"human",hash,hash,true)
   def required[A](value: Option[A]): A = value.getOrElse(throw AccountFailure("unavailable"))
   def exactlyOne(count: Int): Unit = if(count!=1) throw AccountFailure("unavailable")
 }
@@ -131,11 +167,27 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
   private val allScopes = List(Scope.Ingest,Scope.Read,Scope.Raw)
   /** Present exactly while the master switch is on. */
   val accounts: Option[ImperativeAccess] = ImperativeAccess.load(config)
-  /** A configured login takes the unchanged statement; while imperative accounts are on, any other login is
-    * decided by the imperative core, without a TOTP code. The core verifies no password in the transaction (owner
+  /** The declared users as this process has them, with the password hashes of their hash files: read once, with the
+    * imperative settings while the master switch is on and at the first use otherwise, and static until restart like
+    * the rest of the configuration. Every unit of this process judges a session by it: a declared user's session is
+    * live here only while this declaration of the user is the one last installed (the fingerprint the start wrote),
+    * so a process whose declaration is older than the last start refuses that user's sessions until it stops. */
+  lazy val declared: DeclaredDirectory = accounts.fold(DeclaredUsers.directory(DeclaredUsers.load(config)))(_.declared)
+  private val library=ChronicleAccounts.serving
+  /** The merged directory of a unit, read on its connection: the declared users and, while the master switch is on,
+    * the active imperative accounts. One statement. */
+  private def directory(c: Connection): Vector[AccountUser] = ImperativeAccountSql.directory(c,accounts.map(_.settings),declared)
+  /** A browser session as the library names it: by its owner, its id and the digest of its secret. An identity that no
+    * resolution made has no session id and is live nowhere. */
+  private def credential(i: Identity): AccountCredential = AccountCredential(i.user.id,"human",i.session.getOrElse(""),i.credentialHash,true)
+  /** The identity of a session that the library answered live, when the user's projection row is enabled too. */
+  private def identity(c: Connection,session: AccountCredential): Option[Identity] =
+    Projection.login(c,session.userId).map(login => Identity(UserInfo(session.userId,login,allScopes),true,session.digest,None,Some(session.tokenId)))
+  /** A configured login takes the library's declared sign-in; while imperative accounts are on, any other login is
+    * decided by the imperative core, without a TOTP code. Neither verifies a password in the transaction (owner
     * decision Q266): `derived` holds the derivations made before it began, and a login that needs another raises
-    * `DerivationRequired` before the core writes and before `configured` runs. The caller lets that end the transaction,
-    * inside `Auth.derivations.blocking`, which makes the derivation with no transaction open and runs a new one. */
+    * `DerivationRequired` before anything is written. The caller lets that end the transaction, inside
+    * `Auth.derivations.blocking`, which makes the derivation with no transaction open and runs a new one. */
   private def decide[A](c: Connection,derived: Derived,loginName: String,password: String,previous: Option[String])(configured: => A)(imperativeUser: SignedIn => A): LoginOutcome[A] =
     accounts.fold(LoginDecision.NotImperative)(access => imperative(c,access,derived).login(loginName,password,None,previous)) match {
       case LoginDecision.NotImperative => LoginOutcome.Established(configured)
@@ -149,7 +201,7 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
     attempt.use()
     Auth.deriving { derived =>
       db.transaction { c =>
-        decide(c,derived,r.login,r.password,previous)(login(c,r)) { signedIn =>
+        decide(c,derived,r.login,r.password,previous)(login(c,derived,r)) { signedIn =>
           (LoginResponse(UserInfo(signedIn.user.id,signedIn.user.login.getOrElse(signedIn.user.id),allScopes),Wire.versions),signedIn.session.secret)
         }
       }
@@ -158,29 +210,33 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
       case outcome => outcome
     }
   }
-  private def login(c: Connection,r: LoginRequest): (LoginResponse,String) = {
-    Check.text(r.login,128); Check.text(r.password,1024)
-    // An account that has been active imperatively is authenticated by the imperative core only (password counters, TOTP).
-    val user = Sql.one(c,"SELECT id,credential FROM ch_users WHERE login=? AND enabled AND NOT EXISTS(SELECT 1 FROM ponygirls_imperative_users i WHERE i.id=ch_users.id AND i.status<>'pending')",r.login)(x => (x.getString(1),x.getString(2)))
-    val valid = user.exists(u => Password.verify(r.password.toCharArray,u._2))
-    if(user.isEmpty) Password.verify(r.password.toCharArray,Password.hash("dummy".toCharArray))
-    Check(valid,"unauthorized","invalid credentials")
-    val secret = Wire.secret(); val id = user.get._1
-    Sql.exec(c,"INSERT INTO ch_sessions(hash,owner) VALUES(?,?)",Wire.hash(secret),id)
-    (LoginResponse(UserInfo(id,r.login,allScopes),Wire.versions),secret)
+  /** The sign-in of a configured user in one transaction: the library's declared sign-in, which verifies nothing here
+    * (`derived`) and writes the session under its owner's exclusion, judged against the fingerprint the last start
+    * wrote. The presented session is not given to it and stays valid. A declared user whose projection row is not
+    * enabled is disabled in the directory the library is given, so that it answers as for a login that selects nobody:
+    * `unauthorized` after the same one derivation, whatever the password. */
+  private def configuredAccountLogin(c: Connection,derived: Derived,loginName: String,password: String): (AccountUser,AccountSession) = {
+    Check.text(loginName,128); Check.text(password,1024)
+    val users=directory(c)
+    val selected=users.find(user => user.origin==AccountOrigin.Declarative && user.enabled && user.login.contains(loginName))
+    val gated=selected.filterNot(user => Projection.enabled(c,user.id)).fold(users)(off => users.map(user => if(user.id==off.id) user.copy(enabled=false) else user))
+    val session=try library.loginReplacing(c,gated,loginName,password,derived,None).session
+      catch { case AccountFailure("unauthorized") => throw DomainError("unauthorized","invalid credentials") }
+    (selected.getOrElse(throw DomainError("unauthorized","invalid credentials")),session)
   }
-  private def configuredAccountLogin(c: Connection,loginName: String,password: String): (AccountUser,String) = {
-    val (response,secret)=login(c,LoginRequest(loginName,password))
-    (accountUser(c,Identity(response.user,true,Wire.hash(secret))),secret)
+  private def login(c: Connection,derived: Derived,r: LoginRequest): (LoginResponse,String) = {
+    val (user,session)=configuredAccountLogin(c,derived,r.login,r.password)
+    (LoginResponse(UserInfo(user.id,r.login,allScopes),Wire.versions),session.secret)
   }
-  /** The existing password login of a configured user, for the configured logins the shared dispatcher hands back. Private:
-    * only `dispatchedLogin` hands it out, to the dispatcher, together with the admission the dispatcher uses first. */
+  /** The password login of a configured user, for the configured logins the shared dispatcher hands back. Private:
+    * only `dispatchedLogin` hands it out, to the dispatcher, together with the admission the dispatcher uses first. Its
+    * derivation is made here, between its transactions, inside the dispatcher's credential gate; the presented session
+    * is not replaced. */
   private val configuredFallback: DeclarativeLogin = new DeclarativeLogin {
     def login(login: String,password: String,previous: Option[String]): IO[SignedIn] = IO.blocking {
-      val (user,secret)=db.transaction(c => configuredAccountLogin(c,login,password))
-      val hash=Wire.hash(secret)
-      SignedIn(user,AccountSession(AccountCredential(user.id,user.userType,hash,hash,true),secret))
-    }.adaptError { case d: DomainError => AccountFailure(d.code) }
+      val (user,session)=Auth.deriving(derived => db.transaction(c => configuredAccountLogin(c,derived,login,password)))
+      SignedIn(user,session)
+    }.adaptError { case d: DomainError => AccountFailure(d.code); case _: Auth.DerivationsUsedUp => AccountFailure("unavailable") }
   }
   /** `POST /login` with imperative accounts on: the shared dispatcher's sign-in (`ImperativeAccountApi.login`), which uses
     * `attempt` first and decides every login but a configured one, for which it calls the configured fallback once. */
@@ -192,15 +248,16 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
     attempt.use()
     Auth.established(try Auth.deriving { derived =>
       db.transaction { c =>
-        decide(c,derived,loginName,password,None)(configuredAccountLogin(c,loginName,password))(signedIn => (signedIn.user,signedIn.session.secret))
+        decide(c,derived,loginName,password,None) { val (user,session)=configuredAccountLogin(c,derived,loginName,password); (user,session.secret) } (signedIn => (signedIn.user,signedIn.session.secret))
       }
     } catch { case _: Auth.DerivationsUsedUp => throw DomainError("unavailable","the sign-in could not be decided") })
   }
-  /** The imperative core on the caller's transaction. It derives nothing there: `derived` holds the password derivations
-    * made before the transaction began, and an operation that needs another raises `DerivationRequired`. */
+  /** The imperative core on the caller's transaction, over Chronicle's sessions. It derives nothing there: `derived`
+    * holds the password derivations made before the transaction began, and an operation that needs another raises
+    * `DerivationRequired`. */
   private def accountCore(c: Connection,settings: Option[ImperativeSettings],declared: DeclaredDirectory,derived: Derived,pinBrowserSession: Boolean): ImperativeAccounts = {
-    val store=new AccountStore(c,db.profiles.preferred.profile,pinBrowserSession)
-    ImperativeAccountSql.accounts(c,settings,declared,store,store,derived,clock)
+    val sessions=new ChronicleSessions(c,db.profiles.preferred.profile,pinBrowserSession,() => ImperativeAccountSql.directory(c,settings,declared))
+    ImperativeAccountSql.accounts(c,settings,declared,sessions,sessions,derived,clock)
   }
   private def imperative(c: Connection,access: ImperativeAccess,derived: Derived): ImperativeAccounts =
     accountCore(c,Some(access.settings),access.declared,derived,pinBrowserSession=false)
@@ -218,34 +275,44 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
   }
   /** The live browser session of the presented cookie, as the account plane names it. */
   def accountSession(secret: String): Option[AccountCredential] =
-    if(secret.isEmpty) None else db.transaction(c => liveBrowser(c,Wire.hash(secret))).map(identity => AccountStore.credential(identity.user.id,identity.credentialHash))
-  private def liveBrowser(c: Connection,hash: String): Option[Identity] =
-    Sql.one(c,s"SELECT u.id,u.login FROM ch_sessions s JOIN ch_users u ON u.id=s.owner WHERE s.hash=? AND ${AccountStore.liveSession}",hash)(r => Identity(UserInfo(r.getString(1),r.getString(2),allScopes),true,hash))
-  private def browserHash(c: Connection,hash: String): Identity = liveBrowser(c,hash).getOrElse(throw DomainError("unauthorized","session expired or revoked"))
-  def browser(secret: String): Identity = db.transaction(c => browserHash(c,Wire.hash(secret)))
+    if(secret.isEmpty) None else db.transaction(c => liveBrowser(c,secret)).map(credential)
+  /** The session of a presented secret: the library's answer for it under this unit's directory (the session's row, and
+    * for a declared owner the fingerprint), and the owner's enabled projection row. */
+  private def liveBrowser(c: Connection,secret: String): Option[Identity] = library.browser(c,directory(c),secret).flatMap(identity(c,_))
+  private def revoked: DomainError = DomainError("unauthorized","session expired or revoked")
+  def browser(secret: String): Identity = db.transaction(c => liveBrowser(c,secret).getOrElse(throw revoked))
   def refreshBrowser(secret: String): UserInfo = db.transaction { c =>
-    val hash=Wire.hash(secret)
-    // Revalidate after the row lock; a concurrent logout must never recreate a session.
-    Sql.one(c,"SELECT hash FROM ch_sessions WHERE hash=? FOR UPDATE",hash)(_.getString(1))
-    browserHash(c,hash).user
+    val users=directory(c)
+    // The user's projection row is read before the session's row is taken, the order of every unit that pins: a
+    // renewal that waits for `ch_users` (a start beside this process holds it from its migration 009 to the end of
+    // its first transaction) then holds no session's row, which that start's removal of sessions needs. The session
+    // is judged again under its row's lock; a concurrent logout must never recreate a session.
+    library.browser(c,users,secret).flatMap(session => identity(c,session).filter(_ => library.pin(c,users,session))).getOrElse(throw revoked).user
   }
+  /** The re-check of a browser session that a unit resolved before, in the unit of the operation it guards: the
+    * library's `live` for the session's credential, and the enabled projection row. */
   private[chronicle] def currentBrowser(c: Connection,identity: Identity): Identity = {
     identity.requireBrowser()
-    val current=browserHash(c,identity.credentialHash)
-    Check(current.user.id==identity.user.id,"unauthorized","session expired or revoked")
-    current
+    Some(credential(identity)).filter(library.live(c,directory(c),_)).flatMap(this.identity(c,_)).getOrElse(throw revoked)
   }
   def bearer(secret: String): Identity = db.transaction { c =>
     Sql.one(c,"SELECT u.id,u.login,t.info,t.id,t.operate_jobs FROM ch_tokens t JOIN ch_users u ON u.id=t.owner WHERE t.hash=? AND NOT t.revoked AND u.enabled",Wire.hash(secret)) { r =>
       val t = Wire.decode(TokenInfo.codecJson,Sql.json(r,"info")); Identity(UserInfo(r.getString(1),r.getString(2),t.scopes),false,Wire.hash(secret),Some(TokenAuthority(r.getObject(4,classOf[UUID]),r.getBoolean(5))))
     }.getOrElse(throw DomainError("unauthorized","invalid agent credential"))
   }
-  def logout(i: Identity): Unit = db.transaction { c => lockBrowser(c,i); Sql.exec(c,"DELETE FROM ch_sessions WHERE hash=? AND owner=?",i.credentialHash,i.user.id); () }
+  /** A sign-out by the session's credential: the user's projection row shared, then the library's `endSession`, which
+    * takes the session's row, judges the session under it and removes it. It takes neither the owner's mutation mutex
+    * nor the library's exclusion of the owner, so it is answered while a long mutation of the same owner runs. */
+  private def endBrowser(c: Connection,i: Identity): Unit = {
+    shareUser(c,i)
+    try library.endSession(c,directory(c),credential(i)) catch { case AccountFailure("unauthorized") => throw revoked }
+  }
+  def logout(i: Identity): Unit = db.transaction(c => endBrowser(c,i))
   def accountLogout(i: Identity,actors: Vector[String]): Unit = db.transaction { c =>
-    lockBrowser(c,i)
+    endBrowser(c,i)
+    // A session that is not live is refused before the actor is judged; an actor that is refused ends the unit, and
+    // then the session is not removed.
     AccountJson.requireActor(actors,i.user.id)
-    Sql.exec(c,"DELETE FROM ch_sessions WHERE hash=? AND owner=?",i.credentialHash,i.user.id)
-    ()
   }
   /** Each token with whether it has OperateJobs, which its typed `TokenInfo` never carries. */
   private def ownedTokens(c: Connection,owner: String): List[(ListedToken,Boolean)] =
@@ -268,12 +335,17 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
     currentBrowser(c,i)
     (user,tokens)
   }
-  private def lockBrowser(c: Connection,i: Identity): Unit = {
+  /** The user's projection row, shared until the commit: a unit that acts for a session holds it against a disabling. */
+  private def shareUser(c: Connection,i: Identity): Unit = {
     i.requireBrowser()
     Check(Sql.one(c,"SELECT id FROM ch_users WHERE id=? AND enabled FOR SHARE",i.user.id)(_.getString(1)).nonEmpty,"unauthorized","session revoked")
-    Sql.one(c,"SELECT hash FROM ch_sessions WHERE hash=? AND owner=? FOR UPDATE",i.credentialHash,i.user.id)(_.getString(1))
-    currentBrowser(c,i)
-    ()
+  }
+  /** The caller's session and user, held until the commit: the projection row shared, then the library's `pin`, which
+    * takes the session's row and judges the session under it. No other unit ends the session or disables the user
+    * before this one ends. */
+  private def lockBrowser(c: Connection,i: Identity): Unit = {
+    shareUser(c,i)
+    if(!library.pin(c,directory(c),credential(i))) throw revoked
   }
   private def mintToken(c: Connection,i: Identity,name: String,scopes: List[Scope],operateJobs: Boolean): TokenResult = {
     lockBrowser(c,i)
@@ -453,16 +525,17 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
         Check(Sql.exec(c,"UPDATE ch_sources SET tombstone=true,published=NULL WHERE id=? AND owner=?",id,owner)==1,"not-found","session not found")
         Sql.exec(c,"DELETE FROM ch_chunks WHERE generation IN(SELECT id FROM ch_generations WHERE session_id=?)",id); Sql.exec(c,"DELETE FROM ch_generations WHERE session_id=?",id); Sql.exec(c,"DELETE FROM ch_jobs WHERE session_id=?",id); Sql.exec(c,"DELETE FROM ch_revisions WHERE session_id=?",id)
         receipt("Purge",Some(id))
-      case Operation.Logout() => lockBrowser(c,i); Sql.exec(c,"DELETE FROM ch_sessions WHERE hash=? AND owner=?",i.credentialHash,owner); receipt("Logout",None)
+      case Operation.Logout() => endBrowser(c,i); receipt("Logout",None)
       case _ => throw DomainError("invalid","not a mutation")
     }
   }
 }
 object Auth {
   /** The password derivations the shared account core asks for, by PBKDF2 (owner decision Q266): each is made with no
-    * transaction open, by the shared dispatcher between the transactions of its operations and by `legacyLogin` and
-    * `accountLogin` between theirs. The sign-in of a configured user is not among them: `login` verifies its password
-    * itself, inside its transaction. */
+    * transaction open, by the shared dispatcher between the transactions of its operations and by `legacyLogin`,
+    * `accountLogin` and the configured fallback between theirs. The sign-in of a configured user is among them: the
+    * library's declared sign-in asks for its one derivation (PBKDF2, whatever the hasher here), against the hash of the
+    * user its login selects or against the dummy hash when it selects nobody. */
   private[chronicle] val derivations: PasswordDerivations = new PasswordDerivations(PasswordHasher.Pbkdf2)
   /** A sign-in that used up its password derivations (`PasswordDerivations.Maximum`: the hash it is judged against was
     * replaced under it each time). Nothing of it was written. It is unavailable as a full credential gate is, and each

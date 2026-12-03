@@ -2,8 +2,10 @@ package chronicle.storage.clickhouse
 
 import cats.effect.IO
 import cats.effect.unsafe.IORuntime
+import chronicle.{MessageContextPolicy, MessageSearchCursors, SessionMessageSearchPolicy, TextFold}
+import chronicle.api.{MessageContextResult, MessageSearchHit, SessionMessageSearchResult, Span}
 import chronicle.{AccessEpochs, AnnotationPartial, AnnotationReservation, ArchiveDeclaration, ArchiveLifecycle, Check, CheckpointKey, Claim, ClaimLane, ClaimOrderReseed, ClaimOutcome,
-  ClaimScope, Config, DeclaredUser, DomainError, IndexProfile, IndexProfileCatalog, IndexingStage, JsonUtf8Size, LargeJobs, OwnerTarget, PartialLoad, ProviderFailure, ProviderOutcome,
+  ClaimScope, Config, DeclaredDirectoryRule, DeclaredUser, DomainError, IndexProfile, IndexProfileCatalog, IndexingStage, JsonUtf8Size, LargeJobs, OwnerTarget, PartialLoad, ProviderFailure, ProviderOutcome,
   ReadBudget, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, TransientOutcome, WindowWork, Wire}
 import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, SourceIdentity, StatusResult}
 import io.circe.Json
@@ -187,6 +189,7 @@ private[clickhouse] object Units {
   val Checkpoint = "checkpoint"
   val WindowWork = "windowWork"
   val DiscardCheckpoints = "discardCheckpoints"
+  val CollectorReport = "collectorReport"
   /** A publication's units: its start, the record of a part of the passages and of the pieces, the removal of the
     * recorded parts of discarded pieces, its switch. */
   val PublishStart = "publishStart"
@@ -242,13 +245,14 @@ private[clickhouse] trait StorageUnits {
 /** Chronicle's storage in one database of a ClickHouse server, on one engine (`shared/clickhouse-runtime`): the one
   * object that is to implement every storage port of Chronicle, as the in-memory archive does, over the kinds of
   * [[ChronicleKinds]] in the database's `control` table and the staged tables of [[ChronicleTables]]. So far (slices A0
-  * to A3 of `docs/drafts/20261201-1717-chronicle-clickhouse-design.md`): [[AccessEpochs]], the first phase of
+  * to A4a of `docs/drafts/20261201-1717-chronicle-clickhouse-design.md`): [[AccessEpochs]], the first phase of
   * [[ArchiveLifecycle.start]], `ingest` of [[SessionArchive]], the claims and the operations of a claimed job
   * ([[ClaimPorts]], [[ClaimOperations]], [[FailureRecords]], [[CheckpointPorts]]), publications
   * ([[PublicationPorts]]: `publishProblems`, `publicationParent`, `retire`), of [[SessionReads]] the description of a
-  * session, its messages, its chunks, its passages and their spans, where a message stands and the status page, and
-  * the upkeep of what publications leave ([[maintenance]]); the members of the two ports that later slices build
-  * raise [[NotBuilt]] ([[UnbuiltPorts]]). No configuration selects it.
+  * session, its messages, its chunks, its passages and their spans, where a message stands, Find within a session,
+  * the context of a message and the status page, and the upkeep of what publications leave ([[maintenance]]). Of
+  * those two ports no member is left that raises [[NotBuilt]] ([[UnbuiltPorts]]); the two counts of imperative
+  * accounts of [[ArchiveLifecycle]] do, until slice A5. No configuration selects it.
   *
   * '''One state.''' Every operation of a port is one unit of `engine`: its reads are of the state at the head it
   * opened at, and what it writes is one block of the log or nothing. An operation that only reads is a unit that only
@@ -288,7 +292,7 @@ private[clickhouse] trait StorageUnits {
   * @param limits what the storage has to know of `engine` and of the ports' bounds: `StorageLimits.of` the configuration
   *               that `engine` was opened with. There is no default: limits of another engine than this one let the
   *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
-final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
+final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, private[clickhouse] val limits: StorageLimits,
   seam: UnitSeam = UnitSeam.none) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
   with PublicationPorts {
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
@@ -374,9 +378,13 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   /** [[viewed]], with the extent of the view's revision: what a page of its content needs of it, by one statement over
     * the typed columns of the revision's row. The row itself, whose body holds the envelope, is megabytes that no
     * page charges: a page never fetches it. */
-  private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, Option[StoredGeneration], RevisionExtent, Long) = {
+  private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, Option[StoredGeneration], RevisionExtent, Long) =
+    paged(view, reader, id, selector, budget, bound(budget))
+  /** [[paged]] with `statement` for the time bound of the extent's statement: a read that bounds its statements
+    * whatever its budget (Find) bounds this one too. */
+  private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, statement: Option[FiniteDuration]): (StoredSource, ContentView, Option[StoredGeneration], RevisionExtent, Long) = {
     val (source, selected, generation, epoch) = viewed(view, reader, id, selector, budget)
-    (source, selected, generation, Reads.extent(view, id, selected.revision, bound(budget)), epoch)
+    (source, selected, generation, Reads.extent(view, id, selected.revision, statement), epoch)
   }
   /** A page of the chunks of `generation`, at the ordinals from `offset`, at most `limit` and no further than its
     * pieces, with what it charges: the stored costs of the page's rows and the count, by a statement that fetches no
@@ -464,6 +472,46 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       val position = Content.locate(view, Content.Held(source.owner, revision), messageId).getOrElse(throw DomainError("not-found", "message not found"))
       MessageLocation(selected, position, revision.messages) -> epoch
     }
+  }
+  /** Find and the context of a message end the storage's own statements at the admitted read's bound whatever the
+    * caller's budget (the extent's statement too), as PostgreSQL's adapters give theirs five seconds, and answer a
+    * statement that was ended so as those adapters do: `deadline`, never an empty or a partial answer. The engine's
+    * own two statements of the unit (its opening read, the source's rows) have the engine's bound. */
+  private def ended[A](what: String)(read: => A): A =
+    try read catch { case error: Throwable if StorageFailure.classOf(error).contains(StorageFailureClass.DeadlineExceeded) => throw DomainError("deadline", s"$what statement deadline exceeded") }
+  /** The cursors of Find: of this storage's instance, as PostgreSQL's reader has its own; a restart invalidates them. */
+  private val searchCursors = new MessageSearchCursors
+  /** Find within a session (`MessageSearchReader`). After the view and the extent of its revision, and the cursor: one
+    * statement over the folds of the revision's messages past the cursor's position ([[Find.matches]]), which answers
+    * the positions of a page and of its lookahead, each with the cost of its locator row. The locators are bounded
+    * and charged by those costs, the lookahead's among them; then the ids of the page are fetched ([[Find.ids]]). */
+  def searchSessionMessages(reader: String, id: UUID, selector: ContentView, literal: String, cursor: Option[String], limit: Int, budget: ReadBudget): SessionMessageSearchResult = {
+    SessionMessageSearchPolicy.validate(literal, cursor, limit)
+    val statement = Some(limits.admittedStatement)
+    ended("message search")(answered(selector.generationId.nonEmpty) { view =>
+      val (source, selected, _, revision, epoch) = paged(view, reader, id, Some(selector), budget, statement)
+      val after = searchCursors.decode(reader, id, selected, literal, cursor)
+      val held = Content.Held(source.owner, revision)
+      val found = Find.matches(view, held, TextFold.fold(SnapshotProjection.text(literal)), after, limit + 1, statement)
+      val bytes = found.iterator.map(_._2).foldLeft(0L)(Math.addExact)
+      SessionMessageSearchPolicy.locatorBytes(bytes)
+      budget.admit(bytes)
+      val page = found.take(limit).map(_._1)
+      val ids = Find.ids(view, held, page, statement)
+      val hits = page.map(position => MessageSearchHit(ids(position), position)).toList
+      val next = if (found.size > limit) hits.lastOption.map(hit => searchCursors.encode(reader, id, selected, literal, hit.position)) else None
+      SessionMessageSearchResult(selected, hits, next) -> epoch
+    })
+  }
+  /** The context of a message (`ContextReader`), under the budget of a context read, which the session's view is
+    * charged first: [[Find.context]]. */
+  def readMessageContext(reader: String, id: UUID, selector: ContentView, anchor: Span, beforeBytes: Int, afterBytes: Int, budget: ReadBudget): MessageContextResult = {
+    MessageContextPolicy.validate(anchor, beforeBytes, afterBytes)
+    val bounded = MessageContextPolicy.budget(budget)
+    ended("context")(answered(selector.generationId.nonEmpty) { view =>
+      val (source, selected, _, revision, epoch) = paged(view, reader, id, Some(selector), bounded)
+      Find.context(view, Content.Held(source.owner, revision), id, selected, anchor, beforeBytes, afterBytes, bounded, Some(limits.admittedStatement)) -> epoch
+    })
   }
   /** The jobs of the reader's own sources, while the reader is an enabled user (the sources of the owners that share a
     * group with the reader come with groups, slice A5), each as the store keeps it, but a Running job that its
@@ -575,7 +623,10 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     // 4. The users: all disabled, then the declared ones written, over the users as the unit read them.
     val known = Users.rest(view, User, found.ranges(0)).map(UserRow.value).map(user => user.id -> user).toMap
     val users = mutable.Map.from(known.view.mapValues(_.copy(enabled = false)))
-    declaration.users.foreach { (declared: DeclaredUser) =>
+    val declaredUsers = declaration.users
+    // The declaration's rule, of every store's start: refused `config` before a user is written (DeclaredDirectoryRule).
+    DeclaredDirectoryRule(declaredUsers.map(user => user.id -> user.login))
+    declaredUsers.foreach { (declared: DeclaredUser) =>
       Check(Keys.fits(declared.id) && Keys.fits(declared.login), "config", "a user's id or login is too long for a key of this store")
       if (users.exists((id, user) => id != declared.id && user.login == declared.login))
         throw StorageFailure(StorageFailureClass.Fault, Some("login-held"), new IllegalStateException("a login is held by one user of the store"))

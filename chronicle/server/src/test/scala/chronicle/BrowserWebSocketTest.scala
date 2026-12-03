@@ -78,7 +78,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
           Check(stream!=null,"test","security migration missing")
           Using.resource(c.createStatement())(_.execute(Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString)))
         }
-        Sql.exec(c,"TRUNCATE ch_sources,ch_sessions,ch_groups,ch_tokens,ch_mutations,ch_collector_progress CASCADE")
+        Sql.exec(c,"TRUNCATE ch_sources,ponygirls_account_sessions,ch_groups,ch_tokens,ch_mutations,ch_collector_progress CASCADE")
         Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       }
       db
@@ -127,7 +127,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
               mode match {
                 case "logout" => f.auth.logout(owner)
                 case "disabled" => f.db.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='a'"))
-                case "reassigned" => f.db.transaction(c => Sql.exec(c,"UPDATE ch_sessions SET owner='b' WHERE hash=?",Wire.hash(secret)))
+                case "reassigned" => f.db.transaction(c => Sql.exec(c,"UPDATE ponygirls_account_sessions SET owner='b' WHERE digest=?",Wire.hash(secret)))
               }
             }
             delivered <- rpc.materialize(reply,IO.blocking(f.auth.browser(secret)),Wire.versions.current,f.protocol).attempt
@@ -203,7 +203,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
         _ <- fixture(immediateEmbedder,model,tools,identity).use { f => for {
           secret <- IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2)
           _ <- server(f).use { url => EmberClientBuilder.default[IO].build.use { httpClient => socket(url,f.config,secret).use { client =>
-            def expires: IO[java.sql.Timestamp]=IO.blocking(f.db.transaction(c => Sql.one(c,"SELECT expires FROM ch_sessions WHERE hash=?",Wire.hash(secret))(_.getTimestamp(1)).get))
+            def expires: IO[java.sql.Timestamp]=IO.blocking(f.db.transaction(c => Sql.one(c,"SELECT expires_at FROM ponygirls_account_sessions WHERE digest=?",Wire.hash(secret))(_.getTimestamp(1)).get))
             for {
               hello <- client.request(Operation.Hello(List(Wire.versions.current)))
               _ <- IO(assert(hello.isInstanceOf[Result.Hello]))
@@ -219,7 +219,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
               current <- client.request(Operation.Whoami())
               _ <- IO { assert(current.isInstanceOf[Result.Whoami]); assert(!client.closed.isDone) }
               _ <- IO.blocking {
-                if(boundary=="expiry") f.db.transaction(c => Sql.exec(c,"UPDATE ch_sessions SET expires=clock_timestamp() WHERE hash=?",Wire.hash(secret)))
+                if(boundary=="expiry") f.db.transaction(c => Sql.exec(c,"UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp() WHERE digest=?",Wire.hash(secret)))
                 else f.auth.logout(f.auth.browser(secret))
               }
               code <- IO.blocking(client.closed.get(5,TimeUnit.SECONDS))
@@ -246,7 +246,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
           val connection=delegate.connect(url.stripPrefix(prefix),properties)
           java.lang.reflect.Proxy.newProxyInstance(classOf[java.sql.Connection].getClassLoader,Array(classOf[java.sql.Connection]),(_,method,args) => {
             val arguments=if(args==null) Array.empty[Object] else args
-            if(method.getName=="prepareStatement" && arguments(0).asInstanceOf[String].startsWith("SELECT u.id,u.login FROM ch_sessions") && failing.get() && (phase!="Hello delivery" || failedLookups.incrementAndGet()>=2))
+            if(method.getName=="prepareStatement" && arguments(0).asInstanceOf[String].startsWith("SELECT * FROM ponygirls_account_sessions WHERE digest=?") && failing.get() && (phase!="Hello delivery" || failedLookups.incrementAndGet()>=2))
               throw new java.sql.SQLException("synthetic private JDBC credential marker")
             try method.invoke(connection,arguments*) catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
           }).asInstanceOf[java.sql.Connection]
@@ -535,9 +535,9 @@ class BrowserWebSocketTest extends munit.FunSuite {
               _ <- entered.get
               _ <- socket.send(Operation.ReadMcpTest(catalog.instanceId,id,0L,256),UUID.randomUUID())
               _ <- IO.blocking(f.db.transaction { c => mode match {
-                case "revoke" => Sql.exec(c,"DELETE FROM ch_sessions WHERE hash=?",Wire.hash(secret))
-                case "expire" => Sql.exec(c,"UPDATE ch_sessions SET expires=clock_timestamp()-interval '1 second' WHERE hash=?",Wire.hash(secret))
-                case "reassign" => Sql.exec(c,"UPDATE ch_sessions SET owner='b' WHERE hash=?",Wire.hash(secret))
+                case "revoke" => Sql.exec(c,"DELETE FROM ponygirls_account_sessions WHERE digest=?",Wire.hash(secret))
+                case "expire" => Sql.exec(c,"UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE digest=?",Wire.hash(secret))
+                case "reassign" => Sql.exec(c,"UPDATE ponygirls_account_sessions SET owner='b' WHERE digest=?",Wire.hash(secret))
               }})
               _ <- release.complete(())
               reply <- socket.receive

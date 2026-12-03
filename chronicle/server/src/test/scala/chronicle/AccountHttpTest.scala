@@ -50,7 +50,7 @@ class AccountHttpTest extends munit.FunSuite {
   }
   // Removes the accounts a case created together with their projections, so no later suite sees them.
   private def clearImperative(database: Database): Unit = database.transaction { c =>
-    List("ch_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
+    List("ponygirls_account_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
     Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
     Sql.exec(c,"DELETE FROM ponygirls_imperative_users")
   }
@@ -76,7 +76,7 @@ class AccountHttpTest extends munit.FunSuite {
     }
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()
-      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ch_sessions,ch_mutations CASCADE"))
+      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
       services.database.initialize()
     })
     _ <- if(accounts.isEmpty) Resource.unit[IO] else Resource.make(IO.blocking(clearImperative(services.database)))(_ => IO.blocking(clearImperative(services.database)))
@@ -204,13 +204,13 @@ class AccountHttpTest extends munit.FunSuite {
         _ <- Resource.make(IO.blocking {
           val c=java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))
           c.setAutoCommit(false)
-          Sql.one(c,"SELECT hash FROM ch_sessions WHERE hash=? FOR UPDATE",sessionHash)(_.getString(1))
+          Sql.one(c,"SELECT digest FROM ponygirls_account_sessions WHERE digest=? FOR UPDATE",sessionHash)(_.getString(1))
           c
         })(c => IO.blocking { try c.rollback() finally c.close() }).use { holder =>
           Resource.make(f.post("a",admin,operator.cookie,overrideBody("inherit","synthetic")).start)(fiber => IO.blocking(holder.rollback()) *> fiber.cancel).use { request => for {
             pid <- IO.blocking(Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get)
             _ <- McpTestFixtures.await(IO.blocking(f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)(_.getInt(1)).get)))(_>=1)
-            _ <- IO.blocking { Sql.exec(holder,"DELETE FROM ch_sessions WHERE hash=?",sessionHash); holder.commit() }
+            _ <- IO.blocking { Sql.exec(holder,"DELETE FROM ponygirls_account_sessions WHERE digest=?",sessionHash); holder.commit() }
             reply <- request.joinWithNever
             _ <- IO(assertEquals((reply.status,reply.code),(Status.Unauthorized,"unauthorized")))
           } yield () }
@@ -309,7 +309,7 @@ class AccountHttpTest extends munit.FunSuite {
             mode match {
               case "logout" => auth.logout(auth.browser(logged.cookie.stripPrefix("chronicle_session=")))
               case "disabled" => f.services.database.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='a'"))
-              case "reassigned" => f.services.database.transaction(c => Sql.exec(c,"UPDATE ch_sessions SET owner='b' WHERE hash=?",Wire.hash(logged.cookie.stripPrefix("chronicle_session="))))
+              case "reassigned" => f.services.database.transaction(c => Sql.exec(c,"UPDATE ponygirls_account_sessions SET owner='b' WHERE digest=?",Wire.hash(logged.cookie.stripPrefix("chronicle_session="))))
             }
           }
           _ <- IO.blocking(holder.commit())
@@ -323,6 +323,49 @@ class AccountHttpTest extends munit.FunSuite {
         } yield () }
       }
     } yield () } }.unsafeRunSync()
+  }
+
+  // The caller's session is held until the commit of a mint (a sign-out waits, and the waiting operation judges again):
+  // the session's row, taken by the library's `pin` since the sessions moved onto it, and by a row lock on ch_sessions
+  // before. The mint is held behind a lock on the token table, after it took the session; a sign-out of the session,
+  // started then, waits behind the mint. Released, the mint issues its token for a session that was live through its
+  // whole unit, and only then the sign-out ends the session.
+  test("a sign-out of a session waits for a mint in flight that holds it: the mint issues its token, then the session ends") {
+    fixture.use { f => for {
+      _ <- IO.blocking(f.services.database.initialize())
+      logged <- f.login("a")
+      secret=logged.cookie.stripPrefix("chronicle_session=")
+      auth=new Auth(f.services.database,f.config)
+      identity <- IO.blocking(auth.browser(secret))
+      order=new java.util.concurrent.CopyOnWriteArrayList[String]()
+      _ <- Resource.make(IO.blocking {
+        val c=java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))
+        c.setAutoCommit(false)
+        Sql.exec(c,"LOCK TABLE ch_tokens IN ACCESS EXCLUSIVE MODE")
+        c
+      })(c => IO.blocking { try c.rollback() finally c.close() }).use { holder =>
+        // The backends that wait for the holder, directly or behind one that does.
+        def waiting(minimum: Int): IO[Unit] = IO.blocking(Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get).flatMap { pid =>
+          McpTestFixtures.await(IO.blocking(f.services.database.transaction(c => Sql.one(c,"WITH RECURSIVE blocked(pid) AS (SELECT pid FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)) UNION SELECT a.pid FROM pg_stat_activity a JOIN blocked b ON b.pid=ANY(pg_blocking_pids(a.pid))) SELECT count(*) FROM blocked",pid)(_.getInt(1)).get)))(_>=minimum).void
+        }
+        val mint=IO.blocking { val issued=auth.issueAccountToken(identity,"held",Vector("Read"),Vector(ponygirls.auth.AccountJson.actor("a")),false); order.add("mint"); issued }
+        val signOut=IO.blocking { auth.logout(identity); order.add("sign-out"); () }
+        Resource.make(mint.start)(fiber => IO.blocking(holder.rollback()) *> fiber.cancel).use { minting => for {
+          _ <- waiting(1)
+          _ <- Resource.make(signOut.start)(fiber => IO.blocking(holder.rollback()) *> fiber.cancel).use { leaving => for {
+            _ <- waiting(2)
+            _ <- IO.blocking(holder.commit())
+            issued <- minting.joinWithNever
+            _ <- leaving.joinWithNever
+            _ <- IO.blocking {
+              assertEquals(order.toArray.toList,List[AnyRef]("mint","sign-out"))
+              assertEquals(auth.bearer(issued.secret).user.id,"a")
+              assertEquals(intercept[DomainError](auth.browser(secret)).code,"unauthorized")
+            }
+          } yield () }
+        } yield () }
+      }
+    } yield () }.unsafeRunSync()
   }
 
   test("BG GoodCommunication specified: account database failure is unavailable rather than invalid credentials") {
@@ -370,6 +413,71 @@ class AccountHttpTest extends munit.FunSuite {
         assertEquals(replay.status,Status.Unauthorized)
       }
     } yield () }.unsafeRunSync()
+  }
+
+  // The core's revocations reach the sessions where they are kept (since migration 034 the shared account library's
+  // table): Chronicle's sessions for the core pass each on. A password change ends every session of the account and
+  // answers with a new one; an administrator's disabling ends them all. The cookies of the ended sessions are refused
+  // in any case, by the password a session is bound to and by the account's standing: the rows are what a revocation
+  // removes, each through its trigger.
+  test("the core's revocations end the account's sessions where they are kept: a password change leaves the one session it answers with, an administrator's disabling none") {
+    fixture(Some(imperativeAccounts(false))).use { f =>
+      def signIn(name: String): IO[Reply] = f.request(Method.POST,root+"/login",None,s"""{"login":"$name","password":"$imperativePassword"}""",Nil)
+      def rows(name: String): IO[Int] = IO.blocking(f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions WHERE owner=?",name)(_.getInt(1)).get))
+      def profile(cookie: String): IO[Reply] = f.request(Method.GET,root+"/profile",Some(cookie),"",Nil)
+      for {
+        name <- IO(username())
+        signedUp <- f.signup(name,false)
+        second <- signIn(name)
+        third <- signIn(name)
+        before <- rows(name)
+        changed <- f.post(name,"/profile/password",third.cookie,s"""{"currentPassword":"$imperativePassword","newPassword":"$imperativePassword changed"}""")
+        after <- rows(name)
+        kept <- profile(changed.cookie)
+        others <- List(signedUp,second,third).traverse(reply => profile(reply.cookie))
+        admin <- f.login("a")
+        disabled <- f.post("a",s"/admin/users/$name/enabled",admin.cookie,"""{"enabled":false}""")
+        last <- rows(name)
+        gone <- profile(changed.cookie)
+        _ <- IO {
+          assertEquals((signedUp.status,second.status,third.status,before),(Status.Ok,Status.Ok,Status.Ok,3))
+          assertEquals((changed.status,after,kept.status),(Status.Ok,1,Status.Ok))
+          assert(changed.cookie!=third.cookie,"the password change answers with a session of its own")
+          assertEquals(others.map(_.status),List.fill(3)(Status.Unauthorized))
+          assertEquals((disabled.status,last,gone.status),(Status.Ok,0,Status.Unauthorized))
+        }
+      } yield ()
+    }.unsafeRunSync()
+  }
+
+  // An operation of the imperative core and a mutation of one owner never overlap: Chronicle's sessions for the core
+  // take the owner's mutation mutex, and since the sessions moved onto the library the library's exclusion after it.
+  // The account's mutex is held here by its key; the account's change of its e-mail address waits for it, has changed
+  // nothing meanwhile, and completes once the mutex is released.
+  test("an operation of the imperative core waits for the owner's mutation mutex: an account's change of its e-mail address is held while the mutex is, and completes when it is released") {
+    fixture(Some(imperativeAccounts(false))).use { f =>
+      def email(name: String): IO[Option[String]] = IO.blocking(f.services.database.transaction(c => Sql.one(c,"SELECT email FROM ponygirls_imperative_users WHERE id=?",name)(_.getString(1))))
+      for {
+        name <- IO(username())
+        signedUp <- f.signup(name,false)
+        _ <- Resource.make(IO.blocking {
+          val c=java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))
+          c.setAutoCommit(false)
+          Sql.lock(c,s"mutation:$name")
+          c
+        })(c => IO.blocking { try c.rollback() finally c.close() }).use { holder =>
+          Resource.make(f.post(name,"/profile/email",signedUp.cookie,s"""{"email":"other-$name@example.test"}""").start)(fiber => IO.blocking(holder.rollback()) *> fiber.cancel).use { change => for {
+            pid <- IO.blocking(Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get)
+            _ <- McpTestFixtures.await(IO.blocking(f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)(_.getInt(1)).get)))(_>=1)
+            held <- email(name)
+            _ <- IO.blocking(holder.commit())
+            reply <- change.joinWithNever
+            after <- email(name)
+            _ <- IO(assertEquals((signedUp.status,held,reply.status,after),(Status.Ok,Some(s"$name@example.test"),Status.Ok,Some(s"other-$name@example.test"))))
+          } yield () }
+        }
+      } yield ()
+    }.unsafeRunSync()
   }
 
   test("BG GoodCommunication specified: a retained ch_users id or login cannot be registered and its row archive and tokens stay unchanged") {
@@ -420,7 +528,7 @@ class AccountHttpTest extends munit.FunSuite {
         def state: (Option[Boolean],Option[Int],Option[String],Boolean) = {
           val stored=f.services.database.transaction { c => (
             Sql.one(c,"SELECT enabled FROM ch_users WHERE id=?",name)(_.getBoolean(1)),
-            Sql.one(c,"SELECT count(*) FROM ch_sessions WHERE owner=?",name)(_.getInt(1)),
+            Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions WHERE owner=?",name)(_.getInt(1)),
             Sql.one(c,"SELECT t.hash||' '||t.revoked||' '||i.status FROM ch_tokens t JOIN ponygirls_imperative_users i ON i.id=t.owner WHERE t.owner=?",name)(_.getString(1))) }
           (stored._1,stored._2,stored._3,scala.util.Try(auth.bearer(secret)).isSuccess)
         }
@@ -454,10 +562,12 @@ class AccountHttpTest extends munit.FunSuite {
 
   // Pinned before the credential store's move (slice C1; row 10 of section 3 of its design). The case above counts the session
   // rows; this is what their holder sees. A start with accounts off leaves every imperative account's row disabled
-  // (PostgresLifecycle.start: `UPDATE ch_users SET enabled=false`, the active accounts enabled again only
-  // `if(declaration.accountsEnabled)`) and then deletes the sessions of the disabled (`DELETE FROM ch_sessions WHERE owner
-  // IN(SELECT id FROM ch_users WHERE NOT enabled) OR expires <= clock_timestamp()`): sign-in is required again
-  // (CONTRACT.md), also once accounts are on again, where a session that was only refused would authenticate again.
+  // (PostgresLifecycle.project: `UPDATE ch_users SET enabled=false`, the active accounts enabled again only while the
+  // accounts are on) and ends their sessions: the library's installation sweeps every session whose owner is not in the
+  // directory it installs, which holds no imperative account while the switch is off (before the sessions moved: `DELETE
+  // FROM ch_sessions WHERE owner IN(SELECT id FROM ch_users WHERE NOT enabled) OR expires <= clock_timestamp()`). Sign-in
+  // is required again (CONTRACT.md), also once accounts are on again, where a session that was only refused would
+  // authenticate again.
   test("a start with accounts off ends an imperative account's sessions for good: its cookie is refused after that start and after the next one with accounts on, when a new sign-in is taken; a configured user's session lasts through every start") {
     fixture(Some(imperativeAccounts(false))).use { f =>
       def reads(cookies: String*): IO[List[(Status,Option[String])]] = cookies.toList.traverse(cookie => f.get(cookie).map(reply => reply.status -> reply.json.hcursor.downField("user").get[String]("id").toOption))

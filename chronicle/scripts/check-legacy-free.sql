@@ -18,7 +18,7 @@
 -- postgres), and refuse instead of counting when an expected table does not resolve there.
 SET search_path = pg_catalog, public;
 SELECT coalesce(string_agg(format('%I.%I', 'public', t), ',' ORDER BY t), '') AS lf_missing, count(*) > 0 AS lf_has_missing
-FROM unnest(string_to_array('ch_embedding_spaces ch_generations ch_index_profiles ch_owner_targets ch_schema_migrations ch_sessions ch_sources', ' ')) t WHERE to_regclass(format('%I.%I', 'public', t)) IS NULL \gset
+FROM unnest(string_to_array('ch_embedding_spaces ch_generations ch_index_profiles ch_owner_targets ch_schema_migrations ch_sources ponygirls_account_sessions', ' ')) t WHERE to_regclass(format('%I.%I', 'public', t)) IS NULL \gset
 \if :lf_has_missing
 \echo LF.missing|:lf_missing
 \echo LF.result|refused-missing-objects
@@ -58,7 +58,7 @@ SELECT
   (SELECT count(*) FROM ch_sources s JOIN ch_generations g ON g.id = s.published
      WHERE g.retired IS NOT FALSE OR NOT EXISTS (SELECT 1 FROM ch_index_profiles p WHERE p.profile = g.profile)) AS lp_published,
   (SELECT count(*) FROM ch_generations g WHERE NOT EXISTS (SELECT 1 FROM ch_index_profiles p WHERE p.profile = g.profile)) AS lp_unregistered,
-  (SELECT count(*) FROM ch_sessions WHERE expires IS NOT NULL) AS lp_sessions,
+  (SELECT count(*) FROM ponygirls_account_sessions WHERE expires_at IS NOT NULL) AS lp_sessions,
   (SELECT count(*) FROM ch_generations g WHERE g.retired IS NOT TRUE AND (g.passage_format IS DISTINCT FROM 'ContextAwareProblems'
      OR g.profile IN (SELECT profile FROM ch_index_profiles WHERE policy IS DISTINCT FROM 'ContextAwareProblemsV1'))) AS lp_formats \gset
 \echo LP.embedding_spaces.not_proven_v2|:lp_spaces
