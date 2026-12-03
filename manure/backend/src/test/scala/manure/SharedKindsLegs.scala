@@ -20,7 +20,8 @@ object ProcessKinds:
   *
   * The kinds are the suite's for its whole run and are set here, never by a case: the fixtures read them
   * ([[BackendFixture.kinds]]). Suites run one after another in a test JVM; a leg that finds another suite's kinds
-  * in force fails before its first case. A fixture for three stores (slice S2-MT) gives a leg its kinds directly.
+  * in force fails before its first case. A leg ([[StoreLeg]]) carries no kinds: they stay the suite's, set here, and
+  * a store whose wiring picks the shared kinds arranges them in its own fixtures.
   */
 trait SharedKinds extends munit.FunSuite:
   override def beforeAll(): Unit =
