@@ -88,6 +88,8 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     // The declaration's profiles, registered by this adapter's own statements (as IndexProfileCatalog.register runs them).
     declaration.profiles.profiles.foreach(IndexProfiles.register(c,_))
     val configured=declaration.users
+    // Refused before a user is written (the phase leaves nothing either way): the rule of every store's start.
+    DeclaredDirectoryRule(configured.map(user => user.id -> user.login))
     try AccountSql.initialize(c)
     catch { case failure: AccountFailure => throw DomainError(failure.code,"the shared account tables of this database are of a schema version that this release does not know") }
     try {

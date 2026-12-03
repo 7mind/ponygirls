@@ -233,17 +233,4 @@ class McpSourceBoundaryTest extends munit.FunSuite {
     }
     assert(!f.probe.observations.exists { case _: SourceEvent.Consumed => true; case _ => false })
   }}
-  test("BG GoodCommunication: accepted empty owner IDs remain exact in budgeted session and identity source") { ReadSourceFixture.withFixture(_ => IO.pure(vector)) { f =>
-    val config=f.config.copy(users=f.config.users:+f.config.users.head.copy(id="",login="empty-owner"))
-    val db=f.database(config); db.initialize()
-    try {
-      val archive=new PostgresArchive(db,config); val receipt=archive.ingest("",Fixtures.snapshot())
-      val identity=f.identity.copy(user=f.identity.user.copy(id="",login="empty-owner"))
-      val access=new McpRunAccess { def fresh: IO[Identity]=IO.pure(identity) }
-      val result=f.tools.invoke(access,"get_session",args(receipt.sessionId),admission(f,_ => ())).unsafeRunSync()
-      val content=result.hcursor.downField("content").downN(0).get[String]("text").toOption.get
-      val session=Wire.decode(Result.codecJson,Wire.parse(content)).asInstanceOf[Result.Session].result.session
-      assertEquals(session.ownerId,"")
-    } finally Fixtures.initialize(f.config)
-  }}
 }

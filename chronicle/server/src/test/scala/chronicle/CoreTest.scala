@@ -16,6 +16,35 @@ class CoreTest extends munit.FunSuite {
       assertEquals(intercept[DomainError](remote.copy(allowedOrigin=origin,allowInsecureHttp=true).validate()).code,"config")
     }
   }
+  test("the declared directory's rule at validation: ids and logins distinct, an id of 1 to 128 characters without U+0000, a login of 1 to 128 characters without control characters; the refusal is config and names no value") {
+    val base=Fixtures.config(); base.validate()
+    def added(id: String,login: String): Config = base.copy(users=base.users:+base.users.head.copy(id=id,login=login))
+    val long="x"*DeclaredDirectoryRule.maximumLength
+    assertEquals(DeclaredDirectoryRule.maximumLength,128)
+    List(
+      "an empty id" -> added("","synthetic-empty-owner"),
+      "an id over the bound" -> added(long+"x","e"),
+      "an id with U+0000" -> added("e\u0000","e"),
+      "an empty login" -> added("e",""),
+      "a login over the bound" -> added("e",long+"x"),
+      "a login with a control character" -> added("e","e\u0007"),
+      "a login with U+0000" -> added("e","e\u0000"),
+      "a login with a line break" -> added("e","e\n")
+    ).foreach { (what,config) =>
+      val refusal=intercept[DomainError](config.validate())
+      assertEquals(refusal.code,"config",what)
+      assertEquals(refusal.detail,"invalid user: an id is 1 to 128 characters without U+0000, a login 1 to 128 characters without control characters",what)
+    }
+    // Two users with one id or one login: the refusal of before, with its text.
+    List(base.copy(users=base.users:+base.users.head.copy(login="another")),base.copy(users=base.users:+base.users.head.copy(id="another"))).foreach { config =>
+      val refusal=intercept[DomainError](config.validate())
+      assertEquals((refusal.code,refusal.detail),("config","duplicate users"))
+    }
+    // At the bounds, and what the rule does not refuse: a control character in an id that is not U+0000, a space, non-ASCII text.
+    added(long,long.replace('x','y')).validate()
+    added("e\u0007","e").validate()
+    added("an id","a login ü").validate()
+  }
   test("BG: runtime JSON defaults insecure HTTP opt-in to false and requires an explicit boolean") {
     val example=Wire.parse(java.nio.file.Files.readString(java.nio.file.Path.of("config.example.json"))).asObject.get.remove("allowInsecureHttp")
     val omitted=io.circe.Json.fromJsonObject(example).as[Config].toOption.get
