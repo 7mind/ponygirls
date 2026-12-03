@@ -767,8 +767,38 @@ installing unit.
 
 The store's own values (`StoreShape`): a bucket of 1 024 sequences (written with the layout by `migrate` and read from
 it by every process: a store keeps the bucket it was laid out with), pages of at most 256 participants and 256
-messages a statement (fewer messages where bodies may be large: a page of the largest bodies must fit one answer of
-the engine, ten rows at `limits.bodyBytes` of 1 MiB), and a part of 8 messages a call for retention.
+messages a statement (fewer messages where the limits admit heavy rows: eight at `limits.bodyBytes` of 1 MiB; the
+next paragraph), and a part of 8 messages a call for retention.
+
+**A page of messages is as many of the heaviest rows the limits admit as one answer of the engine holds.** The
+engine's client takes answers of 64 MiB, and a range whose answer is larger is a read that failed, the same way at
+every attempt: the pull of a session behind those messages, the room list of everyone with a mark below them, a
+history, the projection at start. So a range of messages asks for `StoreShape.messagePage` rows at the most: the
+answer bound over what the heaviest row weighs in an answer (`MessageWeight`), counted on that row as the codec
+writes it. That is **seven bytes for each byte of `limits.bodyBytes`** (a control character is six characters of the
+row's JSON document, `\u0001`, and the answer, in which the document is one JSON string, doubles its backslash), 215
+for each of `limits.recipients`, 116 for the outlook of each other active participant (`limits.participantsPerRoom`
+less one), and about 2 080 for the rest of a row whose every text is the longest the service admits: 70 166 bytes at
+the example's limits, where a page is 256 rows, and 7 515 817 at the largest a configuration admits (a body of
+1 MiB for 256 recipients in a room of 1 024), where it is 8. The page's first form divided by six bytes for a byte of
+a body and counted nothing else; its ten rows of such bodies were 70 MiB.
+
+- `StoreShape.production(maxAnswerBytes, bodyBytes)` counts the two other limits at the most a configuration admits,
+  so its page holds whatever they are and were; with `participantsPerRoom` and `recipients` given it is the page of
+  those (at bodies of 64 KiB: 105 rows without them, 142 with the example's).
+- Limits whose heaviest message one answer cannot hold by itself are refused where the shape is built, with that
+  weight and the engine's bound (`ConfigFault`), and not by the first read of such a message. No configuration is
+  refused on production's engine.
+- Every range of messages is made in one place of the adapter (`ClickHouseChatReads.page`: a pull's messages, the
+  room list's unread counts and newest message, a history, the projection's read of a room), which refuses a reader
+  that asks for more than a page. A message that is read by its key is a point read, or one of several reads in a
+  call that the engine bounds by what its rows measure and that is made key by key beyond that.
+- **What the count relies on**: the limits it is given are the largest under which the store took messages. A store
+  that was served with a larger `limits.bodyBytes` holds rows heavier than a smaller one counts, and a page of them
+  can be beyond an answer. Nothing records the limits a store was served with, and nothing checks them at a start:
+  that is for the slice that makes the store selectable.
+- A page of participants is far within an answer by the same count: a participant's row weighs 2 853 bytes at the
+  most and the row of its acknowledged state 372, so 256 of each are 0.8 MiB.
 
 **What a client or an operator can observe here and not on PostgreSQL.**
 
@@ -1023,8 +1053,14 @@ detach), a unit held after its opening read (it reads its one state; in one proc
 and no reading one), a commit whose outcome was lost with the server down beyond the unit's deadline, the server
 killed before a block is whole, the engine's two bounds of a unit, what PostgreSQL's unique keys refuse, the layout
 (a second `migrate`, a store's own bucket, another layout refused), production's bucket of 1 024 across its boundary,
-a room of more participants than a page, retention in the adapter's own parts, and the statements of an attach, a
-post, a pull and a history. Two things differ from the other legs, each stated by the leg:
+a room of more participants than a page, retention in the adapter's own parts, the statements of an attach, a
+post, a pull and a history, and a page of messages by weight: ten messages of the heaviest body the service admits
+read through the service on an engine of small answers (a history, a pull, the room list, the projection at start),
+the heaviest row of a small and of the largest configuration weighed in the server's answers to the byte, and a
+page of such rows on an engine whose answer holds that page and not a row more. What that weight is counted from
+needs no server and runs with the other suites (`storage.clickhouse.MessageWeightSuite`: every character a body and
+a topic may hold, every shape whose text a message's row keeps, the page and the refusal). Two things differ from
+the other legs, each stated by the leg:
 
 - **The store's shape is small in the suites** (`ClickHouseAdapter.Shape`: a bucket of 16 sequences, pages of 5
   participants and 7 messages, a part of one row for retention), so that the cases cross what the adapter does in
