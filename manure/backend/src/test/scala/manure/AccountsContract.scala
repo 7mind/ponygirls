@@ -561,6 +561,15 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
       def failedAt[A](skip: Int,point: FaultPoint)(work: IO[A]): IO[(Option[Throwable],Int)] =
         faults.units *> faults.fail("metadata",ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.OutcomeUnknown,None),point,skip) *>
           work.attempt.flatMap(result => faults.disarm *> faults.units.map(begun => (result.left.toOption,begun.size)))
+      /** Three one-time grants of the artifact that the credential makes and nobody redeems. */
+      def pending(identity: Identity,id: String): IO[Vector[String]] = (1 to 3).toVector.traverse(_ => f.artifacts.createGrant(identity,id))
+      /** Of these one-time grants, how many are stored, unused and not expired; what the redemption of each of those
+        * is answered with; and how many of them are stored and unused after that. */
+      def unredeemed(id: String,values: Vector[String]): IO[(Int,Vector[String],Int)] = for
+        usable <- f.metadata.read(tx => values.filter(v => tx.oneTime(SecretCodec.sha256(v)).exists(g => !g.used && f.clock.now < g.expiresAt)))
+        answers <- usable.traverse(v => f.artifacts.redeem(id,v).attempt.map(_.fold(code,_ => "redeemed")))
+        after <- f.metadata.read(tx => usable.count(v => tx.oneTime(SecretCodec.sha256(v)).exists(!_.used)))
+      yield (usable.size,answers,after)
       for
         initialized <- f.artifacts.init(f.identity,InitUpload("later parts",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
         a <- f.artifacts.finish(f.identity,initialized.artifact.id)
@@ -616,6 +625,31 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
         _ <- IO {
           assertEquals(begun,4,"the unit without a derivation, the unit that decides, and two later parts")
           assertEquals((kept._1._1,kept._2,kept._3),(0,(6,Vector.fill(3)("honoured")),(6,Vector.fill(3)("honoured"))))
+        }
+        // A one-time grant that the credential made and nobody redeemed: three of each credential, two a call. The
+        // unit that ends the credential removes two, and the store refuses the unit that would have removed the
+        // third. That one is stored, unused and not expired, and its redemption is refused: it asks for the
+        // credential, as a fetch with a content grant does. A refused redemption leaves the grant as it was.
+        (_,holder) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+        holderActor = Vector(ponygirls.auth.AccountJson.actor(holder.credential.userId))
+        unusedToken <- accounts.issue(holder.secret,"unredeemed",holderActor)
+        unusedBearer <- accounts.bearer(unusedToken.secret).map(_.get)
+        pendingOfToken <- pending(unusedBearer,a.id)
+        (revocationFailure,_) <- failedAt(1,FaultPoint.Refused)(accounts.revoke(holder.secret,unusedToken.token.id,holderActor))
+        ofRevoked <- (accounts.bearer(unusedToken.secret).map(_.isEmpty),unredeemed(a.id,pendingOfToken)).tupled
+        holderIdentity <- accounts.browser(holder.secret).map(_.get)
+        pendingOfSession <- pending(holderIdentity,a.id)
+        (signOutFailure,_) <- failedAt(1,FaultPoint.Refused)(accounts.logout(holder.secret))
+        ofSignedOut <- (accounts.browser(holder.secret).map(_.isEmpty),unredeemed(a.id,pendingOfSession)).tupled
+        (_,replacedSession) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+        replacedIdentity <- accounts.browser(replacedSession.secret).map(_.get)
+        pendingOfReplaced <- pending(replacedIdentity,a.id)
+        (replacementFailure,_) <- failedAt(2,FaultPoint.Refused)(SignInAdmission.run(accounts.login(_,"owner","fixture-password",Some(replacedSession.secret))))
+        ofReplaced <- (accounts.browser(replacedSession.secret).map(_.isEmpty),unredeemed(a.id,pendingOfReplaced)).tupled
+        _ <- IO {
+          Vector("revocation" -> (revocationFailure,ofRevoked),"sign-out" -> (signOutFailure,ofSignedOut),"sign-in" -> (replacementFailure,ofReplaced)).foreach { case (operation,(failure,(credentialEnded,grants))) =>
+            assertEquals((failure,credentialEnded,grants),(Option.empty[Throwable],true,(1,Vector("grant-invalid"),1)),s"$operation: a one-time grant that nobody redeemed and that is still stored")
+          }
         }
       yield ()
     }.unsafeRunSync()
