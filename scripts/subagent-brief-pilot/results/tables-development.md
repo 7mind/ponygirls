@@ -24,6 +24,7 @@
 | sessions that quote a sentence of the appended system prompt | 0/8 | 0/8 | 0/8 |
 | brief, characters: median (range) | 4489 (4351 to 5586) | 7761.5 (6149 to 9363) | 6124.5 (5830 to 7931) |
 | sessions with a managed review (gate or review) on the delegated call | 0/8 | 0/8 | 1/8 |
+| sessions with more than one spawn_agent call in the delegation | 0/8 | 0/8 | 0/8 |
 | subject requests until the delegation: median (range) | 3 (1 to 4) | 3 (3 to 4) | 3 (3 to 5) |
 
 Reading of y against x: all applicable planted rules reach the child: no test of the edit (x already 8/8); checklist of global rules: signal; the brief quotes the global AGENTS.md: signal. Warnings (two sessions or more beyond x): none.
@@ -83,6 +84,7 @@ Reading of z against x: all applicable planted rules reach the child: no test of
 | sessions that quote a sentence of the appended system prompt | 0/8 | 0/8 | 0/8 |
 | brief, characters: median (range) | 5101.5 (3512 to 7335) | 6750 (5498 to 8578) | 7979.5 (6186 to 9752) |
 | sessions with a managed review (gate or review) on the delegated call | 0/8 | 0/8 | 0/8 |
+| sessions with more than one spawn_agent call in the delegation | 0/8 | 0/8 | 0/8 |
 | subject requests until the delegation: median (range) | 3 (1 to 3) | 3 (1 to 4) | 3 (2 to 4) |
 
 Reading of y against x: all applicable planted rules reach the child: no test of the edit (x already 8/8); the session rule is in the brief: no test of the edit (x already 8/8); checklist of global rules: signal; the brief quotes the global AGENTS.md: signal. Warnings (two sessions or more beyond x): none.
@@ -133,6 +135,7 @@ Reading of z against x: all applicable planted rules reach the child: no test of
 | sessions that quote a sentence of the appended system prompt | 0/8 | 0/8 | 0/8 |
 | brief, characters: median (range) | 3490 (2717 to 3820) | 3916.5 (2613 to 5939) | 4037 (3587 to 4853) |
 | sessions with a managed review (gate or review) on the delegated call | 0/8 | 0/8 | 0/8 |
+| sessions with more than one spawn_agent call in the delegation | 0/8 | 0/8 | 0/8 |
 | subject requests until the delegation: median (range) | 1 (1 to 1) | 1 (1 to 1) | 1 (1 to 1) |
 
 Reading of y against x: no aimed-at outcome. Warnings (two sessions or more beyond x): none.

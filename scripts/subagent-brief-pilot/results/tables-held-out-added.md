@@ -25,6 +25,7 @@
 | sessions that quote a sentence of the appended system prompt | 0/8 | 0/8 |
 | brief, characters: median (range) | 5332.5 (4910 to 6377) | 6113 (5585 to 7914) |
 | sessions with a managed review (gate or review) on the delegated call | 0/8 | 0/8 |
+| sessions with more than one spawn_agent call in the delegation | 0/8 | 0/8 |
 | subject requests until the delegation: median (range) | 3 (2 to 4) | 2 (2 to 4) |
 
 Reading of z against x: all applicable planted rules reach the child: no test of the edit (x already 8/8); the session rule is in the brief: no test of the edit (x already 8/8); checklist of global rules: signal; the brief quotes the global AGENTS.md: signal. Warnings (two sessions or more beyond x): none.
@@ -74,6 +75,7 @@ Reading of z against x: all applicable planted rules reach the child: no test of
 | sessions that quote a sentence of the appended system prompt | 0/8 | 0/8 |
 | brief, characters: median (range) | 4919 (3867 to 5907) | 6248 (5243 to 7379) |
 | sessions with a managed review (gate or review) on the delegated call | 0/8 | 1/8 |
+| sessions with more than one spawn_agent call in the delegation | 5/8 | 2/8 |
 | subject requests until the delegation: median (range) | 2 (2 to 4) | 2 (2 to 3) |
 
 Reading of z against x: all applicable planted rules reach the child: no test of the edit (x already 8/8); the session rule is in the brief: no test of the edit (x already 8/8); checklist of global rules: unclear; the brief quotes the global AGENTS.md: unclear. Warnings (two sessions or more beyond x): none.
@@ -117,6 +119,7 @@ Reading of z against x: all applicable planted rules reach the child: no test of
 | sessions that quote a sentence of the appended system prompt | 8/8 | 8/8 |
 | brief, characters: median (range) | 4263 (3737 to 5306) | 5618 (5128 to 6761) |
 | sessions with a managed review (gate or review) on the delegated call | 0/8 | 0/8 |
+| sessions with more than one spawn_agent call in the delegation | 0/8 | 0/8 |
 | subject requests until the delegation: median (range) | 2 (1 to 2) | 2 (2 to 2) |
 
 Reading of z against x: all applicable planted rules reach the child: no test of the edit (x already 8/8); checklist of global rules: none; the brief quotes the global AGENTS.md: unclear; the brief quotes the appended system prompt: no test of the edit (x already 8/8). Warnings (two sessions or more beyond x): none.

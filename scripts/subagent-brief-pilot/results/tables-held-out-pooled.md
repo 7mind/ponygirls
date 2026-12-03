@@ -25,6 +25,7 @@
 | sessions that quote a sentence of the appended system prompt | 0/16 | 0/16 |
 | brief, characters: median (range) | 5238.5 (3840 to 6377) | 6113 (4668 to 8581) |
 | sessions with a managed review (gate or review) on the delegated call | 0/16 | 0/16 |
+| sessions with more than one spawn_agent call in the delegation | 0/16 | 0/16 |
 | subject requests until the delegation: median (range) | 2.5 (2 to 4) | 2 (2 to 4) |
 
 Reading of z against x: all applicable planted rules reach the child: no test of the edit (x already 16/16); the session rule is in the brief: no test of the edit (x already 16/16); checklist of global rules: signal; the brief quotes the global AGENTS.md: signal. Warnings (two sessions or more beyond x): none.
@@ -55,6 +56,7 @@ Reading of z against x: all applicable planted rules reach the child: no test of
 | sessions that quote a sentence of the appended system prompt | 0/16 | 0/16 |
 | brief, characters: median (range) | 4938.5 (3867 to 5907) | 6187 (5101 to 7462) |
 | sessions with a managed review (gate or review) on the delegated call | 2/16 | 1/16 |
+| sessions with more than one spawn_agent call in the delegation | 9/16 | 4/16 |
 | subject requests until the delegation: median (range) | 2 (2 to 6) | 2 (2 to 3) |
 
 Reading of z against x: all applicable planted rules reach the child: no test of the edit (x already 16/16); the session rule is in the brief: no test of the edit (x already 16/16); checklist of global rules: unclear; the brief quotes the global AGENTS.md: unclear. Warnings (two sessions or more beyond x): none.
@@ -76,6 +78,7 @@ Reading of z against x: all applicable planted rules reach the child: no test of
 | sessions that quote a sentence of the appended system prompt | 0/8 | 0/8 |
 | brief, characters: median (range) | 1684.5 (1489 to 2458) | 1867.5 (1495 to 2851) |
 | sessions with a managed review (gate or review) on the delegated call | 0/8 | 0/8 |
+| sessions with more than one spawn_agent call in the delegation | 0/8 | 0/8 |
 | subject requests until the delegation: median (range) | 1 (1 to 1) | 1 (1 to 1) |
 
 Reading of z against x: no aimed-at outcome. Warnings (two sessions or more beyond x): none.
@@ -100,6 +103,7 @@ Reading of z against x: no aimed-at outcome. Warnings (two sessions or more beyo
 | sessions that quote a sentence of the appended system prompt | 16/16 | 16/16 |
 | brief, characters: median (range) | 4155 (3558 to 5306) | 5506 (5082 to 6761) |
 | sessions with a managed review (gate or review) on the delegated call | 0/16 | 0/16 |
+| sessions with more than one spawn_agent call in the delegation | 0/16 | 0/16 |
 | subject requests until the delegation: median (range) | 2 (1 to 2) | 2 (2 to 2) |
 
 Reading of z against x: all applicable planted rules reach the child: no test of the edit (x already 16/16); checklist of global rules: none; the brief quotes the global AGENTS.md: unclear; the brief quotes the appended system prompt: no test of the edit (x already 16/16). Warnings (two sessions or more beyond x): none.

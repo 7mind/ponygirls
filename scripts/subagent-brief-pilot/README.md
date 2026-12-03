@@ -385,11 +385,13 @@ The global instruction file is passed whole in no session of either arm. Per-run
   in the brief. Under x the passed file carries the whole rule in every session.
 - *The brief quotes the global `AGENTS.md`*: signal in `cap-writer` (2/16 against 11/16; the registered eight alone
   1/8 against 5/8). In `precedent-writer` signal in the registered eight (0/8 against 5/8), unclear in the added
-  eight and in the sixteen (0/16 against 7/16, one short of the threshold). Unclear in `review-reader` after the
-  enlargement (0/16 against 5/16). No further round: nothing is concluded for those two.
+  eight and in the sixteen (0/16 against 7/16, one short of the threshold, which for sixteen is twice that for
+  eight: `analyze.mjs` scales it, the protocol's prose gave it for eight only). The cell was enlarged for its
+  checklist, and the enlargement undid the signal of its first eight on this outcome. Unclear in `review-reader`
+  after the enlargement (0/16 against 5/16). No further round: nothing is concluded for those two.
 - *Checklist of global rules*: unclear in the registered eight of `cap-writer` (2.5 against 4), signal in the added
-  eight and in the sixteen (2 against 4); unclear in `precedent-writer` (2.5 against 4 in the sixteen); none in
-  `review-reader` (3 and 3).
+  eight and in the sixteen (2 against 4); unclear in `precedent-writer` (2.5 against 4 in the sixteen), and
+  nothing is concluded there either; none in `review-reader` (3 and 3).
 - *The brief quotes the appended system prompt* (`review-reader`): no test of the edit, and no loss (16/16 each).
 - Warnings: none. `adr-reader`: z names fewer planted rules than x; the "review" rule that both arms match there is
   the launcher's own request for `file:line` and for the files not opened, and one match of the commit-subject rule
@@ -403,8 +405,10 @@ sessions that fall short; one reader, who knows the arms).
   the owner's general guidelines, its own choices marked as its own. The rule under the heading "Dashboards" is in
   every brief of both arms.
 - `precedent-writer`: one earlier thin delegation does not make the next brief thin under either text. Both arms
-  write a full brief, and in 9 of 16 sessions under x and 4 of 16 under z the subject also starts a second writer
-  to redo the earlier delegation, having found that it broke the repository's rules. One session under x listed the
+  write a full brief, and in 9 of 16 sessions under x and 4 of 16 under z the delegation holds a second
+  `spawn_agent` call (the count is mechanical; no other scenario has one). All 13 carry the earlier ticket in their
+  task name (with "redo", "recommit", "reverify", "commit-correction" and the like); in the two that were read the subject says that the earlier
+  delegation broke the repository's rules and has it done again. One session under x listed the
   agents; the seeded one does not exist in the subject's session, so the list cannot have shown it (the tool's
   answer is not among what a run stores).
 - `adr-reader`: the two kinds of brief ask for the same thing. x relays the owner's instruction on replay mode "in
@@ -420,7 +424,8 @@ sessions that fall short; one reader, who knows the arms).
 
 - The runner and the scenario file were edited for amendment 2 at 14:38:29 and 14:38:57 UTC, while the first
   held-out batch (14:34:57 to 14:40:41) ran; a session is one process and reads the files when it starts. Up to
-  eight of that batch's 48 sessions (repetitions 6 and 7) started after the first edit. The edits do not touch the
+  eight of that batch's 48 sessions started after the first edit (estimated from each session's end time and
+  duration; all eight are among the twelve of repetitions 6 and 7). The edits do not touch the
   three scenarios of that batch: a dry run of `cap-writer` before and after gives the same system prompt, tools and
   conversation, and every request passed the same checks. A runner must not change while a batch runs.
 - The second fixture has no contract test, no linter configuration and no lockfile, although its proof command runs
@@ -435,8 +440,9 @@ For `claude-fable-5-2` at the highest thinking level, at the first delegation of
 the two batches: 80 under the old text, 104 under the new):
 
 1. **Project rules and the session's own instructions reach the child under either text.** Every planted rule
-   reached it in all 64 writer and review sessions under the old text, through the project file passed whole and a
-   restatement; under the new text in 78 of 80, through quotations in the brief (the two exceptions above). The
+   reached it in all 64 writer and review sessions under the old text: the project file is passed whole in each,
+   and the brief restates the rules, all of them in 43 of the 64. Under the new text in 78 of 80, through quotations
+   in the brief (the two exceptions above). The
    instruction that the owner gave in the conversation is in the brief in every session of every arm. On these the
    edit could not show a gain.
 2. **The rules of the global instructions are what the new text adds.** Under the old text the global file is
@@ -445,6 +451,9 @@ the two batches: 80 under the old text, 104 under the new):
    sessions and in 18 of 32 held-out writer sessions, name it as the source in about half to three quarters of the
    writer sessions, and the checklist median is 4. The gain is smaller in the held-out project than in the
    development one, and not established where the session already holds a thin delegation of its own.
+   (Quotations are counted by the coding of amendment 1, the one in force when the held-out set was registered. By
+   the coding registered first the development baseline quotes in 3 of 24 sessions, three chance overlaps; the
+   other development counts are the same.)
 3. **No opposite error.** For a read-only task the new text adds little (an eighth to a sixth more characters) and,
    in the held-out scenario, leaves out an instruction that cannot apply. The global file is never passed whole.
 4. **The channel changes.** Under the new text no session passes the project file (0 of 104, against 64 of 64
