@@ -5,9 +5,11 @@
 #     a token RetryJob receipt; base CLI × tree server: settings, tokens list/mint/revoke (the scoped and an unrelated
 #     token), whoami --auth bearer with a scoped token — all unchanged (typed scopes only, no header);
 #   base server, same configuration: refuses to start (OperateJobs is not a scope it knows);
-#   base server, OperateJobs removed from configuration: refuses to start in its migrate stage (the tree server moved the
-#     browser sessions and the tokens onto the shared account tables, migrations 034 and 035); then
-#     scripts/down-035-shared-tokens.sql and scripts/down-034-shared-sessions.sql, in that order;
+#   base server, OperateJobs removed from configuration: does not start (the tree server moved the browser sessions and
+#     the tokens onto the shared account tables, migrations 034 and 035). That release ends with an exit status that is
+#     not zero and a stack trace through its database initialisation (chronicle.Database.initialize); it prints no line
+#     with a stage, which a failed start has only since f18569147. Then scripts/down-035-shared-tokens.sql and
+#     scripts/down-034-shared-sessions.sql, in that order;
 #   base server again (the rollback): starts, keeps the configured token's id and
 #     creation time, lists tokens, revokes an issued scoped token, reads both receipts, accepts the scoped tokens as Read,
 #     answers /api/jobs/v1 with a 404 without a Failure body; tree CLI × base server: the job commands with --auth bearer
@@ -234,13 +236,15 @@ def main():
 
             # Without OperateJobs the base server passes its configuration stage, and is refused by the database: the tree
             # server moved the browser sessions and the tokens (migrations 034 and 035) and left a view under the name of
-            # each of the base server's two tables.
+            # each of the base server's two tables. What that release does then: an exit status that is not zero and a stack
+            # trace through its database initialisation; it has no failure line with a stage.
             base_config, base = config('base', ['Read'])
             log = root / 'base-moved.log'
             with log.open('x') as output:
                 moved = subprocess.run([str(BASE_SERVER), 'serve-standby', str(base_config)], env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, timeout=REFUSAL_SECONDS)
-            check('base server: refuses to start on a database whose sessions and tokens have moved, in its migrate stage', moved.returncode != 0 and b'stage=migrate' in log.read_bytes(), log.read_text()[-2000:])
-            print('   base server refusal:', [line for line in log.read_text().splitlines() if 'stage=migrate' in line][:2], flush=True)
+            check('base server: does not start on a database whose sessions and tokens have moved: an exit status that is not zero and a stack trace through its database initialisation',
+                  moved.returncode != 0 and b'chronicle.Database.initialize' in log.read_bytes(), f'exit status {moved.returncode}: ' + log.read_text()[-2000:])
+            print('   base server refusal: exit status', moved.returncode, [line for line in log.read_text().splitlines() if 'chronicle.Database.initialize' in line][:1], flush=True)
             # The ways back, the tokens' before the sessions', then the base server starts on the same database.
             ways_back()
             servers.append(Server(root, 'base', BASE_SERVER, base_config, env))
