@@ -59,6 +59,8 @@ object WindowReuseFixtures {
   * the references of a job's run (ContractStore.references). Full publications: an incremental one reads no window before
   * its parent's cut (PublicationContract has those). */
 abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite {
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   import WindowReuseFixtures.*
   override val munitTimeout=adapter.caseBound(2.minutes)
   private def withStore(run: (ContractStore,SessionArchive,Config) => Unit): Unit = {
@@ -74,7 +76,7 @@ abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite
   private def taken(parts: Seq[(Int,Int,UUID)]): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] =
     parts.flatMap((window,embedded,job) => ((IndexingStage.Annotation,window,0) -> (job,window,0))+:(0 until embedded).map(part => (IndexingStage.Embedding,window,part) -> (job,window,part))).toMap
 
-  test("an append asks the models only for the windows from the previous revision's last one on and takes the earlier windows by reference to the first run's checkpoints at the same coordinates; it reads as a fresh run's publication; a retry of the Complete job republishes with every window by reference, no model call, as a new generation that reads the same") { withStore { (store,archive,config) =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("an append asks the models only for the windows from the previous revision's last one on and takes the earlier windows by reference to the first run's checkpoints at the same coordinates; it reads as a fresh run's publication; a retry of the Complete job republishes with every window by reference, no model call, as a new generation that reads the same") { withStore { (store,archive,config) =>
     val (annotator,vectors)=(new Annotator("goal"),new Vectors)
     val worker=lane(archive,config,annotator,vectors)
     // Revision 1: windows of 64, 64, 64 and 10 messages (13 embedding parts of at most 16 pieces).
@@ -98,7 +100,7 @@ abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(read(store,first.sessionId),content)
   }}
 
-  test("a confirmed rebuild's run takes no other run's work: it asks the models for every window, also across its own resume; a retry of its Complete job asks for none") { withStore { (store,archive,config) =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("a confirmed rebuild's run takes no other run's work: it asks the models for every window, also across its own resume; a retry of its Complete job asks for none") { withStore { (store,archive,config) =>
     val (annotator,vectors)=(new Annotator("goal"),new Vectors)
     val worker=lane(archive,config,annotator,vectors)
     val receipt=archive.ingest("a",request(messages(0,202)))
@@ -114,7 +116,7 @@ abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals((store.job(receipt.jobId).state,store.references(receipt.jobId).size),(JobState.Complete,4+13))
   }}
 
-  test("a replacement reuses each decision whose source and positions are unchanged, from the older run's checkpoint at another window, and none where positions moved") { withStore { (store,archive,config) =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a replacement reuses each decision whose source and positions are unchanged, from the older run's checkpoint at another window, and none where positions moved") { withStore { (store,archive,config) =>
     val (annotator,vectors)=(new Annotator("goal"),new Vectors)
     val worker=lane(archive,config,annotator,vectors)
     val tail=messages(2,101)
@@ -141,7 +143,7 @@ abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite
   }}
 
   for(published <- List(true,false))
-  test(s"two runs hold different outputs for one window input: ${if(published) "the published generation's is taken first, before a newer revision's" else "where neither run published, the newest revision's is taken"}") { withStore { (store,archive,config) =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)(s"two runs hold different outputs for one window input: ${if(published) "the published generation's is taken first, before a newer revision's" else "where neither run published, the newest revision's is taken"}") { withStore { (store,archive,config) =>
     val (annotator,vectors)=(new Annotator("first"),new Vectors)
     val worker=lane(archive,config,annotator,vectors)
     // Revision 1 (windows of 64 and 6 messages): its run accepts window 0 as "first", and publishes or fails at its first
@@ -166,7 +168,7 @@ abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(read(store,first.sessionId).passages.map(_.summary),List(if(published) "first s0" else "second s0","third s64"))
   }}
 
-  test("the first write of a checkpoint decides whether it can be reused: one first stored without a content hash is never taken by another run, whatever a later write of the same coordinates names; one first stored with it is") { withStore { (store,archive,config) =>
+  on(StorePart.Content,StorePart.Jobs)("the first write of a checkpoint decides whether it can be reused: one first stored without a content hash is never taken by another run, whatever a later write of the same coordinates names; one first stored with it is") { withStore { (store,archive,config) =>
     val first=archive.ingest("a",request(messages(0,3)))
     val claim=archive.claim(Set(config.profile),ClaimScope.Owner("a"),300).get
     val value=Json.obj("accepted"->Json.fromString("work"))
@@ -406,3 +408,4 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
     assertEquals(content(db,published(archive,stopped.sessionId)),content(db,published(archive,complete.sessionId)))
   }}
 }
+final class WindowReuseClickHouseTest extends WindowReuseContract(chronicle.storage.clickhouse.ClickHouseAdapter)
