@@ -67,7 +67,7 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     assertEquals((first.total, first.jobs.size, first.jobs.map(_.job.id), first.nextCursor.nonEmpty), (300L, 100, planted.sortBy(_.toString).take(100).toList, true))
     val pages = sent.filter(_.name == "statement: a page of rows")
     assert(pages.size >= 10 && pages.forall(_.answered <= 2 * limits.rowBytes), s"the pages of rows: ${pages.map(_.answered)}")
-    assertEquals(sent.map(_.name).filterNot(_ == "statement: a page of rows"), List("opening read", "several reads", "range of ch.collector", "several reads", "several reads"))
+    assertEquals(sent.map(_.name).filterNot(_ == "statement: a page of rows"), List("opening read", "several reads", "key of ch.profile", "range of ch.collector", "several reads", "several reads"))
     // An engine that answers 600 KiB at the most: the 256 revisions' rows of one statement measure more than a sixth
     // of that, so they are read one by one, and no statement of the read is beyond what the engine answers.
     val (small, bounds) = fixture.configured(_.copy(maxAnswerBytes = 600L * 1024))
@@ -194,13 +194,40 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
       () => hints.read("nobody", jobs(ActivityJobScope.All), Some(HintField.Reason), "", 20)).foreach(read => assertEquals(intercept[DomainError](read()).code, "unauthorized"))
   }}
 
-  test("what Activity's reads cost: the viewer and its target, its collectors, a page of its heads and one of its jobs, and the revisions' rows by key; a claim-order read adds the owners, the queue's index and the rows of the other owners' unfinished jobs and of their sources") { ClickHouseFixture { fixture =>
+  test("the claim-order reads answer for an owner whose target is a profile that the store has registered and this deployment does not execute: over a storage of a rotated configuration on the same database, which no start of its own prepared, the owner's jobs read ProfileNotRun without a rank and the queue counts them, and the job list and the summary are refused `unavailable`; a target whose profile no start registered is `unavailable` to every read") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val planted = Set(storage.ingest("a", Fixtures.snapshot()).jobId, storage.ingest("a", Fixtures.snapshot()).jobId)
+    val rotated = config.copy(annotation = config.annotation.copy(revision = "synthetic-rotation"))
+    val executed = IndexProfileCatalog.current(rotated)
+    assert(!executed.knownProfiles(config.profile))
+    // Another deployment on the same store: it executes the rotated catalog's profile, not the owners' target.
+    val index = new ClickHouseActivity(fixture.storage(fixture.engine(), rotated, fixture.limits), executed, ActivityClaimOrderView.of(rotated), Clock.systemUTC())
+    val listed = index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(50), None))
+    assertEquals(listed.page.jobs.map(_.job.id).toSet, planted)
+    assertEquals(listed.jobs.map(job => (job.waiting, job.ahead)), List.fill(2)((Option[ActivityJobWaiting](ActivityJobWaiting.ProfileNotRun()), Option.empty[Long])))
+    val queue = index.claimOrderSummary(user).queue
+    assertEquals((queue.fresh.queued, queue.fresh.claimable, queue.awaitingLarge), (2L, 0L, 0L))
+    assertEquals(intercept[DomainError](index.jobs("a", jobs(50))).code, "unavailable", "the job list of a deployment that does not execute the owner's target")
+    assertEquals(intercept[DomainError](index.summary(user, collectors)).code, "unavailable")
+    // The deployment whose start registered the profile reads all four.
+    val own = activity(storage)
+    assertEquals((own.jobs("a", jobs(50)).total, own.summary(user, collectors).current.total, own.claimOrderSummary(user).queue.fresh.claimable), (2L, 2L, 2L))
+    // A target whose profile no start registered: unavailable to every read, of either deployment.
+    storage.writing(_.put(TargetRow.row("b" -> OwnerTarget("a-profile-no-start-registered", 1L))))
+    val other = UserInfo("b", "b", List(Scope.Read))
+    List(own, index).foreach { of =>
+      List[() => Any](() => of.claimOrderSummary(other), () => of.claimOrderJobs("b", ActivityClaimOrderJobsQuery(jobs(50), None)), () => of.jobs("b", jobs(50)), () => of.summary(other, collectors))
+        .foreach(read => assertEquals(intercept[DomainError](read()).code, "unavailable"))
+    }
+  }}
+
+  test("what Activity's reads cost: the viewer and its target, the row of the target's profile, its collectors, a page of its heads and one of its jobs, and the revisions' rows by key; a claim-order read adds the owners, the queue's index and the rows of the other owners' unfinished jobs and of their sources") { ClickHouseFixture { fixture =>
     val (storage, wire) = measured(fixture, fixture.limits)
     (0 until 5).foreach(_ => storage.ingest("a", Fixtures.snapshot())); (0 until 3).foreach(_ => storage.ingest("b", Fixtures.snapshot()))
     new ClickHouseCollectorProgress(storage).update("a", CollectorProgressUpdate("collector", 1, UUID.randomUUID(), CollectorPhase.Uploading, Instant.now().toString, CollectorCounters(1, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 7L), 100L, 90L, Some(10L), None), Instant.now())
     val index = activity(storage)
     val page = "statement: a page of rows"
-    val ordinary = List("opening read", "several reads", "range of ch.collector", page, page, "several reads")
+    val ordinary = List("opening read", "several reads", "key of ch.profile", "range of ch.collector", page, page, "several reads")
     def cost(what: String, expected: List[String])(read: => Any): Unit = {
       val sent = statements(wire)(read)
       val started = System.nanoTime(); read; val millis = (System.nanoTime() - started) / 1000000

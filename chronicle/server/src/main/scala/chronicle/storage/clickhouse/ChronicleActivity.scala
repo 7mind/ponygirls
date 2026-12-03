@@ -59,15 +59,18 @@ private[clickhouse] object Paged {
   * claim order. A source that its owner's prefix does not list (`ch.srcby`) is not shown, and neither are its jobs:
   * a purge removes it from there (slice A5). */
 final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, catalog: IndexProfileCatalog, order: ActivityClaimOrderView, clock: Clock) extends ActivityEvaluation(clock) {
-  import ChronicleKinds.{Job, JobBy, JobQ, Rev, Src, SrcBy, Target, User}
+  import ChronicleKinds.{Job, JobBy, JobQ, Profile, Rev, Src, SrcBy, Target, User}
   private def instant(milliseconds: Long): Instant = Instant.ofEpochMilli(milliseconds)
   /** The viewing owner: `unauthorized` unless it is an enabled user with a target; where the read is Activity's own
-    * (`registered`), `unavailable` when its target is no profile the store has registered. */
+    * (`registered`), `unavailable` when its target is no profile the store has registered: the profile's row
+    * (`ch.profile`), which a start of some deployment put, read in this unit. Whether this deployment executes the
+    * profile is another question, which the ordinary reads ask of their catalog ([[rows]]) and the claim-order reads
+    * do not: a retained target that this deployment does not run is theirs to show. */
   private def viewer(view: ReadView, owner: String, registered: Boolean): QueueSnapshot.Owner = {
     Check(Keys.fits(owner), "unauthorized", "owner disabled")
     val rows = view.getAll(Vector(User.name -> User.key(owner), Target.name -> Target.key(owner)), Nil).rows
     val target = rows(0).map(UserRow.value).filter(_.enabled).flatMap(_ => rows(1)).map(TargetRow.value(_)._2).getOrElse(throw DomainError("unauthorized", "owner disabled"))
-    Check(!registered || storage.knownProfiles(target.profile), "unavailable", "index profile has no verified descriptor")
+    Check(!registered || view.get(Profile.name, Profile.key(target.profile)).nonEmpty, "unavailable", "index profile has no verified descriptor")
     val indexing = storage.ownersIndexing
     QueueSnapshot.Owner(owner, true, target.profile, target.epoch, indexing.allowed, indexing.epoch)
   }
