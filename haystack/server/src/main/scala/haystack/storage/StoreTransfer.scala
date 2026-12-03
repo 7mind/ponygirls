@@ -128,6 +128,12 @@ enum ImportState {
   /** The store was filled by an import, in part or whole, and then left for the store it was filled from
     * (`StoreImport.retireImport`): it refuses a server and takes no import. */
   case Retired(source: ImportSource)
+  /** The store holds an import of `source` under the layout of another build than this binary. `later` false: an
+    * earlier build's import that has not ended; this binary takes no piece of it and does not end it, and may leave
+    * the store for its source (`StoreImport.retireImport`). `later` true: the store is laid out by a later build,
+    * its import ended or not; this binary changes nothing of it. (An earlier build's import that ended is
+    * [[Complete]]: a start brings its layout up.) */
+  case OtherBuild(source: ImportSource, later: Boolean)
 }
 
 /** A store that can be filled from an export, while it holds nothing of the service.
@@ -162,8 +168,8 @@ trait StoreImport {
     * import of `source`, ended or not, and makes it [[ImportState.Retired]]. From then on the store refuses a server
     * (`HaystackStorage.migrate` and `initializeProjection` fail as a configuration fault that names the source), of
     * this binary and of every earlier one, and takes neither a piece nor the import's last unit; nothing takes it
-    * back. On a store that was left for `source` already it changes nothing; any other store is refused with a
-    * [[TransferRefused]] and nothing is written. */
+    * back. On a store that was left for `source` already it changes nothing; any other store, and one that a later
+    * build than this binary laid out, is refused with a [[TransferRefused]] and nothing is written. */
   def retireImport(source: ImportSource): IO[Unit]
 }
 
@@ -182,10 +188,13 @@ enum TransferRefusal(val code: String, val text: String) {
   case SourceChanged extends TransferRefusal("source-changed", "the source was written during the export")
   case SourceRetired extends TransferRefusal("source-retired", "the source is retired for another store or with other content: nothing was written")
   case SourceRetiredEarlier extends TransferRefusal("source-retired",
-    "the source is retired, and laid out by an earlier build of this server: this binary does not go on from it; the store it was migrated to is the one to start, and the way back is revert-store")
+    "the source is retired, and laid out by an earlier build of this server: this binary does not go on from it: finish the migration with the build that began it, or go back with revert-store")
+  case RetiredByLater extends TransferRefusal("source-retired",
+    "the source was retired by a later build of this server than this binary: nothing was done; finish the migration or go back with that build or a later one")
   case TargetOccupied extends TransferRefusal("target-not-empty", "the target holds rows of another origin: an import needs an empty store")
   case NotImporting extends TransferRefusal("target-not-importing", "the target has no unfinished import")
   case NotOfSource extends TransferRefusal("target-other-source", "the target holds no import of this source: nothing was written")
+  case LaterLayout extends TransferRefusal("target-later-build", "the target is laid out by a later build of this server than this binary: nothing was written")
   case OutOfOrder extends TransferRefusal("piece-out-of-order", "the piece is not the next one of the import")
   case BrokenChain extends TransferRefusal("revisions-out-of-order", "the revisions of an item are not 1 to its current one, in order")
   case Duplicate extends TransferRefusal("duplicate-record", "the target holds a record under the same key")
