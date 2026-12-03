@@ -626,8 +626,9 @@ the managed provider (`haystack/scripts/test-clickhouse-provisioned.sh`, check `
 The suites never start a server. `nix/tests/with-owned-clickhouse.py COMMAND…` owns one and gives the command
 `CLICKHOUSE_TEST_URL`, `CLICKHOUSE_TEST_USER`, `CLICKHOUSE_TEST_PASSWORD_FILE` (Docker only),
 `CLICKHOUSE_TEST_CONTROL` (`kill`: SIGKILL, answered when the server has ended; `start`: the same data and ports
-again; once the wrapper has begun to end, a verb is refused) and `PONYGIRLS_OWNED_CLICKHOUSE_ROOT`, whose marker file
-names the server's URL: the suites refuse any other server.
+again; once the wrapper has begun to end no verb is carried out: it is answered that the fixture is ending, or not at
+all once the wrapper has gone) and `PONYGIRLS_OWNED_CLICKHOUSE_ROOT`, whose marker file names the server's URL: the
+suites refuse any other server.
 
 - Without `--docker`: a process of the binary named by `CLICKHOUSE_BIN` (the pinned shells set it to the flake's
   nixpkgs build, 26.10.4.207), embedded configuration, loopback ports chosen by the wrapper, data in a private

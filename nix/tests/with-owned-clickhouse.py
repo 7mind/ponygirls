@@ -34,8 +34,11 @@ The command gets, either way:
                                  (nothing of it holds the data directory or a port: a `start` may follow at once), `start`
                                  starts it again on the same data and the same ports and returns once it answers; each
                                  exits 0 or prints the reason. Once the wrapper has begun to end (the command has exited,
-                                 its time has passed, a termination signal has come) no verb begins any more: it is
-                                 refused with "the fixture is ending"
+                                 its time has passed, a termination signal has come) no verb is carried out any more. A
+                                 verb that the wrapper still reads is answered "the fixture is ending". One that it no
+                                 longer reads (the wrapper may exit with a request accepted or queued and not answered)
+                                 finds the connection closed, and the control command then ends with a status that is
+                                 not 0 and without that answer
   PONYGIRLS_OWNED_CLICKHOUSE_ROOT  the private directory; its file .owned-test-only names the marker and the URL
 """
 import contextlib
@@ -428,10 +431,11 @@ if answer!='ok': sys.exit(answer or 'no answer from the fixture')
 
 class ControlGate:
     """The control verbs' way to the server: one at a time, and none once the wrapper has begun to end.
-    end() is entered under the lock: a verb that holds the lock finishes first. Every verb after that is refused, also
-    one that was accepted or lay queued before, and starts or kills nothing. So from the wrapper's first scan for the
-    workload's processes to the removal of the server the server's process is one and the same: stop_workload and
-    reap_orphans meet no server they were not told of, and no verb starts a server behind the removal."""
+    end() is entered under the lock: a verb that holds the lock finishes first. Every verb that reaches the gate after
+    that is refused and starts or kills nothing, also one whose connection was accepted or lay queued before; whether
+    its caller still reads the refusal is the serving thread's matter (serve_control). So from the wrapper's first scan
+    for the workload's processes to the removal of the server the server's process is one and the same: stop_workload
+    and reap_orphans meet no server they were not told of, and no verb starts a server behind the removal."""
     def __init__(self,server):
         self.server,self.lock,self.ending=server,threading.Lock(),False
 
@@ -445,7 +449,11 @@ class ControlGate:
 
 
 def serve_control(listener,gate):
-    """One verb per connection, answered `ok` or with the reason. Ends when the listener is closed."""
+    """One verb per connection, answered `ok` or with the reason.
+    The thread is a daemon and the wrapper does not wait for it. It ends where an accept fails on the closed listener;
+    where it waits in accept or reads a connection when the wrapper closes the listener it goes on until the process
+    exits. A connection that is accepted or queued when the wrapper exits may get no answer, and no verb is carried out
+    for it. The read of a connection has no bound of its own: the control command's own bound ends a caller's wait."""
     while True:
         try: connection,_=listener.accept()
         except OSError: return
