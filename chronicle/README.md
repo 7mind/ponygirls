@@ -945,12 +945,12 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClickHouseJobsTest` | 19 |
 | `ClickHouseKindsTest` | 12 |
 | `ClickHousePublicationCostsTest` | 5 |
-| `ClickHousePublicationTest` | 23 |
+| `ClickHousePublicationTest` | 25 |
 | `ClickHouseSessionReadsTest` | 13 |
 | `ClickHouseStartTest` | 12 |
 | `ReadBudgetClickHouseTest` | 3 |
 
-The ClickHouse lane: 46 suites, 458 cases: 33 legs of 31 contracts with 329 cases, and 13 suites of the storage alone with 129.
+The ClickHouse lane: 46 suites, 460 cases: 33 legs of 31 contracts with 329 cases, and 13 suites of the storage alone with 131.
 The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications. Registrations that wait, by part (one that waits for two counts for each): Accounts 79, Search 1, Uploads 4.
 Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `IndexingReadPolicyContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `RebuildRetirementContract`, `SearchIndexContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
