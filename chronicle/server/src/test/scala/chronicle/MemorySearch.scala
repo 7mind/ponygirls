@@ -130,15 +130,16 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   def producerSessions(reader: String,producerSessionId: String,readBudget: ReadBudget): List[ProducerSession] = {
     SessionScopePolicy.validateProducerId(producerSessionId)
     val names=synchronized(SessionScopePolicy.named(reader,carrying(reading(reader),producerSessionId)).sortBy(_.id.toString))
-    SessionScopePolicy.bounded(names.size)
+    SessionScopePolicy.lookupBounded(names.size)
     names
   }
   def search(reader: String,q: SearchQuery,scope: SessionScope,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = read(reader) { state =>
     SearchPolicy.validateQuery(q,false)
     val lexicalMode=q.mode==SearchMode.Lexical
     if(!lexicalMode) semantic(state)
+    // As PostgresSearch: a malformed scope, then a malformed filter, is refused before the scope is resolved and bounded.
+    SessionScopePolicy.validate(scope); SearchPolicy.validate(q.filter)
     val within=scoped(state,reader,scope)
-    SearchPolicy.validate(q.filter)
     val wanted=if(lexicalMode) Nil else queryVector(vector)
     val times=timeBounds(q.filter)
     val text=Words.query(q.query)
@@ -181,8 +182,9 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   private def counted(values: List[(UUID,String)]): List[(String,Int)] = values.distinct.groupMapReduce(_._2)(_ => 1)(_+_).toList
   def facets(reader: String,f: SearchFilter,scope: SessionScope,readBudget: ReadBudget): FacetsResult = read(reader) { state =>
     requireCurrent(state)
+    // As PostgresSearch: a malformed scope, then a malformed filter, is refused before the scope is resolved and bounded.
+    SessionScopePolicy.validate(scope); SearchPolicy.validate(f)
     val within=scoped(state,reader,scope)
-    SearchPolicy.validate(f)
     val times=timeBounds(f)
     val selected=corpus(state).filter((head,published) => within.forall(_(head.id)) && passes(f,times,published))
     def field(values: List[(UUID,String)]): List[Facet] = counted(values).map(Facet.apply).sorted(using SearchPolicy.facetOrder).take(SearchPolicy.facetValuesPerField)

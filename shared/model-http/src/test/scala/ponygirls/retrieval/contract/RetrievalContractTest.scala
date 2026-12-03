@@ -3,6 +3,7 @@ package ponygirls.retrieval.contract
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
+import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
@@ -432,5 +433,171 @@ abstract class RetrievalContractTest extends BackendSuite {
       assertEquals(rooms.index.search(plain.copy(under=Some(most))),rooms.index.search(plain),mode)
     }
     assertEquals(intercept[RetrievalError](IdPrefixes.of(most.values+"one-too-many:")).code,"invalid")
+  }
+
+  /** Source ids of exactly as many bytes as the port admits (`RetrievalChecks.MaxSourceIdBytes`), in characters of
+    * one, two, three and four bytes. Each is one character repeated, with two more where the bound is no multiple of
+    * its bytes: the base64url form of such an id repeats a group of at most sixteen letters. PostgreSQL keeps that form
+    * in the keys of its indexes, compresses a long value there and so holds each of these in a few hundred bytes,
+    * where an entry of an index has 2 704 (`shared/retrieval-postgres/README.md`, "The bound of a source id"). */
+  private val longestIds=List("a"*8192,"я"*4096,"€"*2730+"ab","😀"*2048)
+  /** Source ids of one byte more than the port admits, the second with a third as many characters as the bound has
+    * bytes; and one far beyond what any store took before the port had the bound. */
+  private val tooLongIds=List("a"*8193,"€"*2731,"я"*4096+"a","😀"*2048+"a","a"*200000)
+  private val ownersPolicy=IndexingPolicy(defaultEnabled=true,allowOptIn=true,allowOptOut=true)
+
+  test("Blackbox: a source id of exactly 8 192 bytes of UTF-8 is an id as any other, in characters of one, two, three and four bytes: projected alone and among others and then not outstanding, claimed in the order of ids, checked, renewed, returned, embedded and published, found in every mode, visible as a source and as a hit, found under itself as a query's id prefix, attributed in an account-controlled index, removed and purged; a longer text is no id prefix") {
+    val f=fixture(); val store=f.index
+    assertEquals(longestIds.map(_.getBytes(UTF_8).length),longestIds.map(_ => RetrievalChecks.MaxSourceIdBytes))
+    // Each source has the readers' label and a label of its own.
+    val sources=longestIds.zipWithIndex.map((id,i) => source(id,"alpha",Set("reader",s"only-$i")))
+    store.put(sources.head)
+    store.unit(_.putAll(sources.tail))
+    assertEquals(store.read(_.outstanding(sources)),Outstanding(Set.empty,Set.empty))
+    val ordered=longestIds.sortBy(id => Base64.getUrlEncoder.withoutPadding.encodeToString(id.getBytes(UTF_8)))
+    val t0=Instant.parse("2030-01-01T00:00:00Z")
+    // The calls of a worker with a claim, each in a unit of its own. The leases are long: no step of the case waits for one.
+    val first=store.unit(_.claim(600,t0)).get
+    assertEquals(first.sourceId,ordered.head)
+    store.read(_.requireCurrent(first))
+    assertEquals(store.read(_.accepted(first,0,1)),None)
+    store.unit(_.renew(first,1200))
+    store.unit(_.accept(first,0,List(vector)))
+    assertEquals(store.read(_.accepted(first,0,1)),Some(List(vector)))
+    // Returned, the job is claimed again once its back-off is over, before the others as its id is, and keeps its vector.
+    assertEquals(store.unit(_.fail(first,t0)),Some(t0.plusSeconds(2)))
+    val claims=Iterator.continually(store.unit(_.claim(600,t0.plusSeconds(2)))).takeWhile(_.nonEmpty).flatten.toList
+    assertEquals(claims.map(claim => (claim.sourceId,claim.attempt)),ordered.zip(List(2,1,1,1)))
+    claims.foreach { claim => store.unit { unit => if(claim.sourceId!=first.sourceId) unit.accept(claim,0,List(vector)); unit.publish(claim) } }
+    modes.foreach { mode =>
+      val page=store.search(query(mode))
+      assertEquals((page.hits.map(_.id),page.total,page.pending),(ordered,4L,0L),mode)
+      assertEquals(page.hits.map(_.chunk).distinct,List(sources.head.chunks.head),mode)
+      assertEquals(store.read(view => (longestIds.map(view.visible(query(mode),_)),page.hits.map(view.visible(query(mode),_)))),(List.fill(4)(true),List.fill(4)(true)),mode)
+      // A prefix of as many bytes as an id has begins the one id that is equal to it: it holds the scope of the query of that source's own label.
+      longestIds.zipWithIndex.foreach { (id,i) =>
+        val own=query(mode).copy(principals=Principals.one(s"only-$i"))
+        val alone=store.search(own)
+        assertEquals((alone.hits.map(_.id),alone.total),(List(id),1L),s"$mode $i")
+        assertEquals(store.search(own.copy(under=Some(IdPrefixes.one(id)))),alone,s"$mode $i")
+      }
+      assertEquals(store.search(query(mode).copy(under=Some(IdPrefixes.of(longestIds.toSet)))),page,mode)
+      // One such prefix holds one of the four sources in the readers' scope: a store that reads under the prefixes finds that one.
+      val hinted=store.search(query(mode).copy(under=Some(IdPrefixes.one(longestIds.head))))
+      if(readsUnderIdPrefixes) assertEquals((hinted.hits.map(_.id),hinted.total),(List(longestIds.head),1L),mode) else assertEquals(hinted,page,mode)
+    }
+    tooLongIds.zipWithIndex.foreach((id,i) => assertEquals(intercept[RetrievalError](IdPrefixes.one(id)).code,"invalid",i))
+    // An account-controlled index over the same rows: no head and no publication has owners yet, and each is attributed by its id.
+    val controlled=f.open(f.profile,f.candidatesPerLeg,Some(ownersPolicy))
+    val owner=s"${f.namespace}/owner"
+    val owned=sources.map(_.copy(owners=Set(owner)))
+    assertEquals(controlled.read(_.outstanding(owned)),Outstanding(longestIds.toSet,longestIds.toSet))
+    var versions=List.empty[String]
+    controlled.unit { unit =>
+      unit.putAll(owned)
+      longestIds.foreach(id => unit.backfillPublishedOwners(id) { version => versions=versions:+version; Set(owner) })
+    }
+    assertEquals(versions,List.fill(4)("version-1"))
+    assertEquals(controlled.read(_.outstanding(owned)),Outstanding(Set.empty,Set.empty))
+    assertEquals(controlled.search(query(RetrievalMode.Semantic)).hits.map(_.id),ordered)
+    // Removed, a source is hidden; purged, by itself or among others, nothing of it is found; and each is to be projected again.
+    store.remove(longestIds(0))
+    store.purge(longestIds(1))
+    store.unit(_.purgeAll(List(longestIds(2),longestIds(3),longestIds(2))))
+    modes.foreach { mode =>
+      assertEquals(store.search(query(mode)).total,0L,mode)
+      assertEquals(store.read(view => longestIds.map(view.visible(query(mode),_))),List.fill(4)(false),mode)
+    }
+    assertEquals(store.read(_.outstanding(sources)).projection,longestIds.toSet)
+    assertEquals(store.claim(),None)
+  }
+
+  test("Blackbox: a source id of 8 193 bytes of UTF-8 is invalid wherever a call looks a source up or writes one by it, in bytes and not in characters: put, putAll alone and among others, remove, purge, purgeAll alone and among others, visible for an id and for a hit in every mode, and every call with a claim, in a unit that writes and in one that only reads; nothing of the index changes, and the claim that was held publishes") {
+    val store=fresh()
+    val (published,claimed)=(source("published","alpha",Set("reader")),source("claimed","alpha",Set("reader")))
+    store.put(published); store.publishAll()
+    store.put(claimed)
+    // The longest lease: the claim is current at the end of the case however long the refused calls take.
+    val claim=store.unit(_.claim(RetrievalUnit.MaxLeaseSeconds,Instant.now())).get
+    store.unit(_.accept(claim,0,List(vector)))
+    val hit=store.search(query(RetrievalMode.Semantic)).hits.head
+    /** What a caller sees of the index: what every mode finds and what is still to be embedded, the vector of the held claim, and what is left to project of the two sources. */
+    def state: (List[(List[(String,String,String,InputChunk)],Long,Long)],Option[List[List[Double]]],Outstanding) =
+      (modes.map { mode => val page=store.search(query(mode)); (found(page),page.total,page.pending) },store.read(_.accepted(claim,0,1)),store.read(_.outstanding(List(published,claimed))))
+    val before=state
+    assertEquals(before._1.map(seen => (seen._1.map(_._1).toSet,seen._3)),List((Set("published","claimed"),0L),(Set("published"),1L),(Set("published"),1L)))
+    assertEquals((before._2,before._3),(Some(List(vector)),Outstanding(Set.empty,Set.empty)))
+    assertEquals(tooLongIds.map(_.getBytes(UTF_8).length),List(8193,8193,8193,8193,200000))
+    // A third as many characters as the bound has bytes, and beyond it.
+    assertEquals(tooLongIds(1).length,2731)
+    def invalid(clue: String)(call: RetrievalUnit => Any): Unit = assertEquals(intercept[RetrievalError](store.unit(call)).code,"invalid",clue)
+    def unread(clue: String)(call: RetrievalReads => Any): Unit = assertEquals(intercept[RetrievalError](store.read(call)).code,"invalid",clue)
+    tooLongIds.zipWithIndex.foreach { (id,i) =>
+      val named=source(id,"alpha",Set("reader"))
+      invalid(s"put $i")(_.put(named))
+      invalid(s"putAll $i")(_.putAll(List(named)))
+      invalid(s"putAll among others $i")(_.putAll(List(source("before","alpha",Set("reader")),named,source("after","alpha",Set("reader")))))
+      invalid(s"remove $i")(_.remove(id))
+      invalid(s"purge $i")(_.purge(id))
+      invalid(s"purgeAll $i")(_.purgeAll(List(id)))
+      invalid(s"purgeAll among others $i")(_.purgeAll(List("published",id,"claimed")))
+      modes.foreach { mode =>
+        invalid(s"visible $mode $i")(_.visible(query(mode),id))
+        invalid(s"visible for a hit $mode $i")(_.visible(query(mode),hit.copy(id=id)))
+        unread(s"visible $mode $i")(_.visible(query(mode),id))
+        unread(s"visible for a hit $mode $i")(_.visible(query(mode),hit.copy(id=id)))
+      }
+      // The claim that is held, naming another source: no call takes it for a claim that is merely not current.
+      val elsewhere=claim.copy(sourceId=id)
+      invalid(s"requireCurrent $i")(_.requireCurrent(elsewhere)); invalid(s"renew $i")(_.renew(elsewhere,30)); invalid(s"accepted $i")(_.accepted(elsewhere,0,1))
+      invalid(s"accept $i")(_.accept(elsewhere,0,List(vector))); invalid(s"publish $i")(_.publish(elsewhere)); invalid(s"fail $i")(_.fail(elsewhere,Instant.now()))
+      unread(s"requireCurrent $i")(_.requireCurrent(elsewhere)); unread(s"accepted $i")(_.accepted(elsewhere,0,1))
+    }
+    assertEquals(state,before)
+    // The sources that were named beside a refused one do not exist, no job is due, and the held claim is current: it publishes.
+    modes.foreach(mode => assertEquals(store.read(view => List("before","after").map(view.visible(query(mode),_))),List(false,false),mode))
+    assertEquals(store.claim(),None)
+    store.unit(_.publish(claim))
+    assertEquals(store.search(query(RetrievalMode.Semantic)).hits.map(_.id).toSet,Set("published","claimed"))
+  }
+
+  test("Blackbox: outstanding raises nothing for a source whose id is beyond the bound or cannot be encoded: it names it as one that put would refuse and never as one whose publication is to be attributed, whatever source the text might be taken for; backfillPublishedOwners refuses such an id in an account-controlled index and does nothing in an index without account control, whatever the id; visible for a semantic or hybrid query of an account-controlled index without a profile is false whatever the id") {
+    val f=fixture(); val plain=f.index
+    val controlled=f.open(f.profile,f.candidatesPerLeg,Some(ownersPolicy))
+    val wordsOnly=f.open(None,f.candidatesPerLeg,Some(ownersPolicy))
+    val owner=s"${f.namespace}/owner"
+    // As an index without account control wrote them: heads and publications without owners. The second has the id that
+    // the text below becomes where what cannot be encoded is replaced instead of refused.
+    val held=List(source("held","alpha",Set("reader")),source("twin?","alpha",Set("reader")))
+    plain.unit(_.putAll(held)); plain.publishAll()
+    val unencodable="twin\ud800"
+    val noIds=tooLongIds:+unencodable
+    val asked=(held++noIds.map(id => source(id,"alpha",Set("reader")))).map(_.copy(owners=Set(owner)))
+    assertEquals(plain.read(_.outstanding(asked)),Outstanding(noIds.toSet,Set.empty))
+    assertEquals(controlled.read(_.outstanding(asked)),Outstanding(asked.map(_.id).toSet,Set("held","twin?")))
+    // The refusal is put's to raise.
+    asked.drop(2).zipWithIndex.foreach((refused,i) => assertEquals(intercept[RetrievalError](controlled.put(refused)).code,"invalid",i))
+    var calls=0
+    def attribute(index: IndexUnderTest,id: String): Unit = index.unit(_.backfillPublishedOwners(id) { _ => calls+=1; Set(owner) })
+    noIds.zipWithIndex.foreach { (id,i) =>
+      // Without account control the call does nothing, whatever it is given.
+      attribute(plain,id)
+      assertEquals(intercept[RetrievalError](attribute(controlled,id)).code,"invalid",i)
+    }
+    List("","held","absent").foreach(attribute(plain,_))
+    List("","absent").foreach(attribute(controlled,_))
+    assertEquals(calls,0)
+    attribute(controlled,"held")
+    assertEquals((calls,controlled.read(_.outstanding(asked)).attribution),(1,Set("twin?")))
+    modes.foreach { mode =>
+      noIds.zipWithIndex.foreach { (id,i) =>
+        assertEquals(intercept[RetrievalError](plain.read(_.visible(query(mode),id))).code,"invalid",s"$mode $i")
+        assertEquals(intercept[RetrievalError](controlled.read(_.visible(query(mode),id))).code,"invalid",s"$mode $i")
+        // Without a profile no source is found by vectors, and the id is not looked at; by words it is.
+        if(mode==RetrievalMode.Lexical) assertEquals(intercept[RetrievalError](wordsOnly.read(_.visible(query(mode),id))).code,"invalid",s"$mode $i")
+        else assertEquals(wordsOnly.read(_.visible(query(mode),id)),false,s"$mode $i")
+      }
+      assertEquals(plain.search(query(mode)).hits.map(_.id),List("held","twin?"),mode)
+    }
   }
 }
