@@ -1105,45 +1105,28 @@ except where one of them is named.
   meanwhile and started nothing. On NixOS the unit's file is read at evaluation: it names PostgreSQL's readiness
   unit and nothing of ClickHouse but the credential.)
 
-  What it still needs of the target's side on NixOS is the file of the ClickHouse password: all three units load
-  both stores' passwords as systemd credentials, and a credential whose file is absent keeps a unit from starting:
-  the unit is `failed`, and neither its question to the service manager nor its command has run (in the check,
-  with the file moved away: `Failed to set up credentials: No such file or directory`, the control process's exit
-  status 243, `CREDENTIALS`; its mark, made before the credentials are asked for, was gone again). Where that file
-  went with the server, run the unit's own command by hand, as a unit of the moment that takes from the unit's file
-  its mark and what it loads but that password, and whose command is the unit's question to the service manager and
-  then the unit's command:
-
-  ```
-  systemctl stop haystack.service
-  u=haystack-revert-store-target-unreachable.service
-  systemd-run --wait --collect --unit=haystack-revert-store-by-hand -p DynamicUser=yes -p User=haystack \
-    $(systemctl cat $u | sed -n '/^LoadCredential=clickhouse-password:/d; s/^\(RuntimeDirectory\|LoadCredential\)=/-p &/p') \
-    /bin/sh -c "$(systemctl cat $u | sed -n 's/^ExecStartPre=//p') && exec $(systemctl cat $u | sed -n 's/^ExecStart=//p')"
-  journalctl -u haystack-revert-store-by-hand.service
-  ```
-
-  The line has the unit's refusal in a form a copy cannot lose and an operator cannot miss. It is not an option of
-  the line but the first half of the command the line runs, taken from the unit's file as the module renders it:
-  the question whether the server's unit and the other two units are stopped. And a refusal is the command's own
-  end: the line's exit status is 1, and the question's line is in the journal (run without the stop above it, in the
-  check, while the server served: `revert-store refused: haystack.service is active, …`, nothing of `revert-store`
-  ran, the server served on). The unit's assertions were tried in that place first and are not used: under the pinned
-  systemd 262 `systemd-run --wait` answers a start that an assertion refused with `Finished with result: success`
-  and exit status 0, so that a line refused so reads as a store taken back (a run of the check: the journal alone
-  had `Starting requested but asserts failed`). While it runs the line holds that unit's mark, which the server's
-  unit and the three test: the unit named for an unreachable target asserts its own mark absent too, so a start of
-  that unit is refused beside the line's run, and one that fails takes nothing from under it. What the question
-  does not ask about is that unit itself: the line is not refused while the unit named for an unreachable target
-  runs its command, which it does only where the password's file is there and the line is not needed.
-
-  The command then finds no password it can use, which it takes at once as a target that was not reached, and goes
-  on without the target. In the check, on a store that a second migration had retired, with the password's file
-  moved away: `haystack revert-store source retired`, `haystack revert-store target not reached
+  Nor does it need the file of the ClickHouse password, which can well have gone with the server. On NixOS the
+  three units load both stores' passwords as systemd credentials, and a credential whose file is absent keeps a unit
+  from starting: the plain unit, with that file moved away, is `failed` before its question to the service manager
+  and its command (in the check: the control process's exit status 243, `CREDENTIALS`; its mark, made before the
+  credentials are asked for, was gone again). The unit named for an unreachable target has a default in that
+  credential's place (`SetCredential=`, which systemd takes only where the file cannot be loaded), and starts. The
+  default is no password: it is of two lines, which no password file may hold, so the command builds no request
+  with it and takes the target at once as not reached, as it takes a password file that is absent. In the check,
+  on a store that a second migration had retired, with the ClickHouse server's unit stopped and the password's
+  file moved away: `haystack revert-store source retired`, `haystack revert-store target not reached
   code=credential-file`, `haystack revert-store target not retired: empty it before it is ever started`, the line
-  of the restored source, exit status 0, and the generation on PostgreSQL then served what it had served before
-  that migration. Under Home Manager nothing is loaded by the unit: the file names the password files, and an
-  absent one is met by the command in the same way.
+  of the restored source, exit status 0; nothing of ClickHouse was started, and PostgreSQL then served what it had
+  served before that migration. Where the file is there the command waits for the server with the unit's password:
+  in the check, with the server's unit stopped, it waited with the unit's mark standing, a start of the server was
+  refused by its assertion, and the unit, asked for again, was the same run (it was then stopped in that wait,
+  which changes nothing: the next run found the store still retired).
+
+  So this unit is the one way to go back past a target that is away, and nothing is to be run by hand beside the
+  units: a command outside them holds no mark, or a unit's own mark, which that unit's end or its own would take
+  from under the other (an earlier form of this section gave such a line for the missing password; the default
+  replaces it). Under Home Manager no unit loads a credential: the file names the password files, and an absent one
+  is met by the command in the same way.
 - **Only an operator starts it.** No target wants it and no unit names it. An activation starts neither a unit that
   never ran nor one whose last run failed, and leaves a running one as it is, also where the unit's file changes
   (NixOS: `restartIfChanged = false`, which keeps an activation from stopping and starting a running unit whose
@@ -1187,8 +1170,9 @@ except where one of them is named.
   ended it: the manager removes the directory when the unit has stopped, also after a kill (in the Home Manager
   check each of the three was killed with `SIGKILL` while its command ran: `failed` with the result `signal`, no
   mark, and the server started), and none of the three keeps its directory over a restart. So a mark of the three
-  that stands while its unit is down was made by hand, or by the run by hand above while that runs, and it holds
-  the server off until it is removed by hand. That is as it was with one mark. On NixOS, with the option, `/run/haystack-serving`
+  that stands while its unit is down was made by hand, or left by a service manager that was lost with its units,
+  and it holds the server and the three off until it is removed by hand, with the unit's process known to be gone.
+  That is as it was with one mark. On NixOS, with the option, `/run/haystack-serving`
   is a link to `private/haystack-serving` (a dynamic user's directory that is kept over restarts): a stop of the
   server removes the directory and leaves the link, which then leads nowhere, so the migration's assertion finds
   nothing, and the server's next start makes the directory under it again. The server's directory outlives its
@@ -1211,8 +1195,9 @@ except where one of them is named.
   own mark and no other, so a third start changes nothing between two (with one mark for the three it could: two
   started together, one refused, and a third start taken up before the survivor's last test made the mark anew,
   which the late unit's end then removed under the survivor's command; `nix/lib/service-clickhouse-options.nix` has
-  the argument). Its own mark a unit asserts absent for the run by hand above, which makes it. In the Home Manager
-  check:
+  the argument). Its own mark a unit asserts absent too: one that stands while the unit is down is none of the
+  service manager's making, and the unit does not start over it. Nothing but the four units makes or holds a mark.
+  In the Home Manager check:
   - each of the three against each of the other two: one started while another runs is refused before anything of
     it runs, makes no mark, and the runner's mark stands, the runner runs on, and a start of the server is refused
     until the runner has ended;
@@ -1228,8 +1213,10 @@ except where one of them is named.
     stands, the runner runs on, and the server is still refused.
 
   In the recorded run of the starts in one request, four of the seven requests ended with one unit running its
-  command, with its mark and no other, and the other one or two refused by their questions, having found it
-  starting; in three, every unit was refused so, each having found another starting, and no mark was left. None
+  command, with its mark and no other, and the other one or two refused by their questions, each having found
+  another of the units starting (the runner; in the request of all three, where the plain unit ran, the unit named
+  for an unreachable target found the migration's unit, which was refused in its turn); in three, every unit was
+  refused so, and no mark was left. None
   was refused by its last test: a unit's mark is taken away by no other unit's end. Start them one at a time all the
   same: of starts asked for together none may run.
 - A `clickhouse` section that names the managed key of another service is refused at evaluation, with or without
@@ -1328,9 +1315,10 @@ The procedure is the operator's, and each step is a deployment or a command:
    haystack-revert-store-target-unreachable.service` in the place of the plain unit (above, "The unit named for an
    unreachable target"): the command waits for the server as long as a start would, goes on without it (`haystack
    revert-store target not retired: empty it before it is ever started`), and takes PostgreSQL back. A server that
-   answers within the wait is left as by the plain unit. What that unit's command line is to the executable is in
-   the check on a store that was not retired (it answered `source-not-retired`); a run of it past a server that is
-   away is in the executable's own tests alone (`BothStoresMigrateStoreTest`).
+   answers within the wait is left as by the plain unit. In the check the unit took PostgreSQL back past a target it
+   did not reach where the password's file was gone, and its wait for a server whose unit was stopped was begun and
+   not sat out; the whole of that wait and what follows it is in the executable's own tests
+   (`BothStoresMigrateStoreTest`).
 
 **Secrets.** The command reads the configuration's credential files as a start does (to judge the file) and the two
 stores' password files. It carries, as stored and without opening anything, the digests of sessions and tokens, the
@@ -1488,15 +1476,17 @@ nix build .#checks.x86_64-linux.hm-haystack-migrate-store-unit-graph-vm   # the 
   each retried write with its recorded outcome, and new writes from the carried revisions. Then the retirement and
   the way back: the generation on PostgreSQL, activated again, is refused by the store (the set-up unit failed with
   the retirement's line, one for the activation and one for a start by hand; the server not started, nothing
-  restarted); the generation on ClickHouse serves what it served; the two units of the way back and the line by
-  hand are refused while the server serves; with the server stopped `haystack-revert-store.service` writes its
+  restarted); the generation on ClickHouse serves what it served; the two units of the way back are refused while
+  the server serves; with the server stopped `haystack-revert-store.service` writes its
   three lines; a start by hand on the store it left is refused by the executable, the server's unit started again
   until it is stopped; the generation on PostgreSQL answers what it answered before the migration, without the
-  write made on ClickHouse; the unit named for an unreachable target is not started where the ClickHouse
-  password's file is gone, and with it runs the executable with its word; the generation on ClickHouse is refused
-  as a store that was left; no activation starts a unit of the three. Then the target is emptied as the provider's
-  administrator, a second run retires PostgreSQL again, and the line by hand, with the password's file gone, takes
-  PostgreSQL back past a target it does not reach. Each of the three units has its own mark there, and the server's
+  write made on ClickHouse; with the ClickHouse password's file gone the plain unit is not started, and the unit
+  named for an unreachable target starts and runs the executable with its word; the generation on ClickHouse is
+  refused as a store that was left; no activation starts a unit of the three. Then the target is emptied as the
+  provider's administrator and a second run retires PostgreSQL again; with the ClickHouse server's unit stopped
+  the unit named for an unreachable target waits for the server, its mark standing and a start of the server
+  refused, and is stopped; with the password's file gone too it takes PostgreSQL back past a target it does not
+  reach. Each of the three units has its own mark there, and the server's
   unit tests the three. No secret is in the journal. The executable runs under `maxHeapMb = 256` there.
   `hm-haystack-migrate-store-unit-graph-vm`: the three units of the Home Manager module in the user manager of a
   lingering user, with a stand-in for the executable and for the stores' readiness units (their graph, no store).
@@ -1662,8 +1652,7 @@ Then:
   a start there is refused; what the units do not do is end a server at the first such refusal: one started by hand
   while its set-up unit is still up meets the store in `serve` and is started again by `Restart=on-failure`, until
   systemd's start limit ends that or it is stopped (step 4 there). Before the line `retire source` nothing but the
-  units' marks, while a unit runs, keeps a server off PostgreSQL. The unit named for an unreachable target does not
-  start where the file of the ClickHouse password is gone (the line by hand is for that). Its
+  units' marks, while a unit runs, keeps a server off PostgreSQL. Its
   verification reads two ranges of keys for each item and its copy looks
   up each recorded write and each item whose key does not follow the ones before it, a statement each (the engine
   reads several keys in one statement since, `ReadView.getAll`, which the import does not use yet: a piece of 256
