@@ -442,4 +442,151 @@ final class AccountRaceSuite extends munit.FunSuite {
       } finally executor.shutdownNow()
     }
   }
+
+  // ---- sessionEnded is told only for a session the unit removed (the advisory of the review of slice L2). Every
+  // remover but endSession reads the session by a plain read under its owner's exclusion, and endSession takes no
+  // owner's exclusion: a sign-out by the credential can end the session between another unit's read of it and that
+  // unit's DELETE, which then removes no row. ----
+
+  /** What a service was told of sessions that ended, by any thread, in order. */
+  private final class Told extends AccountEffects {
+    private val events = new java.util.concurrent.ConcurrentLinkedQueue[String]
+    def installing(): Unit = ()
+    def sessionEnded(owner: String, sessionId: String): Unit = { events.add(s"$owner:$sessionId"); () }
+    def ended: Vector[String] = events.toArray.toVector.map(_.toString)
+  }
+  private final case class Target(credential: AccountCredential, secret: String) {
+    def told: String = s"${credential.userId}:${credential.tokenId}"
+    override def toString: String = s"Target(${credential.tokenId})"
+  }
+  /** An active imperative account while the accounts are on, which no fingerprint row holds. */
+  private def imogen: AccountUser = AccountUser("imogen", "human", "Imogen", Some("imogen"), Some(raceHash), true, AccountOrigin.Imperative)
+  /** Sessions of alice, made by sign-ins. */
+  private def ofAlice(count: Int): Vector[Target] = Vector.fill(count) {
+    val session = signedIn("alice")
+    Target(session.credential, session.secret)
+  }
+  /** Sessions of the imperative account, stored as rows: its sign-in is the imperative core's. */
+  private def ofImogen(count: Int): Vector[Target] = Using.resource(connection()) { c =>
+    val made = Vector.tabulate(count) { n =>
+      val row = StoredSession(s"session-imogen-$n", "imogen", Secrets.digest(s"synthetic-race-session-$n"), Secrets.digest(raceHash), None)
+      new PostgresAccounts(c).insertSession(row)
+      Target(AccountCredential("imogen", "human", row.id, row.digest, true), "")
+    }
+    c.commit()
+    made
+  }
+  private def under(effects: AccountEffects): AccountSqlOperations = AccountSql.under(AccountRules.standard, effects)
+  /** Sessions of a caller's own that pass every call on, as a service puts them in front of the library's. */
+  private final class InFront(library: AccountSessions) extends AccountSessions {
+    def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = library.lockOwners(declarative, imperative)
+    def sessionOwner(secret: String): Option[String] = library.sessionOwner(secret)
+    def live(session: AccountCredential): Boolean = library.live(session)
+    def establish(user: AccountUser, replaced: Option[String]): AccountSession = library.establish(user, replaced)
+    def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = library.revokeSessions(userId, keep)
+    def revokeTokens(userId: String): Unit = library.revokeTokens(userId)
+    def activated(user: AccountUser): Unit = library.activated(user)
+    def updated(user: AccountUser): Unit = library.updated(user)
+  }
+  /** A way a unit removes sessions that it read by a plain read under their owner's exclusion. `ending`: the directory
+    * under which the sessions are live, for the unit that ends one by its credential. `loops`: whether it removes
+    * every session of a set it read, one after another. `answer`: what it answers when the session it was given is
+    * gone by the time of its DELETE. */
+  private final case class Remover(what: String, loops: Boolean, targets: Int => Vector[Target], ending: () => Vector[AccountUser],
+    remove: (Connection, AccountEffects, Vector[Target]) => Any, answer: Vector[Target] => Any)
+  private val removers = Vector(
+    Remover("a sign-out by the secret", loops = false, ofAlice, () => pair, (c, effects, targets) => under(effects).logout(c, pair, targets.head.secret), _ => ()),
+    Remover("a sign-in that replaces the presented session", loops = false, ofAlice, () => pair,
+      (c, effects, targets) => under(effects).loginReplacing(c, pair, "bob", "synthetic-race-password", raceVerified, Some(targets.head.secret)).replaced,
+      targets => Some(targets.head.credential)),
+    Remover("a revocation of the owner's sessions", loops = true, ofAlice, () => pair, (c, effects, _) => under(effects).revokeSessions(c, "alice", None), _ => ()),
+    Remover("a revocation that the core asks of a caller's sessions in front of the library's", loops = true, ofAlice, () => pair, (c, effects, _) => {
+      val sessions = new InFront(new SharedAccountSessions(c, identity, () => pair, AccountRules.standard, effects))
+      sessions.lockOwners(Vector("alice"), Vector.empty)
+      sessions.revokeSessions("alice", None)
+    }, _ => ()),
+    Remover("a scoped installation that removes the owner", loops = true, ofAlice, () => pair,
+      (c, effects, _) => under(effects).reconcile(c, pair.filterNot(_.id == "alice")), _ => ()),
+    Remover("the sweep of an installation", loops = true, ofImogen, () => pair :+ imogen, (c, effects, _) =>
+      new Accounts(new PostgresAccounts(c), Clock.systemUTC(), AccountRules.standard.copy(installation = AccountInstallation.Sweeping), effects).install(pair, Some(pair), None, false),
+      _ => ()))
+  private def blockedBy(pid: Int): Int = Using.resource(connection())(scalar(_, s"SELECT count(*) FROM pg_stat_activity WHERE $pid=ANY(pg_blocking_pids(pid))"))
+
+  removers.foreach { remover =>
+    test(s"sessionEnded, a sign-out by the credential holds the session's row while ${remover.what} waits to remove it: the unit behind answers as it does today, removes nothing and tells the service nothing; behind an end that is undone it removes the session and tells once") {
+      Vector(false, true).foreach { undone =>
+        reset(pair)
+        val targets = remover.targets(1)
+        val told = new Told
+        val executor = Executors.newSingleThreadExecutor()
+        try Using.resource(connection()) { holder =>
+          val pid = scalar(holder, "SELECT pg_backend_pid()")
+          AccountSql.endSession(holder, remover.ending(), targets.head.credential)
+          val removing = executor.submit(committed(c => remover.remove(c, told, targets)))
+          awaitBlockedBy(pid, 1)
+          assertEquals(told.ended, Vector.empty, "nothing is told while the unit waits for the row")
+          if (undone) holder.rollback() else holder.commit()
+          assertEquals(removing.get(10, TimeUnit.SECONDS).left.map(_.toString), Right(remover.answer(targets)))
+          assertEquals(stored(targets.head.credential.digest), 0)
+          assertEquals(told.ended, if (undone) Vector(targets.head.told) else Vector.empty,
+            if (undone) "the unit removed the session" else "the unit removed no session: the sign-out by the credential did, and its unit told it")
+        } finally executor.shutdownNow()
+      }
+    }
+  }
+
+  removers.filter(_.loops).foreach { remover =>
+    test(s"sessionEnded, a sign-out by the credential commits between the read of the sessions and the removal, in ${remover.what}: the unit tells the session it removed and not the one that was gone") {
+      reset(pair)
+      val targets = remover.targets(2)
+      val told = new Told
+      val executor = Executors.newSingleThreadExecutor()
+      try Using.resource(connection()) { first =>
+        Using.resource(connection()) { second =>
+          val holders = Vector(first, second)
+          val pids = holders.map(scalar(_, "SELECT pg_backend_pid()"))
+          holders.zip(targets).foreach { (holder, target) => assert(AccountSql.pin(holder, remover.ending(), target.credential)) }
+          val removing = executor.submit(committed(c => remover.remove(c, told, targets)))
+          // The unit has read both sessions and waits at the one it came to first, whichever the store gave it first.
+          awaitWaiting(1)
+          val reached = pids.indexWhere(pid => blockedBy(pid) == 1)
+          assert(reached >= 0, "the unit waits for neither pinned session")
+          val gone = 1 - reached
+          AccountSql.endSession(holders(gone), remover.ending(), targets(gone).credential)
+          holders(gone).commit()
+          awaitBlockedBy(pids(reached), 1)
+          assertEquals(told.ended, Vector.empty)
+          holders(reached).commit()
+          assertEquals(removing.get(10, TimeUnit.SECONDS).left.map(_.toString), Right(remover.answer(targets)))
+          assertEquals(targets.map(target => stored(target.credential.digest)), Vector(0, 0))
+          assertEquals(told.ended, Vector(targets(reached).told), "the unit removed one session; the other was ended by its credential, in the unit that told it")
+        }
+      } finally executor.shutdownNow()
+    }
+  }
+
+  // The two that remove one session have no place to wait between their read of it and their DELETE but the row
+  // itself (above). Behind the owner's exclusion they read again, and find no session.
+  Vector[(String, (Connection, AccountEffects, Target) => Any, Either[String, Any])](
+    ("a sign-out by the secret", (c, effects, target) => under(effects).logout(c, pair, target.secret), Left("unauthorized")),
+    ("a sign-in that replaces the presented session", (c, effects, target) =>
+      under(effects).loginReplacing(c, pair, "bob", "synthetic-race-password", raceVerified, Some(target.secret)).replaced, Right(None))).foreach { (what, remove, answer) =>
+    test(s"sessionEnded, a sign-out by the credential commits while $what waits for the owner's exclusion: the unit reads no session, removes nothing and tells nothing") {
+      reset(pair)
+      val target = ofAlice(1).head
+      val told = new Told
+      val executor = Executors.newSingleThreadExecutor()
+      try Using.resource(connection()) { holder =>
+        val pid = scalar(holder, "SELECT pg_backend_pid()")
+        AccountSql.lockOwners(holder, Vector("alice"), Vector.empty)
+        val removing = executor.submit(committed(c => remove(c, told, target)))
+        awaitBlockedBy(pid, 1)
+        // The sign-out by the credential takes no owner's exclusion: it ends the session beside the holder.
+        assertEquals(committed(c => AccountSql.endSession(c, pair, target.credential)).call().left.map(_.toString), Right(()))
+        holder.commit()
+        assertEquals(removing.get(10, TimeUnit.SECONDS).left.map { case AccountFailure(code) => code; case other => other.toString }, answer)
+        assertEquals((stored(target.credential.digest), told.ended), (0, Vector.empty))
+      } finally executor.shutdownNow()
+    }
+  }
 }

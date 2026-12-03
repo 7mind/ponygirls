@@ -119,8 +119,11 @@ trait ArchiveIndex {
     * the sessions the reader may read (heads, published or not) whose source carries the id, the reader's own or, when
     * the reader owns none, the ones shared with the reader; in the order of their ids' texts, read in one state. An id
     * that no readable session carries names none: no answer tells it from an id that only other sessions carry.
-    * `invalid` for an id [[SessionScopePolicy.validateProducerId]] refuses. Charges nothing. */
-  def producerSessions(reader: String,producerSessionId: String): List[ProducerSession]
+    * `invalid` for an id [[SessionScopePolicy.validateProducerId]] refuses, and for an id that names more than
+    * [[SessionScopePolicy.maximumSessions]] sessions ([[SessionScopePolicy.bounded]]: refused, never cut). Charges
+    * nothing (ids and owners, of sessions the reader may read); it is a read under `readBudget`'s deadline, as the read
+    * of the session it serves. */
+  def producerSessions(reader: String,producerSessionId: String,readBudget: ReadBudget): List[ProducerSession]
 }
 private[chronicle] final case class ArchiveSql(text: String,args: List[Sql.Param])
 private[chronicle] final case class ArchiveCursor(query: String,sort: String,direction: String,owner: String,last: Option[String],id: UUID,anchor: Option[RevisionSortAnchor],relevanceScore: Option[String])
@@ -394,13 +397,14 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     val format=published.map(_ => if(stored.exists(GenerationRows.formats.contains)) PassageFormat.ContextAwareProblems else throw DomainError("projection","published generation is not in the current passage format"))
     ArchiveRow(head,published,matched,Option(r.getString("last_timestamp")),r.getInt("message_count"),tags,job,format)
   }
-  def producerSessions(reader: String,producerSessionId: String): List[ProducerSession] = {
+  def producerSessions(reader: String,producerSessionId: String,readBudget: ReadBudget): List[ProducerSession] = {
     SessionScopePolicy.validateProducerId(producerSessionId)
-    val carrying=db.transaction { c =>
+    val materialization=ReadMaterialization(readBudget)
+    db.transaction { c =>
       c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
-      ProducerSessionRows.carrying(c,archive.visible,reader,List(producerSessionId)).getOrElse(producerSessionId,Nil)
-    }
-    SessionScopePolicy.named(reader,carrying).sortBy(_.id.toString)
+      materialization.begin(c)
+      ProducerSessionRows.named(c,archive.visible,reader,List(producerSessionId)).getOrElse(producerSessionId,Nil)
+    }.sortBy(_.id.toString)
   }
   def browse(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector]): ArchiveResult =
     IndexedRead.transaction(db)(c => execute(c,reader,query,parsed,vectors,None)._1)

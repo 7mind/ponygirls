@@ -123,11 +123,15 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   private def scoped(state: MemoryReading,reader: String,scope: SessionScope): Option[Set[UUID]] = Option.when(!scope.isEmpty) {
     SessionScopePolicy.validate(scope)
     val readable=state.heads.map(_.id).toSet
-    scope.sessionIds.filter(readable).toSet++scope.producerSessionIds.flatMap(id => SessionScopePolicy.named(reader,carrying(state,id)).map(_.id))
+    val sessions=scope.sessionIds.filter(readable).toSet++scope.producerSessionIds.flatMap(id => SessionScopePolicy.named(reader,carrying(state,id)).map(_.id))
+    SessionScopePolicy.bounded(sessions.size)
+    sessions
   }
-  def producerSessions(reader: String,producerSessionId: String): List[ProducerSession] = {
+  def producerSessions(reader: String,producerSessionId: String,readBudget: ReadBudget): List[ProducerSession] = {
     SessionScopePolicy.validateProducerId(producerSessionId)
-    synchronized(SessionScopePolicy.named(reader,carrying(reading(reader),producerSessionId)).sortBy(_.id.toString))
+    val names=synchronized(SessionScopePolicy.named(reader,carrying(reading(reader),producerSessionId)).sortBy(_.id.toString))
+    SessionScopePolicy.bounded(names.size)
+    names
   }
   def search(reader: String,q: SearchQuery,scope: SessionScope,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = read(reader) { state =>
     SearchPolicy.validateQuery(q,false)

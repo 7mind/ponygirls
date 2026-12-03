@@ -22,6 +22,19 @@ final case class ProducerSession(id: UUID,owner: String,subagentId: Option[Strin
 object SessionScopePolicy {
   /** The most ids of each list of a scope: the most hits of a result page, so that a page can scope the next search. */
   val maximumIds = 100
+  /** The most sessions a scope may name, both lists together, of the sessions its reader may read after the rule of
+    * names ([[named]]): ten times the ids a list may hold. One id of a producer that gives a session and its subagents
+    * one id names many sessions, so the ids' bound does not bound a scope; this does, whatever the reader's archive
+    * holds. */
+  val maximumSessions = 1000
+  /** The rows a store selects of a scope's sessions: one beyond the bound, which tells a scope at it from one over it. */
+  val resolutionRows: Int = maximumSessions+1
+  val tooManySessions = s"session scope names more than $maximumSessions sessions; name fewer sessions"
+  /** Refuses (`invalid`, [[tooManySessions]]) a scope that names more than [[maximumSessions]] sessions; `sessions` is
+    * the count of the distinct sessions it names. Refused, never cut to the bound: a scope cut short would answer
+    * "not found" of what is there. The count is of sessions the reader may read alone, so the refusal says nothing of
+    * any other session. */
+  def bounded(sessions: Int): Unit = Check(sessions<=maximumSessions,"invalid",tooManySessions)
   /** The most ids a `conflict` names. */
   val conflictIds = 5
   /** Refuses (`invalid`) a producer's session id that no source can carry: empty, longer than 256 characters

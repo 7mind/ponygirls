@@ -262,7 +262,9 @@ Nothing is built. What it would take, by lag (3, row 4):
   Not built.
 - **The Chronicle ClickHouse design** (`docs/drafts/20261201-1717-chronicle-clickhouse-design.md`, not edited here)
   needs: the search adapter takes `SessionScope` in `search`, `facets` and `tags`; the scope is resolved to readable
-  sessions in the read's state before any candidate limit; a lookup of a reader's sessions by `producerSessionId`
+  sessions in the read's state before every limit, bounded and refused beyond the bound (at most
+  `SessionScopePolicy.maximumSessions` = 1,000 sessions after the rule of names, the store selecting one row beyond
+  it; more is `invalid`, never a scope cut short; the resolution is not charged); a lookup of a reader's sessions by `producerSessionId`
   (an access path keyed by it, for the scope and for `ArchiveIndex.producerSessions`); under a scope the semantic
   leg is an exact scan of the scope's vectors and is complete; the cases come from the two contracts.
 - **The relevance evaluation**: its genuine-agent leg gives the model the server's tool catalogue through the MCP
