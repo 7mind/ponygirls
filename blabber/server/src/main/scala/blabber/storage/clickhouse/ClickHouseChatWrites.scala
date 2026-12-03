@@ -39,7 +39,7 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   * storage remembers of retention ([[ExpiryMemory]]); what this unit learns for it is [[learned]], for the storage
   * to take once the unit has ended well. */
 private[clickhouse] final class ClickHouseChatWrites(unit: ChatUnit, view: WriteView, shape: StoreShape, index: ClickHouseRetrieval, standing: CallerStanding,
-    memory: ExpiryMemory) extends ClickHouseChatReads(unit, shape, index, standing) with ChatTransaction {
+    memory: ExpiryMemory) extends ClickHouseChatReads(unit, index, standing) with ChatTransaction {
   import BlabberKinds.{Counter, CounterKey, Due, Identity, Member, Request}
   /** A write that breaks an invariant of the store. */
   private def refuse(invariant: String): Nothing = throw new IllegalStateException("store invariant: " + invariant)

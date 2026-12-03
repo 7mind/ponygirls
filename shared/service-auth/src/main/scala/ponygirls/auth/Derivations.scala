@@ -125,6 +125,12 @@ final class Derived private (checks: Map[Derivation, Boolean], hashes: Map[Strin
   private[auth] def hashedAs(password: String, encoded: String): Derived = new Derived(checks, hashes.updated(password, encoded), refused, offered)
   /** The derivations made so far. */
   private[auth] def made: Int = checks.size + hashes.size
+  /** Whether no derivation was made: what the first unit of an operation is given. A sign-in that holds none decides
+    * nothing and writes nothing: once its form is admitted it names its material from the directory it is given and
+    * ends [[DerivationRequired]]. So a service whose units bring the store up to date before they judge (a
+    * reconciliation of the declared directory) may leave that to the units that hold a derivation, and give the one
+    * that holds none what names the material and nothing else (owner decision Q304). */
+  def isEmpty: Boolean = made == 0
   override def toString: String = s"Derived($made)"
 }
 object Derived {

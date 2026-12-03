@@ -162,6 +162,23 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock, 
     * refused `config`: it is not given whether the imperative accounts are on (`install`).
     */
   def reconcile(users: Vector[AccountUser]): Unit = install(users, None, None, false)
+  /** Whether these fingerprint rows are those of `users`: every declared user's fingerprint is current and every
+    * other fingerprint is disabled. */
+  private def fingerprinted(users: Vector[AccountUser], all: Map[String, AccountUser], rows: Vector[StoredUser]): Boolean = {
+    val fingerprints = rows.map(row => row.id -> row).toMap
+    users.forall(user => fingerprints.get(user.id).contains(stored(user))) && rows.forall(row => all.contains(row.id) || !row.enabled)
+  }
+  /** Whether the stored fingerprints are those of `users`: exactly when `reconcile(users)` would return without a
+    * lock and without a write. It is the read `reconcile` begins with (`AccountRepository.allUsers`) and its
+    * comparison, and nothing else: no lock, no write, and the service is told nothing. What `reconcile` refuses of
+    * `users` it refuses (`config`), under `AccountInstallation.Sweeping` too, where the fingerprints do not say
+    * whether an installation has anything to end. */
+  def reconciled(users: Vector[AccountUser]): Boolean = {
+    val all = directory(users)
+    check(users.forall(_.origin == AccountOrigin.Declarative), "config")
+    check(rules.installation != AccountInstallation.Sweeping, "config")
+    fingerprinted(users, all, repository.allUsers)
+  }
   /** The installation: `reconcile` and, with it in the one unit, what a service states beyond the standard one.
     *
     * `merged`, given exactly under `AccountInstallation.Sweeping` (`config` otherwise): the merged directory, that is
@@ -203,10 +220,7 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock, 
       check(tokens.map(_.digest).distinct.size == tokens.size, "config")
       check(tokens.forall(Accounts.storable), "config")
     }
-    def unchanged(rows: Vector[StoredUser]): Boolean = {
-      val fingerprints = rows.map(row => row.id -> row).toMap
-      users.forall(user => fingerprints.get(user.id).contains(stored(user))) && rows.forall(row => all.contains(row.id) || !row.enabled)
-    }
+    def unchanged(rows: Vector[StoredUser]): Boolean = fingerprinted(users, all, rows)
     // What a service states beyond the standard installation is read under the directory's exclusion from the start.
     val exclusive = whole.nonEmpty || managed.nonEmpty
     if (exclusive && !held) repository.lockDirectory()

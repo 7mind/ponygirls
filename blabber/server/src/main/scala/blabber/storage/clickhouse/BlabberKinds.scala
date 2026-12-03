@@ -11,7 +11,8 @@ import ponygirls.clickhouse.{Columns, ReadView, Row, WriteView}
   * adapter's (`account.`) and the index's (`retrieval.`). Each is one logical table; a row's key, body and typed
   * columns are [[BlabberRows]]'s.
   *
-  *  - `blabber.layout`, key `version`: the number of this layout and the size of a bucket of messages.
+  *  - `blabber.layout`, key `version`: the number of this layout, the size of a bucket of messages and the largest
+  *    body the store was migrated for.
   *  - `blabber.room`, key the room: topic, retention, creator, creation time, the archive. `blabber.head`, the same
   *    key: the head, alone in a row because every post rewrites it.
   *  - `blabber.counter`, key `participant`: the next participant id.
@@ -44,11 +45,16 @@ private[clickhouse] object BlabberKinds {
 
   val LayoutKey = "version"
   val CounterKey = "participant"
-  /** The layout this binary reads and writes. */
-  val LayoutVersion = 1
+  /** The layout this binary reads and writes: its row holds the size of a bucket and the store's record of the
+    * largest body ([[StoreLayout]]). The first layout, 1, held the bucket alone; no binary wrote 2, which the suites
+    * hold as a layout to refuse. A store of another number is refused, the first one too: nothing was deployed on
+    * it, so no step brings one over. */
+  val LayoutVersion = 3
 }
 
-/** The values of the store that are neither the engine's nor the service's configuration.
+/** What a storage is built with besides its engine, its index and the rule of its callers' standing: the values of
+  * the store that are neither the engine's nor the service's configuration, and the one value of each of those two
+  * that a page of messages is counted from.
   *
   * @param bucket how many sequences of a room share a part of their messages' keys, in a store that this storage lays
   *   out: a statement over the typed columns of messages names the buckets it needs. It is a value of the store's
@@ -56,16 +62,38 @@ private[clickhouse] object BlabberKinds {
   *   ([[StoreLayout]]). 1 024 in production.
   * @param participantPage how many participants of a room one statement reads: a room's participants are read to the
   *   end, a page a statement. At most 256.
-  * @param messagePage how many messages one statement reads: at most 256, and few enough that a page of the heaviest
-  *   rows the service admits is within what one answer of the engine may hold ([[StoreShape.messagePage]], which a
-  *   serving process takes it from). A value given otherwise is the giver's to hold against the engine: the suites'
-  *   fixture gives a small one to an engine of production's answers.
-  * @param expiryPart how many messages and participants one call of `expire` deletes at the most. */
-final case class StoreShape(bucket: Int, participantPage: Int, messagePage: Int, expiryPart: Int) {
+  * @param messagePage how many messages one statement reads at the most: at most 256. A statement reads fewer where
+  *   a page of the heaviest rows the store may hold would be beyond an answer of the engine ([[page]]).
+  * @param expiryPart how many messages and participants one call of `expire` deletes at the most.
+  * @param maxAnswerBytes the largest answer the storage's engine accepts (`EngineConfig.maxAnswerBytes`).
+  * @param bodyBytes the largest body the service admits (`limits.bodyBytes`). `migrate` writes it with the layout of
+  *   a store it lays out and raises the record of a store that was laid out for a smaller one; nothing lowers that
+  *   record, and a page of messages is counted from the larger of it and this value ([[StoreLayout]]).
+  * @throws ConfigFault for a `bodyBytes` whose heaviest message one answer of `maxAnswerBytes` cannot hold: such a
+  *   configuration is refused here, where the shape is built, and not by the first read of such a message, which
+  *   would fail at every attempt. The fault names the weight of that message and the engine's bound. */
+final case class StoreShape(bucket: Int, participantPage: Int, messagePage: Int, expiryPart: Int, maxAnswerBytes: Long, bodyBytes: Int) {
   require(bucket >= 1, "a bucket holds a sequence")
   require(participantPage >= 1 && participantPage <= StoreShape.PageRows, "a page of participants is 1 to 256 rows")
   require(messagePage >= 1 && messagePage <= StoreShape.PageRows, "a page of messages is 1 to 256 rows")
   require(expiryPart >= 1, "a part of retention deletes a row")
+  require(bodyBytes >= 1, "a body has a byte")
+  private val configured = StoreShape.heaviest(maxAnswerBytes, bodyBytes, "limits.bodyBytes: a message it admits")
+
+  /** How many messages one statement reads in a store whose record of the largest body is `recorded` (the design's
+    * B9): as many of the heaviest row a body of the larger of `recorded` and `bodyBytes` can have as one answer of
+    * the engine holds ([[MessageWeight.row]]: seven bytes for each byte of the body, and the rest of a row with
+    * every recipient and every outlook it can have), and `messagePage` at the most. So no range of messages is
+    * answered beyond the engine's bound, whatever the store took into its rows under this configuration or an
+    * earlier one: every such range asks for a page at the most ([[ClickHouseChatReads]]).
+    * @throws ConfigFault where the record is of a body whose heaviest message one answer cannot hold (the engine's
+    *   bound was lowered below what the store has taken): it names that weight, the engine's bound, and that the
+    *   body is of the store's record and not of the configuration */
+  def page(recorded: Int): Int = {
+    val row = if (recorded <= bodyBytes) configured
+      else StoreShape.heaviest(maxAnswerBytes, recorded, s"the store's record of limits.bodyBytes, $recorded: a message it has admitted")
+    (maxAnswerBytes / row).min(messagePage.toLong).toInt
+  }
 }
 object StoreShape {
   val ProductionBucket = 1024
@@ -90,67 +118,96 @@ object StoreShape {
     * and is beyond the thousand rows of one range of the index. The value was 8 while a message's source was purged
     * by four statements of its own. */
   val ProductionExpiryPart = 256
-  /** How many messages one statement reads, for an engine that accepts answers of `maxAnswerBytes` and a service
-    * of these three limits (the design's B9): as many of the heaviest row those limits admit as one answer holds
-    * ([[MessageWeight.row]]: seven bytes for each byte of a body, and what the rest of a row weighs with every
-    * recipient and every outlook it can have), at most 256. So no range of messages is answered beyond the engine's
-    * bound, whatever the service admitted into its rows: every such range asks for a page at the most
-    * ([[ClickHouseChatReads]]).
-    *
-    * A configuration whose heaviest message does not fit an answer by itself, as a point read returns it
-    * ([[MessageWeight.Alone]]), is refused here, where the shape is built, and not by the first read of such a
-    * message: no page of it could be read, on any attempt.
-    *
-    * The limits are those the store's messages were admitted under: a store that was served with larger ones can
-    * hold rows heavier than the row counted here, and a page of such rows can be beyond an answer.
-    * @throws ConfigFault that names the weight of that message and the engine's bound */
-  def messagePage(maxAnswerBytes: Long, bodyBytes: Int, participantsPerRoom: Int, recipients: Int): Int = {
-    require(bodyBytes >= 1 && participantsPerRoom >= 2 && recipients >= 1, "the limits of a service admit a message")
-    val row = MessageWeight.row(bodyBytes, participantsPerRoom, recipients)
+  /** What the heaviest message with a body of `bodyBytes` weighs in the answer of a range. Of the three limits a
+    * row's weight follows, the body's is the one counted as it is given: the recipients and the outlooks are counted
+    * at the most a configuration admits (`Limits.MaxRecipients`, `Limits.MaxParticipantsPerRoom`), whatever the
+    * configuration says. So the weight holds whatever those two limits are and were, and a store records the limit
+    * of a body alone.
+    * @throws ConfigFault when that message does not fit one answer of `maxAnswerBytes` by itself, as a point read
+    *   returns it ([[MessageWeight.Alone]]): `whose` it is, its weight and the engine's bound */
+  private def heaviest(maxAnswerBytes: Long, bodyBytes: Int, whose: String): Long = {
+    val row = MessageWeight.row(bodyBytes, Limits.MaxParticipantsPerRoom, Limits.MaxRecipients)
     val alone = row + MessageWeight.Alone
-    if (alone > maxAnswerBytes) throw ConfigFault("limits.bodyBytes, limits.participantsPerRoom, limits.recipients: a message they admit weighs up to " +
-      s"$alone bytes in an answer of the store, and the store's engine takes answers of $maxAnswerBytes bytes")
-    (maxAnswerBytes / row).min(PageRows.toLong).toInt
+    if (alone > maxAnswerBytes) throw ConfigFault(s"$whose weighs up to $alone bytes in an answer of the store, and the store's engine takes answers of $maxAnswerBytes bytes")
+    row
   }
-  /** The shape of a serving process whose engine accepts answers of `maxAnswerBytes` and whose service stores bodies
-    * of at most `bodyBytes`, in rooms of at most `participantsPerRoom` active participants, for at most `recipients`
-    * recipients. Without the last two it holds for every value of them that a configuration admits, and so whatever
-    * those two limits are and were.
-    * @throws ConfigFault for limits whose heaviest message one answer of the engine cannot hold ([[messagePage]]) */
-  def production(maxAnswerBytes: Long, bodyBytes: Int, participantsPerRoom: Int = Limits.MaxParticipantsPerRoom, recipients: Int = Limits.MaxRecipients): StoreShape =
-    StoreShape(ProductionBucket, PageRows, messagePage(maxAnswerBytes, bodyBytes, participantsPerRoom, recipients), ProductionExpiryPart)
+  /** The shape of a serving process whose engine accepts answers of `maxAnswerBytes` and whose service admits bodies
+    * of at most `bodyBytes`.
+    * @throws ConfigFault for a `bodyBytes` whose heaviest message one answer of the engine cannot hold */
+  def production(maxAnswerBytes: Long, bodyBytes: Int): StoreShape = StoreShape(ProductionBucket, PageRows, PageRows, ProductionExpiryPart, maxAnswerBytes, bodyBytes)
 }
 
-/** The store's layout row: the layout's number and the size of a bucket. A process reads it once, with the first unit
-  * that needs a message's key, or learns it from its own `migrate`; it never changes under a serving process (a
-  * migration runs with the server stopped). */
-private[clickhouse] final class StoreLayout {
-  private val found = new java.util.concurrent.atomic.AtomicReference(Option.empty[Int])
+/** What a process knows of its store's layout row: the layout's number, the size of a bucket, and the store's record
+  * of the largest body, which is the largest `limits.bodyBytes` a `migrate` of the store was given. A process reads
+  * the row once, with the first unit that needs a message's key or a page of messages, or learns it from its own
+  * `migrate`; the row never changes under a serving process (a migration runs with the server stopped).
+  *
+  * '''The record of the largest body''' is what keeps a page of messages within an answer over starts. A store that
+  * was served with bodies of 1 MiB holds heavy rows, and a start with a lower limit must go on reading them: the
+  * page is counted from the larger of the record and the configured limit ([[StoreShape.page]]), `migrate` raises
+  * the record where the configuration's limit is larger, and nothing lowers it. A process whose limit is above the
+  * record, and which has not migrated, could store a body that the record does not count: its first unit that needs
+  * the layout is refused, as one on a store without a layout is. The two other limits a row's weight follows are
+  * not recorded: they are counted at the most a configuration admits, whatever a configuration says.
+  *
+  * `shape`: the values this process's storage was built with. */
+private[clickhouse] final class StoreLayout(shape: StoreShape) {
+  private val found = new java.util.concurrent.atomic.AtomicReference(Option.empty[StoreLayout.Learned])
+  private def learn(view: ReadView): StoreLayout.Learned = found.get.getOrElse {
+    val laid = StoreLayout.laid(view).getOrElse(throw ConfigFault("the store has no layout: migrate it first"))
+    if (shape.bodyBytes > laid.bodyBytes) throw ConfigFault(s"the store's record of limits.bodyBytes is ${laid.bodyBytes}, below this configuration's: migrate it first")
+    val learned = StoreLayout.Learned(laid.bucket, shape.page(laid.bodyBytes))
+    found.set(Some(learned))
+    learned
+  }
   /** The size of a bucket of the store that `view` reads. */
-  def bucket(view: ReadView): Int = found.get.getOrElse {
-    val size = StoreLayout.read(view).getOrElse(throw ConfigFault("the store has no layout: migrate it first"))
-    found.set(Some(size))
-    size
+  def bucket(view: ReadView): Int = learn(view).bucket
+  /** How many messages one statement reads of the store that `view` reads. */
+  def messagePage(view: ReadView): Int = learn(view).page
+  /** In a unit of `migrate`: lays an empty store out with the shape's bucket and limit of a body, or finds the store
+    * laid out, keeps its bucket and raises its record of the largest body where the shape's limit is larger. It
+    * puts nothing where the row is already so. What the process then knows of the store, to be [[learned]] once the
+    * unit has ended well.
+    * @throws ConfigFault where the store's record is of a body that one answer of this process's engine cannot hold
+    *   ([[StoreShape.page]]): nothing of the unit exists then */
+  def settle(view: WriteView): StoreLayout.Learned = {
+    val laid = StoreLayout.settle(view, shape.bucket, shape.bodyBytes)
+    StoreLayout.Learned(laid.bucket, shape.page(laid.bodyBytes))
   }
   /** What a unit of `migrate` that ended well found or wrote. */
-  def learned(bucket: Int): Unit = found.set(Some(bucket))
+  def learned(known: StoreLayout.Learned): Unit = found.set(Some(known))
 }
 private[clickhouse] object StoreLayout {
+  /** What the layout row of a store holds beside the layout's number: the size of a bucket, and the largest
+    * `limits.bodyBytes` the store was migrated with. */
+  final case class Laid(bucket: Int, bodyBytes: Int)
+  /** What a process knows of its store: the size of a bucket, and how many messages one statement reads there. */
+  final case class Learned(bucket: Int, page: Int)
   private def unknown: Nothing = throw ConfigFault("unknown database migration")
-  private def body(bucket: Int): String = Json.obj("layout" -> Json.fromInt(BlabberKinds.LayoutVersion), "bucket" -> Json.fromInt(bucket)).noSpaces
+  private def row(laid: Laid): Row = Row(BlabberKinds.Layout, BlabberKinds.LayoutKey, Json.obj("layout" -> Json.fromInt(BlabberKinds.LayoutVersion),
+    "bucket" -> Json.fromInt(laid.bucket), "bodyBytes" -> Json.fromInt(laid.bodyBytes)).noSpaces, Columns.empty)
+  /** What the layout row of a store of this layout holds; nothing for a store without the row. A row of another
+    * layout, or one this binary cannot read, is refused. */
+  def laid(view: ReadView): Option[Laid] = view.get(BlabberKinds.Layout, BlabberKinds.LayoutKey).map { row =>
+    val fields = io.circe.parser.parse(row.body).toOption.flatMap(_.asObject).getOrElse(unknown)
+    def whole(name: String): Int = fields(name).flatMap(_.asNumber).flatMap(_.toInt).getOrElse(unknown)
+    if (whole("layout") != BlabberKinds.LayoutVersion) unknown
+    val laid = Laid(whole("bucket"), whole("bodyBytes"))
+    if (laid.bucket < 1 || laid.bodyBytes < 1) unknown
+    laid
+  }
   /** The bucket of a store of this layout; nothing for a store without the row. A row of another layout, or one this
     * binary cannot read, is refused. */
-  def read(view: ReadView): Option[Int] = view.get(BlabberKinds.Layout, BlabberKinds.LayoutKey).map { row =>
-    val fields = io.circe.parser.parse(row.body).toOption.flatMap(_.asObject).getOrElse(unknown)
-    val layout = fields("layout").flatMap(_.asNumber).flatMap(_.toInt).getOrElse(unknown)
-    val bucket = fields("bucket").flatMap(_.asNumber).flatMap(_.toInt).filter(_ >= 1).getOrElse(unknown)
-    if (layout != BlabberKinds.LayoutVersion) unknown
-    bucket
-  }
-  /** Lays an empty store out with `bucket`, or finds the store laid out and answers its own bucket. */
-  def settle(view: WriteView, bucket: Int): Int = read(view).getOrElse {
-    view.put(Row(BlabberKinds.Layout, BlabberKinds.LayoutKey, body(bucket), Columns.empty))
-    bucket
+  def read(view: ReadView): Option[Int] = laid(view).map(_.bucket)
+  /** Lays an empty store out with `bucket` and `bodyBytes`, or finds the store laid out, keeps its bucket and raises
+    * its record of the largest body to `bodyBytes` where that is larger. What the row holds afterwards. */
+  def settle(view: WriteView, bucket: Int, bodyBytes: Int): Laid = {
+    def written(laid: Laid): Laid = { view.put(row(laid)); laid }
+    laid(view) match {
+      case None => written(Laid(bucket, bodyBytes))
+      case Some(found) if found.bodyBytes < bodyBytes => written(found.copy(bodyBytes = bodyBytes))
+      case Some(found) => found
+    }
   }
 }
 

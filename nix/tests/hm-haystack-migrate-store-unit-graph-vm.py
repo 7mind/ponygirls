@@ -11,6 +11,8 @@ MIGRATION = 'ivm-haystack-migrate-store.service'
 REVERT = 'ivm-haystack-revert-store.service'
 UNREACHABLE = 'ivm-haystack-revert-store-target-unreachable.service'
 TRANSFERS = [MIGRATION, REVERT, UNREACHABLE]
+# Each unit's mark: a runtime directory of its own, in the user's runtime directory.
+MARKS = {MIGRATION: 'ivm-haystack-migrating', REVERT: 'ivm-haystack-reverting', UNREACHABLE: 'ivm-haystack-reverting-target-unreachable'}
 STORES = ['graph-store-postgresql.service', 'graph-store-clickhouse.service']
 CLICKHOUSE = STORES[1]
 PREFIX = 'runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus '
@@ -75,9 +77,10 @@ def refusals(unit):
     """The lines of a unit's question to the manager that refused it."""
     return [line for line in own(unit) if ' refused: ' in line]
 
-def marked():
-    """Whether the one mark of the migration's unit and the two of the way back stands."""
-    return home.execute(PREFIX + 'sh -c ' + shlex.quote('test -d "$XDG_RUNTIME_DIR/ivm-haystack-migrating"'))[0] == 0
+def standing():
+    """The units of the migration and of the way back whose marks stand."""
+    listed = user('sh -c ' + shlex.quote('cd "$XDG_RUNTIME_DIR" && for mark in ' + ' '.join(MARKS.values()) + '; do [ ! -d "$mark" ] || echo "$mark"; done')).split()
+    return {unit for unit, mark in MARKS.items() if mark in listed}
 
 def rested(*units):
     """Every unit has ended: neither starting nor stopping."""
@@ -153,19 +156,25 @@ assert answered(since, 'migration') == ['asserted'] and runs() == 0
 ctl('reset-failed ' + HAYSTACK)
 # The automatic restart itself does not start the server while the migration's mark is there (put there by hand, before
 # the server fails, since no run can be started beside it): systemd tests no assertion at such a restart, the unit's
-# own condition does. The server is down afterwards, not failed, and nothing tries again.
-user('sh -c ' + shlex.quote('mkdir "$XDG_RUNTIME_DIR/ivm-haystack-migrating"'))
-since = answers()
-fixture('crash', '')
-until(lambda: show(HAYSTACK, 'ActiveState') in ('inactive', 'failed') or 'ran' in answered(since, 'server'), 'the server was neither left down nor started again', seconds=60)
-fixture('crash')
-skipped = {name: show(HAYSTACK, name) for name in ('ActiveState', 'Result')}
-assert skipped == {'ActiveState': 'inactive', 'Result': 'exec-condition'} and 'ran' not in answered(since, 'server'), (skipped, answered(since, 'server'), said(HAYSTACK)[-2:])
-until(lambda: answered(since, 'server') == ['skipped'], 'the manager wrote no line of the skipped start')
-ctl('reset-failed ' + HAYSTACK)
-user('sh -c ' + shlex.quote('rmdir "$XDG_RUNTIME_DIR/ivm-haystack-migrating"'))
-ctl('start ' + HAYSTACK)
-active(MIGRATE, HAYSTACK)
+# own condition does. The server is down afterwards, not failed, and nothing tries again. The same for the mark of
+# each unit of the way back: the server's condition tests the three.
+for mark in MARKS.values():
+    user('sh -c ' + shlex.quote('mkdir "$XDG_RUNTIME_DIR/' + mark + '"'))
+    since = answers()
+    fixture('crash', '')
+    until(lambda: show(HAYSTACK, 'ActiveState') in ('inactive', 'failed') or 'ran' in answered(since, 'server'), 'the server was neither left down nor started again', seconds=60)
+    fixture('crash')
+    skipped = {name: show(HAYSTACK, name) for name in ('ActiveState', 'Result')}
+    assert skipped == {'ActiveState': 'inactive', 'Result': 'exec-condition'} and 'ran' not in answered(since, 'server'), (mark, skipped, answered(since, 'server'), said(HAYSTACK)[-2:])
+    until(lambda: answered(since, 'server') == ['skipped'], 'the manager wrote no line of the skipped start')
+    # With the mark there a start by hand is refused by the server's assertion; without it the server starts.
+    ctl('reset-failed ' + HAYSTACK)
+    assert REFUSED + HAYSTACK in refused('start ' + HAYSTACK) and show(HAYSTACK, 'ActiveState') == 'inactive', mark
+    user('sh -c ' + shlex.quote('rmdir "$XDG_RUNTIME_DIR/' + mark + '"'))
+    ctl('reset-failed ' + HAYSTACK)
+    ctl('start ' + HAYSTACK)
+    active(MIGRATE, HAYSTACK)
+    until(lambda: said(HAYSTACK)[-1] == 'serve', 'the server that was started wrote no line', seconds=60)
 # A server that runs without its mark (as one that an activation did not restart): the migration's unit asks the
 # manager for the server's state before its command, and is refused.
 user('sh -c ' + shlex.quote('rmdir "$XDG_RUNTIME_DIR/ivm-haystack-serving"'))
@@ -309,7 +318,7 @@ for transfer, generation, line in ((REVERT, base + '/specialisation/heap-bound',
     until(lambda: (' -Xmx' in show(transfer, 'ExecStart')) == (generation != base), 'the switch did not load the unit files')
     assert (show(transfer, 'MainPID'), show(transfer, 'ActiveState')) == (running, 'activating'), ended(transfer)
     assert {unit: asked(unit) for unit in TRANSFERS} == {**before, transfer: before[transfer] + 1}, {unit: said(unit) for unit in TRANSFERS}
-    assert show(HAYSTACK, 'ActiveState') != 'active' and marked()
+    assert show(HAYSTACK, 'ActiveState') != 'active' and standing() == {transfer}
     fixture('hold')
     until(lambda: show(transfer, 'ActiveState') == 'inactive', 'the unit did not end: ' + transfer)
     until(lambda: said(transfer)[-1] == 'revert-store ends with status 0', 'the unit did not write its last line: ' + json.dumps(said(transfer)))
@@ -335,14 +344,14 @@ for transfer in (REVERT, UNREACHABLE):
         'the unit did not write its refusal: ' + json.dumps(refusals(transfer)))
 # A unit that was refused so has ended when its mark is gone again.
 until(lambda: rested(REVERT, UNREACHABLE), 'a refused unit did not end')
-assert {unit: asked(unit) for unit in TRANSFERS} == before and (show(HAYSTACK, 'MainPID'), show(HAYSTACK, 'ActiveState')) == (server, 'active') and not marked()
+assert {unit: asked(unit) for unit in TRANSFERS} == before and (show(HAYSTACK, 'MainPID'), show(HAYSTACK, 'ActiveState')) == (server, 'active') and standing() == set()
 ctl('stop ' + HAYSTACK)
 milestone('the-units-of-the-way-back-are-refused-while-the-server-runs')
 
 # No two of the three run together. One started while another runs is refused by the manager before anything of it
-# runs: neither its question to the manager nor its command writes a line. The refused start takes nothing away: the
-# mark still stands, the first runs on, and the server is still held off, until the first has ended. Each of the three
-# in turn, against each of the other two.
+# runs: neither its question to the manager nor its command writes a line. The refused start takes nothing away and
+# makes nothing: the first's mark stands and no other, the first runs on, and the server is still held off, until
+# the first has ended. Each of the three in turn, against each of the other two.
 for first in TRANSFERS:
     ctl('reset-failed ' + HAYSTACK)
     fixture('hold', '')
@@ -350,7 +359,7 @@ for first in TRANSFERS:
     ctl('start --no-block ' + first)
     until(lambda: asked(first) == before[first] + 1, 'the unit did not start: ' + first)
     running = show(first, 'MainPID')
-    assert show(first, 'ActiveState') == 'activating' and marked(), ended(first)
+    assert show(first, 'ActiveState') == 'activating' and standing() == {first}, (ended(first), standing())
     for second in TRANSFERS:
         if second == first:
             continue
@@ -358,11 +367,11 @@ for first in TRANSFERS:
         assert REFUSED + second in refused('start ' + second), (first, second)
         until(lambda: manager(second, 'asserts failed') == asserted + 1, 'the manager wrote no line of the refused start: ' + second)
         assert len(own(second)) == written and rested(second), (first, second, own(second)[written:])
-        assert marked() and (show(first, 'MainPID'), show(first, 'ActiveState')) == (running, 'activating'), (first, second, ended(first))
+        assert standing() == {first} and (show(first, 'MainPID'), show(first, 'ActiveState')) == (running, 'activating'), (first, second, ended(first), standing())
         assert REFUSED + HAYSTACK in refused('start ' + HAYSTACK) and show(HAYSTACK, 'ActiveState') == 'inactive', (first, second)
     fixture('hold')
     until(lambda: rested(first), 'the unit did not end: ' + first)
-    assert not marked() and {unit: asked(unit) for unit in TRANSFERS} == {**before, first: before[first] + 1}, (first, {unit: said(unit) for unit in TRANSFERS})
+    assert standing() == set() and {unit: asked(unit) for unit in TRANSFERS} == {**before, first: before[first] + 1}, (first, {unit: said(unit) for unit in TRANSFERS})
     # With the first ended and the mark gone, the server starts.
     ctl('start ' + HAYSTACK)
     active(MIGRATE, HAYSTACK)
@@ -371,8 +380,8 @@ milestone('one-of-the-three-started-while-another-runs-is-refused-and-takes-noth
 
 # Two of the three started in one request, in either order, and all three: each start has one answer (its command
 # ran, its assertion refused it, or its question to the manager refused it), at most one command runs, and a command
-# that runs has the mark, which holds the server off: read when every unit that did not run has ended, since a unit
-# that ends takes the mark's directory with it.
+# that runs has its unit's mark, which holds the server off: read when every unit that did not run has ended and
+# taken its own mark with it. No mark is left when all have ended.
 def counted():
     return {unit: {'ran': asked(unit), 'asserted': manager(unit, 'asserts failed'), 'refused': len(refusals(unit))} for unit in TRANSFERS}
 
@@ -389,15 +398,87 @@ for together in list(itertools.permutations(TRANSFERS, 2)) + [tuple(TRANSFERS)]:
     ran = [unit for unit in together if 'ran' in answer(since, together)[unit]]
     until(lambda: rested(*(unit for unit in together if unit not in ran)), 'a unit that did not run did not end')
     outcome = answer(since, together)
-    print('HM_HAYSTACK_MIGRATE_STORE_UNIT_GRAPH_OBSERVED started-in-one-request ' + json.dumps({'order': together, 'answers': outcome, 'mark': marked()}, sort_keys=True), flush=True)
+    print('HM_HAYSTACK_MIGRATE_STORE_UNIT_GRAPH_OBSERVED started-in-one-request ' + json.dumps({'order': together, 'answers': outcome, 'marks': sorted(standing())}, sort_keys=True), flush=True)
     assert all(len(found) == 1 for found in outcome.values()) and [unit for unit in together if 'ran' in outcome[unit]] == ran and len(ran) <= 1, outcome
     if ran:
-        assert marked() and show(ran[0], 'ActiveState') == 'activating', (outcome, ended(ran[0]))
+        assert standing() == {ran[0]} and show(ran[0], 'ActiveState') == 'activating', (outcome, ended(ran[0]), standing())
         assert REFUSED + HAYSTACK in refused('start ' + HAYSTACK) and show(HAYSTACK, 'ActiveState') == 'inactive', outcome
     fixture('hold')
     until(lambda: rested(*together), 'the units did not end')
-    assert not marked() and answer(since, together) == outcome, (outcome, answer(since, together))
+    assert standing() == set() and answer(since, together) == outcome, (outcome, answer(since, together), standing())
 milestone('of-the-three-started-in-one-request-at-most-one-runs-and-never-without-the-mark')
+
+# The interleaving that one mark shared by the three left open: two started together, one of them refused, and the
+# refused one started again while the other runs. Here one request starts the plain unit of the way back and the unit
+# named for an unreachable target while the ClickHouse store's readiness unit is being started: the plain unit waits
+# for that start, so the other is taken up first and runs, every time. When the plain unit's start is taken up, and
+# when it is asked for again, it finds the runner's mark and is refused by its assertion: it makes no mark and has no
+# end, the runner's mark stands, the runner runs on, and the server is refused.
+ctl('reset-failed ' + HAYSTACK)
+ctl('stop ' + CLICKHOUSE)
+fixture('clickhouse-readiness-hangs', '')
+fixture('hold', '')
+before = {unit: asked(unit) for unit in TRANSFERS}
+asserted, written = manager(REVERT, 'asserts failed'), len(own(REVERT))
+ctl('start --no-block ' + REVERT + ' ' + UNREACHABLE)
+until(lambda: asked(UNREACHABLE) == before[UNREACHABLE] + 1, 'the unit named for an unreachable target did not run')
+running = show(UNREACHABLE, 'MainPID')
+waiting = ctl('list-jobs --no-legend')
+assert show(UNREACHABLE, 'ActiveState') == 'activating' and standing() == {UNREACHABLE} and any(REVERT in job and 'waiting' in job for job in waiting.splitlines()), (standing(), waiting)
+fixture('clickhouse-readiness-hangs')
+until(lambda: manager(REVERT, 'asserts failed') == asserted + 1, 'the plain unit, taken up beside the runner, was not refused by its assertion')
+assert REFUSED + REVERT in refused('start ' + REVERT), 'the plain unit, asked for again, was not refused'
+until(lambda: manager(REVERT, 'asserts failed') == asserted + 2, 'the manager wrote no line of the second refused start')
+assert len(own(REVERT)) == written and rested(REVERT) and {unit: asked(unit) for unit in TRANSFERS} == {**before, UNREACHABLE: before[UNREACHABLE] + 1}, own(REVERT)[written:]
+assert standing() == {UNREACHABLE} and (show(UNREACHABLE, 'MainPID'), show(UNREACHABLE, 'ActiveState')) == (running, 'activating'), (standing(), ended(UNREACHABLE))
+assert REFUSED + HAYSTACK in refused('start ' + HAYSTACK) and show(HAYSTACK, 'ActiveState') == 'inactive'
+# That a late unit passes its assertion beside a runner takes a start that is taken up before the runner's mark is
+# made, which no script can time. What makes the interleaving harmless is held instead: the plain unit's assertions
+# are taken away for one start (a drop-in of this check, in the place of that instant), so that it starts beside
+# the runner. It makes its own mark, is refused by its question, which finds the runner starting, and ends: its end
+# removes its own mark and leaves the runner's, the runner runs on, and the server is still refused.
+dropin = '"$XDG_RUNTIME_DIR/systemd/user/' + REVERT + '.d"'
+user('sh -c ' + shlex.quote('mkdir -p ' + dropin + ' && printf "[Unit]\nAssertPathExists=\n" > ' + dropin + '/without-its-assertions.conf'))
+ctl('daemon-reload')
+assert 'without-its-assertions.conf' in ctl('cat ' + REVERT)
+told = len(refusals(REVERT))
+assert 'failed' in refused('start ' + REVERT), 'the plain unit without its assertions was not refused by its question'
+until(lambda: refusals(REVERT)[told:] == ['revert-store refused: ' + UNREACHABLE + ' is activating, and the units of migrate-store and revert-store never run beside each other'],
+    'the unit did not write its refusal: ' + json.dumps(refusals(REVERT)[told:]))
+until(lambda: rested(REVERT), 'the refused unit did not end')
+assert manager(REVERT, 'asserts failed') == asserted + 2 and {unit: asked(unit) for unit in TRANSFERS} == {**before, UNREACHABLE: before[UNREACHABLE] + 1}
+assert standing() == {UNREACHABLE} and (show(UNREACHABLE, 'MainPID'), show(UNREACHABLE, 'ActiveState')) == (running, 'activating'), (standing(), ended(UNREACHABLE))
+assert REFUSED + HAYSTACK in refused('start ' + HAYSTACK) and show(HAYSTACK, 'ActiveState') == 'inactive'
+user('sh -c ' + shlex.quote('rm -r ' + dropin))
+ctl('daemon-reload')
+assert 'without-its-assertions.conf' not in ctl('cat ' + REVERT) and REFUSED + REVERT in refused('start ' + REVERT)
+fixture('hold')
+until(lambda: rested(UNREACHABLE), 'the runner did not end')
+assert standing() == set() and ended(UNREACHABLE) == {'ActiveState': 'inactive', 'Result': 'success', 'ExecMainStatus': '0'}, (standing(), ended(UNREACHABLE))
+ctl('reset-failed ' + HAYSTACK)
+ctl('start ' + HAYSTACK)
+active(MIGRATE, HAYSTACK, *STORES)
+ctl('stop ' + HAYSTACK)
+milestone('a-late-start-beside-a-runner-is-refused-and-the-end-of-a-refused-unit-leaves-the-runners-mark')
+
+# A unit that is killed leaves no mark: the manager removes a unit's directory when the unit has stopped, whatever
+# stopped it, and the server starts.
+for transfer in TRANSFERS:
+    ctl('reset-failed ' + HAYSTACK)
+    fixture('hold', '')
+    count = asked(transfer)
+    ctl('start --no-block ' + transfer)
+    until(lambda: asked(transfer) == count + 1, 'the unit did not start: ' + transfer)
+    assert standing() == {transfer}
+    ctl('kill --signal=KILL ' + transfer)
+    until(lambda: rested(transfer), 'the killed unit did not end: ' + transfer)
+    killed = ended(transfer)
+    assert killed['ActiveState'] == 'failed' and killed['Result'] == 'signal' and standing() == set(), (transfer, killed, standing())
+    fixture('hold')
+    ctl('start ' + HAYSTACK)
+    active(MIGRATE, HAYSTACK)
+    ctl('stop ' + HAYSTACK)
+milestone('a-unit-that-is-killed-leaves-no-mark')
 
 # The ClickHouse store's readiness unit fails. The unit named for an unreachable target runs its command all the same,
 # at once: it starts nothing of that store's and waits for nothing of it. The plain unit of the way back starts that
