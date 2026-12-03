@@ -16,10 +16,10 @@ trait Faults:
 object NoFaults extends Faults:
   def apply(window: String): Unit = ()
 
-/** One physical-root owner, one serialized process exclusion. PostgreSQL locks
-  * additionally serialize reservation/receipt/auth transactions, not a claim of
-  * multi-host payload support. The process gate spans multi-transaction publish
-  * windows; its resource and the validated root lease outlive every DB worker.
+/** One physical-root owner, one gate of the process with two sides ([[Gate]]). The store additionally orders the
+  * units of work that may write (reservations, receipts, accounts: [[Metadata]]), which is no claim of multi-host
+  * payload support. The gate's mutating side spans the units of a publication and the file work between them; its
+  * resource and the validated root lease outlive every unit of work.
   */
 final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   clock: DomainClock, auth: Auth, root: RootLease, gate: Gate, faults: Faults):

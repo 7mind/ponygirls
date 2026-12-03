@@ -44,7 +44,9 @@ trait SearchStore:
   def read[A](body: SearchReads => A): IO[A]
   /** The index as the indexing worker uses it: every `unit` is a unit of work of its own, atomic and isolated as
     * [[ponygirls.retrieval.RetrievalUnit]] states, and counts as background work where the store admits requests and
-    * background work apart. No artifact, account or snapshot changes in such a unit. */
+    * background work apart. Where the store has one capacity for its units that write, a request waits behind no
+    * more of the worker than its units in progress: one step of its job and one renewal of its lease. No artifact,
+    * account or snapshot changes in such a unit. */
   def indexing: RetrievalStore
   /** Start-up, before the service serves: recomputes from every stored artifact what the store derives from it for
     * finding it, in the order of the ids and in bounded steps, each a unit of work of its own: what the catalogue
