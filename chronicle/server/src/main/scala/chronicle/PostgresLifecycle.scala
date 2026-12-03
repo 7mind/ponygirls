@@ -1,6 +1,6 @@
 package chronicle
 
-import java.sql.Connection
+import java.sql.{Connection,SQLException}
 import scala.util.Using
 import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccountSql,IndexingPreferenceSql}
 
@@ -59,6 +59,16 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     Check(index!="invalid","migration-required",s"index ${Database.candidateIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.candidateIndex}; ${Database.candidateIndexBuild};")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_archive_fragments has $bytes bytes, more than the $inlineBytes a start builds index ${Database.candidateIndex} on; before starting this release, $psql ${Database.candidateIndexBuild};")
   }
+  /** Migration 035, the tokens' move to the library's table. A token row that it cannot carry refuses the start,
+    * `migration-required`, before the move writes anything: the migration raises the SQLSTATE of
+    * [[PostgresLifecycle.tokensNotCarriable]] with the number of such rows and nothing of a row, and the refusal names
+    * that number and the operator's remedy. */
+  private def moveTokens(c: Connection): Unit =
+    try migrate(c,"035_shared_tokens.sql")
+    catch { case refused: SQLException if refused.getSQLState==PostgresLifecycle.tokensNotCarriable =>
+      val rows=PostgresLifecycle.notCarriableRows.findFirstMatchIn(String.valueOf(refused.getMessage)).map(_.group(1)).getOrElse(throw refused)
+      throw DomainError("migration-required",PostgresLifecycle.tokensRefused(rows))
+    }
   /** The projection of the directory into `ch_users`, written inside the library's installation (its `installing`, at
     * every start: also at one that finds every fingerprint current, since the master switch changes the projection
     * and no fingerprint): every user the store knows is disabled, then each declared user is written with its login,
@@ -116,6 +126,8 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
       ImperativeAccountSql.initialize(c)
       // The browser sessions move to the library's table, read with the credentials as the last start left them.
       migrate(c,"034_shared_sessions.sql")
+      // The tokens move to the library's table; a row that cannot be carried refuses the start before any write.
+      moveTokens(c)
       // The installation of the declared directory, the library's, in its order: the directory's exclusion; the shared
       // check (a configured id or login equal to an imperative account that has been active fails closed, with the
       // master switch on or off, before the upsert of `project` could adopt that account's row); the exclusion of the
@@ -150,6 +162,15 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = db.transaction(Database.imperativeAccountsSealedByAnotherKey(_,keyId))
 }
 object PostgresLifecycle {
+  /** The SQLSTATE with which migration 035 refuses to move the tokens while a row of `ch_tokens` cannot be carried. */
+  private[chronicle] val tokensNotCarriable = "CH035"
+  /** The number of such rows in what the migration raises: its text is the migration's own, and only the digits are
+    * taken from it. */
+  private val notCarriableRows = "holds ([0-9]+) tokens".r
+  /** The refusal of a start whose move of the tokens found `rows` rows that it cannot carry: the count and the
+    * remedy, and nothing of a row. */
+  private[chronicle] def tokensRefused(rows: String): String =
+    s"ch_tokens holds $rows tokens that cannot be moved to the shared account tables; list them with chronicle/scripts/check-shared-credentials.sql (mode=list), remove them by id with the server stopped, then start again"
   /** A one-shot command's archive: its lifecycle on a pool of its own (Database.command: the process's service pool in
     * the compatible sizing, opened on use, so a migration beside a serving process stays within the role's headroom),
     * with what `config` declares. Closing it closes the pool. */
