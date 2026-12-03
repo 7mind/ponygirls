@@ -194,6 +194,38 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
       () => hints.read("nobody", jobs(ActivityJobScope.All), Some(HintField.Reason), "", 20)).foreach(read => assertEquals(intercept[DomainError](read()).code, "unauthorized"))
   }}
 
+  test("a hint's own statements end after 5 seconds, whatever else bounds the read: the pages of rows of a hint's read travel with the bound of an admitted read's statement and the engine's reads of it with the engine's 20 seconds, where the pages of an Activity read have no bound of their own; a hint whose page the server ended at its bound fails `DeadlineExceeded`, as PostgreSQL's hint store fails by its cancelled statement, and an Activity read whose page the server ended fails `Unavailable`") { ClickHouseFixture { fixture =>
+    val (storage, wire) = measured(fixture, fixture.limits)
+    assertEquals(fixture.limits.admittedStatement, 5.seconds)
+    val clock = Clock.fixed(Instant.parse("2026-10-26T12:00:00Z"), ZoneOffset.UTC)
+    val index = activity(storage, clock)
+    val hints = new ClickHouseExpressionHints(storage, index, clock)
+    (0 until 2).foreach(_ => storage.ingest("a", Fixtures.snapshot()))
+    val (engines, own, page) = (BigDecimal(20), BigDecimal(5), "statement: a page of rows")
+    def bounds(what: String, expected: List[(String, BigDecimal)])(read: => Any): Unit = {
+      val sent = statements(wire)(read)
+      println(s"chronicle-clickhouse cost: $what: ${sent.map(statement => s"${statement.name} under ${statement.bound} s").mkString(", ")}")
+      assertEquals(sent.map(statement => statement.name -> statement.bound), expected, what)
+    }
+    val archive: () => Any = () => hints.read("a", ExpressionHintTarget.Archive(), Some(HintField.Project), "", 20)
+    val listed: () => Any = () => hints.read("a", ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None), Some(HintField.Reason), "", 20)
+    val reported: () => Any = () => hints.read("a", ExpressionHintTarget.ActivityCollectors(), Some(HintField.Collector), "", 20)
+    val list: () => Any = () => index.jobs("a", jobs(10))
+    bounds("ExpressionHintStore.read, a field of the archive", List("opening read" -> engines, "key of ch.user" -> engines, page -> own, "several reads" -> engines))(archive())
+    val ofActivity = List("opening read" -> engines, "several reads" -> engines, "range of ch.collector" -> engines, page -> own, page -> own, "several reads" -> engines)
+    bounds("ExpressionHintStore.read, a field of the job list", ofActivity)(listed())
+    bounds("ExpressionHintStore.read, the collectors", ofActivity)(reported())
+    // The same pages in an Activity read have the engine's bound, as every statement that states none.
+    bounds("ActivityIndex.jobs", List("opening read" -> engines, "several reads" -> engines, "key of ch.profile" -> engines, "range of ch.collector" -> engines, page -> engines, page -> engines, "several reads" -> engines))(list())
+    // A page that the server ended: at a hint's own bound the read has run too long; at the engine's the store is unavailable.
+    List("a field of the archive" -> archive, "a field of the job list" -> listed, "the collectors" -> reported).foreach { (what, read) =>
+      wire.ending = Some(page)
+      assertEquals((tried(read()), wire.ending), (Left(StorageFailureClass.DeadlineExceeded), None), what)
+    }
+    wire.ending = Some(page)
+    assertEquals((tried(list()), wire.ending), (Left(StorageFailureClass.Unavailable), None), "an Activity read")
+  }}
+
   test("the claim-order reads answer for an owner whose target is a profile that the store has registered and this deployment does not execute: over a storage of a rotated configuration on the same database, which no start of its own prepared, the owner's jobs read ProfileNotRun without a rank and the queue counts them, and the job list and the summary are refused `unavailable`; a target whose profile no start registered is `unavailable` to every read") { ClickHouseFixture { fixture =>
     val storage = started(fixture)
     val planted = Set(storage.ingest("a", Fixtures.snapshot()).jobId, storage.ingest("a", Fixtures.snapshot()).jobId)
@@ -219,6 +251,32 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
       List[() => Any](() => of.claimOrderSummary(other), () => of.claimOrderJobs("b", ActivityClaimOrderJobsQuery(jobs(50), None)), () => of.jobs("b", jobs(50)), () => of.summary(other, collectors))
         .foreach(read => assertEquals(intercept[DomainError](read()).code, "unavailable"))
     }
+  }}
+
+  test("the ranks of the claim-order reads are counted in the order in which this store's claim asks the owners, the bytes of their ids: of two owners whose ids order one way by UTF-16 code units and the other way by UTF-8 bytes, under today's order with one lane, successive real claims take the jobs in the order of their ranks, and an owner's `largeAhead` is the place of its sized job among those claims") { ClickHouseFixture { fixture =>
+    // U+1F600 is two UTF-16 units of which the first is D83D, below U+FF21's one unit; its UTF-8 bytes begin F0, above U+FF21's EF.
+    val (astral, wide) = ("\uD83D\uDE00 owner", "\uFF21 owner")
+    assert(astral < wide && Claims.textOrder.lt(wide, astral), "the two ids order differently by UTF-16 code units and by UTF-8 bytes")
+    val declaring = config.copy(users = config.users ++ List(astral -> "astral", wide -> "wide").map((id, login) => config.users.head.copy(id = id, login = login)))
+    val storage = started(fixture, fixture.engine(), declaring)
+    val planted = List("b" -> 1, astral -> 3, wide -> 3).flatMap((owner, count) => List.fill(count)(owner -> storage.ingest(owner, Fixtures.snapshot()).jobId))
+    // One job of each of the two owners is sized: it awaits the large-job permit, which every claim of a single lane has.
+    val sized = List(astral, wide).map(owner => owner -> planted.filter(_._1 == owner).last._2).toMap
+    sized.values.foreach(job => store(storage).plant(job)(_.copy(total = Some(150))))
+    val index = new ClickHouseActivity(storage, catalog, ActivityClaimOrderView(ClaimOrderMode.SourceId, 1), Clock.systemUTC())
+    val advertised = List("b", astral, wide).flatMap(owner => index.claimOrderJobs(owner, ActivityClaimOrderJobsQuery(jobs(50), None)).jobs.flatMap(job => job.ahead.map(job.jobId -> _))).sortBy(_._2)
+    val large = sized.map((owner, _) => owner -> index.claimOrderSummary(UserInfo(owner, owner, List(Scope.Read))).queue.largeAhead)
+    assertEquals(advertised.map(_._2), (0L until 7L).toList, "every candidate has a rank, 0 to 6 without gaps across the owners")
+    val profiles = catalog.knownProfiles
+    val claimed = advertised.map(_ => storage.claim(profiles, ClaimScope.AllOwners, 300, LargeJobs.Admitted).map(_.jobId))
+    assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300, LargeJobs.Admitted), None, "no candidate was left unranked")
+    // The claims asked the owners by the bytes of their ids: b, then the owner whose id begins with U+FF21, then the other.
+    assertEquals(claimed.flatten.map(job => planted.find(_._2 == job).get._1), List("b") ++ List.fill(3)(wide) ++ List.fill(3)(astral), "the owners in the order of the real claims")
+    assertEquals(claimed, advertised.map(rank => Option(rank._1)), "successive real claims take the jobs in the order of their ranks")
+    assertEquals(large, sized.map((owner, job) => owner -> Option(claimed.indexOf(Some(job)).toLong)), "an owner's largeAhead is the place of its sized job among the claims")
+    // The suites' own reading of this store's queue (the fixture's snapshot, over which ClickHouseClaimRuleTest asks the
+    // rule what a claim will do) has the owners as the store's claim asks them.
+    assertEquals(store(storage).queue.pairs(profiles, ClaimScope.AllOwners), storage.reading(Claims.pairs(_, profiles, ClaimScope.AllOwners, storage.ownersIndexing)), "the owners of the fixture's snapshot, in the claim's order")
   }}
 
   test("what Activity's reads cost: the viewer and its target, the row of the target's profile, its collectors, a page of its heads and one of its jobs, and the revisions' rows by key; a claim-order read adds the owners, the queue's index and the rows of the other owners' unfinished jobs and of their sources") { ClickHouseFixture { fixture =>
