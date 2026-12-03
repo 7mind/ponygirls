@@ -65,6 +65,25 @@ private[clickhouse] object Paged {
   * The claim-order reads also read the queue: every owner, every job that is Queued or Running (`ch.jobq`) with its
   * row and its source's.
   *
+  * '''Left, and where.'''
+  *  - ''The published revision of a job's source.'' [[corpus]] builds each job's `SessionInfo` with
+  *    `indexedRevision` None, which is right while no publication exists on this store. PostgreSQL shows there the
+  *    revision of the source's published generation while its owner's indexing is on (`g.revision AS
+  *    indexed_revision` of `ActivityMetadataCorpus`, joined under `policy.indexing_allowed`), and so does the
+  *    in-memory reference (`MemoryActivity`: `read.published.get(job.source).filter(_ => viewer.allowed)`). It is
+  *    built here once the publications' slice (A3) is merged: the revision of the published generation of each of
+  *    the owner's sources, read in the read's unit ([[found]]) and shown while the owner's indexing is on, with a
+  *    contract case that reads `session.indexedRevision` of a job row after a publication, on the three stores. No
+  *    case of `ActivityContract` or `ActivityClaimOrderContract` reads it today, so nothing fails without it.
+  *  - ''The heap of a read.'' A read keeps every row it read until it answers ([[Found]]: the row of every revision
+  *    that a job or a head of the owner is of, with its envelope parsed), a revision's row is bounded only at
+  *    `StorageLimits.rowBytes` (11 MB in production), and the time bounds above say nothing of the heap: the
+  *    measured 100,000 jobs with small envelopes are 175 MB of answers a read, and a few hundred revisions with
+  *    envelopes of megabytes are gigabytes long before the unit's duration ends the read. A hint of a field of the
+  *    job list or of the collectors starts such a read at every keystroke, and nothing ends the earlier ones
+  *    ([[ClickHouseExpressionHints]]). What one read may hold (a budget of bytes of rows, refused beyond it) and
+  *    what becomes of concurrent hint reads belong to A4c, with the statements on the server.
+  *
   * `clock`: a read is judged at its instant (a lease, a hold, a report's age), not at the store's, as PostgreSQL's
   * index judges its reads by the clock it is given. `catalog`: the profiles the deployment executes; `order`: its
   * claim order. A source that its owner's prefix does not list (`ch.srcby`) is not shown, and neither are its jobs:
@@ -118,6 +137,8 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
           request -> stored.messageTime.orElse(ArchiveProjection.parsedTime(request.metadata.endedAt).map(_.toString)).orElse(ArchiveProjection.parsedTime(request.metadata.startedAt).map(_.toString))
         })
         val head = read.heads(job.source)
+        // indexedRevision is None: the revision of the source's published generation comes with publications (A3;
+        // the class's "Left, and where").
         val session = SessionInfo(ContentView(job.revision, None), job.source, read.viewer.id, head, None, request.metadata, request.source, request.completion, request.redacted)
         listed(Statuses.shown(job, indexing), job.profile, job.revision == head, job.profile == read.viewer.profile, if (Statuses.parked(job, indexing)) None else job.until.map(instant), now, collectorId, session, last)
       }

@@ -545,10 +545,17 @@ owner of about 150,000 jobs, at every read; fewer under load, and for the claim-
 unfinished queue is read too. What a read evaluates in the process after its last statement has no bound, and the
 claim-order reads grow faster than the rows (`claimOrderSummary` 97 s at 100,000 jobs): `MemoryActivityQueue` looks
 through the whole queue for what holds up each of the viewer's jobs. A hint of a field of the job list or of the
-collectors reads the same rows, at every keystroke. Statements that filter, sort and page on the server, for an
-Activity page, for `claimOrderSummary` and for those hints, are what removes this. They are a slice of their own,
-**A4c**, which has to be merged before a configuration can select this store: until then Activity stops answering in
-time for an owner of somewhere between 10,000 and 20,000 jobs, and fails for one of about 150,000.
+collectors reads the same rows, at every keystroke. **The heap has no bound at all.** A read keeps every row it
+read until it answers: the row of every revision that a job or a head of the owner is of, with its envelope
+parsed. The 100,000 jobs measured here, with small envelopes, are 175 MB of answers a read; a revision's row is
+bounded only at 11 MB (`StorageLimits.rowBytes`), so a few hundred revisions with envelopes of megabytes are
+gigabytes, long before the unit's duration ends the read; and nothing ends an earlier hint's read when the next
+keystroke starts another. That is the heap of the server's process, which every user of it shares. Statements
+that filter, sort and page on the server, for an Activity page, for `claimOrderSummary` and for those hints, are
+what removes the time and the rows; with them belong what one read may hold (a budget of bytes of rows, refused
+beyond it) and what becomes of concurrent hint reads. They are a slice of their own, **A4c**, which has to be
+merged before a configuration can select this store: until then Activity stops answering in time for an owner of
+somewhere between 10,000 and 20,000 jobs, and fails for one of about 150,000.
 
 **What one queue carries.** The units of a claimed job, one after another on one engine (`ClickHouseJobCostsTest`,
 24 of each on the suites' owned server; the host's 1-minute load 71 to 96 during the run; median, and the 90th
@@ -664,9 +671,19 @@ epoch than 0; the owner's retry, bulk retry and rebuild (A5), so a job's retry e
 for a rebuild, and a rebuild's run would still take another run's accepted work by reference; in the reuse of
 accepted work the published lineage's precedence, and what discarded embedding parts undo of a staged publication
 (A3); a publication's resume hint, which this store never has (it has no last phase: the port's sentence).
-Publications, generations, the chunks and passages of a session and the maintenance (A3); Activity's reads and the
+Publications, generations, the chunks and passages of a session and the maintenance (A3); in Activity's job rows
+the revision that a source has published (`SessionInfo.indexedRevision`, which `ClickHouseActivity.corpus` leaves
+None: PostgreSQL and the in-memory reference show the revision of the source's published generation while its
+owner's indexing is on; built once A3 is merged, with a contract case that reads it of a job row after a
+publication, on the three stores, since no case reads it today); Activity's reads and the
 hints of the job list and of the collectors as statements on the server (A4c, before a configuration may select this
-store: above); an index for Find, which is one scan of the revision's folds that the server ends after 5 seconds: by
+store: above), and with them, also A4c's: what one read may keep in the heap (today every row it read until it
+answers: 175 MB of answers at 100,000 jobs with small envelopes, a revision's row bounded only at 11 MB; to be a
+budget of bytes of rows, refused beyond it), what becomes of a hint's read when the next keystroke starts another
+(today nothing ends the earlier one), and the 5 seconds for every statement of a hint (today only its own
+statements have them: the engine's reads of a hint, which are the reader's row, the collectors' range and the
+revisions' rows by key, take no bound of their own and keep the engine's 20 seconds; A4c replaces them by
+statements of its own); an index for Find, which is one scan of the revision's folds that the server ends after 5 seconds: by
 the design's figures (5.2: about 1 ms a MiB of folded text above a floor of 13 ms; Q-C8: 0.5 to 1 s a GiB on four
 threads, 2 s a GiB read by one) a session of more than 2.5 to 10 GiB of folded text answers `deadline` to every
 Find, and the harness's session of 8 GiB and 2,000,000 messages takes 4 to 8 s. No session of that size was
