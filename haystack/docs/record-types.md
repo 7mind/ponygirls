@@ -16,14 +16,16 @@ Every example below parses as JSON and has the members the validator requires. T
 ## 1. Rules common to all types
 
 **Document.** Seven required members: `title` and `description` (nonempty), `fields` (any JSON; `{}` if none),
-`type`, `status`, `importance`, `human-attention`. Two optional: `links` and `tags`. No other members. The server
-adds author and time. Bounds and the codec are in [model.md](model.md).
+`type`, `status`, `importance`, `human-attention`. Two optional: `links` and `tags`. No other members. Limits: title
+512 and description 65,536 UTF-16 units, one string under `fields` 262,144 such units, the document 1 MiB. The
+server adds author and time. The other bounds and the codec are in [model.md](model.md).
 
 **Title and description.** The title states the finding, not the category ("X accepts only Y", not "Notes on X"):
 the text of an MCP `search` result lists key, revision, type, status and title, and nothing else. The description holds
-what a reader needs to decide whether to open the record. Under the default configuration ranked retrieval
-(`retrieve`) sees title, description and tags and not `fields`, so the answer belongs in the description and the
-detail in `fields`.
+what a reader needs to decide whether to open the record. Ranked retrieval (`retrieve`) ranks by words, and by
+meaning only where the server has an embedding model. By default it sees title, description and tags and not
+`fields` (the operator's choice: `includeMetadata`, `approvedFieldPrefixes`), so the answer belongs in the
+description and the detail in `fields`.
 
 **Keys.** `<project>:<type>-<slug>`. The slug is lower-case letters, digits and hyphens, at most 60 characters;
 every other character (a `/` in a branch name, for example) becomes a hyphen. A key is stable and guessable, so
@@ -35,14 +37,12 @@ GitHub accounting are longer and keep their own rule (section 3).
 
 **Projects.** A project needs no creation: the first record creates it.
 
-1. The activity project, which the server names (`haystack whoami`): accounting of upstream artifacts and skill
-   drafts.
+1. The activity project, which the server names (`haystack whoami`): accounting of upstream artifacts, skill
+   drafts, and knowledge that spans repositories.
 2. One project per repository, for knowledge about that repository: the last component of
    `git remote get-url origin` without `.git`; without a remote, the name of the main checkout's directory (so a
    linked worktree maps to its repository); in both cases lower case, with every character outside letters, digits,
    `-`, `.` and `_` replaced by a hyphen. Two repositories of the same name share a project under this rule.
-3. Knowledge that spans repositories goes to the activity project, unless AGENTS.md names a workspace project for
-   it. An agent does not invent a project of this kind.
 
 Ranked retrieval can be scoped by project and by nothing else, which is why knowledge about a repository is kept
 in that repository's project.
@@ -65,10 +65,10 @@ gets `fields.disposition` before it is archived.
 **`importance`**: `low`, `medium`, `high`: the cost to a later session of not knowing the record. (The dashboard's
 editor offers `low`, `normal`, `high`, `critical`; agents write the three values above.)
 
-**`human-attention`**: `required` puts the record into the owner's inbox; otherwise `cleared`. The six general
-types are written `cleared`, and `required` only when the owner must look (a `decision` that awaits confirmation,
-for one), with `fields.attention_reason`. A writer does not set attention that a person cleared back to `required`
-without a new reason.
+**`human-attention`**: `required` puts the record into the owner's inbox while it is not archived; otherwise
+`cleared`. The six general types are written `cleared`, and `required` only when the owner must look (a `decision`
+that awaits confirmation, for one), with `fields.attention_reason`. A writer does not set attention that a person
+cleared back to `required` without a new reason.
 
 **Members of `fields` shared by all types** (optional unless a type requires one):
 
@@ -79,7 +79,7 @@ without a new reason.
 | `verified` | `{state, at, how}` | `state` is `observed`, `reproduced`, `inferred` or `reported` |
 | `review_after` | number `yyyymmdd` | when the record should be checked again. A number, because `search` compares numbers only with numbers: `field["/review_after"] <= 20261203` |
 | `disposition` | `{decision, decided_at, decided_by, reason}` | how a record with a lifecycle ended; written before the record is archived |
-| `attention_reason` | string | why a person must look; required with `human-attention: required`. The two flows of section 3 set `required` on a first write by rule and name the reason where they need one: a renewed attention of a GitHub record, a `skill-evidence` record |
+| `attention_reason` | string | why the owner must look: given whenever a writer sets `human-attention: required` itself. Records of upstream accounting and skill drafts are set to `required` by their skills and need none |
 
 **Typed nodes.** A member directly under `fields` may be a typed node with exactly these members:
 `{"type":"md","content":"…"}`, `{"type":"code","language":"bash","content":"…"}` or `{"type":"text","content":"…"}`;
@@ -257,7 +257,9 @@ Under the key `example-service:note-environment-names`:
 
 ## 3. The two existing flows
 
-Both live in the activity project and nowhere else; records of other projects link to them and never copy them.
+Both live in the activity project and nowhere else. A record of another project links to a GitHub record (`about`)
+and never copies it; a draft links to the record of the work it came from, where another project has one
+(`related`).
 
 ### `github-issue` and `github-pr`
 

@@ -159,8 +159,10 @@ and to pass a whole file with `context_files` only when most of it applies
 to the child. The survey of saved sessions and the live comparison behind
 that wording are in `scripts/subagent-brief-pilot/` (repository root).
 
-A child has no memory of earlier work either: nothing tells it that Haystack
-or Chronicle exist, and their tools reach it only through its grant. A
+What earlier sessions recorded reaches a child the same way: it inherits
+neither its owner's texts nor its history, and it has Haystack's tools only
+where its grant holds them (with Home Manager's default grant and an enabled
+Haystack client: the three read tools, each with its description). A
 further `spawn_agent` prompt guideline (governing session and nesting
 children alike) asks the delegating side to retrieve the earlier records
 that bear on the task and put their keys and the relevant content into the
