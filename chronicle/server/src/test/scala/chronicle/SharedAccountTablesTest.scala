@@ -85,7 +85,7 @@ final class SharedAccountTablesTest extends munit.FunSuite {
     assertEquals(db.transaction(c => Sql.rows(c,"SELECT id||' '||owner||' '||revoked FROM ponygirls_account_tokens")(_.getString(1))),List(s"${minted.token.id} a true"))
   }}}
 
-  test("a database that an earlier release left, with a session and a token of its own and without the shared tables: a start makes them, moves the session into them, makes no other table again, and the session and the token are as they were") { created { config => service(config) { db =>
+  test("a database that an earlier release left, with a session and a token of its own and without the shared tables: a start makes them, moves the session and the token into them, makes no other table again, and the session and the token are as they were") { created { config => service(config) { db =>
     db.initialize()
     val auth=new Auth(db,config)
     val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))
@@ -93,13 +93,19 @@ final class SharedAccountTablesTest extends munit.FunSuite {
     def credentials: (String,Option[UUID],List[TokenInfo]) = (auth.browser(cookie).user.id,auth.bearer(minted.secret.get).token.map(_.id),auth.tokens(auth.browser(cookie)).tokens.map(_.info))
     val held=credentials
     assertEquals((held._1,held._2,held._3.map(_.id)),("a",Some(minted.token.id),List(minted.token.id)))
-    // What the release before the shared tables leaves: its own table of sessions under the name, holding the session,
-    // and none of the library's tables (no such release can be run here: the state is put in place of this one's).
+    // What the release before the shared tables leaves: its own tables of sessions and of tokens under their names,
+    // holding the session and the token (the token's row as that release's server writes one: its `info` with the
+    // time of creation in the text this release listed), and none of the library's tables (no such release can be
+    // run here: the state is put in place of this one's). Until the tokens moved (migration 035) this release had the
+    // table of tokens itself, and this case moved the session alone.
     db.transaction { c =>
       Sql.exec(c,"DROP VIEW ch_sessions")
       Sql.exec(c,"CREATE TABLE ch_sessions(hash text PRIMARY KEY, owner text NOT NULL REFERENCES ch_users(id), expires timestamptz)")
       Sql.exec(c,"INSERT INTO ch_sessions(hash,owner) SELECT digest,owner FROM ponygirls_account_sessions")
-      Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=34")
+      Sql.exec(c,"DROP VIEW ch_tokens")
+      Sql.exec(c,"CREATE TABLE ch_tokens(id uuid PRIMARY KEY, owner text NOT NULL REFERENCES ch_users(id), hash text UNIQUE NOT NULL, info jsonb NOT NULL, revoked boolean NOT NULL DEFAULT false, static_config boolean NOT NULL DEFAULT false, operate_jobs boolean NOT NULL DEFAULT false)")
+      assertEquals(Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info) SELECT id::uuid,owner,digest,?::jsonb FROM ponygirls_account_tokens",Wire.encode(TokenInfo.codecJson,held._3.head).noSpaces),1)
+      Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version IN(34,35)")
       Sql.exec(c,s"DROP TABLE ${tables.mkString(",")}"); ()
     }
     val before=db.transaction(c => (stored(c),others(c)))
@@ -107,8 +113,8 @@ final class SharedAccountTablesTest extends munit.FunSuite {
     assert(before._2.exists(_._1=="ch_sessions") && before._2.exists(_._1=="ch_tokens") && before._2.exists(_._1=="ponygirls_imperative_users"),before._2.map(_._1).toString)
     db.initialize()
     val after=db.transaction(c => (defined(c).filterNot(_.contains(" trigger ")),stored(c).map(_._1),counts(c),others(c)))
-    assertEquals((after._1,after._2,after._3),(library,tables,installed+("ponygirls_account_sessions"->1)))
-    assertEquals(after._4,before._2.filterNot(_._1=="ch_sessions"),"the other tables, each the one it was; the sessions' own table is gone")
+    assertEquals((after._1,after._2,after._3),(library,tables,installed+("ponygirls_account_sessions"->1)+("ponygirls_account_tokens"->1)))
+    assertEquals(after._4,before._2.filterNot(table => table._1=="ch_sessions" || table._1=="ch_tokens"),"the other tables, each the one it was; the sessions' and the tokens' own tables are gone")
     assertEquals(credentials,held)
   }}}
 
