@@ -18,6 +18,8 @@ import ponygirls.auth.{IndexingPreferenceSql,IndexingService}
   * advertised order is the claim's, claims through the archive's port. */
 abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
+  /** A case that needs these parts of its store beside its Activity index: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   /** A case's store with its observation instant: the store's clock when the case began, in whole seconds (PostgreSQL's is
     * the database's; an in-memory store's stands at its start). Every read of `activity` is judged at it, whatever the
     * store's clock says by then; the real claims some cases make are judged by the store's clock, at it or shortly after. */
@@ -81,11 +83,11 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     "summary" -> (() => read.summary(user(owner),collectors)),"jobs" -> (() => read.jobs(owner,query())),
     "claimOrderSummary" -> (() => read.claimOrderSummary(user(owner))),"claimOrderJobs" -> (() => read.claimOrderJobs(owner,claimQuery())))
 
-  test("defaults: today's claim order unless configured") {
+  on()("defaults: today's claim order unless configured") {
     assertEquals(ClaimOrderMode.of(Fixtures.config()),ClaimOrderMode.SourceId)
   }
 
-  test("every waiting reason from the stored row, a Running row with an ended lease never reported as running, the size reason by the claim order") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("every waiting reason from the stored row, a Running row with an ended lease never reported as running, the size reason by the claim order") { withFixture { f =>
     val queued=source(f,"a","queued"); val held=source(f,"a","held"); val sized=source(f,"a","sized"); val expired=source(f,"a","expired")
     val exhausted=source(f,"a","exhausted"); val invalidated=source(f,"a","invalidated"); val running=source(f,"a","running")
     val failed=source(f,"a","failed")
@@ -135,7 +137,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     assertEquals(after(blockedHead.job).waiting,Some(ActivityJobWaiting.Queued()))
   }}
 
-  test("an owner whose indexing is off: IndexingOff before reclaim, hold or size, and no position") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("an owner whose indexing is off: IndexingOff before reclaim, hold or size, and no position") { withFixture { f =>
     val expired=source(f,"a","expired"); val invalidated=source(f,"a","invalidated"); val held=source(f,"a","held"); val sized=source(f,"a","sized")
     val queued=source(f,"a","queued")
     set(f,expired,JobState.Running,lease=Some(f.minutes(-5)),attempts=2,waiting=Some(f.minutes(-20)))
@@ -156,7 +158,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     }
   }}
 
-  test("the 25 Nov case: two head jobs Running with ended leases behind queued work read as awaiting reclaim, never running or queued") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("the 25 Nov case: two head jobs Running with ended leases behind queued work read as awaiting reclaim, never running or queued") { withFixture { f =>
     val behind=(1 to 6).map(n => source(f,"a",s"queued-$n")).toList
     behind.zipWithIndex.foreach((row,n) => set(f,row,JobState.Queued,waiting=Some(f.minutes(-10L-n))))
     val small=source(f,"a","small"); val large=source(f,"a","large")
@@ -202,7 +204,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     rows
   }
 
-  test("ahead under Waiting: candidates of every eligible owner before the job in its class order, sized jobs in lane 0's") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("ahead under Waiting: candidates of every eligible owner before the job in its class order, sized jobs in lane 0's") { withFixture { f =>
     plantA(f)
     def ahead(owner: String): Map[String,Option[Long]] = jobs(f,waiting,owner).values.map(j => j.session.metadata.title -> j.ahead).toMap
     assertEquals(ahead("a"),Map("a-fresh" -> Some(1L),"a-bulk" -> Some(0L),"a-reclaim" -> Some(0L),"a-sized" -> Some(0L),"a-held" -> None,"a-unclassified" -> None))
@@ -223,7 +225,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
   private def advertised(f: Fixture,mode: ClaimOrderMode,lanes: Int,owners: String*): List[(UUID,Long)] =
     owners.toList.flatMap(owner => jobs(f,mode,owner,lanes).values.flatMap(j => j.ahead.map(j.job.id -> _))).sortBy(_._2)
 
-  test("ahead under SourceId: today's order (owner id, then source id) over every candidate with one lane; with more, only for jobs the permit is needed for") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("ahead under SourceId: today's order (owner id, then source id) over every candidate with one lane; with more, only for jobs the permit is needed for") { withFixture { f =>
     val a=plantA(f); val b=plantB(f)
     val candidates=List("a-fresh","a-bulk","a-reclaim","a-unclassified","a-sized").map(a)++List("b-fresh-old","b-fresh-mid","b-bulk","b-fresh-new","b-sized").map(b)
     def earlier(row: Row): Long = candidates.count(o => o.owner<row.owner || (o.owner==row.owner && uuidOrder(o.session,row.session)<0)).toLong
@@ -236,7 +238,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     assertEquals(read(4),candidates.map(r => r.title -> Option.when(permitOnly(r.title))(earlier(r))).toMap++held)
   }}
 
-  test("the advertised order is the claim's: with one lane, successive real claims take the jobs in rank order across owners") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("the advertised order is the claim's: with one lane, successive real claims take the jobs in rank order across owners") { withFixture { f =>
     plantA(f); plantB(f)
     val order=advertised(f,ClaimOrderMode.SourceId,1,"a","b")
     assertEquals(order.map(_._2),order.indices.map(_.toLong).toList,"ranks are 0..n-1 without gaps across owners")
@@ -245,7 +247,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     assertEquals(f.archive.claim(f.archive.knownProfiles,ClaimScope.AllOwners,300,LargeJobs.Admitted),None,"no candidate was left unranked")
   }}
 
-  test("the advertised order is the claim's under Waiting: real lane claims (ClaimOrder) take each group in rank order — lane 0 the sized jobs, a bulk lane the bulk class, a fresh lane the fresh class") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("the advertised order is the claim's under Waiting: real lane claims (ClaimOrder) take each group in rank order — lane 0 the sized jobs, a bulk lane the bulk class, a fresh lane the fresh class") { withFixture { f =>
     plantA(f); plantB(f)
     val read=List("a","b").flatMap(owner => jobs(f,waiting,owner).values).filter(_.ahead.nonEmpty)
     def group(j: Claimed): String = if(j.job.state==JobState.Queued && j.job.totalWindows.nonEmpty) "sized" else if(j.bulk.contains(true)) "bulk" else "fresh"
@@ -261,7 +263,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     }
   }}
 
-  test("candidates follow the claim's predicates: an older revision whose lease ended does not hold its head (the claim supersedes it first); a Running head without a lease is never a candidate") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("candidates follow the claim's predicates: an older revision whose lease ended does not hold its head (the claim supersedes it first); a Running head without a lease is never a candidate") { withFixture { f =>
     val freed=source(f,"a","freed"); val unleased=source(f,"a","unleased"); val held=source(f,"a","held-by-older")
     List(freed,held).foreach(row => set(f,row,JobState.Running,lease=Some(f.store.now.plusSeconds(3600)),attempts=1,waiting=Some(f.minutes(-30))))
     val freedHead=revise(f,freed); val heldHead=revise(f,held)
@@ -280,7 +282,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     assertEquals(f.archive.claim(f.archive.knownProfiles,ClaimScope.AllOwners,300,LargeJobs.Admitted),None,"neither the held head nor the unleased Running job is taken")
   }}
 
-  test("the Class and Why-not-running orders are deterministic and page by cursor: reasons in their precedence, then none; bulk, fresh, then unclassified") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("the Class and Why-not-running orders are deterministic and page by cursor: reasons in their precedence, then none; bulk, fresh, then unclassified") { withFixture { f =>
     plantA(f); plantB(f)
     List(ActivityClaimOrderSort.WaitingReason,ActivityClaimOrderSort.JobClass).foreach { sort => List(SortDirection.Asc,SortDirection.Desc).foreach { direction =>
       val q=query().copy(direction=direction)
@@ -301,7 +303,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     }}
   }}
 
-  test("another owner's jobs change only the ahead counts of the claim-order read: no other field or byte of any response, and nothing of theirs is named") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("another owner's jobs change only the ahead counts of the claim-order read: no other field or byte of any response, and nothing of theirs is named") { withFixture { f =>
     plantA(f)
     val user=this.user("a")
     def responses(mode: ClaimOrderMode): (ActivityClaimOrderJobsResult,ActivityClaimOrderSummaryResult,ActivityJobsResult,ActivityResult) = {
@@ -329,7 +331,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     assertNotEquals(waitingTogether._2.queue.largeAhead,waitingAlone._2.queue.largeAhead)
   }}
 
-  test("per-class counts read the owner's own jobs only") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("per-class counts read the owner's own jobs only") { withFixture { f =>
     plantA(f); plantB(f)
     val queue=summary(f,waiting,"a")
     assertEquals(queue.fresh,ActivityClassQueue(3,2,1,1,Some(f.minutes(-60).toString)))
@@ -338,7 +340,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     assertEquals(summary(f,ClaimOrderMode.SourceId,"a").copy(claimOrder=ActivityClaimOrder.Waiting,largeAhead=None),queue.copy(largeAhead=None))
   }}
 
-  test("an owner whose retained target this deployment does not execute: both claim-order reads answer, its jobs ProfileNotRun (IndexingOff when its indexing is also off) without a rank (the existing reads keep their answer)") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("an owner whose retained target this deployment does not execute: both claim-order reads answer, its jobs ProfileNotRun (IndexingOff when its indexing is also off) without a rank (the existing reads keep their answer)") { withFixture { f =>
     val queued=source(f,"a","queued"); val expired=source(f,"a","expired")
     set(f,queued,JobState.Queued,waiting=Some(f.minutes(-10)))
     set(f,expired,JobState.Running,lease=Some(f.minutes(-5)),attempts=1,waiting=Some(f.minutes(-20)))
@@ -365,7 +367,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     }
   }}
 
-  test("one observation instant of microseconds: observedAt, the lease flags, reasons, candidates and ranks all at it, also between two microseconds") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("one observation instant of microseconds: observedAt, the lease flags, reasons, candidates and ranks all at it, also between two microseconds") { withFixture { f =>
     val row=source(f,"a","ended")
     val lease=f.minutes(-1)
     set(f,row,JobState.Running,lease=Some(lease),attempts=1,waiting=Some(f.minutes(-20)))
@@ -393,7 +395,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     }
   }}
 
-  test("the claim-order read carries the job list unchanged, with cursors of its own: neither list accepts the other's") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("the claim-order read carries the job list unchanged, with cursors of its own: neither list accepts the other's") { withFixture { f =>
     plantA(f); plantB(f)
     List(ActivityJobSort.Title,ActivityJobSort.JobId,ActivityJobSort.LastTimestamp).foreach { sort =>
       val q=query().copy(sort=sort,scope=ActivityJobScope.Current)
@@ -411,7 +413,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     }
   }}
 
-  test("the summary's running count is the claim-order read's own: current Running jobs with a valid lease and no waiting reason, in its snapshot") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("the summary's running count is the claim-order read's own: current Running jobs with a valid lease and no waiting reason, in its snapshot") { withFixture { f =>
     val running=source(f,"a","running"); val expired=source(f,"a","expired"); val invalidated=source(f,"a","invalidated"); val unleased=source(f,"a","unleased")
     val older=source(f,"a","older")
     set(f,running,JobState.Running,lease=Some(f.minutes(10)),attempts=1,waiting=Some(f.minutes(-5)))
@@ -429,7 +431,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     assertEquals(summary(f,waiting,"a").activeRunning,0L,"a job whose owner's indexing is off is not counted running")
   }}
 
-  test("a lease that ends between two reads: every claim-order summary counts the job once — running before, awaiting reclaim after — never both") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("a lease that ends between two reads: every claim-order summary counts the job once — running before, awaiting reclaim after — never both") { withFixture { f =>
     val row=source(f,"a","ending")
     val lease=f.minutes(1)
     set(f,row,JobState.Running,lease=Some(lease),attempts=1,waiting=Some(f.minutes(-10)))
@@ -446,7 +448,7 @@ abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.F
     List(before,after).foreach(q => assertEquals(q.activeRunning+q.fresh.awaitingReclaim,1L,"one summary counts the job exactly once"))
   }}
 
-  test("a disabled or unknown owner is unauthorized for every Activity read") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("a disabled or unknown owner is unauthorized for every Activity read") { withFixture { f =>
     source(f,"a","read")
     val read=activity(f,waiting)
     f.store.disable("c")
@@ -498,3 +500,5 @@ final class ActivityClaimOrderTest extends ActivityClaimOrderContract(PostgresAd
     } finally java.sql.DriverManager.deregisterDriver(probe)
   }}
 }
+/** The ClickHouse leg (chronicle.storage.clickhouse.ClickHouseActivity): the cases that need no owner's indexing choice (slice A5). */
+final class ActivityClaimOrderClickHouseTest extends ActivityClaimOrderContract(chronicle.storage.clickhouse.ClickHouseAdapter)
