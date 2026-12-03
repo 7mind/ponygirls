@@ -796,7 +796,7 @@ FOR EACH ROW WHEN (
   // first instant of year 10000. The earlier table could hold any text for it, but step 2 takes a year of four digits
   // only, so a later start could not move such a row again: the way back refuses it, and what it does return a later
   // start moves again. Before year 1 the text has no year that names the instant at all.
-  test("down-035 refuses, before any change and in every mode, a token whose time of creation lies outside the years 0001 to 9999 of UTC: the two that the move carried from hour 24 and from second 60 of 9999-12-31, one written a microsecond before year 1, and the two times that are not finite; DOWN035.result|refused-tokens with the two counts, exit 3, the view, the ledger row and every token as they were; after the operator's correction (the first or the last instant of those years, or the token's removal) the way back applies, prints each time with a year of four digits, and a later start moves the tokens again with the same instants") { left { (config,db) =>
+  test("down-035 refuses, before any change and in every mode, a token whose time of creation lies outside the years 0001 to 9999 of UTC: the two that the move carried from hour 24 and from second 60 of 9999-12-31, one written a microsecond before year 1, and the two times that are not finite; DOWN035.result|refused-tokens with the two counts, exit 3, the view, the ledger row and every token as they were; after the operator's correction (the first or the last instant of those years, or the token's removal) the way back applies, prints each time with a year of four digits, and a later start moves the tokens again with the same instants; this release lists each time, the two sides of 15 October 1582 among them, with the text that the earlier release's row has, before the way back and after the next start") { left { (config,db) =>
     val database=OwnedDatabase.name(config)
     val modes=List(Nil,List("mode"->"dry-run"),List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->"0"))
     def instant(c: Connection,id: String): Option[String] = Sql.one(c,"SELECT to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM ponygirls_account_tokens WHERE id=?",id)(_.getString(1))
@@ -836,15 +836,23 @@ FOR EACH ROW WHEN (
     assertEquals((earlyExit,earlyLines),(3,List(s"DOWN035.database|$database","DOWN035.tokens.held|3","DOWN035.tokens.refused.id_no_uuid|0","DOWN035.tokens.refused.owner_without_user|0",
       "DOWN035.tokens.refused.created_before_year_1|1","DOWN035.tokens.refused.created_after_year_9999|0","DOWN035.tokens.refused.row_not_carriable|0","DOWN035.result|refused-tokens")))
     db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ponygirls_account_tokens SET created_at='0001-01-01T00:00:00Z' WHERE id=?",early),1))
-    val kept=List(early,plain.id.toString,hour24.id.toString)
-    val instants=List(Some("0001-01-01T00:00:00.000000Z"),Some("2026-12-01T10:00:00.000000Z"),Some("9999-12-31T23:59:59.999999Z"))
+    // Two more times by hand, where the calendars part: the last instant before 15 October 1582, and its first.
+    val before1582=byHand("'1582-10-14T23:59:59.999999Z'"); val from1582=byHand("'1582-10-15T00:00:00Z'")
+    val kept=List(early,before1582,from1582,plain.id.toString,hour24.id.toString)
+    val instants=List(Some("0001-01-01T00:00:00.000000Z"),Some("1582-10-14T23:59:59.999999Z"),Some("1582-10-15T00:00:00.000000Z"),Some("2026-12-01T10:00:00.000000Z"),Some("9999-12-31T23:59:59.999999Z"))
+    // Each time as the server prints it: this release lists it so before the way back, the earlier release's row has
+    // it so, and this release lists it so again after the next start (owner decision Q363: the library reads the stored
+    // instant; before that, a time before 15 October 1582 was listed with another date).
+    val texts=List("0001-01-01T00:00:00Z","1582-10-14T23:59:59.999999Z","1582-10-15T00:00:00Z","2026-12-01T10:00:00Z","9999-12-31T23:59:59.999999Z")
+    val auth=new Auth(db,config)
+    def listedTimes(): List[Option[String]] = { val all=listed(auth,session(auth,"a")).map(token => token.id.toString -> token.created).toMap; kept.map(all.get) }
     assertEquals(db.transaction(c => kept.map(instant(c,_))),instants)
+    assertEquals(listedTimes(),texts.map(Some(_)),"listed by this release before the way back")
     val back=applied(script,"DOWN035",config)
-    assertEquals((back("DOWN035.tokens.copied_back"),back("DOWN035.tokens.refused.created_before_year_1"),back("DOWN035.tokens.refused.created_after_year_9999")),("3","0","0"))
+    assertEquals((back("DOWN035.tokens.copied_back"),back("DOWN035.tokens.refused.created_before_year_1"),back("DOWN035.tokens.refused.created_after_year_9999")),("5","0","0"))
     db.transaction { c =>
       assertEquals((under(c)._1,ledger(c)),(Some("r"),false))
       // Each time as the earlier release's row has it, and as that release's typed decode of `info` reads it.
-      val texts=List("0001-01-01T00:00:00Z","2026-12-01T10:00:00Z","9999-12-31T23:59:59.999999Z")
       assertEquals(kept.map(id => Sql.one(c,"SELECT info->>'createdAt' FROM ch_tokens WHERE id=?::uuid",id)(_.getString(1))),texts.map(Some(_)))
       assertEquals(kept.map(id => Sql.one(c,"SELECT info FROM ch_tokens WHERE id=?::uuid",id)(r => Wire.decode(TokenInfo.codecJson,Sql.json(r,"info")).createdAt)),texts.map(Some(_)))
     }
@@ -852,7 +860,8 @@ FOR EACH ROW WHEN (
     // A later start moves them again: the same instants.
     db.initialize()
     assertEquals(db.transaction(c => (under(c)._1,ledger(c),kept.map(instant(c,_)))),(Some("v"),true,instants))
-    assertEquals(bearer(new Auth(db,config),hour24.secret),Right(("a",Some(hour24.id),List(Scope.Read),false)))
+    assertEquals(listedTimes(),texts.map(Some(_)),"listed by this release after the next start")
+    assertEquals(bearer(auth,hour24.secret),Right(("a",Some(hour24.id),List(Scope.Read),false)))
   }}
 
   // The script addresses the schema public, whatever search path its caller has.
