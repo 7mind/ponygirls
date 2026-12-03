@@ -3,13 +3,14 @@ package blabber.storage.clickhouse
 import blabber.domain.CallerStanding
 import blabber.storage.{ChatTransaction, Pending, PullRule, SessionPull}
 import cats.effect.{Deferred, IO}
+import cats.effect.kernel.Outcome.{Canceled, Errored, Succeeded}
 import cats.syntax.all.*
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import ponygirls.clickhouse.ReadLimits
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.collection.mutable
-import scala.util.control.NonFatal
+import scala.util.control.{NoStackTrace, NonFatal}
 
 /** What a suite puts into the steps in which a storage writes the acknowledgements of its pulls ([[PullSteps]]): a
   * constructor value of the storage, and no part of the port. A serving process has [[StepHook.None]].
@@ -33,11 +34,15 @@ import scala.util.control.NonFatal
 trait StepHook {
   /** Runs the unit of work of one step: `work` once, in one unit of work of the storage that may write, which
     * `transaction` begins, or in what a suite puts around that. What it fails with is the step's failure, and that of
-    * every pull the step took. */
+    * every pull the step took. Where its effect is cancelled, by itself or by anything it runs, the step is over as
+    * one of whose unit the storage does not know the outcome: every pull it took fails `outcome-unknown`, and so does
+    * what waits for it where its work had not begun; the unit, where it runs on, runs to its end, and the work of a
+    * step that is over takes no pull. */
   def unit[A](transaction: (ChatTransaction => A) => IO[A])(work: ChatTransaction => A): IO[A]
   /** Told how many pulls a step took, once its unit has ended well and before any of those pulls is answered: every
     * pull the step took counts, also one that came out empty there or that its judgement refused there, of which
-    * the step wrote nothing. A step whose unit failed is not told. */
+    * the step wrote nothing. A step whose unit failed or was cancelled is not told. Whatever this ends with, a
+    * value, what it throws or a cancellation, the pulls are answered as the unit recorded them. */
   def taken(pulls: Int): IO[Unit]
 }
 object StepHook {
@@ -81,7 +86,7 @@ object StepHook {
   *     that fails ends the unit, and then every pull of the step.
   *  4. '''The end.''' A pull is answered when the unit of its step has ended: its block acknowledged and read back,
   *     so that every unit that begins afterwards reads the acknowledgement. A step that fails, whatever the failure,
-  *     fails every pull it took with that failure.
+  *     fails every pull it took with that failure. Whatever a step ends with, every pull it took is told an outcome.
   *
   * '''A step that cannot begin.''' A step takes its pulls when its work begins, so a step whose unit ends before
   * that has taken none: one that the engine's queue of units that write refused or kept waiting too long, one whose
@@ -92,16 +97,29 @@ object StepHook {
   * then answered or failed, by the `n + 1`-th step after its arrival at the latest.
   *
   * '''Cancellation.''' A pull is cancelable while it reads its answer, which leaves nothing, and not from the moment
-  * its answer is read to the end of its step: what it decided is written, and no answer is given without it.
+  * its answer is read to the end of its step: what it decided is written, and no answer is given without it. So
+  * nothing may leave a pull waiting for ever, and nothing does: the two paragraphs that follow.
+  *
+  * '''A step that is cancelled.''' The effect of a step's unit can end by a cancellation raised inside it (a suite's
+  * hook does that; nothing of a serving process does). The engine lets a unit that runs run to its end whatever
+  * becomes of its caller, so of such a step the storage does not know whether its block is written: every pull the
+  * step took fails `outcome-unknown`, at once, and the unit may take effect after that, as that class says of a
+  * read made right after the failure. A step that is cancelled before its work began is over from that instant: its
+  * unit, where it runs on, takes no pull and writes nothing, and what waits for the step is taken in the work's
+  * place and fails in the same way, as with a step that cannot begin.
   *
   * '''Who runs the steps.''' The first pull that waits starts them, and they go on, in a fiber of their own, until
   * nothing waits: no pull's caller runs a step, so none is delayed by a step that took others' pulls after its own was
-  * recorded, and a caller that goes away ends no step.
+  * recorded, and a caller that goes away ends no step. Nothing holds that fiber, so nothing outside it cancels it;
+  * and it runs neither of a step's two effects itself, the unit's and the hook's hearing of what was taken, each of
+  * which runs in a fiber of its own whose end the steps read: so nothing inside them ends it either, an error or a
+  * cancellation. While a pull waits, a step follows. When the engine is closed, each step fails as the engine
+  * refuses a unit from then on (`runtime-closed`), and step by step every pull that waits fails with that.
   *
   * `store`: the storage's units of work. `most`: how many pulls the storage holds at once. `hook`: [[StepHook]]. */
 private[clickhouse] final class PullSteps(store: ClickHouseChatStore, most: Int, hook: StepHook) {
   import PullSteps.{Outcome, State, Waiting}
-  private val state = new AtomicReference(State(Vector.empty, stepping = false))
+  private val state = new AtomicReference(State(Vector.empty, stepping = false, step = 0L, taken = None))
   private val admitted = new AtomicInteger(0)
 
   /** How many pulls have read their answer and wait for a step to take them. */
@@ -119,41 +137,71 @@ private[clickhouse] final class PullSteps(store: ClickHouseChatStore, most: Int,
   }
   /** The pull waits; where no step runs, the steps begin, in a fiber of their own. */
   private def queued(pull: Waiting): IO[Unit] =
-    IO(state.getAndUpdate(now => State(now.queue :+ pull, stepping = true)).stepping).flatMap(stepping => if (stepping) IO.unit else steps.start.void)
+    IO(state.getAndUpdate(now => now.copy(queue = now.queue :+ pull, stepping = true)).stepping).flatMap(stepping => if (stepping) IO.unit else steps.start.void)
   /** Step after step until nothing waits: that nothing waits and that the steps have ended are decided together.
-    * Nothing that a step fails with ends them while a pull waits. */
+    * Nothing that a step ends with ends them while a pull waits. */
   private def steps: IO[Unit] = step.attempt *> IO {
     var more = false
     state.updateAndGet { now => more = now.queue.nonEmpty; if (more) now else now.copy(stepping = false) }
     more
   }.flatMap(more => if (more) steps else IO.unit)
-  /** What a step takes of what waits, taken: from the first on, as far as a step reaches. */
-  private def take(): Vector[Waiting] = {
-    var taken = Vector.empty[Waiting]
-    state.updateAndGet { now => taken = now.queue.take(PullSteps.reach(now.queue)); now.copy(queue = now.queue.drop(taken.size)) }
-    taken
+  /** `effect` in a fiber of its own, and what it ended with: its value, what it failed with, or nothing where it was
+    * cancelled. The fiber of the steps runs none of a step's two effects itself, the unit's and the hook's hearing
+    * of what was taken: an error is caught where it is raised, also where the effect is made, and a cancellation
+    * that is raised inside an effect, by the hook or by anything below it, ends that effect's fiber alone. */
+  private def ended[A](effect: => IO[A]): IO[Option[Either[Throwable, A]]] = IO.defer(effect).attempt.start.flatMap(_.join).flatMap {
+    case Succeeded(ended) => ended.map(Option(_))
+    case Errored(error) => IO.pure(Some(Left(error)))
+    case Canceled() => IO.pure(None)
   }
-  /** One step. It fails with nothing: what its unit failed with is the outcome of each pull it took, whatever was
-    * thrown and wherever, where the hook or the storage makes the unit's effect as where that effect runs. What the
-    * hook throws when it is told what a step took, the step's unit having ended well, is not heard: the pulls are
-    * answered as recorded. */
-  private def step: IO[Unit] = IO.defer {
-    val taken = new AtomicReference(Option.empty[Vector[Waiting]])
-    IO.defer(hook.unit(store.transaction[Vector[Outcome]]) { unit =>
-      // Taken when the unit's work begins: what came while the unit waited for its turn is in this step.
-      val pulls = take()
-      taken.set(Some(pulls))
-      written(unit, store.running, pulls)
-    }).attempt.flatMap { ended =>
-      (ended, taken.get) match {
-        case (Right(outcomes), Some(pulls)) => IO.defer(hook.taken(pulls.size)).attempt *> pulls.zip(outcomes).traverse_((pull, outcome) => pull.written.complete(outcome))
-        // A unit whose work began and that failed: every pull it took fails with it.
-        case (Left(error), Some(pulls)) => pulls.traverse_(_.written.complete(Left(error)))
-        // A unit that never began took nothing: what waits for it now fails with it.
-        case (Left(error), None) => IO(take()).flatMap(_.traverse_(_.written.complete(Left(error))))
-        case (Right(_), None) => IO(take()).flatMap(_.traverse_(_.written.complete(Left(new IllegalStateException("store invariant: a step's unit ended without its work")))))
+  /** One step, which fails with nothing and is ended by nothing: whatever its unit's effect ended with, every pull
+    * it took is told an outcome.
+    *  - The unit ended well: the hook is told what the step took, and whatever that hearing ends with (a value, what
+    *    it threw, a cancellation) each pull is answered as the unit recorded it.
+    *  - The unit failed: every pull the step took fails with that failure.
+    *  - The unit's effect was cancelled: every pull the step took fails `outcome-unknown`.
+    * A step whose work never began has taken nothing when its unit's effect ends: it takes then what waits, as far
+    * as a step reaches, and fails those pulls in the same way. */
+  private def step: IO[Unit] = IO(state.get.step).flatMap { number =>
+    ended(hook.unit(store.transaction[Vector[Outcome]]) { unit => val own = store.running; written(unit, own, begun(number)) }).flatMap { unit =>
+      IO(over(number)).flatMap { took =>
+        def fail(error: Throwable): IO[Unit] = took.merge.traverse_(_.written.complete(Left(error)))
+        (unit, took) match {
+          case (Some(Right(outcomes)), Right(pulls)) => ended(hook.taken(pulls.size)) *> pulls.zip(outcomes).traverse_((pull, outcome) => pull.written.complete(outcome))
+          case (Some(Right(_)), Left(_)) => fail(new IllegalStateException("store invariant: a step's unit ended without its work"))
+          case (Some(Left(error)), _) => fail(error)
+          // The engine lets a unit that runs run to its end whatever becomes of its caller, so the block of a step
+          // that was cancelled may yet be written: the storage does not know its outcome, and says so. A step
+          // cancelled before its work began wrote nothing and is told the same, which is less than is known, and safe.
+          case (None, _) => fail(StorageFailure(StorageFailureClass.OutcomeUnknown, None))
+        }
       }
     }
+  }
+  /** The work of the step `number` begins, on the engine's thread of the units that may write: it takes what waits,
+    * in the order in which it came, as far as a step reaches; what came while its unit waited for its turn is in it.
+    * A step that is over takes nothing: where its unit runs on after its effect was cancelled and its work begins
+    * only then, the work fails here, before it reads or writes. */
+  private def begun(number: Long): Vector[Waiting] = {
+    var took = Option.empty[Vector[Waiting]]
+    state.updateAndGet { now =>
+      if (now.step != number || now.taken.nonEmpty) { took = None; now }
+      else { val pulls = now.queue.take(PullSteps.reach(now.queue)); took = Some(pulls); now.copy(queue = now.queue.drop(pulls.size), taken = Some(pulls)) }
+    }
+    took.getOrElse(throw new PullSteps.Over)
+  }
+  /** The step `number` is over, and from this instant its work takes nothing: that, and what the step took, are
+    * decided together. What its work took (right); or, where its work never began, what waits at this instant, as
+    * far as a step reaches, taken in the work's place (left). */
+  private def over(number: Long): Either[Vector[Waiting], Vector[Waiting]] = {
+    var took: Either[Vector[Waiting], Vector[Waiting]] = Left(Vector.empty)
+    state.updateAndGet { now =>
+      now.taken match {
+        case Some(pulls) => took = Right(pulls); now.copy(step = number + 1, taken = None)
+        case None => val pulls = now.queue.take(PullSteps.reach(now.queue)); took = Left(pulls); now.copy(queue = now.queue.drop(pulls.size), step = number + 1)
+      }
+    }
+    took
   }
   /** The work of a step in `unit`, whose rows `own` holds: the outcome of each pull, at its place. */
   private def written(unit: ChatTransaction, own: ChatUnit, pulls: Vector[Waiting]): Vector[Outcome] = {
@@ -183,8 +231,12 @@ private[clickhouse] object PullSteps {
     val rows: Vector[(String, String)] =
       Vector(BlabberKinds.Participant -> key, BlabberKinds.Seen -> key, BlabberKinds.Room -> decided.pull.room, BlabberKinds.Head -> decided.pull.room)
   }
-  /** The pulls that wait, in the order in which they came, and whether the steps run. */
-  final case class State(queue: Vector[Waiting], stepping: Boolean)
+  /** The pulls that wait, in the order in which they came; whether the steps run; the number of the step that is
+    * not over yet, or of the next where none runs; and what that step's work took when it began: nothing while it
+    * has not begun. */
+  final case class State(queue: Vector[Waiting], stepping: Boolean, step: Long, taken: Option[Vector[Waiting]])
+  /** What the work of a step fails with where it begins when its step is over: its unit writes nothing. */
+  final class Over extends RuntimeException("a step's work began when the step was over") with NoStackTrace
   /** How far a step reaches: the rows it decides its pulls from are the keys of one call of several reads of the
     * engine (`ReadLimits.MaxKeys`, 256: the server refuses a request of more fields). A pull is decided from four
     * rows, two of its participant and two of its room, and pulls share the rows they have in common: a step takes

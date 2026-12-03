@@ -277,6 +277,124 @@ final class ClickHousePullSuite extends PullFixture {
     })
   }
 
+  private val unknown = Option(StorageFailureClass.OutcomeUnknown)
+
+  test("the effect of a step's unit that is cancelled before the step's work began, where no unit of work was asked for: the pull that waits for that step fails outcome-unknown, no pull is left waiting and nothing of it exists; and the steps go on: a pull that comes afterwards is taken by a later step and answered") {
+    run(one().use { f => import f.*
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        _ <- post(store, alice, "one")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        before <- (recorded(store, bob.id), steps.steps).tupled
+        _ <- steps.cancelAtUnit(HeldSteps.Cancelled.Unasked)
+        told <- pull(store, bob, after = 1, at = later, activity = Some(Activity.Busy)).attempt.start.flatMap(outcome)
+        nothing <- (recorded(store, bob.id), steps.steps, steps.waiting).tupled
+        again <- pull(store, bob, after = 1, at = later).attempt.start.flatMap(outcome)
+        after <- (recorded(store, bob.id), steps.steps).tupled
+        _ = assertEquals((classOf(told), nothing, again.map(_.map(_.head)), after),
+          (unknown, (before._1, before._2, 0), Right(Some(1)), ((1, Some(later), Activity.Unknown, true), before._2 :+ 1)))
+      } yield ()
+    })
+  }
+
+  test("the effect of a step's unit that is cancelled while its unit is open and before the step's work began in it: the pull that waits for that step fails outcome-unknown at once; the unit runs on, and its work, which begins when the step is over, takes no pull, not the one that waits by then either, and writes nothing; that pull is taken by the step after it and answered") {
+    run(one().use { f => import f.*
+      val open = new HeldSteps.Cancelled.Open(worked = false)
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        _ <- post(store, alice, "one")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        carol <- agent(store, "carol", "pi:c1", "worker")
+        before <- (recorded(store, bob.id), recorded(store, carol.id), steps.steps, written(database, "blabber.seen")).tupled
+        _ <- steps.cancelAtUnit(open)
+        told <- pull(store, bob, after = 1, at = later, activity = Some(Activity.Busy)).attempt.start.flatMap(outcome)
+        // The next pull reads its answer and waits: the unit of its step is behind the open one in the queue.
+        next <- pull(store, carol, after = 1, at = later).attempt.start
+        _ <- waits(1)
+        _ <- IO(open.go.countDown())
+        answered <- outcome(next)
+        after <- (recorded(store, bob.id), recorded(store, carol.id), steps.steps, written(database, "blabber.seen")).tupled
+        // One step's unit ended well, of one pull, and wrote one version of an acknowledged state in one block.
+        _ = assertEquals((classOf(told), answered.map(_.map(_.head)), after),
+          (unknown, Right(Some(1)), (before._1, (1, Some(later), Activity.Unknown, true), before._3 :+ 1, (before._4._1 + 1, before._4._2 + 1))))
+      } yield ()
+    })
+  }
+
+  test("the effect of a step's unit that is cancelled after the step's work began, its unit still open: every pull the step took fails outcome-unknown, at once and while nothing of them is written; the unit runs to its end, as the engine lets a unit that runs, and their acknowledgements are read afterwards; and the steps go on: a pull that came meanwhile is taken by the step after it and answered") {
+    run(one().use { f => import f.*
+      val open = new HeldSteps.Cancelled.Open(worked = true)
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        carol <- agent(store, "carol", "pi:c1", "worker")
+        _ <- post(store, alice, "one")
+        before <- (recorded(store, alice.id), recorded(store, bob.id), steps.steps).tupled
+        _ <- steps.hold
+        pulls <- List(pull(store, alice, after = 1, at = later), pull(store, bob, after = 1, at = later, activity = Some(Activity.Busy))).traverse(_.attempt.start)
+        _ <- waits(2)
+        _ <- steps.cancelAtUnit(open) *> steps.release
+        told <- pulls.traverse(outcome)
+        unwritten <- (recorded(store, alice.id), recorded(store, bob.id)).tupled
+        next <- pull(store, carol, after = 1, at = later).attempt.start
+        _ <- waits(1)
+        _ <- IO(open.go.countDown())
+        answered <- outcome(next)
+        after <- (recorded(store, alice.id), recorded(store, bob.id), recorded(store, carol.id), steps.steps).tupled
+        _ = assertEquals((told.map(classOf), unwritten, answered.map(_.map(_.head)), after),
+          (List.fill(2)(unknown), (before._1, before._2), Right(Some(1)),
+            ((1, Some(later), Activity.Unknown, true), (1, Some(later), Activity.Busy, true), (1, Some(later), Activity.Unknown, true), before._3 :+ 1)))
+      } yield ()
+    })
+  }
+
+  test("a hook whose effect is cancelled where it is told what a step took, after the step's unit has ended well, is not heard: the pulls of the step are answered and recorded; and the steps go on: a pull that comes afterwards is answered") {
+    run(one().use { f => import f.*
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        _ <- post(store, alice, "one")
+        before <- steps.steps
+        _ <- steps.hold
+        pulls <- List(pull(store, alice, after = 1, at = later), pull(store, bob, after = 1, at = later, activity = Some(Activity.Busy))).traverse(_.attempt.start)
+        _ <- waits(2)
+        _ <- steps.cancelAtTaken *> steps.release
+        told <- pulls.traverse(outcome)
+        made <- (recorded(store, alice.id), recorded(store, bob.id)).tupled
+        again <- pull(store, bob, after = 1, at = later).attempt.start.flatMap(outcome)
+        after <- steps.steps
+        // The step whose hearing was cancelled told the fixture nothing; the one after it did.
+        _ = assertEquals((told.map(_.map(_.map(_.head))), made, again.map(_.map(_.head)), after),
+          (List.fill(2)(Right(Some(1))), ((1, Some(later), Activity.Unknown, true), (1, Some(later), Activity.Busy, true)), Right(Some(1)), before :+ 1))
+      } yield ()
+    })
+  }
+
+  test("the engine is closed while pulls wait for their step: the step cannot begin, each of them fails runtime-closed, the refusal of an engine that is closed, and none is left waiting; a pull that is made afterwards fails so where it reads") {
+    val closing = for {
+      database <- ClickHouseAdapter.database
+      made <- Resource.eval(ClickHouseAdapter.engine(database).allocated)
+      built <- Resource.eval(ClickHouseHeld.built(made._1))
+    } yield (new One(database, made._1, built._1, built._2), made._2)
+    run(closing.use { (f, close) => import f.*
+      val closed = Option[Throwable](RuntimeFailure("runtime-closed"))
+      (for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        _ <- post(store, alice, "one")
+        _ <- steps.hold
+        pulls <- List(pull(store, alice, after = 1, at = later), pull(store, bob, after = 1, at = later, activity = Some(Activity.Busy))).traverse(_.attempt.start)
+        _ <- waits(2)
+        _ <- close
+        _ <- steps.release
+        told <- pulls.traverse(outcome)
+        left <- steps.waiting
+        afterwards <- pull(store, bob, after = 1, at = later).attempt.start.flatMap(outcome)
+        _ = assertEquals((told.map(_.left.toOption), left, afterwards.left.toOption), (List.fill(2)(closed), 0, closed))
+      } yield ()).guarantee(close.attempt.void)
+    })
+  }
+
   test("a step that the engine's queue of units that may write refuses has taken no pull when it fails: it then takes what waits at that moment, as far as a step reaches, and fails each of those pulls with the refusal, admission-full, which carries no class; no pull is left waiting, nothing of them exists, and made again they are recorded") {
     run(one(engine = config => config.copy(writers = AdmissionConfig(1, 1, 30.seconds))).use { f => import f.*
       val gate = new Gate
