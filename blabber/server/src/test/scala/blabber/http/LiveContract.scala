@@ -16,6 +16,8 @@ import scala.concurrent.duration.*
   * taken; `rooms` when a pending room was refused, or what the account may read, or its administrator role, changed.
   * Run against every [[StoreAdapter]]. */
 abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = adapter.bound
   /** A store read that a test can hold: armed, the next `readableRooms` completes `entered` and waits for `release`. */
   private final class Gate(val entered: Deferred[IO, Unit], val release: Deferred[IO, Unit])
   private final class Live(val world: World, val hub: LiveHub, val sessions: TestSessions, val lines: Ref[IO, Vector[String]], val gate: Ref[IO, Option[Gate]]) {
@@ -559,3 +561,4 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
 final class MemoryLiveSuite extends LiveContract(MemoryAdapter)
 final class PostgresLiveSuite extends LiveContract(PostgresAdapter)
 final class BatchingLiveSuite extends LiveContract(BatchingAdapter)
+final class ClickHouseLiveSuite extends LiveContract(blabber.support.ClickHouseAdapter)
