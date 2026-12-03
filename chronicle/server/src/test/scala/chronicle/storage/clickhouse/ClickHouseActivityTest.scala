@@ -114,6 +114,11 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     def kinds(slot: Long): Set[String] = fixture.db.rows(s"SELECT kind FROM control WHERE seq = $slot AND kind != 'commit'").map(_.text("kind")).toSet
     assertEquals(slots(fixture), blocks + 1)
     assert(Set("ch.job", "ch.jobby").subsetOf(kinds(slots(fixture))), s"the claim's block: ${kinds(slots(fixture))}")
+    // A Running attempt of another indexing epoch than its owner's is listed parked, as a status page shows it.
+    store(storage).plant(receipt.jobId)(_.copy(indexingEpoch = 1L))
+    assertEquals(shown, queued)
+    store(storage).plant(receipt.jobId)(_.copy(indexingEpoch = 0L))
+    assertEquals(shown, running)
     storage.fail(claim, "model-timeout", IndexingStage.Embedding)
     assertEquals(shown, (JobState.Queued, 1, None, false, Some("model-timeout"), Some(IndexingFailureStage.Embedding)))
     assert(Set("ch.job", "ch.jobby").subsetOf(kinds(slots(fixture))))

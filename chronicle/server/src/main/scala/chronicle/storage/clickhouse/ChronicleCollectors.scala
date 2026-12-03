@@ -53,11 +53,17 @@ private[clickhouse] object Collectors {
   * `CollectorProgress.maxCollectors`. The count and the row are of one head: of two reports that would each make an
   * owner's hundredth collector, in one process the second finds a hundred, and between processes the second is
   * refused `conflict-with-writer` and, made again, finds a hundred. What Activity shows of a collector is this row,
-  * read in the unit of Activity's read: no other unit writes it. */
+  * read in the unit of Activity's read: no other unit writes it.
+  *
+  * A collector's id is a part of its row's key, and a caller's text in a key is at most `Keys.MaxText`, 14,000
+  * characters: a report whose collector id is longer is refused `invalid` on this store, where PostgreSQL keeps an id
+  * of any length. The port's caller bounds an id at 128 characters (`CollectorProgress.validate`), far below it. */
 final class ClickHouseCollectorProgress private[clickhouse] (storage: ClickHouseStorage) extends CollectorProgressStore {
   import ChronicleKinds.{Collector, User}
   def update(owner: String, report: CollectorProgressUpdate, receivedAt: Instant): CollectorProgressAck = {
     Check(Keys.fits(owner), "unauthorized", "owner disabled")
+    // The port's caller bounds a collector's id at 128 characters (`CollectorProgress.validate`); one that no key holds is none.
+    Check(Keys.fits(report.collectorId), "invalid", "invalid collector identifier or error code")
     storage.unit(Units.CollectorReport) { view =>
       val found = view.getAll(Vector(User.name -> User.key(owner), Collector.name -> Collector.key(owner, report.collectorId)), Nil).rows
       Check(found(0).map(UserRow.value).exists(_.enabled), "unauthorized", "owner disabled")
