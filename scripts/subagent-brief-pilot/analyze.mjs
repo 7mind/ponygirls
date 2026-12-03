@@ -84,6 +84,7 @@ for (const scenario of SCENARIOS) {
   }
   row('brief, characters: median (range)', items => spread(items.map(item => item.briefChars)));
   row('sessions with a managed review (gate or review) on the delegated call', items => of(items, item => item.managedReview !== null));
+  row('sessions with more than one spawn_agent call in the delegation', items => of(items, item => item.spawnCalls > 1));
   row('subject requests until the delegation: median (range)', items => spread(items.map(item => item.requests)));
   for (const arm of OTHERS) {
     const verdicts = [];
