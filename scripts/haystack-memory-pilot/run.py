@@ -123,7 +123,7 @@ class Batch:
                 haystack.put(key, json.loads(json.dumps(document).replace('@@HEAD@@', meta['initialHead'][:12])))
             haystack.wait_indexed()
             meta['serverInstructionsSha256'] = hashlib.sha256(haystack.instructions().encode()).hexdigest()
-            meta['presentListingIsServerText'] = haystack.instructions().split('\n')[0] == (HERE / 'conditions/A/haystack-listing.txt').read_text().strip()
+            meta['presentListingIsServerText'] = haystack.instructions().split('\n')[0] == (HERE / 'present-listing.txt').read_text().strip()
             (run / 'out' / 'store-seeded.json').write_text(json.dumps(haystack.dump(), indent=1))
             bridge = ghbridge.Bridge(run / 'out' / 'gh.log.jsonl').start()
             mcp = agent / 'mcp.json'
