@@ -1,0 +1,81 @@
+package chronicle.storage.clickhouse
+
+import chronicle.{Check, DomainError}
+import chronicle.api.JobState
+import ponygirls.clickhouse.{Parameter, ReadLimits, ReadView, Row, SnapshotQuery, SnapshotTable, WriteView}
+
+/** A job on a status page as the store's statement finds it: what its row costs the page as the page shows it and,
+  * where the statement fetched it, the job as it is kept. */
+private[clickhouse] final case class ListedJob(id: String, cost: Long, job: Option[StoredJob])
+
+/** The status page of the jobs of some owners' sources (`SessionReads.statuses`), over the jobs' rows by owner
+  * (`ch.jobby`).
+  *
+  * A job is shown as it is kept, but for a Running job that its owner's indexing no longer admits (indexing off, or
+  * in another indexing epoch than the job's attempt): that one is shown parked, as the record of its attempt will
+  * leave it ([[StoredJob.parked]]). A page charges what it shows, before it fetches a job: the row of each job holds
+  * what the job costs as it is kept and what it costs parked, and its attempt's indexing epoch, in typed columns,
+  * and the statement takes the one or the other by the owner's indexing. */
+private[clickhouse] object Statuses {
+  import ChronicleKinds.JobBy
+  /** Whether a status page shows `job` parked under its owner's `indexing`. */
+  def parked(job: StoredJob, indexing: Ingest.Indexing): Boolean = job.state == JobState.Running && (!indexing.allowed || job.indexingEpoch != indexing.epoch)
+  def shown(job: StoredJob, indexing: Ingest.Indexing): chronicle.api.JobInfo = (if (parked(job, indexing)) job.parked else job).info
+  /** A page of the jobs of `owners`' sources, every owner's indexing `indexing`: their count and the jobs from the
+    * `offset`-th on, at most `limit`, in the order of their ids' texts, each with what its row costs as it is shown;
+    * with the jobs themselves where `fetched`. One statement, so the count and the page are of one reading of the
+    * owners' jobs. `bound`: its own time bound. */
+  def page(view: ReadView, owners: List[String], indexing: Ingest.Indexing, offset: Int, limit: Int, fetched: Boolean, bound: Option[scala.concurrent.duration.FiniteDuration]): (Int, Vector[ListedJob]) = {
+    val table = SnapshotTable.under("jobs", JobBy.name, owners.map(owner => JobBy.prefix(owner)))
+    val cost = s"if(n1 = ${JobRows.state(JobState.Running)} AND ({allowed:UInt8} = 0 OR toInt64OrZero(a1[2]) != {epoch:Int64}), toInt64OrZero(a1[1]), n2)"
+    // A job's id is the last component of its key, 36 characters.
+    val page = s"SELECT key, ${if (fetched) "body" else "''"} AS body, $cost AS cost FROM jobs ORDER BY substring(key, -36) ASC LIMIT {limit:UInt64} OFFSET {offset:UInt64}"
+    val rows = view.select(SnapshotQuery("SELECT toUInt8(0) AS part, '' AS id, '' AS body, toInt64(count()) AS number FROM jobs UNION ALL " +
+      s"SELECT toUInt8(1) AS part, substring(key, -36) AS id, body, cost AS number FROM ($page)", List(table),
+      List("limit" -> Parameter.Whole(limit.toLong), "offset" -> Parameter.Whole(offset.toLong), "allowed" -> Parameter.Whole(if (indexing.allowed) 1L else 0L),
+        "epoch" -> Parameter.Whole(indexing.epoch)), bound)) { record =>
+      (record.whole("part"), record.text("id"), record.whole("number"), Option.when(fetched && record.whole("part") == 1L)(JobRows.value(JobBy, record.text("body"))))
+    }
+    val total = rows.collect { case (0L, _, number, _) => number } match {
+      case Vector(count) if count.isValidInt => count.toInt
+      case _ => throw DomainError("projection", "job projection missing")
+    }
+    total -> rows.collect { case (1L, id, cost, job) => ListedJob(id, cost, job) }.sortBy(_.id)
+  }
+}
+
+/** What a start and the operator's renewal of the claim order do to the queue (`ArchiveLifecycle`). */
+private[clickhouse] object QueueStart {
+  import ChronicleKinds.*
+  /** A job is bulk work when it was retried (`ClaimOrderSeed.bulkSql`). A member of its owner's current rebuild is bulk
+    * work too: rebuilds come with the owner's mutations (slice A5), and until then no job is one. */
+  def bulkWork(job: StoredJob): Boolean = job.retryEpoch > 0
+  /** Every unfinished job of the store in the unit's state, given the first page of the queue's index, each with the
+    * head revision of its source (None: the source's row is not there). */
+  def unfinished(view: ReadView, first: Vector[Row]): Vector[(StoredJob, Option[Int])] = {
+    val ids = Users.rest(view, JobQ, first).map(row => Stored.id(JobQ, row.key))
+    val jobs = ids.grouped(ReadLimits.MaxKeys).toVector.flatMap(group => Reads.all(view, group.map(id => Job.name -> Job.key(id))).rows.flatten).map(row => JobRows.value(Job, row.body))
+    Check(jobs.size == ids.size && jobs.forall(_.unfinished), "internal", "the queue's index names a job that is not in the queue")
+    val heads = jobs.map(_.source).distinct.grouped(ReadLimits.MaxKeys).toVector.flatMap(group => Reads.all(view, group.map(source => Src.name -> Src.key(source))).rows.flatten)
+      .map(SrcRow.value).map(source => source.id -> source.head).toMap
+    jobs.map(job => job -> heads.get(job.source))
+  }
+  /** The first phase's work on jobs, in the port's order: the unfinished jobs of revisions older than their source's
+    * head end superseded, whatever lease they had (the stage of a last failure stays), with the partial answers kept
+    * for them; then every unfinished job without a time since which it waits, or without a class, is given the
+    * missing one, the phase's one time and `bulkWork`. Returns how many jobs were so filled. No job that ended
+    * superseded before this start has a partial answer left: every unit that ends one removes them ([[Partials]]). */
+  def start(view: WriteView, first: Vector[Row]): Int = {
+    val (older, heads) = unfinished(view, first).partition((job, head) => head.exists(_ > job.revision))
+    Partials.dropped(view, older.map(_._1)).foreach(job => JobRows.put(view, job.superseded.copy(failureStage = job.failureStage)))
+    val missing = heads.map(_._1).filter(job => job.waitingSince.isEmpty || job.bulk.isEmpty)
+    missing.foreach(job => JobRows.put(view, job.copy(waitingSince = job.waitingSince.orElse(Some(view.stamp)), bulk = job.bulk.orElse(Some(bulkWork(job))))))
+    missing.size
+  }
+  /** `reseedClaimOrder`: every unfinished job waits from the unit's one time and is filed by `bulkWork`. */
+  def reseed(view: WriteView): chronicle.ClaimOrderReseed = {
+    val jobs = unfinished(view, view.range(JobQ.page()(None, Users.PageRows))).map(_._1)
+    jobs.foreach(job => JobRows.put(view, job.copy(waitingSince = Some(view.stamp), bulk = Some(bulkWork(job)))))
+    chronicle.ClaimOrderReseed(jobs.size, jobs.count(bulkWork))
+  }
+}
