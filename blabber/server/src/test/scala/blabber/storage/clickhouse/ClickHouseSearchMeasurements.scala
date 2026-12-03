@@ -274,11 +274,31 @@ object ClickHouseSearchMeasurements {
     engineOf(database).use { (engine, wire) =>
       say(s"a batch of the projection of the largest bodies (${largest.length} bytes each, ${blabber.retrieval.MessageProjection.chunkCount(largest, Projection.maxChunkBytes)} chunks of at most ${Projection.maxChunkBytes} bytes), shape $shape, load $load") *>
         room(engine, "bound-a", 256) *> start(engine, wire, "a start over one batch of 256 such messages, the engine's bound of a unit 60 s")
-    } *> engineOf(database).use { (engine, _) => room(engine, "bound-b", 64) } *>
-      // The same code under a bound of a unit that the batch crosses: what a batch beyond the bound does.
-      engineOf(database, Engines.Units.copy(duration = 5.seconds)).use { (engine, wire) =>
-        start(engine, wire, "a start over a further batch of 64 such messages with the engine's bound of a unit set to 5 s")
+    }
+  } *> ClickHouseAdapter.database.use { database =>
+    // The same code, in a store of its own, under a bound of a unit that the batch crosses while it projects: what a
+    // batch beyond the bound does.
+    val shape = StoreShape.production(64L * 1024 * 1024, Limits.MaxBodyBytes)
+    val random = new scala.util.Random(13L)
+    val largest = { val text = new StringBuilder; while (text.length < Limits.MaxBodyBytes - 16) text.append(s"word${random.nextInt(Words)} "); text.toString.trim }
+    engineOf(database).use { (engine, _) =>
+      storageOf(engine, shape, lexical).flatMap { storage =>
+        storage.chat.transaction { unit => unit.lockOrCreateRoom("bound-b", Fixtures.RetentionDays, "writer", Start); member(unit, "bound-b", "writer", "pi:bound-b") }
+          .flatMap(writer => fill(storage.chat, "bound-b", writer, 64, 16, _ => largest, seq => Start.plusMillis(seq.toLong), indexed = false))
       }
+    } *> engineOf(database, Engines.Units.copy(duration = 10.seconds)).use { (engine, wire) =>
+      for {
+        storage <- storageOf(engine, shape, lexical)
+        world <- World.create(storage.chat, Fixtures.limits.copy(bodyBytes = Limits.MaxBodyBytes))
+        _ <- quiet
+        at <- IO(load)
+        (outcome, nanos, sent) <- counted(wire)(world.search.reproject.attempt)
+        held <- storage.chat.read(_.searchIndex(RetrievalQuery(ponygirls.retrieval.Principals.one("r:bound-b"), "word1", RetrievalMode.Lexical, Vector.empty, true, 0, 1,
+          ponygirls.retrieval.EpochSeconds.fromInstant(Start), None), None).total)
+        _ <- say(s"a start over one batch of 64 such messages, in a store of its own, with the engine's bound of a unit set to 10 s (load $at before, $load after): " +
+          s"${outcome.fold(error => s"FAILED ${StorageFailure.classOf(error).fold(error.getClass.getName)(_.code)}", _ => "ended well")} after ${f"${nanos / 1e9}%.1f"} s; $sent; messages the index finds by a word afterwards: $held")
+      } yield ()
+    }
   }
 
   def main(arguments: Array[String]): Unit = {

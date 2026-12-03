@@ -165,6 +165,23 @@ final class ClickHouseSearchSuite extends ChatSuite {
     })
   }
 
+  test("production's part of retention is 256 messages: of 300 that are due, a part of a storage of production's shape deletes the 256 created first and answers more, and the next deletes the rest") {
+    run(ClickHouseAdapter.database.flatMap(ClickHouseAdapter.engine(_)).use { engine =>
+      for {
+        storage <- built(engine, Production)
+        alice <- storage.chat.transaction(session(_, "alice", "pi:a1"))
+        _ <- storage.chat.transaction(unit => (1 to 300).foreach(n => append(unit, alice, s"harbour $n", Start.plusSeconds(n.toLong), indexed = false)))
+        first <- part(storage, Start.plusSeconds(1000))
+        left <- storage.chat.read(_.history(MainRoom, Everything, HistoryPage.Newest, 1).map(_.messages.map(_.seq)))
+        second <- part(storage, Start.plusSeconds(1000))
+        _ = assertEquals((Production.expiryPart, StoreShape.ProductionExpiryPart, first, second), (256, 256, (256, true), (44, false)))
+        _ = assertEquals(left, Some(Vector(300)))
+        oldest <- storage.chat.read(_.message(MainRoom, 257).map(_.body))
+        _ = assertEquals(oldest, None)
+      } yield ()
+    })
+  }
+
   test("what a storage remembers of retention passes no row that is left: a part whose unit failed is not remembered; a message stored afterwards with an earlier creation time than the remembered one is deleted by the next part, which reads from the beginning again; a row of the cutoff's own millisecond that is not due yet is not passed by a later row that is") {
     run(recorded.use { (engine, wire) =>
       val first = Start.plusSeconds(100)
