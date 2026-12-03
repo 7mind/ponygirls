@@ -927,4 +927,33 @@ FOR EACH ROW WHEN (
     val auth=new Auth(db,config)
     assertEquals((auth.browser(cookie).user.id,bearer(auth,token.secret)),("a",Right(("a",Some(token.id),List(Scope.Read),false))))
   }}}
+
+  // Row 22 of the design's section 3: of an owner's revoked issued tokens the library keeps the 100 newest. It removes
+  // the older ones when that owner revokes a token, and when an installation writes a changed declaration, then for
+  // every declared owner. The move itself removes none; a start that installs every user's fingerprint, as the first
+  // start of this release does on a database of the release before 034, is such an installation.
+  test("an owner's revoked tokens beyond the 100 newest: the migrating start of a database of the release before 035 carries all of them and a start that changes nothing keeps them; they go at the owner's next revocation, and at a start whose declaration changes a user for every declared owner, the 100 newest staying; the migrating start of a database of the release before 034 removes them itself") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    val all=(1 to 130).map(n => f"revoked $n%03d").toList
+    def revoked(owner: String): List[String] = db.transaction(c => Sql.rows(c,"SELECT name FROM ponygirls_account_tokens WHERE owner=? AND revoked ORDER BY name",owner)(_.getString(1)))
+    def plant(owner: String): Unit = db.transaction { c => (1 to 130).foreach(n => planted(c,owner,name=f"revoked $n%03d",revoked=true,created=f"2026-11-01T10:00:00.$n%03dZ")); () }
+    // The release before 035: its sessions have moved, and every user's fingerprint is installed.
+    db.initialize(); earlier(db); plant("a"); plant("c")
+    db.initialize()
+    assertEquals((revoked("a"),revoked("c")),(all,all),"the move carries every revoked token")
+    db.initialize()
+    assertEquals((revoked("a"),revoked("c")),(all,all),"a start that changes nothing removes none")
+    // a revokes one more token: a's revoked tokens beyond the 100 newest go, c's stay.
+    val auth=new Auth(db,config)
+    val owner=session(auth,"a")
+    val fresh=mint(auth,owner,"revoked 131")
+    auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(fresh.token.id)))
+    assertEquals((revoked("a"),revoked("c")),(all.drop(31):+"revoked 131",all))
+    // A start whose declaration changes a user, here b: every declared owner's.
+    service(config.copy(users=config.users.map(user => if(user.id=="b") user.copy(enabled=false) else user)))(_.initialize())
+    assertEquals((revoked("a"),revoked("c")),(all.drop(31):+"revoked 131",all.drop(30)))
+    // The release before 034: no fingerprint is installed, so the migrating start installs every user's.
+    earlier(db); beforeSessions(db); plant("b")
+    db.initialize()
+    assertEquals(revoked("b"),all.drop(30))
+  }}}
 }
