@@ -377,10 +377,8 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     a scope and under a collector: each job's collector, profile and last failure's code, and of its own revision's
     description what the archive offers of a head's. A value whose fold begins with the prefix's is a candidate;
     those of 1 to 512 bytes are returned, by their folds and then by themselves, and a read tells that it left one
-    out for its size. Only an enabled user is answered. **Its contract's leg is not registered**: one case of
-    `ExpressionHintsContract` plants a collector id of 50,005 characters and owners' ids of 50,000, where a text in
-    a key of this store is at most 14,000 (the owner's decision Q335); of its other ten cases six pass on this
-    store and four wait for publications or sharing.
+    out for its size. Only an enabled user is answered. Of `ExpressionHintsContract`'s eleven cases seven run on
+    this store; one waits for the tags of a published generation (A3) and three for sharing or a purge (A5).
   - **`ClaimedMessages`** (`StagedMessages`): what a claim reads of its revision's messages, each read a unit of its
     own, with `StoredMessages`' batches and bounds; `stale-claim` once the revision's segments are gone. A claim hands
     it out, with the binding id of the revision's row.
@@ -638,8 +636,7 @@ for a rebuild, and a rebuild's run would still take another run's accepted work 
 accepted work the published lineage's precedence, and what discarded embedding parts undo of a staged publication
 (A3); a publication's resume hint, which this store never has (it has no last phase: the port's sentence).
 Publications, generations, the chunks and passages of a session and the maintenance (A3); Activity's reads as
-statements on the server (A4c, before a configuration may select this store: above); the ClickHouse leg of the
-hints' contract (the owner's decision Q335);
+statements on the server (A4c, before a configuration may select this store: above);
 the archive index and search (A4b: the head's description, `ch.srcby`,
 holds no sort key yet); the credential store (sessions, tokens, groups, imperative accounts and the two counts of
 them, an owner's indexing choice), sharing and the owner's mutations (A5), so a source is read by its owner alone,
