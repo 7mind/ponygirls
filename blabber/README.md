@@ -1646,13 +1646,17 @@ this storage, its steps held through the hook it is built with (`ClickHouseHeldP
 that goes by the store's own mark, and `ClickHouseHeldRoutesSuite`; `support.ClickHouseHeld`); what only this store
 shows of a pull in two parts (`storage.clickhouse.ClickHousePullSuite`: two pulls of one participant in one step, an
 attach of the session and messages between a pull's answer and its step, an archive and the absence sweep there, a
-pull's work that throws after it wrote, a step that the queue of units that write refuses, a pull beyond those the
-storage holds, the server killed around a step's block, a step open across a second engine's commit, a step at its
-size); and `storage.clickhouse.ClickHouseStorageSuite`,
+pull's work that throws after it wrote, a hook that throws or whose effect is cancelled where it is asked for a
+step's unit and where it is told what a step took, a step's unit cancelled while it is open, before the step's work
+began in it and after, the engine closed while pulls wait, a step that the queue of units that write refuses, a pull
+beyond those the storage holds, the server killed around a step's block, a step open across a second engine's
+commit, a step at its size and one at its most pulls); and `storage.clickhouse.ClickHouseStorageSuite`,
 what only that store has and what stands there for PostgreSQL's waits: two engines over one database (of two units on
 one state one commits and the other is refused for another writer: two creators of a room, two posts; a pull whose
 session the other process detached is decided again in its step and comes out empty), the background's admission of
-its units that only read and a serving process's admissions, a unit held after its opening read (it reads its one state; in one process it holds the next writing unit
+its units that only read (one beyond it refused, a wait that runs out, a waiting read that is cancelled and leaves
+the line at once) and a serving process's admissions, a unit held after its opening read (it reads its one state;
+in one process it holds the next writing unit
 and no reading one), a commit whose outcome was lost with the server down beyond the unit's deadline, the server
 killed before a block is whole, the engine's two bounds of a unit, what PostgreSQL's unique keys refuse, the layout
 (a second `migrate`, a store's own bucket, another layout refused), production's bucket of 1 024 across its boundary,
@@ -1677,7 +1681,11 @@ the one that left nothing); a call of one source, and a start over what the inde
 answer off without an endpoint, then under another chunk size); and semantic and hybrid search with a scripted
 endpoint (the visibility table in both modes, the worker's units through the storage's index, an owner's preference
 that parks and frees a message's job, a message that expires while its job is queued). The rules of what the storage
-remembers of retention need no server and run with the other suites (`storage.clickhouse.RetentionPartSuite`). Two
+remembers of retention need no server and run with the other suites (`storage.clickhouse.RetentionPartSuite`), and
+so does the background's admission by itself (`storage.clickhouse.PlacesSuite`: a waiting unit that is cancelled, a
+wait that runs out, the order of arrival, a unit cancelled as its work begins, and the end of a wait made to meet
+a place given back, 2 000 times by the wait's time and 2 000 times by a cancellation, with the places counted
+after each). Two
 things differ from the other legs, each stated by the leg:
 
 - **The store's shape is small in the suites** (`ClickHouseAdapter.Shape`: a bucket of 16 sequences, pages of 5

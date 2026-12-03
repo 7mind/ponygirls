@@ -142,7 +142,8 @@ final class PlacesSuite extends ChatSuite {
   private def spin(nanos: Long): IO[Unit] = IO { val until = System.nanoTime + nanos; while (System.nanoTime < until) Thread.onSpinWait() }
 
   // Real time only to make the two endings meet: the outcome of a round does not depend on which of them was first,
-  // and no assertion is of a time. The case's bound is the suite's 60 s; the 4 000 rounds take about 4 s.
+  // and no assertion is of a time. The case's bound is the suite's 60 s; the 4 000 rounds take about 3 s at a load
+  // of 35.
   test("the end of a wait and a place given back, made to meet 2 000 times by the wait's time and 2 000 times by a cancellation of the waiting unit, each the earlier after a round in which the unit had the place and the later after one in which it had not: after every round the admission counts nobody and a unit has the one place at once, whichever of the two was first, and both were") {
     // The place is given back the lead before the wait's time has passed, as the case's fiber has the time.
     val byTime = meeting(1.milli, first = 100000L, step = 3000L) { (lead, _, gate, _) => IO.sleep((1.milli.toNanos - lead).nanos) *> gate.complete(()).void }
