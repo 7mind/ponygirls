@@ -7,13 +7,15 @@ import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreferences, Inde
 import ponygirls.auth.clickhouse.{ClickHouseAccounts, IndexingPreferenceLayout}
 import ponygirls.clickhouse.{Engines, ServerSuite}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.contract.{ControlledFixtures, IndexUnderTest}
+import ponygirls.retrieval.contract.{Claiming, ControlledFixtures, IndexUnderTest}
 
 /** The index over the preference rows of the account adapter itself (`shared/service-auth-clickhouse`): written through
   * that adapter's `IndexingPreferences`, read by the index through the layout that adapter publishes
   * (`IndexingPreferenceLayout`), exactly as a service wires the two. The only test of this module that knows the
   * account adapter; the index's main code does not. */
 final class ClickHouseAccountLayoutSuite extends ServerSuite {
+  // The claims of this suite's cases are made in a unit of work of the caller, as before the store had a call of its own.
+  private given Claiming = Claiming.InUnit
   import ControlledFixtures.{modes, profile, query, source, vector}
   private val service = IndexingService.Haystack
   private val policy = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)

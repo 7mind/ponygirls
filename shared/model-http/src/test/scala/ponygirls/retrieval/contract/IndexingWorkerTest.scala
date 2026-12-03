@@ -199,7 +199,7 @@ abstract class IndexingWorkerTest extends BackendSuite {
     val told=events.asScala.toList
     assert(told.nonEmpty && told.forall(_==IndexingEvent.UnitRepeated(f.namespace,"one",1,"conflict-with-writer")),told)
   }
-  test("Blackbox-GoodCommunication: a step that the store goes on refusing is made again only while the claim is current: once its lease has ended the step fails stale-claim and the attempt ends as a lost lease ends it") {
+  claimCase("Blackbox-GoodCommunication: a step that the store goes on refusing is made again only while the claim is current: once its lease has ended the step fails stale-claim and the attempt ends as a lost lease ends it") {
     val f=fixture(); val calls=new AtomicInteger(); val clock=new ManualClock(start); val events=new ConcurrentLinkedQueue[IndexingEvent]()
     f.index.put(source("one","alpha",Set("reader")))
     val store=new FailingStore(f.index.store)
@@ -242,7 +242,7 @@ abstract class IndexingWorkerTest extends BackendSuite {
     assertEquals(calls.get(),2)
     assertEquals(f.index.search(query(RetrievalMode.Semantic)).total,1L)
   }
-  test("Blackbox-GoodCommunication: the return of a job that the store goes on refusing is given up after the same bound: the event names no retry time, and the job is claimed again when its lease has ended") {
+  claimCase("Blackbox-GoodCommunication: the return of a job that the store goes on refusing is given up after the same bound: the event names no retry time, and the job is claimed again when its lease has ended") {
     val f=fixture(); val refusals=new AtomicInteger(); val clock=new ManualClock(start); val events=new ConcurrentLinkedQueue[IndexingEvent]()
     f.index.put(source("one","alpha",Set("reader")))
     val store=new FailingStore(f.index.store)
@@ -266,7 +266,7 @@ abstract class IndexingWorkerTest extends BackendSuite {
     f.endLeases()
     assertEquals(f.index.claim().map(claim => (claim.sourceId,claim.attempt)),Some(("one",2)))
   }
-  test("Blackbox-GoodCommunication: a claim the store refuses because another writer committed first gives the worker no job and costs the job nothing: its next claim is its first") {
+  claimCase("Blackbox-GoodCommunication: a claim the store refuses because another writer committed first gives the worker no job and costs the job nothing: its next claim is its first") {
     val f=fixture(); val calls=new AtomicInteger(); val events=new ConcurrentLinkedQueue[IndexingEvent]()
     f.index.put(source("one","alpha",Set("reader")))
     val store=new FailingStore(f.index.store)
@@ -276,7 +276,7 @@ abstract class IndexingWorkerTest extends BackendSuite {
     assertEquals((calls.get(),events.asScala.toList),(0,List(IndexingEvent.ClaimFailed(f.namespace,"conflict-with-writer"))))
     assertEquals(f.index.claim().map(claim => (claim.sourceId,claim.attempt)),Some(("one",1)))
   }
-  test("Blackbox-GoodCommunication: a unit that committed although the store could not tell is not made twice: accepted vectors are not sent again, a publication stands, a claim runs out with its lease") {
+  claimCase("Blackbox-GoodCommunication: a unit that committed although the store could not tell is not made twice: accepted vectors are not sent again, a publication stands, a claim runs out with its lease") {
     val f=fixture(); val calls=new AtomicInteger(); val clock=new ManualClock(start); val events=new ConcurrentLinkedQueue[IndexingEvent]()
     val store=new FailingStore(f.index.store)
     val worker=new IndexingWorker(store,counting(calls),1,30,100.millis,clock.now,recorded(events))
@@ -307,5 +307,31 @@ abstract class IndexingWorkerTest extends BackendSuite {
       IndexingEvent.AttemptFailed(f.namespace,"one",1,Some(start.plusSeconds(2)),"outcome-unknown"),
       IndexingEvent.AttemptFailed(f.namespace,"two",1,None,"outcome-unknown"),
       IndexingEvent.ClaimFailed(f.namespace,"outcome-unknown")))
+  }
+  test("Blackbox-GoodCommunication: the worker's poll is the store's own claim, with the worker's lease and its clock, and no unit of work that the worker opens: a poll that finds nothing due asks the store that and nothing else, and a job is claimed by it before the worker's first unit") {
+    val f=fixture(); val calls=new AtomicInteger(); val clock=new ManualClock(start); val events=new ConcurrentLinkedQueue[IndexingEvent]()
+    val store=f.index.store
+    // The store with a record of what it was asked, in the order of the calls: here to tell the store's own claim
+    // from a unit of work, so each is the inner store's own.
+    val asked=new ConcurrentLinkedQueue[String]()
+    val told=new RetrievalStore {
+      def namespace: String = store.namespace
+      def controlsIndexing: Boolean = store.controlsIndexing
+      def unit[A](work: RetrievalUnit => A): IO[A] = IO(asked.add("unit")) *> store.unit(work)
+      def read[A](work: RetrievalReads => A): IO[A] = IO(asked.add("read")) *> store.read(work)
+      def claim(leaseSeconds: Int,now: Instant): IO[Option[WorkClaim]] = IO(asked.add(s"claim $leaseSeconds $now")) *> store.claim(leaseSeconds,now)
+      def failureCode(error: Throwable): Option[String] = store.failureCode(error)
+    }
+    // A lease whose third, the worker's heartbeat, is longer than the case.
+    val worker=new IndexingWorker(told,counting(calls),1,600,100.millis,clock.now,recorded(events))
+    assertEquals(worker.once.unsafeRunSync(),false)
+    assertEquals(asked.asScala.toList,List(s"claim 600 $start"))
+    f.index.put(source("one","alpha",Set("reader")))
+    clock.advance(1.second)
+    asked.clear()
+    assertEquals(worker.once.unsafeRunSync(),true)
+    // The claim, then the units of the job: whether the batch was accepted before, its acceptance, the publication.
+    assertEquals(asked.asScala.toList,List(s"claim 600 ${start.plusSeconds(1)}","read","unit","unit"))
+    assertEquals((calls.get(),events.asScala.toList,f.index.search(query(RetrievalMode.Semantic)).hits.map(_.id)),(1,Nil,List("one")))
   }
 }
