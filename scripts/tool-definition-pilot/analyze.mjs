@@ -1,11 +1,12 @@
 // Grades stored runs of the tool-definition pilot and prints the tables and the reading rules; no model is called.
 // Usage: node analyze.mjs [--runs] [--flagged] [--v1] NAME=A_SOURCE,B_SOURCE ...
 //   --v1 grades by coding v1 (corrections 1 to 3 of the fixtures); the default is v2 (corrections 1 to 7).
-//   a source is a run directory of pilot.mjs (it holds summary.json) or a file written by export-results.mjs;
+//   a source is a run directory of pilot.mjs or a file written by export-results.mjs (results/<batch>/<label>.jsonl.gz);
 //   several sources of one arm are joined with "+" (a top-up beside its batch).
 //   --runs prints one line per run; --flagged prints every call that is not good, as stored.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { gradeRun } from './grade.mjs';
 import { GROUPS, SCENARIOS, SCENARIOS_V1 } from './scenarios.mjs';
 
@@ -17,7 +18,7 @@ export function loadRuns(source) {
     // that never finished stays 'running' and is reported with the failed ones.
     return readdirSync(source).filter(name => existsSync(join(source, name, 'result.json'))).map(name => JSON.parse(readFileSync(join(source, name, 'result.json'), 'utf8')));
   }
-  return readFileSync(source, 'utf8').split('\n').filter(line => line !== '').map(line => JSON.parse(line));
+  return (source.endsWith('.gz') ? gunzipSync(readFileSync(source)).toString('utf8') : readFileSync(source, 'utf8')).split('\n').filter(line => line !== '').map(line => JSON.parse(line));
 }
 const loadArm = sources => sources.split('+').flatMap(source => { if (!existsSync(source)) throw new Error(`No such source: ${source}`); return loadRuns(source); });
 
