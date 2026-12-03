@@ -635,6 +635,13 @@ The suites never start a server. `nix/tests/with-owned-clickhouse.py COMMAND…`
   `ponygirls-ch-test-<token>`, published on `127.0.0.1` only, 6 GiB and 4 CPUs, no host mount, removed with its volume
   at the end. Only a container that carries the run's label is ever stopped or removed.
 
+The wrapper takes the server's loopback ports from outside the kernel's range of automatic ports
+(`/proc/sys/net/ipv4/ip_local_port_range`, read at each run), so that the kernel gives none of them to another socket
+while the server is away between `kill` and `start`: from 20000 to 29999 where that lies outside the range, as with the
+kernel's default, and from above the range once those give none; where no such number is free it ends with a line that
+says so. It holds each number against other wrappers while it lives, so that two runs at once never get the same one,
+and binds it once before the server gets it.
+
 Suites (munit): `WireSuite`, `ClientSuite`, `EncodingSuite`, `UnitMachineSuite` (the protocol's every branch against
 scripted answers and a clock the test moves) run without a server. `OwnedServerSuite`, `ClientServerSuite`,
 `EngineSuite`, `FaultSuite`, `StagedSuite`, `SnapshotQuerySuite`, `ProfileSuite`, `RequestLimitsSuite` and
