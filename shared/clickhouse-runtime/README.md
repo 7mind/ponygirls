@@ -626,8 +626,8 @@ the managed provider (`haystack/scripts/test-clickhouse-provisioned.sh`, check `
 The suites never start a server. `nix/tests/with-owned-clickhouse.py COMMAND…` owns one and gives the command
 `CLICKHOUSE_TEST_URL`, `CLICKHOUSE_TEST_USER`, `CLICKHOUSE_TEST_PASSWORD_FILE` (Docker only),
 `CLICKHOUSE_TEST_CONTROL` (`kill`: SIGKILL, answered when the server has ended; `start`: the same data and ports
-again) and `PONYGIRLS_OWNED_CLICKHOUSE_ROOT`, whose marker file names the server's URL: the suites refuse any other
-server.
+again; once the wrapper has begun to end, a verb is refused) and `PONYGIRLS_OWNED_CLICKHOUSE_ROOT`, whose marker file
+names the server's URL: the suites refuse any other server.
 
 - Without `--docker`: a process of the binary named by `CLICKHOUSE_BIN` (the pinned shells set it to the flake's
   nixpkgs build, 26.10.4.207), embedded configuration, loopback ports chosen by the wrapper, data in a private
@@ -646,12 +646,15 @@ was.
   gives none of them to another socket while the server is away: from 20000 to 29999 where that lies outside the range,
   as with the kernel's default, and from above the range once those give none; where no such number is free it ends
   with a line that says so. It holds each number against other wrappers while it lives, so that two runs at once never
-  get the same one, and binds it once before the server gets it.
+  get the same one, and binds it once before the server gets it. This holds while the kernel's range stays as the run
+  read it at its start.
 - The end of the killed server (`Code: 76 … Cannot lock file …/data/status. Another server instance in same directory
   is already running`). The native server is started without ClickHouse's watchdog process
   (`CLICKHOUSE_WATCHDOG_ENABLE=0` in its environment, as the managed provider's launcher has it), so the process the
   wrapper signals and waits for is the server itself: `kill` returns when the server has ended, and nothing of it holds
-  the data directory or a port any more. A container is waited for until it has stopped (`docker wait`).
+  the data directory or a port any more. A container is waited for until it has stopped (`docker wait`). This covers
+  the owned fixture; the power-loss fixture's server is started by code of its own
+  (`nix/tests/with-power-loss-clickhouse.py`) and is not covered.
 
 Suites (munit): `WireSuite`, `ClientSuite`, `EncodingSuite`, `UnitMachineSuite` (the protocol's every branch against
 scripted answers and a clock the test moves) run without a server. `OwnedServerSuite`, `ClientServerSuite`,

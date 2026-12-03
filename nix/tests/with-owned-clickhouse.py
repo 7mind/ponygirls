@@ -17,7 +17,14 @@ automatic ports (PORT_RANGE_FILE, read at each run), in PORT_BAND where that is 
 PORT_BAND has none to give. Each is held by this process against other fixtures until it ends, bound once on 127.0.0.1
 before it is handed out, and handed out once (free_port). So the server finds its ports free after every `kill`, and two
 fixtures that run at once never get the same number. Where the host leaves no such number the run ends with exit
-EXIT_USAGE and a line that says so. The ports and the kernel's range are named on standard error at the start.
+EXIT_USAGE and a line that says so. The ports and the kernel's range are named on standard error at the start. What is
+said of the ports holds while the kernel's range stays as this run read it at its start.
+
+A `start` that fails is answered here with "the server ended while starting" and the end of the server's log. Two lines
+of that log name what the ports above and the launch without the watchdog prevent: `Listen [127.0.0.1]:<port> failed: …
+Address already in use` (another socket was given one of the server's ports: a port of the kernel's range) and `Cannot
+lock file …/data/status. Another server instance in same directory is already running` (the killed server had not ended
+when `kill` answered: `kill` had waited for the watchdog before it).
 
 The command gets, either way:
   CLICKHOUSE_TEST_URL            http://127.0.0.1:<port>, the server's HTTP interface
