@@ -116,13 +116,42 @@ FOR EACH ROW WHEN (
   private def credentialOf(config: Config)(user: String): String = Config.credential(config.users.find(_.id==user).get.passwordHashFile)
 
   // ---- the way back, as the operator runs it ----
-  private def down(config: Config,variables: (String,String)*): (Int,List[String]) = {
-    Check(Files.isRegularFile(script),"test",s"missing script $script")
+  private def down(config: Config,variables: (String,String)*): (Int,List[String]) = downAs(config,Map.empty,variables*)
+  /** `environment`: what the caller's session has beside its connection, as PGOPTIONS gives it a default. */
+  private def downAs(config: Config,environment: Map[String,String],variables: (String,String)*): (Int,List[String]) = {
+    val ran=child(script,config,environment,variables*)
+    (ran.exit,ran.out.linesIterator.toList)
+  }
+  /** The process of a script itself: its exit and its lines, and what it wrote to its error stream. */
+  private def child(file: Path,config: Config,environment: Map[String,String],variables: (String,String)*): CheckChild.Result = {
+    Check(Files.isRegularFile(file),"test",s"missing script $file")
     val psql=Path.of(sys.env.getOrElse("POSTGRES_HOME",throw DomainError("test","POSTGRES_HOME required (nix develop .#chronicle)")),"bin","psql").toString
     val address=config.jdbcUrl.stripPrefix("jdbc:postgresql://").takeWhile(_!='/')
     val connection=Map("PGHOST"->address.takeWhile(_!=':'),"PGPORT"->address.dropWhile(_!=':').drop(1),"PGUSER"->config.databaseUser,"PGPASSWORD"->Fixtures.databasePassword,"PGDATABASE"->OwnedDatabase.name(config))
-    val ran=CheckChild.run(List(psql,"-X","-q","-v","ON_ERROR_STOP=1")++variables.flatMap((key,value) => List("-v",s"$key=$value"))++List("-f",script.toString),sys.env,connection,CheckChild.limit)
-    (ran.exit,ran.out.linesIterator.toList)
+    CheckChild.run(List(psql,"-X","-q","-v","ON_ERROR_STOP=1")++variables.flatMap((key,value) => List("-v",s"$key=$value"))++List("-f",file.toString),sys.env,connection++environment,CheckChild.limit)
+  }
+  /** The SQLSTATE of each error on a process's error stream, for a run with `VERBOSITY=sqlstate`: psql then prints an
+    * error as its severity and its SQLSTATE. */
+  private def states(ran: CheckChild.Result): List[String] = ran.err.linesIterator.collect { case line if line.contains("ERROR:") => line.drop(line.indexOf("ERROR:")+6).trim }.toList
+  /** How many sessions of the database wait for a lock that its session `pid` holds. */
+  private def waitingFor(db: Database,pid: Int): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)(_.getInt(1)).get)
+  /** The way back, started with `variables` (a dry run or an apply) and made to wait for its first lock. A barrier in
+    * PostgreSQL, no timing: a holder has the view under the name shared, the script's first check passes beside it
+    * and its transaction waits behind that lock; only then does the holder do `during` and commit. `released` is given
+    * the running script after that commit, before its end is awaited. */
+  private def behindItsLock(config: Config,db: Database,variables: List[(String,String)],environment: Map[String,String]=Map.empty,released: Future[CheckChild.Result] => Unit = _ => ())(during: Connection => Unit): CheckChild.Result = {
+    val holder=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
+    try {
+      holder.setAutoCommit(false)
+      exec(holder,"LOCK TABLE ch_sessions IN ACCESS SHARE MODE")
+      val pid=Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get
+      val running=Future(child(script,config,environment,variables*))(scala.concurrent.ExecutionContext.global)
+      McpTestFixtures.await(IO.blocking(waitingFor(db,pid)))(_>=1).unsafeRunSync()
+      during(holder)
+      holder.commit()
+      released(running)
+      Await.result(running,30.seconds)
+    } finally { try holder.rollback() finally holder.close() }
   }
   private def printed(lines: List[String]): Map[String,String] = lines.map(_.split('|')).collect { case Array(key,value) => key->value }.toMap
   private def downApplied(config: Config): Map[String,String] = {
@@ -484,8 +513,13 @@ FOR EACH ROW WHEN (
 
   // What is under the name decides before anything else, by its kind in the catalog: nothing or a table is the state
   // before the move, a view is identified (the case above), and every other relation is refused, as
-  // down-035-shared-tokens.sql refuses one. Nothing is read from it: the script asks pg_class alone.
-  test("down-034 refuses, in every mode and before a plan, a relation under the name that is neither a table nor a view, here a materialized view: DOWN034.relation|m, DOWN034.result|refused-another-relation, exit 3, and nothing changes") { OwnedDatabase.created("shared_sessions") { config => service(config) { db =>
+  // down-035-shared-tokens.sql refuses one. Nothing is read from it: the script asks pg_class alone. Put there while
+  // the apply or the dry run waits for its lock, such a relation meets the same refusal with the same two lines: one
+  // that LOCK TABLE takes (a partitioned table) from the check inside the transaction, one that it does not take (a
+  // materialized view) from the lock statement, whose SQLSTATE 42809 the script catches, and no other. Without its
+  // lock the script goes no further, whatever the name holds afterwards. A name that holds nothing when the lock is
+  // taken is PostgreSQL's own error, 42P01, and no refusal of the script's. Either way nothing has changed.
+  test("down-034 refuses, in every mode and before a plan, a relation under the name that is neither a table nor a view, here a materialized view: DOWN034.relation|m, DOWN034.result|refused-another-relation, exit 3, and nothing changes; one put there while the apply or the dry run waits for its lock is refused with the same lines, whether LOCK TABLE takes it or not, and stays refused when the view of 034 is under the name again afterwards; a name that holds nothing by then ends the script with PostgreSQL's own error") { OwnedDatabase.created("shared_sessions") { config => service(config) { db =>
     db.initialize()
     val auth=new Auth(db,config)
     assert(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2.nonEmpty)
@@ -499,5 +533,99 @@ FOR EACH ROW WHEN (
       assertEquals((exit,lines),(3,List(s"DOWN034.database|$database","DOWN034.relation|m","DOWN034.result|refused-another-relation")),variables.toString)
       assertEquals(state(),before,s"$variables: nothing changed")
     }
+    /** Whatever is under the name is dropped. */
+    def clear(c: Connection): Unit = kindUnder(c).foreach(kind => exec(c,kind match { case "v" => "DROP VIEW ch_sessions"; case "m" => "DROP MATERIALIZED VIEW ch_sessions"; case _ => "DROP TABLE ch_sessions" }))
+    val materialized="CREATE MATERIALIZED VIEW ch_sessions AS SELECT 'x'::text AS moved"
+    val partitioned="CREATE TABLE ch_sessions(moved text) PARTITION BY LIST (moved)"
+    /** The view of 034 again and its preflight; then the apply with that preflight's plan, or the dry run, which waits
+      * for its lock while the holder does `during` (`behindItsLock`). The script's exit, its lines, and the SQLSTATE
+      * of each error that it ended with. */
+    def waiting(dryRun: Boolean,released: Future[CheckChild.Result] => Unit = _ => ())(during: Connection => Unit): (Int,List[String],List[String]) = {
+      db.transaction { c => clear(c); migrate(c) }
+      val (preflightExit,preflight)=down(config)
+      assertEquals((preflightExit,preflight.last,db.transaction(under)),(0,"DOWN034.result|preflight-complete",(Some("v"),Some(view))),preflight.mkString("\n"))
+      val variables=if(dryRun) List("mode"->"dry-run") else List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->printed(preflight)("DOWN034.plan"))
+      val ran=behindItsLock(config,db,("VERBOSITY"->"sqlstate")::variables,released=released)(during)
+      (ran.exit,ran.out.linesIterator.toList,states(ran))
+    }
+    /** The refusal of a relation of `kind`: its two lines and no other, so that no plan was offered, and the script's
+      * own error (P0001), not one of PostgreSQL's. */
+    def refused(kind: String)=(3,List(s"DOWN034.database|$database",s"DOWN034.relation|$kind","DOWN034.result|refused-another-relation"),List("P0001"))
+    List(false,true).foreach { dryRun =>
+      // Put under the name behind the lock: a relation that LOCK TABLE takes, and one that it does not take.
+      List("p"->partitioned,"m"->materialized).foreach { (kind,make) =>
+        assertEquals((waiting(dryRun)(holder => exec(holder,"DROP VIEW ch_sessions",make)),state()),(refused(kind),before.copy(_1=Some(kind))),s"$make, dry run $dryRun")
+      }
+      // The view dropped behind the lock and nothing put there: PostgreSQL's own error, and no refusal of the script's.
+      assertEquals((waiting(dryRun)(holder => exec(holder,"DROP VIEW ch_sessions")),state()),((3,List(s"DOWN034.database|$database"),List("42P01")),before.copy(_1=None)),s"nothing under the name, dry run $dryRun")
+      // The refusal stands whatever the name holds afterwards: without its lock the script goes no further. A writer
+      // holds ch_users, the table that a script which went on would ask for next, and wait. The materialized view is
+      // put under the name behind the lock; once the script has ended, or waits for ch_users, the view of 034 is put
+      // back and the writer ends. A script that had gone on would now find the view of 034 and take the move back.
+      val writer=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
+      try {
+        writer.setAutoCommit(false)
+        exec(writer,"LOCK TABLE ch_users IN ROW EXCLUSIVE MODE")
+        val pid=Sql.one(writer,"SELECT pg_backend_pid()")(_.getInt(1)).get
+        val ran=waiting(dryRun,released = running => {
+          McpTestFixtures.await(IO.blocking(running.isCompleted || waitingFor(db,pid)>=1))(identity).unsafeRunSync()
+          db.transaction { c => clear(c); migrate(c) }
+          writer.commit()
+        })(holder => exec(holder,"DROP VIEW ch_sessions",materialized))
+        assertEquals((ran,db.transaction(under),state()),(refused("m"),(Some("v"),Some(view)),before.copy(_1=Some("v"))),s"the view of 034 under the name again after the refused lock, dry run $dryRun")
+      } finally { try writer.rollback() finally writer.close() }
+    }
+  }}}
+
+  // The transaction that changes is at READ COMMITTED whatever isolation level its caller's session has by default: the
+  // script states the level. Its first lock statement stands in a block, and a block takes a snapshot where LOCK TABLE
+  // alone takes none: at REPEATABLE READ or SERIALIZABLE that would be the transaction's one snapshot, taken before
+  // the lock is granted, and the checks and the counts would read the state from before the wait. Shown twice. By a
+  // sign-in while the script waits for its lock: the apply finds another plan than its preflight's and refuses, and
+  // the dry run counts the new session. And by the level itself, read inside the transaction: a trigger of this
+  // case's on the library's table, which the script's DELETE FROM that table fires once, for the statement, says the
+  // level of the transaction it runs in as a NOTICE on the script's error stream; a transaction of the same caller
+  // that states no level (the control) is at the caller's default.
+  test("down-034's transaction that changes is at READ COMMITTED whatever isolation level its caller's session has by default (read committed, repeatable read, serializable), and reads, once it has its lock, what was committed while it waited for it: a session made behind the lock makes the apply refuse (DOWN034.result|refused-unconfirmed, exit 3, nothing changed) and is counted by the dry run; an apply by a caller whose default is serializable takes the move back") { OwnedDatabase.created("shared_sessions") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    def signIn(): Unit = assert(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2.nonEmpty)
+    signIn()
+    val database=OwnedDatabase.name(config)
+    val said="shared_sessions_level="
+    db.transaction(c => exec(c,s"CREATE FUNCTION shared_sessions_level() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN RAISE NOTICE '$said%', current_setting('transaction_isolation'); RETURN NULL; END $$$$",
+      "CREATE TRIGGER shared_sessions_level BEFORE DELETE ON ponygirls_account_sessions FOR EACH STATEMENT EXECUTE FUNCTION shared_sessions_level()"))
+    /** The levels that the trigger said during a run, one for each DELETE FROM the library's table. */
+    def levels(ran: CheckChild.Result): List[String] = ran.err.linesIterator.collect { case line if line.contains(said) => line.drop(line.indexOf(said)+said.length).trim }.toList
+    /** What the caller's session has by default, as PGOPTIONS gives it (a space in a value is written `\ `). */
+    def caller(level: Option[String]): Map[String,String] = level.map(value => Map("PGOPTIONS"->s"-c default_transaction_isolation=${value.replace(" ","\\ ")}")).getOrElse(Map.empty)
+    def apply(preflight: List[String])=List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->printed(preflight)("DOWN034.plan"))
+    /** What is under the name, the ledger row, Chronicle's triggers on the library's table, and how many sessions it holds. */
+    def state()=db.transaction(c => (under(c),ledger(c),triggersOf(c,"ponygirls_account_sessions").map(_._1).filter(triggers.contains),Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1)).get))
+    val unstated=Files.createTempFile("chronicle-shared-sessions-level-",".sql")
+    try {
+      Files.writeString(unstated,"BEGIN;\nDELETE FROM public.ponygirls_account_sessions WHERE false;\nROLLBACK;\n")
+      for(level <- List(None,Some("repeatable read"),Some("serializable")); dryRun <- List(false,true)) {
+        val what=s"a sign-in behind the lock: ${level.getOrElse("read committed")}, ${if(dryRun) "dry run" else "apply"}"
+        assertEquals(levels(child(unstated,config,caller(level))),List(level.getOrElse("read committed")),s"$what: the control, a transaction of this caller that states no level")
+        val (preflightExit,preflight)=downAs(config,caller(level))
+        val before=state()
+        assertEquals((preflightExit,preflight.last,printed(preflight)("DOWN034.sessions.held"),before._1,before._2,before._3),(0,"DOWN034.result|preflight-complete",before._4.toString,(Some("v"),Some(view)),true,triggers),preflight.mkString("\n"))
+        val ran=behindItsLock(config,db,if(dryRun) List("mode"->"dry-run") else apply(preflight),caller(level))(_ => signIn())
+        val lines=ran.out.linesIterator.toList
+        // The dry run reaches its DELETE, at READ COMMITTED; the refused apply does not reach it.
+        assertEquals((ran.exit,lines.last,printed(lines)("DOWN034.sessions.held"),levels(ran)),
+          if(dryRun) (0,"DOWN034.result|dry-run-complete",(before._4+1).toString,List("read committed")) else (3,"DOWN034.result|refused-unconfirmed",(before._4+1).toString,Nil),s"$what\n${lines.mkString("\n")}")
+        assertEquals(state(),before.copy(_4=before._4+1),s"$what: nothing changed but the new session")
+      }
+      // Nothing is committed meanwhile: the apply of a caller whose default is serializable, at READ COMMITTED as well.
+      val serializable=caller(Some("serializable"))
+      val (preflightExit,preflight)=downAs(config,serializable)
+      assertEquals((preflightExit,preflight.last,state()._4),(0,"DOWN034.result|preflight-complete",7),preflight.mkString("\n"))
+      val ran=child(script,config,serializable,apply(preflight)*)
+      val lines=ran.out.linesIterator.toList
+      assertEquals((ran.exit,lines.last,printed(lines)("DOWN034.sessions.copied_back"),levels(ran)),(0,"DOWN034.result|applied","7",List("read committed")),lines.mkString("\n"))
+      assertEquals(db.transaction(c => (kindUnder(c),ledger(c),Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1)),Sql.one(c,"SELECT count(*) FROM ch_sessions")(_.getInt(1)))),(Some("r"),false,Some(0),Some(7)))
+    } finally Files.delete(unstated)
   }}}
 }
