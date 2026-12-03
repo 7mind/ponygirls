@@ -3,7 +3,7 @@ package manure
 import cats.effect.IO
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicReference
-import ponygirls.retrieval.{RetrievalReads,RetrievalStore,RetrievalUnit}
+import ponygirls.retrieval.{RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 
 /** Where a unit of work that a case fails stands when the store's failure is raised. */
@@ -18,7 +18,7 @@ enum FaultPoint:
   * Neither store of today raises a class by itself: this is how a case meets one at a caller, on both stores.
   *
   * A unit is named by its port: `metadata` (a unit of [[Metadata]] of either kind), `search` (a unit of
-  * [[SearchStore]] of either kind), `reproject`, `indexing` (a unit of the worker's store, of either kind), `observe`,
+  * [[SearchStore]] of either kind), `reproject`, `indexing` (a unit of the worker's store, its claim included), `observe`,
   * `migrate`, `initialize` ([[RootBindingStore]]) and `snapshot`, `read`, `exclusive` ([[RootMigrationStore]]).
   */
 final class StoreFaults:
@@ -63,6 +63,7 @@ final class StoreFaults:
       def controlsIndexing: Boolean = inner.controlsIndexing
       def unit[A](work: RetrievalUnit => A): IO[A] = around("indexing","unit")(inner.unit(work))
       def read[A](work: RetrievalReads => A): IO[A] = around("indexing","read")(inner.read(work))
+      def claim(leaseSeconds: Int,now: java.time.Instant): IO[Option[WorkClaim]] = around("indexing","claim")(inner.claim(leaseSeconds,now))
       def failureCode(error: Throwable): Option[String] = inner.failureCode(error)
     def reproject(): IO[Unit] = around("reproject","unit")(underlying.reproject())
   def binding(underlying: RootBindingStore): RootBindingStore = new RootBindingStore:
