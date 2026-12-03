@@ -63,20 +63,46 @@ object DeclaredUsers {
     configured.collect { case (user,_) if user.admin => user.id }.toSet)
 }
 
-/** Chronicle on the shared account library (ponygirls.auth), whose table `ponygirls_account_sessions` holds Chronicle's
-  * browser sessions since migration 034 (docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md).
+/** Chronicle on the shared account library (ponygirls.auth), whose tables hold Chronicle's browser sessions since
+  * migration 034 (`ponygirls_account_sessions`) and its tokens, issued and configured, since migration 035
+  * (`ponygirls_account_tokens`; docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md).
   *
   * '''The rules.''' An installation sweeps (AccountInstallation.Sweeping): a start ends every stored session that is not
   * live under the directory it installs, the sessions of imperative accounts while the master switch is off among them.
-  * The three rules of tokens are stated for the tokens' own move, until which no token is a row of the library: nothing
-  * revokes a token for its owner's state (Gated: the installation reads and changes no token), an issued token's id is a
-  * UUID, and no list of scopes is admitted, so that nothing issues a token there before Chronicle states its scopes.
+  * Of tokens: nothing revokes a token for its owner's state (OwnerTokens.Gated): a token is refused exactly while its
+  * owner is not enabled, and works again once the owner is; the library judges that by the directory of the process
+  * that checks, and Chronicle, beside it, by the owner's projection row, which a start writes for every process
+  * ([[Projection]]). An issued token's id is a random UUID in its canonical text (TokenIds.Uuid), as a configured
+  * token's is the UUID its configuration gives. A presented value is looked up as a bearer's secret when it has the form
+  * of the secrets the server makes or the characters and the lengths of a token file's secret (StaticTokens.form).
+  *
+  * '''The scopes''' of a token are texts to the library, which compares none. A token's row keeps Chronicle's typed
+  * scopes in the order given and, after them, the text of the job-operation right when the token has it
+  * (JobOperations.scope): [[stored]]. Chronicle admits for a token it issues exactly such a list of a request that
+  * JobOperations.scopes takes (distinct known scopes, Raw and the job-operation right each only with Read): [[rules]].
+  * What a stored list grants is read by [[granted]].
   *
   * '''The effects''' of a unit that serves a request are none: on PostgreSQL the triggers of migration 034 advance the
-  * security epoch in the transaction of every removal of a session, whoever removes it. A start's installation writes
-  * the projection in `installing` (PostgresLifecycle). */
+  * security epoch in the transaction of every removal of a session, whoever removes it, and no change of a token
+  * advances an epoch. A start's installation writes the projection in `installing` (PostgresLifecycle). */
 private[chronicle] object ChronicleAccounts {
-  val rules: AccountRules = AccountRules(_ => false,TokenIds.Uuid,OwnerTokens.Gated,BearerForm.Canonical,AccountInstallation.Sweeping)
+  /** A token's scopes as its row keeps them: the typed scopes in their order, then the job-operation right. */
+  def stored(scopes: List[Scope],operateJobs: Boolean): Vector[String] = (scopes.map(_.toString)++Option.when(operateJobs)(JobOperations.scope)).toVector
+  /** Whether a list is one that Chronicle writes for a token it issues. */
+  private def admitted(scopes: Vector[String]): Boolean = JobOperations.scopes(scopes).exists((typed,operateJobs) => stored(typed,operateJobs)==scopes)
+  /** A stored row that Chronicle's typed values cannot carry: a scope that is none of Chronicle's, an id that is no
+    * UUID. No row that the server wrote is one. Before the tokens moved, such a row failed the typed decode of its
+    * `info` with this refusal, at its resolution and in its owner's list; it still does, at the same two places. */
+  private def unreadable: DomainError = DomainError("invalid","invalid payload")
+  /** What a stored list grants: its typed scopes in their order, each text read as the typed decode read it, and
+    * whether it holds the job-operation right, which is that text exactly and no typed scope. */
+  def granted(scopes: Vector[String]): (List[Scope],Boolean) =
+    (scopes.filterNot(_==JobOperations.scope).map(text => Scope.parse(text.trim).getOrElse(throw unreadable)).toList,scopes.contains(JobOperations.scope))
+  /** A token's id as Chronicle's protocol and receipts name it. */
+  def tokenId(id: String): UUID = scala.util.Try(UUID.fromString(id)).getOrElse(throw unreadable)
+  /** A token of the library's list in Chronicle's typed form, with the typed scopes of its list (`granted`). */
+  def typed(token: AccountToken,scopes: List[Scope]): TokenInfo = TokenInfo(tokenId(token.id),token.name,scopes,token.createdAt.getOrElse(throw unreadable),token.revoked)
+  val rules: AccountRules = AccountRules(admitted,TokenIds.Uuid,OwnerTokens.Gated,BearerForm.Also(StaticTokens.form),AccountInstallation.Sweeping)
   /** The library's operations on the connection of a unit that serves a request. */
   val serving: AccountSqlOperations = AccountSql.under(rules)
   /** The same operations for a unit that installs: `effects` is told `installing`. */
