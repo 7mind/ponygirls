@@ -30,11 +30,16 @@ private[manure] final class MemoryChanges(initial: MemoryData,rows: MemoryAccoun
   *
   * `dueOnly`: whether [[MetadataReads.due]] answers only the ids that may be due (an expiry at or before `now`, or an
   * upload), as a store does that can tell them without reading every artifact; otherwise every id, as PostgreSQL
-  * answers. */
-final case class MemoryChoices(dueOnly: Boolean)
+  * answers.
+  *
+  * `part`: how many grants or snapshots one call of the four operations in parts removes at the most
+  * ([[MetadataTxn.delete]], `revokeArtifact`, `revokeCredential`, `sweepGrants`), as a store does that bounds what one
+  * unit of work changes; without it everything, and `false`, as PostgreSQL answers. */
+final case class MemoryChoices(dueOnly: Boolean,part: Option[Int]):
+  Require(part.forall(_ > 0),"bad-envelope")
 object MemoryChoices:
   /** What PostgreSQL does at each choice. */
-  val asPostgres: MemoryChoices = MemoryChoices(dueOnly=false)
+  val asPostgres: MemoryChoices = MemoryChoices(dueOnly=false,part=None)
 
 /** What a store holds about its payload root: whether its schema was brought up, the binding byte for byte, the record
   * an offline import left and the receipt of a root-identity migration. */
@@ -188,9 +193,30 @@ private[manure] final class MemoryTxn(changes: MemoryChanges,val index: Retrieva
   def put(a: Artifact): Unit =
     s = s.copy(artifacts=s.artifacts.updated(a.id,a))
     projection.put(this,a)
-  def delete(id: String): Unit =
-    projection.remove(this,id); revokeArtifact(id); clearReceipts(id)
-    s = s.copy(artifacts=s.artifacts-id,passwords=s.passwords-id,snapshots=s.snapshots.filterNot(_._1._1 == id))
+  /** What one call may remove of grants and snapshots: everything, or the part the store was told. */
+  private def part: Int = changes.choices.part.getOrElse(Int.MaxValue)
+  /** Removes the grants `chosen` names, at most a part of them, the lowest hashes first; whether more are left. */
+  private def revoke(chosen: (Option[String],Option[String],String) => Boolean): Boolean =
+    val hashes = (s.oneTime.values.filter(g => chosen(g.userId,g.tokenId,g.artifactId)).map(_.hash) ++
+      s.content.values.filter(g => chosen(g.userId,g.tokenId,g.artifactId)).map(_.hash)).toVector.sortWith(Exact.compare(_,_) < 0)
+    val removed = hashes.take(part).toSet
+    s = s.copy(oneTime=s.oneTime.filterNot((hash,_) => removed(hash)),content=s.content.filterNot((hash,_) => removed(hash)))
+    hashes.size > removed.size
+  /** In parts where the store was told so: while the grants and the snapshots of the artifact are more than a part,
+    * a call removes a part of the grants, or, when no grant is left, hides the artifact from every query and removes
+    * a part of the snapshots; the call that finds no more than a part removes them and the artifact. */
+  def delete(id: String): Boolean =
+    val grants = s.oneTime.values.count(_.artifactId == id) + s.content.values.count(_.artifactId == id)
+    val snapshots = s.snapshots.keys.filter(_._1 == id).toVector.sortWith((a,b) => Exact.compare(a._2,b._2) < 0)
+    if grants.toLong + snapshots.size <= part then
+      projection.remove(this,id); revokeArtifact(id); clearReceipts(id)
+      s = s.copy(artifacts=s.artifacts-id,passwords=s.passwords-id,snapshots=s.snapshots.filterNot(_._1._1 == id))
+      false
+    else if grants > 0 then { revokeArtifact(id); true }
+    else
+      projection.remove(this,id)
+      s = s.copy(snapshots=s.snapshots -- snapshots.take(part))
+      true
   def keepSnapshot(id: String,version: String,metadata: String): Unit =
     Require(s.artifacts.contains(id), "not-found")
     if !s.snapshots.contains((id,version)) then s = s.copy(snapshots=s.snapshots.updated((id,version),metadata))
@@ -217,7 +243,10 @@ private[manure] final class MemoryTxn(changes: MemoryChanges,val index: Retrieva
       .sortWith((a,b) => if a.createdAt == b.createdAt then Exact.compare(a.hash,b.hash) > 0 else a.createdAt > b.createdAt)
       .take(max-1).map(_.hash).toSet + newestHash
     s = s.copy(content=s.content.filter((_,g) => g.artifactId != id || keep(g.hash)))
-  def revokeArtifact(id: String): Unit = s = s.copy(oneTime=s.oneTime.filterNot(_._2.artifactId == id),content=s.content.filterNot(_._2.artifactId == id))
-  def revokeCredential(user: String,token: String): Unit =
-    s = s.copy(oneTime=s.oneTime.filterNot((_,g) => g.userId.contains(user) && g.tokenId.contains(token)),content=s.content.filterNot((_,g) => g.userId.contains(user) && g.tokenId.contains(token)))
-  def sweepGrants(now: Double): Unit = s = s.copy(oneTime=s.oneTime.filter(_._2.expiresAt > now),content=s.content.filter(_._2.expiresAt > now))
+  def revokeArtifact(id: String): Boolean = revoke((_,_,artifact) => artifact == id)
+  def revokeCredential(user: String,token: String): Boolean = revoke((owner,made,_) => owner.contains(user) && made.contains(token))
+  def sweepGrants(now: Double): Boolean =
+    val expired = (s.oneTime.values.filter(_.expiresAt <= now).map(_.hash) ++ s.content.values.filter(_.expiresAt <= now).map(_.hash)).toVector.sortWith(Exact.compare(_,_) < 0)
+    val removed = expired.take(part).toSet
+    s = s.copy(oneTime=s.oneTime.filterNot((hash,_) => removed(hash)),content=s.content.filterNot((hash,_) => removed(hash)))
+    expired.size > removed.size

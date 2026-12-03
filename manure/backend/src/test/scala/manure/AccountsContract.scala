@@ -479,5 +479,66 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
     yield ()
   }}
 
+  // ---- The four operations in parts (slice S2-PM, design 2.5). ----
+
+  test("a sign-out, a token's revocation and a sign-in that replaces a session end the credential in their first unit of work: on a store that removes grants in parts a grant that is still stored is refused from then on, and what is left is asked for again; a store that removes everything takes no later unit") {
+    /** What the three operations leave: the sign-out interrupted after its first unit, the revocation whole, the
+      * replacing sign-in interrupted after the unit that decides. */
+    def scenario(f: BackendFixture) =
+      val calls = new StoreCalls(f.metadata)
+      val faults = new StoreFaults
+      val accounts = new Accounts(faults.metadata(calls.metadata),f.auth)
+      /** Six grants of the artifact made by the credential: three one-time grants, used, and their content grants. */
+      def granted(identity: Identity,id: String): IO[(Vector[String],Vector[String])] = (1 to 3).toVector.traverse { _ =>
+        f.artifacts.createGrant(identity,id).flatMap(once => f.artifacts.redeem(id,once).map(content => (once,content._1)))
+      }.map(pairs => (pairs.map(_._1),pairs.map(_._2)))
+      /** How many of the grants are stored, and whether a content grant among them is. */
+      def left(values: (Vector[String],Vector[String])): IO[(Int,Boolean)] = f.metadata.read { tx =>
+        val content = values._2.count(v => tx.content(SecretCodec.sha256(v)).nonEmpty)
+        (values._1.count(v => tx.oneTime(SecretCodec.sha256(v)).nonEmpty) + content,content > 0)
+      }
+      /** What each content grant is answered with, by the service that judges it. */
+      def answered(id: String,values: (Vector[String],Vector[String])): IO[Vector[String]] =
+        values._2.traverse(v => f.artifacts.contentInfo(id,Some(v),None,None).attempt.map(_.fold(code,_ => "honoured"))).map(_.distinct)
+      /** `work` with the unit of work `skip` units on failed by the store, if it takes one. */
+      def interrupted[A](skip: Int)(work: IO[A]): IO[Either[Throwable,A]] =
+        faults.fail("metadata",ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.OutcomeUnknown,None),FaultPoint.Refused,skip) *> work.attempt <* faults.disarm
+      def actor(session: ponygirls.auth.AccountSession) = Vector(ponygirls.auth.AccountJson.actor(session.credential.userId))
+      for
+        initialized <- f.artifacts.init(f.identity,InitUpload("in parts",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
+        a <- f.artifacts.finish(f.identity,initialized.artifact.id)
+        // A sign-out whose second unit fails: the session is ended, whatever is left of its grants.
+        (_,first) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+        signedIn <- accounts.browser(first.secret).map(_.get)
+        ofSession <- granted(signedIn,a.id)
+        honoured <- answered(a.id,ofSession)
+        out <- interrupted(1)(accounts.logout(first.secret))
+        ended <- (accounts.browser(first.secret).map(_.isEmpty),left(ofSession),answered(a.id,ofSession)).tupled
+        // A token's revocation, whole: its units, and how often the store was asked.
+        (_,second) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+        issued <- accounts.issue(second.secret,"in-parts",actor(second))
+        bearer <- accounts.bearer(issued.secret).map(_.get)
+        ofToken <- granted(bearer,a.id)
+        _ <- calls.units
+        _ <- accounts.revoke(second.secret,issued.token.id,actor(second))
+        revocation <- calls.units.map(seen => (seen.count(_.kind == "transaction"),seen.map(_.calls.count(_ == "revokeCredential")).sum))
+        revoked <- (accounts.bearer(issued.secret).map(_.isEmpty),left(ofToken)).tupled
+        // A sign-in that replaces the session, with the unit after the one that decides failed.
+        replacedBy <- accounts.browser(second.secret).map(_.get)
+        ofReplaced <- granted(replacedBy,a.id)
+        again <- interrupted(2)(SignInAdmission.run(accounts.login(_,"owner","fixture-password",Some(second.secret))))
+        replaced <- (accounts.browser(second.secret).map(_.isEmpty),again.toOption.traverse((_,third) => accounts.browser(third.secret)).map(_.flatten.nonEmpty),
+          left(ofReplaced),answered(a.id,ofReplaced)).tupled
+      yield (honoured,out.isRight,ended,revocation,revoked,again.isRight,replaced)
+    val refused = Vector("grant-required")
+    val whole = BackendFixture.resource(postgres).use(scenario).unsafeRunSync()
+    assertEquals(whole,(Vector("honoured"),true,(true,(0,false),refused),(1,1),(true,(0,false)),true,(true,true,(0,false),refused)))
+    if !postgres then
+      val parts = BackendFixture.memory(MemoryChoices(dueOnly=false,part=Some(2))).use(scenario).unsafeRunSync()
+      // Six grants a credential, two a call: the first unit ends the credential and removes two; two more units
+      // remove the rest, unless the case fails the second.
+      assertEquals(parts,(Vector("honoured"),true,(true,(4,true),refused),(3,3),(true,(0,false)),true,(true,true,(4,true),refused)))
+  }
+
 final class AccountsMemorySuite extends AccountsContract(false)
 final class AccountsPostgresSuite extends AccountsContract(true)

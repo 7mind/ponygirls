@@ -5,6 +5,7 @@ import ponygirls.runtime.BoundedSecretFile
 import java.security.{MessageDigest, SecureRandom}
 import java.sql.Connection
 import cats.effect.IO
+import cats.syntax.all.*
 import ponygirls.auth.boundary.{ConfiguredTokens,DeclaredTokenConfig,DeclaredUserConfig,DigestReader}
 import ponygirls.auth.{AccountCredential,AccountEffects,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReads,AccountReply,AccountRequest,AccountRules,AccountSession,AccountSql,AccountStore,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,IdentityHistory,IndexingAccountTransactions,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,Password,PasswordDerivations,PasswordHasher,Secrets,SharedAccountStorage,SignedIn,TotpVault}
 
@@ -308,10 +309,20 @@ final class Accounts(metadata: Metadata,auth: Auth):
     metadata.transaction { tx =>
       val users = if derived.isEmpty then auth.named(tx.accounts) else auth.current(tx.accounts)
       val result = tx.accounts.loginReplacing(users,login,password,derived,previous)
-      result.replaced.foreach(prior => tx.revokeCredential(prior.userId,prior.tokenId))
-      (users.find(_.id == result.session.credential.userId).getOrElse(throw DomainError("unavailable")),result.session)
+      val left = result.replaced.filter(prior => tx.revokeCredential(prior.userId,prior.tokenId))
+      (users.find(_.id == result.session.credential.userId).getOrElse(throw DomainError("unavailable")),result.session,left)
     }
-  }
+  }.flatMap((user,session,left) => left.traverse_(prior => remaining(true,prior.userId,prior.tokenId)).as((user,session)))
+  /** The grants of a credential that a unit of work ended, where that unit's store removed a part of them and said
+    * that more is left ([[MetadataTxn.revokeCredential]]): asked for again, a unit of work each, until none is left.
+    * The credential is ended whatever happens here, and none of its grants is honoured: a failure ends the asking,
+    * and what is left leaves with the grants' sweep when it expires. */
+  private def remaining(more: Boolean,user: String,token: String): IO[Unit] =
+    if !more then IO.unit
+    else metadata.transaction(_.revokeCredential(user,token)).attempt.flatMap {
+      case Right(again) => remaining(again,user,token)
+      case Left(_) => IO.unit
+    }
   /** The session `secret` names among `users`, the directory the unit judges by. */
   private def session(accounts: AuthReads,users: Vector[AccountUser],secret: String): (Vector[AccountUser],AccountCredential,AccountUser) =
     val principal = accounts.browser(users,secret).getOrElse(throw DomainError("unauthorized"))
@@ -333,20 +344,21 @@ final class Accounts(metadata: Metadata,auth: Auth):
     AccountJson.requireActor(actor,principal.userId)
     Require(!auth.configuredTokens(principal.userId).exists(_.id == id), "forbidden")
     tx.accounts.revoke(users,principal,id)
-    tx.revokeCredential(principal.userId,id)
-  }
-  private def endSession(tx: MetadataTxn,users: Vector[AccountUser],principal: AccountCredential,secret: String): Unit =
+    (principal.userId,tx.revokeCredential(principal.userId,id))
+  }.flatMap((user,more) => remaining(more,user,id))
+  /** Ends the session and removes the grants it made; whether the store left some of them to a later unit. */
+  private def endSession(tx: MetadataTxn,users: Vector[AccountUser],principal: AccountCredential,secret: String): Boolean =
     tx.accounts.logout(users,secret)
     tx.revokeCredential(principal.userId,principal.tokenId)
   def logout(secret: String): IO[Unit] = metadata.transaction { tx =>
     val (users,principal,_) = session(tx,secret)
-    endSession(tx,users,principal,secret)
-  }
+    (principal,endSession(tx,users,principal,secret))
+  }.flatMap((principal,more) => remaining(more,principal.userId,principal.tokenId))
   def logoutAccount(secret: String,actor: Vector[String]): IO[Unit] = metadata.transaction { tx =>
     val (users,principal,_) = session(tx,secret)
     AccountJson.requireActor(actor,principal.userId)
-    endSession(tx,users,principal,secret)
-  }
+    (principal,endSession(tx,users,principal,secret))
+  }.flatMap((principal,more) => remaining(more,principal.userId,principal.tokenId))
 
 /** The account endpoints added for imperative accounts (shared `ImperativeAccountApi`), each unit of an operation in one
   * root-protected metadata transaction that commits whatever the operation returns (design D27). No password is

@@ -27,6 +27,8 @@ final class StoreFaults:
   private val begun = new ConcurrentLinkedQueue[String]
   /** After `skip` more units of `port`, the next one fails with `failure` at `point`. */
   def fail(port: String,failure: Throwable,point: FaultPoint,skip: Int): IO[Unit] = IO { armed.updateAndGet(_ :+ Armed(port,skip,failure,point)); () }
+  /** Forgets what `fail` asked for and no unit has met. */
+  def disarm: IO[Unit] = IO(armed.set(Vector.empty))
   /** The units begun since the last call, in their order, each as its port and its kind (`metadata.transaction`). */
   def units: IO[Vector[String]] = IO {
     val out = Vector.newBuilder[String]
