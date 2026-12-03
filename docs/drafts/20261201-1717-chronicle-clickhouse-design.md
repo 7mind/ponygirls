@@ -1387,3 +1387,79 @@ slice.
   session with a large envelope, before the page's charge. **The figures above are bytes answered, not bytes the
   server read.** A reader without the right is not affected (the statement runs after the right and the view's
   charge). `Reads.extent` and `Reads.described` move to that table when it exists.
+
+**From A2 (jobs, merged 2026-12-03, `d6083c17`) and its review.** Binding on A3, A4a and every later adapter slice;
+where the body above differs, this holds. A2's follow-up A2-2 (the review's five advisories) is recorded here when it
+is merged.
+
+- **The layout number is 4.**
+- **2.2, keys as built.** `ch.ckhash` is keyed job/run/window/part (the design's ended at the run): one row for each
+  accepted part's content hash, which `windowWork` by reference reads. `ch.att` is keyed job/run/epoch/window/attempt
+  and `ch.partial` job/run/epoch/window (the partial answer and the chain marker in one row), as section 11 "From A0"
+  asked.
+- **2.4, what a claim reads.** The design names "the candidates statement over `ch.jobq`" and no more. As built: of
+  the Queued jobs the first `ClaimRule.maxProbes` of each order; of the Running jobs **only those the rule can act
+  on**: a lease ended by the unit's stamp, an epoch other than the owner's, or two Running jobs of one source and
+  profile. (The first form read every Running job; a contract case of 700 jobs then took 411 s where it takes 225 s
+  now, and that was found only because the case was run to its end under a longer bound.) Every unit of a claim reads
+  owners, queue, jobs and sources again at its own head; only immutable content is carried from the claim's read.
+  The review could construct no interleaving in which two claims hold one job, a job is taken against the order or
+  the lane, an ended job or a disabled owner's job is taken, or a due job is never offered.
+- **2.5, what a claim ends on its way.** A job that becomes endable after the claim's read (its lease ends between
+  the claim's units) is ended superseded with the take, in the take's block, or by a later claim when the take
+  fails; PostgreSQL ends it in a unit of its own. The port's sentence is reworded to state the guarantee and not the
+  unit (A2-2; the wording is in "From A2-2" below).
+- **2.5, no claim ends `Contended` on this store**: no unit holds a job against another; between engines the second
+  is refused `conflict-with-writer` and is made again.
+- **Until A5:** every owner's indexing is the configuration's default in epoch 0; `bulkWork(job)` is
+  `retryEpoch > 0`; a claim's attempt carries the retry epoch and has no resume hint.
+- **Costs as built** (`chronicle/README.md`, "What an operation costs", the job rows at a load of 95): a poll that
+  finds nothing is 3 statements and no block; a claim 11; a renewal 4; a window 24. One queue carries 5.7 claims or
+  27.8 renewals a second (load 71 to 96).
+- **The suites' bounds.** A contract case's bound is a value of the leg (Q323: 5 minutes on ClickHouse). One case
+  has a bound of its own there (Q328): `ClaimOrderLargeContract` "T11 (25 Nov restart), flag off…", 20 minutes. **That
+  case is limited by its own leases, not by the bound**: its first assertion fails once its 700 claims take longer
+  than the 300 s those leases last (derived here as about 123 s; **measured by A2-2 as 151.7 s, a margin of about
+  2.0: see "From A2-2" below**), so a failure of it under load is to be diagnosed as load first.
+- **Row A2 of section 7, as built.** 25 suites and 164 cases on the leg. Ten contracts gained a leg. Waiting, by
+  part: Publications 78 registrations, Accounts 45, Find 6, Context 4. The seven worker contracts of the row
+  (`TransientRecordContract`, `ProviderHoldContract`, `ProviderBackoffContract`, `ProviderCoolDownContract`,
+  `AnnotationContinuationContract`, `ClaimOrderLargeContinuationContract`, `ClaimOrderReplayContract`) drive a worker
+  whose job begins with `publicationParent`: they are **A3's**, with the four cases of `ClaimOrderLargeContract` that
+  drive a worker. `ActivityClaimOrderContract` reads the Activity index: **A4a's**. `ClaimRuleContract`'s two
+  generated cases need the Accounts part: **A5's** (`ClickHouseClaimRuleTest` holds the same over this storage
+  meanwhile).
+- **For A3:** publications and the maintenance; the published lineage's precedence in the reuse of accepted work;
+  what discarded embedding parts undo of a staged publication; `StoreFailureContract`'s registration of its
+  maintenance-pass case (it needs `StorePart.Accounts` today, or it lands after A5: A3 says which). The contracts
+  that have a ClickHouse leg register their cases by part (`on(parts)(name)`), each with the parts its body uses;
+  a case that begins to run on the leg when a part is added and fails `NotBuilt` for another part **had not said
+  which parts it needs**: its registration gains them (as `ArchiveLifecycleContract`'s "a start that its
+  declaration refuses…" did), and the slice lists each.
+- **For A5 and A7:** `ClickHouseStorage`'s start applies the declaration's rule of the accounts design (P6c, P6d)
+  since C2a; the worker's failure lines' spelling of `storageCode=` and `sqlState=` on this store is A7's.
+- **Found, not changed:** a claim's statement evaluates the queue's index once more than before the narrowed read
+  (the subquery of its third condition); no difference beyond the host's noise was measured (168, 213, 176 ms at
+  loads of 51 to 89). One pass with a window function would spare it.
+
+**From A2-2 (the five advisories of A2's review, merged 2026-12-03).** Where "From A2" above differs, this holds.
+
+- **2.5, what a claim ends on its way, as the port now says it** (`JobClaims`, "What it ends on its way"; record of
+  ports 10.8): "A job that is such when the claim begins is ended before the claim's take and stays ended whatever
+  becomes of the take. One that becomes such only while the claim is under way (its lease ends, or its source's head
+  moves on, after the claim began) is ended by this claim or left to a later one: a store may end it in the unit of
+  the claim's take, where a claim that fails has not ended it." On this store: a unit of its own where the claim's
+  read found a job to end, then the take's unit; a job endable only after the claim's last read before the take ends
+  in the take's block, or by a later claim when that unit fails. PostgreSQL commits its supersession before the
+  take's transaction and leaves a job that becomes endable later to a later claim. Until it is ended, such a job is
+  the same to a caller on both stores.
+- **A start that ends older unfinished jobs clears the stage of a last failure**, as PostgreSQL does
+  (`010_index_checkpoints.sql` at every start): on this store and in the in-memory archive, with a case of
+  `ArchiveLifecycleContract` on three legs. (The first form kept the stage: `(Failed, superseded-revision,
+  Some(Embedding))` where PostgreSQL has `None`.)
+- **The T11 case, measured** (replacing the derived figure above): its queue takes 80.8 s and its 700 claims 151.7 s
+  (217 ms a claim) of the case's 237 s, at a load of 35 to 61. The claims must end within the 300 s their leases
+  last, so **the margin is about 2.0 when the case runs alone and less inside the lane**; the 20 minutes of Q328 are
+  not what limits it.
+- `ClickHouseClaimRuleTest` keeps the leg's 5 minutes (its two cases take about a minute each). The job rows of the
+  README's cost table state their load (95).

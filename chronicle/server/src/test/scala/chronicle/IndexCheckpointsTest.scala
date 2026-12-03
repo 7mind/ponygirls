@@ -7,6 +7,9 @@ import scala.concurrent.duration.*
 
 // Specified behavioral contract: small durable accepted-work store, not a simulated transaction engine.
 abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   def withFixture(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private val value=Json.obj("accepted"->Json.fromString("synthetic"))
   private def key(claim: Claim): CheckpointKey = IndexCheckpoints.key(claim,IndexingStage.Annotation,0,0,"synthetic-policy",Json.fromString("exact input"))
@@ -15,7 +18,7 @@ abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.Fun
   /** The store's time moves past the end of every lease the case's claims took. */
   private def expire(f: ContractStore): Unit = f.advance((lease+1).seconds)
   // Regression hypothesis: JSONB rewrites numeric lexemes; accepted vector identity must survive storage.
-  test("BG/GoodCommunication: accepted finite vectors roundtrip scientific notation negative zero and normal floats") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("BG/GoodCommunication: accepted finite vectors roundtrip scientific notation negative zero and normal floats") { withFixture { f =>
     f.archive.ingest("a",Fixtures.snapshot()); val current=claim(f)
     val selected=IndexCheckpoints.key(current,IndexingStage.Embedding,0,0,"synthetic-embedding",Json.fromString("exact slice"))
     val vectors=List(List(1e-10,-0.0,1.25),List(1e20,2.5,-3.0))
@@ -26,7 +29,7 @@ abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(CheckpointJson.vectors(restored).map(_.map(java.lang.Double.doubleToRawLongBits)),vectors.map(_.map(java.lang.Double.doubleToRawLongBits)))
     f.archive.checkpoint(current,selected,encoded)
   }}
-  test("BG/GoodCommunication: immutable accepted output survives automatic retry and fence changes in one run") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("BG/GoodCommunication: immutable accepted output survives automatic retry and fence changes in one run") { withFixture { f =>
     f.archive.ingest("a",Fixtures.snapshot()); val first=claim(f); val selected=key(first)
     assertEquals(f.archive.checkpoint(first,selected),None)
     f.archive.checkpoint(first,selected,value); f.archive.checkpoint(first,selected,value)
@@ -44,7 +47,7 @@ abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(intercept[DomainError](f.archive.checkpoint(next,selected,Json.Null)).code,"internal")
     assertEquals(f.archive.checkpoint(next,selected),Some(value))
   }}
-  test("BG/GoodCommunication: only the current fence discards one window's accepted work of one stage, idempotently") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("BG/GoodCommunication: only the current fence discards one window's accepted work of one stage, idempotently") { withFixture { f =>
     f.archive.ingest("a",Fixtures.snapshot()); val first=claim(f)
     def part(window: Int,part: Int): CheckpointKey = IndexCheckpoints.key(first,IndexingStage.Embedding,window,part,"synthetic-embedding",Json.fromString(s"slice $window $part"))
     val stored=List(key(first),part(0,0),part(0,1),part(1,0)); stored.foreach(f.archive.checkpoint(first,_,value))
@@ -55,7 +58,7 @@ abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(f.archive.discardCheckpoints(next,IndexingStage.Embedding,0),0)
     assertEquals(stored.map(f.archive.checkpoint(next,_)),List(Some(value),None,None,Some(value)))
   }}
-  test("BG/GoodCommunication: expired lease is denial, later reclaim reuses accepted work without extending old authority") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("BG/GoodCommunication: expired lease is denial, later reclaim reuses accepted work without extending old authority") { withFixture { f =>
     f.archive.ingest("a",Fixtures.snapshot()); val first=claim(f); f.archive.checkpoint(first,key(first),value)
     expire(f)
     assertEquals(intercept[DomainError](f.archive.checkpoint(first,key(first))).code,"stale-claim")
@@ -66,7 +69,7 @@ abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(intercept[DomainError](f.archive.checkpoint(next,key(next))).code,"stale-claim")
     assertEquals(intercept[DomainError](f.archive.checkpoint(next,key(next),value)).code,"stale-claim")
   }}
-  test("BG/GoodCommunication: explicit failed retry preserves accepted work, Complete recompute starts a new run") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("BG/GoodCommunication: explicit failed retry preserves accepted work, Complete recompute starts a new run") { withFixture { f =>
     val out=f.archive.ingest("a",Fixtures.snapshot()); val first=claim(f)
     f.archive.checkpoint(first,key(first),value); f.archive.fail(first,"model-timeout",IndexingStage.Annotation)
     f.retry(out.jobId); val retry=claim(f)
@@ -77,7 +80,7 @@ abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(f.archive.checkpoint(recompute,key(recompute)),None)
     assertEquals(intercept[DomainError](f.archive.checkpoint(retry,key(retry))).code,"stale-claim")
   }}
-  test("BG/GoodCommunication: append supersedes checkpoint access without erasing the published pin") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("BG/GoodCommunication: append supersedes checkpoint access without erasing the published pin") { withFixture { f =>
     val original=Fixtures.snapshot(); val out=f.archive.ingest("a",original); val first=claim(f)
     f.archive.checkpoint(first,key(first),value); assert(f.archive.publish(first,Nil))
     val pin=f.archive.session("a",out.sessionId).view
@@ -89,3 +92,4 @@ abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.Fun
 }
 final class DummyIndexCheckpointsTest extends IndexCheckpointsContract(MemoryAdapter)
 final class PostgresIndexCheckpointsTest extends IndexCheckpointsContract(PostgresAdapter)
+final class ClickHouseIndexCheckpointsTest extends IndexCheckpointsContract(chronicle.storage.clickhouse.ClickHouseAdapter)

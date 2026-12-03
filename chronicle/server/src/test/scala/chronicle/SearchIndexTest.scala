@@ -21,11 +21,12 @@ import scala.collection.mutable.ListBuffer
   *
   * The cases named "tag catalog" came whole from TagSearchTest, which keeps the cases of PostgreSQL's statements. */
 abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   private def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   private val none=SearchFilter(None,None,None,None,Nil)
   private val east=List(1.0,0.0,0.0)
   private def lexical(text: String,filter: SearchFilter=none,limit: Int=100,offset: Int=0): SearchQuery = SearchQuery(text,SearchMode.Lexical,filter,limit,offset)
-  private def tagQuery(text: String,after: Option[String],limit: Int): TagSearchQuery = TagSearchQuery(text,none,after,limit)
+  private def tagQuery(text: String,after: Option[String],limit: Int): TagSearchQuery = TagSearchQuery(text,none,after,limit,SessionScope.none)
   private def binary(values: List[String]): List[String] = values.sortWith((a,b) => java.util.Arrays.compareUnsigned(a.getBytes(UTF_8),b.getBytes(UTF_8))<0)
   private def tagged(tags: List[String]): IngestRequest = { val original=Fixtures.snapshot(); original.copy(metadata=original.metadata.copy(tags=tags)) }
   private def claim(s: ContractStore,owner: String): Claim = s.archive.claim(Set(s.config.profile),ClaimScope.Owner(owner),300).get
@@ -43,11 +44,11 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     receipt.sessionId
   }
   /** A session of one message a piece, each published with its vector; the pieces as they were published. */
-  private def published(s: ContractStore,owner: String,texts: List[String],vectors: List[List[Double]],change: Metadata => Metadata=identity,generated: List[String]=Nil): (UUID,List[Chunk]) = {
+  private def published(s: ContractStore,owner: String,texts: List[String],vectors: List[List[Double]],change: Metadata => Metadata=identity,generated: List[String]=Nil,source: SourceIdentity => SourceIdentity=identity): (UUID,List[Chunk]) = {
     val base=Fixtures.snapshot()
     val messages=texts.zipWithIndex.map((text,index) => Message(s"m$index",None,"user",text,None,index))
     val raw=messages.map(value => Wire.encode(Message.codecJson,value).noSpaces).mkString("","\n","\n")
-    val request=base.copy(metadata=change(base.metadata),messages=messages,files=List(RawFile("source.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
+    val request=base.copy(source=source(base.source),metadata=change(base.metadata),messages=messages,files=List(RawFile("source.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
     val receipt=s.archive.ingest(owner,request); val taken=claim(s,owner)
     assertEquals(taken.sessionId,receipt.sessionId)
     val chunks=messages.map(message => Fragments.split(List(message)).head.copy(sessionId=receipt.sessionId,summary="synthetic summary",tags=generated))
@@ -82,7 +83,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     * the facets and the first page of the tag catalog. */
   private def reads(s: ContractStore,reader: String,filter: SearchFilter): List[(String,() => Any)] =
     SearchMode.all.map(mode => s"search $mode" -> (() => { val result=s.search.search(reader,SearchQuery("",mode,filter,100,0),Option.when(mode!=SearchMode.Lexical)(east)); (ids(result).toSet,result.total) }))++
-      List[(String,() => Any)]("facets" -> (() => s.search.facets(reader,filter)),"tags" -> (() => s.search.tags(reader,TagSearchQuery("",filter,None,100))))
+      List[(String,() => Any)]("facets" -> (() => s.search.facets(reader,filter)),"tags" -> (() => s.search.tags(reader,TagSearchQuery("",filter,None,100,SessionScope.none))))
   private def shown(filter: SearchFilter): String =
     List(filter.project.map("project "+_),filter.after.map("after "+_),filter.before.map("before "+_),Option.when(filter.tags.nonEmpty)(filter.tags.mkString("tags ",",",""))).flatten match { case Nil => "no filter"; case parts => parts.mkString(", ") }
 
@@ -195,7 +196,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     // Facets and the tag catalog count distinct sessions of the same filtered corpus, not the pieces that carry a tag.
     assertEquals(s.search.facets("a",none).tags,List(Facet("shared",3),Facet("generated",2),Facet("source",1)))
     assertEquals(s.search.facets("a",none.copy(tags=List("source","generated"))),FacetsResult(List(Facet("Chosen",1)),List(Facet("branch",1)),List(Facet("generated",1),Facet("shared",1),Facet("source",1))))
-    assertEquals(s.search.tags("a",TagSearchQuery("",none.copy(project=Some("other")),None,100)),List(Facet("generated",1),Facet("shared",1)))
+    assertEquals(s.search.tags("a",TagSearchQuery("",none.copy(project=Some("other")),None,100,SessionScope.none)),List(Facet("generated",1),Facet("shared",1)))
     val malformed=List(none.copy(project=Some("")),none.copy(project=Some("x"*257)),none.copy(gitBranch=Some("x"*257)),none.copy(after=Some("not a timestamp")),none.copy(before=Some("2026-02-03")),none.copy(tags=List.fill(33)("a")),none.copy(tags=List("")),none.copy(tags=List("x"*129)))
     malformed.foreach { filter =>
       assertEquals(intercept[DomainError](s.search.search("a",lexical("",filter),None)).code,"invalid",filter.toString)
@@ -216,7 +217,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
       val filter=none.copy(after=after,before=before)
       val result=s.search.search("a",lexical("",filter),None); assertEquals(result.total,result.hits.size)
       val tags=ids(result).map(labels).sorted
-      assertEquals(s.search.tags("a",TagSearchQuery("",filter,None,100)),tags.map(Facet(_,1)),filter.toString)
+      assertEquals(s.search.tags("a",TagSearchQuery("",filter,None,100,SessionScope.none)),tags.map(Facet(_,1)),filter.toString)
       assertEquals(s.search.facets("a",filter).tags.sortBy(_.value),tags.map(Facet(_,1)),filter.toString)
       ids(result).toSet
     }
@@ -237,7 +238,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(s.search.search("c",lexical(""),None).total,0)
     for(bound <- outside; filter <- List(none.copy(after=Some(bound)),none.copy(before=Some(bound)),none.copy(project=Some("absent"),after=Some(bound))); reader <- List("a","c")) {
       val reads: List[(String,() => Any)]=SearchMode.all.map(mode => s"search $mode" -> (() => s.search.search(reader,SearchQuery("",mode,filter,10,0),Option.when(mode!=SearchMode.Lexical)(east))))++
-        List("facets" -> (() => s.search.facets(reader,filter)),"tags" -> (() => s.search.tags(reader,TagSearchQuery("",filter,None,10))))
+        List("facets" -> (() => s.search.facets(reader,filter)),"tags" -> (() => s.search.tags(reader,TagSearchQuery("",filter,None,10,SessionScope.none))))
       reads.foreach { (name,read) =>
         scala.util.Try(read()) match {
           case scala.util.Failure(DomainError("invalid",_)) => ()
@@ -342,7 +343,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
         assertEquals((ids(result).toSet,result.total),(sessions,sessions.size),s"$mode by $reader under ${shown(filter)}")
       }
       val tags=if(sessions.isEmpty) Nil else List(Facet("t",sessions.size))
-      assertEquals(s.search.facets(reader,filter).tags,tags,s"$reader under ${shown(filter)}"); assertEquals(s.search.tags(reader,TagSearchQuery("",filter,None,10)),tags,s"$reader under ${shown(filter)}")
+      assertEquals(s.search.facets(reader,filter).tags,tags,s"$reader under ${shown(filter)}"); assertEquals(s.search.tags(reader,TagSearchQuery("",filter,None,10,SessionScope.none)),tags,s"$reader under ${shown(filter)}")
     }
     // While b's indexing is on, her published session is of both corpora: without a start that a bound could pass.
     for(reader <- List("a","b")) { answers(reader,none,Set(own,newerHead,replaced,shared)); timed.foreach(answers(reader,_,Set(own,newerHead,replaced))) }
@@ -362,7 +363,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     for(bound <- bounds; filter <- List(none.copy(after=Some(bound)),none.copy(before=Some(bound)),none.copy(after=Some("2026-01-01T00:00:00Z"),before=Some(bound)),none.copy(project=Some("absent"),after=Some(bound))); reader <- List("a","c")) {
       // A semantic or hybrid search may charge what its backend selects to admit the leg before it reads the filter (SearchIndex.search).
       val budgeted: List[(String,() => Any)]=SearchMode.all.map(mode => s"search $mode" -> (() => s.search.search(reader,SearchQuery("",mode,filter,10,0),Option.when(mode!=SearchMode.Lexical)(east),if(mode==SearchMode.Lexical) recording(charges) else ReadBudget.unrestricted)))++
-        List[(String,() => Any)]("facets" -> (() => s.search.facets(reader,filter,recording(charges))),"tags" -> (() => s.search.tags(reader,TagSearchQuery("",filter,None,10),recording(charges))))
+        List[(String,() => Any)]("facets" -> (() => s.search.facets(reader,filter,recording(charges))),"tags" -> (() => s.search.tags(reader,TagSearchQuery("",filter,None,10,SessionScope.none),recording(charges))))
       budgeted.foreach { (name,read) =>
         scala.util.Try(read()) match {
           case scala.util.Failure(DomainError("invalid",_)) => ()
@@ -419,7 +420,7 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(found(none),one)
     // Under filters that leave that session alone the corpus is not empty, and the empty text lists nothing.
     List(none.copy(project=Some("without-piece")),none.copy(tags=List("no-piece"))).foreach { alone =>
-      assertEquals((s.search.facets("a",alone).projects,s.search.tags("a",TagSearchQuery("",alone,None,100))),(List(Facet("without-piece",1)),List(Facet("no-piece",1))),alone.toString)
+      assertEquals((s.search.facets("a",alone).projects,s.search.tags("a",TagSearchQuery("",alone,None,100,SessionScope.none))),(List(Facet("without-piece",1)),List(Facet("no-piece",1))),alone.toString)
       assertEquals(found(alone),nothing,alone.toString)
     }
   }}
@@ -680,9 +681,9 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     s.archive.ingest("a",publishedRequest.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=publishedRequest.metadata.copy(project=Some("pending"),tags=List("pending"))))
     val search=s.search
     val filter=SearchFilter(Some("chosen"),Some("branch"),Some("2026-02-01T00:00:00Z"),Some("2026-02-04T00:00:00Z"),List("metadata","generated"))
-    assertEquals(search.tags("a",TagSearchQuery("",filter,None,100)),List(Facet("generated",1),Facet("metadata",1)))
+    assertEquals(search.tags("a",TagSearchQuery("",filter,None,100,SessionScope.none)),List(Facet("generated",1),Facet("metadata",1)))
     List(filter.copy(project=Some("pending")),filter.copy(gitBranch=Some("wrong")),filter.copy(after=Some("2026-02-04T00:00:00Z")),filter.copy(before=Some("2026-02-01T00:00:00Z")),filter.copy(tags=List("missing"))).foreach { denied =>
-      assertEquals(search.tags("a",TagSearchQuery("",denied,None,100)),Nil)
+      assertEquals(search.tags("a",TagSearchQuery("",denied,None,100,SessionScope.none)),Nil)
     }
   }}
 
@@ -721,6 +722,189 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     val charges=ListBuffer.empty[Long]
     invalid.foreach(q => assertEquals(intercept[DomainError](search.tags("a",q,recording(charges))).code,"invalid"))
     assertEquals(charges.toList,Nil)
+  }}
+
+  // The scope of sessions (SearchIndex, ''Scope''; docs/drafts/20261202-1955-chronicle-session-scoped-search.md).
+  private def scope(ids: UUID*): SessionScope = SessionScope(ids.toList,Nil)
+  private def producers(ids: String*): SessionScope = SessionScope(Nil,ids.toList)
+  /** A published session of one piece whose source carries the producer's session id `producer` and the subagent id
+    * `subagent`. Every session of these suites has a collector namespace of its own (Fixtures.snapshot), so two sessions
+    * of one owner may carry one producer's id. */
+  private def carrying(s: ContractStore,owner: String,producer: String,subagent: Option[String],text: String): UUID =
+    published(s,owner,List(text),List(east),source=_.copy(producerSessionId=producer,subagentId=subagent))._1
+  /** What a reader finds under a scope and a filter: of each mode's search of the empty text the sessions and the total,
+    * the facets' projects, and the tag catalog. */
+  private final case class Found(search: Map[SearchMode,(Set[UUID],Int)],projects: List[Facet],tags: List[Facet])
+  private def found(s: ContractStore,reader: String,within: SessionScope,filter: SearchFilter=none): Found = Found(
+    SearchMode.all.map { mode =>
+      val result=s.search.search(reader,SearchQuery("",mode,filter,100,0),within,Option.when(mode!=SearchMode.Lexical)(east),ReadBudget.unrestricted)
+      mode -> (ids(result).toSet,result.total)
+    }.toMap,
+    s.search.facets(reader,filter,within,ReadBudget.unrestricted).projects,
+    s.search.tags(reader,TagSearchQuery("",filter,None,100,within)))
+  /** The sessions every mode found, each mode the same ones and counting them. */
+  private def sessions(found: Found): Set[UUID] = {
+    val sets=found.search.values.map(_._1).toSet
+    assertEquals(sets.size,1,s"every mode finds the same sessions: ${found.search}")
+    assertEquals(found.search.values.map(_._2).toSet,Set(sets.head.size))
+    sets.head
+  }
+
+  test("a scope confines search of every mode, the facets and the tag catalog to the sessions it names: one, several, and together with each filter; without a scope the corpus is whole") { withStore { s =>
+    val (one,_)=published(s,"a",List("copper one","bridge one"),List(east,List(0.0,1.0,0.0)),_.copy(project=Some("north"),gitBranch=Some("alpha"),startedAt=Some("2026-01-01T00:00:00Z"),tags=List("red")))
+    val (two,_)=published(s,"a",List("copper two"),List(List(0.0,0.0,1.0)),_.copy(project=Some("north"),gitBranch=Some("beta"),startedAt=Some("2026-02-01T00:00:00Z"),tags=List("green")))
+    val (three,_)=published(s,"a",List("copper three"),List(List(1.0,1.0,0.0)),_.copy(project=Some("south"),gitBranch=Some("alpha"),startedAt=Some("2026-03-01T00:00:00Z"),tags=List("red")),generated=List("made"))
+    val whole=found(s,"a",SessionScope.none)
+    assertEquals(sessions(whole),Set(one,two,three)); assertEquals(whole.projects,List(Facet("north",2),Facet("south",1)))
+    val single=found(s,"a",scope(one))
+    assertEquals(sessions(single),Set(one)); assertEquals(single.projects,List(Facet("north",1))); assertEquals(single.tags,List(Facet("red",1)))
+    val several=found(s,"a",scope(one,three,one))
+    assertEquals(sessions(several),Set(one,three)); assertEquals(several.projects,List(Facet("north",1),Facet("south",1))); assertEquals(several.tags,List(Facet("made",1),Facet("red",2)))
+    // With each filter the scope and the filter both hold.
+    List(none.copy(project=Some("north")) -> Set(one,two),none.copy(gitBranch=Some("alpha")) -> Set(one,three),none.copy(after=Some("2026-01-15T00:00:00Z")) -> Set(two,three),
+      none.copy(before=Some("2026-02-15T00:00:00Z")) -> Set(one,two),none.copy(tags=List("red")) -> Set(one,three),none.copy(tags=List("made")) -> Set(three)).foreach { (filter,passing) =>
+      assertEquals(sessions(found(s,"a",SessionScope.none,filter)),passing,filter.toString)
+      assertEquals(sessions(found(s,"a",scope(one,two),filter)),passing & Set(one,two),filter.toString)
+      assertEquals(sessions(found(s,"a",scope(three),filter)),passing & Set(three),filter.toString)
+    }
+    // A text is searched within the scope alone: its hits are sessions of the scope, counted exactly.
+    SearchMode.all.foreach { mode =>
+      val text=s.search.search("a",SearchQuery("copper",mode,none,100,0),scope(two,three),Option.when(mode!=SearchMode.Lexical)(east),ReadBudget.unrestricted)
+      assert(ids(text).toSet.subsetOf(Set(two,three)),s"$mode: ${ids(text)}"); assertEquals(text.total,ids(text).size)
+    }
+  }}
+
+  test("a scope holds at most 100 ids of each kind: 100 of each are a scope, one more of either is `invalid` in every read, as a producer's id that no source can carry; a lexical search, the facets and the tag catalog charge nothing for it") { withStore { s =>
+    val (one,_)=published(s,"a",List("copper one"),List(east))
+    published(s,"a",List("copper two"),List(east))
+    assertEquals(SessionScopePolicy.maximumIds,100)
+    val most=SessionScope(one :: List.fill(99)(UUID.randomUUID()),List.tabulate(100)(index => s"producer-$index"))
+    assertEquals(sessions(found(s,"a",most)),Set(one))
+    val charges=ListBuffer.empty[Long]
+    List(most.copy(sessionIds=UUID.randomUUID() :: most.sessionIds),most.copy(producerSessionIds="one-more" :: most.producerSessionIds),producers(""),producers("x"*257),producers("nul\u0000")).foreach { beyond =>
+      SearchMode.all.foreach { mode =>
+        val budget=if(mode==SearchMode.Lexical) recording(charges) else ReadBudget.unrestricted
+        assertEquals(intercept[DomainError](s.search.search("a",SearchQuery("",mode,none,100,0),beyond,Option.when(mode!=SearchMode.Lexical)(east),budget)).code,"invalid",mode.toString)
+      }
+      assertEquals(intercept[DomainError](s.search.facets("a",none,beyond,recording(charges))).code,"invalid")
+      assertEquals(intercept[DomainError](s.search.tags("a",TagSearchQuery("",none,None,100,beyond),recording(charges))).code,"invalid")
+    }
+    assertEquals(charges.toList,Nil)
+  }}
+
+  test("a scope names no session the reader may not read: the id of another owner's session, of a purged session and of no session, and a producer's id that only such sessions carry, each leave the same empty corpus in every read; shared, the session is in the scope") { withStore { s =>
+    val (own,_)=published(s,"a",List("needle own"),List(east))
+    val foreign=published(s,"b",List("needle foreign"),List(east),source=_.copy(producerSessionId="foreign-producer"))._1
+    val (gone,_)=published(s,"a",List("needle gone"),List(east),source=_.copy(producerSessionId="gone-producer")); s.purge(gone)
+    val unknown=UUID.randomUUID()
+    def answers(reader: String,within: SessionScope): (List[SearchResult],FacetsResult,List[Facet]) = (
+      SearchMode.all.flatMap(mode => List("","needle").map(text => s.search.search(reader,SearchQuery(text,mode,none,100,0),within,Option.when(mode!=SearchMode.Lexical)(east),ReadBudget.unrestricted))),
+      s.search.facets(reader,none,within,ReadBudget.unrestricted),s.search.tags(reader,TagSearchQuery("",none,None,100,within)))
+    val nothing=answers("a",scope(unknown))
+    assertEquals(nothing._1,SearchMode.all.flatMap { mode =>
+      val exact=mode==SearchMode.Lexical
+      List.fill(2)(SearchResult(Nil,0,if(exact) SearchCountScope.ExactMatches else SearchCountScope.CandidateWindow,if(exact) None else Some(SearchPolicy.rankingLimit(mode))))
+    })
+    assertEquals((nothing._2,nothing._3),(FacetsResult(Nil,Nil,Nil),Nil))
+    List(scope(foreign),scope(gone),producers("foreign-producer"),producers("gone-producer"),producers("no-such-producer"),SessionScope(List(foreign,gone,unknown),List("foreign-producer","gone-producer")))
+      .foreach(within => assertEquals(answers("a",within),nothing,within.toString))
+    // Beside a session the reader may read they add nothing.
+    assertEquals(sessions(found(s,"a",SessionScope(List(own,foreign,gone,unknown),List("foreign-producer")))),Set(own))
+    s.share("b","a")
+    assertEquals(sessions(found(s,"a",scope(foreign))),Set(foreign)); assertEquals(sessions(found(s,"a",producers("foreign-producer"))),Set(foreign))
+    s.revokeSharing("b","a")
+    assertEquals(answers("a",scope(foreign)),nothing); assertEquals(answers("a",producers("foreign-producer")),nothing)
+  }}
+
+  test("a producer's session id names the reader's own sessions that carry it, a session with its subagents and a second upload of it; sessions shared with the reader only when the reader owns none, published or not") { withStore { s =>
+    val main=carrying(s,"a","p-main",None,"needle main")
+    val sub=carrying(s,"a","p-main",Some("agent-1"),"needle sub")
+    val again=carrying(s,"a","p-main",None,"needle again")
+    val other=carrying(s,"a","p-other",None,"needle other")
+    val planted=carrying(s,"b","p-main",None,"needle planted")
+    val theirs=carrying(s,"b","p-theirs",None,"needle theirs")
+    val late=carrying(s,"b","p-late",None,"needle late")
+    assertEquals(sessions(found(s,"a",producers("p-main"))),Set(main,sub,again),"two readable sessions that share the id, and the subagent's, are all in the scope")
+    assertEquals(sessions(found(s,"a",producers("p-main","p-other","p-none","p-main"))),Set(main,sub,again,other))
+    assertEquals(sessions(found(s,"a",SessionScope(List(other),List("p-main")))),Set(main,sub,again,other),"the two lists are one union")
+    assertEquals(sessions(found(s,"a",SessionScope(List(other),List("p-main")),none.copy(tags=List("no-such-tag")))),Set.empty[UUID])
+    assertEquals(sessions(found(s,"a",producers("p-theirs"))),Set.empty[UUID],"not shared: not named")
+    s.share("b","a")
+    assertEquals(sessions(found(s,"a",producers("p-main"))),Set(main,sub,again),"a shared session that carries the id of one of the reader's own is not in the scope")
+    assertEquals(sessions(found(s,"a",producers("p-theirs"))),Set(theirs),"none of the reader's own: the shared ones")
+    assertEquals(sessions(found(s,"a",scope(planted))),Set(planted),"by its own id the shared session is in a scope")
+    // The reader's own session of the id keeps the name before anything of it is published.
+    assertEquals(sessions(found(s,"a",producers("p-late"))),Set(late))
+    val unpublished=s.archive.ingest("a",{ val base=Fixtures.snapshot(); base.copy(source=base.source.copy(producerSessionId="p-late")) }).sessionId
+    assertNotEquals(unpublished,late)
+    assertEquals(sessions(found(s,"a",producers("p-late"))),Set.empty[UUID],"the reader's own upload of the id, not yet published, is the one the id names")
+    // The owner of the planted session reads her own under the id.
+    assertEquals(sessions(found(s,"b",producers("p-main"))),Set(planted))
+  }}
+
+  test("a scope names at most 1,000 sessions the reader may read, both lists together: at the bound it is answered, one over it is `invalid` in every read and in the lookup of a producer's id, never cut short; a session the reader may not read does not count") { withStore { s =>
+    assertEquals((SessionScopePolicy.maximumSessions,SessionScopePolicy.resolutionRows),(1000,1001))
+    SessionScopePolicy.bounded(1000)
+    val beyond=intercept[DomainError](SessionScopePolicy.bounded(1001))
+    assertEquals((beyond.code,beyond.detail),("invalid","session scope names more than 1000 sessions; name fewer sessions"))
+    // The lookup of a read by a producer's id has the same bound and class, and a text of its own.
+    SessionScopePolicy.lookupBounded(1000)
+    val named=intercept[DomainError](SessionScopePolicy.lookupBounded(1001))
+    assertEquals((named.code,named.detail),("invalid","producer session id names more than 1000 sessions; read one by sessionId"))
+    def head(owner: String,producer: String): UUID = { val base=Fixtures.snapshot(); s.archive.ingest(owner,base.copy(source=base.source.copy(producerSessionId=producer))).sessionId }
+    val (one,_)=published(s,"a",List("needle one"),List(east),source=_.copy(producerSessionId="p-many"))
+    (2 to 1000).foreach(_ => head("a","p-many"))
+    head("b","p-many")
+    val other=head("a","p-other")
+    /** Every read under `within` and `filter` is refused `invalid` in the words `text`, and charges nothing. */
+    def refused(within: SessionScope,filter: SearchFilter=none,text: String=SessionScopePolicy.tooManySessions): Unit = {
+      val charges=ListBuffer.empty[Long]
+      val failures=SearchMode.all.map(mode => s"search $mode" -> intercept[DomainError](s.search.search("a",SearchQuery("",mode,filter,100,0),within,Option.when(mode!=SearchMode.Lexical)(east),if(mode==SearchMode.Lexical) recording(charges) else ReadBudget.unrestricted)))++
+        List("facets" -> intercept[DomainError](s.search.facets("a",filter,within,recording(charges))),"tags" -> intercept[DomainError](s.search.tags("a",TagSearchQuery("",filter,None,100,within),recording(charges))))
+      assertEquals(failures.map((read,error) => (read,error.code,error.detail)),failures.map((read,_) => (read,"invalid",text)),s"${within.producerSessionIds}, ${shown(filter)}")
+      assertEquals(charges.toList,Nil)
+    }
+    // 1,000 sessions the reader may read carry the id, and one she may not: the scope is at the bound and is answered.
+    assertEquals(sessions(found(s,"a",producers("p-many"))),Set(one))
+    assertEquals(s.archiveIndex.producerSessions("a","p-many",ReadBudget.unrestricted).size,1000)
+    assertEquals(sessions(found(s,"a",SessionScope(List(one),List("p-many","p-none")))),Set(one),"a session named twice is one session")
+    // Shared, the other owner's session of the id is still not named (the reader owns sessions of it): 1,000.
+    s.share("b","a")
+    assertEquals(sessions(found(s,"a",producers("p-many"))),Set(one))
+    // Both lists are one scope: one more session, named by its own id, is one over the bound.
+    refused(SessionScope(List(other),List("p-many")))
+    // The 1,001st session of the reader's own that carries the id.
+    head("a","p-many")
+    refused(producers("p-many")); refused(SessionScope(List(one),List("p-many")))
+    // A malformed filter is refused before the scope is resolved and bounded: of both faults, the filter's refusal.
+    refused(producers("p-many"),none.copy(after=Some("not a timestamp")),"invalid time filter")
+    // The lookup of a read by the id is refused in its own words: its caller named no scope and cannot name fewer
+    // sessions with one id; the way out is to read one of them by its own id.
+    val lookup=intercept[DomainError](s.archiveIndex.producerSessions("a","p-many",ReadBudget.unrestricted))
+    assertEquals((lookup.code,lookup.detail),("invalid",SessionScopePolicy.lookupTooManySessions))
+    // Nothing else changed: a scope within the bound and no scope are answered as before.
+    assertEquals(sessions(found(s,"a",scope(one,other))),Set(one)); assertEquals(sessions(found(s,"a",SessionScope.none)),Set(one))
+    assertEquals(s.archiveIndex.producerSessions("a","p-other",ReadBudget.unrestricted).map(_.id),List(other))
+  }}
+
+  test("under a scope a semantic leg is complete and keeps its bound: a session of three pieces beside one of more pieces than a leg's bound, all nearer to the vector, is found in every mode with its nearest piece") { withStore { s =>
+    val crowd=storedPieces(s,"a",SearchPolicy.candidatesPerLeg+1,_ => east)
+    val (small,pieces)=published(s,"a",List("needle far","needle nearer","needle farthest"),List(List(0.0,1.0,0.0),List(0.6,0.8,0.0),List(-1.0,0.0,0.0)))
+    SearchMode.all.foreach { mode =>
+      // "quixotic" is a word of no piece: whatever a lexical language makes of a text, this one matches none of them.
+      List("","needle","quixotic").foreach { text =>
+        val result=s.search.search("a",SearchQuery(text,mode,none,100,0),scope(small),Option.when(mode!=SearchMode.Lexical)(east),ReadBudget.unrestricted)
+        // Semantic and hybrid: every session with a piece in the window is a hit, whatever the text matches (a hybrid
+        // that kept only the pieces its text matches would lose the session under "quixotic"). Lexical: the hits of a
+        // text are the backend's to define.
+        if(text.isEmpty || mode!=SearchMode.Lexical) { assertEquals(ids(result),List(small),s"$mode '$text'"); assertEquals(result.total,1) }
+        else assert(ids(result).toSet.subsetOf(Set(small)),s"$mode '$text'")
+        if(mode==SearchMode.Semantic) assertEquals(result.hits.head.chunks.map(_.id),List(pieces(1).id),"the nearest piece of the scope represents the session")
+      }
+    }
+    // The bound of a leg holds within a scope: of the 1004 pieces of both sessions the window is the 1000 nearest, all the crowd's.
+    val both=s.search.search("a",SearchQuery("",SearchMode.Semantic,none,100,0),scope(small,crowd),Some(east),ReadBudget.unrestricted)
+    assertEquals((ids(both),both.total,both.countScope,both.rankingLimit),(List(crowd),1,SearchCountScope.CandidateWindow,Some(SearchPolicy.candidatesPerLeg)))
   }}
 }
 final class SearchIndexDummyTest extends SearchIndexContract(MemoryAdapter)

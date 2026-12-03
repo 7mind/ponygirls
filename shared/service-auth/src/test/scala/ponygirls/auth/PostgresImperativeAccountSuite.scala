@@ -4,9 +4,22 @@ import java.sql.{Connection, DriverManager}
 import scala.util.Using
 
 /** The imperative-account contract on PostgreSQL: one connection for the suite, every contract transaction committed. */
-final class PostgresImperativeAccountSuite extends ImperativeAccountContract {
+final class PostgresImperativeAccountSuite extends PostgresImperativeContract
+
+/** The imperative-account contract on PostgreSQL once more, over the public parts of the shared tables: the contract's
+  * sessions pass every call on to `SharedAccountSessions` on the suite's connection, and the core is
+  * `ImperativeAccountSql.accounts` over a caller's sessions. */
+final class PostgresImperativeOverLibrarySessionsSuite extends PostgresImperativeContract {
+  override protected def library: Option[LibraryParts] = Some(new LibraryParts {
+    def sessions(directory: () => Vector[AccountUser]): AccountSessions = new SharedAccountSessions(connection(), identity, directory)
+    def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: java.time.Clock): ImperativeAccounts =
+      ImperativeAccountSql.accounts(connection(), settings, declared, sessions, history, derived, clock)
+  })
+}
+
+abstract class PostgresImperativeContract extends ImperativeAccountContract {
   private var opened = Option.empty[Connection]
-  private def connection(): Connection = opened.getOrElse {
+  protected def connection(): Connection = opened.getOrElse {
     val jdbc = sys.env.get("ACCOUNT_TEST_JDBC")
     if (jdbc.isEmpty) {
       assert(!sys.env.contains("ACCOUNT_REQUIRE_POSTGRES"), "PostgreSQL required")

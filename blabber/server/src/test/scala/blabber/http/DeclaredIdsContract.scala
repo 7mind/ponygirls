@@ -16,6 +16,8 @@ import ponygirls.auth.boundary.DeclaredTokenConfig
   * run on the in-memory composition and on PostgreSQL. The record is read through the storage, in a unit of work that
   * only reads; chat data that names an id is made through the chat store. */
 abstract class DeclaredIdsContract(leg: StorageLeg) extends ChatSuite {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = leg.bound
   private def check(name: String)(body: Routes => IO[Unit]): Unit =
     test(s"$name [${leg.label}]") { run(leg.backend.flatMap(Routes.create(Fixtures.limits, identity, Fixtures.live, _, told = true)).use(body)) }
 
@@ -211,3 +213,4 @@ abstract class DeclaredIdsContract(leg: StorageLeg) extends ChatSuite {
 
 final class MemoryDeclaredIdsSuite extends DeclaredIdsContract(MemoryLeg)
 final class PostgresDeclaredIdsSuite extends DeclaredIdsContract(PostgresLeg)
+final class ClickHouseDeclaredIdsSuite extends DeclaredIdsContract(blabber.support.ClickHouseLeg)

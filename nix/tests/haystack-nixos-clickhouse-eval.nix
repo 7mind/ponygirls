@@ -49,7 +49,40 @@ let
     };
     indexing.allowOptIn = true;
   };
+  # The migration between the stores as a unit (migrateStore.enable), each store selected in turn, with and without a
+  # heap bound, and on servers this host does not provision.
+  migratingOnPostgresql = host { storage = "postgresql"; database = postgresql; migrateStore.enable = true; };
+  migratingOnClickhouse = host { database = postgresql; migrateStore.enable = true; };
+  migratingBounded = host { storage = "postgresql"; database = postgresql; migrateStore.enable = true; maxHeapMb = 256; };
+  migratingExternal = host {
+    storage = "postgresql";
+    database = { jdbcUrl = "jdbc:postgresql://db.example.net:5432/haystack"; passwordFile = "/run/secrets/haystack-database"; };
+    clickhouse = { url = "https://clickhouse.example.net:8443"; database = "Haystack_1"; user = "haystack reader"; };
+    migrateStore.enable = true;
+  };
+  bounded = host { storage = "postgresql"; database = postgresql; maxHeapMb = 256; };
+  migration = config: (units config).haystack-migrate-store;
+  # The units of the migration and of the way back (migrate-store; revert-store, plain and with --target-unreachable),
+  # by what follows the service's name in theirs, with what stands after the file on their command lines.
+  transfers = { migrate-store = "migrate-store"; revert-store = "revert-store"; revert-store-target-unreachable = "revert-store"; };
+  transferOptions = name: lib.optionalString (name == "revert-store-target-unreachable") " --target-unreachable";
+  transferNames = builtins.attrNames transfers;
+  # Each unit's mark, a runtime directory of its own; the server's unit tests the three.
+  marks = { migrate-store = "haystack-migrating"; revert-store = "haystack-reverting"; revert-store-target-unreachable = "haystack-reverting-target-unreachable"; };
+  absent = map (mark: "!/run/${mark}") (builtins.attrValues marks);
+  noMark = "${pkgs.coreutils}/bin/test ! -e /run/haystack-migrating -a ! -e /run/haystack-reverting -a ! -e /run/haystack-reverting-target-unreachable";
+  transferOf = name: config: (units config)."haystack-${name}";
+  everyTransfer = holds: lib.all holds transferNames;
+  migrating = [ migratingOnPostgresql migratingOnClickhouse migratingBounded migratingExternal ];
+  package = "${pkgs.hello}/bin/haystack-server";
+  # Every unit and target of a host that names one of those units in a dependency that would start it.
+  starters = config: lib.concatMap (transfer: let named = "haystack-${transfer}.service"; in lib.filter (name: let unit = config.systemd.units.${name}.text; in name != named && lib.any (line:
+    lib.any (key: lib.hasPrefix "${key}=" line) [ "Wants" "Requires" "Requisite" "BindsTo" "Upholds" "OnFailure" "OnSuccess" ] && lib.hasInfix named line) (lib.splitString "\n" unit))
+    (builtins.attrNames config.systemd.units)) transferNames;
   units = config: config.systemd.services;
+  # A unit's file, and its lines without the ones named.
+  text = config: name: config.systemd.units.${name}.text;
+  without = lines: config: name: lib.filter (line: !(builtins.elem line lines)) (lib.splitString "\n" (text config name));
   credentials = config: (units config).haystack.serviceConfig.LoadCredential;
   rendered = config: lib.last (lib.splitString " " (units config).haystack.serviceConfig.ExecStart);
   named = prefix: config: lib.filter (lib.hasPrefix prefix) (credentials config);
@@ -71,6 +104,27 @@ let
     }) ];
   }).config;
   failures = config: map (a: a.message) (lib.filter (a: !a.assertion) config.assertions);
+  # The module beside the store sections of the other services' modules, as a host that has them declares them.
+  beside = others: settings: (lib.evalModules {
+    specialArgs = { inherit pkgs; };
+    modules = [ haystackModule ({ lib, ... }: {
+      options = {
+        assertions = lib.mkOption { type = lib.types.listOf lib.types.attrs; default = [ ]; };
+        warnings = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
+        services = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
+        systemd = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
+        networking = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
+        users = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
+        smind.services.manure = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
+        smind.services.chronicle = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
+      };
+      config.smind.services = others // { haystack = { enable = true; package = pkgs.hello; inherit users; database = postgresql; } // settings; };
+    }) ];
+  }).config;
+  keyed = key: connection // { readinessUnit = "ponygirls-clickhouse-database-${key}.service"; };
+  manureOn = unit: { manure = { enable = true; database.readinessUnit = unit; }; };
+  bothSectionsMessage = "smind.services.haystack: migrateStore.enable requires both stores' options, database (the PostgreSQL store that is carried) and clickhouse (the ClickHouse database that takes it): migrate-store reads both sections of the configuration.";
+  otherKeyMessage = key: owners: "smind.services.haystack: clickhouse.readinessUnit names the managed ClickHouse key \"${key}\", the key of ${owners} (whose store section names the same key): a key is one service's under both providers, and this service, and its migrate-store, would be given a database provisioned for another. Give it a key of its own (ponygirls.serviceClickhouse.databases.<key>).";
   connection = { url = "http://127.0.0.1:18123"; database = "haystack"; user = "haystack"; passwordFile = "/run/secrets/haystack-clickhouse"; readinessUnit = keyUnit; };
   selecting = change: stubbed { storage = "clickhouse"; clickhouse = connection // change; };
   refused = needle: config: lib.any (lib.hasInfix needle) (failures config);
@@ -79,6 +133,7 @@ let
   # The server's rule for the URL (haystack.Config with Endpoint.validate); haystack-module-config gives the same
   # table to the native check-config.
   values = import ./haystack-clickhouse-values.nix;
+  heapValues = import ./haystack-heap-values.nix;
   urls = values.url;
   memberRefused = member: value: typeRefused (section (selecting { ${member} = value; }));
   selections = { postgresql = alone; clickhouse = onClickhouse; clickhouseWithDatabase = withDatabase; postgresqlWithClickhouse = onPostgresql; inherit external; };
@@ -153,6 +208,123 @@ let
       && lib.all (change: typeRefused (section (selecting change))) [ { startWaitMs = "30000"; } { jdbcUrl = "jdbc:postgresql://127.0.0.1/haystack"; } { password = "synthetic-secret"; } ]
       && typeRefused (stubbed { storage = "sqlite"; }).smind.services.haystack.storage
       && typeRefused (section (stubbed { clickhouse = { url = "http://127.0.0.1:18123"; database = "haystack"; }; }));
+    # The units of the migration and of the way back exist only where they are asked for, and without the option the
+    # server's unit has neither a runtime directory nor an assertion: both sections alone render the units they rendered.
+    migration-unit-only-when-asked-for = lib.all (config: everyTransfer (name: !(units config ? "haystack-${name}")) && !((units config).haystack.serviceConfig ? RuntimeDirectory)
+        && !((units config).haystack.serviceConfig ? RuntimeDirectoryPreserve) && !((units config).haystack.serviceConfig ? ExecCondition)
+        && !((units config).haystack.unitConfig ? AssertPathExists) && starters config == [ ]) [ onClickhouse withDatabase onPostgresql alone external everything ]
+      && lib.all (config: everyTransfer (name: units config ? "haystack-${name}")) migrating;
+    # What it runs: migrate-store on the file the server serves from, as the service's user, a oneshot without a bound
+    # of time that does not stay active.
+    migration-unit-command = (migration migratingOnPostgresql).serviceConfig.ExecStart == "${package} migrate-store ${rendered migratingOnPostgresql}"
+      && (units migratingOnPostgresql).haystack.serviceConfig.ExecStart == "${package} serve ${rendered migratingOnPostgresql}"
+      && rendered migratingOnPostgresql == rendered onPostgresql
+      && (let service = (migration migratingOnPostgresql).serviceConfig; in service.Type == "oneshot" && service.User == "haystack" && service.DynamicUser
+        && service.TimeoutStartSec == "infinity" && !(service ? RemainAfterExit) && !(service ? Restart)
+        # Before the command, the question to the manager about the server's unit and the other two, and the mark's place.
+        && lib.hasSuffix "-migrate-store-while-the-server-is-stopped /run/haystack-migrating" service.ExecStartPre
+        && service.User == (units migratingOnPostgresql).haystack.serviceConfig.User);
+    # The way back: revert-store on the same file, with --target-unreachable after the file in the one unit that is
+    # named for it and in no other; otherwise each is the migration's unit, command for command and line for line.
+    revert-units-command = (transferOf "revert-store" migratingOnPostgresql).serviceConfig.ExecStart == "${package} revert-store ${rendered migratingOnPostgresql}"
+      && (transferOf "revert-store-target-unreachable" migratingOnPostgresql).serviceConfig.ExecStart == "${package} revert-store ${rendered migratingOnPostgresql} --target-unreachable"
+      && lib.all ({ config, heap ? "" }: everyTransfer (name: let unit = transferOf name config; in
+          unit.serviceConfig.ExecStart == "${package}${heap} ${transfers.${name}} ${rendered config}${transferOptions name}"
+          && lib.hasSuffix "-${name}-while-the-server-is-stopped /run/${marks.${name}}" unit.serviceConfig.ExecStartPre
+          # (Each unit's mark: migration-unit-never-beside-the-server. The default in the place of a ClickHouse
+          # password whose file is gone: below.)
+          && builtins.removeAttrs unit.serviceConfig [ "ExecStart" "ExecStartPre" "RuntimeDirectory" "SetCredential" ] == builtins.removeAttrs (migration config).serviceConfig [ "ExecStart" "ExecStartPre" "RuntimeDirectory" ]
+          # (What each is ordered after: migration-unit-after-both-stores.)
+          && builtins.removeAttrs unit.unitConfig [ "Description" "After" "Wants" ] == builtins.removeAttrs (migration config).unitConfig [ "Description" "After" "Wants" ]
+          && lib.hasPrefix "Haystack " unit.description && lib.hasSuffix " (an operator starts it; refused while haystack.service runs)" unit.description))
+        [ { config = migratingOnPostgresql; } { config = migratingOnClickhouse; } { config = migratingBounded; heap = " -Xmx256m"; } { config = migratingExternal; } ]
+      && lib.unique (map (name: (transferOf name migratingOnPostgresql).description) transferNames) == map (name: (transferOf name migratingOnPostgresql).description) transferNames
+      # The unit named for an unreachable target, and it alone, has a default for the ClickHouse password's credential,
+      # which systemd takes where the file cannot be loaded: two lines (the escape is systemd's), so no password. Not
+      # where the ClickHouse section names no password file.
+      && lib.all (config: (transferOf "revert-store-target-unreachable" config).serviceConfig.SetCredential
+            == "clickhouse-password:absent\\nThe file of the ClickHouse password was not there when this unit started. This is no password, and revert-store takes it as a target that was not reached."
+          && lib.all (name: !((transferOf name config).serviceConfig ? SetCredential)) [ "migrate-store" "revert-store" ]
+          && !((units config).haystack.serviceConfig ? SetCredential) && !((units config).haystack-setup.serviceConfig ? SetCredential))
+        [ migratingOnPostgresql migratingOnClickhouse migratingBounded ]
+      && everyTransfer (name: !((transferOf name migratingExternal).serviceConfig ? SetCredential));
+    # What it loads: everything the server loads and the password of the store that is not selected, whichever store
+    # is; the units that set up and serve still load the selected store's alone.
+    migration-unit-credentials = lib.all (case: (migration case.config).serviceConfig.LoadCredential
+          == [ "haystack-hash-operator-browser:/run/secrets/human-sha" "haystack-hash-w-agent-default:/run/secrets/agent-sha" ] ++ case.passwords)
+        (let postgresqlFirst = [ "database-password:/run/secrets/haystack-database" "clickhouse-password:/run/secrets/haystack-clickhouse" ];
+          in [ { config = migratingOnPostgresql; passwords = postgresqlFirst; } { config = migratingBounded; passwords = postgresqlFirst; }
+            { config = migratingOnClickhouse; passwords = lib.reverseList postgresqlFirst; } ])
+      && credentials migratingOnPostgresql == credentials onPostgresql && named "clickhouse-password:" migratingOnPostgresql == [ ]
+      && credentials migratingOnClickhouse == credentials withDatabase && named "database-password:" migratingOnClickhouse == [ ]
+      && text migratingOnPostgresql "haystack-setup.service" == text onPostgresql "haystack-setup.service"
+      && text migratingOnClickhouse "haystack-setup.service" == text withDatabase "haystack-setup.service";
+    # What starts it: nothing. No target or unit wants or requires it, and an activation leaves it as it is.
+    migration-unit-wanted-by-nothing = lib.all (config: starters config == [ ] && everyTransfer (name: let unit = transferOf name config; in unit.wantedBy == [ ] && unit.requiredBy == [ ]
+        && !unit.restartIfChanged && !(lib.hasInfix "[Install]" config.systemd.units."haystack-${name}.service".text))) migrating;
+    # What it is ordered after: both stores' readiness units, which a start brings up (Wants) and whose restart does
+    # not start a run again (no Requires, BindsTo or PartOf); nothing where the host provisions neither store.
+    migration-unit-after-both-stores = lib.all (config: (migration config).after == [ postgresql.readinessUnit keyUnit ] && (migration config).wants == [ postgresql.readinessUnit keyUnit ]
+          && (transferOf "revert-store" config).after == (migration config).after && (transferOf "revert-store" config).wants == (migration config).wants
+          # The unit named for an unreachable target: PostgreSQL's alone. Nothing of it names a unit of the ClickHouse
+          # side, which a start of it therefore neither brings up nor waits for.
+          && (transferOf "revert-store-target-unreachable" config).after == [ postgresql.readinessUnit ] && (transferOf "revert-store-target-unreachable" config).wants == [ postgresql.readinessUnit ]
+          && !(lib.hasInfix "ponygirls-clickhouse" config.systemd.units."haystack-revert-store-target-unreachable.service".text))
+        [ migratingOnPostgresql migratingOnClickhouse migratingBounded ]
+      && everyTransfer (name: (transferOf name migratingExternal).after == [ ] && (transferOf name migratingExternal).wants == [ ])
+      && lib.all (config: everyTransfer (name: let unit = transferOf name config; in unit.requires == [ ] && unit.requisite == [ ] && unit.bindsTo == [ ] && unit.partOf == [ ] && unit.before == [ ])) migrating;
+    # Never beside the server, nor beside each other: each of the four units has a runtime directory of its own, the
+    # three's each of another name and kept over nothing. Each of the three asserts that the server's and the three's
+    # are absent (its own among them: only a run by hand makes that while the unit is down); the server's unit asserts
+    # that the three's are absent. No Conflicts: a start of one stops nothing.
+    migration-unit-never-beside-the-server = lib.all (config:
+        everyTransfer (name: (transferOf name config).unitConfig.AssertPathExists == [ "!/run/haystack-serving" ] ++ absent
+          && (transferOf name config).serviceConfig.RuntimeDirectory == marks.${name} && (transferOf name config).conflicts == [ ]
+          && !((transferOf name config).serviceConfig ? RuntimeDirectoryPreserve))
+        && lib.unique (builtins.attrValues marks ++ [ "haystack-serving" ]) == builtins.attrValues marks ++ [ "haystack-serving" ]
+        && (units config).haystack.unitConfig.AssertPathExists == absent && (units config).haystack.serviceConfig.RuntimeDirectory == "haystack-serving"
+        # The server's mark outlives its automatic restarts, and its own condition, which tests the three marks, is
+        # tested at each of them.
+        && (units config).haystack.serviceConfig.RuntimeDirectoryPreserve == "restart"
+        && (units config).haystack.serviceConfig.ExecCondition == noMark
+        && (units config).haystack.conflicts == [ ])
+      migrating
+      # The server's unit is otherwise the unit it is without the option.
+      && without (map (line: "AssertPathExists=${line}") absent ++ [ "RuntimeDirectory=haystack-serving" "RuntimeDirectoryPreserve=restart"
+          "ExecCondition=${noMark}" ]) migratingOnPostgresql "haystack.service" == without [ ] onPostgresql "haystack.service"
+      && text migratingOnPostgresql "haystack.service" != text onPostgresql "haystack.service";
+    # The heap bound: no argument without the option; with it `-Xmx<n>m` before serve and before migrate-store (and
+    # before revert-store: revert-units-command), and not before check-config and migrate; the configuration file
+    # does not hold it.
+    heap-unbounded-by-default = lib.all (config: (units config).haystack.serviceConfig.ExecStart == "${package} serve ${rendered config}")
+      [ onClickhouse withDatabase onPostgresql alone external everything migratingOnPostgresql migratingOnClickhouse ];
+    heap-bound = (units bounded).haystack.serviceConfig.ExecStart == "${package} -Xmx256m serve ${rendered bounded}"
+      && (units migratingBounded).haystack.serviceConfig.ExecStart == "${package} -Xmx256m serve ${rendered migratingBounded}"
+      && (migration migratingBounded).serviceConfig.ExecStart == "${package} -Xmx256m migrate-store ${rendered migratingBounded}"
+      && text bounded "haystack-setup.service" == text onPostgresql "haystack-setup.service" && !(lib.hasInfix "-Xmx" (text bounded "haystack-setup.service"))
+      && rendered bounded == rendered onPostgresql && rendered migratingBounded == rendered onPostgresql
+      && without [ "ExecStart=${package} -Xmx256m serve ${rendered bounded}" ] bounded "haystack.service" == without [ "ExecStart=${package} serve ${rendered onPostgresql}" ] onPostgresql "haystack.service";
+    heap-values = lib.all (megabytes: typeRefused (stubbed { database = postgresql; maxHeapMb = megabytes; }).smind.services.haystack.maxHeapMb) (heapValues.refused ++ [ "256m" 256.5 ])
+      && lib.all (megabytes: (stubbed { database = postgresql; maxHeapMb = megabytes; }).smind.services.haystack.maxHeapMb == megabytes) (heapValues.admitted ++ [ null ]);
+    # What the options refuse of the migration: the unit asked for without both sections.
+    refuses-migration-without-both-sections = failures (stubbed { database = postgresql; migrateStore.enable = true; }) == [ bothSectionsMessage ]
+      && failures (stubbed { storage = "clickhouse"; clickhouse = connection; migrateStore.enable = true; }) == [ bothSectionsMessage ]
+      && failures (stubbed { database = postgresql; clickhouse = connection; migrateStore.enable = true; }) == [ ]
+      && failures (stubbed { storage = "clickhouse"; database = postgresql; clickhouse = connection; migrateStore.enable = true; }) == [ ];
+    # A `clickhouse` section that names the managed key of another service: the key that service's own store section
+    # names, under either provider. Not a key of a service that is not enabled, and not a server the host does not
+    # provision.
+    refuses-the-key-of-another-service = failures (beside (manureOn "ponygirls-database-manure.service") { clickhouse = keyed "manure"; }) == [ (otherKeyMessage "manure" "manure") ]
+      && failures (beside (manureOn "ponygirls-database-manure.service") { clickhouse = keyed "manure"; migrateStore.enable = true; }) == [ (otherKeyMessage "manure" "manure") ]
+      && failures (beside (manureOn "ponygirls-clickhouse-database-files.service") { storage = "clickhouse"; clickhouse = keyed "files"; }) == [ (otherKeyMessage "files" "manure") ]
+      && failures (beside (manureOn "ponygirls-database-shared.service" // { chronicle = { enable = true; database.readinessUnit = "ponygirls-database-shared.service"; }; }) { clickhouse = keyed "shared"; })
+        == [ (otherKeyMessage "shared" "chronicle and manure") ]
+      && failures (beside (manureOn "ponygirls-database-manure.service") { clickhouse = keyed "haystack"; migrateStore.enable = true; }) == [ ]
+      && failures (beside { manure = { enable = false; database.readinessUnit = "ponygirls-database-manure.service"; }; } { clickhouse = keyed "manure"; }) == [ ]
+      && failures (beside (manureOn null) { clickhouse = keyed "manure"; }) == [ ]
+      && failures (beside (manureOn "ponygirls-database-manure.service") { clickhouse = connection // { readinessUnit = null; }; }) == [ ]
+      && failures (beside (manureOn "manure-database.service") { clickhouse = connection // { readinessUnit = "manure-database.service"; }; }) == [ ]
+      && failures (beside { } { clickhouse = keyed "manure"; }) == [ ];
     accepts-types = lib.all (member: lib.all (value: !(memberRefused member value) && failures (selecting { ${member} = value; }) == [ ]) values.${member}.admitted) [ "database" "user" "startWaitMs" ]
       && lib.all (change: !(typeRefused (section (selecting change))) && failures (selecting change) == [ ]) [ { passwordFile = null; } { readinessUnit = null; } ];
   };
@@ -163,6 +335,9 @@ in
   renderings = lib.mapAttrs (_: rendered) selections;
   # For haystack-module-config: each configuration with the credentials its unit loads.
   native = lib.mapAttrs (_: config: { configuration = rendered config; credentials = credentials config; }) (selections // { inherit everything; });
+  # And the migration's unit: the same file with what that unit loads, and its command line.
+  migrations = lib.mapAttrs (_: config: { configuration = rendered config; credentials = (migration config).serviceConfig.LoadCredential; command = (migration config).serviceConfig.ExecStart; })
+    { inherit migratingOnPostgresql migratingOnClickhouse migratingBounded; };
   expected = {
     passwordFile = "$CREDENTIALS_DIRECTORY/clickhouse-password";
     databasePasswordFile = "$CREDENTIALS_DIRECTORY/database-password";

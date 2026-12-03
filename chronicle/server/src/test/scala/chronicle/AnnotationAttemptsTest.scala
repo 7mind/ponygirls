@@ -8,6 +8,9 @@ import java.util.UUID
 import scala.concurrent.duration.*
 
 abstract class AnnotationAttemptsContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   def withFixture(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private val reason="annotation-partition-incomplete"
   private val lease=300
@@ -16,7 +19,7 @@ abstract class AnnotationAttemptsContract(adapter: StoreAdapter) extends munit.F
   private def expire(f: ContractStore): Unit = f.advance((lease+1).seconds)
   private def key(c: Claim,window: Int): CheckpointKey = IndexCheckpoints.key(c,IndexingStage.Annotation,window,0,"synthetic-policy",Json.fromInt(window))
 
-  test("BG/GoodCommunication: validation reservations and idempotent rejection records survive reclaim without extending an old fence") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("BG/GoodCommunication: validation reservations and idempotent rejection records survive reclaim without extending an old fence") { withFixture { f =>
     f.archive.ingest("a",Fixtures.snapshot()); val first=claim(f); val selected=key(first,0)
     assertEquals(f.archive.reserveAnnotation(first,selected),AnnotationReservation.Reserved(1))
     assertEquals(f.archive.rejectAnnotation(first,selected,1,reason),1)
@@ -35,7 +38,7 @@ abstract class AnnotationAttemptsContract(adapter: StoreAdapter) extends munit.F
     assertEquals(f.archive.rejectAnnotation(next,key(next,0),2,reason),2)
     assertEquals(f.archive.reserveAnnotation(next,key(next,1)),AnnotationReservation.Reserved(1))
   }}
-  test("BG/GoodCommunication: a crash after the fifth rejection cannot create another provider authorization") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("BG/GoodCommunication: a crash after the fifth rejection cannot create another provider authorization") { withFixture { f =>
     f.archive.ingest("a",Fixtures.snapshot()); val first=claim(f)
     (1 to AnnotationAttempts.rejectionLimit).foreach { attempt =>
       assertEquals(f.archive.reserveAnnotation(first,key(first,0)),AnnotationReservation.Reserved(attempt))
@@ -48,7 +51,7 @@ abstract class AnnotationAttemptsContract(adapter: StoreAdapter) extends munit.F
     assertEquals(f.failureStage(next.jobId),Some(IndexingStage.Annotation))
     assertEquals(f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300),None)
   }}
-  test("BG/GoodCommunication: explicit retry resets only the budget epoch and preserves accepted checkpoints") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("BG/GoodCommunication: explicit retry resets only the budget epoch and preserves accepted checkpoints") { withFixture { f =>
     val receipt=f.archive.ingest("a",Fixtures.snapshot()); val first=claim(f)
     val accepted=key(first,1); val output=Json.obj("accepted"->Json.True)
     f.archive.checkpoint(first,accepted,output)
@@ -66,7 +69,7 @@ abstract class AnnotationAttemptsContract(adapter: StoreAdapter) extends munit.F
     assertEquals(f.archive.reserveAnnotation(recompute,key(recompute,0)),AnnotationReservation.Reserved(1))
     assertEquals(f.archive.checkpoint(recompute,key(recompute,1)),None)
   }}
-  test("BG/GoodCommunication: infrastructure interruptions and validation rejections have separate bounded budgets") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("BG/GoodCommunication: infrastructure interruptions and validation rejections have separate bounded budgets") { withFixture { f =>
     f.archive.ingest("a",Fixtures.snapshot())
     (1 until Jobs.attemptLimit).foreach { attempt =>
       val current=claim(f)
@@ -83,7 +86,7 @@ abstract class AnnotationAttemptsContract(adapter: StoreAdapter) extends munit.F
     f.archive.fail(last,AnnotationAttempts.exhaustedCode,IndexingStage.Annotation)
     assertEquals(f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300),None)
   }}
-  test("BG/GoodCommunication: competing reservations remain unique and the independent authorization backstop is finite") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("BG/GoodCommunication: competing reservations remain unique and the independent authorization backstop is finite") { withFixture { f =>
     f.archive.ingest("a",Fixtures.snapshot()); val current=claim(f); val selected=key(current,0)
     val results=List.fill(AnnotationAttempts.reservationLimit+2)(IO.blocking(f.archive.reserveAnnotation(current,selected))).parSequence.unsafeRunSync()
     val reserved=results.collect { case AnnotationReservation.Reserved(attempt) => attempt }.sorted
@@ -92,7 +95,7 @@ abstract class AnnotationAttemptsContract(adapter: StoreAdapter) extends munit.F
     f.archive.fail(current,AnnotationAttempts.reservationExhaustedCode,IndexingStage.Annotation)
     assertEquals(f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300),None)
   }}
-  test("BG/GoodCommunication: invalid keys, reasons and absent reservations fail closed without spending a budget") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs)("BG/GoodCommunication: invalid keys, reasons and absent reservations fail closed without spending a budget") { withFixture { f =>
     f.archive.ingest("a",Fixtures.snapshot()); val current=claim(f); val selected=key(current,0)
     assertEquals(intercept[DomainError](f.archive.reserveAnnotation(current,selected.copy(stage=IndexingStage.Embedding))).code,"internal")
     assertEquals(intercept[DomainError](f.archive.rejectAnnotation(current,selected,1,reason)).code,"internal")
@@ -125,3 +128,4 @@ final class PostgresAnnotationAttemptsTest extends AnnotationAttemptsContract(Po
     }
   }
 }
+final class ClickHouseAnnotationAttemptsTest extends AnnotationAttemptsContract(chronicle.storage.clickhouse.ClickHouseAdapter)

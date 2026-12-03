@@ -60,6 +60,32 @@ object BearerForm {
   }
 }
 
+/** What an installation of the declared directory does to the sessions (design `20261201-1843`, 2.9). */
+enum AccountInstallation {
+  /** The standard. An installation that changes its scope (the declared owners and the owners with a fingerprint
+    * row) removes the sessions of that scope that are not live; the sessions of every other owner, an imperative
+    * account's among them, are never touched, and an installation that finds every fingerprint current reads no
+    * session. */
+  case Scoped
+  /** Besides what `Scoped` does, an installation ends every stored session that is not live under the merged
+    * directory: the declared users being installed and, while the imperative accounts are on, the active imperative
+    * accounts. That is a session whose owner is not of standing in that directory, whose password identity is not
+    * its owner's, or whose end has passed by the store's clock. With the accounts off no imperative account is in
+    * the directory, and their sessions end; with them on, the session of an active imperative account stays. Such an
+    * installation is given whether the imperative accounts are on (`AccountStore.install`, the storages' `checked`
+    * installations): one that is not given it (`AccountStore.installDeclared`, `AccountSql.reconcile`) is refused
+    * `config` under this rule, before anything is read.
+    *
+    * '''What it reads and what it holds.''' The sessions are read once under the directory's exclusion; the owners
+    * of those that are not live then join the installation's one call of the lock order, and the sessions are read
+    * again and judged under it. So a session is ended only under its owner's exclusion, and a session that a unit
+    * of another owner makes after the first reading, for an owner the installing process does not have of standing,
+    * is not judged by this installation: a service that needs such a sign-in refused gates it by state the
+    * installing unit writes (`AccountEffects.installing`). An installation that finds nothing to end reads the
+    * sessions once and takes no owner's exclusion for them. */
+  case Sweeping
+}
+
 /** The choices of one service about its tokens, given where the service builds its account storage (`AccountSql.under`,
   * `SharedAccountStorage`, `MemoryAccountStorage`, the ClickHouse storage). There is no default: a service states every
   * rule, or [[AccountRules.standard]], which the entry points without rules mean.
@@ -68,7 +94,7 @@ object BearerForm {
   *    in their order and answers them unchanged; it compares no scope and derives no right from one. Whatever the rule
   *    says, a list is one to sixteen distinct non-empty texts without control characters ([[AccountScopes.wellFormed]]).
   *    A list the rule refuses is `invalid`, before any lock and any write.
-  *  - `tokenIds`, `ownerTokens`, `bearerForm`: see each.
+  *  - `tokenIds`, `ownerTokens`, `bearerForm`, `installation`: see each.
   *
   * No rule value changes these: the name of an issued token is 1 to 128 characters, none of them a control character
   * (another name is `invalid` before anything is written; the name of a token that configuration manages is kept as
@@ -77,10 +103,11 @@ object BearerForm {
   * (an issue beyond it is `invalid`); a token that configuration manages is not revoked (`forbidden`) and is neither
   * revoked for its owner's state nor removed with the revoked ones; a session is live only before its end, by the
   * store's clock, and no operation gives a session an end. */
-final case class AccountRules(scopes: Vector[String] => Boolean, tokenIds: TokenIds, ownerTokens: OwnerTokens, bearerForm: BearerForm)
+final case class AccountRules(scopes: Vector[String] => Boolean, tokenIds: TokenIds, ownerTokens: OwnerTokens, bearerForm: BearerForm,
+  installation: AccountInstallation)
 object AccountRules {
   /** The rules of a service with one authority, as the library was before a service could state another: tokens carry
     * `AccountScopes.Api` and no other list, ids are `issued-<uuid>`, an owner that is not eligible has its tokens
-    * revoked, and only a canonical secret is looked up. */
-  val standard: AccountRules = AccountRules(_ == AccountScopes.Api, TokenIds.Prefixed, OwnerTokens.Revoked, BearerForm.Canonical)
+    * revoked, only a canonical secret is looked up, and an installation touches the sessions of its scope alone. */
+  val standard: AccountRules = AccountRules(_ == AccountScopes.Api, TokenIds.Prefixed, OwnerTokens.Revoked, BearerForm.Canonical, AccountInstallation.Scoped)
 }

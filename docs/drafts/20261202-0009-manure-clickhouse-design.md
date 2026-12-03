@@ -1891,3 +1891,103 @@ reconciliation) each as a decision. Q-M2 (uploads as built), Q-M5 (the exact sem
 by an upload whose repair does not fit a unit) and Q-M8 (a longer poll interval) together, as costs the integrator
 accepts as recommended unless the owner objects. The cleaner's pass over `live/` (2.6) as a defect of today's
 service on PostgreSQL, by itself. The plan's "Owner decisions" records the numbers they get and the answers.
+
+## 15. What slices S2-ML and M-C1 built and left (added by the integrator, 2026-12-02; binding on S2-PM and the storage slices)
+
+**S2-ML (Q300; `RootLease` kinds in `manure/server`, merged with S2-ML-2).** The lease has two kinds; `lease()` goes
+on making the exclusive one, whose code is the lines it was; no caller asks for the shared kind yet (S2-PM's wiring
+does). 52 scenarios (32 of before, 15 of the lease, 5 of the cleaner) pass on the JVM and in the static native probe.
+What 2.2 and the row S2-ML do not say, and the code does:
+
+1. **Once a close has marked the lease, a thread that is not inside is refused at once with
+   `ClosedChannelException` while the close still waits; a caller takes it as the lease closed.** A body's own second
+   entry is still admitted while the close waits.
+2. **A close asked from inside a body of the lease, or with the directory's monitor held, is refused with
+   `IllegalStateException` and leaves the lease open, where the exclusive kind's close from its own body succeeds; a
+   fixture closes a shared lease outside every body.**
+3. **A shared close must not be asked with any caller-held monitor that a body in progress needs, a
+   `ConfinedFile`'s included** (a caller that holds `file.synchronized` while closing waits for a body that is
+   blocked in `file.write()` on that monitor). The lease does not track file monitors: this is a rule for callers,
+   stated in the Scaladoc and the README. **Binds S2-PM's wiring and every fixture that closes a shared lease.**
+4. **An interrupted close restores the interrupt with no monitor of the lease or of the directory held, after the
+   directory's count is back** (the second review's required change: with the overridable `Thread.interrupt()`
+   called under the entry-count monitor a closer's `Thread` subclass could deadlock against an exclusive body, and
+   an override that throws left the lease marked closing). The lease calls nothing of a caller's under either
+   monitor.
+5. **Not verified, to be read before S2-PM's wiring asks for the shared kind:** on the native image a monitor's wait
+   is implemented in Java (Substrate VM's `JavaMonitorQueuedSynchronizer.JavaMonitorConditionObject.await`, in
+   `lib/svm/builder/svm.src.zip` of the pinned GraalVM). If it re-asserts an interrupt that arrives after the signal
+   by calling `Thread.currentThread().interrupt()` once it has re-acquired the monitor, a closer of a `Thread`
+   subclass interrupted between the last body's `notifyAll` and the return of its wait has its `interrupt` called
+   with the counts' monitor held: item 4's cycle again. Then S2-PM does one of two things: the rule for callers gains
+   "the thread that asks for a shared close is not of a class whose `interrupt` or `isInterrupted` waits or throws"
+   and the Scaladoc's sentence is narrowed to what the lease itself calls; or the closer's wait is taken off the
+   monitor that entries take. The scenarios keep the body inside until the interrupt is consumed and never meet this
+   window.
+6. **Predates the slice and stands:** `cleanupChildren` iterates the caller's `Set` and `filesystemIdentityAt` calls
+   the caller's `Path` under the directory's monitor. S2-PM and the storage slices pass there only JDK collections
+   and paths of their own making.
+
+**M-C1 (Q306; the cleaner's quadratic pass).** `ConfinedDirectory.cleanupChildren` looks each directory entry up in
+a set of the kept names by its bytes (`RawName`: `Arrays.equals`, `Arrays.hashCode`); nothing is decoded or
+normalised; bounds, the order of removals, the sync and the returned count are as before. Measured on ext4 (JVM, the
+best of three, load 49 to 64): 10,000 kept entries 310 ms before and 13 ms after; 31,623 kept 2.97 s and 40 ms;
+100,000 kept 33.0 s and 140 ms; 10,000 with half removed 508 and 238 ms. 2.6's "The cleaner's pass over `live/`"
+reads with these figures: the pass is no longer what bounds the cleaner's unit at the sizes the design names. The
+measurement program is not in the tree (the raw outputs are the record).
+
+## 16. What slice G3+ built (added by the integrator, 2026-12-03; binding on S2-PM, S2-MT and the storage slices)
+
+G3+ with its follow-up G3+-2 (owner decision Q304; record of ports, section 12; `shared/service-auth/README.md`) is
+merged on the integration branch. Where the body above says otherwise, this section holds.
+
+- **2.4, as built.** `AuthTxn`'s one implementation is `StoreAuthTxn` (`manure/backend/src/main/scala/manure/Auth.scala`),
+  over `ponygirls.auth.AccountStore`. The facade is `AccountStore` itself, which the library gives for a unit the
+  caller runs on each store: `SharedAccountStorage.store(connection, history, rules, effects)` on PostgreSQL (the view
+  the storage gave its own units, on a connection the caller holds), `MemoryAccountRows.store` in memory (slice L2)
+  and `ClickHouseAccounts.writing` on the engine (slice S2-A). **Five members were added**, each stated by every store
+  and refused by a view that states nothing of it: `AccountStore.reconcile(users)`, `AccountReads.reconciled(users)`,
+  `AccountReads.live(users, owner, id, digest)`, `AccountStore.sessions(directory, ownerKey)` and
+  `AccountStore.installDeclared(declared)(users)`, to which `StoreAuthTxn.installDeclared` gives the keyed users by
+  name, so that they are mapped after the directory's lock and the collision check, as the port it replaced
+  evaluated its reconciliation. (The first form mapped them before: a failing start then sent 19 statements where
+  the base sends 21, and a declaration with a collision and an id that cannot be encoded got the other refusal.
+  Restored in G3+-2; a case of `AccountsContract` pins that both faults give `config`.) `live(users, credential)` and
+  `grant`, which L2 made public, judge a credential by the kind it says with one read; `AuthTxn.live` is asked with
+  an owner, an id and a digest (Manure's `Identity` has no kind) and reads the session, then the token, as before.
+  Two small members beside them: `Derived.isEmpty` (Q-M9) and `MemoryAccountRows.holdsNothing`. A view of
+  `AccountStore` that a later slice builds states all five, or Manure's start over it fails.
+- **The owner keys are Manure's and stay in Manure** (`OwnerKeys`, beside `StoreAuthTxn`): the library keeps a row
+  under the owner it is given, and `StoreAuthTxn` maps a user id to its key before every call of the declared path,
+  on every store, so the rows of a deployment are under the same keys on PostgreSQL, in memory and on ClickHouse, and
+  a migration carries them as they are (a key is a digest and cannot be mapped back). The imperative core's sessions
+  are the library's under that mapping (`sessions(directory, ownerKey)`). Manure's own in an account unit, which each
+  store gives `StoreAuthTxn`: the start-up of the account rows (the schema on PostgreSQL;
+  `ClickHouseAccounts.initialize` on the engine) and the creators' part of the identity history, a read of the
+  store's artifacts. `AccountReads.reconciled` has no caller until S2-PM.
+- **The hand-written `MemoryAuthTxn` is gone**; the in-memory leg is the library's logic over in-memory rows, with
+  Manure's own rows in a form that refuses what the tables refuse.
+- **Q-M9 is decided (b), owner decision Q304, and traced.** The unit of a declared sign-in that holds no derivation
+  reads what names the hash and nothing else (the password files and the directory, whose read of the imperative
+  users stays), so its reconciliation goes. The service knows the unit by `Derived.isEmpty`: a sign-in that holds no
+  derivation ends `DerivationRequired`, or is refused for its form, before any lock and any write, so nothing is
+  ever decided on a directory that was not reconciled. **The trace** (Manure's two account suites on PostgreSQL, 47
+  cases): 12 identical; 35 differ only in such units, 143 of them and 189 statements: in 140 the one read of the
+  fingerprints (a declared sign-in is 10 statements where it was 11); **in 3, the first sign-in after the declared
+  users or a password file changed, the reconciliation that the unit made and rolled back before, 16 or 17
+  statements each** (the directory's and the owners' locks, the fingerprints written, a session's deletion); the
+  deciding unit still makes it, once, and keeps it. That is Q304 as the owner wrote it; its count of statements had
+  been marked as inferred. Section 11's sentence on this ("neither was traced here") is superseded.
+- **The guard of Q266 in Manure's suites.** `AccountsContract` and `AccountHttpContract` run under the guard against
+  a password derivation inside a unit, and since G3+-2 their planes' test hasher is passed through
+  `UnitsOpen.hasher`, so that the guard sees every derivation and not PBKDF2 alone (a mutation that derives inside a
+  metadata transaction failed no case before and fails ten or more now). **`HttpContract` is not under the guard**
+  and gives its plane the unreported hasher: for S2-MT, which rewrites that fixture, to bring under it or to say
+  why not.
+- **One file outside the slice's modules**: `nix/pkg/chronicle/source.nix`, where the list of Manure's shared test
+  fixtures gains the account guard's two files, so that Manure's Nix checks see them.
+- **Row G3+ of section 9, "Verified by", as it was verified**: the two contracts on both stores (three cases added:
+  `live` by owner, id and digest at the port; a sign-in's two transactions at the port; both faults of a declaration
+  give `config`); the library's four account contract suites on PostgreSQL with the base's test sources over the
+  slice's main sources (three identical statement by statement, the plane's suite the same statements with 4 at
+  other places between units of two connections); on the merged tree the other services' suites (the Log).
