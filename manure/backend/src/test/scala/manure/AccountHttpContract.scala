@@ -913,24 +913,47 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       yield ()
     }
   }}
-  test("the account plane has the wiring's word on what a failure of the store is: the failure type the wiring names for its store is answered 503 with the plane's Retry-After, at the credential's unit and at the operation's, as the four classes are") { run { f =>
-    failing(f,manure.plugins.StorageWiring.laterParts(_ => ()),c => c).flatMap { (faults,h) =>
+  test("every 503 of the account plane carries the plane's Retry-After, whatever raised it, on routes that are no sign-in: a refusal of the store's admission, a failure of the type PostgreSQL's wiring names for its store, a refusal config or unavailable of the account rules, and a defect, each outside the dispatcher and inside it; and the request's time") { run { f =>
+    failing(f,LaterParts.classified,imperative(f)).flatMap { (faults,h) =>
       val unavailable = (503,failure("unavailable"),ComeBack,List.empty[String])
-      val owner = f.identity.userId
-      val own: Vector[Throwable] = StoreFaults.classes :+ new ponygirls.runtime.JdbcFailure("database-unavailable",Some("08006"))
+      val admin = "loginonly"
+      // What a unit of work can be ended with that is no class of a store's failure, each raised where the unit begins.
+      val causes: Vector[(String,Throwable)] = Vector(
+        "the admission is full" -> ponygirls.runtime.RuntimeFailure("admission-full"),
+        "the admission's wait ran out" -> ponygirls.runtime.RuntimeFailure("admission-timeout"),
+        "the admission is closed" -> ponygirls.runtime.RuntimeFailure("runtime-closed"),
+        "a failure of the JDBC runtime" -> new ponygirls.runtime.JdbcFailure("database-unavailable",Some("08006")),
+        "a refusal config of Manure's rules" -> DomainError("config"),
+        "a refusal config of the account library's" -> ponygirls.auth.AccountFailure("config"),
+        "a refusal unavailable of Manure's rules" -> DomainError("unavailable"),
+        "a refusal unavailable of the account library's" -> ponygirls.auth.AccountFailure("unavailable"),
+        "a defect" -> new IllegalStateException("a defect"))
       for
-        cookie <- signedIn(h)
+        cookie <- signedIn(h,admin)
         read = withCookie(request(Method.GET,Root),cookie)
-        out = actor(withCookie(json(request(Method.POST,Root + "/logout",None,Some(Origin)),"{}"),cookie),owner)
-        _ <- own.traverse_ { cause => for
-          account <- refusedAt(faults,h,0,cause,FaultPoint.Refused,read)
-          credential <- refusedAt(faults,h,0,cause,FaultPoint.Refused,out)
-          operation <- refusedAt(faults,h,1,cause,FaultPoint.Refused,out)
-          signIn <- refusedAt(faults,h,1,cause,FaultPoint.Refused,signInRequest("owner","fixture-password"))
-          _ <- IO(assertEquals(Vector(account,credential,operation,signIn),Vector((unavailable,1),(unavailable,1),(unavailable,2),(unavailable,2)),cause.toString))
-        yield () }
+        out = actor(withCookie(json(request(Method.POST,Root + "/logout",None,Some(Origin)),"{}"),cookie),admin)
+        indexing = withCookie(request(Method.GET,Root + "/indexing"),cookie)
+        profile = withCookie(request(Method.GET,Root + "/profile"),cookie)
+        // The first unit of each request is the credential's or the session's, outside the dispatcher; the second of
+        // the indexing read and of the profile is the dispatcher's own, whose refusals it answers itself.
+        places = Vector(("the account read",read,0),("a sign-out, the credential's unit",out,0),("a sign-out, its own unit",out,1),
+          ("the indexing read, the session's unit",indexing,0),("the indexing read, the dispatcher's unit",indexing,1),
+          ("the profile, the session's unit",profile,0),("the profile, the dispatcher's unit",profile,1))
+        _ <- causes.traverse_ { (cause,error) => places.traverse_ { (place,asked,skip) =>
+          refusedAt(faults,h,skip,error,FaultPoint.Refused,asked).map(seen => assertEquals(seen,(unavailable,skip+1),s"$place: $cause"))
+        }}
         still <- answer(h,read)
         _ <- IO(assertEquals(still._1,200))
+        // The request's time: a unit that never begins, so that the request can end by its time alone.
+        never = new Metadata:
+          def transaction[A](body: MetadataTxn => A): IO[A] = IO.never
+          def read[A](body: MetadataReads => A): IO[A] = IO.never
+        exclusion <- Semaphore[IO](1L)
+        slow = http(f,never,new Artifacts(never,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => imperative(f)(c).copy(requestTimeout=200.millis))
+        _ <- Vector("the account read" -> read,"a sign-out" -> out,"the indexing read" -> indexing,"the profile" -> profile).traverse_ { (place,asked) =>
+          answer(slow,asked).map((status,body,response) =>
+            assertEquals((status,body,headerValues(response,"Retry-After"),setCookies(response)),unavailable,s"$place: the request's time"))
+        }
       yield ()
     }
   }}
