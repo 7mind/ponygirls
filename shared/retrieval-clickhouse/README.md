@@ -123,7 +123,12 @@ decision Q295). `ClickHouseQueueSuite` holds what follows.
   a reader once found stays below every row put afterwards. The index's object keeps that bound in memory
   (`floor`), from what a unit of `index.units(engine)` found once it has ended well, and a claim declares the
   queue's table from it on: under at most 49 beginnings of keys, which cover the heads from the bound on and no
-  other. So a claim does not read the rows of jobs that were finished before the oldest row that is left; what was
+  other. The bound is kept with the head of the state it was learned at, and it is a bound for that state and the
+  later ones only: a unit declares the queue from it when its own state is at that head or after it, and asks the
+  whole queue otherwise (a unit that opened before the bound was learned and asks after it, as one poll of a process
+  beside another: the rows deleted between the two states lie below the bound and are in the earlier one). A unit
+  that took a row out of the queue before it asked leaves no bound. So a claim does not read the rows of jobs that
+  were finished before the oldest row that is left; what was
   put after that row is read with every version of it that `control` holds, until the engine collects. A new
   object (a start of the process) reads the whole queue once. A unit that failed moves nothing: it may have read its own deletes.
 - **What a claim sends**: the unit's opening read, the statement over the queue (and over the owners' preferences
@@ -633,7 +638,7 @@ of a source of three chunks in the same queue:
 
 By `scripts/measure-queue.sh call 100000 30` (`MeasureQueue`'s third section), 2026-12-03, the same server and host,
 through `index.units(engine)` with the engine's production bounds; the program waits while the 1-minute load is 64
-or more, and the load was 32 to 54 when each line was taken. Two namespaces of one database, written as the corpus of
+or more, and the 1-minute load was 32 to 42 when each line was taken (52 when the program began). Two namespaces of one database, written as the corpus of
 the section above, each read by an index's object of its own after that object's first poll: 100 000 sources that
 were all finished; and one job that cannot be claimed (its source expired and was not purged) queued before
 100 000 finished sources. Median / 90th percentile of 30 of each. "In a unit of the caller" is the poll as the
@@ -654,8 +659,10 @@ writers' queue. One host at one time, not a benchmark.
 
 - **A poll that finds nothing due holds the writers' queue for nothing.** It held it for 33 ms each half second
   here (7 %; 36 ms in "The worker's units, and what a poll reads") and for 183 ms once a job that cannot be claimed
-  precedes the history (37 %; 213 to 243 ms, 43 to 49 %, in the section above). Thirty polls were answered while
-  another caller's unit held the queue for one to six seconds.
+  precedes the history (37 %; 213 to 243 ms, 43 to 49 %, in the section above). Those two sections were taken at
+  a 1-minute load of 51 to 66 and this one at 32 to 42: where a poll in a unit of the caller is quicker here than
+  there, the host was quieter, and nothing in the poll changed. Thirty polls were answered while another caller's
+  unit held the queue for one to six seconds.
 - **The look costs what the poll cost.** It is the same two statements and reads the same rows, in the same time
   within the spread: the read moved out of the queue and did not shrink. Each poll still costs the server that
   read, and one of the engine's reading slots for as long: a fifth of a second each half second behind the pinned
@@ -736,7 +743,7 @@ they fail without its environment.
   second engine; a namespace as layout 1 left it, refused, migrated over two units and after an interruption, and
   claimed in the port's order. The same check of the queue runs after every case of the contract suites on this
   store (`OnClickHouse.afterEach`), over every namespace the case opened.
-- **The worker's poll** (`ClickHousePollSuite`, six cases, beside the contract's cases of a claim): the store's own
+- **The worker's poll** (`ClickHousePollSuite`, seven cases, beside the contract's cases of a claim): the store's own
   claim, read on the engine's wire and against a queue of writers that is held. A poll that finds nothing due, the
   store's and the worker's, in a queue that holds an expired source's job, a claimed job and a returned one: the
   opening read and the statement over the queue, in an engine whose writer has not registered and sends no block;
@@ -745,7 +752,10 @@ they fail without its environment.
   declares the queue from it. A job that the look found due and another caller's unit took before the unit that
   writes began (an effect of the case between the two units, `units(engine, found)`): the claim takes the next job,
   or none where the other unit took both, published the job or purged its source, and the jobs' attempts and fences
-  count each claim once. Two engines that poll one index, whose first looks find the same job: every due job is
+  count each claim once. Two polls of one process ordered around a commit (an effect of the case inside the look,
+  after its opening read and before it asks the queue): the first opens, a unit replaces the due job by another, the
+  second poll's look moves the bound past the first job, and the first poll, asked to go on, still finds a job due
+  at its own state, and its unit claims the job that replaced it. Two engines that poll one index, whose first looks find the same job: every due job is
   held by one claim. The look finds a job due exactly when a claim does, each asked at one state: a returned job
   before and at its retry time, a claimed job while its lease runs and once it has ended, an expired source, a job
   that fails at each of three attempts; in an account-controlled index a claimed job whose owner's preference
