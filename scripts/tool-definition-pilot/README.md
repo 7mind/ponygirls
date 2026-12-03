@@ -555,6 +555,33 @@ the decision with the same counts.
 and the checks are run again on that commit. **Limits known beforehand**: these four scenarios were in every batch,
 so this is a confirmation on seen requests; one response per session, as throughout; 36 sessions per cell.
 
+## Amendment 10 (2026-12-03, while the deciding run of amendment 9 was read; before the run it registers)
+
+Observation, exploratory. In the deciding run `claude-sonnet-5-5` wrote the arguments of a spawn with an advisory
+review as invalid JSON in 20 of 72 sessions with main's `spawn_agent` (1 of 20 over the earlier batches), in both
+texts of that tool alike. Looking for the cause, the experimenter ran that one scenario for that subject with main as
+it is against the final text, at the same time: 65 of 360 sessions against 99 of 360 (two-sided exact p 0.003). Two
+further runs put the difference on the search hub's package, not on the extensions (main's hub 27 and 17 of 216,
+the final one 62 and 54 of 216), and then did not show it (31 of 216 against 35 of 210). Runs of one text at
+different minutes differ by more than chance allows (54 of 216 and 35 of 210 for one text), so sessions of one
+process are not independent draws, and a process is the unit to count.
+
+**Run**, registered before it starts. `claude-sonnet-5-5` at `medium`, `spawn-reader-advisory-panel`, the final
+extensions in every cell, five search hubs: main's (M); the final one (F); the final one with main's
+`paper_research` (H1); the final one with main's `web_search` and `web_read` (H2); and H2 with the two phrases of
+main's text that call `objective` a question corrected (H3). Eight processes per hub, 72 sessions each, all forty
+started together.
+
+**Reading.** Per process, the share of sessions with a call whose arguments were not valid JSON. Two hubs are
+compared by the exact two-sided Mann-Whitney test on their eight shares, at 0.05.
+
+**Decision.** If F is not above M, no effect of the hub is shown and the final text stays. If F is above M: when H1
+is above M and H2 is not, the shortened text of the web tools carries it, and `web_search` and `web_read` take H3's
+text (main's, with `objective` corrected) if H3 is not above M, else main's text unchanged, with the defect of
+`objective` reported as open; when H2 is above M and H1 is not, the flat schema of `paper_research` carries it and
+stays, because without it Claude models cannot call that tool at all (0 of 12 against 12 of 12), and the cost is
+reported; otherwise the final text stays and the finding is reported as open, with the numbers.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
