@@ -89,3 +89,39 @@ test("approve/revise/blocked validate strictly; malformed output is distinct", (
   );
   assert.ok(blocked.ok);
 });
+
+test("an approval with an empty list of blockers is the approval without the key", () => {
+  const paths = new Set(["src/a.ts"]);
+  const checks = new Set(["check-1"]);
+  const advisory = { id: "A1", target: "src/a.ts:1", problem: "name is unclear", requiredChange: "rename it", evidenceRefs: ["c-1:src/a.ts"] };
+  const submission = { schemaVersion: 1, candidateId: "c-1", decision: "approve", advisories: [advisory] };
+  const withoutKey = validateGateDecision(submission, "c-1", paths, checks);
+  assert.ok(withoutKey.ok);
+  const emptyList = validateGateDecision({ ...submission, blockers: [] }, "c-1", paths, checks);
+  assert.ok(emptyList.ok, emptyList.ok ? "" : emptyList.error.message);
+  assert.deepEqual(emptyList.decision, withoutKey.decision);
+  assert.deepEqual(emptyList.decision, { schemaVersion: 1, candidateId: "c-1", decision: "approve", advisories: [advisory] });
+  assert.equal(Object.hasOwn(emptyList.decision, "blockers"), false);
+});
+
+test("an approval whose blockers is a non-empty list or not a list is refused with the message for blockers", () => {
+  const paths = new Set(["src/a.ts"]);
+  const checks = new Set(["check-1"]);
+  const blocker = { id: "F", target: "t", problem: "p", requiredChange: "c", evidenceRefs: ["c-1:src/a.ts"] };
+  const refused: [string, unknown][] = [
+    ["a list of one blocker", [blocker]],
+    ["a list of one entry that is not a finding", [{}]],
+    ["null", null],
+    ["false", false],
+    ["a string", "none"],
+    ["an empty string", ""],
+    ["a number", 0],
+    ["an object", {}],
+    ["an object with a length of 0", { length: 0 }],
+  ];
+  for (const [what, blockers] of refused) {
+    const res = validateGateDecision({ schemaVersion: 1, candidateId: "c-1", decision: "approve", blockers, advisories: [] }, "c-1", paths, checks);
+    assert.equal(res.ok, false, what);
+    if (!res.ok) assert.match(res.error.message, /approve must not carry blockers/, what);
+  }
+});
