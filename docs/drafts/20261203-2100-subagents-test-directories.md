@@ -44,12 +44,13 @@ test process's exit is the one moment at which no test still uses it. Rejected: 
 use (237 uses of `mkSup` in 30 test files, each with its own notion of when it is done); a runner that
 gives every run a temporary directory and removes it (it covers only runs through that runner).
 
-**Limits, measured after the unit (see 4).** The handler runs when the process emits its exit
-event. It does after tests that pass or fail, after an error thrown inside a test, after an error in
-a timer outside any test, and after an error at the top level of a file that registers no test. It
-does not when the process is killed by a signal, and not after an error thrown at the top level of a
-file that has registered tests: Node's test harness then ends the process without the exit event (a
-plain `node <file>` ends with status 7). In both cases the directories stay, as before the unit.
+**Limits, measured after the unit (see 4; Node 24.22).** The handler runs when the process emits its
+exit event. It does after tests that pass or fail, after an error thrown inside a test, after an
+error in a timer outside any test, and after an error at the top level of a file that registers no
+test. It does not when the process is ended by a signal (SIGTERM, SIGINT and SIGKILL were run), and
+not after an error thrown at the top level of a file that has registered tests: that process ends
+without the exit event, with status 1 under the test runner and 7 under a plain `node <file>`. Why
+was not read in Node's source. In these cases the directories stay, as before the unit.
 
 **Not changed.** The other 275 calls of `mkdtempSync` in the tests, whose directories do not remain.
 Production code. What any test asserts.
@@ -76,8 +77,11 @@ line with the imports it made unused; approved by its review gate in one round w
   a timer outside any test, nothing; with an error at the top level of a file that registers no
   test, nothing. With an error at the top level of a file that has registered tests, the two
   directories made before it stay: the process ends without its exit event (status 7 under a plain
-  `node <file>`). The reviewer had read that an uncaught error emits the event; for this one form
-  it does not. Section 2 states the limit.
+  `node <file>`). The reviewer had read that an uncaught error emits the event, and the coordinator
+  had expected it (his probe printed "expected: nothing left" before that run); for this one form
+  it does not. A process that sends itself SIGTERM, SIGINT or SIGKILL after the helper made a
+  directory, run after the merge: no exit event, the directory stays. Section 2 states both limits,
+  and the helper's header comment names them since the commit that added this sentence.
 - **A removal that fails** (a directory holding a file inside a directory that is not writable): one
   line on the standard error stream, read through a pipe, with the path and `EACCES`; the two other
   directories of the process are removed; the exit status stays 0.

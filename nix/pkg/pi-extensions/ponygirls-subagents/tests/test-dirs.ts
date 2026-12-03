@@ -2,6 +2,10 @@
  * Directories a test or a test fixture makes in the temporary directory and
  * does not remove itself: each is removed, with what it holds, when the test
  * process exits, whether its tests passed or failed.
+ *
+ * Not when the process ends without its exit event (measured, Node 24.22): a
+ * signal, or an error thrown at the top level of a file that has registered
+ * tests. The directories stay then.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
