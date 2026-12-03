@@ -1,6 +1,6 @@
 ---
 name: manure
-description: Host files and directories on Manure via CLI or MCP stdio. Prefer for human-facing artifacts such as reports, slides, diagrams and terminal recordings. Use to record and share CLI/TUI demos with asciinema, or to upload, fetch, list, search, inspect and delete artifacts and rotate external passwords.
+description: Store, find and share files and directories on Manure (CLI or MCP). Use before producing a report, plan, mock-up or data bundle to find an earlier one; to publish deliverables; to keep evidence, logs and data too large for Haystack; to hand work to another session; to record terminal demos.
 ---
 
 # manure skill
@@ -29,10 +29,42 @@ cannot follow Markdown hyperlinks.
 ## Triggers
 
 - Producing a human-facing artifact, even without an explicit upload request.
+- About to write a report, plan or review that may already exist.
+- Need the logs or data behind an earlier claim.
+- Handing work to another session or agent.
+- A result too large for Haystack.
 - Demonstrating a CLI command or a terminal UI workflow with a replayable recording.
 - "upload this file/dir", "share a static site", "publish artifacts"
 - "fetch/download artifact <id>", "unlock external link"
 - "list/inspect/delete artifacts", "rotate external password", "whoami"
+
+## Artifacts as memory
+
+An artifact stays after the session that made it (until its expiry, if it has
+one), and every registered user can find it. `<level>` below is `internal`,
+`external` or `public`, chosen by the publication rules above.
+
+- Find an earlier report before writing one:
+  `manure search '<words> tag:<ticket>'`, then `manure fetch <id> <dir>` and
+  read the files.
+- A new version that supersedes an earlier one (an artifact cannot be changed):
+  `manure upload report.md --access <level> --name '<title>' --tag report --tag series=<slug> --tag supersedes=<old id>`.
+- The evidence behind a Haystack record (logs, command output):
+  `manure upload evidence/ --access <level> --name '<what it shows>' --tag evidence --tag <ticket>`,
+  then put the artifact ID and URL into the record.
+- Data and logs over 1 MiB, which a Haystack record cannot hold:
+  `manure upload results.csv --access <level> --name '<title>' --tag dataset`.
+- A handoff bundle, a directory whose `README.md` says where the work stands
+  (the directory's page renders it below the listing):
+  `manure upload handoff/ --access <level> --name '<ticket>: handoff' --tag <ticket>`.
+- A mock-up to show before an interface change:
+  `manure upload mockup/ --access <level> --name '<title>' --tag mockup`.
+
+Tags: what it is (`report`, `plan`, `evidence`, `dataset`, `mockup`, `demo`),
+the ticket ID exactly as its tracker writes it, `series=<slug>` on an artifact
+that will have versions and `supersedes=<old id>` on each new version. Add
+`--hostname "$(hostname -s)"` and `--project-path <root of the main checkout>`
+to every upload: see [Upload metadata](#upload-metadata).
 
 ## Setup (bearer, never manufacture values)
 
@@ -199,14 +231,18 @@ example above).
   Expiry cuts authorization immediately (410 authed / 404 anon+content);
   the sweeper deletes physically later.
 
-## Optional upload metadata
+## Upload metadata
 
-Attach metadata only when explicitly supplied: CLI repeatable `--tag`,
-`--hostname`, `--project-path`; MCP/Python `tags` (string array), `hostname`,
-`project_path`. Defaults are `[]`, `null`, `null`. Hostname/current directory
-are never inferred. Metadata is visible to authorized management/search users
-and included in the search-provider corpus; do not put secrets or sensitive
-local paths in it. Metadata cannot be patched; upload a new artifact to change it.
+Always describe an artifact: name, tags, hostname, project path. Search finds
+an artifact by these and by the file paths inside it; tags, hostname and
+project path cannot be added later. CLI: `--name`, repeatable `--tag`,
+`--hostname`, `--project-path`; MCP/Python: `name`, `tags` (string array),
+`hostname`, `project_path`. The client supplies none of them: without them the
+name is the source's name and the others are `[]`, `null`, `null`
+(hostname/current directory are never inferred). Metadata is visible to
+authorized management/search users and included in the search-provider corpus;
+do not put secrets or sensitive local paths in it. Metadata cannot be patched;
+upload a new artifact to change it.
 
 Values are preserved exactly, without trimming or normalization. Up to 32 unique
 case-sensitive nonblank tags (128 Unicode scalars each), optional nonblank
@@ -281,6 +317,23 @@ Generated external passwords appear on stdout in either format: do not log them.
   with the same precedence/ambiguity rules as the CLI.
 
 ### Search expressions
+
+Search finds an artifact by its name, tags, hostname, project path and the file
+paths inside it, never by file contents. Two recipes:
+
+- an earlier artifact on a subject, by words plus an exact tag:
+  `manure search '<words> tag:<ticket>'`;
+- the versions of a series, the latest first:
+  `manure search 'tag:series=<slug> sort:created_at direction:desc'`, which
+  finds the versions that carry the tag.
+
+Without an explicit `mode:`, any of `state:`, `sort:`, `expired:` and
+`direction:` selects the catalogue listing: the words then become one literal
+substring of name, ID, tags, hostname or project path (not of file paths), and
+`kind:` and `owner:` are refused. With an explicit retrieval mode those four
+fields are refused. The `total` of a semantic or hybrid result (`Count:` with
+scope `CandidateWindow`) is the size of the candidate window, not the number of
+matches; a lexical total (`ExactMatches`) is exact.
 
 CLI `manure search 'QUERY' [--limit N] [--cursor C] [--json]` and MCP `search`
 (required `query`, optional `limit` / `cursor`) share the dashboard query dialect,

@@ -32,6 +32,7 @@ let
           smind.hm.dev.llm.enable = lib.mkOption { type = lib.types.bool; default = false; };
           smind.hm.dev.llm.yolo.validatedSessionVariables = lib.mkOption { type = lib.types.attrsOf lib.types.str; default = { }; };
           smind.hm.dev.llm.pi.mcpServerOverrides = lib.mkOption { type = lib.types.attrsOf lib.types.attrs; default = { }; };
+          smind.hm.dev.llm.pi.subagentsAllowedTools = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
           smind.hm.dev.llm.assetBundles = lib.mkOption { type = lib.types.listOf lib.types.anything; default = [ ]; };
           home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; default = [ ]; };
           home.username = lib.mkOption { type = lib.types.str; default = "alice"; };

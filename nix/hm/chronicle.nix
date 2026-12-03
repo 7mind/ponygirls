@@ -165,6 +165,14 @@ in
         bearer_token_env_var = "CHRONICLE_TOKEN";
       };
       smind.hm.dev.llm.yolo.validatedSessionVariables.CHRONICLE_TOKEN = if cfg.tokenFile == null then "" else toString cfg.tokenFile;
+      # The line Pi lists the server by, in the place of the first line of the server's `instructions`.
+      smind.hm.dev.llm.pi.mcpServerOverrides.chronicle.description = lib.removeSuffix "\n" (builtins.readFile ./chronicle/listing.txt);
+      smind.hm.dev.llm.assetBundles = [
+        {
+          skills.recall-sessions = builtins.readFile ./chronicle/skills/recall-sessions.md;
+          context = [ (builtins.readFile ./chronicle/context.md) ];
+        }
+      ];
     })
     (lib.mkIf (cfg.collector.enable && pkgs.stdenv.hostPlatform.isLinux) {
       systemd.user.services.chronicle-collector = {
