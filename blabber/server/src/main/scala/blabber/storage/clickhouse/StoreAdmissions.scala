@@ -82,6 +82,8 @@ private[clickhouse] final class Places(config: AdmissionConfig) {
   /** The units that hold a place and those that wait for one. */
   private val admitted = new AtomicInteger(0)
   private val reserve = IO(if (admitted.incrementAndGet() > config.maxActive + config.maxQueued) { admitted.decrementAndGet(); throw RuntimeFailure(Places.Full) })
+  /** How many units hold a place or wait for one. */
+  def held: IO[Int] = IO(admitted.get)
   def run[A](work: IO[A]): IO[A] = Resource.make(reserve)(_ => IO(admitted.decrementAndGet()).void).surround {
     // Acquired cancelably: a unit that is cancelled, or that waited too long, holds no place.
     Resource.makeFull[IO, Unit](poll => poll(places.acquire).timeoutTo(config.queueTimeout, IO.raiseError(RuntimeFailure(Places.Timeout))))(_ => places.release).surround(work)

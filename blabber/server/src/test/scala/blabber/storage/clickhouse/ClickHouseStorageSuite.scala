@@ -11,6 +11,7 @@ import cats.syntax.all.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.CountDownLatch
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, Engines, Fault, FaultProxy, Held, KeyRange, TestDatabase, UnitLimits, Wire, WireAnswer, WireRequest}
+import ponygirls.runtime.{AdmissionConfig, RuntimeFailure}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 
@@ -244,6 +245,53 @@ final class ClickHouseStorageSuite extends ChatSuite {
     engine <- ClickHouseAdapter.engine(database, config.copy(endpoint = config.endpoint.copy(uri = proxy.uri)))
     built <- Resource.eval(migrated(engine))
   } yield (database, built, proxy)
+
+  // Real time: how long a unit waits for a place of the background's admission, given short through the storage's
+  // admissions; the production value is held by the next case.
+  test("the background is the same store behind an admission of its units that only read: with each of its places held by an open unit, one more read through it waits, while a read and a pull through chat are answered and a part of retention through the background commits; a read beyond those that may wait is refused admission-full at once; the one that waits fails admission-timeout when it has waited as long as the admission says, and not before; and when a place is free a read through the background is answered") {
+    val wait = 600.millis
+    val admissions = ClickHouseAdapter.Admissions.copy(background = AdmissionConfig(2, 1, wait))
+    run(ClickHouseAdapter.database.flatMap(ClickHouseAdapter.engine(_)).evalMap { engine =>
+      val built = ClickHouseAdapter.storage(engine, NoAccounts, admissions = admissions)
+      built.migrate.as(built)
+    }.use { storage =>
+      val gates = Vector.fill(2)(new Gate)
+      for {
+        alice <- storage.chat.transaction(session(_, "alice", "pi:a1"))
+        _ <- storage.chat.transaction(append(_, alice, "stored before", "r1"))
+        holding <- gates.traverse(gate => storage.background.read(_ => gate.pass()).start)
+        _ <- gates.traverse_(gate => awaited(gate.opened))
+        began <- IO.monotonic
+        waiting <- storage.background.read(_.roomIds).attempt.flatMap(outcome => IO.monotonic.map(outcome -> _)).start
+        _ <- eventually("a third unit of the background waits for a place")(storage.backgroundReads.map(_ == 3))
+        refused <- storage.background.read(_.roomIds).attempt
+        // Beside the background's held places: the requests' store reads and pulls, and the background's own unit that may write commits.
+        read <- storage.chat.read(_.roomIds)
+        pulled <- storage.chat.pull(SessionPull(MainRoom, "alice", "pi:a1", 1, 10, Start.plusSeconds(5), None), _ => ())
+        part <- storage.background.transaction(_.expire(MainRoom, Start.plusSeconds(10)))
+        timed <- waiting.joinWithNever
+        _ = assertEquals((refused.left.toOption, read, pulled.map(_.head), (part.messages, part.more), timed._1.left.toOption, timed._2 - began >= wait),
+          (Option[Throwable](RuntimeFailure("admission-full")), Vector(MainRoom), Some(1), (1, false), Option[Throwable](RuntimeFailure("admission-timeout")), true))
+        _ <- IO(gates.foreach(_.go.countDown())) *> holding.traverse_(_.joinWithNever)
+        free <- (storage.background.read(_.roomIds), storage.backgroundReads).tupled
+        _ = assertEquals(free, (Vector(MainRoom), 0))
+      } yield ()
+    })
+  }
+
+  test("a serving process's admissions follow the connections its listener takes: as many units that only read, units that may write (and 16 more for what no connection waits for) and pulls may wait as there are connections, 32 units read at once and 8 of them are the background's, each waits 30 s at the most, and the engine's configuration has the first two; the largest listener's stay within what an admission holds") {
+    run(ClickHouseAdapter.database.use { database => IO {
+      val production = EngineConfig.production(ClickHouseAdapter.config(database).endpoint)
+      val admissions = StoreAdmissions.production(1000)
+      assertEquals(admissions, StoreAdmissions(AdmissionConfig(32, 1000, 30.seconds), AdmissionConfig(1, 1016, 30.seconds), pulls = 1000, background = AdmissionConfig(8, 1000, 30.seconds)))
+      val over = admissions.over(production)
+      assertEquals((over.readers, over.writers, over.copy(readers = production.readers, writers = production.writers)), (admissions.readers, admissions.writers, production))
+      over.validate()
+      val largest = StoreAdmissions.production(65536)
+      assertEquals((largest.readers.maxQueued, largest.writers.maxQueued, largest.pulls, largest.background.maxQueued), (65536, 65536, 65536, 65536))
+      largest.over(production).validate()
+    } })
+  }
 
   // Real time: the unit's duration, given short through the engine's configuration (and the table's bound with it).
   test("a post whose commit landed while its answer was lost, the server down beyond the unit's deadline: the service is told outcome-unknown, not that nothing was stored; sent again under its request id it is answered with the stored message, and one message exists") {

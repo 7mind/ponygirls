@@ -1,9 +1,9 @@
 package blabber.support
 
 import blabber.domain.CallerStanding
-import blabber.http.{Routes}
+import blabber.http.Routes
 import blabber.storage.*
-import blabber.storage.clickhouse.{ClickHouseBlabberStorage, StepHook}
+import blabber.storage.clickhouse.{ClickHouseBlabberStorage, StepHook, StoreAdmissions}
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import java.util.concurrent.atomic.AtomicReference
@@ -65,9 +65,10 @@ final class HeldSteps extends StepHook {
 object ClickHouseHeld extends HeldLeg with HeldRoutes {
   val marked = true
   /** A storage of a test without an account system over `engine`, laid out, and its steps. */
-  def built(engine: ClickHouseEngine, indexing: IndexingPolicy = IndexingPolicy.defaults): IO[(ClickHouseBlabberStorage, HeldSteps)] = {
+  def built(engine: ClickHouseEngine, indexing: IndexingPolicy = IndexingPolicy.defaults,
+    admissions: StoreAdmissions = ClickHouseAdapter.Admissions): IO[(ClickHouseBlabberStorage, HeldSteps)] = {
     val steps = new HeldSteps
-    val storage = ClickHouseAdapter.storage(engine, NoAccounts, indexing, hook = steps)
+    val storage = ClickHouseAdapter.storage(engine, NoAccounts, indexing, admissions = admissions, hook = steps)
     steps.of(storage)
     storage.migrate.as((storage, steps))
   }
