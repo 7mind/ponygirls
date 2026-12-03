@@ -48,6 +48,7 @@ abstract class HttpContract(postgres: Boolean) extends FunSuite:
     val metadata = new Metadata:
       def transaction[A](body: MetadataTxn => A): IO[A] =
         IO(transactions.incrementAndGet()).flatMap(n => f.metadata.transaction(body).flatTap(_ => afterCommit(n)))
+      def read[A](body: MetadataReads => A): IO[A] = transaction(body)
     new Counted(adapter(f,metadata,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c,FastPasswordHasher),transactions)
   }
   private def command(c: wire.Command,token: Option[String],origin: Option[String] = None): Request[IO] =

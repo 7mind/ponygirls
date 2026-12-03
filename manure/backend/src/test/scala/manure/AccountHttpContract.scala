@@ -65,12 +65,14 @@ abstract class AccountHttpContract(postgres: Boolean) extends FunSuite with pony
     val transactions = new AtomicInteger
     val metadata = new Metadata:
       def transaction[A](body: MetadataTxn => A): IO[A] = IO(transactions.incrementAndGet()) *> f.metadata.transaction(body)
+      def read[A](body: MetadataReads => A): IO[A] = transaction(body)
     (gatedHttp(f,metadata,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),adjust,gate),transactions)
   }
   /** The adapter over a metadata store that runs `ended` whenever one of its transactions has ended, kept or not. */
   private def observed(f: BackendFixture,adjust: Config => Config = c => c)(ended: IO[Unit]): IO[Http] = Semaphore[IO](1L).map { exclusion =>
     val metadata = new Metadata:
       def transaction[A](body: MetadataTxn => A): IO[A] = f.metadata.transaction(body).guarantee(ended)
+      def read[A](body: MetadataReads => A): IO[A] = transaction(body)
     http(f,metadata,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),adjust)
   }
   /** `r` as received on a connection from `peer`, with one `X-Forwarded-For` field per element of `forwarded`, in order. */
@@ -142,6 +144,7 @@ abstract class AccountHttpContract(postgres: Boolean) extends FunSuite with pony
             release.await()
           case _ => ()
       } *> f.metadata.transaction(body)
+      def read[A](body: MetadataReads => A): IO[A] = transaction(body)
   protected def entryGated(f: BackendFixture): IO[(EntryGate,Http)] = Semaphore[IO](1L).map { exclusion =>
     val gate = new EntryGate(f)
     (gate,http(f,gate.metadata,new Artifacts(gate.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c))

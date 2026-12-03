@@ -30,11 +30,11 @@ trait Metadata:
     * call of the unit from one state and need not; where the store can, the unit waits for no unit that writes. It
     * leaves nothing behind, so after any failure it may be run again.
     *
-    * A store that has no unit of work that only reads runs `body` as a unit that may write: that is the body here,
-    * which keeps every sentence above and gains nothing. A store that can do better overrides it, as both stores of
-    * today do.
+    * Every store says what its unit that only reads is. One that ran `body` as a unit that may write would keep
+    * every sentence above and put each reader behind the writers, which is the cost this entry exists to remove: so
+    * the port gives no body of its own, and a store or a double that has none does not compile.
     */
-  def read[A](body: MetadataReads => A): IO[A] = transaction(body)
+  def read[A](body: MetadataReads => A): IO[A]
   /** Background work (restart-robustness spec §5: the sweeper) through the background admission; without one, here. */
   def background: Metadata = this
 /** What a unit of work of [[Metadata]] reads: the view of a unit that only reads, and the reading half of

@@ -243,6 +243,7 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
         def transaction[A](body: MetadataTxn => A): IO[A] = f.metadata.transaction(body).flatTap { _ =>
           if fired.compareAndSet(false,true) then accounts.revoke(session.secret,issued.token.id,Vector(ponygirls.auth.AccountJson.actor(session.credential.userId))) else IO.unit
         }
+        def read[A](body: MetadataReads => A): IO[A] = transaction(body)
       gate <- Semaphore[IO](1L)
       service = new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
       _ <- rejected(service.finish(principal,initialized.artifact.id),"unauthorized")
@@ -304,6 +305,7 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
     val transactions = new java.util.concurrent.atomic.AtomicInteger
     val metadata = new Metadata:
       def transaction[A](body: MetadataTxn => A): IO[A] = IO(transactions.incrementAndGet()) *> f.metadata.transaction(body)
+      def read[A](body: MetadataReads => A): IO[A] = transaction(body)
     val key = Files.writeString(f.rootPath.resolveSibling("accounts.key"),Secrets.generate())
     val settings = AccountsConfig(true,Some(key),AccountSignupConfig(true,false,100),AccountsConfig.defaultEnrollment,"Manure (fixture)",Vector.empty)
     val auth = new Auth(f.config.users,Some(settings))
@@ -394,6 +396,7 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
           val accounts: AuthTxn = observed
         try body(view) finally asked.add(calls.result())
       }
+      def read[A](body: MetadataReads => A): IO[A] = transaction(body)
     val accounts = new Accounts(metadata,f.auth)
     def units[A](signIn: IO[A]): IO[Vector[Vector[String]]] = IO(asked.clear()) *> signIn.attempt *> IO(asked.toArray(Array.empty[Vector[String]]).toVector)
     for

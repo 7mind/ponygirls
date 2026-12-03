@@ -40,9 +40,8 @@ trait SearchStore:
     * of work that ended wrote and nothing of any other; each call answers from one state; a store may answer every
     * call of the unit from one state and need not, so a query confirms each hit as `transaction` says; where the
     * store can, the unit waits for no unit that writes. It leaves nothing behind, so after any failure it may be run
-    * again. A store that has no unit of work that only reads runs `body` as `transaction` does: that is the body
-    * here, and both stores of today override it. */
-  def read[A](body: SearchReads => A): IO[A] = transaction(body)
+    * again. Every store says what its unit that only reads is: the port gives no body of its own. */
+  def read[A](body: SearchReads => A): IO[A]
   /** The index as the indexing worker uses it: every `unit` is a unit of work of its own, atomic and isolated as
     * [[ponygirls.retrieval.RetrievalUnit]] states, and counts as background work where the store admits requests and
     * background work apart. No artifact, account or snapshot changes in such a unit. */
