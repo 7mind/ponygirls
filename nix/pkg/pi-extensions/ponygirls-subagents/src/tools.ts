@@ -11,7 +11,6 @@
  */
 
 import { err } from "./errors.ts";
-import type { GateCheckSpec, GateSpecInput, ReviewerSpecInput } from "./gate.ts";
 
 export const FILE_TOOLS = ["read", "grep", "find", "ls"] as const;
 export const WRITE_TOOLS = ["write", "edit"] as const;
@@ -230,27 +229,25 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>):
 }
 
 function reviewProperties<S>(T: TypeBuilder<S>): Record<string, S> {
+  const model = T.Object({ provider: T.String(), id: T.String() }, { description: "Reviewer model (must be allowlisted)" });
   return {
-    provider: T.Optional(T.String({ description: "Provider of the reviewer model" })),
-    model: T.Optional(T.String({ description: "Reviewer model id (must be allowlisted)" })),
-    thinkingLevel: T.Optional(T.String()),
+    model: T.Optional(model),
+    thinkingLevel: T.Optional(T.String({ description: "Shared thinking level; required here or for every reviewer" })),
     prompt: T.Optional(T.String({ description: "Shared frozen rubric; required here or for every reviewer" })),
     reviewers: T.Optional(T.Array(T.Object({
-      provider: T.String(),
-      model: T.String(),
-      thinkingLevel: T.String(),
+      model,
+      thinkingLevel: T.Optional(T.String()),
       prompt: T.Optional(T.String({ description: "Independent rubric, replacing the shared prompt for this reviewer" })),
-    }), { minItems: 1, description: "Reviewer panel, instead of provider, model and thinkingLevel. All evaluate the same candidate independently; feedback is concatenated in this order" })),
+    }), { minItems: 1, description: "Reviewer panel, instead of model. All evaluate the same candidate independently; feedback is concatenated in this order" })),
   };
 }
 
 /**
- * A gate or a review is declared in full, fields and descriptions, at every place that takes one (four places), and
- * what it is for is said in the tool's description. One reviewer is named beside the rubric by its model's provider,
- * the model's id and a thinking level; a panel is a list of such reviewers. Shorter declarations were measured
- * against the full one and lost (scripts/tool-definition-pilot): declared once and referred to, a mid-sized model
- * sent the argument empty; without the field descriptions, or with a description on the object and a shorter tool
- * description, another model put the thinking level inside `model`, which the gate then refused.
+ * A gate or a review is declared in full, fields and descriptions, at every place that takes one (four places, about
+ * 1,900 characters each), and what it is for is said in the tool's description. Shorter declarations were measured
+ * against this one and lost (scripts/tool-definition-pilot): declared once and referred to, a mid-sized model sent
+ * the argument empty; without the field descriptions, or with a description on the object and a shorter tool
+ * description, another model put the thinking level inside `model`, which the gate refuses.
  */
 /** One-shot advisory reviews: no gate, checks, rounds, or automatic repair. */
 export function reviewParameters<S>(T: TypeBuilder<S>): S {
@@ -269,53 +266,6 @@ export function gateParameters<S>(T: TypeBuilder<S>): S {
     }), { description: "Writers only: commands the controller runs before every review; a non-zero exit forbids approval" })),
     promisedOutputs: T.Optional(T.Array(T.String(), { description: "Writers only: workspace-relative files the deliverable must contain; part of the reviewed candidate" })),
   });
-}
-
-/** A reviewer as a governing tool names it: its model's provider, the model's id and a thinking level. */
-export interface ReviewerArgument {
-  provider: string;
-  model: string;
-  thinkingLevel: string;
-  prompt?: string;
-}
-
-/** A gate or a review as a governing tool takes it (gateParameters, reviewParameters): one reviewer named beside the rubric, or a panel. */
-export interface SpecificationArgument extends Partial<ReviewerArgument> {
-  reviewers?: ReviewerArgument[];
-  maxRounds?: number | null;
-  checks?: GateCheckSpec[];
-  promisedOutputs?: string[];
-}
-
-const REVIEWER_NAMES = ["provider", "model", "thinkingLevel"] as const;
-
-/**
- * The controller's input for a gate or a review given to a governing tool: a reviewer's provider and model id become
- * its model, and one reviewer a panel of one. Who reviews is checked here, in the words of the declaration; what the
- * controller requires of the rest it checks itself (normalizeGateSpec).
- */
-export function specificationInput(argument: SpecificationArgument): GateSpecInput {
-  if (argument === null || typeof argument !== "object") throw err("INVALID", "review configuration must be an object");
-  const { reviewers, prompt, maxRounds, checks, promisedOutputs } = argument;
-  const single = REVIEWER_NAMES.some((key) => argument[key] !== undefined);
-  if (single && reviewers !== undefined) throw err("INVALID", "pass provider, model and thinkingLevel for one reviewer, or reviewers for a panel, not both");
-  if (!single && (!Array.isArray(reviewers) || reviewers.length === 0)) throw err("INVALID", "name one reviewer by provider, model and thinkingLevel, or a panel as a nonempty list of reviewers");
-  const named = (reviewer: Partial<ReviewerArgument>, where: string): ReviewerSpecInput => {
-    if (reviewer === null || typeof reviewer !== "object") throw err("INVALID", `${where} must carry provider, model and thinkingLevel`);
-    const { provider, model, thinkingLevel } = reviewer;
-    if (typeof provider !== "string" || !provider || typeof model !== "string" || !model || typeof thinkingLevel !== "string" || !thinkingLevel.trim()) {
-      throw err("INVALID", `${where} must carry provider, model and thinkingLevel, each a nonempty string`);
-    }
-    return { model: { provider, id: model }, thinkingLevel, ...(reviewer.prompt === undefined ? {} : { prompt: reviewer.prompt }) };
-  };
-  return {
-    // One reviewer's rubric is the shared one, handed on below.
-    reviewers: single ? [named({ provider: argument.provider, model: argument.model, thinkingLevel: argument.thinkingLevel }, "one reviewer")] : reviewers!.map((reviewer) => named(reviewer, "a reviewer of the panel")),
-    ...(prompt === undefined ? {} : { prompt }),
-    ...(maxRounds === undefined ? {} : { maxRounds }),
-    ...(checks === undefined ? {} : { checks }),
-    ...(promisedOutputs === undefined ? {} : { promisedOutputs }),
-  };
 }
 
 export function waitParameters<S>(T: TypeBuilder<S>): S {
