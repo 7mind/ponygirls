@@ -6,6 +6,8 @@
   accountsKeyFile,
   blabberOrigins,
   blabberRules,
+  # A service's name to the readiness unit its store section names (null when it is disabled or names none).
+  otherStores,
 }:
 let
   accounts = import ../lib/service-account-options.nix { inherit lib; };
@@ -178,7 +180,9 @@ in
       "manure"
       "blabber"
     ]
-++ lib.optionals cfg.haystack.enable (store.assertions "smind.hm.services.agentic.haystack" cfg.haystack)
+++ lib.optionals cfg.haystack.enable (store.assertions "smind.hm.services.agentic.haystack" cfg.haystack
+  ++ store.migrateStoreAssertions "smind.hm.services.agentic.haystack" cfg.haystack
+  ++ store.ownKeyAssertions "smind.hm.services.agentic.haystack" cfg.haystack otherStores)
 ++ map cpuTargetAssertion (lib.filter (name: cfg.${name}.enable) nativeServices)
 ++ lib.optionals cfg.blabber.enable blabberAssertions
 ++ lib.concatMap (name:
