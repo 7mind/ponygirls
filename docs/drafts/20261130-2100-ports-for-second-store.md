@@ -1913,6 +1913,27 @@ pass purges a source and reads what the purge left (`purge`, `leftBehind`: slice
 `Content`, `Jobs` and `Publications` only; it becomes a case of the ClickHouse leg with A3 and needs `Accounts`
 then.
 
+### 10.8 What a claim ends on its way: the guarantee, not the unit (slice A2-2, 2026-12-03)
+
+The review of slice A2 (Chronicle's jobs on ClickHouse) found one sentence of `JobClaims` that the ClickHouse storage
+does not keep to the letter, and no effect by which an observer could tell. Of the Running jobs of older revisions
+that a claim ends superseded the port said: "That is a unit of its own, which stays whatever becomes of the claim."
+On ClickHouse a claim is a read and then units that each decide at their own head. What the read finds is ended by
+a unit of its own, as the sentence said. A job that becomes endable after that read (its lease ends meanwhile) is
+found only by the unit of the take, which ends it in its own block, with the take, and not at all when that unit
+fails. PostgreSQL ends in a transaction of its own what that transaction finds, and leaves a job that becomes
+endable after it to a later claim. Nothing the port promises differs between the two: such a job writes on neither
+store, its head job is offered by neither store in that unit, and the port already said that a later claim ends
+what this one could not. Decided: the port states the guarantee and not the unit.
+
+| Where | Before | Now | Read in the stores |
+|---|---|---|---|
+| `JobClaims`, "What it ends on its way" | "That is a unit of its own, which stays whatever becomes of the claim." | "A job that is such when the claim begins is ended before the claim's take and stays ended whatever becomes of the take. One that becomes such only while the claim is under way (its lease ends, or its source's head moves on, after the claim began) is ended by this claim or left to a later one: a store may end it in the unit of the claim's take, where a claim that fails has not ended it." | PG: `supersedeEndedLeases`, a transaction of its own before the take's; what becomes endable after it waits for a later claim. Memory: under its one monitor the supersession, then the take. ClickHouse: `Claims.supersede` in a unit of its own where the claim's read found a job to end, and once more in the take's unit (`Claims.take`), where it ends what became endable since. `ClaimRuleContract`, "a claim's supersession is a unit of its own: it stays when the store refuses the claim's take, which ends no job lease-exhausted and takes none", holds the first sentence on the three legs; the second allows and asserts nothing |
+
+The other sentences of the paragraph are as they were, word for word: the `lease-exhausted` jobs end in the unit of
+the take, and a claim that finds nothing to end and no candidate writes nothing. No statement of PostgreSQL and no
+code of any store changed with the sentence.
+
 ## 11. The bound of a source id (slice R3, 2026-12-02, owner decision Q307)
 
 Branch `agent/retrieval-source-id-bound`, from the integration branch at `827f49b9`. The shared retrieval port

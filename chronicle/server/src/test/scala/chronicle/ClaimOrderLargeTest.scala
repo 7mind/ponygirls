@@ -230,7 +230,17 @@ final class ClaimOrderLargeClickHouseTest extends ClaimOrderLargeContract(chroni
     * start and 31 to 54 during the run (mean 43). It ingests 702 sources from 8 threads, plants 702 jobs and makes
     * 700 claims: about 19,000 statements on this store, where an ingest is 11 to 12 statements, a plant of the
     * fixture 4 and a claim that takes a job 11. Nothing of the case is changed; the in-memory and the PostgreSQL leg
-    * keep the suite's bound. */
+    * keep the suite's bound.
+    *
+    * This bound is not what limits the case on this leg: the case fails by its own leases, not by the bound. Each of
+    * its 700 claims gives a lease of 300 s; once the 700 claims together take longer than those 300 s the first
+    * job's lease has ended, the rule rightly takes that job again, and the case's first assertion (the 700 claimed
+    * jobs are the 700 lower-id heads) fails, whatever bound is declared. Measured, the case alone at b91aad6c8 with a
+    * print that is not committed: the 700 claims took 151.7 s (217 ms a claim, each a poll of all owners over a queue
+    * of 702 jobs) of the case's 237 s, the queue before them 80.8 s, at a 1-minute load of 35 to 61 during the claims
+    * (24 at the case's start; mean 44 over the run). That is half of what the leases last: where that assertion
+    * fails on a host under more load, the 700 claims have taken more than 300 s, and it is the load, which no bound
+    * covers. */
   private val restartFlagOffOnClickHouse: FiniteDuration=20.minutes
   override protected def restartFlagOffBound: Option[FiniteDuration] = Some(restartFlagOffOnClickHouse)
 }

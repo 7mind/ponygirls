@@ -61,13 +61,14 @@ private[clickhouse] object QueueStart {
     jobs.map(job => job -> heads.get(job.source))
   }
   /** The first phase's work on jobs, in the port's order: the unfinished jobs of revisions older than their source's
-    * head end superseded, whatever lease they had (the stage of a last failure stays), with the partial answers kept
+    * head end superseded as every supersession of this store ends a job (`StoredJob.superseded`: whatever lease they
+    * had, and without the stage of a last failure, as PostgreSQL's start leaves them), with the partial answers kept
     * for them; then every unfinished job without a time since which it waits, or without a class, is given the
     * missing one, the phase's one time and `bulkWork`. Returns how many jobs were so filled. No job that ended
     * superseded before this start has a partial answer left: every unit that ends one removes them ([[Partials]]). */
   def start(view: WriteView, first: Vector[Row]): Int = {
     val (older, heads) = unfinished(view, first).partition((job, head) => head.exists(_ > job.revision))
-    Partials.dropped(view, older.map(_._1)).foreach(job => JobRows.put(view, job.superseded.copy(failureStage = job.failureStage)))
+    Partials.superseded(view, older.map(_._1))
     val missing = heads.map(_._1).filter(job => job.waitingSince.isEmpty || job.bulk.isEmpty)
     missing.foreach(job => JobRows.put(view, job.copy(waitingSince = job.waitingSince.orElse(Some(view.stamp)), bulk = job.bulk.orElse(Some(bulkWork(job))))))
     missing.size
