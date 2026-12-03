@@ -956,4 +956,34 @@ FOR EACH ROW WHEN (
     db.initialize()
     assertEquals(revoked("b"),all.drop(30))
   }}}
+
+  // The check script, which the refusal of step 2 names, reads the layout of the release before this one. On a database
+  // of an older layout it refuses and names the columns it lacks, before the upgrade and after a refused start alike:
+  // the phase that adds the columns left nothing. Once the table has them, by the statements of 005 and 030 themselves,
+  // it counts and lists.
+  test("the check script on a database of a layout before migration 030, and of one before 005, refuses and names the columns it lacks, also after a start of this release that was refused for a row that cannot be carried; once the table has those columns, by the statements of 005 and 030, it counts and lists that row, and after the row's removal the start moves the rest") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    List((List(earlierTable,earlierConfigured),List(earlierJobs),"public.ch_tokens.operate_jobs"),(List(earlierTable),List(earlierConfigured,earlierJobs),"public.ch_tokens.operate_jobs,public.ch_tokens.static_config")).foreach { (layout,lacking,missing) =>
+      db.initialize(); earlier(db,layout)
+      val (kept,nameless)=db.transaction { c =>
+        val id=UUID.randomUUID(); val secret=Wire.secret()
+        Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info) VALUES(?,'a',?,?::jsonb)",id,Wire.hash(secret),info(id,"kept",List(Scope.Read),"2026-10-01T08:00:00Z"))
+        val nameless=UUID.randomUUID()
+        Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info) VALUES(?,'a',?,?::jsonb)",nameless,Wire.hash(Wire.secret()),text(name="\"\"").replace("%s",nameless.toString))
+        (Planted(id,secret),nameless)
+      }
+      def refusedForItsLayout(): Unit = List(List("mode"->"list"),Nil).foreach { variables =>
+        val (exit,lines)=psql(check,config,variables*)
+        assertEquals((exit,lines.takeRight(2)),(3,List(s"CSC.missing|$missing","CSC.result|refused-missing-objects")),lines.mkString("\n"))
+      }
+      refusedForItsLayout()
+      assertEquals(intercept[DomainError](db.initialize()),refusal(1))
+      refusedForItsLayout()
+      db.transaction(c => exec(c,lacking*))
+      assertEquals(notCarriable(config),("1",List(nameless.toString)))
+      db.transaction(c => assertEquals(Sql.exec(c,"DELETE FROM ch_tokens WHERE id=?",nameless),1))
+      assertEquals(notCarriable(config),("0",Nil))
+      db.initialize()
+      assertEquals((db.transaction(c => (under(c)._1,held(c).map(_.name))),bearer(new Auth(db,config),kept.secret)),((Some("v"),List("kept")),Right(("a",Some(kept.id),List(Scope.Read),false))))
+    }
+  }}}
 }
