@@ -129,7 +129,7 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
   function record(ctx: ExtensionContext, entry: AttemptRecord): void {
     try { pi.appendEntry(ATTEMPT_TYPE, entry); } catch (error) { warn(ctx, `attempt not recorded: ${String(error)}`); }
   }
-  /** The start of the attempt that is ending, when this extension saw it start. */
+  /** The beginning of the attempt that is ending, when this extension saw one for the same trigger. */
   function takeStarted(reason: Trigger): Started | null {
     const seen = started !== null && started.reason === reason ? started : null;
     started = null;
@@ -225,14 +225,19 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
     publish(ctx, false);
   });
   pi.on("session_compact_failed", (event, ctx) => {
+    const seen = takeStarted(event.reason);
+    // Only a failed threshold attempt changes Pi's back-off; without a resume size Pi started none.
+    if (!event.aborted && event.reason === "threshold") resumeAtTokens = event.resumeAtTokens === undefined ? null : event.resumeAtTokens;
+    // An attempt begins with session_before_compact. Without that beginning Pi refused or gave up before
+    // asking for any summary (/compact with nothing to compact, a recovery that already used its one
+    // compaction): not an attempt, so no record, and neither the counts nor the badge change.
+    if (seen === null) return;
     record(ctx, {
-      ...attemptBase(event.reason, takeStarted(event.reason)), outcome: event.aborted ? "aborted" : "failed",
+      ...attemptBase(event.reason, seen), outcome: event.aborted ? "aborted" : "failed",
       stopReason: event.stopReason === undefined ? null : event.stopReason, lengthRetries: null, usage: usageFacts(event.usage), summary: null,
       resumeAtTokens: event.resumeAtTokens === undefined ? null : event.resumeAtTokens,
       error: event.errorMessage === undefined ? null : cutErrorText(event.errorMessage), compactionEntryId: null, fromExtension: event.fromExtension,
     });
-    // Only a failed threshold attempt changes Pi's back-off; without a resume size Pi started none.
-    if (!event.aborted && event.reason === "threshold") resumeAtTokens = event.resumeAtTokens === undefined ? null : event.resumeAtTokens;
     publish(ctx, false);
   });
   pi.on("session_shutdown", (_event, ctx) => { settingsView.dispose(); statusView.dispose(); ctx.ui.setWidget(BADGE_KEY, undefined); });

@@ -148,10 +148,15 @@ text and the lists Pi appended), the context size at which automatic attempts
 resume, Pi's error text cut at 300 characters, and for a success the id of Pi's
 compaction entry. A record holds no summary text and nothing of the conversation.
 
-- Every end of an attempt Pi announces leaves one record, also one that Pi
-  refused before asking a model (`/compact` with nothing to compact) and one
-  that another extension cancelled before this extension saw it start; such a
-  record has no start time.
+- An attempt begins with `session_before_compact`. A failure Pi announces with
+  no such beginning is Pi refusing or giving up before any summary was asked
+  for (`/compact` with nothing to compact or right after a compaction; overflow
+  recovery that already used its one compaction): it is not an attempt, leaves
+  no record, and changes neither the counts nor the badge. Pi shows its own
+  line for it. The same holds for an attempt that an extension loaded earlier
+  cancels before this one sees it begin; a cancelled or aborted attempt that
+  did begin leaves one `aborted` record. A success is recorded with or without
+  a beginning.
 - Statistics are computed from the branch. Compactions made before the extension
   was loaded come from Pi's `compaction` entries, which hold no trigger, no
   duration and no failed attempts.
