@@ -35,6 +35,14 @@ object SessionScopePolicy {
     * "not found" of what is there. The count is of sessions the reader may read alone, so the refusal says nothing of
     * any other session. */
   def bounded(sessions: Int): Unit = Check(sessions<=maximumSessions,"invalid",tooManySessions)
+  /** What the lookup of a read by a producer's session id says of an id that names more than [[maximumSessions]]
+    * sessions. Its caller gave one id and no scope, so it cannot name fewer sessions: the way out is to read one of
+    * them by its own id, as a `conflict` says ([[single]]); unlike a `conflict` it names none of them. */
+  val lookupTooManySessions = s"producer session id names more than $maximumSessions sessions; read one by sessionId"
+  /** [[bounded]] for the lookup of a read by a producer's session id (ArchiveIndex.producerSessions): the same bound,
+    * the same count (`sessions`: the sessions the id names, all of them sessions the reader may read) and the same
+    * class, `invalid`; refused, never cut, in the lookup's own words ([[lookupTooManySessions]]). */
+  def lookupBounded(sessions: Int): Unit = Check(sessions<=maximumSessions,"invalid",lookupTooManySessions)
   /** The most ids a `conflict` names. */
   val conflictIds = 5
   /** Refuses (`invalid`) a producer's session id that no source can carry: empty, longer than 256 characters
