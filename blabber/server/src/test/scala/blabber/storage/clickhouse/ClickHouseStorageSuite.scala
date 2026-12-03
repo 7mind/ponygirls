@@ -170,23 +170,26 @@ final class ClickHouseStorageSuite extends ChatSuite {
     })
   }
 
-  test("a pull of one process and a detach of its session by another on the same state: the detach commits, the pull fails conflict-with-writer and records nothing; made again it answers empty, and no acknowledgement of a participant that left exists") {
+  test("a pull of one process and a detach of its session by another on the same state: the detach commits, the pull is decided again in its step after it, its caller judged a second time, and answers empty and records nothing; made again it answers empty, and no acknowledgement of a participant that left exists") {
     run(two.use { (_, first, second) =>
       for {
         alice <- first.chat.transaction(session(_, "alice", "pi:a1"))
         bob <- first.chat.transaction(session(_, "bob", "pi:b1"))
         _ <- first.chat.transaction(append(_, bob, "not acknowledged by a pull that lost", "r1"))
         gate = new Gate
+        judged = new java.util.concurrent.atomic.AtomicInteger(0)
         asked = SessionPull(MainRoom, "alice", "pi:a1", 1, 10, Start.plusSeconds(5), Some(Activity.Busy))
         // The judgement is asked after the pull read its participant: the pull holds its state there.
-        pulling <- first.chat.pull(asked, _ => gate.pass()).attempt.start
+        pulling <- first.chat.pull(asked, _ => { judged.incrementAndGet(); gate.pass() }).attempt.start
         _ <- awaited(gate.opened)
         _ <- second.chat.transaction(_.leave(alice.id, Start.plusSeconds(3)))
         _ <- IO(gate.go.countDown())
         refused <- pulling.joinWithNever
         recorded <- second.chat.read(_.participants(MainRoom).find(_.id == alice.id).map(p => (p.active, p.ackedSeq, p.lastSeenAt, p.activity)))
         again <- first.chat.pull(asked, _ => ())
-        _ = assertEquals((classOf(refused), recorded, again), (Some(StorageFailureClass.ConflictWithWriter), Some((false, 0, Some(Start), Activity.Unknown)), Option.empty[Pending]))
+        // The answer was read in the state before the detach; the step, a unit that began after it, found the
+        // participant written, decided the pull again and judged its caller again: empty, and nothing of it exists.
+        _ = assertEquals((refused, judged.get, recorded, again), (Right(Option.empty[Pending]), 2, Some((false, 0, Some(Start), Activity.Unknown)), Option.empty[Pending]))
       } yield ()
     })
   }
