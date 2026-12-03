@@ -2,7 +2,7 @@ package chronicle
 
 import java.sql.{Connection,SQLException}
 import scala.util.Using
-import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccountSql,IndexingPreferenceSql}
+import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccountSql,IndexingPreferenceSql,ManagedToken}
 
 /** [[ArchiveLifecycle]] on PostgreSQL: the start that migrates `db` and reconciles it with a declaration, the reseed and
   * the diagnostics. `config` is the deployment's, for what the declaration does not carry and only this backend builds
@@ -19,12 +19,13 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * migrations is written to be run again.
   *
   * The first phase also creates the tables of the shared account library (`ponygirls_account_*`, AccountSql.initialize)
-  * before those of the imperative accounts, as the other services' migrations do, and moves the browser sessions into
-  * them (migration 034; docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md, 4.1 and 4.2): from then on
-  * the sessions are rows of `ponygirls_account_sessions`, the fingerprints of the declared directory rows of
-  * `ponygirls_account_users`, and the library's installation reconciles both with the declaration, with Chronicle's
-  * projection (`ch_users`) written inside it. The tokens stay in `ch_tokens` until their own move. An earlier release
-  * cannot start on a database whose sessions have moved until chronicle/scripts/down-034-shared-sessions.sql has run. */
+  * before those of the imperative accounts, as the other services' migrations do, and moves the browser sessions and
+  * the tokens into them (migrations 034 and 035; docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md, 4.1
+  * and 4.2): from then on the sessions are rows of `ponygirls_account_sessions`, the tokens, issued and configured,
+  * rows of `ponygirls_account_tokens`, the fingerprints of the declared directory rows of `ponygirls_account_users`,
+  * and the library's installation reconciles all three with the declaration, with Chronicle's projection (`ch_users`)
+  * written inside it. An earlier release cannot start on a database whose sessions or tokens have moved until
+  * chronicle/scripts/down-035-shared-tokens.sql and then chronicle/scripts/down-034-shared-sessions.sql have run. */
 final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexBytes: Long) extends ArchiveLifecycle {
   def this(db: Database,config: Config) = this(db,config,Database.startupCandidateIndexBytes)
   private def migrate(c: Connection,name: String): Unit = {
@@ -128,23 +129,31 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
       migrate(c,"034_shared_sessions.sql")
       // The tokens move to the library's table; a row that cannot be carried refuses the start before any write.
       moveTokens(c)
-      // The installation of the declared directory, the library's, in its order: the directory's exclusion; the shared
-      // check (a configured id or login equal to an imperative account that has been active fails closed, with the
-      // master switch on or off, before the upsert of `project` could adopt that account's row); the exclusion of the
-      // owners it writes; `installing`, in which the projection is written, user rows before any session's row; the
-      // fingerprints; the removal of every session that is not live under the directory being installed (a changed
-      // credential, a disabled or removed user, an end that passed, and every imperative account's while the master
-      // switch is off). Each removed session advances the security epoch through its trigger.
+      // The installation of the declared directory and of the configured tokens, the library's, in its order: the
+      // directory's exclusion; the shared check (a configured id or login equal to an imperative account that has been
+      // active fails closed, with the master switch on or off, before the upsert of `project` could adopt that
+      // account's row); the exclusion of the owners it writes; the refusals of the configured tokens, judged on the
+      // rows as they are then (a configured id that a token of another owner or an issued token holds, a configured
+      // secret that another token holds, an owner whose issued tokens that are not revoked and configured tokens
+      // together exceed the limit); `installing`, in which the projection is written, user rows before any session's
+      // or token's row; the fingerprints; the removal of every session that is not live under the directory being
+      // installed (a changed credential, a disabled or removed user, an end that passed, and every imperative
+      // account's while the master switch is off), each of which advances the security epoch through its trigger;
+      // then the configured tokens: one that the declaration no longer has is removed, one whose row differs is
+      // written again with its secret's hash, name and scopes and is active, its time of creation kept, and a new one
+      // is added. Issued tokens stay, whatever their owner's state.
       val directory=DeclaredUsers.directoryOf(configured)
       // The switch of the imperative accounts, as the declaration has it: with it off no imperative account is in the
       // directory being installed, and their sessions end.
       val accountsEnabled=declaration.accountsEnabled
+      // Read here, where the step that needs them begins: the installation takes them with the directory, before it
+      // writes a user. All of them, also when there is none: a configured token that is no longer declared is removed.
+      val managed=declaration.tokens.map(token => ManagedToken(token.id.toString,token.owner,token.hash,token.name,ChronicleAccounts.stored(token.scopes,token.operateJobs))).toVector
       ChronicleAccounts.installing(new AccountEffects {
         def installing(): Unit = project(c,configured,accountsEnabled)
         def sessionEnded(owner: String,sessionId: String): Unit = ()
-      }).install(c,accountsEnabled,directory,directory.users,None)
-    } catch { case failure: AccountFailure => throw DomainError(failure.code,"configured users conflict with imperative accounts or their schema") }
-    StaticTokens.reconcile(c,declaration.tokens)
+      }).install(c,accountsEnabled,directory,directory.users,Some(managed))
+    } catch { case failure: AccountFailure => throw DomainError(failure.code,PostgresLifecycle.installationRefused) }
     Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) SELECT id,? FROM ch_users ON CONFLICT DO NOTHING",declaration.profiles.preferred.profile)
     }
     ArchiveProjection.backfill(db)
@@ -162,6 +171,15 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = db.transaction(Database.imperativeAccountsSealedByAnotherKey(_,keyId))
 }
 object PostgresLifecycle {
+  /** The refusal of a start whose installation of the declared users and of the configured tokens the shared account
+    * library refused, or whose account tables are of a schema this release does not know. The library refuses with
+    * one code and names no cause, so this one text stands for each of them (owner decision Q341: the operator learns
+    * that the declaration collides and the kinds of collision, not which one): a declared id or login that an
+    * imperative account has taken; a configured token's id that a token of another owner or an issued token holds; a
+    * configured token's secret that another token holds; an owner whose issued tokens that are not revoked and
+    * configured tokens together exceed TokenPolicy.maximumPerOwner. */
+  private[chronicle] val installationRefused =
+    "configured users or tokens conflict with stored accounts or tokens (an id, a login or a token's secret already held, or more than 100 tokens of one owner) or with the account schema"
   /** The SQLSTATE with which migration 035 refuses to move the tokens while a row of `ch_tokens` cannot be carried. */
   private[chronicle] val tokensNotCarriable = "CH035"
   /** The number of such rows in what the migration raises: its text is the migration's own, and only the digits are
