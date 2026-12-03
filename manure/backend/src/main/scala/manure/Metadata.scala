@@ -5,13 +5,17 @@ import java.sql.{Connection, PreparedStatement, ResultSet, Types}
 import scala.util.Using
 import manure.storage.RootLease
 
-/** Caller-owned transaction, including projection/outbox work. No IO effects may
-  * escape the callback; production callbacks run blocking under a validated root
-  * lease. Lock order: root lease -> process exclusion -> quota advisory -> artifact
-  * rows -> receipts/grants. Every mutator takes the same quota lock first, so a
-  * quota SUM or session count cannot race with admission/deletion/publication.
+/** Caller-owned unit of work, including projection/outbox work. No IO effects may escape the callback: `body` is
+  * synchronous and runs once, under the validated root lease, which a store's wiring holds as an exclusion of the
+  * process or shares among units ([[Gate]], `RootDirectories`).
+  *
+  * '''Units that may write take effect one after another.''' Each reads, from its first call on, what the ones
+  * before it left, so a quota sum and a session count are of the state the unit writes to, and a one-time grant is
+  * redeemed once; or one of them fails `conflict-with-writer` and nothing of it exists. How a store brings that about
+  * is its own: an order of locks is said of a store that excludes by locks ([[PostgresMetadata]]).
+  *
   * The search index of the artifacts is part of the same store: `put` and `delete` keep it in step inside the
-  * transaction, and [[SearchStore]] is how queries, the indexing worker and start-up reach it.
+  * unit, and [[SearchStore]] is how queries, the indexing worker and start-up reach it.
   *
   * '''Failures of the store.''' A unit of work fails with what `body` threw, and then nothing of it exists. A store
   * may bound how long one unit lasts, the file work inside it included, and how much one unit changes, and it may
@@ -35,7 +39,9 @@ trait Metadata:
     * the port gives no body of its own, and a store or a double that has none does not compile.
     */
   def read[A](body: MetadataReads => A): IO[A]
-  /** Background work (restart-robustness spec §5: the sweeper) through the background admission; without one, here. */
+  /** Background work (restart-robustness spec §5: the sweeper) through the background admission; without one, here.
+    * Where the store has one capacity for its units that write, a request waits behind no more of the background
+    * work than its units in progress: one step of the sweeper. */
   def background: Metadata = this
 /** What a unit of work of [[Metadata]] reads: the view of a unit that only reads, and the reading half of
   * [[MetadataTxn]]. No call here writes. */
@@ -111,6 +117,14 @@ trait JdbcTransactions:
   * takes the metadata lock first. A unit that only reads is the transaction such reads ran in before the port had
   * the entry, with the statements they sent, over a view that has no call that writes ([[PostgresReads]]): it waits
   * for the unit before it, as every unit here does.
+  *
+  * The order in which a unit comes to hold what excludes others: the process's gate (an operation of [[Artifacts]]
+  * that takes it), the pool's admission and a connection, the root lease's monitor, the metadata lock (one
+  * transaction-scoped advisory lock, the first statement of every unit), then artifact rows, then receipts and
+  * grants. Every unit takes the same advisory lock first, and each later statement, at read committed, sees the
+  * commit of the unit before: that is how its units that may write take effect one after another, in a process and
+  * between processes. The row locks of `artifact`, `oneTime` and `content` add nothing to that for units of this
+  * port; they make a unit of [[SearchStore]] that touches the same rows wait.
   */
 final class PostgresMetadata(database: JdbcTransactions, root: RootLease, search: PostgresSearch) extends Metadata:
   override lazy val background: Metadata = new PostgresMetadata(database.background,root,search)

@@ -36,10 +36,16 @@ trait RootBindingStore:
     * is not the plan it names (a stored plan that does not decode at all fails as its decoding fails).
     */
   def observe(): IO[RootOwnershipState]
-  /** Schema only: brings the store's schema to the version this build expects, as one unit of work of its own that
-    * takes effect completely or not at all, one such run at a time. It binds nothing: it writes no binding, and it
-    * creates and removes no artifact, whatever the store holds. It may be repeated. A store whose recorded schema
-    * history is not a prefix of this build's is refused by the store's own failure and left as it was.
+  /** Schema only: brings the store's layout to the version this build expects. It binds nothing: it writes no
+    * binding, and it creates and removes no artifact, whatever the store holds. It may be repeated.
+    *
+    * A store whose recorded history is not a prefix of this build's is refused by the store's own failure. After a
+    * call that was refused every reader finds what it found before, and the store counts as laid out as it was; a
+    * store may keep what the call had prepared. A call that failed by the store itself took effect as a whole or as
+    * a refused call leaves the store, and the next call finds which. Of calls made at once one takes effect; another
+    * takes effect after it, or fails `conflict-with-writer` and, made again, finds the work done. (PostgreSQL: one
+    * transaction of the migration ledger under its advisory lock, so a refused call leaves nothing and a second call
+    * waits.)
     */
   def migrate(): IO[Unit]
   /** One unit of work on a store whose schema `migrate` brought up to date: `work` runs first, on the binding as this
@@ -55,8 +61,9 @@ trait RootBindingStore:
 /** The binding inside the unit of work of [[RootBindingStore.initialize]]. */
 trait RootBindingUnit:
   /** Stores `binding` as the store's binding if the store has none; if it has one, changes nothing and does not say
-    * so. Of two units of work that adopt at once at most one stores its binding, and each then sees the stored one
-    * through [[stored]]. The caller decides by comparing [[stored]] with what it adopted. */
+    * so. Of two units of work that adopt at once at most one stores its binding; the other sees the stored one
+    * through [[stored]], or fails `conflict-with-writer` and, started again, sees it. The caller decides by comparing
+    * [[stored]] with what it adopted. */
   def adopt(binding: RootBinding): Unit
   /** The store's binding as this unit of work sees it, byte for byte as it was stored; none in a store that has
     * none. */
@@ -80,20 +87,30 @@ final case class RootMigrationView(database: RootMigrationDatabase,binding: Root
 /** The store as the root-identity migration commands use it (`plan-root-identity`, `migrate-root-identity`): one
   * binding and at most one migration receipt, which together move a store from a physical binding to a portable one.
   *
-  * Every unit of work of this port begins with the same reads, in this order. First the store must show no other
-  * client connected to it: `migration-active-clients` otherwise. That is one sample by the store, of the clients it
-  * lets the account of this command see; a store may show an account only its own clients. It refuses a client
-  * that is connected at that moment and visible; it keeps nobody out afterwards, between two units or of an account
-  * it does not show. Excluding every other writer for the whole command is the operator's, and the physical claim on
-  * the payload root, which the command holds from before its first unit of work until after its last, excludes
-  * another process of this service on the same root and kernel. Then the store must have a binding:
+  * Every unit of work of this port begins with the same reads, in this order. First the store's guard against
+  * another client, of which a store has one of two.
+  *
+  *  - A store that shows who is connected refuses while it shows another client: `migration-active-clients`. That
+  *    is one sample by the store, of the clients it lets the account of this command see; a store may show an
+  *    account only its own clients. It refuses a client that is connected at that moment and visible; it keeps
+  *    nobody out afterwards, between two units or of an account it does not show. PostgreSQL and the in-memory
+  *    store keep this one.
+  *  - A store that cannot show who is connected fences instead: once a receipt exists, no unit of work that may
+  *    write, of [[Metadata]] or of [[SearchStore]], takes effect for a process whose start observed the store without
+  *    that receipt; such a unit fails `root-binding-changed`, and its process ends. No store of this kind is built
+  *    yet.
+  *
+  * Excluding every other writer for the whole command is the operator's, and the physical claim on the payload
+  * root, which the command holds from before its first unit of work until after its last, excludes another process
+  * of this service on the same root and kernel. Then the store must have a binding:
   * `migration-required` otherwise, also for a store without a schema. The view is what these reads and those of the
   * destination record and of the receipt found; the two are refused as [[RootBindingStore.observe]] refuses them.
   *
   * A store has at most one receipt, for ever: it is created `pending` by [[RootMigrationUnit.begin]], becomes
   * `applied` in [[RootMigrationUnit.finish]], and nothing else about it ever changes; this port has no operation that
   * replaces or removes one. Where the store keeps a guard of its own over that, a guard that is missing or altered
-  * refuses every unit of work of this port (`migration-receipt-invalid`) and is never repaired.
+  * refuses every unit of work of this port (`migration-receipt-invalid`) and is never repaired; a store without one
+  * keeps the receipt by nothing but the rules of its adapter, which has no other write of it.
   *
   * A unit of work is atomic: what it wrote is committed when its effect succeeds, and none of it when `work` throws.
   * `work` is synchronous and its argument is not used after it returns. A failure of the store itself is raised as
@@ -109,15 +126,18 @@ trait RootMigrationStore:
   /** A unit of work that cannot write. Each part of the view is read as it is committed when it is read: the parts
     * are not promised to belong to one instant. */
   def read[A](work: RootMigrationView => A): IO[A]
-  /** A unit of work that holds the binding exclusively from its beginning to its end: no other unit of work of the
-    * store reads or writes the binding meanwhile, so two such units never overlap and each sees what the one before
-    * it committed. Another unit waits for it; one that waits longer than the store's bound fails with the store's own
-    * failure, as this one does when it cannot get the binding in that time or the store has no schema. */
+  /** A unit of work that changes the binding and the receipt alone: no change that another unit of work makes to
+    * either takes effect between this unit's first read and its end. Of two such units one takes effect after the
+    * other and sees what it committed, or one fails `conflict-with-writer` and nothing of it exists. A store that
+    * excludes by waiting bounds the wait: a unit that waits longer fails with the store's own failure, as this one
+    * does when it cannot get the binding in that time. It fails so, too, on a store that has no schema.
+    * (PostgreSQL holds the binding's table exclusively for the unit, so that another unit's read of the binding
+    * waits as well; no store promises that.) */
   def exclusive[A](work: RootMigrationUnit => A): IO[A]
 
 /** One exclusive unit of work of [[RootMigrationStore]]. */
 trait RootMigrationUnit:
-  /** The store as this unit of work found it when it began, read once, after it held the binding. */
+  /** The store as this unit of work found it when it began, read once, at the unit's first read. */
   def view: RootMigrationView
   /** Creates the receipt of `plan`, `pending`, with the plan's own bytes and hash; the binding stays as it is. Refused
     * by the store's own failure when the store has a receipt already, whatever its plan and state, or when the plan
