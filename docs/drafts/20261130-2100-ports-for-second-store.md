@@ -1592,8 +1592,9 @@ number stays 3 (what a storage remembers of retention is in the process and nowh
   a batch's projections it does not hold as `put` would leave them, and those alone are written, in one call. A batch
   that changes nothing is five statements and no block at the default body limit. A batch that names a source twice
   is put source by source, which is what the port's "the calls made one after another" asks and what the index's
-  `outstanding` refuses to answer (`invalid` for an id given twice). The in-memory store and PostgreSQL are as they
-  were.
+  `outstanding` refuses to answer (`invalid` for an id given twice). A call of one source is the index's `put` of it
+  (one read of its row, where asking first read it twice): the start makes such calls for a batch of the largest
+  bodies, the unit nearest to the engine's bound. The in-memory store and PostgreSQL are as they were.
 - *The scope hint* (`SearchService.attempt`, `SearchSource.prefix`). A query gives the beginning of the ids of the
   sources of each room in its scope (`RetrievalQuery.under`): 63 bytes a room, the room's digits with their padding,
   so whole groups of three bytes, under which exactly that room's keys lie on ClickHouse. It decides nothing:
@@ -1604,16 +1605,28 @@ number stays 3 (what a storage remembers of retention is in the process and nowh
   `unavailable` after its three reads; readable: the search fails on "a hit outside the query's scope"); a hit under
   them that its reader may not see (a direct message between others) is not shown.
 - *A retention part over `purgeAll`, and what the storage remembers* (`ClickHouseChatWrites.expire`, `ExpiryMemory`).
-  A part deletes its messages' rows and purges their sources in one call of the index: nine statements whatever the
-  part holds. Its range of `blabber.due` begins beyond the last key up to which the storage's earlier parts deleted
-  every row they read. `StoreShape.ProductionExpiryPart` is 256 (was 8), by the measurement below; the fixture's is 1.
-- *`ClickHouseSearchSuite`* (15 cases): the statements of a start that projects everything, of one that changes
-  nothing and of one after a single message; the id prefixes as the index reads under them; a part's statements and
-  where its range begins; what the memory never passes (a failed unit, a message stored late with an earlier time, a
-  row of the cutoff's millisecond that is not due yet); a start; two rooms; production's part; the visibility table
+  A part deletes its messages' rows and purges their sources in one call of the index: nine statements where its
+  sources hold no more rows of a kind than one range of the index reads (a thousand), and one more for each further
+  thousand of the rows of accepted vectors, which the unit deletes one by one. Its range of `blabber.due` begins
+  beyond the last key up to which the storage's earlier parts deleted every row they read.
+  `StoreShape.ProductionExpiryPart` is 256 (was 8), by the measurement below; the fixture's is 1. A part is a number
+  of messages and not a weight, so the storage also remembers, for each room and in the process, what its next part
+  may name: *a room's part is halved, down to one message, each time a unit that named some of the room for retention
+  is refused as too large or too long, and is the store's part again after a part of the room that ended well and
+  left nothing of it.* The refusal reaches the caller with its class as before (the sweep leaves the room to its next
+  pass and goes on); the storage reads the class after the unit has ended.
+- *`ClickHouseSearchSuite`* (18 cases): the statements of a start that projects everything, of one that changes
+  nothing and of one after a single message; a call of one source; a start over what the index holds otherwise (the
+  answer off without an endpoint, then on with one; then another chunk size; then nothing); the id prefixes as the
+  index reads under them; a part's statements and where its range begins; what the memory never passes (a failed
+  unit, a message stored late with an earlier time, a row of the cutoff's millisecond that is not due yet); a start;
+  two rooms; production's part; a part refused as too large, through the sweep (the other room's messages deleted in
+  the same pass, the room deleted in parts of half the size by the next, its part the store's again after the part
+  that left nothing); the visibility table
   in Semantic and Hybrid mode with and without `othersDirect`; the worker's units through the storage's index; an
   owner's preference that parks and frees a job (default on with a pause, default off with a choice); a message that
-  expires while its job is queued.
+  expires while its job is queued. `RetentionPartSuite` (4 cases, no server) holds the rules of what the storage
+  remembers of retention.
 - *The measurements* (`ClickHouseSearchMeasurements`, `blabber/README.md`, "Search at a chat's size").
 
 **Two existing expectations follow production's part** (ruled by the integrator on 2026-12-03, on the measurement;
@@ -1655,7 +1668,15 @@ assertion or bound changed.
 - *Section 14, the hint's figures* are of an index without account control. Through Blabber's index a member of 512
   rooms that hold 50 000 of 100 000 messages waits 6.1 s with the prefixes and 6.2 s without (the index's statement
   5.2 and 5.5 s), not two; the prefixes save about 0.2 s at 3, 128 and 512 rooms.
-- *Section 2.3, retention*: "5 and the index's purges" is nine statements a part.
+- *Section 2.3, retention*: "5 and the index's purges" is nine statements a part whose sources hold up to a thousand
+  rows of a kind.
+- *Section 14, "with a profile … the statements are the same"*: they are not. With a profile a source keeps a row of
+  accepted vectors for each batch of chunks the worker accepted, `purgeAll` reads them a thousand a range and the
+  part's unit deletes each: 17 statements and 9 473 row versions for a part of 256 messages of 1 MiB embedded in
+  batches of four (measured, 469 ms at a load of 32). And "a retention part may be 256 messages through `purgeAll`"
+  holds only while the part's sources hold fewer than about 380 000 such rows (counted from the engine's measure of a
+  deleted row, 707 bytes, against a unit's 268 402 943): beyond that the unit is refused, at every pass. The first
+  review of this slice found it; the part's size was first chosen on messages of one chunk alone.
 - *Sections 5 and 6.6, "the worker's three units"*: an embedding is five units of the engine, of which three write
   (the claim, the acceptance, the publication) and two only read.
 - *Section 2.4, a search page* ("one `getAll` for the hits' messages and their `member` rows; `deliverable` without
@@ -1664,8 +1685,10 @@ assertion or bound changed.
 
 **Measured** (the README has the tables and the loads). A start that projects every message of 100 000: 3 872 s. One
 that changes nothing: 149 s. A query by one word for a member of 3, 128 and 512 rooms with the hint: 0.57, 1.03 and
-6.05 s. A part of 256 with a profile 147 ms, without 112 ms; a burst of 10 000 messages of one room in parts of 256
-5.2 s; the first part after a start over 10 000 deleted rows 40 ms. An expired message's job stays in the worker's
+6.05 s. A part of 256 messages of one chunk with a profile 147 ms, without 112 ms; of 256 messages of the largest
+body with a profile 469 ms; a burst of 10 000 messages of one room in parts of 256 5.2 s; the first part after a
+start over 10 000 deleted rows 40 ms. A batch of 256 of the largest bodies at this head (pages of 8, a call a source)
+49.9 s of the unit's 60 at a load of 38 to 41. An expired message's job stays in the worker's
 queue until the retention part that deletes the message: one `retention.sweepIntervalMs` at the most (an hour in
 the example, 24 hours at the most admitted), plus the pass's way to its room, plus an interval for each pass in which
 the room's unit is refused; the part's `purgeAll` frees it and nothing else does.
@@ -1676,7 +1699,8 @@ on the base (twice) and on the slice's tree. All three are identical in their un
 14 672 units in 113 shapes, 8 735 in 127, 1 834 in 69. The query's statement and the statements of a start are the
 ones PostgreSQL received before.
 
-**Mutations** (`mutations/summary.txt`; ten, each applied alone and reverted, each failing a case): `indexSources`
+**Mutations** (`mutations/summary.txt`, with the failing assertion of each in its file; fourteen, each applied alone
+and reverted, each failing a case; the ten of the first round are run again on this code): `indexSources`
 putting every source of a batch (fails the case of a start's statements: a start that changes nothing then reads a
 source by its key for each message); the hint as a filter, a hit outside the prefixes dropped before the reader's
 predicates are asked (fails "the id prefixes of a query are a hint and decide nothing" on the in-memory and the
@@ -1686,8 +1710,12 @@ memory outliving a start; the memory shared between rooms; a part that deletes i
 (fails three cases, among them the contract's "the sweep leaves it in no index" on the ClickHouse leg); an account's
 choice to be indexed not read by the index (a preference change that does not free a parked job: fails the case of
 the configuration's answer off); the memory taken from a unit that failed; the memory passing a row that was read and
-left. The first is also the state before this slice: on it the case of a start's statements fails as it does under
-the mutation.
+left; a room's part not lowered after a refusal (fails the case of the refused part, where the second pass of the
+sweep is then refused as the first was, and `RetentionPartSuite`); a room's part the store's again while something
+of the room is left; a refusal that lowers every room's part (each fails the same two); and a start that writes only
+the sources the index lacks (fails the case of a start over what the index holds otherwise by what the search then
+finds; the case of a start's statements fails too, by the mutation's own read of the index). The first is also the
+state before this slice: on it the case of a start's statements fails as it does under the mutation.
 
 **Needed of `shared/` and not built.**
 
@@ -1695,6 +1723,13 @@ the mutation.
   message, 65 minutes for 100 000; a batch of 256 of the largest bodies is 50 to 56 s of the unit's 60.
 - *A query at a large scope in an account-controlled index*: 5.2 s of the index's statement for 50 000 sources in
   scope, where the shared measurement without account control has 2.0 s. The hint does not touch it.
+- *A purge bounded by what it deletes, and a read by weight.* `purgeAll` deletes every row of a part's sources in
+  the caller's one unit and reads the rows of accepted vectors a thousand a range whatever they weigh. Blabber now
+  lowers a room's part after a refusal of the two classes; it cannot do so for a read beyond the client's answer
+  bound, which fails without a class as an unavailable store and ends the sweep's pass for every later room, at
+  every pass. Counted, not run: rows of batches of 1 024 chunks are about 75 kB each, and a part whose sources hold a
+  thousand of them (four a message at 256) is an answer of about 75 MB against 64 MiB. Whether such a configuration
+  is refused is S2-B5's.
 - *The worker's poll outside the writers' queue* (R4, in progress beside this slice) is what takes an expired or
   parked job's cost out of the queue between two sweeps.
 
@@ -1714,6 +1749,10 @@ the mutation.
 room, nine statements a part, and the figures at 100 000; 4.5 with the batch of the largest bodies; 14 with the
 figures through an account-controlled index, and 256 as the part with a profile measured; "three units" of the
 worker are five, three of which write.
+
+**Left of the two PostgreSQL suites of search by meaning** on this leg: the README names the cases ("Tests", "Not on
+that leg yet"); what those suites hold of PostgreSQL's own (the schema's role, a query's plan, a preference change's
+row locks) has no counterpart here.
 
 **Left for the slices that follow**: the pull at a snapshot (S2-B2); a search page's hits in one read, the room list
 and `members` as statements (S2-B4); whether the bound of 512 rooms and the search's deadline stand on this store
