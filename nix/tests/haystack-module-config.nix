@@ -4,6 +4,9 @@
 # and option types keep out of a rendering, and the values of haystack-clickhouse-values.nix, on which the modules'
 # rules and the server must agree (the evaluation checks evaluate the modules' side of the same table). This is what
 # keeps the modules and the server's validation from drifting. No store is reached: check-config reaches none.
+# The migration's unit (migrateStore.enable) is given to it too: the file with exactly what that unit loads, both
+# stores' passwords among it, and the unit's own command line up to its command, with the heap bound where one is set;
+# and the values of the heap bound (haystack-heap-values.nix) as the executable's `-Xmx<n>m`.
 { pkgs, nixpkgs, haystackPackage, haystackModule }:
 let
   inherit (pkgs) lib;
@@ -25,13 +28,27 @@ let
     indexing.allowOptIn = true;
   };
   homes = lib.mapAttrs (_: home) (stores.settings // { inherit everything; });
+  # The migration's unit under Home Manager, each store selected in turn and with a heap bound.
+  migratingHomes = lib.mapAttrs (_: home) {
+    migratingOnPostgresql = stores.settings.postgresqlWithClickhouse // { migrateStore.enable = true; };
+    migratingOnClickhouse = stores.settings.clickhouseWithDatabase // { migrateStore.enable = true; };
+    migratingBounded = stores.settings.postgresqlWithClickhouse // { migrateStore.enable = true; maxHeapMb = 256; };
+  };
   spec = pkgs.writeText "haystack-module-config.json" (builtins.toJSON {
     nixos = nixos.native;
     hm = lib.mapAttrs (_: config: { configuration = config.lib.ponygirls.agenticServices.haystackConfig; }) homes;
     values = import ./haystack-clickhouse-values.nix;
+    migrations = {
+      nixos = nixos.migrations;
+      hm = lib.mapAttrs (_: config: {
+        configuration = config.lib.ponygirls.agenticServices.haystackConfig;
+        command = config.systemd.user.services.ivm-haystack-migrate-store.Service.ExecStart;
+      }) migratingHomes;
+    };
+    heap = import ./haystack-heap-values.nix;
   });
 in
-assert lib.all (config: lib.all (a: a.assertion) config.assertions) (builtins.attrValues homes);
+assert lib.all (config: lib.all (a: a.assertion) config.assertions) (builtins.attrValues homes ++ builtins.attrValues migratingHomes);
 assert builtins.deepSeq nixos.checked true;
 pkgs.runCommand "haystack-module-config" { nativeBuildInputs = [ pkgs.python3 ]; } ''
   python3 ${./haystack-module-config-test.py} ${haystackPackage}/bin/haystack-server ${spec}
