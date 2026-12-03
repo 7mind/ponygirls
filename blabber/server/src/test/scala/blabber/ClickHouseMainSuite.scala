@@ -33,6 +33,13 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     * production: as they are in the store, not as the storage's code names them. */
   private val Layout = "blabber.layout"
   private val LayoutRow = "version" -> """{"layout":1,"bucket":1024}"""
+  /** The kind and the key of the layout row of the account rows and of the index of the namespace `blabber`, as they
+    * are in the store; this binary writes `2` under each. */
+  private val AccountLayout = "account.layout" -> "version"
+  private val IndexLayout = "retrieval.layout" -> "YmxhYmJlcg"
+  /** What a start says of a store whose account rows, and whose index, are of another layout. */
+  private val AccountsOfAnotherLayout = "blabber failure stage=migrate code=internal error=AccountFailure message=\"unexpected failure\""
+  private val IndexOfAnotherLayout = "blabber failure stage=migrate code=internal error=RetrievalError message=\"unexpected failure\""
 
   /** A directory and a database of the case's own. */
   private val store = FunFixture[(Path, TestDatabase)](
@@ -208,5 +215,23 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         (1, List("blabber failure stage=migrate code=config error=ConfigFault message=\"unknown database migration\""), ""), command)
     }
     assertEquals((held(db, Layout), committed(db)), (Vector(other), 1L))
+    // The account rows and the index have a layout row each. What this binary lays out, on a database of its own:
+    val laid = new TestDatabase(OwnedServer.required)
+    try {
+      assertEquals(MainChild.run(dir, ExitBound, "migrate", configuration(Files.createDirectory(dir.resolve("laid")), section(laid), freePort())), (0, Nil, ""))
+      assertEquals((held(laid, AccountLayout._1), held(laid, IndexLayout._1)), (Vector(AccountLayout._2 -> "2"), Vector(IndexLayout._2 -> "2")))
+    } finally laid.close()
+    // And a store that holds one of them under another number, written as the chat row above is.
+    Vector((AccountLayout, "accounts", AccountsOfAnotherLayout), (IndexLayout, "index", IndexOfAnotherLayout)).foreach { case ((kind, key), name, line) =>
+      val store = new TestDatabase(OwnedServer.required)
+      try {
+        val path = configuration(Files.createDirectory(dir.resolve(name)), section(store), freePort())
+        ClickHouseEngine.resource(EngineConfig.production(store.endpoint)).use { engine =>
+          engine.createTables(Nil) *> engine.write(_.put(Row(kind, key, "3", Columns.empty)))
+        }.unsafeRunSync()
+        Vector("migrate", "serve").foreach(command => assertEquals(MainChild.run(dir, ExitBound, command, path), (1, List(line), ""), s"$name $command"))
+        assertEquals((held(store, kind), committed(store)), (Vector(key -> "3"), 1L), name)
+      } finally store.close()
+    }
   }
 }
