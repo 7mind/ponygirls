@@ -16,7 +16,7 @@ automatic ports (PORT_RANGE_FILE, read at each run), in PORT_BAND where that is 
 PORT_BAND has none to give. Each is held by this process against other fixtures until it ends, bound once on 127.0.0.1
 before it is handed out, and handed out once (free_port). So the server finds its ports free after every `kill`, and two
 fixtures that run at once never get the same number. Where the host leaves no such number the run ends with exit
-EXIT_USAGE and a line that says so.
+EXIT_USAGE and a line that says so. The ports and the kernel's range are named on standard error at the start.
 
 The command gets, either way:
   CLICKHOUSE_TEST_URL            http://127.0.0.1:<port>, the server's HTTP interface
@@ -409,6 +409,8 @@ def main(termination,child_timeout,docker,command):
     with tempfile.TemporaryDirectory(prefix='ponygirls-owned-ch-') as name:
         root=Path(name)
         server=DockerServer(root) if docker else NativeServer(root,binary)
+        print(f'with-owned-clickhouse: ports {" ".join(map(str,HELD_PORTS))} on 127.0.0.1 (HTTP first), held by this run, outside the '
+            f'kernel\'s automatic ports {"..".join(map(str,automatic_ports()))}',file=sys.stderr,flush=True)
         (root/'.owned-test-only').write_text(f'{MARKER} {server.url}\n')
         lock=threading.Lock()
         address=str(root/'control.socket')
