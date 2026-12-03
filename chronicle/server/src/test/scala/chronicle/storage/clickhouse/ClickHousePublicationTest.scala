@@ -80,7 +80,11 @@ private[clickhouse] final case class Overlap(place: String, prior: Boolean, held
   * maintenance deletes in bounded units what no run continues and no reader reads, and nothing else. An incremental
   * version, discarded embedding parts and the published lineage's precedence are held here as well, where the
   * contract's case of each needs a part of the store that is not built (`StorePart.Accounts`) or a last phase,
-  * which this store does not have. A publication is the worker's: its accepted work replayed as rows. */
+  * which this store does not have. A publication is the worker's: its accepted work replayed as rows. Two calls of
+  * one claim that overlap, which no caller makes today, are held too: a unit of a publication writes only on the
+  * staged generation as its call holds it. So are the two answers of a switch that no contract case reaches on this
+  * store (a published generation of a newer revision; a parent that is no longer published), and that what a
+  * generation holds is read the same whatever strictness the server's profile gives a join. */
 final class ClickHousePublicationTest extends munit.FunSuite with ClickHouseContentFixtures {
   import ChronicleKinds.*
   import GenerationRows.Kind as RowKind
@@ -601,4 +605,76 @@ final class ClickHousePublicationTest extends munit.FunSuite with ClickHouseCont
     assertEquals(read(steady, receipt.sessionId), expected)
   }}
 
+  test("a publication that meets a published generation of a newer revision at its switch publishes nothing and its job ends superseded: it answers false, the newer generation stays the source's published one, the job is Failed as superseded and its staged generation, which is no view, is left to the maintenance, whose sweep deletes it with one step of the security epoch; the claim made again answers false and writes no block") { ClickHouseFixture { fixture =>
+    val (storage, gate) = { val (of, seam) = gated(fixture, fixture.engine()); of.start(declared(), _ => ()); (of, seam) }
+    val older = storage.ingest("a", request(dense(70)))
+    var newer = Option.empty[UUID]
+    publishing(storage) { (claim, rows) =>
+      val once = new AtomicBoolean(true)
+      // Between the last part and the switch a newer revision is stored and its job publishes: what a job that its
+      // owner retries after a newer revision was published meets (the retry is slice A5's). Here the older job's
+      // row is set aside while the newer job is claimed and published, and put back as it was.
+      gate.before = name => if (name == Units.PublishSwitch && once.getAndSet(false)) {
+        val kept = store(storage).queueRow(claim.jobId)
+        storage.ingest("a", request(dense(80), Some(store(storage).headSnapshot("a", older.sessionId).source), 1))
+        store(storage).plant(claim.jobId)(_.copy(state = JobState.Complete, until = None))
+        val head = owned(storage).getOrElse(fail("the newer revision's job is claimed"))
+        assertEquals(head.revision, 2)
+        store(storage).storePublication(head, Nil)
+        store(storage).plant(claim.jobId)(_ => kept)
+        newer = view(storage, older.sessionId).generationId
+        assertEquals((view(storage, older.sessionId).revision, jobOf(storage, claim.jobId).state, stagings(storage).map(_.job)), (2, JobState.Running, Vector(claim.jobId)))
+      }
+      assertEquals(tried(storage.publishProblems(claim, rows)), Right(false))
+      val job = jobOf(storage, claim.jobId)
+      assertEquals((job.state, job.error, job.until, view(storage, older.sessionId)), (JobState.Failed, Some(Jobs.supersededRevision), None, ContentView(2, newer)))
+      val before = slots(fixture)
+      assertEquals((tried(storage.publishProblems(claim, rows)), slots(fixture)), (Right(false), before), "the claim made again")
+    }
+    val staged = stagings(storage)
+    assertEquals((staged.map(staging => (staging.job, staging.abandoned)), generations(storage, older.sessionId).map(of => (of.revision, of.published)).sorted), (Vector((older.jobId, false)), Vector((1, false), (2, true))))
+    assertEquals(intercept[DomainError](storage.pageChunks("a", older.sessionId, 0, 10, Some(ContentView(1, Some(staged.head.generation))))).code, "not-found")
+    val security = storage.security()
+    storage.maintenance.sweepStaged.unsafeRunSync()
+    assertEquals((storage.security() - security, stagings(storage), generations(storage, older.sessionId).map(_.revision), batches(storage).count(_.origin == staged.head.generation), view(storage, older.sessionId)),
+      (1L, Vector.empty, Vector(2), 0, ContentView(2, newer)))
+  }}
+
+  test("a version whose parent is no longer the source's published generation at its switch publishes nothing and its staged generation is abandoned: it answers false, the job stays Running under its claim, the generation that took the parent's place stays published, and the abandoned one is no view and no run's to continue; the job's next attempt, which finds no parent, deletes it at its start with one step of the security epoch, removes its recorded parts and publishes a root, whole") { ClickHouseFixture { fixture =>
+    val (storage, gate) = { val (of, seam) = gated(fixture, fixture.engine()); of.start(declared(), _ => ()); (of, seam) }
+    val model = new Scripted
+    val first = storage.ingest("a", request(long(150))); drain(storage, config, model)
+    val parent = view(storage, first.sessionId)
+    val values = long(260); val second = storage.ingest("a", request(values, Some(store(storage).headSnapshot("a", first.sessionId).source), 1))
+    var placed = Option.empty[UUID]
+    publishing(storage, model) { (claim, rows) =>
+      assertEquals((rows.parent.map(_.generation), parent.generationId.nonEmpty), (parent.generationId, true), "the publication continues the published root")
+      val once = new AtomicBoolean(true)
+      // Between the version's last part and its switch another generation takes the parent's place, as a rebuild's
+      // root would (slice A5): the fixture's stored publication, with the claim's job put back as it was.
+      gate.before = name => if (name == Units.PublishSwitch && once.getAndSet(false)) {
+        val kept = store(storage).queueRow(claim.jobId)
+        store(storage).storePublication(claim, Nil)
+        store(storage).plant(claim.jobId)(_ => kept)
+        placed = view(storage, first.sessionId).generationId
+        assertEquals((placed.nonEmpty, placed == parent.generationId), (true, false), "another generation is the source's published one")
+      }
+      assertEquals(tried(storage.publishProblems(claim, rows)), Right(false))
+      assertEquals((stagings(storage).map(staging => (staging.job, staging.parent, staging.abandoned)), store(storage).staged(claim.jobId), jobOf(storage, claim.jobId).state, view(storage, first.sessionId)),
+        (Vector((claim.jobId, parent.generationId, true)), None, JobState.Running, ContentView(2, placed)))
+    }
+    val abandoned = stagings(storage).head
+    assert(batches(storage).exists(_.origin == abandoned.generation) && generations(storage, first.sessionId).exists(of => of.id == abandoned.generation && !of.published))
+    assertEquals(intercept[DomainError](storage.passages("a", first.sessionId, 0, 10, Some(ContentView(2, Some(abandoned.generation))))).code, "not-found")
+    // The lease ends and the job is claimed again: the generation in the parent's place has no cut, so it is no parent.
+    val (security, recorded) = (storage.security(), new Asked(storage))
+    store(storage).advance(301.seconds); assert(once(recorded, config, model))
+    val published = generations(storage, first.sessionId).filter(_.published).sortBy(_.revision)
+    assertEquals((recorded.asked.toList, storage.security() - security, jobOf(storage, second.jobId).state, stagings(storage), rows(storage, Retire)),
+      (List(List("passages from 0", "pieces from 0")), 1L, JobState.Complete, Vector.empty, Vector.empty))
+    assertEquals((generations(storage, first.sessionId).exists(_.id == abandoned.generation), batches(storage).count(_.origin == abandoned.generation)), (false, 0))
+    val root = view(storage, first.sessionId)
+    assertEquals((root.revision, published.find(of => root.generationId.contains(of.id)).map(of => (of.version, of.parent, of.lineage == of.id))), (2, Some((Option(0), None, true))))
+    assertEquals(read(storage, first.sessionId), whole(storage, values))
+  }}
 }
