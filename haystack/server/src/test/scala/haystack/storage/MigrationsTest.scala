@@ -146,6 +146,15 @@ class MigrationsTest extends ContractSuite {
     _ <- invalid.traverse_(held => (storage.retire(held).attempt, storage.restore(held).attempt).mapN((retire, restore) =>
       assert(retire.left.exists(_.isInstanceOf[IllegalArgumentException]) && restore.left.exists(_.isInstanceOf[IllegalArgumentException]), held)))
     _ <- (snapshot(db), ledger).tupled.map(assertEquals(_, retired))
+    // A build takes back only what it can read: account tables at a version above this binary's are a later build's.
+    _ <- Vector("ponygirls_account_schema" -> 2, "ponygirls_imperative_schema" -> 1).traverse_ { (table, own) => for {
+      _ <- db.transaction(c => Sql.update(c, s"UPDATE $table SET version=${own + 1}"))
+      _ <- refusal(storage.standing.void).map(assertEquals(_, Some(TransferRefusal.RetiredByLater)))
+      _ <- refusal(storage.restore(retirement)).map(assertEquals(_, Some(TransferRefusal.RetiredByLater)))
+      _ <- refusal(storage.exporting(PieceBounds.production)(_ => IO.unit)).map(assertEquals(_, Some(TransferRefusal.RetiredByLater)))
+      _ <- db.transaction(c => Sql.update(c, s"UPDATE $table SET version=$own"))
+    } yield () }
+    _ <- (snapshot(db), ledger).tupled.map(assertEquals(_, retired))
     _ <- storage.restore(retirement)
     _ <- (snapshot(db), ledger).tupled.map(assertEquals(_, before))
     _ <- storage.restore(retirement) *> Migrations.initialize(db, Activity)
