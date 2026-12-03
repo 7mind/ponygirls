@@ -42,7 +42,13 @@ final case class StoreAdmissions(readers: AdmissionConfig, writers: AdmissionCon
   def over(engine: EngineConfig): EngineConfig = engine.copy(readers = readers, writers = writers)
 }
 object StoreAdmissions {
-  /** How many units that only read a serving process runs at once. PROVISIONAL until measured (S2-B2, 3.3). */
+  /** How many units that only read a serving process runs at once, chosen by measurement (`blabber/README.md`, "The
+    * pull, in steps, and the admissions"; the program is `ClickHousePullMeasurements` of the test sources). The read
+    * of a pull whose cursor is the head, the opening read and four rows in one statement, through the storage on
+    * an owned server at a load of 28 to 32: one at a time 60 a second and 16 ms each; 8 at once 474 a second, 17 ms;
+    * 16 at once 908, 17 ms; 32 at once 1 663, 18 ms (nine in ten within 23); 64 at once 2 683, 24 ms. So the server
+    * answers 32 such units at once as fast as one, and at 64 each is half as slow again. The engine's production
+    * value, 8, holds 474 of them a second. */
   val ReadersAtOnce = 32
   /** How many of those places the background's units that only read may hold: a quarter. */
   val BackgroundReaders = 8

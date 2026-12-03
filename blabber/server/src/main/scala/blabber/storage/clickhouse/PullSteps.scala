@@ -182,8 +182,14 @@ private[clickhouse] object PullSteps {
     * rows, two of its participant and two of its room, and pulls share the rows they have in common: a step takes
     * 127 pulls of the sessions of one room, 64 of sessions of 64 rooms, and any number of one session. So a step's
     * reads are one statement at its beginning, whatever it takes, and that statement is what a commit of several
-    * units together can declare for it. PROVISIONAL reason until measured against a step of 256 pulls in several
-    * calls (S2-B2). */
+    * units together can declare for it.
+    *
+    * Chosen against a step of 256 pulls whose rows are read in three calls, by measurement (`blabber/README.md`,
+    * "The pull, in steps, and the admissions"; `ClickHousePullMeasurements`), at a load of 25 to 32: the pulls of
+    * 127 sessions of one room are one step of four statements, 66 ms from its beginning to the last answer; through
+    * the engine alone a unit that reads those rows in one call and puts 127 is 60 ms, and one that reads the rows
+    * of 256 in three calls and puts 256 is 118 ms. A step of 256 would record 2 170 pulls a second against 2 120 in
+    * steps of 127, and hold the queue of units that write twice as long before a post has its turn. */
   val StepKeys: Int = ReadLimits.MaxKeys
   /** How many of `queue`, from its first on, one step takes: as many as [[StepKeys]] hold the rows of; one at
     * least. */
