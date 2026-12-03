@@ -17,6 +17,8 @@ import java.util.UUID
   * (ClaimOrderLaneTest). */
 abstract class ClaimOrderLaneContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   protected val lane0=ClaimLane.of(0,1); protected val bulkLane=ClaimLane.of(1,1); protected val freshLane=ClaimLane.of(2,1)
   private def store(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   private def store(c: Config)(f: ContractStore => Unit): Unit = adapter.store(c)(f)
@@ -32,7 +34,7 @@ abstract class ClaimOrderLaneContract(adapter: StoreAdapter) extends munit.FunSu
     case ClaimOutcome.Claimed(value) => value
     case other => fail(s"no claim: $other")
   }
-  test("claim order: lane 0 takes the oldest sized job first, a bulk lane the oldest bulk job, a fresh lane the oldest unsized fresh job; a lane whose class is empty borrows the other one, and nothing is left for an empty queue") { store { s =>
+  on(StorePart.Content,StorePart.Jobs)("claim order: lane 0 takes the oldest sized job first, a bulk lane the oldest bulk job, a fresh lane the oldest unsized fresh job; a lane whose class is empty borrows the other one, and nothing is left for an empty queue") { store { s =>
     val freshOld=job(s,"b",1,false); val bulkOld=job(s,"c",2,true); val sized=job(s,"a",3,false,Some(150))
     val freshYoung=job(s,"a",4,false); val bulkYoung=job(s,"b",5,true)
     val large=claimed(claim(s,lane0))
@@ -46,7 +48,7 @@ abstract class ClaimOrderLaneContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals(claim(s,freshLane),ClaimOutcome.Idle)
     assertEquals(claim(s,lane0),ClaimOutcome.Idle)
   }}
-  test("claim order worker: with claimOrder waiting a lane's iteration claims through ClaimOrder, logs `job claimed` with its lane and step and processes the job; lane 0 holds the large-job permit while it runs, a class lane does not take it") {
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("claim order worker: with claimOrder waiting a lane's iteration claims through ClaimOrder, logs `job claimed` with its lane and step and processes the job; lane 0 holds the large-job permit while it runs, a class lane does not take it") {
     val config=Fixtures.config().copy(indexing=IndexingCapacity.defaults.copy(annotationSessions=3,claimOrder=ClaimOrderSetting.Waiting))
     store(config) { s =>
       val bulk=job(s,"a",1,true); val fresh=job(s,"b",2,false)
@@ -72,14 +74,14 @@ abstract class ClaimOrderLaneContract(adapter: StoreAdapter) extends munit.FunSu
       assertEquals(List(bulk,fresh).map(s.job(_).state),List(JobState.Complete,JobState.Complete))
     }
   }
-  test("claim order: lane 0 without a sized job takes the oldest job of either class; a fresh lane passes a sized job however old") { store { s =>
+  on(StorePart.Content,StorePart.Jobs)("claim order: lane 0 without a sized job takes the oldest job of either class; a fresh lane passes a sized job however old") { store { s =>
     val sized=job(s,"a",1,false,Some(150)); val bulk=job(s,"b",2,true); val fresh=job(s,"c",3,false)
     assertEquals(claimed(claim(s,freshLane)).jobId,fresh)
     assertEquals(claimed(claim(s,lane0)).jobId,sized)
     val any=claimed(claim(s,lane0))
     assertEquals((any.jobId,any.facts.map(_.step)),(bulk,Some(ClaimStep.Borrowed)))
   }}
-  test("claim order: each owner's pair keeps its own target epoch and indexing epoch: a Running job leased under its owner's current indexing epoch is not taken, the claim carries the claimed owner's epochs") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("claim order: each owner's pair keeps its own target epoch and indexing epoch: a Running job leased under its owner's current indexing epoch is not taken, the claim carries the claimed owner's epochs") { store { s =>
     // Owner b's indexing epoch is 2 (its indexing choice, on), owner c's target epoch 5; owner a has 0 and 0.
     s.indexing("b",true,2); s.targetEpoch("c",5)
     val leased=job(s,"b",1,false); val fresh=job(s,"c",2,false); val later=job(s,"a",3,false)
@@ -169,3 +171,4 @@ private[chronicle] object ClaimOrderPostgres extends munit.Assertions {
     try f(c,db,new PostgresArchive(db,c)) finally try reset() finally db.close()
   }
 }
+final class ClaimOrderLaneClickHouseTest extends ClaimOrderLaneContract(chronicle.storage.clickhouse.ClickHouseAdapter)
