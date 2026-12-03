@@ -19,7 +19,16 @@ package ponygirls.auth
   *    the presented session, a revocation of an owner's sessions (`revokeSessions`, also when the imperative core
   *    asks it of the library's sessions that a service has put its own in front of), an installation, its sweep.
   *    `owner` is the owner as the rows have it (the owner key of a boundary that maps ids), `sessionId` the session's
-  *    id (`AccountCredential.tokenId`).
+  *    id (`AccountCredential.tokenId`). It is called by the unit that removed the session and by no other: every
+  *    removal asks the store whether it removed a row (`AccountRepository.deleteSession`), and a unit whose removal
+  *    found none tells nothing. That happens where units run side by side (PostgreSQL): a sign-out by the credential
+  *    takes no owner's exclusion, so it can end a session after another unit has read it and before that unit's
+  *    removal of it, or hold the row while that removal waits. The other unit then goes on as it would have and
+  *    answers what it would have (a sign-out by the secret succeeds; a sign-in names the presented session as
+  *    replaced), and the session's end is told once, by the unit of the sign-out by the credential. In memory a unit
+  *    reads no row that an earlier unit removed. On ClickHouse a unit that removed a session which another unit
+  *    removed first is told of in its own unit, which does not commit: nothing of it exists, what the effect wrote
+  *    through the unit's view included.
   *
   * The entry points without effects mean [[AccountEffects.none]].
   *
@@ -29,7 +38,7 @@ package ponygirls.auth
 trait AccountEffects {
   /** An installation holds its owners and has written no row yet. */
   def installing(): Unit
-  /** The unit removed this session. */
+  /** This unit removed this session: its removal found the row. */
   def sessionEnded(owner: String, sessionId: String): Unit
 }
 object AccountEffects {

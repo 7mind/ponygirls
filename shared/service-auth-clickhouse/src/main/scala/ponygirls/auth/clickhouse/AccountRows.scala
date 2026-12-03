@@ -101,13 +101,19 @@ private[clickhouse] final class AccountRows(rows: UnitRows) extends AccountRepos
     rows.put(SessionId, row.id, row.digest)
     rows.put(SessionOwner, under(row.owner, row.digest), body)
   }
-  def deleteSession(digest: String): Unit = rows.call {
+  /** Whether the unit's state holds the session, which is then removed with its three rows. The unit's own reading
+    * is the truth here: its writes land only on the state it read, so a unit that removes a session which another
+    * unit removed first loses its commit (`conflict-with-writer`) and nothing of it exists, what it told a service
+    * through the unit's view included; a unit that begins after that removal reads no row and answers false. */
+  def deleteSession(digest: String): Boolean = rows.call {
     lookup(digest)
-    storedSession(digest).foreach { row =>
+    val stored = storedSession(digest)
+    stored.foreach { row =>
       rows.delete(Session, row.digest)
       rows.delete(SessionId, row.id)
       rows.delete(SessionOwner, under(row.owner, row.digest))
     }
+    stored.nonEmpty
   }
 
   private def readToken(kind: String, body: String): StoredToken = AccountCodecs.token(kind, body)
