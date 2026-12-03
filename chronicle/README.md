@@ -327,6 +327,21 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     content ends with the port's last step: the indexing epoch is read
     again in a second unit (its opening read alone where the head did not move), and the read is `unavailable`,
     "indexing policy changed during read; retry the request", when it changed.
+  - **`MessageSearchReader`, `ContextReader`**: Find within a session and the context of a message (`Find`), units
+    that only read, like the reads of a session: the reader's right first, the session's view charged, then the
+    revision's messages in the unit's one state, whatever commits meanwhile. Find is one statement over the stored
+    folds of the revision's messages past the cursor's position: the port's rule, the fold of the literal in the
+    fold of the text, matched by the server. A message is one stored value, so no match straddles two. The statement
+    answers the positions of a page and of its lookahead with the cost of each locator row; the locators are bounded
+    (64 KiB a read, whatever the budget) and charged by those costs, and only then the ids of the page are fetched.
+    The context of a message is computed in statements that answer numbers: the anchor's message (its place, the
+    bytes of its text, whether the anchor cuts a scalar, where each side ends in it); where a side reaches the
+    message's edge, the messages beside it, at most four a side, each with the point the side reaches in it; the
+    costs of the excerpts. The excerpts are fetched last, after their charge. A row's cost is the read budget's
+    measure of the row, computed in SQL (`Find.measure`); the contracts' cases hold it to `ReadBudget.bytes`. The
+    statements of both reads end after the admitted read's 5 seconds whatever the budget, as PostgreSQL's adapters
+    bound theirs, and a statement that the server ended is answered `deadline`. A cursor of Find is of the storage's
+    instance, as PostgreSQL's reader has its own.
   - **`ClaimedMessages`** (`StagedMessages`): what a claim reads of its revision's messages, each read a unit of its
     own, with `StoredMessages`' batches and bounds; `stale-claim` once the revision's segments are gone. A claim hands
     it out, with the binding id of the revision's row.
@@ -415,6 +430,8 @@ on a shared host whose 1-minute load was 33 to 37: they show the order and no mo
 | `readSession` of a pinned view; of the default view, admitted | 2, reading | 4, as of the default view (the revision's key after the source); 5 (the cost of the description before the revision) | 62 ms; 54 ms (load 57) |
 | `messages`, a page of 100 (112 KiB) of the default view; of a pinned view | 2; 1, reading | 6: the opening read, the source, the extent of the view's revision, the costs, the values, the last step; 5 for a view without a generation, which has no last step | 97 ms; 193 ms (load 57) |
 | `locateMessage` | 1, reading | 4: the opening read, the source, the extent of the view's revision, one statement over the revision's message ids | 39 ms (load 57) |
+| `searchSessionMessages`, a page with hits; none | 1, reading | 5: the opening read, the source, the extent of the view's revision, Find's statement over the folds (positions and costs), the ids of the page; 4 where nothing matches | 108 ms; 88 ms (load 71) |
+| `readMessageContext`, within the anchor's message; across four messages | 1, reading | 6: the opening read, the source, the extent, the anchor's message, the costs of the excerpts, the excerpts; 7 where a side goes on: the messages beside the anchor | 125 ms; 143 ms (load 71) |
 | `statuses`; admitted | 2, reading | 4: the opening read, the reader and the indexing epoch, the count and the page in one statement, the last step; 5 (the costs first, then the jobs) | 32 ms; 43 ms |
 | `claim`, `claimInLane`: a poll that finds no job | 1, reading; **no block** | 3: the opening read, the users and their targets (two keys for one owner), the claim's statement over the queue's index | 123 ms (load 95) |
 | `claim`: a job taken | 1 reading, 1 writing | 11: the poll's 3, the rows of the selected jobs and of their sources, the claimed revision's row; then the unit: its opening read, the same 3 reads at its own head, the block of 4 rows (the job under its three keys and its row of the queue), its read-back | 256 ms (load 95) |
@@ -430,6 +447,16 @@ on a shared host whose 1-minute load was 33 to 37: they show the order and no mo
 | `windowWork` that takes another run's work by reference | 1 reading, 1 writing | 9: 4 (the authority with the content hash's rows, the checkpoint the newest names, its value); a unit of 5 that decides again (the value is not read twice) and puts the reference | 109 ms (load 95) |
 | `discardCheckpoints`, a window's two embedding parts | 1 reading, 1 writing | 8: 2 and each part's value, held to its hash outside the writers' queue; a unit of 4 | 107 ms (load 95) |
 | a window with one embedding part, annotation continuations off (`windowWork`, `reserveAnnotation`, `checkpoint`; `windowWork`, `authorizeModelDispatch`, `checkpoint`; `progress`) | 3 reading, 4 writing | 24: 3 × 2, 4 × 4, 2 staged values; 10 row versions. The design's 4.1 expected 1 + 2E reads and 3 + E units for E embedding parts: so built | |
+
+**What Find and the context answer** (`ClickHouseFindTest`: the bytes of the answers, and the server's own count
+of what a statement read, `read_bytes` of its summary). In a session of 300 messages of 1.1 KiB a page of Find is
+answered in 1,081 bytes by its five statements, a context of 2048 bytes a side in 5.5 KiB by its seven (the
+excerpts 4,349). With a message of 1.2 MiB in the session Find's statement answers 96 bytes, where the server counts
+1,234,746 read; the context of 64 bytes a side in that message is answered in 1,012 bytes by six statements, three
+of which read the message (3.7 MiB counted). An envelope of 3 MiB changes no answer by a byte and adds no
+statement; the server counts its bytes read with every statement of the read, the engine's and the storage's, the
+store of a case being one granule of `control`. Neither read adds anything to an ingest's or a claim's unit: both
+read rows that an ingest writes already (`ch_messages` with its `fold`).
 
 **What one queue carries.** The units of a claimed job, one after another on one engine (`ClickHouseJobCostsTest`,
 24 of each on the suites' owned server; the host's 1-minute load 71 to 96 during the run; median, and the 90th
@@ -538,8 +565,7 @@ claim's lease and was refused for it answers what its operation answers a claim 
 and `progress` false, the ledger and the accepted work `stale-claim`, a failure's record nothing). A try of a
 failure's record that its `deadline` cut is `OutcomeUnknown` (state `deadline`).
 
-**What is not built.** Find within a session and the context of a message (`searchSessionMessages`,
-`readMessageContext`: A4a, though they are members of `SessionReads`). Of jobs, what other slices bring: an owner's
+**What is not built.** Of jobs, what other slices bring: an owner's
 indexing choice (A5), so every owner's indexing is the configuration's default in epoch 0, a claim is parked only
 under a configuration whose default is off, and a Running job is shown parked only then or with another indexing
 epoch than 0; the owner's retry, bulk retry and rebuild (A5), so a job's retry epoch stays 0, no job is bulk work
