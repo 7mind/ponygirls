@@ -64,7 +64,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite:
     assertEquals(response.status.code,200)
     response.headers.headers.find(_.name == CIString("Set-Cookie")).get.value.takeWhile(_ != ';')
   }
-  private def run(body: (BackendFixture,Http) => IO[Unit]): Unit = BackendFixture.resource(postgres).use(f => body(f,app(f))).unsafeRunSync()
+  private def run(body: (BackendFixture,Http) => IO[Unit]): Unit = leg.resource.use(f => body(f,app(f))).unsafeRunSync()
   test("account settings requires browser authentication and static bearer cookies are not sessions") { run { (f,h) => for
     account <- h.app.run(request(Method.GET,"/api/account/v1"))
     _ <- IO(assertEquals(account.status.code,401))
@@ -1492,7 +1492,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite:
     (faults,new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
       new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp)))
   }
-  test("a unit that the store fails is answered 503 unavailable with Retry-After 5 at every route, whatever the class: the credential's unit and the operation's, of a command, a query and a file; nothing of a refused unit is stored; a file whose head was answered ends its body with the failure of its second unit") { BackendFixture.resource(postgres).use { f => failingApp(f).flatMap { (faults,h) =>
+  test("a unit that the store fails is answered 503 unavailable with Retry-After 5 at every route, whatever the class: the credential's unit and the operation's, of a command, a query and a file; nothing of a refused unit is stored; a file whose head was answered ends its body with the failure of its second unit") { leg.resource.use { f => failingApp(f).flatMap { (faults,h) =>
     /** The status, the failure's code and the Retry-After of `r` when the unit `skip` units on of `port` fails. */
     def answered(port: String,skip: Int,cause: Throwable,point: FaultPoint,r: Request[IO]): IO[(Int,Option[wire.ErrorCode],Option[String])] = for
       _ <- faults.fail(port,cause,point,skip)

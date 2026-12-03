@@ -89,7 +89,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
   /** The account modes a sign-in is checked in, each with its configuration for a fixture. */
   private def modes: Vector[(String,BackendFixture => Config => Config)] =
     Vector("accounts from the configuration only" -> (_ => c => c),"imperative accounts on" -> imperative)
-  protected def run(body: BackendFixture => IO[Unit]): Unit = BackendFixture.resource(postgres).use(body).unsafeRunSync()
+  protected def run(body: BackendFixture => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
   protected def setCookies(r: Response[IO]): List[String] = r.headers.headers.filter(_.name == CIString("Set-Cookie")).map(_.value)
   protected def value(setCookie: String): String = setCookie.takeWhile(_ != ';')
   protected def headerValues(r: Response[IO],name: String): List[String] = r.headers.headers.filter(_.name == CIString(name)).map(_.value)
