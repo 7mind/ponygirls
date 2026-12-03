@@ -464,9 +464,11 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   def on(c: Connection): RetrievalUnit = new UnitView(this,c)
   /** As `on`, for a transaction of the caller that only reads: the view has no call that writes. */
   def reads(c: Connection): RetrievalReads = new ReadView(this,c)
-  /** The index as a store: each unit of work is one transaction of `transactions`, one that only reads as well. A
-    * failure of `transactions` that carries no class of [[ponygirls.storage.StorageFailureClass]] (the JDBC runtime's
-    * failures) leaves the outcome of a unit that writes unknown, as [[RetrievalStore]] states. */
+  /** The index as a store: each unit of work is one transaction of `transactions`, one that only reads as well. The
+    * store's own `claim` is the unit that claims: one transaction with the statements of [[claim]] on its connection,
+    * and no look before it. A failure of `transactions` that carries no class of
+    * [[ponygirls.storage.StorageFailureClass]] (the JDBC runtime's failures) leaves the outcome of a unit that writes
+    * unknown, as [[RetrievalStore]] states. */
   def units(transactions: RetrievalTransactions): RetrievalStore = {
     val index=this
     new RetrievalStore {
@@ -474,6 +476,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       def controlsIndexing: Boolean = index.controlsIndexing
       def unit[A](work: RetrievalUnit => A): IO[A] = transactions.transaction(c => work(index.on(c)))
       def read[A](work: RetrievalReads => A): IO[A] = transactions.transaction(c => work(index.reads(c)))
+      def claim(leaseSeconds: Int,now: Instant): IO[Option[WorkClaim]] = unit(_.claim(leaseSeconds,now))
       def failureCode(error: Throwable): Option[String] = error match {
         case e: JdbcFailure => Some(e.code)
         case e: RuntimeFailure => Some(e.code)

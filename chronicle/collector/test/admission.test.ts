@@ -286,7 +286,7 @@ test('GoodCommunication SQLite spanning read snapshot prevents a competing ACK c
     const {parentPort,workerData}=require('node:worker_threads');
     (async()=>{
       const {SqliteSpool}=await import(workerData.module);
-      const spool=new SqliteSpool(workerData.directory),control=new Int32Array(workerData.shared);
+      const spool=new SqliteSpool(workerData.directory,1000),control=new Int32Array(workerData.shared);
       parentPort.postMessage('ready');
       Atomics.wait(control,0,0,10000);
       try {spool.ack(workerData.requestId,1);Atomics.store(control,1,1);}
