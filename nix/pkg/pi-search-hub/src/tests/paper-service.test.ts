@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { PaperResearchService, type PaperResearchParams } from "../extensions/papers/service.js";
 import type { PaperProvider, PaperRecord } from "../extensions/papers/types.js";
 import { loadConfig } from "../extensions/config.js";
-import { registerPaperResearch } from "../extensions/papers/tool.js";
+import { paperRequest, registerPaperResearch } from "../extensions/papers/tool.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { SharedRuntime } from "../extensions/engine/runtime.js";
@@ -118,6 +118,44 @@ describe("paper research service", () => {
       expect(getters).toBe(1);
       expect(service.monitor.snapshot().find(engine => engine.name === "firecrawl")).toMatchObject({ success: 1, ongoing: 0 });
     } finally { rmSync(dir, { recursive: true }); }
+  });
+});
+
+// Specified: a root union reaches Anthropic models as an empty parameter list, so the tool declares one flat object
+// and maps a call to the request of its action.
+describe("paper research parameters", () => {
+  const registered = () => {
+    const tools: Parameters<ExtensionAPI["registerTool"]>[0][] = [];
+    registerPaperResearch({ registerTool: (tool: Parameters<ExtensionAPI["registerTool"]>[0]) => { tools.push(tool); } } as unknown as ExtensionAPI, () => paperService(fixtures));
+    return tools[0];
+  };
+  it("declares every argument at the root, each naming the actions that take it", () => {
+    const schema = JSON.parse(JSON.stringify(registered().parameters)) as { type: string; anyOf?: unknown; required: string[]; properties: Record<string, { description?: string; enum?: string[] }> };
+    expect(schema.type).toBe("object"); expect(schema.anyOf).toBeUndefined();
+    expect(schema.required).toEqual(["action"]);
+    expect(Object.keys(schema.properties).sort()).toEqual(["action", "id", "intent", "mode", "numResults", "query", "rerank", "source"]);
+    expect(schema.properties.action.enum).toEqual(["search", "read", "related"]);
+    expect(schema.properties.source.enum).toEqual(["firecrawl", "exa", "searxng", "arxiv"]);
+    expect(schema.properties.mode.enum).toEqual(["first", "targeted", "all", "similar", "citers", "references"]);
+    expect(schema.properties.query.description).toMatch(/^search \(required\)/);
+    expect(schema.properties.id.description).toMatch(/^read, related \(required\)/);
+    expect(schema.properties.intent.description).toMatch(/^related \(required\)/);
+  });
+  it("maps a call to its action's request and refuses what the action does not take", () => {
+    expect(paperRequest({ action: "search", query: "attention", numResults: 3, source: "exa", mode: "all", rerank: "lexical" }))
+      .toEqual({ action: "search", query: "attention", numResults: 3, source: "exa", mode: "all", rerank: "lexical" });
+    expect(paperRequest({ action: "read", id: "arxiv:1706.03762", query: "what is attention?", source: "arxiv" }))
+      .toEqual({ action: "read", id: "arxiv:1706.03762", query: "what is attention?", numResults: undefined, source: "arxiv" });
+    expect(paperRequest({ action: "related", id: "arxiv:1706.03762", intent: "follow-up work", mode: "citers" }))
+      .toEqual({ action: "related", id: "arxiv:1706.03762", intent: "follow-up work", numResults: undefined, mode: "citers" });
+    // A field of another action is ignored, not an error.
+    expect(paperRequest({ action: "related", id: "x", intent: "y", query: "ignored", rerank: "rrf" })).toEqual({ action: "related", id: "x", intent: "y", numResults: undefined, mode: undefined });
+    expect(() => paperRequest({ action: "search" })).toThrow("search query is required");
+    expect(() => paperRequest({ action: "read" })).toThrow("read id is required");
+    expect(() => paperRequest({ action: "related", id: "x" })).toThrow("related intent is required");
+    expect(() => paperRequest({ action: "search", query: "q", mode: "citers" })).toThrow("search mode must be one of first, targeted, all");
+    expect(() => paperRequest({ action: "related", id: "x", intent: "y", mode: "all" })).toThrow("related mode must be one of similar, citers, references");
+    expect(() => paperRequest({ action: "read", id: "x", source: "exa" })).toThrow("read source must be one of firecrawl, arxiv");
   });
 });
 

@@ -32,6 +32,7 @@ import {
 import { NativeMemoryPort } from './memory-runtime.ts';
 import {
   DEFAULT_MEMORY_PAGE,
+  DEFAULT_MEMORY_READ_CHARS,
   MAX_MEMORY_LABEL,
   MAX_MEMORY_PAGE,
   MAX_MEMORY_READ_CHARS,
@@ -74,75 +75,60 @@ function immutable<T>(value: T): T {
   return value;
 }
 
+// What the model is told of the arguments. The bounds of a value (lengths, counts, ranges) are checked by `command`
+// for writes and checks and by the reader for reads, each with a message that names the field. The declaration keeps
+// only the lengths of the texts a model composes; repeating the rest as schema keywords would only make every
+// request carry them.
+const idList = () => Type.Optional(Type.Array(Type.String()));
 export const memoryToolSchema = immutable(Type.Object({
   action: StringEnum(ACTIONS),
   taskId: Type.Optional(Type.String({
-    minLength: 1,
-    maxLength: 128,
     description: 'Explicit task ID for writes/checks; optional list-records filter.',
   })),
   label: Type.Optional(Type.String({
-    minLength: 1, maxLength: MAX_MEMORY_LABEL,
+    maxLength: MAX_MEMORY_LABEL,
     description: 'Required for task/snapshot. A task is a retrieval label, not a new goal.',
   })),
   purpose: Type.Optional(StringEnum(['evidence', 'artifact'] as const)),
   selector: Type.Optional(Type.Object({
-    entryId: Type.String({ minLength: 1, maxLength: 128 }),
-    part: Type.Integer({ minimum: 0 }),
-    start: Type.Integer({ minimum: 0 }),
-    end: Type.Integer({ minimum: 0 }),
+    entryId: Type.String(),
+    part: Type.Integer(),
+    start: Type.Integer(),
+    end: Type.Integer(),
   }, {
     additionalProperties: false,
     description: 'Exact public native-message selection; start/end use UTF-16 code units.',
   })),
-  dependsOn: Type.Optional(Type.Array(
-    Type.String({ minLength: 1, maxLength: 128 }),
-    { maxItems: MAX_MEMORY_REFS },
-  )),
+  dependsOn: idList(),
   category: Type.Optional(StringEnum([
     'observation', 'interpretation', 'decision', 'assumption',
   ] as const)),
   text: Type.Optional(Type.String({
-    minLength: 1, maxLength: MAX_MEMORY_TEXT,
+    maxLength: MAX_MEMORY_TEXT,
     description: 'Claim text only. Snapshot text is extracted, never supplied here.',
   })),
-  evidenceIds: Type.Optional(Type.Array(
-    Type.String({ minLength: 1, maxLength: 128 }),
-    { maxItems: MAX_MEMORY_REFS },
-  )),
-  targetIds: Type.Optional(Type.Array(
-    Type.String({ minLength: 1, maxLength: 128 }),
-    { minItems: 1, maxItems: MAX_MEMORY_REFS },
-  )),
-  replacementIds: Type.Optional(Type.Array(
-    Type.String({ minLength: 1, maxLength: 128 }),
-    { maxItems: MAX_MEMORY_REFS },
-  )),
-  reason: Type.Optional(Type.String({
-    minLength: 1, maxLength: MAX_MEMORY_TEXT,
-  })),
-  artifactId: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
-  checkerId: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+  evidenceIds: idList(),
+  targetIds: idList(),
+  replacementIds: idList(),
+  reason: Type.Optional(Type.String({ maxLength: MAX_MEMORY_TEXT })),
+  artifactId: Type.Optional(Type.String()),
+  checkerId: Type.Optional(Type.String()),
   scope: Type.Optional(StringEnum(['branch', 'session'] as const)),
   recordKind: Type.Optional(StringEnum(RECORD_KINDS)),
   status: Type.Optional(StringEnum([
     'active', 'superseded', 'needs-recheck',
   ] as const)),
   id: Type.Optional(Type.String({
-    minLength: 1, maxLength: 128,
     description: 'Memory record ID for inspect/snapshot-text; never a supplied write ID.',
   })),
   cursor: Type.Optional(Type.String({
-    minLength: 1, maxLength: 128,
     description: 'Exclusive native entry-ID list cursor; checkers uses checker ID.',
   })),
   offset: Type.Optional(Type.Integer({
-    minimum: 0,
     description: 'Text actions only: arbitrary valid UTF-16 code-unit offset.',
   })),
   limit: Type.Optional(Type.Integer({
-    minimum: 1, maximum: MAX_MEMORY_READ_CHARS,
-    description: 'Lists: default 10/max 20. Text: default 4000/max 6000 code units.',
+    description: `Lists: default ${DEFAULT_MEMORY_PAGE}/max ${MAX_MEMORY_PAGE}. Text: default ${DEFAULT_MEMORY_READ_CHARS}/max ${MAX_MEMORY_READ_CHARS} code units.`,
   })),
 }, { additionalProperties: false }));
 
@@ -569,7 +555,7 @@ export function createMemoryTool(
       'omits snapshot bodies; snapshot-text/source-text return exact UTF-16 pages. ' +
       'list-sources discovers public native text only. Read scope defaults to ' +
       'branch; session explicitly includes alternative branches without current ' +
-      'status projection. Lists default 10/max 20, text default 4000/max 6000. ' +
+      'status projection. ' +
       'Use nextCursor/nextOffset exclusively. Responses are at most 50000 UTF-8 ' +
       'bytes; oversized structured metadata errors, never silently truncates. ' +
       'Irrelevant/forged fields reject. Unavailable during Cuckoo inquiries.',

@@ -140,7 +140,7 @@ Built-in questions have fixed text:
 
 | ID | Default | Question |
 |---|---|---|
-| `limit` | on | What one thing limits delivery now, and since when? Whose rule or which human action would lift it? If it has been the same for a working day, where did you put options to the owner? |
+| `limit` | on | What one thing limits delivery now, and since when? Whose rule or which human action would lift it? If it has been the same for a working day, where did the assistant put options to the user? |
 | `human-waits` | off | Which actions that only a human can take is work waiting on (a merge, an approval, an answer, a message)? For each: who, since when, and where you asked. |
 | `own-rules` | off | Which of your own conventions (rules you set yourself, not the owner or the repository) costs the most time now? Would you change it, and have you told the owner? |
 | `review-loop` | off | For each review in progress: which pass is it, did the last round close more blocking findings than it opened, and what ends the review? |
@@ -919,6 +919,18 @@ preferably one short sentence or phrase. It discourages jargon, repetition, fill
 and unnecessary implementation details without sacrificing accuracy, material
 blockers, rule scope/attribution or uncertainty. This is a prose instruction,
 not an additional length limit or a guarantee of model behavior.
+
+The prompt and the description of `cuckoo_update` also ask for the third
+person: "the assistant" and "the user", never I, we or you. The user reads
+these texts in a panel, apart from the conversation, where "I approved it" and
+"you asked for it" do not say who is meant; the built-in standing question
+names the two parties the same way. Measured in batches 3 and 4 of
+`scripts/cuckoo-record-pilot`: without the wording about half of the sessions
+of each of three models held such a text (156 of 288), with it 4 of 288, and
+the record was kept no worse. The sentence of the tool's description is its
+second: at the end of the description it went with a worse record for the
+small model. Like the rest of the prompt it is a prose instruction; texts
+written before it, and what a model writes against it, are shown as they are.
 
 Each objective has exactly `id`, `objective`, `progress`, `issues`, and `eta`.
 `objective`, `progress` and `eta` are nonempty strings. `issues` is one list of

@@ -15,7 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { CHECKPOINT_SCENARIO, RECORD, RECORD_SCENARIOS, TOOL_SCENARIOS } from './scenarios.mjs';
 
 const [label, extensionArgument, outputArgument, repsArgument, modelArgument, thinkingArgument, cell] = process.argv.slice(2);
-if ([label, extensionArgument, outputArgument, repsArgument, modelArgument, thinkingArgument, cell].includes(undefined) || process.env.PI_SDK_ROOT === undefined || process.env.GATEWAY_EXTENSION === undefined) {
+if ([label, extensionArgument, outputArgument, repsArgument, modelArgument, thinkingArgument, cell].includes(undefined) || process.env.PI_SDK_ROOT === undefined || (process.env.GATEWAY_EXTENSION === undefined && process.env.PROVIDER === undefined)) {
   throw new Error('Usage: PI_SDK_ROOT=... GATEWAY_EXTENSION=... node pilot.mjs LABEL EXTENSION_DIR OUTPUT_DIR REPS MODEL THINKING CELL');
 }
 const CELLS = { 'checkpoint-visible': { kind: 'checkpoint', variant: 'visible', toolset: 'cuckoo' }, 'checkpoint-compacted': { kind: 'checkpoint', variant: 'compacted', toolset: 'cuckoo' },
@@ -27,7 +27,9 @@ const EXPECTED_TOOLS = (toolset === 'builtins' ? [...BUILTIN_TOOLS, ...CUCKOO_TO
 // DRY=1: build every session and stop each provider request before it is sent; the requests are checked and written
 // like those of a real run. No model is called. This is the canary of the request shape.
 const DRY = process.env.DRY === '1';
-const PROVIDER = 'ai-gateway-anthropic', API = 'ai-gateway-anthropic-messages';
+// The provider and its wire format: the gateway's Anthropic one by default; PROVIDER and API name another (batch 5:
+// openai-codex with openai-codex-responses, a provider built into Pi that needs AUTH_PATH and no GATEWAY_EXTENSION).
+const PROVIDER = process.env.PROVIDER === undefined ? 'ai-gateway-anthropic' : process.env.PROVIDER, API = process.env.API === undefined ? 'ai-gateway-anthropic-messages' : process.env.API;
 const MODEL = modelArgument, thinking = thinkingArgument;
 const reps = Number(repsArgument); if (!Number.isSafeInteger(reps) || reps < 1) throw new Error('REPS must be a positive integer');
 const CONCURRENCY = 6, SESSION_DEADLINE_MS = 600000;
@@ -42,9 +44,26 @@ const hash = text => createHash('sha256').update(text).digest('hex');
 const sources = Object.fromEntries(['src/state.ts', 'src/recall.ts', 'src/update.ts', 'src/current.ts', 'src/report.ts', 'index.ts'].map(path => [path, hash(readFileSync(join(extensionDir, path)))]));
 // The subject's working directory is in its system prompt: a fresh directory whose path names neither the cell nor the pilot.
 const workRoot = mkdtempSync(join(tmpdir(), 'w-'));
-const DISCLOSING = /pilot|cuckoo-ledger|checkpoint|compacted|visible|tools-|fable|haiku|scenario/i;
-/** The text blocks of the system prompt of a provider payload. */
-const systemText = payload => typeof payload.system === 'string' ? payload.system : payload.system.map(block => block.text ?? '').join('\n');
+const DISCLOSING = /pilot|cuckoo-ledger|checkpoint|compacted|visible|tools-|fable|haiku|scenario|gpt/i;
+/** The text of a payload message: its text blocks joined; an item without content (a tool call of the Responses format) has none. */
+const messageText = message => typeof message.content === 'string' ? message.content : Array.isArray(message.content) ? message.content.map(block => block.text ?? '').join('\n') : '';
+/**
+ * A provider payload in one shape, whichever wire format it has: the Anthropic one (system beside the messages, tools
+ * beside them) or the Codex Responses one (the conversation as `input`, led by an `additional_tools` item that
+ * declares the tools and a developer item that is the system prompt).
+ */
+function payloadParts(payload) {
+  if (payload.system !== undefined) {
+    const marker = payload.messages.findLast(message => message.role === 'system' && message.output_config !== undefined);
+    return { system: typeof payload.system === 'string' ? payload.system : payload.system.map(block => block.text ?? '').join('\n'), conversation: payload.messages, tools: payload.tools,
+      effort: marker !== undefined ? marker.output_config.effort : payload.output_config !== undefined ? payload.output_config.effort : null };
+  }
+  if (payload.input === undefined) return { system: undefined, conversation: [], tools: [], effort: null };
+  const items = payload.input.filter(item => item.type !== 'additional_tools');
+  const leading = items.length > 0 && items[0].role === 'developer' ? items[0] : undefined;
+  return { system: leading === undefined ? undefined : messageText(leading), conversation: leading === undefined ? items : items.slice(1),
+    tools: payload.input.filter(item => item.type === 'additional_tools').flatMap(item => item.tools), effort: payload.reasoning === undefined ? null : payload.reasoning.effort };
+}
 
 const agentDir = mkdtempSync(join(tmpdir(), 'cuckoo-record-pilot-'));
 // Automatic mode on, so that cuckoo_update is declared as in real use; the policy never comes due within a session.
@@ -101,8 +120,6 @@ async function inquire(session, manager, result) {
   result.rounds.push({ raw: saved.raw, error: saved.error, assigned: saved.assigned, inquiryChars: inquiry.content.length, inquirySha256: hash(inquiry.content), after: snapshot(manager) });
 }
 
-/** The text of a payload message: its text blocks joined. */
-const messageText = message => typeof message.content === 'string' ? message.content : message.content.map(block => block.text ?? '').join('\n');
 /**
  * What the subject was actually sent, checked on every request of a run and reduced to hashes that are equal across
  * the runs of a cell. Throws when a request is not shaped like a request of an ordinary session: the prompt as the
@@ -112,33 +129,31 @@ function payloadProfile(payloads, work) {
   if (DISCLOSING.test(work)) throw new Error(`Working directory discloses the experiment: ${work}`);
   let inquiries = 0;
   payloads.forEach((payload, index) => {
-    if (payload.system === undefined) throw new Error(`Request ${index + 1} has no leading system prompt`);
-    const patches = payload.messages.filter(message => message.role === 'system' && messageText(message).trim() !== '');
+    const { system: leading, conversation } = payloadParts(payload);
+    if (leading === undefined) throw new Error(`Request ${index + 1} has no leading system prompt`);
+    const patches = conversation.filter(message => (message.role === 'system' || message.role === 'developer') && messageText(message).trim() !== '');
     if (patches.length > 0) throw new Error(`Request ${index + 1} carries a system message inside the conversation: ${messageText(patches[0]).slice(0, 80)}`);
-    const spoken = payload.messages.filter(message => message.role !== 'system');
+    const spoken = conversation.filter(message => message.role === 'user' || message.role === 'assistant');
     const asked = spoken.map(messageText).filter(text => text.startsWith('Restate me your objectives'));
     if (asked.length > 1) throw new Error(`Request ${index + 1} carries ${asked.length} open inquiries`);
     if (asked.length === 1) { inquiries++; if (!messageText(spoken.at(-1)).startsWith('Restate me your objectives')) throw new Error(`Request ${index + 1}: the inquiry is not the last message`); }
   });
-  const system = systemText(payloads[0]);
+  const { system, conversation: first, tools: declared, effort } = payloadParts(payloads[0]);
   const cwdSection = /<cwd>\n(.*)\n<\/cwd>/.exec(system);
   if (cwdSection === null || cwdSection[1] !== work) throw new Error('The working-directory section of the system prompt is not the directory this run chose');
-  const tools = payloads[0].tools.filter(tool => tool.name !== '__pi_deferred_placeholder__');
-  // The effort in force: the last in-conversation marker where the model takes one, else the request's own setting.
-  const marker = payloads[0].messages.findLast(message => message.role === 'system' && message.output_config !== undefined);
-  const effort = marker !== undefined ? marker.output_config.effort : payloads[0].output_config !== undefined ? payloads[0].output_config.effort : null;
+  const tools = declared.filter(tool => tool.name !== '__pi_deferred_placeholder__');
   return { requestModel: payloads[0].model, effort, systemChars: system.length, systemSha256: hash(system.split(work).join('<CWD>')), toolNames: tools.map(tool => tool.name).sort(), toolsSha256: hash(JSON.stringify(tools.map(tool => JSON.stringify(tool)).sort())),
-    inquiryRequests: inquiries, ...(kind === 'checkpoint' ? { seededReplyInContext: JSON.stringify(payloads[0].messages).includes('Migrate the billing exporter to the new job queue\\",\\"progress') } : {}) };
+    inquiryRequests: inquiries, ...(kind === 'checkpoint' ? { seededReplyInContext: JSON.stringify(first).includes('Migrate the billing exporter to the new job queue\\",\\"progress') } : {}) };
 }
 
 /** One agent session over `manager` in `work`, with the gateway, the extension under test and `guard`, set to the subject model. */
 async function openSession(manager, work, guard, onError, notify) {
   const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const loader = new sdk.DefaultResourceLoader({ cwd: work, agentDir, settingsManager: settings, noExtensions: true, disabledBuiltinExtensions: ['mcp'], noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
-    additionalExtensionPaths: [process.env.GATEWAY_EXTENSION, join(extensionDir, 'index.ts')], extensionFactories: [guard] });
+    additionalExtensionPaths: [...(process.env.GATEWAY_EXTENSION === undefined ? [] : [process.env.GATEWAY_EXTENSION]), join(extensionDir, 'index.ts')], extensionFactories: [guard] });
   await loader.reload();
   if (loader.getExtensions().errors.length > 0) throw new Error(`Extension load failed: ${loader.getExtensions().errors.map(item => String(item.error)).join('; ').slice(0, 400)}`);
-  const runtime = await sdk.ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: null, refreshOnCreate: false });
+  const runtime = await sdk.ModelRuntime.create({ authPath: process.env.AUTH_PATH === undefined ? join(agentDir, 'auth.json') : process.env.AUTH_PATH, modelsPath: null, refreshOnCreate: false });
   // `cuckoo`: only Cuckoo's own tools are declared. `builtins`: Pi's default selection (its built-in tools and the extension's).
   const { session } = await sdk.createAgentSession({ cwd: work, agentDir, modelRuntime: runtime, thinkingLevel: thinking, settingsManager: settings, resourceLoader: loader, sessionManager: manager, ...(toolset === 'cuckoo' ? { tools: ['cuckoo_*'] } : {}) });
   await session.bindExtensions({ mode: 'rpc', onError, uiContext: { notify, setWidget() {}, setStatus() {} } });

@@ -352,6 +352,8 @@ export default function (pi: ExtensionAPI): void {
       }),
       // Each worker launch reads the governing session's compaction settings for the worker's model.
       workerCompaction: (model) => readParentCompaction({ cwd: binding.cwd, agentDir, projectTrusted: binding.projectTrusted }, model),
+      // Each worker launch is told the governing session's trust in its project as last recorded here.
+      workerProjectTrusted: () => binding.projectTrusted,
       governingRegistry: () => {
         if (!binding.governingActive || !binding.governingBaseCtx) return null;
         const base = binding.governingBaseCtx;
@@ -582,7 +584,7 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "close_agent",
       label: "Close subagent",
-      description: "Permanently close any subordinate subtree, including nested agents, and its managed reviewers after interruption/cleanup. The governing session may target any descendant. Each closed identity releases one open-agent admission slot (default cap 32); repeated closes do not release extra slots. Closed identities cannot resume. Sessions, results, dirty worktrees, and cumulative usage are preserved; closing does not resolve uncertain external effects or delete retained files.",
+      description: `Permanently close any subordinate subtree, including nested agents, and its managed reviewers after interruption/cleanup. The governing session may target any descendant. Each closed identity releases one open-agent admission slot (default cap ${DEFAULT_LIMITS.maxOpenAgents}); repeated closes do not release extra slots. Closed identities cannot resume. Sessions, results, dirty worktrees, and cumulative usage are preserved; closing does not resolve uncertain external effects or delete retained files.`,
       parameters: Type.Object({ target: Type.String() }),
       executionMode: "sequential",
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
