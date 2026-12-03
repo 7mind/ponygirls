@@ -21,16 +21,15 @@ import scala.concurrent.duration.*
   * (`marked`). A case that holds in both is registered by `check`. The two forms differ where only a message was
   * stored between a pull's answer and its step: compared, the pull is decided again; by the mark, its answer stands.
   * There each form has its own case, registered for it alone by `comparing` or by `byMark`. */
-abstract class BatchingPullCases(marked: Boolean) extends PullFixture {
-  /** The store that writes later, in this suite's mode, over `inner`. */
-  private def batching[S <: ChatStore](inner: S): BatchingPullStore[S] = if (marked) BatchingPullStore.marking(inner) else BatchingPullStore.over(inner)
-  private def check(name: String)(body: BatchingPullStore[ChatStore] => IO[Unit]): Unit =
-    test(name) { run((if (marked) BatchingByMarkAdapter.batching(IndexingPolicy.defaults) else BatchingAdapter.batching(IndexingPolicy.defaults)).use(body)) }
+abstract class BatchingPullCases(leg: HeldLeg) extends PullFixture {
+  /** Whether the suite's store goes by a mark of its own. */
+  private val marked = leg.marked
+  private def check(name: String)(body: HeldStore[ChatStore] => IO[Unit]): Unit = test(name) { run(leg.store.use(body)) }
   /** A case of the form that compares alone. */
-  private def comparing(name: String)(body: BatchingPullStore[ChatStore] => IO[Unit]): Unit = if (!marked) check(name)(body)
+  private def comparing(name: String)(body: HeldStore[ChatStore] => IO[Unit]): Unit = if (!marked) check(name)(body)
   /** A case of the form that goes by the store's mark alone. */
-  private def byMark(name: String)(body: BatchingPullStore[ChatStore] => IO[Unit]): Unit = if (marked) check(name)(body)
-  private def waits(store: BatchingPullStore[?], pulls: Int): IO[Unit] = eventually(s"$pulls pulls have read their answers and wait for a step")(store.waiting.map(_ == pulls))
+  private def byMark(name: String)(body: HeldStore[ChatStore] => IO[Unit]): Unit = if (marked) check(name)(body)
+  private def waits(store: HeldStore[?], pulls: Int): IO[Unit] = eventually(s"$pulls pulls have read their answers and wait for a step")(store.waiting.map(_ == pulls))
 
   check("pulls that wait are written in one step, and none answers before that step has ended: until then no unit of work reads their acknowledgements, and then every one does") { store =>
     World.create(store, limits).flatMap { world =>
@@ -447,9 +446,7 @@ abstract class BatchingPullCases(marked: Boolean) extends PullFixture {
   }
 
   test("a step that the store fails fails every pull it took, with the store's failure: refused, nothing of them exists and they are made again; of an outcome the store could not tell, all of them are recorded or none") {
-    run(MemoryAdapter.store.use { memory =>
-      val failing = new FailingChatStore(memory)
-      val store = batching(failing)
+    run(leg.failing.use { (store, failing) =>
       val later = Start.plusSeconds(60)
       val conflict = FailingChatStore.failure(StorageFailureClass.ConflictWithWriter)
       val unknown = FailingChatStore.failure(StorageFailureClass.OutcomeUnknown)
@@ -485,6 +482,6 @@ abstract class BatchingPullCases(marked: Boolean) extends PullFixture {
 }
 
 /** The form that compares ([[BatchingPullStore.over]]). */
-final class BatchingPullSuite extends BatchingPullCases(marked = false)
+final class BatchingPullSuite extends BatchingPullCases(new BatchingHeld(marked = false))
 /** The form that goes by the store's own mark ([[BatchingPullStore.marking]]). */
-final class BatchingPullByMarkSuite extends BatchingPullCases(marked = true)
+final class BatchingPullByMarkSuite extends BatchingPullCases(new BatchingHeld(marked = true))
