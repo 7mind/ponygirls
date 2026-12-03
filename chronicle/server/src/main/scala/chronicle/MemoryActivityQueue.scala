@@ -21,8 +21,10 @@ import java.util.UUID
 private[chronicle] final class MemoryActivityQueue(snapshot: QueueSnapshot,val viewer: QueueSnapshot.Owner,claimed: Set[String],view: ActivityClaimOrderView,at: Instant) {
   private val queue=snapshot.rule.copy(now=at)
   /** `eligible`: the owners a claim visits (enabled, indexing on, their target profile among the claimed ones) with their
-    * epochs, in the order in which the store's claim of today's order asks them (QueueSnapshot.pairs: their ids as Scala
-    * orders strings, where ActivityQueueSql's `ORDER BY owner` is the database's collation). */
+    * epochs, in the order in which the store's claim of today's order asks them: the order that the store which read the
+    * queue out stated with it (QueueSnapshot.ownerOrder), where ActivityQueueSql's `ORDER BY owner` is the database's
+    * collation. The ranks of today's order are counted owner by owner in it, so they are the claim's only in the store's
+    * own order. */
   private val pairs=snapshot.pairs(claimed,ClaimScope.AllOwners)
   /** The queue as a claim selects from it: once its first phase (ClaimRule.superseded; `supersedeEndedLeases`) ended the
     * Running jobs of older revisions that cannot write again, which therefore hold up no head. */
