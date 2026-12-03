@@ -110,7 +110,9 @@ test("an approval whose blockers is a non-empty list or not a list is refused wi
   const blocker = { id: "F", target: "t", problem: "p", requiredChange: "c", evidenceRefs: ["c-1:src/a.ts"] };
   const refused: [string, unknown][] = [
     ["a list of one blocker", [blocker]],
+    ["a list of one entry that is not a finding", [{}]],
     ["null", null],
+    ["false", false],
     ["a string", "none"],
     ["an empty string", ""],
     ["a number", 0],
