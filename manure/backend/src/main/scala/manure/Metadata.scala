@@ -160,7 +160,7 @@ private[manure] object CatalogueSql:
     (sql,params :+ s.fetch)
 
 private[manure] final class PostgresTxn(c: Connection,search: PostgresSearch) extends MetadataTxn:
-  val accounts: AuthTxn = new PostgresAuthTxn(c)
+  val accounts: AuthTxn = PostgresAuthTxn(c)
   import Jdbc.*
   private def readArtifact(r: ResultSet): Artifact = Artifact(
     text(r,"id"),text(r,"name"),ArtifactKind.parse(text(r,"kind")),Visibility.parse(text(r,"visibility")),
