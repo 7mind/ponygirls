@@ -264,6 +264,10 @@ final case class Limits(
 object Limits {
   /** The largest `bodyBytes` a configuration permits. */
   val MaxBodyBytes: Int = 1024 * 1024
+  /** The largest `recipients` a configuration permits. */
+  val MaxRecipients: Int = 256
+  /** The largest `participantsPerRoom` a configuration permits. */
+  val MaxParticipantsPerRoom: Int = 1024
 }
 
 /** The limits of the live socket (`live`). Per account and per browser session: how many sockets may be open at once.

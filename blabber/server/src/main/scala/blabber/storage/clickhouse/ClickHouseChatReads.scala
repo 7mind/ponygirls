@@ -13,11 +13,13 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   * first saw.
   *
   * '''Messages''' are read in ranges of their keys, which order by sequence, a page a statement
-  * ([[StoreShape.messagePage]]); the two visibility predicates of the model are evaluated here over what a range
-  * returned. A read that selects by visibility goes on, page after page, until it has what it was asked for or the
-  * room has no more: linear in what it has to pass, as a scan to a `LIMIT` is. One count is a statement of this
-  * adapter over the typed columns of the messages ([[pending]]), and so is the search for bodies of a size
-  * ([[chatMessagesOf]]).
+  * ([[StoreShape.messagePage]]: as many of the heaviest rows the service admits as one answer of the engine holds;
+  * every such range is made in one place, [[page]]); the two visibility predicates of the model are evaluated here
+  * over what a range returned. A read that selects by visibility goes on, page after page, until it has what it was
+  * asked for or the room has no more: linear in what it has to pass, as a scan to a `LIMIT` is. One count is a
+  * statement of this adapter over the typed columns of the messages ([[pending]]), and so is the search for bodies
+  * of a size ([[chatMessagesOf]]). A message that is read by its key is a point read, alone or beside the rows of
+  * its room in one call of several reads, which the engine bounds by what its rows measure ([[ChatUnit.read]]).
   *
   * '''Who may read a room''' is a point read: the row `blabber.member` of the reader's account and the room, which
   * exists exactly while the account has a participant there, active or left.
@@ -111,12 +113,20 @@ private[clickhouse] class ClickHouseChatReads(unit: ChatUnit, shape: StoreShape,
     from(person.ackedSeq, 0, 0)
   }
 
+  /** One range of the room's messages, of a page at the most: the one place that reads messages by a range. A page
+    * is what one answer of the engine holds of the heaviest rows the service admits ([[StoreShape.messagePage]]), so
+    * a range that asks for no more is answered, whatever its rows hold; one that asked for more could fail, the unit
+    * with it, and the same way at every attempt. A reader that asks for more has broken that, and is refused here
+    * before anything is read. */
+  private def page(room: String, beyond: Option[String], rows: Int, reverse: Boolean): Vector[StoredMessage] = {
+    if (rows > shape.messagePage) invariant("a range of more messages than a page")
+    unit.range(KeyRange(BlabberKinds.Message, Keys.messages(room), beyond, rows, reverse)).map(BlabberRows.message)
+  }
   /** One page of the room's messages above the sequence `after`, in the order of their sequences. */
   private def above(room: String, after: Int, rows: Int): Vector[StoredMessage] =
-    unit.range(KeyRange(BlabberKinds.Message, Keys.messages(room), Option.when(after >= 0)(unit.messageKey(room, after.toLong)), rows, reverse = false)).map(BlabberRows.message)
+    page(room, Option.when(after >= 0)(unit.messageKey(room, after.toLong)), rows, reverse = false)
   /** One page of the room's messages below the sequence `before`, the newest first. */
-  private def below(room: String, before: Long, rows: Int): Vector[StoredMessage] =
-    unit.range(KeyRange(BlabberKinds.Message, Keys.messages(room), Some(unit.messageKey(room, before)), rows, reverse = true)).map(BlabberRows.message)
+  private def below(room: String, before: Long, rows: Int): Vector[StoredMessage] = page(room, Some(unit.messageKey(room, before)), rows, reverse = true)
   /** How many rows the next page asks for: what is still wanted and a few more, since some of a page may not be
     * selected; never more than a page. */
   private def rows(wanted: Long, have: Int): Int = (wanted - have + ClickHouseChatReads.Spare).min(shape.messagePage.toLong).max(1L).toInt
@@ -220,7 +230,8 @@ private[clickhouse] class ClickHouseChatReads(unit: ChatUnit, shape: StoreShape,
     else oldest(room, after, limit.toLong, m => m.kind == MessageKind.Chat && sender.forall(_ == m.actor))
 
   /** One statement over the typed columns of every message for the keys, a thousand a statement, and then the rows
-    * of those keys, a page a statement. */
+    * of those keys, a page of keys a call of several reads: the engine bounds such a call by what its rows measure,
+    * and where a page's rows measure more they are read one by one ([[ChatUnit.read]]). */
   def chatMessagesOf(bytes: Int): Vector[Message] = {
     def keys(beyond: String, found: Vector[String]): Vector[String] = {
       val page = unit.view.select(SnapshotQuery(
