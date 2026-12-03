@@ -22,8 +22,9 @@ private[clickhouse] enum Ingested {
   * the source's jobs (the head revision's own row, which never changes, was read before the staging); and writes, in its one block, the revision (`ch.rev`), the segment it
   * staged (`ch.seg`, which names the stages), the source with its new head (`ch.src`; `ch.source` with a first
   * revision), the head's description (`ch.srcby`), the receipt, the new revision's job with its index rows, and every
-  * unfinished job of an older revision ended superseded, but a Running one whose lease has not ended
-  * (`Jobs.switched`). So the head switches with everything a reader of the new head reads, or nothing exists: no
+  * unfinished job of an older revision ended superseded, with the partial answers kept for it, but a Running one
+  * whose lease has not ended (`Jobs.switched`; a job that kept a partial answer costs the unit one statement more,
+  * which reads the rows it removes). So the head switches with everything a reader of the new head reads, or nothing exists: no
   * revision without its head, no staged row that a row names, no job of a revision that is not there.
   *
   * '''Refusals''', in PostgreSQL's order, each decided on the state the unit read: `unauthorized` an owner that is no
@@ -157,12 +158,13 @@ private[clickhouse] object Ingest {
       // The jobs (Jobs.switched): the unfinished ones of older revisions end superseded, but a Running one whose lease
       // has not ended; the new head's job waits since, and in the class of, the predecessor that Jobs.successorOrder names.
       val (kept, ended) = jobs.filter(job => job.unfinished && job.revision < next).partition(job => job.state == JobState.Running && job.until.exists(_ > view.stamp))
-      ended.foreach(job => JobRows.ended(view, job.copy(state = JobState.Failed, error = Some(Jobs.supersededRevision), failureStage = None, fence = job.fence + 1, until = None)))
+      Partials.superseded(view, ended)
       def predecessors(of: Vector[StoredJob]): List[Jobs.Predecessor] =
         of.toList.map(job => Jobs.Predecessor(job.id, job.revision, job.state == JobState.Queued, ClaimRule.invalidated(job.state, job.indexingEpoch, indexing.epoch)))
       val inherited = Jobs.successorOrder(predecessors(ended), predecessors(kept)).flatMap(id => jobs.find(_.id == id))
+      // A predecessor without a time or a class (a case planted it so) gives none: the new job waits from now, as fresh work.
       val job = StoredJob(UUID.randomUUID(), staged.source, owner, next, target.profile, JobState.Queued, 0L, UUID.randomUUID(), 0, None, None, None, 0, None, 0L, target.epoch,
-        inherited.fold(view.stamp)(_.waitingSince), inherited.exists(_.bulk), 0)
+        Some(inherited.flatMap(_.waitingSince).getOrElse(view.stamp)), Some(inherited.flatMap(_.bulk).getOrElse(false)), 0)
       JobRows.queued(view, job)
       val receipt = IngestReceipt(request.requestId, staged.source, next, job.id)
       view.put(ReceiptRow.row(digest, receipt))
