@@ -170,6 +170,30 @@ Not changed, recorded: when a summary request throws instead of returning a resp
 an earlier request of the same attempt is not reported (needs a stream function that throws; the
 built-in providers return an error response).
 
+### 3.9 Changes after the second review (2026-12-03, binding)
+
+The second candidate (commit `991d3067a`) was approved with two recorded findings. Measured
+afterwards on the stored summaries of three sessions: the model often copies the file lists of the
+previous summary into its own text (9 of 11, 33 of 37 and 17 of 31 stored summaries contain such
+copies, up to 67k characters in one; two of the seven replays did it too). Three changes:
+
+1. The lists Pi appended are found exactly, not by shape: `prepareCompaction` compares the end of
+   the previous summary with `formatFileOperations(details.readFiles, details.modifiedFiles)` of
+   the previous compaction entry (when Pi wrote it) and records the length in the preparation
+   (`previousSummaryListChars`, 0 when there are none, when an extension wrote the summary or when
+   the end does not match). `{previous}` is the previous summary's length minus that number. Text
+   of the same shape written by the model is counted. A caller of `generateSummaryWithUsage` that
+   does not pass the number gets the whole length.
+2. With a limit set, the update prompt tells the model not to copy the lists: when the previous
+   summary contains `<read-files>` or `<modified-files>`, the size paragraph ends
+   `Do not copy the <read-files> and <modified-files> lists of the previous summary: Pi appends current ones itself.`
+3. A back-off is not started, and `backoffMessage` and `resumeAtTokens` are not reported, when the
+   session's model was changed while the failed attempt ran (the next attempt would clear it at
+   once).
+
+`formatFileOperations` is exported from the package, for the extension's split of a summary into
+model text and file lists.
+
 ## 4. Extension `ponygirls-compaction`
 
 Interface (panes, badge, command) per the mock-up the owner confirms; not specified here yet.
