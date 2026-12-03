@@ -22,7 +22,7 @@ import { defaultSupervisorPolicy, validateAllowedTools, validateSchedulerLimits,
 import { DEFAULT_LIMITS, type SchedulerLimits } from "./src/scheduler.ts";
 import { BackendRegistry, registerBackendHost } from "./src/backends.ts";
 import { GoverningModels } from "./src/parent-models.ts";
-import { readParentCompaction } from "./src/parent-compaction.ts";
+import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts";
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
 import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
@@ -335,7 +335,8 @@ export default function (pi: ExtensionAPI): void {
     };
     const { policy, schedulerLimits } = loadPolicy();
     binding.policyFingerprint = JSON.stringify({ policy, schedulerLimits });
-    const agentDir = agentBaseDir();
+    // Where Pi itself reads settings.json and the compaction extension its defaults file.
+    const agentDir = parentAgentDir();
     binding.supervisor = new Supervisor({
       rootId: sessionId,
       rootDir,

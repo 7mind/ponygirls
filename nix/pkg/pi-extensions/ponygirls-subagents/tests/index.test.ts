@@ -11,7 +11,7 @@ import { childToolSpec } from "../src/tools.ts";
 import { HISTORY_CHANNEL, type HistoryFeed } from "../src/history.ts";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BORDER_ORDER } from "@ponygirls/pi-ui";
 import { Supervisor } from "../src/supervisor.ts";
@@ -554,6 +554,33 @@ test("the supervisor the extension builds gives workers the governing session's 
     writeFileSync(join(agentDir, "compaction-defaults.json"), JSON.stringify({ version: 1, compactAtTokens: {} }));
     writeFileSync(join(agentDir, "settings.json"), "{");
     assert.throws(() => supervisor.workerCompactionFor(wide), (error: Error) => error.message.includes(join(agentDir, "settings.json")));
+  } finally {
+    await extension.handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the port reads both files in the agent directory as Pi resolves it: a relative PI_CODING_AGENT_DIR is taken from the working directory", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-worker-compaction-agent-dir-"));
+  const agentDir = join(dir, "agent");
+  mkdirSync(agentDir);
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { reserveTokens: 100000 } }));
+  writeFileSync(join(agentDir, "compaction-defaults.json"), JSON.stringify({ version: 1, compactAtTokens: { "wide-1": 750000 } }));
+  const supervisors: Supervisor[] = [];
+  const list = Supervisor.prototype.listWithCapacity;
+  t.mock.method(Supervisor.prototype, "listWithCapacity", function (this: Supervisor, ...args: Parameters<Supervisor["listWithCapacity"]>) {
+    supervisors.push(this);
+    return list.apply(this, args);
+  });
+  const given = relative(process.cwd(), agentDir);
+  assert.notEqual(given, agentDir, "the variable holds a relative path");
+  const extension = await loadExtension(given);
+  const ctx = { ...(extension.ctx as object), cwd: dir };
+  try {
+    await extension.tools.get("list_agents")!("governing-call", {}, undefined, undefined, ctx);
+    assert.equal(supervisors.length, 1);
+    assert.deepEqual(supervisors[0]!.workerCompactionFor({ provider: "gateway", id: "wide-1", thinkingLevel: "off" }),
+      { reserveTokens: 100000, keepRecentTokens: 20000, compactAtTokens: 750000 });
   } finally {
     await extension.handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
     rmSync(dir, { recursive: true, force: true });

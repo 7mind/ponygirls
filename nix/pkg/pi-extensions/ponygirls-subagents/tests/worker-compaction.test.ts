@@ -5,16 +5,16 @@
  */
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { Supervisor } from "../src/supervisor.ts";
 import { InMemoryRunStore } from "../src/store.ts";
 import { DummyToolExecutor } from "../src/sandbox.ts";
 import { DummyWorkspaceManager } from "../src/workspace.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
 import { validateInitializePayload, type WorkerCompaction } from "../src/protocol.ts";
-import { readParentCompaction } from "../src/parent-compaction.ts";
+import { parentAgentDir, readParentCompaction } from "../src/parent-compaction.ts";
 import { assertPiTakes, compactionOverride } from "../src/worker-compaction.ts";
 import type { ResolvedModel } from "../src/types.ts";
 import { FakeWorker, TEST_MODEL, bothExecutors, testGovernor, until, type FakeScript } from "./fake-worker.ts";
@@ -86,7 +86,7 @@ function parentFiles(t: TestContext) {
   const projectPath = join(cwd, ".pi", "settings.json");
   const defaultsPath = join(agentDir, "compaction-defaults.json");
   const read = (model: { provider: string; id: string }, projectTrusted = false) => readParentCompaction({ cwd, agentDir, projectTrusted }, model);
-  return { settingsPath, projectPath, defaultsPath, read };
+  return { cwd, settingsPath, projectPath, defaultsPath, read };
 }
 const WIDE = { provider: "gateway", id: "wide-1" };
 const OTHER = { provider: "gateway", id: "narrow-1" };
@@ -169,6 +169,44 @@ test("the defaults file gives the worker's model id its threshold: none without 
   rmSync(f.defaultsPath);
   mkdirSync(f.defaultsPath);
   assert.throws(() => f.read(WIDE), (error: Error) => error.message.includes(f.defaultsPath));
+});
+
+test("a settings file that cannot be locked fails the reading with its path: Pi reads each file under a lock beside it", (t) => {
+  const f = parentFiles(t);
+  writeFileSync(f.settingsPath, JSON.stringify({ compaction: { reserveTokens: 100000 } }));
+  // How Pi's settings storage holds its lock: a directory beside the file, fresh, so not taken for a stale one.
+  const lock = `${f.settingsPath}.lock`;
+  mkdirSync(lock);
+  let held = true;
+  t.after(() => { if (held) rmdirSync(lock); });
+  assert.throws(() => f.read(WIDE), (error: Error) => error.message.includes(f.settingsPath) && /lock/i.test(error.message));
+  rmdirSync(lock);
+  held = false;
+  assert.deepEqual(f.read(WIDE), { reserveTokens: 100000, keepRecentTokens: 20000 }, "released: the same file is read");
+});
+
+test("the agent directory is Pi's own resolution of it, made absolute: a leading ~ expanded, a relative value taken from the working directory", (t) => {
+  const before = process.env["PI_CODING_AGENT_DIR"];
+  t.after(() => {
+    if (before === undefined) delete process.env["PI_CODING_AGENT_DIR"];
+    else process.env["PI_CODING_AGENT_DIR"] = before;
+  });
+  process.env["PI_CODING_AGENT_DIR"] = "~/alt";
+  assert.equal(parentAgentDir(), join(homedir(), "alt"));
+  process.env["PI_CODING_AGENT_DIR"] = "relative/agent";
+  assert.equal(parentAgentDir(), resolve(process.cwd(), "relative/agent"));
+  process.env["PI_CODING_AGENT_DIR"] = "/somewhere/else/agent";
+  assert.equal(parentAgentDir(), "/somewhere/else/agent");
+  delete process.env["PI_CODING_AGENT_DIR"];
+  assert.equal(parentAgentDir(), join(homedir(), ".pi", "agent"), "without the variable: Pi's default directory");
+});
+
+test("the reading refuses an agent directory that is not absolute and names it: its two files would be looked for in two places", (t) => {
+  const f = parentFiles(t);
+  for (const agentDir of ["~/alt", "relative/agent", ".", ""]) {
+    assert.throws(() => readParentCompaction({ cwd: f.cwd, agentDir, projectTrusted: false }, WIDE),
+      (error: Error) => /agent directory/.test(error.message) && /absolute/.test(error.message) && error.message.includes(`"${agentDir}"`), JSON.stringify(agentDir));
+  }
 });
 
 /** Records what each launched worker was sent at initialization. */

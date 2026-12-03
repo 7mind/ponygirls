@@ -381,7 +381,12 @@ extension's own layers (`/compaction`: session, project, global).
 The supervisor reads through a port (`SupervisorOptions.workerCompaction`,
 supplied by `index.ts` from `src/parent-compaction.ts`); the governing
 session's project trust is the one its context reported at the latest
-attachment or governing tool call. The values travel in the initialize payload
+attachment or governing tool call. Both files are read in the agent directory
+as Pi resolves it, made absolute (`parentAgentDir()`: a leading `~` of
+`PI_CODING_AGENT_DIR` expanded, a relative value taken from the process's
+working directory), which is where the governing session's own Pi and the
+compaction extension read them; the reading refuses a directory that is not
+absolute. The values travel in the initialize payload
 (`compaction`), which the worker validates like the rest of the payload:
 exactly these keys, non-negative safe integers, a thinking level Pi knows, a
 positive threshold.
@@ -415,6 +420,7 @@ Faults:
 | fault | effect |
 |---|---|
 | `settings.json` (agent directory, or the trusted project's) cannot be read or parsed | the launch fails with the path and the parser's text; Pi itself would go on with built-in values |
+| `settings.json` cannot be locked: Pi reads each existing settings file under a lock, a directory `<file>.lock` beside it. Another process holds it beyond Pi's ten retries of 20 ms, a killed process left it (it counts as held for up to 10 s), or the directory cannot be made | the launch fails with the path and the lock's error |
 | the compaction block holds a value Pi refuses | the launch fails with Pi's text and the paths read |
 | `compaction-defaults.json` cannot be read or decoded | the launch fails with its path; an absent file means no threshold |
 | the worker's Pi has no `compaction_settings` event, or its check refuses a value | the worker refuses to initialize with the reason |

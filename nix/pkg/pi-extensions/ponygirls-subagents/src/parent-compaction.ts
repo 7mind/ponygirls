@@ -11,18 +11,27 @@
  * the launch fails, and no worker runs on other settings.
  */
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { CONFIG_DIR_NAME, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { isAbsolute, join, resolve } from "node:path";
+import { CONFIG_DIR_NAME, SettingsManager, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { COMPACTION_DEFAULTS_FILENAME, decodeCompactionDefaults, thresholdFor } from "../../compaction-defaults.ts";
 import type { WorkerCompaction } from "./protocol.ts";
 
 export interface ParentCompactionSource {
   /** The governing session's working directory: its `.pi/settings.json` is the project file. */
   cwd: string;
-  /** The governing session's agent directory: `settings.json` and the defaults file. */
+  /** The governing session's agent directory, absolute (`parentAgentDir()`): `settings.json` and the defaults file. */
   agentDir: string;
   /** Whether the governing session trusts its project; the project file is read only then. */
   projectTrusted: boolean;
+}
+
+/**
+ * The agent directory as the governing session's own Pi resolves it, made absolute: a leading `~`
+ * expanded, a relative value taken from the process's working directory. Both files are read
+ * there, which is where Pi and the compaction extension read them.
+ */
+export function parentAgentDir(): string {
+  return resolve(getAgentDir());
 }
 
 function reason(error: unknown): string {
@@ -47,6 +56,10 @@ function defaultThreshold(agentDir: string, modelId: string): number | undefined
 }
 
 export function readParentCompaction(source: ParentCompactionSource, model: { provider: string; id: string }): WorkerCompaction {
+  // Pi's settings manager would expand a leading `~` for settings.json while the defaults file is joined as given: two places.
+  if (!isAbsolute(source.agentDir)) {
+    throw new Error(`The agent directory ${JSON.stringify(source.agentDir)} is not an absolute path: the parent's compaction settings are read in the agent directory as Pi resolves it`);
+  }
   const paths = { global: join(source.agentDir, "settings.json"), project: join(source.cwd, CONFIG_DIR_NAME, "settings.json") };
   const manager = SettingsManager.create(source.cwd, source.agentDir, { projectTrusted: source.projectTrusted });
   // Pi goes on with its built-in values after a load error and reports it in its own interface; a launch has none.

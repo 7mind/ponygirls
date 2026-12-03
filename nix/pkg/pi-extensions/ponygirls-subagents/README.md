@@ -182,6 +182,11 @@ What a worker is given:
   model id, when the file has one (`{ "version": 1, "compactAtTokens":
   { "<model id>": 750000 } }`; the file `ponygirls-compaction` reads).
 
+Both files are read in the agent directory as Pi resolves it (a leading
+`~` of `PI_CODING_AGENT_DIR` expanded, a relative value taken from the
+process's working directory): where the governing session's own Pi and the
+compaction extension read them.
+
 The values travel in the initialize payload. The worker hands them to Pi
 from a `compaction_settings` handler of an in-process extension, so they
 replace what the worker's own settings give for those fields at every
@@ -203,6 +208,12 @@ Faults fail the launch; no worker runs on other settings:
 - a `settings.json` that cannot be read or parsed, a compaction block Pi
   refuses, or a defaults file that cannot be decoded: the start fails with
   the file's path and the reason, before a worker process exists;
+- a `settings.json` that cannot be locked: Pi reads each existing settings
+  file under a lock (a directory `settings.json.lock` beside it). A lock
+  another process holds beyond Pi's ten retries of 20 ms, a lock left by a
+  killed process (it counts as held for up to 10 s), or a directory in
+  which the lock cannot be made fails the start with the file's path and
+  the lock's error;
 - a worker whose Pi cannot take the settings (no `compaction_settings`
   event, a value its check refuses) refuses to initialize with the reason.
 
