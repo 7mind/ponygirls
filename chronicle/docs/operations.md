@@ -662,9 +662,15 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   script again. A relation under
   the name that is neither a table nor a view (a materialized view, a foreign or partitioned table, a sequence, a
   composite type, an index) is refused before a plan in every mode, `DOWN035.relation|<kind>` and
-  `DOWN035.result|refused-another-relation`, exit 3, and nothing is read from it;
-  `down-034-shared-sessions.sql` refuses the same under `ch_sessions` (`DOWN034.…`). It takes back the view of
-  migration 035 and no other: a view under the name `ch_tokens` that is not that one is refused,
+  `DOWN035.result|refused-another-relation`, exit 3, and nothing is read from it; the same two lines, and nothing
+  changed, where another transaction put such a relation under the name while a dry run or an apply waited for its
+  lock. Two ends of a dry run or an apply are PostgreSQL's own error and no refusal of the script's, exit 3, nothing
+  changed and no `DOWN035.result` line: a lock that is not granted within the script's 5 s (SQLSTATE `55P03`:
+  something still uses the tables; stop it and run the preflight again) and a name that holds nothing when the lock
+  is taken (`42P01`). The transaction that changes states its isolation level, read committed, so that a default of
+  the caller's session, of the role or of the database (`default_transaction_isolation`) does not matter.
+  `down-034-shared-sessions.sql` answers all of this the same way under `ch_sessions` (`DOWN034.…`). It takes back
+  the view of migration 035 and no other: a view under the name `ch_tokens` that is not that one is refused,
   `DOWN035.result|refused-another-view`, exit 3, in the preflight and again inside the transaction that would change,
   and nothing is changed. It knows the view from the catalog (its one text column `moved`, and its definition, the
   constant text that the migration writes) and runs the query of no view under the name; for that comparison it makes
