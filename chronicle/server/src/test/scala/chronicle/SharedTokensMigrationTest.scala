@@ -554,8 +554,8 @@ FOR EACH ROW WHEN (
       // The preflight: counts, a plan, no change; it prints no id, owner, name or digest.
       val (preflightExit,preflight)=down(config)
       assertEquals((preflightExit,printed(preflight)-"DOWN035.plan"),(0,Map("DOWN035.database"->OwnedDatabase.name(config),"DOWN035.tokens.held"->"7","DOWN035.tokens.refused.id_no_uuid"->"0",
-        "DOWN035.tokens.refused.owner_without_user"->"0","DOWN035.tokens.refused.created_before_year_1"->"0","DOWN035.tokens.refused.created_after_year_9999"->"0","DOWN035.tokens.copied_back"->"7","DOWN035.ledger"->"1",
-        "DOWN035.result"->"preflight-complete")),preflight.mkString("\n"))
+        "DOWN035.tokens.refused.owner_without_user"->"0","DOWN035.tokens.refused.created_before_year_1"->"0","DOWN035.tokens.refused.created_after_year_9999"->"0","DOWN035.tokens.refused.row_not_carriable"->"0",
+        "DOWN035.tokens.copied_back"->"7","DOWN035.ledger"->"1","DOWN035.result"->"preflight-complete")),preflight.mkString("\n"))
       val text=preflight.mkString("\n")
       assertEquals(("[0-9a-f]{64}".r.findFirstIn(text).map(_ => "a digest"),uuid.r.findFirstIn(text).map(_ => "an id"),List("plain","operator","configured").filter(name => text.linesIterator.exists(_.endsWith("|"+name)))),(None,None,Nil))
       // An apply without the preflight's plan is refused before any change; a dry run changes nothing.
@@ -644,7 +644,7 @@ FOR EACH ROW WHEN (
       modes.foreach { variables =>
         val (exit,lines)=down(config,variables*)
         assertEquals((exit,lines),(3,List(s"DOWN035.database|$database",s"DOWN035.tokens.held|${1+rows.size}",s"DOWN035.tokens.refused.id_no_uuid|$ids",s"DOWN035.tokens.refused.owner_without_user|$owners",
-          "DOWN035.tokens.refused.created_before_year_1|0","DOWN035.tokens.refused.created_after_year_9999|0","DOWN035.result|refused-tokens")),s"$rows $variables")
+          "DOWN035.tokens.refused.created_before_year_1|0","DOWN035.tokens.refused.created_after_year_9999|0","DOWN035.tokens.refused.row_not_carriable|0","DOWN035.result|refused-tokens")),s"$rows $variables")
         assertEquals(state(),before,s"$rows $variables: nothing changed")
       }
       db.transaction(c => rows.foreach((id,_) => assertEquals(Sql.exec(c,"DELETE FROM ponygirls_account_tokens WHERE id=?",id),1)))
@@ -808,16 +808,23 @@ FOR EACH ROW WHEN (
     modes.foreach { variables =>
       val (exit,lines)=down(config,variables*)
       assertEquals((exit,lines),(3,List(s"DOWN035.database|$database","DOWN035.tokens.held|6","DOWN035.tokens.refused.id_no_uuid|0","DOWN035.tokens.refused.owner_without_user|0",
-        "DOWN035.tokens.refused.created_before_year_1|2","DOWN035.tokens.refused.created_after_year_9999|3","DOWN035.result|refused-tokens")),variables.toString)
+        // The four whose written time has not step 2's form are counted under that key as well: the two of year 10000
+        // and the two that are not finite. The one before year 1 is not: its text has the form, and names another instant.
+        "DOWN035.tokens.refused.created_before_year_1|2","DOWN035.tokens.refused.created_after_year_9999|3","DOWN035.tokens.refused.row_not_carriable|4","DOWN035.result|refused-tokens")),variables.toString)
       assertEquals(state(),before,s"$variables: nothing changed")
     }
     // What an operator does with such a row: a time within the years, or the token's removal. The times given here are
     // the last and the first instant of those years.
     db.transaction { c =>
       assertEquals(Sql.exec(c,"UPDATE ponygirls_account_tokens SET created_at='9999-12-31T23:59:59.999999Z' WHERE id=?",hour24.id.toString),1)
-      assertEquals(Sql.exec(c,"UPDATE ponygirls_account_tokens SET created_at='0001-01-01T00:00:00Z' WHERE id=?",early),1)
       List(second60.id.toString,never,always).foreach(id => assertEquals(Sql.exec(c,"DELETE FROM ponygirls_account_tokens WHERE id=?",id),1))
     }
+    // The one that is left, a microsecond before year 1, is refused for its year alone: its text as written has step 2's
+    // form and would name another instant, so nothing but the year's count stands between it and a silent change.
+    val (earlyExit,earlyLines)=down(config)
+    assertEquals((earlyExit,earlyLines),(3,List(s"DOWN035.database|$database","DOWN035.tokens.held|3","DOWN035.tokens.refused.id_no_uuid|0","DOWN035.tokens.refused.owner_without_user|0",
+      "DOWN035.tokens.refused.created_before_year_1|1","DOWN035.tokens.refused.created_after_year_9999|0","DOWN035.tokens.refused.row_not_carriable|0","DOWN035.result|refused-tokens")))
+    db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ponygirls_account_tokens SET created_at='0001-01-01T00:00:00Z' WHERE id=?",early),1))
     val kept=List(early,plain.id.toString,hour24.id.toString)
     val instants=List(Some("0001-01-01T00:00:00.000000Z"),Some("2026-12-01T10:00:00.000000Z"),Some("9999-12-31T23:59:59.999999Z"))
     assertEquals(db.transaction(c => kept.map(instant(c,_))),instants)
@@ -986,4 +993,79 @@ FOR EACH ROW WHEN (
       assertEquals((db.transaction(c => (under(c)._1,held(c).map(_.name))),bearer(new Auth(db,config),kept.secret)),((Some("v"),List("kept")),Right(("a",Some(kept.id),List(Scope.Read),false))))
     }
   }}}
+
+  // The general rule of the way back: it forms the rows it is about to write and refuses every token whose row, so
+  // written, step 2 of migration 035 would refuse, so that a later start moves whatever it returns. No server writes
+  // such a row of the library's table (a mint and a declaration take a name that is not empty and Chronicle's own
+  // scopes, Read beside the right); a hand can. The first row is the right as the single scope, which is written as no
+  // scope with the right in its column. The header's statement, which says the predicate of the library's columns, is
+  // run beside the script. A digest that is no 64 lower-case hexadecimal digits has no form in the library's table.
+  test("down-035 refuses, before any change and in every mode, a token whose row as it would write it step 2 of 035 refuses: the right as the single scope, no scope, 17 scopes, 16 beside the right, an empty scope, a scope with a control character, a scope twice, a scope that is NULL, scopes of two dimensions, an empty name; DOWN035.tokens.refused.row_not_carriable counts it, DOWN035.result|refused-tokens, exit 3, nothing changes and the header's statement names the row; the longest lists that step 2 admits and a row with the right twice are taken back and moved again") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    val kept=mint(auth,session(auth,"a"),"kept")
+    val database=OwnedDatabase.name(config)
+    val modes=List(Nil,List("mode"->"dry-run"),List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->"0"))
+    def state()=db.transaction(c => (under(c),ledger(c),Sql.rows(c,"SELECT id||' '||name||' '||scopes::text||' '||revoked||' '||managed FROM ponygirls_account_tokens ORDER BY id")(_.getString(1))))
+    /** The statement of the script's header that names the rows of the count, as the header has it. */
+    val naming: String = {
+      val lines=Files.readString(script).linesIterator.toList
+      val from=lines.indexWhere(_.startsWith("--   SELECT t.id FROM public.ponygirls_account_tokens t WHERE t.name = ''"))
+      val until=lines.indexWhere(_.endsWith("ELSE true END;"),from)
+      Check(from>=0 && until>=from,"test","the header's statement was not found")
+      lines.slice(from,until+1).map(_.stripPrefix("--")).mkString(" ").trim.stripSuffix(";")
+    }
+    def named(): List[String] = db.transaction(c => Sql.rows(c,naming)(_.getString(1)))
+    def byHand(name: String,scopes: String): String = { val id=UUID.randomUUID().toString
+      db.transaction { c => Sql.exec(c,s"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,scopes) VALUES(?,'a',?,$name,now(),$scopes)",id,Wire.hash(Wire.secret())); () }
+      id }
+    val sixteen=(1 to 16).map(n => f"s$n%02d").toList
+    def list(scopes: List[String]): String = scopes.mkString("'{",",","}'")
+    assertEquals(named(),Nil)
+    List("the right as the single scope" -> ("'by hand'","'{OperateJobs}'"),"no scope" -> ("'by hand'","'{}'"),"17 scopes" -> ("'by hand'",list(sixteen:+"s17")),"16 scopes beside the right" -> ("'by hand'",list(sixteen:+"OperateJobs")),
+      "an empty scope" -> ("'by hand'","'{Read,\"\"}'"),"a scope with a control character" -> ("'by hand'","ARRAY['Read',E'ta\\tb']"),"a scope twice" -> ("'by hand'","'{Read,Read}'"),
+      "a scope that is NULL" -> ("'by hand'","ARRAY['Read',NULL]"),"scopes of two dimensions" -> ("'by hand'","ARRAY[['Read'],['Raw']]"),"an empty name" -> ("''","'{Read}'")).foreach { case (what,(name,scopes)) =>
+      val id=byHand(name,scopes)
+      val before=state()
+      modes.foreach { variables =>
+        val (exit,lines)=down(config,variables*)
+        assertEquals((exit,lines),(3,List(s"DOWN035.database|$database","DOWN035.tokens.held|2","DOWN035.tokens.refused.id_no_uuid|0","DOWN035.tokens.refused.owner_without_user|0",
+          "DOWN035.tokens.refused.created_before_year_1|0","DOWN035.tokens.refused.created_after_year_9999|0","DOWN035.tokens.refused.row_not_carriable|1","DOWN035.result|refused-tokens")),s"$what $variables")
+        assertEquals(state(),before,s"$what $variables: nothing changed")
+      }
+      assertEquals(named(),List(id),what)
+      db.transaction(c => assertEquals(Sql.exec(c,"DELETE FROM ponygirls_account_tokens WHERE id=?",id),1))
+    }
+    assertEquals(db.transaction(c => raisedUpdate(c,"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,scopes) VALUES(?,'a','not-a-digest','by hand',now(),'{Read}')",UUID.randomUUID().toString)),Some("23514"))
+    // What step 2 admits is taken back and moved again: 16 scopes, 15 beside the right, and a row that holds the right's
+    // text twice, which is written, and so moved again, with the right once.
+    byHand("'sixteen'",list(sixteen)); byHand("'fifteen and the right'",list(sixteen.take(15):+"OperateJobs")); byHand("'the right twice'","'{Read,OperateJobs,OperateJobs}'")
+    assertEquals(named(),Nil)
+    val back=applied(script,"DOWN035",config)
+    assertEquals((back("DOWN035.tokens.copied_back"),back("DOWN035.tokens.refused.row_not_carriable")),("4","0"))
+    assertEquals(db.transaction(c => Sql.rows(c,"SELECT (info->>'name')||': '||jsonb_array_length(info->'scopes')||' scopes, the right '||operate_jobs FROM ch_tokens ORDER BY 1")(_.getString(1))),
+      List("fifteen and the right: 15 scopes, the right true","kept: 1 scopes, the right false","sixteen: 16 scopes, the right false","the right twice: 1 scopes, the right true"))
+    assertEquals(notCarriable(config),("0",Nil))
+    db.initialize()
+    assertEquals(db.transaction(c => (under(c)._1,Sql.rows(c,"SELECT name||': '||cardinality(scopes)||' scopes, the last '||scopes[cardinality(scopes)] FROM ponygirls_account_tokens ORDER BY 1")(_.getString(1)))),
+      (Some("v"),List("fifteen and the right: 16 scopes, the last OperateJobs","kept: 1 scopes, the last Read","sixteen: 16 scopes, the last s16","the right twice: 2 scopes, the last OperateJobs")))
+    assertEquals(bearer(auth,kept.secret.get).map(_._2),Right(Some(kept.token.id)))
+  }}}
+
+  // Step 2's predicate is one text in three places: the migration, the check script that an operator runs before the
+  // upgrade, and the way back, which applies it to the rows it would write. So no row passes one and fails another.
+  test("the predicate of step 2 is one text in migration 035, in the check script and in down-035: the five expressions that judge a row, compared with their white space folded") {
+    def expressions(text: String): String = {
+      val last="ELSE false END AS right_text"
+      val from=text.indexOf("coalesce(jsonb_typeof(t.info->'name')"); val until=text.indexOf(last,from)
+      Check(from>=0 && until>from,"test","the predicate was not found")
+      text.substring(from,until+last.length).replaceAll("\\s+"," ")
+    }
+    val stream=getClass.getResourceAsStream("/035_shared_tokens.sql")
+    Check(stream!=null,"test","missing migration resource")
+    val migration=expressions(scala.util.Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString))
+    assert(List("AS name_ok","AS scopes_ok","AS created_ok","AS hash_ok","AS right_text").forall(migration.contains),migration)
+    assertEquals(expressions(Files.readString(check)),migration,"the check script")
+    assertEquals(expressions(Files.readString(script)),migration,"the way back")
+  }
 }
