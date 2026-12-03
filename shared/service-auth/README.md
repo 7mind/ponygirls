@@ -325,7 +325,7 @@ an operation does not have it, and one that should must pass the call on. Every 
 
 | Operation | Port sentence | PostgreSQL | In memory | ClickHouse |
 |---|---|---|---|---|
-| `AccountEffects` (`installing`, `sessionEnded`) | Every effect is called inside the unit of the change it belongs to and takes effect with it or not at all: what one throws ends the unit, and nothing of the unit exists. `installing` once in every installation that is not refused, after the owners' exclusion and the refusals and before the first write, also by an installation that changes nothing. `sessionEnded(owner, sessionId)` once for each session a unit removes, whichever operation removes it: `logout`, `endSession`, a sign-in that replaces the presented session, `revokeSessions` (also when the core asks it of the library's sessions behind a service's), an installation, its sweep | on the unit's connection | under the caller's lock | on the thread of the unit's work |
+| `AccountEffects` (`installing`, `sessionEnded`) | Every effect is called inside the unit of the change it belongs to and takes effect with it or not at all: what one throws ends the unit, and nothing of the unit exists. `installing` once in every installation that is not refused, after the owners' exclusion and the refusals and before the first write, also by an installation that changes nothing. `sessionEnded(owner, sessionId)` once for each session a unit removes, whichever operation removes it: `logout`, `endSession`, a sign-in that replaces the presented session, `revokeSessions` (also when the core asks it of the library's sessions behind a service's), an installation, its sweep; and by no unit that removed nothing (below) | on the unit's connection | under the caller's lock | on the thread of the unit's work |
 | `AccountStore.lockOwners` | the owners' exclusion of the lock order (`AccountSessions.lockOwners`), for a unit that will call an operation that takes an owner's exclusion after it has taken a credential's: it takes the owners' first, once | advisory locks, declarative owners sorted, then imperative | nothing to take | nothing to take |
 | `AccountStore.pin(users, credential)` | takes the credential's own exclusion and answers whether the credential is live; while the unit lasts no other unit ends that credential: of two units that pin or end one credential, one takes effect after the other, or one fails `conflict-with-writer`. It excludes no other credential and no other unit of the owner | a lock on the credential's row, `FOR UPDATE` on a session and `FOR SHARE` on a token; every removal of a session and every revocation, rewrite or removal of a token writes that row and waits for it | one unit at a time | nothing to take; of two units that write, the one that commits second is refused |
 | `AccountStore.endSession(users, session)` | a sign-out by the credential under the session's pin alone: it pins, judges and removes. A bearer's credential is `forbidden`, a session that is not live `unauthorized`. It neither takes the owner's exclusion nor waits for a unit that holds it | the row lock and the `DELETE` | as `pin` | as `pin` |
@@ -362,6 +362,21 @@ installing unit writes: a session that a unit of another owner makes after the f
 installing process does not have of standing. An installation that is not given whether the accounts are on
 (`installDeclared`, `AccountSql.reconcile`, `DeclaredInstallation.Reconciled`) is refused `config` under this rule;
 the storages' `checked` installations are given it by the snapshot.
+
+**A session's end is told by the unit that removed it, and by no other.** Every removal of a session asks the store
+whether it removed a row (`AccountRepository.deleteSession`), and tells `sessionEnded` only then. It matters on
+PostgreSQL alone, and through `endSession` alone: every other remover reads the session by a plain read under its
+owner's exclusion, and a sign-out by the credential takes no owner's exclusion, so it can end the session between
+another unit's read of it and that unit's `DELETE`, or hold the row while that `DELETE` waits. The `DELETE` then
+removes no row (the answer is the count of that same statement: none is added), the unit tells nothing, and it
+answers what it answered before: a sign-out by the secret succeeds (the session it was given is ended), a sign-in
+answers the presented session as `replaced` (it was live when the unit judged it, and is ended; another unit removed
+it), a revocation, an installation and a sweep answer nothing. The account plane calls no `endSession`, so none of
+its units meets this. In memory a unit reads no row that an earlier unit removed. On ClickHouse the unit's own
+reading is the truth: a unit that removed a session which another unit removed first tells its service inside a unit
+that then loses its commit (`conflict-with-writer`), and nothing of it exists, what the effect wrote through the
+unit's view included (`AccountRaceSuite`, `ClickHouseAccountRaceSuite`; `AccountOperationsContract` holds each
+remover on every store over rows that lose a session between the read and the removal).
 
 **Not built.** An effect for a change of an indexing preference (the design's 9.2 names it for a store without
 triggers; the design of Chronicle on the engine has the unit that changes a preference entered through Chronicle's

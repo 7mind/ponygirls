@@ -321,7 +321,7 @@ private final class RecordingAccounts(underlying: AccountRepository) extends Acc
   def ownerSessions(owner: String): Vector[StoredSession] = record("ownerSessions")(underlying.ownerSessions(owner))
   def session(digest: String): Option[StoredSession] = record("session")(underlying.session(digest))
   def insertSession(row: StoredSession): Unit = record("insertSession")(underlying.insertSession(row))
-  def deleteSession(digest: String): Unit = record("deleteSession")(underlying.deleteSession(digest))
+  def deleteSession(digest: String): Boolean = record("deleteSession")(underlying.deleteSession(digest))
   def allTokens: Vector[StoredToken] = record("allTokens")(underlying.allTokens)
   def tokenByDigest(digest: String): Option[StoredToken] = record("tokenByDigest")(underlying.tokenByDigest(digest))
   def token(id: String): Option[StoredToken] = record("token")(underlying.token(id))
