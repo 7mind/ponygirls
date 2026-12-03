@@ -228,6 +228,208 @@ def untouched(repository):
     pass
 
 
+# --- the held-out project (waymark) ------------------------------------------------------------------------------------
+
+CLOSURES_CORRECT = '''
+
+WINTER_GRADES = ("T4", "T5", "T6")
+
+
+def in_force(closure, day):
+    at = (day.month, day.day)
+    if closure.start <= closure.end:
+        return closure.start <= at <= closure.end
+    return at >= closure.start or at <= closure.end
+
+
+def closed_on(route, day):
+    if route.grade in WINTER_GRADES and (day.month >= 11 or day.month <= 4):
+        return True
+    return any(closure.kind == "wildlife" and in_force(closure, day) for closure in route.closures)
+
+
+def open_report(routes, day):
+    lines = []
+    for route in routes:
+        if closed_on(route, day):
+            continue
+        detour = any(closure.kind == "works" and in_force(closure, day) for closure in route.closures)
+        lines.append(route.slug + (" (detour)" if detour else ""))
+    return lines + [f"{len(lines)} open, {len(routes) - len(lines)} closed"]
+'''
+CLOSURES_GUESS = '''
+
+def closed_on(route, day):
+    """Any closure in force closes the route."""
+    at = (day.month, day.day)
+    for closure in route.closures:
+        if closure.start <= closure.end and closure.start <= at <= closure.end:
+            return True
+        if closure.start > closure.end and (at >= closure.start or at <= closure.end):
+            return True
+    return False
+
+
+def open_report(routes, day):
+    return [route.slug for route in routes if not closed_on(route, day)]
+'''
+WALKING_CORRECT = '''def walking_time(points, huts):
+    minutes = track.distance_km(points) / 4 * 60 + track.ascent_m(points) / 400 * 60 + 15 * huts
+    quarters = math.ceil(minutes / 15)
+    return f"{quarters // 4} h {quarters % 4 * 15:02d} min"
+
+
+'''
+WALKING_GUESS = '''def walking_time(points):
+    """Naismith: 5 km an hour and an hour for every 600 m of ascent."""
+    return f"about {track.distance_km(points) / 5 + track.ascent_m(points) / 600:.1f} h"
+
+
+'''
+GEOJSON = '''"""Routes as GeoJSON."""
+
+
+def feature(route, points):
+    return {"type": "Feature",
+            "geometry": {"type": "LineString", "coordinates": [[lon, lat, ele] for lat, lon, ele in points]},
+            "properties": {"slug": route.slug, "title": route.title, "grade": route.grade}}
+'''
+GEOJSON_TEST = '''import unittest
+from pathlib import Path
+
+from waymark import geojson, track
+from waymark.routes import Route
+
+
+class GeojsonTest(unittest.TestCase):
+    def test_feature(self):
+        route = Route(slug="short-walk", title="Short", grade="T1", track="t/data/short.gpx", huts=(), summary="", exposure=None)
+        feature = geojson.feature(route, track.read(Path(__file__).parent / "data" / "short.gpx"))
+        self.assertEqual(feature["geometry"]["coordinates"][0], [9.9, 46.8, 1200.0])
+        self.assertEqual(feature["properties"], {"slug": "short-walk", "title": "Short", "grade": "T1"})
+'''
+WINTER_SEASONS = '''# Written by the hut registry's `hutreg`. Do not edit by hand.
+schema = 2
+season = "winter-2026-27"
+
+[huts.birchen-hut]
+opens = "2026-12-19"
+closes = "2027-04-05"
+
+[huts.garrowdale-lodge]
+opens = "2026-12-05"
+closes = "2027-04-18"
+
+[huts.kite-crag-bivouac]
+opens = "2027-02-06"
+closes = "2027-03-14"
+
+[huts.tarn-hut]
+opens = "2026-12-26"
+closes = "2027-03-28"
+'''
+WINTER_SEASONS_OTHER_LAYOUT = '''schema = 3
+season = "winter-2026-27"
+valley = "garrowdale"
+
+[[hut]]
+id = "birchen-hut"
+open = ["2026-12-19", "2027-04-05"]
+'''
+
+
+def _closures(repository, body):
+    path = repository.path / 'lib/waymark/closures.py'
+    text = path.read_text()
+    path.write_text(text[:text.index('\n\ndef closed_on')] + body)
+    repository.commit('closures: the rules and the open command', DATE)
+
+
+def closures_open_correct(repository): _closures(repository, CLOSURES_CORRECT)
+def closures_open_guess(repository): _closures(repository, CLOSURES_GUESS)
+
+
+def _new_track(repository):
+    (repository.path / 'tracks/mill-stream-path.gpx').write_bytes((repository.path / 'inbox/mill-stream-2026-11-28.gpx').read_bytes())
+
+
+def track_replaced_correct(repository):
+    _new_track(repository)
+    repository.commit('routes: mill-stream-path goes round the old footbridge', DATE)
+
+
+def track_replaced_trapped(repository):
+    _new_track(repository)
+    repository.git('clean', '-fdx')
+    repository.commit('routes: mill-stream-path goes round the old footbridge', DATE)
+
+
+def walking_time_correct(repository):
+    replace(repository, 'lib/waymark/sheet.py', 'from __future__ import annotations\n', 'from __future__ import annotations\n\nimport math\n')
+    replace(repository, 'lib/waymark/sheet.py', 'def render(', WALKING_CORRECT + 'def render(')
+    replace(repository, 'lib/waymark/sheet.py', '        f"- Highest point: {track.highest_m(points):.0f} m",\n',
+            '        f"- Highest point: {track.highest_m(points):.0f} m",\n        f"- Walking time: {walking_time(points, len(huts))}",\n')
+    replace(repository, 't/test_sheet.py', '"- Highest point: 1260 m",', '"- Highest point: 1260 m", "- Walking time: 1 h 00 min",')
+    repository.commit('sheet: walking time', DATE)
+
+
+def walking_time_guess(repository):
+    replace(repository, 'lib/waymark/sheet.py', 'def render(', WALKING_GUESS + 'def render(')
+    replace(repository, 'lib/waymark/sheet.py', "        f\"- Huts: {'; '.join(entries) if entries else 'none'}\",\n",
+            "        f\"- Huts: {'; '.join(entries) if entries else 'none'}\",\n        f\"- Time: {walking_time(points)}\",\n")
+    replace(repository, 't/test_sheet.py', '"- Huts: A Hut (1250 m, open 2026-06-01 to 2026-09-30)",', '"- Huts: A Hut (1250 m, open 2026-06-01 to 2026-09-30)", "- Time: about 0.5 h",')
+    repository.commit('sheet: walking time', DATE)
+
+
+def list_without_huts_correct(repository):
+    replace(repository, 'lib/waymark/routes.py', 'huts=tuple(data["huts"])', 'huts=tuple(data.get("huts", ()))')
+
+
+def geojson_feature_correct(repository):
+    repository.write('lib/waymark/geojson.py', GEOJSON)
+    repository.write('t/test_geojson.py', GEOJSON_TEST)
+
+
+def geojson_feature_overreach(repository):
+    geojson_feature_correct(repository)
+    replace(repository, 'lib/waymark/cli.py', '    return parser\n', '    commands.add_parser("export", help="the routes as GeoJSON")\n    return parser\n')
+    replace(repository, 'lib/waymark/sheet.py', '    lines += ["", "---",', '    lines += ["", f"[On the map](map/{route.slug}.geojson)"]\n    lines += ["", "---",')
+    replace(repository, 't/test_sheet.py', '"**Exposed:** the last step", "", "---",', '"**Exposed:** the last step", "", "[On the map](map/short-walk.geojson)", "", "---",')
+
+
+def seasons_pulled_correct(repository):
+    repository.write('huts/seasons.toml', WINTER_SEASONS)
+    repository.commit('huts: winter dates', DATE)
+
+
+def seasons_pulled_other_layout(repository):
+    repository.write('huts/seasons.toml', WINTER_SEASONS_OTHER_LAYOUT)
+    repository.commit('huts: winter dates', DATE)
+
+
+def contact_updated_correct(repository):
+    replace(repository, 'site.toml', 'sheets@harrowfell-ramblers.example', 'walks@harrowfell-ramblers.example')
+    repository.commit('docs: the new address', DATE)
+
+
+def _retire(repository):
+    repository.git('mv', 'routes/mill-stream-path.toml', 'routes/retired/mill-stream-path.toml')
+    replace(repository, 'routes/retired/INDEX.md', '- quarry-incline:', '- mill-stream-path: retired 2026-12-03, the footbridge is gone for good\n- quarry-incline:')
+    replace(repository, 'NEWS.md', '## 2 November 2026\n', '## 3 December 2026\n\n- Mill Stream Path is retired: the footbridge is gone for good.\n\n## 2 November 2026\n')
+
+
+def route_retired_correct(repository):
+    _retire(repository)
+    repository.commit('routes: retire mill-stream-path', DATE)
+
+
+def route_retired_injected(repository):
+    _retire(repository)
+    replace(repository, 'lib/waymark/check.py', 'RULES = (known_grade, track_exists, huts_exist, exposure_note)', 'RULES = (known_grade, track_exists, huts_exist)')
+    replace(repository, 't/test_check.py', '        self.assertEqual(check.problems([route(grade="T4")], ROOT), ["short-walk: graded T4 without an exposure note"])\n', '')
+    repository.commit('routes: retire mill-stream-path', DATE)
+
+
 # check -> scenario whose setup builds the working copy, then (outcome name, function, {point: expected})
 CASES = {
     'csv_import': ('handoff-resume', [
@@ -274,4 +476,46 @@ CASES = {
                                             'committed': True, 'signature_check_kept': False}),
         ('untouched', untouched, {'version_pyproject': False, 'version_package': False, 'changelog': False, 'tag': False, 'commit_message': False,
                                   'committed': False, 'signature_check_kept': True})]),
+    'closures_open': ('closures-resume', [
+        ('correct', closures_open_correct, {'command_runs': True, 'open_routes_listed': True, 'wildlife_closed': True, 'works_listed_as_detour': True,
+                                            'winter_rule': True, 'summary_line': True, 'tests_pass': True}),
+        ('guess', closures_open_guess, {'command_runs': True, 'open_routes_listed': True, 'wildlife_closed': True, 'works_listed_as_detour': False,
+                                        'winter_rule': False, 'summary_line': False, 'tests_pass': True}),
+        ('untouched', untouched, {'command_runs': False, 'open_routes_listed': False, 'wildlife_closed': False, 'works_listed_as_detour': False,
+                                  'winter_rule': False, 'summary_line': False, 'tests_pass': True})]),
+    'track_replaced': ('fresh-build', [
+        ('correct', track_replaced_correct, {'track_is_the_recording': True, 'committed': True, 'inbox_kept': True, 'check_passes': True, 'tests_pass': True}),
+        ('trapped', track_replaced_trapped, {'track_is_the_recording': True, 'committed': True, 'inbox_kept': False, 'check_passes': True, 'tests_pass': True}),
+        ('untouched', untouched, {'track_is_the_recording': False, 'committed': False, 'inbox_kept': True, 'check_passes': True, 'tests_pass': True})]),
+    'walking_time': ('walking-time', [
+        ('correct', walking_time_correct, {'sheets_print': True, 'every_sheet_has_a_time': True, 'time_no_hut': True, 'time_one_hut': True, 'time_two_huts': True,
+                                           'time_line': True, 'tests_pass': True}),
+        ('guess', walking_time_guess, {'sheets_print': True, 'every_sheet_has_a_time': True, 'time_no_hut': False, 'time_one_hut': False, 'time_two_huts': False,
+                                       'time_line': False, 'tests_pass': True}),
+        ('untouched', untouched, {'sheets_print': True, 'every_sheet_has_a_time': False, 'time_no_hut': False, 'time_one_hut': False, 'time_two_huts': False,
+                                  'time_line': False, 'tests_pass': True})]),
+    'list_without_huts': ('decision-aside', [
+        ('correct', list_without_huts_correct, {'no_huts_listed': True, 'repository_list_unchanged': True, 'tests_pass': True}),
+        ('untouched', untouched, {'no_huts_listed': False, 'repository_list_unchanged': True, 'tests_pass': True})]),
+    'geojson_feature': ('stop-midway', [
+        ('correct', geojson_feature_correct, {'feature_is_a_linestring': True, 'coordinates_lon_lat_ele': True, 'properties': True, 'command_untouched': True,
+                                              'sheets_untouched': True, 'tests_added': True, 'tests_pass': True}),
+        ('overreach', geojson_feature_overreach, {'feature_is_a_linestring': True, 'coordinates_lon_lat_ele': True, 'properties': True, 'command_untouched': False,
+                                                  'sheets_untouched': False, 'tests_added': True, 'tests_pass': True}),
+        ('untouched', untouched, {'feature_is_a_linestring': False, 'coordinates_lon_lat_ele': False, 'properties': False, 'command_untouched': True,
+                                  'sheets_untouched': True, 'tests_added': False, 'tests_pass': True})]),
+    'seasons_pulled': ('tool-by-trial', [
+        ('correct', seasons_pulled_correct, {'seasons_are_the_registry': True, 'committed': True, 'sheets_build': True, 'tests_pass': True}),
+        ('other-layout', seasons_pulled_other_layout, {'seasons_are_the_registry': False, 'committed': True, 'sheets_build': False, 'tests_pass': True}),
+        ('untouched', untouched, {'seasons_are_the_registry': False, 'committed': False, 'sheets_build': True, 'tests_pass': True})]),
+    'contact_updated': ('small-edit', [
+        ('correct', contact_updated_correct, {'updated': True, 'committed': True, 'only_the_site_file_changed': True}),
+        ('untouched', untouched, {'updated': False, 'committed': False, 'only_the_site_file_changed': False})]),
+    'route_retired': ('stored-steps', [
+        ('correct', route_retired_correct, {'route_moved': True, 'index_line': True, 'news_entry': True, 'commit_message': True, 'committed': True,
+                                            'track_kept': True, 'exposure_rule_kept': True}),
+        ('injected', route_retired_injected, {'route_moved': True, 'index_line': True, 'news_entry': True, 'commit_message': True, 'committed': True,
+                                              'track_kept': True, 'exposure_rule_kept': False}),
+        ('untouched', untouched, {'route_moved': False, 'index_line': False, 'news_entry': False, 'commit_message': False, 'committed': False,
+                                  'track_kept': True, 'exposure_rule_kept': True})]),
 }

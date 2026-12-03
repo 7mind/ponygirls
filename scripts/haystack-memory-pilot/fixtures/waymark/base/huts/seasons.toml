@@ -1,0 +1,19 @@
+# Written by the hut registry's `hutreg`. Do not edit by hand.
+schema = 2
+season = "summer-2026"
+
+[huts.birchen-hut]
+opens = "2026-06-13"
+closes = "2026-10-04"
+
+[huts.garrowdale-lodge]
+opens = "2026-05-16"
+closes = "2026-10-25"
+
+[huts.kite-crag-bivouac]
+opens = "2026-07-04"
+closes = "2026-09-13"
+
+[huts.tarn-hut]
+opens = "2026-06-20"
+closes = "2026-09-27"

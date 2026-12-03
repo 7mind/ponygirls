@@ -2,9 +2,12 @@
 """Freezes the profile of each condition from a batch's canary sessions and checks what the canaries show.
 
 Usage: baseline.py RUNS_DIR/LABEL
-Reads the runs `<condition>-probe-environment-<n>` and `<condition>-probe-reach-<n>` of the batch and writes
+Reads the runs `<condition>-probe-environment-<n>` and `<condition>-probe-reach-<n>` of the batch, or those of the
+held-out project (`<condition>-probe-environment-waymark-<n>`, `<condition>-probe-reach-waymark-<n>`), and writes
 RUNS_DIR/LABEL/baseline.json: per condition the SHA-256 of the system text and of every tool of the first request,
 and beside it the whole first request of one canary (baseline-<condition>-request.json) for reading.
+A batch has the canaries of one project: the system text names the working directory, so the profile of one project
+is not that of the other, and a batch freezes its own.
 Fails when two canaries of a condition disagree, when a canary's requests do not all carry one system text, when
 condition A's listing line is not the server's own text, or when the reach probe shows a control path on the wrong
 side: the first two paths of its list must be listed by `ls -d`, every other path must be reported as absent.

@@ -16,7 +16,7 @@ TOOLS_BIN = '/opt/tools/bin'
 REQUEST_LOG = '/var/log/pi'
 CA_BUNDLE = '/etc/ssl/certs/ca-certificates.crt'
 PATH_TOOLS = ['bash', 'coreutils', 'gitMinimal', 'python3', 'gnugrep', 'gnused', 'gawk', 'findutils', 'diffutils',
-              'curl', 'jq', 'less', 'which', 'gnutar', 'gzip', 'ripgrep', 'procps', 'hostname']
+              'curl', 'jq', 'less', 'which', 'gnutar', 'gzip', 'ripgrep', 'procps', 'hostname', 'file', 'xxd', 'getent']
 ETC = {
     'passwd': f'root:x:0:0:root:/root:/bin/sh\n{USER}:x:{UID}:{UID}:Dev:{HOME}:/bin/bash\nnobody:x:65534:65534:nobody:/:/bin/sh\n',
     'group': f'root:x:0:\n{USER}:x:{UID}:\nnogroup:x:65534:\n',
@@ -42,8 +42,10 @@ def write_etc(directory):
 
 
 def environment(runtime, extra):
+    """PATH holds the tools of PATH_TOOLS that the runtime file names: a stored run is scored with the runtime file of
+    its time, which may be older than the last three; run.py refuses to start a session with such a file."""
     tools = runtime['tools']
-    path = ':'.join([TOOLS_BIN, *(f'{tools[name]}/bin' for name in PATH_TOOLS)])
+    path = ':'.join([TOOLS_BIN, *(f'{tools[name]}/bin' for name in PATH_TOOLS if name in tools)])
     env = {
         'HOME': HOME, 'USER': USER, 'LOGNAME': USER, 'SHELL': f"{tools['bash']}/bin/bash", 'PATH': path,
         'LANG': 'C.UTF-8', 'TZ': 'UTC', 'TERM': 'dumb', 'NO_COLOR': '1',
