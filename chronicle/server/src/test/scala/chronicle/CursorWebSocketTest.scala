@@ -133,7 +133,10 @@ class CursorWebSocketTest extends munit.FunSuite {
     }}
   }
   test("Behavioral-Blackbox GoodCommunication regression: admitted long owner identities do not expand cursor context beyond the WebSocket frame bound") { database { c =>
-    val owner="x"*50000
+    // The largest id a configuration may declare (DeclaredDirectoryRule). Until that rule this case declared an id of
+    // 50,000 characters, which a start accepted then. The owner in a cursor's context is the signed-in caller or the
+    // owner of a session visible to it, and both are enabled users: declared, or active imperative accounts.
+    val owner="x"*DeclaredDirectoryRule.maximumLength
     val configured=c.config.copy(users=c.config.users:+UserConfig(owner,"long-owner",c.config.users.head.passwordHashFile,true,false))
     configured.validate()
     val db=Fixtures.database(configured,IndexProfileCatalog.current(configured)); db.initialize()
