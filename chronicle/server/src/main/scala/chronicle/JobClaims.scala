@@ -37,12 +37,15 @@ enum ClaimOutcome {
   * its owner's current one. A Complete or a Failed job is never claimable.
   *
   * '''What it ends on its way.''' Before it selects, a claim ends superseded the Running jobs of older revisions of the
-  * asked owners' sources, of their target profiles, whose lease is no longer valid or whose indexing epoch is older than
-  * their owner's (ClaimRule.endedOlder): they cannot write again, and they no longer hold up their head jobs. That is a
-  * unit of its own, which stays whatever becomes of the claim. With each owner it asks for a job (the waiting order: all
-  * of them; today's order: up to the owner whose job it takes) it also ends Failed `lease-exhausted` a head job whose
-  * Running attempt of the owner's indexing epoch has an ended lease and was the job's last (ClaimRule.leaseExhausted),
-  * in the unit of its take: a claim that fails has ended none, one that takes nothing has. Both only for sources that are
+  * asked owners' sources, of their target profiles, whose lease is no longer valid or whose indexing epoch is older
+  * than their owner's (ClaimRule.endedOlder): they cannot write again, and they no longer hold up their head jobs. A
+  * job that is such when the claim begins is ended before the claim's take and stays ended whatever becomes of the
+  * take. One that becomes such only while the claim is under way (its lease ends, or its source's head moves on, after
+  * the claim began) is ended by this claim or left to a later one: a store may end it in the unit of the claim's take,
+  * where a claim that fails has not ended it. With each owner it asks for a job (the waiting order: all of them;
+  * today's order: up to the owner whose job it takes) it also ends Failed `lease-exhausted` a head job whose Running
+  * attempt of the owner's indexing epoch has an ended lease and was the job's last (ClaimRule.leaseExhausted), in the
+  * unit of its take: a claim that fails has ended none, one that takes nothing has. Both only for sources that are
   * free; a later claim ends what this one could not. A claim that finds nothing to end and no candidate to take writes
   * nothing: a store may run such a claim as a unit of work that only reads.
   *
