@@ -14,7 +14,7 @@ import { HttpIngester } from './ingest.ts';
 import { HttpUploader } from './uploads.ts';
 import { Collector, COLLECTION_PAUSED_TEXT, POLICY_CHANGED } from './collector.ts';
 import { LocalGitMetadata } from './git.ts';
-import { DaemonLock, droppedOnlyFor, readOnlySpool, SqliteSpool, type Spool } from './spool.ts';
+import { DaemonLock, droppedOnlyFor, readOnlySpool, spoolBusy, SqliteSpool, type Spool } from './spool.ts';
 import { formatCollectorStatus, formatTombstones, literal, PauseNotices, type TombstoneReport } from './status.ts';
 
 const PROGRAM = 'chronicle-collector';
@@ -189,6 +189,7 @@ async function main(): Promise<void> {
 }
 void main().catch((error: unknown) => {
   if (error instanceof UsageError) { process.stderr.write(`${PROGRAM}: ${error.message}\nTry '${PROGRAM} --help'.\n`); process.exitCode = 2; return; }
-  process.stderr.write(JSON.stringify({ code: error instanceof CollectorError ? error.code : 'collector-failed' }) + '\n');
+  // A spool that another connection kept locked for the whole wait has a code of its own; the command can be repeated.
+  process.stderr.write(JSON.stringify({ code: error instanceof CollectorError ? error.code : spoolBusy(error) ? 'spool-busy' : 'collector-failed' }) + '\n');
   process.exitCode = 1;
 });

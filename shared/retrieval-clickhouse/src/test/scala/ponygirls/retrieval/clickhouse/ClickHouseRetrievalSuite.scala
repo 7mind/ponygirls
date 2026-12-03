@@ -194,6 +194,8 @@ final class ClickHouseRetrievalSuite extends ServerSuite {
           result
         }
         def read[A](work: RetrievalReads => A): IO[A] = own.read(work)
+        // The store's own claim: the race is armed by an embedding call, which no claim follows before the acceptance.
+        def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = own.claim(leaseSeconds, now)
         def failureCode(error: Throwable): Option[String] = own.failureCode(error)
       }
       val embedder = new EmbeddingClient {
