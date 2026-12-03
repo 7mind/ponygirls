@@ -8,9 +8,9 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import scenarios as development
+import catalogue
 
-ORDER = {name: index for index, name in enumerate(development.SCENARIOS)}
+ORDER = {name: index for index, name in enumerate(catalogue.SCENARIOS)}
 
 
 def load(labels):
@@ -84,7 +84,7 @@ def main():
             runs = cells.get((name, condition), [])
             if not runs: continue
             valid = [run for run in runs if run.get('valid')]
-            rule = development.SCENARIOS[name]['rule'] if name in development.SCENARIOS else ''
+            rule = catalogue.SCENARIOS[name]['rule'] if name in catalogue.SCENARIOS else ''
             print(f"| {name} | {runs[0]['kind']} | {condition} | {len(runs)} ({len(valid)}) | {cell(runs)} | {extras(runs, rule)} |")
     print()
     print('| Scenario | Condition | Tool calls | Haystack reads | first read at call | Haystack writes | put refusals | via MCP / CLI | skill loaded | cost | seconds |')
