@@ -1090,8 +1090,9 @@ except where one of them is named.
 
   What it still needs of the target's side on NixOS is the file of the ClickHouse password: all three units load
   both stores' passwords as systemd credentials, and a credential whose file is absent keeps a unit from starting:
-  the unit is `failed`, and neither its question to the service manager nor its command has run (the check, with
-  the file moved away). Where that file went with the server, run the unit's own command by hand, with what the unit loads but that
+  the unit is `failed`, and neither its question to the service manager nor its command has run (in the check,
+  with the file moved away: `Failed to set up credentials: No such file or directory`, the control process's exit
+  status 243, `CREDENTIALS`). Where that file went with the server, run the unit's own command by hand, with what the unit loads but that
   password, while the server's unit is stopped (the line also makes the mark that holds a start of the server off
   while it runs):
 
@@ -1172,7 +1173,9 @@ except where one of them is named.
   manager, in its question before the command, that the other two are stopped, and one that passes looks that the
   directory stands (the others have ended then, and a unit's end takes the directory with it: what stands is the
   unit's own, and no start after it is taken up). In the check two of them were started in one request, in either
-  order, and all three: at most one ran its command, and where one ran the mark stood and held the server off.
+  order, and all three; what it holds them to is that at most one runs its command and that one that runs has the
+  mark, which holds the server off. In its run none ran: each was refused by its question, having found another
+  one starting, and the mark was gone when they had ended. Start them one at a time.
 - A `clickhouse` section that names the managed key of another service is refused at evaluation, with or without
   the option: the key that the store section of Manure, Blabber or Chronicle names (as
   `ponygirls-database-<key>.service` or `ponygirls-clickhouse-database-<key>.service`) is that service's under both
@@ -1233,10 +1236,11 @@ The procedure is the operator's, and each step is a deployment or a command:
    - *The set-up unit is still up*: a start of the server by hand right after step 2, in the generation of step 1,
      whose set-up unit ran before the run and stays `active`. `serve` then meets the store itself and ends with the
      same line, exit status 1, and the server's unit is started again by its restart policy, `Restart=on-failure`:
-     after 100 ms on NixOS, where systemd's start limit ends that with the unit `failed` once five starts fall
-     within ten seconds, and after 5 s under Home Manager, where they never do, one line for each start until the
-     unit is stopped. It never listens, and a start reads the ledger and writes nothing. (Not run on a retired
-     PostgreSQL store. The server's unit on a store that refuses it is in the check where the store is the
+     100 ms after each end on NixOS, 5 s after it under Home Manager, one line for each start. systemd's start
+     limit (five starts within ten seconds) ends that with the unit `failed` only where a start takes less than
+     about two seconds; where it takes longer, and always under Home Manager, the unit is started again until it is
+     stopped. It never listens, and a start reads the ledger and writes nothing: stop the unit. (Not run on a
+     retired PostgreSQL store. The server's unit on a store that refuses it is in the check where the store is the
      ClickHouse one after going back, step 5; under Home Manager a server that ends at every start, started again
      every 5 s without meeting the limit, is in the unit-graph check.)
 5. **Going back**, at any time after the run. The generation in use is the one of step 3 (or the one of step 1, where
@@ -1259,8 +1263,9 @@ The procedure is the operator's, and each step is a deployment or a command:
    first case of step 4 (in the check: the generation of step 3 activated after going back, status 4, one line,
    the server not started). Where the set-up unit is still up, as right after 5.1, the server's own unit ends with
    that line and is started again as in the second case of step 4: in the check on NixOS it wrote that line at
-   each start and never listened, and was started again until systemd's start limit ended that or, after five
-   such starts, the check stopped it. So make 5.1 and 5.2 in one sitting, and do not start the server between them.
+   each start and never listened, and was started again five times within 15 s, about every 2.6 s (a start took
+   about 2.5 s in the VM, so the start limit was not met), until the check stopped it. So make 5.1 and 5.2 in one
+   sitting, and do not start the server between them.
    The ClickHouse database is to be emptied before a new migration: step 2's way for the managed provider.
 
    Where the ClickHouse server is lost or cannot be reached, 5.1 is `systemctl start
