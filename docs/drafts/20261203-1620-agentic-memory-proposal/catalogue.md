@@ -20,9 +20,9 @@ retrieval sees title, description and tags only, so the answer belongs there and
 hyphens, at most 60 characters; every other character of a ticket ID or a branch name (a `/`, for example)
 becomes a hyphen. (The deterministic keys of GitHub accounting are longer and keep their own rule.) The six
 types to ship first have subject-first keys (`fact-<subject>-<aspect>`, `decision-<subject>`): a later
-writer who derives the same key gets `conflict` on create, reads the record and updates it, which is the
-wanted outcome, and a changed decision or fact on the same subject is a new revision of the same record,
-with the earlier text in its history. Date-first keys (`<type>-<yyyymmdd>-<slug>`) are for the event types
+writer who derives the same key gets `conflict` on create, reads the record and, if it is about the same
+subject, updates it, which is the wanted outcome; a changed decision or fact on the same subject is a new
+revision of the same record, with the earlier text in its history. Date-first keys (`<type>-<yyyymmdd>-<slug>`) are for the event types
 of section 4: they sort by time; two events of one day need different slugs. No session IDs in keys.
 
 **`status`**: five values with one meaning in every type. The state of the work a record stands for is in
@@ -88,15 +88,16 @@ exact, case-sensitive `tag:` filter misses the others.
 1. The activity project (given by the server, `haystack whoami`): accounting of upstream artifacts and the
    skill pipeline, as today.
 2. One project per repository, for knowledge about that repository: the last path component of
-   `git remote get-url origin` without `.git`, in lower case; without a remote, the name of the directory
-   that owns the Git common directory (so a worktree maps to its main checkout).
+   `git remote get-url origin` without `.git`; without a remote, the name of the main working tree's
+   directory (so a linked worktree maps to its repository); in both cases lower case, with every character
+   outside letters, digits, `-`, `.` and `_` replaced by a hyphen.
 3. Optionally, a short list of workspace projects configured by the owner in the Home Manager module and
    printed in the agent text, for knowledge that spans repositories. An agent never invents a project of
    this kind; where none is configured, such knowledge goes to the activity project.
 
-Two repositories with the same name share a project under rule 2; the remote that tells them apart is part
-of the provenance (section 4.4 of the proposal). Naming projects `<owner>-<name>` avoids that and makes a
-fork differ from its upstream.
+Two repositories with the same name share a project under rule 2, and their keys collide. Where that can
+happen, projects have to be named `<owner>-<name>`, which also makes a fork differ from its upstream; the
+choice is part of decision 4 of the proposal.
 
 The alternative, everything in the activity project with tags, keeps one name to know and loses the only
 scope that ranked retrieval has: `retrieve` takes `project` and nothing else.

@@ -19,7 +19,10 @@ The proposal is `../20261203-1620-agentic-memory-proposal.md`. This directory ho
 | `units/prior-art.md` | what other memory systems for agents do, with sources |
 | `measurement/` | the scripts that produced the numbers, and `baselines.md` |
 
-The unit reports are the reviewers' own texts, written on 2026-12-03 against commit `a51164ae8`. Each marks
-its claims as observed, inferred or unknown. Where a report and the proposal differ, the proposal states the
-reconciled position; the differences that matter are named in the appendices. Private detail of the session
-logs and of the stored records was kept out of the reports: they carry counts, structure and paraphrase.
+The unit reports are the reviewers' own texts, written on 2026-12-03 against commit `a51164ae8`, and are kept
+as written. Each marks its claims as observed, inferred or unknown. Where a report and the proposal differ,
+the proposal states the reconciled position: the units chose different names and shapes for the same things
+(keys, projects, the provenance object), counted some things by different rules, and a later independent
+review of the proposal corrected statements that came from the reports (section 2 of the proposal). The
+draft texts inside the reports are superseded by Appendices A to C. Private detail of the session logs and
+of the stored records was kept out of the reports: they carry counts, structure and paraphrase.
