@@ -7,13 +7,13 @@ import scala.concurrent.duration.*
 /** Projection, claims, fences and publication, stated against the port and run on every implementation. */
 abstract class PublicationFenceTest extends BackendSuite {
   import ControlledFixtures.*
-  test("Effectual-GoodCommunication: projection and durable job roll back with authoritative mutation") {
+  claimCase("Effectual-GoodCommunication: projection and durable job roll back with authoritative mutation") {
     val f=fixture()
     intercept[IllegalStateException] { f.index.unit { u => u.put(source("rolled-back","alpha",Set("reader"))); throw new IllegalStateException("controlled rollback") } }
     assertEquals(f.index.claim(),None)
     assertEquals(f.index.search(query(RetrievalMode.Lexical)).total,0L)
   }
-  test("Blackbox-GoodCommunication: incomplete publication cannot expose partial vectors; accepted batch retry immutable") {
+  claimCase("Blackbox-GoodCommunication: incomplete publication cannot expose partial vectors; accepted batch retry immutable") {
     val f=fixture(); val s=source("one","alpha",Set("reader")).copy(chunks=List(InputChunk("a","alpha a",provenance),InputChunk("b","alpha b",provenance)))
     f.index.put(s)
     val claim=f.index.claim().get
@@ -27,7 +27,7 @@ abstract class PublicationFenceTest extends BackendSuite {
     assertEquals(f.index.unit(_.publish(claim)),generation)
     assertEquals(f.index.search(query(RetrievalMode.Semantic)).total,1L)
   }
-  test("Effectual-GoodCommunication: expired/reclaimed worker cannot overwrite and replacement reuses accepted batches") {
+  claimCase("Effectual-GoodCommunication: expired/reclaimed worker cannot overwrite and replacement reuses accepted batches") {
     val f=fixture(); f.index.put(source("one","alpha",Set("reader")))
     val old=f.index.claim().get
     f.index.unit(_.accept(old,0,List(List(1.0,0.0,0.0))))
@@ -38,14 +38,14 @@ abstract class PublicationFenceTest extends BackendSuite {
     assertEquals(f.index.unit(_.accepted(fresh,0,1)),Some(List(List(1.0,0.0,0.0))))
     f.index.unit(_.publish(fresh)); assertEquals(f.index.search(query(RetrievalMode.Semantic)).total,1L)
   }
-  test("Blackbox-GoodCommunication: claim snapshot cannot relabel or substitute source versions/content") {
+  claimCase("Blackbox-GoodCommunication: claim snapshot cannot relabel or substitute source versions/content") {
     val f=fixture(); f.index.put(source("one","alpha",Set("reader")))
     val claim=f.index.claim().get
     List(claim.copy(version="fabricated"),claim.copy(chunks=claim.chunks.map(_.copy(text="fabricated"))),claim.copy(run="fabricated")).foreach { forged =>
       assertEquals(intercept[RetrievalError](f.index.unit(_.accept(forged,0,List(List(1.0,0.0,0.0))))).code,"stale-claim")
     }
   }
-  test("Blackbox-GoodCommunication: delete/archive/expiry cannot be bypassed by a still-running old worker") {
+  claimCase("Blackbox-GoodCommunication: delete/archive/expiry cannot be bypassed by a still-running old worker") {
     val f=fixture(); f.index.put(source("one","alpha",Set("reader")))
     val claim=f.index.claim().get
     f.index.remove("one")
@@ -73,7 +73,7 @@ abstract class PublicationFenceTest extends BackendSuite {
     val f=fixture()
     assertEquals(reason(intercept[RetrievalError](f.index.unit(_.search(query(RetrievalMode.Semantic),None)))),embeddingFailed)
   }
-  test("Blackbox-GoodCommunication: incompatible profile rebuild retains publication but never mixes embedding spaces") {
+  claimCase("Blackbox-GoodCommunication: incompatible profile rebuild retains publication but never mixes embedding spaces") {
     val f=fixture(); val s=source("one","alpha",Set("reader")); f.index.put(s); f.index.publishAll()
     val changed=profile.copy(space=profile.space.copy(revision="immutable-v2"))
     val replacement=f.open(Some(changed),f.candidatesPerLeg,None)
@@ -86,14 +86,14 @@ abstract class PublicationFenceTest extends BackendSuite {
     replacement.unit(_.publish(claim))
     assertEquals(replacement.unit(_.search(query(RetrievalMode.Semantic),Some(List(0.0,1.0,0.0)))).hits.head.embeddingSpace,Some(changed.space.id))
   }
-  test("Blackbox-GoodCommunication: superseded source cannot overwrite current publication") {
+  claimCase("Blackbox-GoodCommunication: superseded source cannot overwrite current publication") {
     val f=fixture(); val s=source("one","alpha",Set("reader")); f.index.put(s)
     val stale=f.index.claim().get
     f.index.put(s.copy(version="version-2",chunks=s.chunks.map(_.copy(text="alpha newer"))))
     assertEquals(intercept[RetrievalError](f.index.unit(_.accept(stale,0,List(List(1.0,0.0,0.0))))).code,"stale-claim")
     f.index.publishAll(); assertEquals(f.index.search(query(RetrievalMode.Semantic)).hits.head.version,"version-2")
   }
-  test("Blackbox-GoodCommunication regression: remove then same-version restore creates executable durable replacement job") {
+  claimCase("Blackbox-GoodCommunication regression: remove then same-version restore creates executable durable replacement job") {
     val f=fixture(); val s=source("one","alpha",Set("reader")); f.index.put(s); f.index.publishAll()
     f.index.remove(s.id); f.index.put(s)
     val claim=f.index.claim()
@@ -126,30 +126,30 @@ abstract class PublicationFenceTest extends BackendSuite {
     val lexical=f.index.search(query(RetrievalMode.Lexical).copy(filters=scoped))
     assertEquals((lexical.hits.map(_.id).toSet,lexical.pending),(Set("published","unpublished"),0L))
   }
-  test("R2: a failed attempt is claimable only after its back-off; delays double from 2 s and are capped at 5 min") {
+  claimCase("R2: a failed attempt is claimable only after its back-off; delays double from 2 s and are capped at 5 min") {
     val f=fixture(); f.index.put(source("one","alpha",Set("reader")))
     val t0=Instant.parse("2030-01-01T00:00:00Z")
-    val first=f.index.unit(_.claim(30,t0)).get
+    val first=f.index.claim(30,t0).get
     assertEquals(f.index.unit(_.fail(first,t0)),Some(t0.plusSeconds(2)))
-    assertEquals(f.index.unit(_.claim(30,t0.plusMillis(1999))),None)
-    val second=f.index.unit(_.claim(30,t0.plusSeconds(2))).get
+    assertEquals(f.index.claim(30,t0.plusMillis(1999)),None)
+    val second=f.index.claim(30,t0.plusSeconds(2)).get
     assertEquals((second.jobId,second.attempt),(first.jobId,2))
     assertEquals(f.index.unit(_.fail(second,t0.plusSeconds(2))),Some(t0.plusSeconds(6)))
-    assertEquals(f.index.unit(_.claim(30,t0.plusMillis(5999))),None)
+    assertEquals(f.index.claim(30,t0.plusMillis(5999)),None)
     assertEquals(List(1,2,8,9,Int.MaxValue).map(RetrievalUnit.retryDelay),List(2.seconds,4.seconds,256.seconds,5.minutes,5.minutes))
   }
-  test("Blackbox-GoodCommunication regression: expired sources are never claimed for a new model call") {
+  claimCase("Blackbox-GoodCommunication regression: expired sources are never claimed for a new model call") {
     val f=fixture()
     f.index.put(source("expired","alpha",Set("reader")).copy(expiresAt=Some(EpochSeconds(BigDecimal(1000)))))
     assertEquals(f.index.claim(),None)
   }
-  test("Blackbox-GoodCommunication regression: empty complete generation is idempotent under repeated same-version projection") {
+  claimCase("Blackbox-GoodCommunication regression: empty complete generation is idempotent under repeated same-version projection") {
     val f=fixture(); val empty=source("empty","",Set("reader")).copy(chunks=Nil)
     f.index.put(empty); f.index.publishAll(); f.index.put(empty)
     assertEquals(f.index.claim(),None)
     assertEquals(f.index.search(query(RetrievalMode.Semantic)).total,0L)
   }
-  test("Effectual-GoodCommunication regression: a crashed lease is reclaimed after expiry at any attempt count, never stranded or terminal") {
+  claimCase("Effectual-GoodCommunication regression: a crashed lease is reclaimed after expiry at any attempt count, never stranded or terminal") {
     val f=fixture(); f.index.put(source("one","alpha",Set("reader")))
     val claim=f.index.claim().get
     // Five claims whose worker never returns: each lease runs out and the next claim takes the same job.

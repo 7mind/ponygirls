@@ -166,7 +166,7 @@ abstract class RetrievalContractTest extends BackendSuite {
       }
     }
   }
-  test("Blackbox: sources of equal score are ordered, and their jobs claimed, by the base64url form of their ids") {
+  claimCase("Blackbox: sources of equal score are ordered, and their jobs claimed, by the base64url form of their ids") {
     val store=fresh()
     val ids=List("a","B","-","z","я","é","0","_")
     val expected=ids.sortBy(id => Base64.getUrlEncoder.withoutPadding.encodeToString(id.getBytes(UTF_8)))
@@ -178,19 +178,19 @@ abstract class RetrievalContractTest extends BackendSuite {
     claims.foreach(claim => store.unit { u => u.accept(claim,0,List(vector)); u.publish(claim) })
     modes.foreach(mode => assertEquals(store.search(query(mode)).hits.map(_.id),expected,mode))
   }
-  test("Blackbox: of jobs that are due for different reasons, one queued, one returned whose back-off is over and those whose claims' leases have ended, the job of the first source by id is claimed first") {
+  claimCase("Blackbox: of jobs that are due for different reasons, one queued, one returned whose back-off is over and those whose claims' leases have ended, the job of the first source by id is claimed first") {
     val f=fixture(); val store=f.index
     val t0=Instant.parse("2030-01-01T00:00:00Z")
     // Projected in another order than that of their ids, each in a unit of its own.
     List("c","a","d","b").foreach(id => store.put(source(id,"alpha",Set("reader"))))
-    val a=store.unit(_.claim(30,t0)).get; val b=store.unit(_.claim(30,t0)).get
+    val a=store.claim(30,t0).get; val b=store.claim(30,t0).get
     assertEquals((a.sourceId,b.sourceId),("a","b"))
     assertEquals(store.unit(_.fail(a,t0)),Some(t0.plusSeconds(2)))
     // While a's back-off lasts and b's lease runs, the queued jobs are the due ones.
-    assertEquals(store.unit(_.claim(30,t0.plusSeconds(1))).map(_.sourceId),Some("c"))
+    assertEquals(store.claim(30,t0.plusSeconds(1)).map(_.sourceId),Some("c"))
     f.endLeases()
     // Now a is due since its retry time, b and c since their leases ended, d since it was queued: by id, whatever made each due and whenever.
-    assertEquals(List.fill(5)(store.unit(_.claim(30,t0.plusSeconds(2))).map(claim => (claim.sourceId,claim.attempt))),List(Some(("a",2)),Some(("b",2)),Some(("c",2)),Some(("d",1)),None))
+    assertEquals(List.fill(5)(store.claim(30,t0.plusSeconds(2)).map(claim => (claim.sourceId,claim.attempt))),List(Some(("a",2)),Some(("b",2)),Some(("c",2)),Some(("d",1)),None))
   }
   test("Blackbox: a projection outside its bounds is invalid, a version reused with other chunks is a conflict, and neither changes what is found") {
     val store=fresh(); val s=source("one","alpha",Set("reader")); val chunk=s.chunks.head
@@ -209,12 +209,12 @@ abstract class RetrievalContractTest extends BackendSuite {
     store.put(s.copy(archived=true))
     assertEquals(store.search(query(RetrievalMode.Lexical)).total,0L)
   }
-  test("Blackbox: leases, batches and vectors outside their bounds are invalid for a current claim") {
+  claimCase("Blackbox: leases, batches and vectors outside their bounds are invalid for a current claim") {
     val store=fresh(); val s=source("one","alpha",Set("reader"))
     store.put(s.copy(chunks=s.chunks:+InputChunk("second","alpha second",provenance)))
     def invalid(call: RetrievalUnit => Any): Unit = assertEquals(intercept[RetrievalError](store.unit(call)).code,"invalid")
-    List(0,-1,RetrievalUnit.MaxLeaseSeconds+1).foreach(seconds => invalid(_.claim(seconds,Instant.now())))
-    val claim=store.unit(_.claim(RetrievalUnit.MaxLeaseSeconds,Instant.now())).get
+    List(0,-1,RetrievalUnit.MaxLeaseSeconds+1).foreach(seconds => assertEquals(intercept[RetrievalError](store.claim(seconds,Instant.now())).code,"invalid"))
+    val claim=store.claim(RetrievalUnit.MaxLeaseSeconds,Instant.now()).get
     List(0,RetrievalUnit.MaxLeaseSeconds+1).foreach(seconds => invalid(_.renew(claim,seconds)))
     List((-1,1),(0,0),(0,3),(2,1)).foreach((first,count) => invalid(_.accepted(claim,first,count)))
     List((-1,List(vector)),(0,Nil),(1,List(vector,vector)),(2,List(vector))).foreach((first,vectors) => invalid(_.accept(claim,first,vectors)))
@@ -225,7 +225,7 @@ abstract class RetrievalContractTest extends BackendSuite {
     store.unit { u => u.renew(claim,RetrievalUnit.MaxLeaseSeconds); u.accept(claim,0,List(vector,vector)); u.publish(claim) }
     assertEquals(store.search(query(RetrievalMode.Semantic)).total,1L)
   }
-  test("Blackbox: accepted vectors are kept in single precision, and compared as they were offered") {
+  claimCase("Blackbox: accepted vectors are kept in single precision, and compared as they were offered") {
     val store=fresh(); val s=source("one","alpha",Set("reader"))
     store.put(s.copy(chunks=s.chunks:+InputChunk("second","alpha second",provenance)))
     val claim=store.claim().get
@@ -237,7 +237,7 @@ abstract class RetrievalContractTest extends BackendSuite {
     // The vector as it is kept is another offer than the one that was accepted.
     assertEquals(intercept[RetrievalError](store.unit(_.accept(claim,0,List(List(0.1,0.3,1.0))))).code,"conflict")
   }
-  test("Blackbox: text that cannot be encoded is invalid where a claim, a hit or a query's scope names it; in a query's text it is no part of a word") {
+  claimCase("Blackbox: text that cannot be encoded is invalid where a claim, a hit or a query's scope names it; in a query's text it is no part of a word") {
     val store=fresh(); store.put(source("one","alpha",Set("reader")))
     val unpaired="unpaired\ud800"
     val claim=store.claim().get
@@ -253,14 +253,14 @@ abstract class RetrievalContractTest extends BackendSuite {
       assertEquals(store.search(query(mode).copy(text="alpha"+unpaired.takeRight(1))).hits.map(_.id),List("one"),mode)
     }
   }
-  test("Blackbox: the retry clock is kept to the microsecond: a returned job is due from the nearest microsecond to its retry time") {
+  claimCase("Blackbox: the retry clock is kept to the microsecond: a returned job is due from the nearest microsecond to its retry time") {
     val store=fresh(); store.put(source("one","alpha",Set("reader")))
     val t0=Instant.parse("2030-01-01T00:00:00.000000400Z")
-    val first=store.unit(_.claim(30,t0)).get
+    val first=store.claim(30,t0).get
     val retryAt=Instant.parse("2030-01-01T00:00:02Z")
     assertEquals(store.unit(_.fail(first,t0)),Some(retryAt))
-    assertEquals(store.unit(_.claim(30,retryAt.minusNanos(501))),None)
-    assertEquals(store.unit(_.claim(30,retryAt.minusNanos(500))).map(claim => (claim.jobId,claim.attempt)),Some((first.jobId,2)))
+    assertEquals(store.claim(30,retryAt.minusNanos(501)),None)
+    assertEquals(store.claim(30,retryAt.minusNanos(500)).map(claim => (claim.jobId,claim.attempt)),Some((first.jobId,2)))
   }
   test("Blackbox: a query outside its bounds is invalid in every mode; a semantic offset stays below the ranking limit") {
     val store=fresh(); store.put(source("one","alpha",Set("reader"))); store.publishAll()
@@ -278,7 +278,7 @@ abstract class RetrievalContractTest extends BackendSuite {
     }
     assertEquals(store.search(query(RetrievalMode.Lexical).copy(offset=CandidatePolicy.rankingLimit(RetrievalMode.Hybrid))).hits,Nil)
   }
-  test("Blackbox: a unit of work that only reads answers as one that writes would: queries, visibility and the reads of a claim") {
+  claimCase("Blackbox: a unit of work that only reads answers as one that writes would: queries, visibility and the reads of a claim") {
     val store=fresh(); store.put(source("one","alpha",Set("reader")))
     val claim=store.claim().get
     assertEquals(store.read(_.accepted(claim,0,1)),None)
@@ -446,7 +446,7 @@ abstract class RetrievalContractTest extends BackendSuite {
   private val tooLongIds=List("a"*8193,"€"*2731,"я"*4096+"a","😀"*2048+"a","a"*200000)
   private val ownersPolicy=IndexingPolicy(defaultEnabled=true,allowOptIn=true,allowOptOut=true)
 
-  test("Blackbox: a source id of exactly 8 192 bytes of UTF-8 is an id as any other, in characters of one, two, three and four bytes: projected alone and among others and then not outstanding, claimed in the order of ids, checked, renewed, returned, embedded and published, found in every mode, visible as a source and as a hit, found under itself as a query's id prefix, attributed in an account-controlled index, removed and purged; a longer text is no id prefix") {
+  claimCase("Blackbox: a source id of exactly 8 192 bytes of UTF-8 is an id as any other, in characters of one, two, three and four bytes: projected alone and among others and then not outstanding, claimed in the order of ids, checked, renewed, returned, embedded and published, found in every mode, visible as a source and as a hit, found under itself as a query's id prefix, attributed in an account-controlled index, removed and purged; a longer text is no id prefix") {
     val f=fixture(); val store=f.index
     assertEquals(longestIds.map(_.getBytes(UTF_8).length),longestIds.map(_ => RetrievalChecks.MaxSourceIdBytes))
     // Each source has the readers' label and a label of its own.
@@ -457,7 +457,7 @@ abstract class RetrievalContractTest extends BackendSuite {
     val ordered=longestIds.sortBy(id => Base64.getUrlEncoder.withoutPadding.encodeToString(id.getBytes(UTF_8)))
     val t0=Instant.parse("2030-01-01T00:00:00Z")
     // The calls of a worker with a claim, each in a unit of its own. The leases are long: no step of the case waits for one.
-    val first=store.unit(_.claim(600,t0)).get
+    val first=store.claim(600,t0).get
     assertEquals(first.sourceId,ordered.head)
     store.read(_.requireCurrent(first))
     assertEquals(store.read(_.accepted(first,0,1)),None)
@@ -466,7 +466,7 @@ abstract class RetrievalContractTest extends BackendSuite {
     assertEquals(store.read(_.accepted(first,0,1)),Some(List(vector)))
     // Returned, the job is claimed again once its back-off is over, before the others as its id is, and keeps its vector.
     assertEquals(store.unit(_.fail(first,t0)),Some(t0.plusSeconds(2)))
-    val claims=Iterator.continually(store.unit(_.claim(600,t0.plusSeconds(2)))).takeWhile(_.nonEmpty).flatten.toList
+    val claims=Iterator.continually(store.claim(600,t0.plusSeconds(2))).takeWhile(_.nonEmpty).flatten.toList
     assertEquals(claims.map(claim => (claim.sourceId,claim.attempt)),ordered.zip(List(2,1,1,1)))
     claims.foreach { claim => store.unit { unit => if(claim.sourceId!=first.sourceId) unit.accept(claim,0,List(vector)); unit.publish(claim) } }
     modes.foreach { mode =>
@@ -512,13 +512,13 @@ abstract class RetrievalContractTest extends BackendSuite {
     assertEquals(store.claim(),None)
   }
 
-  test("Blackbox: a source id of 8 193 bytes of UTF-8 is invalid wherever a call looks a source up or writes one by it, in bytes and not in characters: put, putAll alone and among others, remove, purge, purgeAll alone and among others, visible for an id and for a hit in every mode, and every call with a claim, in a unit that writes and in one that only reads; nothing of the index changes, and the claim that was held publishes") {
+  claimCase("Blackbox: a source id of 8 193 bytes of UTF-8 is invalid wherever a call looks a source up or writes one by it, in bytes and not in characters: put, putAll alone and among others, remove, purge, purgeAll alone and among others, visible for an id and for a hit in every mode, and every call with a claim, in a unit that writes and in one that only reads; nothing of the index changes, and the claim that was held publishes") {
     val store=fresh()
     val (published,claimed)=(source("published","alpha",Set("reader")),source("claimed","alpha",Set("reader")))
     store.put(published); store.publishAll()
     store.put(claimed)
     // The longest lease: the claim is current at the end of the case however long the refused calls take.
-    val claim=store.unit(_.claim(RetrievalUnit.MaxLeaseSeconds,Instant.now())).get
+    val claim=store.claim(RetrievalUnit.MaxLeaseSeconds,Instant.now()).get
     store.unit(_.accept(claim,0,List(vector)))
     val hit=store.search(query(RetrievalMode.Semantic)).hits.head
     /** What a caller sees of the index: what every mode finds and what is still to be embedded, the vector of the held claim, and what is left to project of the two sources. */
@@ -599,5 +599,77 @@ abstract class RetrievalContractTest extends BackendSuite {
       }
       assertEquals(plain.search(query(mode)).hits.map(_.id),List("held","twin?"),mode)
     }
+  }
+  claimCase("Blackbox: a lease outside its bounds is invalid whatever the index holds: when it holds nothing, when it holds jobs of which none is due, in an index without a profile, and when a job is due; the refused claims claimed nothing") {
+    val f=fixture(); val store=f.index
+    val t0=Instant.parse("2030-01-01T00:00:00Z")
+    def refused(index: IndexUnderTest,what: String): Unit = List(0,-1,Int.MinValue,RetrievalUnit.MaxLeaseSeconds+1,Int.MaxValue).foreach { seconds =>
+      assertEquals(intercept[RetrievalError](index.claim(seconds,t0)).code,"invalid",s"$what, a lease of $seconds")
+    }
+    refused(store,"an index that holds nothing")
+    // Jobs of which none is due: a source that expired, a claimed job whose lease runs, a returned job whose back-off lasts.
+    store.put(source("expired","alpha",Set("reader")).copy(expiresAt=Some(EpochSeconds(BigDecimal(1000)))))
+    store.put(source("held","alpha",Set("reader")))
+    val held=store.claim(RetrievalUnit.MaxLeaseSeconds,t0).get
+    store.put(source("returned","alpha",Set("reader")))
+    val returned=store.claim(RetrievalUnit.MaxLeaseSeconds,t0).get
+    assertEquals((held.sourceId,returned.sourceId,store.unit(_.fail(returned,t0))),("held","returned",Some(t0.plusSeconds(2))))
+    assertEquals(store.claim(30,t0),None)
+    refused(store,"no job is due")
+    val bare=fixture(None).index
+    refused(bare,"an index without a profile")
+    assertEquals(bare.claim(30,t0),None)
+    store.put(source("due","alpha",Set("reader")))
+    refused(store,"a job is due")
+    // Nothing of the refused claims was kept: the due job is claimed for the first time, the held claim is current,
+    // and the returned job is claimed for the second time when its back-off is over.
+    assertEquals(store.claim(30,t0).map(claim => (claim.sourceId,claim.attempt)),Some(("due",1)))
+    store.read(_.requireCurrent(held))
+    assertEquals(store.claim(30,t0),None)
+    assertEquals(store.claim(30,t0.plusSeconds(2)).map(claim => (claim.sourceId,claim.attempt)),Some(("returned",2)))
+  }
+  claimCase("Blackbox: a job that becomes due after a claim found none is claimed by the next claim: a job that a projection queues, a returned job once its back-off is over, a claimed job once its lease has ended; each claim of it has a greater fence and attempt and the same run, and ends the claim before it") {
+    val f=fixture(); val store=f.index
+    val t0=Instant.parse("2030-01-01T00:00:00Z")
+    assertEquals(store.claim(30,t0),None)
+    store.put(source("one","alpha",Set("reader")))
+    val first=store.claim(30,t0).get
+    assertEquals((first.sourceId,first.attempt),("one",1))
+    assertEquals(store.claim(30,t0),None)
+    assertEquals(store.unit(_.fail(first,t0)),Some(t0.plusSeconds(2)))
+    assertEquals(store.claim(30,t0.plusSeconds(1)),None)
+    val second=store.claim(30,t0.plusSeconds(2)).get
+    assertEquals((second.jobId,second.run,second.attempt,second.fence>first.fence),(first.jobId,first.run,2,true))
+    assertEquals(store.claim(30,t0.plusSeconds(2)),None)
+    f.endLeases()
+    val third=store.claim(30,t0.plusSeconds(2)).get
+    assertEquals((third.jobId,third.run,third.attempt,third.fence>second.fence),(first.jobId,first.run,3,true))
+    List(first,second).foreach(earlier => assertEquals(intercept[RetrievalError](store.read(_.requireCurrent(earlier))).code,"stale-claim"))
+    store.read(_.requireCurrent(third))
+    assertEquals(store.claim(30,t0.plusSeconds(2)),None)
+  }
+  claimCase("Blackbox: a claim after another unit of work took, finished or withdrew the job that was due answers by the state that unit left, as a claim in a unit of its own does: the next due job in the order of ids, or none") {
+    val f=fixture(); val store=f.index
+    val t0=Instant.parse("2030-01-01T00:00:00Z")
+    def answered(): Option[(String,Int)] = store.claim(30,t0).map(claim => (claim.sourceId,claim.attempt))
+    List("a","b","c").foreach(id => store.put(source(id,"alpha",Set("reader"))))
+    // The other unit is a caller's own: it claims the first due job, whatever the way this case claims.
+    assertEquals(store.unit(_.claim(30,t0)).map(_.sourceId),Some("a"))
+    assertEquals(answered(),Some(("b",1)))
+    // Another unit finishes the job that was due, in the unit that claims it: none is left.
+    store.unit { u => val c=u.claim(30,t0).get; assertEquals(c.sourceId,"c"); u.accept(c,0,List(vector)); u.publish(c) }
+    assertEquals(answered(),None)
+    // The leases end, and a and b are due again. Another unit publishes a under a claim of its own: b is the next.
+    f.endLeases()
+    store.unit { u => val a=u.claim(30,t0).get; assertEquals((a.sourceId,a.attempt),("a",2)); u.accept(a,0,List(vector)); u.publish(a) }
+    assertEquals(answered(),Some(("b",2)))
+    // Its lease ends. Another unit removes the source of the job that is due, and purges it: none is left; and a head
+    // that is projected and purged again leaves none either.
+    f.endLeases()
+    store.remove("b")
+    assertEquals(answered(),None)
+    store.put(source("d","alpha",Set("reader"))); store.purge("d"); store.purge("b")
+    assertEquals(answered(),None)
+    assertEquals(store.search(query(RetrievalMode.Semantic)).hits.map(_.id).toSet,Set("a","c"))
   }
 }
