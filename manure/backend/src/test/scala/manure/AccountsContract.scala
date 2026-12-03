@@ -13,7 +13,7 @@ import ponygirls.auth.{AccountFailure,AccountRequest,CredentialGate,DerivationRe
   */
 abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
   private def postgres: Boolean = !leg.memory
-  private def run(body: BackendFixture => IO[Unit]): Unit = BackendFixture.resource(postgres).use(body).unsafeRunSync()
+  private def run(body: BackendFixture => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
   private def code(error: Throwable): String = error match
     case e: DomainError => e.code
     case e: AccountFailure => e.code
@@ -535,7 +535,7 @@ abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.a
           left(ofReplaced),answered(a.id,ofReplaced)).tupled
       yield (honoured,out.isRight,ended,revocation,revoked,again.isRight,replaced)
     val refused = Vector("grant-required")
-    val whole = BackendFixture.resource(postgres).use(scenario).unsafeRunSync()
+    val whole = leg.resource.use(scenario).unsafeRunSync()
     assertEquals(whole,(Vector("honoured"),true,(true,(0,false),refused),(1,1),(true,(0,false)),true,(true,true,(0,false),refused)))
     if !postgres then
       val parts = BackendFixture.memory(MemoryChoices(dueOnly=false,part=Some(2))).use(scenario).unsafeRunSync()

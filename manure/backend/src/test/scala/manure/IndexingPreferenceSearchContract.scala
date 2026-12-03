@@ -42,7 +42,7 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
   /** The deployment's configuration with the scripted model and opt-in and opt-out allowed, its start, the two
     * managers and what the provider was sent. */
   protected def fixture(body: (Config,Config => Resource[IO,Started],Identity,Identity,Ref[IO,Vector[String]]) => IO[Unit]): Unit =
-    (BackendFixture.deployment(postgres),provider).tupled.use { case (deployment,(url,submitted)) => for
+    (leg.deployment,provider).tupled.use { case (deployment,(url,submitted)) => for
       credential <- IO.blocking(Files.writeString(deployment.config.dataDir.getParent.resolve("embedding-credential"),""))
       endpoint = EmbeddingEndpoint(url,"controlled-indexing","immutable-v1",3,false,"doc:","query:","cosine",credential.toString,
         5.seconds,4096,16,1024,4096)

@@ -16,7 +16,7 @@ abstract class RootBindingContract(leg: StoreLeg) extends munit.FunSuite:
   private val volume = RootVolumeWitness(RootVolume("storage.example.test","computedisk-original"),"pod","claim","volume",Path.of("/data"))
   /** A deployment whose store nothing has touched, and its claimed root directories. */
   private def deployed(body: (Deployment,RootDirectories) => IO[Unit]): Unit =
-    BackendFixture.deployment(postgres).use(deployment => RootDirectories.resource(deployment.config,true).use(body(deployment,_))).unsafeRunSync()
+    leg.deployment.use(deployment => RootDirectories.resource(deployment.config,true).use(body(deployment,_))).unsafeRunSync()
   /** The start-up port over the deployment's store while `body` runs; its holder is a client of the store meanwhile. */
   private def binding[A](deployment: Deployment,files: RootDirectories)(body: RootBindingStore => IO[A]): IO[A] =
     deployment.store.binding(deployment.config,files).use(body)
@@ -122,7 +122,7 @@ abstract class RootBindingContract(leg: StoreLeg) extends munit.FunSuite:
   }
 
   test("start-up refuses, as migration-required, a binding another start stored between its observation and its adoption, and never overwrites it") {
-    BackendFixture.resource(postgres).use { fixture =>
+    leg.resource.use { fixture =>
       val store = fixture.backend.binding(fixture.config)
       val files = RootDirectories(fixture.root,fixture.lease,None,None)
       // The other start wins the adoption after this one observed an unbound store.
@@ -158,7 +158,7 @@ abstract class RootBindingContract(leg: StoreLeg) extends munit.FunSuite:
   }
 
   test("every unit of work finds the same view, whose store identity is fixed for the store and differs from another store's") {
-    bound { (deployment,migration,own) => BackendFixture.deployment(postgres).use { elsewhere => for
+    bound { (deployment,migration,own) => leg.deployment.use { elsewhere => for
       first <- migration.snapshot(identity)
       second <- migration.read(identity)
       third <- migration.exclusive(_.view)

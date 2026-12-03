@@ -21,7 +21,7 @@ abstract class RootBindingPolicyContract(leg: StoreLeg) extends munit.FunSuite:
   private def refuses(deployment: Deployment,config: Config,code: String): IO[Unit] = deployment.start(config).use(_ => IO.unit).attempt.map { result =>
     assertEquals(result.left.toOption.collect {case error: DomainError => error.code},Some(code))
   }
-  private def run(body: Deployment => IO[Unit]): Unit = BackendFixture.deployment(postgres).use(body).unsafeRunSync()
+  private def run(body: Deployment => IO[Unit]): Unit = leg.deployment.use(body).unsafeRunSync()
 
   test("inode-anchored accepts device drift without rebinding and strict still refuses") {
     run { deployment => val base=deployment.config; for

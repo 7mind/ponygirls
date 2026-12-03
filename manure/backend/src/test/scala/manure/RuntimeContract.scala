@@ -14,7 +14,7 @@ import munit.FunSuite
   */
 abstract class RuntimeContract(leg: StoreLeg) extends FunSuite:
   private def postgres: Boolean = !leg.memory
-  protected def run(body: Deployment => IO[Unit]): Unit = BackendFixture.deployment(postgres).use(body).unsafeRunSync()
+  protected def run(body: Deployment => IO[Unit]): Unit = leg.deployment.use(body).unsafeRunSync()
   private def refused(deployment: Deployment,config: Config): IO[Option[String]] =
     deployment.start(config).use(_ => IO.unit).attempt.map(_.left.toOption.collect { case e: DomainError => e.code })
 
