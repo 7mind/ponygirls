@@ -3,19 +3,24 @@ package manure
 import cats.effect.{IO,Resource}
 import java.time.Instant
 import manure.storage.RootLease
-import ponygirls.auth.{IndexingPreference,MemoryImperativeUsers}
-import ponygirls.retrieval.{CandidatePolicy,IndexingAllowance,MemoryRetrieval,RetrievalReads,RetrievalStore,RetrievalUnit}
+import ponygirls.auth.{AccountEffects,AccountRules,IndexingPolicy,IndexingPreference,IndexingService,MemoryAccountRows}
+import ponygirls.retrieval.{CandidatePolicy,IndexingAllowance,MemoryRetrieval,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
 
+/** Manure's own rows. The account rows are not among them: they are the account library's in-memory rows
+  * (`MemoryAccountRows`), which the store holds beside these and keeps or undoes with each unit. */
 private[manure] final case class MemoryData(artifacts: Map[String,Artifact],receipts: Map[(String,String,Long),Receipt],
   oneTime: Map[String,OneTimeGrant],content: Map[String,ContentGrant],passwords: Map[String,ExternalPasswordSecret],
-  snapshots: Map[(String,String),String],accounts: MemoryAccountState)
+  snapshots: Map[(String,String),String])
 
-/** What one unit of work changes of the data and the accounts. */
-private[manure] final class MemoryChanges(initial: MemoryData,imperativeUsers: MemoryImperativeUsers):
+/** What one unit of work changes of the data, and the accounts of the unit: the one [[StoreAuthTxn]], which PostgreSQL
+  * has over the shared tables, here over the account library's in-memory rows, under the same owner keys. The store's
+  * start-up of those rows is nothing; the creators' history reads the artifacts as this unit has them. */
+private[manure] final class MemoryChanges(initial: MemoryData,rows: MemoryAccountRows):
   var data: MemoryData = initial
-  val accounts: MemoryAuthTxn = new MemoryAuthTxn(initial.accounts,imperativeUsers,user => data.artifacts.values.exists(_.createdByUser == user))
-  /** The indexing preferences as this unit of work sees them, its own changes included. */
-  def preferences: Map[String,IndexingPreference] = accounts.state.indexing
+  private val store = rows.store(fingerprints => fingerprints,AccountRules.standard,AccountEffects.none)
+  val accounts: AuthTxn = new StoreAuthTxn(store,() => (),user => data.artifacts.values.exists(_.createdByUser == user))
+  /** The account's indexing preference as this unit of work sees it, its own changes included. */
+  def preference(owner: String,policy: IndexingPolicy): IndexingPreference = store.indexing(IndexingService.Manure,policy).get(owner)
 
 /** What a store holds about its payload root: whether its schema was brought up, the binding byte for byte, the record
   * an offline import left and the receipt of a root-identity migration. */
@@ -30,7 +35,8 @@ private[manure] object MemoryRootState:
   */
 final class MemoryStore:
   private var committed = MemoryStore.noData
-  private val imperativeUsers = new MemoryImperativeUsers
+  /** The account library's rows of this deployment, on the system's clock. */
+  private val accounts = new MemoryAccountRows
   private val rows = new MemoryRetrieval.Rows
   private var root = MemoryRootState.empty
   private var connected = Set.empty[AnyRef]
@@ -43,9 +49,9 @@ final class MemoryStore:
   private[manure] def client: Resource[IO,AnyRef] =
     Resource.make(IO { val token = new AnyRef; synchronized { connected += token }; token })(token => IO(synchronized { connected -= token }))
   /** Everything but the accounts and what the store holds about its root, as the units of work left it. */
-  private[manure] def data: MemoryData = synchronized(committed.copy(accounts=MemoryAccountState.empty))
+  private[manure] def data: MemoryData = synchronized(committed)
   /** Whether the store is as it was created. */
-  private[manure] def pristine: Boolean = synchronized(root == MemoryRootState.empty && committed == MemoryStore.noData)
+  private[manure] def pristine: Boolean = synchronized(root == MemoryRootState.empty && committed == MemoryStore.noData && accounts.holdsNothing)
   /** Runs `work` as one unit of work on what the store holds about its payload root: alone (no unit of work of any
     * port runs beside it), under `lease` where one is given, on the state as the units before it left it. Its
     * changes are kept when `work` returns and none of them when it throws. */
@@ -58,19 +64,19 @@ final class MemoryStore:
     lease.fold(run)(_.run(run))
   }
   /** Runs `work` as one unit of work: alone, under the root lease, on the data as the units before it left them and
-    * with the index `index` builds over this store's rows for the unit. The changes, those of the index included, are
-    * kept when `work` returns and none of them when it throws. */
+    * with the index `index` builds over this store's rows for the unit. The changes, those of the index and of the
+    * account rows included, are kept when `work` returns and none of them when it throws. */
   private[manure] def unit[A](root: RootLease,index: (MemoryRetrieval.Rows,MemoryChanges) => MemoryRetrieval)(work: (MemoryChanges,RetrievalUnit) => A): A =
-    synchronized { root.run { imperativeUsers.transaction {
-      val changes = new MemoryChanges(committed,imperativeUsers)
+    synchronized { root.run { accounts.unit {
+      val changes = new MemoryChanges(committed,accounts)
       index(rows,changes).unit { retrieval =>
         val result = work(changes,retrieval)
-        committed = changes.data.copy(accounts=changes.accounts.state)
+        committed = changes.data
         result
       }
     }}}
 object MemoryStore:
-  private val noData = MemoryData(Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,MemoryAccountState.empty)
+  private val noData = MemoryData(Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,Map.empty)
 
 /** Handwritten contract dummy, not a second database/isolation emulator. Exact PG
   * lock contention and uncertain commit cases live in real-adapter-only suites.
@@ -80,6 +86,11 @@ object MemoryStore:
   * The index is account-controlled by the indexing preferences of the in-memory accounts, under `config`'s policy,
   * and has the embedding profile `config` names; `config` is otherwise used as [[SearchProjection]] uses it.
   *
+  * The accounts are not written by hand: `MetadataTxn.accounts` is [[StoreAuthTxn]], the implementation PostgreSQL
+  * has, over the account library's in-memory rows (`ponygirls.auth.MemoryAccountRows`), which refuse what the shared
+  * tables refuse; the account rules are the library's own on both stores. Manure's own part of an account unit, the
+  * creators' history, reads the artifacts of the unit, as the statement over `manure.artifacts` does.
+  *
   * Where it cannot equal PostgreSQL:
   *  - One unit of work runs at a time, of either port: there are no lock waits, no admission and no pool, a query's
   *    unit of work sees one state from its first call to its last, and a unit inside another is refused.
@@ -88,16 +99,18 @@ object MemoryStore:
   *    phrases or negation, always the exact scan, ids compared by code unit.
   *  - `reproject` is one unit of work, and there is nothing of the catalogue to recompute: the catalogue matches on
   *    the artifacts themselves ([[CataloguePolicy.select]]).
-  *  - Text that cannot be encoded as UTF-8 is not refused in artifacts and snapshots, and account ids are stored as
-  *    they are, not under PostgreSQL's bounded owner keys.
+  *  - Text that cannot be encoded as UTF-8 is not refused in artifacts and snapshots. (Account ids are kept under
+  *    Manure's owner keys here too, and a user id that UTF-8 cannot encode has no key on either store.)
+  *  - The account rows are the account library's in-memory ones, whose Scaladoc lists where they cannot equal
+  *    PostgreSQL: no lock waits, ids ordered by code unit, text and instants kept as given.
   */
 final class MemoryMetadata(store: MemoryStore,root: RootLease,config: Config) extends Metadata:
   private val projection = new SearchProjection(config)
   /** The index of one unit of work: account-controlled by the preferences that unit sees. */
   private def index(rows: MemoryRetrieval.Rows,changes: MemoryChanges): MemoryRetrieval =
     val allowance = new IndexingAllowance:
-      def allows(owner: String): Boolean = changes.preferences.getOrElse(owner,IndexingPreference.inherited).enabled(config.indexingPolicy)
-      def epoch(owner: String): Long = changes.preferences.get(owner).fold(0L)(_.epoch)
+      def allows(owner: String): Boolean = changes.preference(owner,config.indexingPolicy).enabled(config.indexingPolicy)
+      def epoch(owner: String): Long = changes.preference(owner,config.indexingPolicy).epoch
     new MemoryRetrieval(MemoryMetadata.Namespace,SearchProjection.profile(config),CandidatePolicy.candidatesPerLeg,Some(allowance),rows,() => Instant.now())
   private def unit[A](work: MemoryTxn => A): A = store.unit(root,index)((changes,retrieval) => work(new MemoryTxn(changes,retrieval,projection)))
   def transaction[A](body: MetadataTxn => A): IO[A] = IO.blocking(unit(body))
@@ -108,6 +121,7 @@ final class MemoryMetadata(store: MemoryStore,root: RootLease,config: Config) ex
       val controlsIndexing: Boolean = true
       def unit[A](work: RetrievalUnit => A): IO[A] = IO.blocking(MemoryMetadata.this.unit(tx => work(tx.index)))
       def read[A](work: RetrievalReads => A): IO[A] = IO.blocking(MemoryMetadata.this.unit(tx => work(tx.index)))
+      def claim(leaseSeconds: Int,now: Instant): IO[Option[WorkClaim]] = unit(_.claim(leaseSeconds,now))
       def failureCode(error: Throwable): Option[String] = None
     def reproject(): IO[Unit] = IO.blocking(unit(tx => tx.stored.foreach(projection.backfill(tx,_))))
 object MemoryMetadata:

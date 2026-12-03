@@ -24,8 +24,10 @@ enum IndexingEvent {
   * reuse committed accepted vectors. A response/commit crash can repeat a call.
   * `clock` decides retry back-off; every failure reaches `events`.
   *
-  * Its units of work that only read (`accepted`, `requireCurrent`) are the store's `read`; `claim`, `renew`, `accept`,
-  * `publish` and `fail` are units of their own that write.
+  * Its poll is the store's own claim ([[RetrievalStore.claim]]): a store that looks for a due job in a unit that only
+  * reads keeps a poll that finds nothing due away from its units that write. Its units of work that only read
+  * (`accepted`, `requireCurrent`) are the store's `read`; `renew`, `accept`, `publish` and `fail` are units of their
+  * own that write.
   *
   * '''A unit the store refuses because another writer committed first''' (`conflict-with-writer`,
   * [[ponygirls.storage.StorageFailureClass]]) costs a claimed job nothing while the refusals are few. Nothing of such a
@@ -103,7 +105,9 @@ final class IndexingWorker(store: RetrievalStore,embedder: EmbeddingClient,batch
         }
     }
   }
-  def once: IO[Boolean] = clock.flatMap(now => store.unit(_.claim(leaseSeconds,now)))
+  /** One poll, and the job it found: the store's own claim ([[RetrievalStore.claim]]), then the units of the job.
+    * False when nothing was due. */
+  def once: IO[Boolean] = clock.flatMap(now => store.claim(leaseSeconds,now))
     .handleErrorWith(error => events(IndexingEvent.ClaimFailed(store.namespace,code(error))) *> IO.raiseError(error))
     .flatMap {
       case None => IO.pure(false)

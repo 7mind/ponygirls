@@ -132,6 +132,14 @@ backend port from an address in `trusted_proxies` (with the defaults, any local 
 reachable by untrusted local users. The NixOS option `loginRatePerMinPerIp` accepts a count above 2,147,483,647, which
 the server's configuration check refuses at start.
 
+A declared sign-in is two metadata transactions with its password check between them (no password is verified while
+a transaction is open, owner decision Q266). The first holds no derivation: it reads what names the hash to check
+(the password files and the directory) and ends, rolled back; it does not reconcile the declared directory (owner
+decision Q304). The one that holds the result reconciles, as every other account transaction does, and decides. On
+PostgreSQL that is 10 statements where it was 11 (the first transaction without its read of the fingerprints); the
+first sign-in after a password file was replaced no longer takes the directory's and the owners' locks and writes the
+fingerprints in a transaction that is then rolled back.
+
 **Startup-breaking upgrade requirement.** An image configuration written against the earlier OCI contract names only
 `dashboard_dir` and `unlock_shell_dir`. Its `viewer_dir` was unset, so it defaulted to the relative
 `manure/web/viewer/dist` (`/data/manure/web/viewer/dist` in the image), which does not exist; the service started and
@@ -230,6 +238,15 @@ PostgreSQL; `Main` keeps the order of a start and its stage names and names no b
   receipts, grants, recoverable passwords and accounts (`MetadataTxn.accounts: AuthTxn`); these transactions exclude
   each other. `put` stores an artifact and projects it into the search index in the same unit of work; `delete`
   removes it with its receipts, grants, password and snapshots and hides it from search.
+- `AuthTxn` (`Auth.scala`), the accounts inside a unit of either port, has one implementation on every store:
+  `StoreAuthTxn` over the account library's store of the unit (`ponygirls.auth.AccountStore`), so the account rules
+  exist once, in `shared/service-auth`. PostgreSQL gives it the library's store on the transaction's connection
+  (`SharedAccountStorage.store`, the shared tables), the tests the library's in-memory rows (`MemoryAccountRows`), a
+  ClickHouse adapter the rows of a unit of the engine (`ClickHouseAccounts.writing`). Manure's own in it: the owner
+  keys (`OwnerKeys`: the library keeps a user's rows under a digest of the user id, since Manure's ids are byte-exact
+  UTF-8 that the library's rows refuse; the same keys on every store, so a migration carries the rows as they are),
+  the start-up of the store's account rows, and the creators' part of the identity history (whether an artifact
+  records a name as its creator), which each store reads from its own artifacts.
 - `SearchStore` (`Search.scala`), beside it and over the same data. `transaction[A](SearchTxn => A)` is the unit of
   work of one query (the accounts, `index: RetrievalUnit` of `shared/retrieval-core`, the snapshots of the projected
   versions) and takes no part in that exclusion. `indexing: RetrievalStore` is the index as the indexing worker uses
@@ -274,12 +291,17 @@ In memory, for tests only (`src/test`): `MemoryStore` is the data of one deploym
 `MemoryRetrieval` in the same serialized step; `MemoryRootBinding` and `MemoryRootMigration` implement the two root
 ports over the same store, which also knows its clients. Their Scaladoc lists where they cannot equal PostgreSQL: one
 unit of work at a time, matching by whole words and its scores, always the exact semantic scan, a schema that is one
-flag, every client visible.
+flag, every client visible. The accounts are not written by hand: the store holds the account library's in-memory
+rows (`MemoryAccountRows`, which refuse what the shared tables refuse) and gives each unit `StoreAuthTxn` over them,
+the implementation PostgreSQL has.
 
 Suites that state behaviour of the service run on both stores, each an abstract `…Contract(postgres: Boolean)` with a
 memory and a PostgreSQL suite: `ArtifactsContract`, `AccountsContract`, `CatalogueContract`, `SearchContract`,
 `IndexingPreferenceSearchContract` (the started service with its worker, across restarts), `HttpContract`,
-`AccountHttpContract`, and for the payload root `RootBindingContract` (what the two root ports state),
+`AccountHttpContract` (this suite and `AccountsContract` under the guard of owner decision Q266, `ponygirls.auth.DerivationsOutsideUnits`: the
+fixture counts every unit of work of both ports, and a case in which PBKDF2 is computed on a thread that is running
+one fails, and so does one in which the planes' test hasher, which both suites pass through `UnitsOpen.hasher`, hashes
+or checks there), and for the payload root `RootBindingContract` (what the two root ports state),
 `RootBindingPolicyContract`, `RootMigrationContract` and `RuntimeContract` (the binding policy, the root-identity
 commands and a deployment across starts). `BackendFixture.deployment` starts the service through `Main.resources` on
 PostgreSQL and through the same root claims and `Main.startup` over one `MemoryStore` in memory; its
