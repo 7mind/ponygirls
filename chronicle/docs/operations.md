@@ -670,12 +670,13 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   database holds. A mint is 15 statements in its two transactions on the account route where it was 16, and 13 over
   the WebSocket where it was 10; a revocation 16 where it was 16, and 14 where it was 10. A mint reads its user's
   token rows once and a revocation twice (the limit; the removal of the revoked tokens beyond the 100 newest), where a
-  count was read. A start that changes nothing sends fewer statements than before (80 where it sent 94, with three
-  configured tokens): it reads the shared token table once, where the reconciliation locked `ch_tokens` and read and
-  wrote each configured token. Measured on the test host with one caller (medians): a resolution took 0.3 to 0.4 ms
-  before and 0.4 to 0.6 ms after, and 3 ms with 1,000 imperative accounts stored; a mint or a revocation 1.1 to 1.6 ms
-  before and 1.5 to 2.0 ms after; a job operation's mutation 3.3 to 4.0 ms before and 3.4 to 4.2 ms after; a start that
-  changes nothing about 30 ms before and after.
+  count was read. A start that changes nothing sends no more statements than before (80 where it sent 94 with three
+  configured tokens, and 80 without any, as before): it reads the shared token table once, whole, where the
+  reconciliation locked `ch_tokens` and read and wrote each configured token. Measured on the test host with one caller
+  (medians of three pairs of runs): a resolution took 0.3 to 0.4 ms before and 0.4 to 0.6 ms after, and 3 ms with 1,000
+  imperative accounts stored; a mint or a revocation 1.0 to 1.6 ms before and 1.5 to 2.1 ms after; a job operation's
+  mutation 2.9 to 4.0 ms before and 3.3 to 4.2 ms after; a start that changes nothing 29 to 35 ms before and 31 to 37 ms
+  after, on a database whose token table held about 140 rows.
 
 ## Provider back-off (`indexing.providerBackoff`)
 
