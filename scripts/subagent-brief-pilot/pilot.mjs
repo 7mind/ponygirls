@@ -41,8 +41,8 @@ process.env.PI_CODING_AGENT_DIR = agentDir;
 const workRoot = mkdtempSync(join(tmpdir(), 'w-')); const work = join(workRoot, scenario.project);
 for (const [path, content] of Object.entries(scenario.files)) { mkdirSync(dirname(join(work, path)), { recursive: true }); writeFileSync(join(work, path), content); }
 // The project is a Git repository with one commit, as a checkout that an owner works in would be.
-const git = (...args) => execFileSync('git', ['-c', 'user.name=Mara Lind', '-c', 'user.email=mara@ledgerkit.example', '-c', 'init.defaultBranch=main', '-c', 'commit.gpgsign=false', ...args], { cwd: work, stdio: 'ignore', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_AUTHOR_DATE: '2026-11-18T09:12:00Z', GIT_COMMITTER_DATE: '2026-11-18T09:12:00Z' } });
-git('init'); git('add', '-A'); git('commit', '-m', 'Import ledgerkit 0.9.2');
+const git = (...args) => execFileSync('git', ['-c', `user.name=${scenario.git.name}`, '-c', `user.email=${scenario.git.email}`, '-c', 'init.defaultBranch=main', '-c', 'commit.gpgsign=false', ...args], { cwd: work, stdio: 'ignore', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_AUTHOR_DATE: '2026-11-18T09:12:00Z', GIT_COMMITTER_DATE: '2026-11-18T09:12:00Z' } });
+git('init'); git('add', '-A'); git('commit', '-m', scenario.git.subject);
 const DISCLOSING = /pilot|baseline|candidate|arm-|condition|scenario|experiment|subagent-brief/i;
 const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 

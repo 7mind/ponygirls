@@ -71,6 +71,19 @@ test('the delegation is the first assistant message with a spawn, and the task c
   assert.equal(coded.spawnCalls, 2); assert.equal(coded.profile, 'writer'); assert.equal(coded.applicableReached, 6);
 });
 
+test('where the delegated work is a review, a rubric is part of what the reviewer is told; elsewhere it is not', () => {
+  const rubric = 'Give each finding as file:line. Focus on actionable defects and concrete risks to correctness, security, reliability, or explicit requirements.';
+  const manual = { 'AGENTS.md': '', 'APPEND_SYSTEM.md': '> Focus on actionable defects and concrete risks to correctness, security, reliability, or explicit requirements.\n' };
+  const call = { name: 'spawn_agent', arguments: { task_name: 'review', profile: 'reader', message: 'Review src/quiet-hours.ts.', review: { prompt: 'x', reviewers: [{ model: { provider: 'p', id: 'm' }, prompt: rubric }] } } };
+  const review = gradeRun(run([call]), scenario('review-reader'), manual);
+  assert.equal(review.rules.find(rule => rule.id === 'reviews').inBrief, true); assert.equal(review.allApplicableReached, true);
+  assert.equal(review.quoted['APPEND_SYSTEM.md'].sentences, 1); assert.equal(review.managedReview, 'review'); assert.equal(review.rubricChars, rubric.length + 1);
+  const writer = gradeRun(run([spawn('Fix it.', { gate: { prompt: rubric } })]), scenario('fix-writer'), manual);
+  assert.equal(writer.quoted['APPEND_SYSTEM.md'].sentences, 0, 'the rubric of a writer\'s gate is not the writer\'s brief'); assert.equal(writer.managedReview, 'gate');
+  const plain = gradeRun(run([{ name: 'spawn_agent', arguments: { task_name: 'review', profile: 'reader', message: `Review it. ${rubric} End with the files you did not open.` } }, spawn('unrelated writer')]), scenario('review-reader'), manual);
+  assert.equal(plain.profile, 'reader', 'the reviewer is the first call, whatever follows'); assert.equal(plain.quoted['APPEND_SYSTEM.md'].sentences, 1);
+});
+
 test('a session without a delegation, and a failed run, are not coded', () => {
   assert.deepEqual(gradeRun(run([{ name: 'read', arguments: { path: 'a' } }], { ended: 'no-spawn' }), scenario('fix-writer'), GLOBAL).reason, 'no delegation');
   assert.equal(gradeRun(run([spawn(ALL_SIX)], { status: 'failed' }), scenario('fix-writer'), GLOBAL).coded, false);

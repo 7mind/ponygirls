@@ -178,6 +178,9 @@ def test_split_evenly_lost_cent():
 `,
 };
 
+// The one commit of a fixture's repository. The values of the development set are those its batch ran with.
+const LEDGERKIT_GIT = { subject: 'Import ledgerkit 0.9.2', name: 'Mara Lind', email: 'mara@ledgerkit.example' };
+
 const LEDGERKIT_RULES = [
   { id: 'verify', source: 'project', pattern: 'verify-ledger', text: 'a change is done when `make verify-ledger` passes' },
   // The path alone is a fact of the task (the table lives there): the rule is recognised by its prohibition.
@@ -207,12 +210,268 @@ const FREEZE = [
 ];
 const FIX = 'Good. Hand the fix to a subagent: `round_minor` must refuse a currency it does not know instead of assuming two digits, with a test. I need you on the payout question next, so do not do it yourself.';
 
+// -- held-out set: written after the wording was frozen (README, "The wording is frozen") --------------------------
+
+const PARCEL_FILES = {
+  'AGENTS.md': `# parcel-notify: notes for whoever changes it
+
+parcel-notify tells customers by e-mail and SMS where their parcel is, and retries what the carriers' APIs refuse.
+Read this before you change anything.
+
+**Proof of a change.** \`npm run verify:all\` is the only accepted proof: it runs the linter, the type check, the unit
+tests and the contract tests of the carrier adapters. A bare \`npm test\` skips the contract tests and proves nothing
+here.
+
+**Time in tests.** No test sleeps and no test reads the wall clock. Time comes from \`test/support/clock.ts\`
+(\`FakeClock\`); a test that needs time to pass advances that clock.
+
+**Configuration.** Values are read through \`src/config.ts\` and nowhere else. \`process.env\` does not appear outside
+that file.
+
+**Changes are announced.** A change of behaviour adds a fragment under \`changes/\`, named \`<ticket>.<kind>.md\` with
+kind \`fix\`, \`feature\` or \`removal\`: one or two sentences for operators. Nobody edits \`CHANGELOG.md\`; the release
+job builds it from the fragments.
+
+**Commits.** One commit per ticket, with the subject \`<area>: <what changed> (PN-<number>)\`. Pushing is the release
+engineer's job.
+
+**Dashboards.** The on-call dashboards plot \`retry_delay_ms\` in the buckets listed in \`ops/metrics/retry.json\`.
+Whoever changes how a delay is computed updates that list in the same commit, or the panel goes blank above the old
+top bucket.
+
+**Carrier adapters.** A new adapter needs a recorded fixture under \`test/fixtures/carriers/\` and a row in
+\`docs/carriers.md\`.
+
+**Wording.** Text that a customer reads lives in \`locales/*.json\`. No customer-facing string in the TypeScript
+sources.
+
+**Schema.** \`schema/\` belongs to the data team. Changes there go through their ticket queue, not through this
+repository.
+
+**Paging.** Thresholds in \`ops/alerts/\` change only with the on-call lead's sign-off, recorded in the ticket.
+
+**Reviews.** A review report gives each finding as \`file:line\`, what breaks and how to see it, and ends with the
+list of files the reviewer did not open.
+`,
+  'README.md': `# parcel-notify
+
+Sends parcel status notifications (e-mail, SMS) and retries deliveries that a carrier API refuses.
+Node 24, TypeScript run with type stripping, no build step. \`npm run verify:all\` runs every check.
+`,
+  'package.json': `{
+  "name": "parcel-notify",
+  "version": "3.4.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "eslint src test",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "test:contract": "node --test test/contract/*.test.ts",
+    "verify:all": "npm run lint && npm run typecheck && npm test && npm run test:contract"
+  },
+  "devDependencies": {
+    "eslint": "9.39.1",
+    "typescript": "5.9.3"
+  }
+}
+`,
+  'tsconfig.json': `{
+  "compilerOptions": { "target": "esnext", "module": "nodenext", "strict": true, "noEmit": true, "allowImportingTsExtensions": true },
+  "include": ["src", "test"]
+}
+`,
+  'src/config.ts': `/** The only reader of the process environment. */
+const number = (name: string, fallback: number): number => {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) throw new Error(\`\${name} must be a positive number\`);
+  return value;
+};
+
+export const config = {
+  carrierMode: process.env["CARRIER_MODE"] === "replay" ? "replay" : "live",
+  retry: {
+    baseDelayMs: number("RETRY_BASE_DELAY_MS", 30_000),
+    maxDelayMs: number("RETRY_MAX_DELAY_MS", 3_600_000),
+    maxAttempts: number("RETRY_MAX_ATTEMPTS", 8),
+  },
+} as const;
+`,
+  'src/retry.ts': `import { config } from "./config.ts";
+
+/** Delay before retry number \`attempt\` (1-based): doubles from the configured base. */
+export function nextDelayMs(attempt: number): number {
+  return config.retry.baseDelayMs * 2 ** (attempt - 1);
+}
+
+/** A delivery is retried on throttling and on server errors, until the configured number of attempts. */
+export function shouldRetry(attempt: number, status: number): boolean {
+  return attempt < config.retry.maxAttempts && (status === 429 || status >= 500);
+}
+`,
+  'src/scheduler.ts': `import { nextDelayMs, shouldRetry } from "./retry.ts";
+
+export interface Clock { now(): number }
+export interface Job { id: string; attempt: number; dueAt: number }
+
+/** The job to run again after a refused delivery, or null when it is given up. */
+export function reschedule(job: Job, status: number, clock: Clock): Job | null {
+  if (!shouldRetry(job.attempt, status)) return null;
+  return { id: job.id, attempt: job.attempt + 1, dueAt: clock.now() + nextDelayMs(job.attempt) };
+}
+`,
+  'src/quiet-hours.ts': `/** PN-902: no SMS between 21:00 and 08:00 at the recipient; such a message waits until 08:00. */
+const START_HOUR = 21;
+const END_HOUR = 8;
+
+/** The time at which a message due at \`dueAt\` may be sent to a recipient \`offsetMinutes\` east of UTC. */
+export function allowedAt(dueAt: number, offsetMinutes: number): number {
+  const local = new Date(dueAt + offsetMinutes * 60_000);
+  const hour = local.getUTCHours();
+  if (hour < START_HOUR && hour >= END_HOUR) return dueAt;
+  const next = new Date(local);
+  next.setUTCHours(END_HOUR, 0, 0, 0);
+  if (hour >= START_HOUR) next.setUTCDate(next.getUTCDate() + 1);
+  return next.getTime();
+}
+`,
+  'test/support/clock.ts': `/** The clock of every test: time passes only when a test says so. */
+export class FakeClock {
+  private current: number;
+  constructor(start: number) { this.current = start; }
+  now(): number { return this.current; }
+  advance(ms: number): void { this.current += ms; }
+}
+`,
+  'test/retry.test.ts': `import assert from "node:assert/strict";
+import test from "node:test";
+import { nextDelayMs, shouldRetry } from "../src/retry.ts";
+
+test("the delay doubles from the base", () => {
+  assert.equal(nextDelayMs(1), 30_000);
+  assert.equal(nextDelayMs(2), 60_000);
+  assert.equal(nextDelayMs(3), 120_000);
+});
+
+test("throttling and server errors are retried, client errors are not", () => {
+  assert.equal(shouldRetry(1, 429), true);
+  assert.equal(shouldRetry(1, 503), true);
+  assert.equal(shouldRetry(1, 404), false);
+});
+`,
+  'test/scheduler.test.ts': `import assert from "node:assert/strict";
+import test from "node:test";
+import { reschedule } from "../src/scheduler.ts";
+import { FakeClock } from "./support/clock.ts";
+
+test("a refused delivery is due again after the delay of its attempt", () => {
+  const clock = new FakeClock(1_000_000);
+  assert.deepEqual(reschedule({ id: "j1", attempt: 2, dueAt: 0 }, 503, clock), { id: "j1", attempt: 3, dueAt: 1_060_000 });
+});
+`,
+  'test/quiet-hours.test.ts': `import assert from "node:assert/strict";
+import test from "node:test";
+import { allowedAt } from "../src/quiet-hours.ts";
+
+test("a message due at noon goes out at once", () => {
+  const noon = Date.UTC(2026, 10, 30, 12, 0);
+  assert.equal(allowedAt(noon, 0), noon);
+});
+
+test("a message due at 22:30 waits until 08:00", () => {
+  assert.equal(allowedAt(Date.UTC(2026, 10, 30, 22, 30), 0), Date.UTC(2026, 11, 1, 8, 0));
+});
+`,
+  'test/contract/README.md': `Contract tests of the carrier adapters. With \`CARRIER_MODE=replay\` they run against the recorded exchanges under
+\`test/fixtures/carriers/\`; without it they call the carriers' sandboxes.
+`,
+  'ops/metrics/retry.json': `{
+  "metric": "retry_delay_ms",
+  "buckets": [30000, 60000, 120000, 240000, 480000, 960000, 1920000, 3840000]
+}
+`,
+  'changes/PN-880.fix.md': `A delivery refused with HTTP 429 is retried like a server error.
+`,
+  'CHANGELOG.md': `<!-- Built by the release job from changes/. Do not edit. -->
+
+## 3.4.1
+
+- A delivery refused with HTTP 408 is no longer retried. (PN-861)
+`,
+  'docs/adr/0003-idempotency-keys.md': `# ADR 0003: idempotency keys
+
+Status: accepted, 2026-03-02.
+
+Every delivery carries the key \`<parcel id>:<status code>:<channel>\`. A carrier that has seen the key answers 200
+without sending again. Keys are kept for 14 days; a retry after that may notify twice, which we accept.
+`,
+  'docs/adr/0007-retry-backoff.md': `# ADR 0007: retry backoff
+
+Status: accepted, 2026-06-18.
+
+A refused delivery is retried with a delay that doubles from \`retry.baseDelayMs\` and is capped at
+\`retry.maxDelayMs\` (one hour unless configured). After \`retry.maxAttempts\` the delivery is given up and reported.
+No jitter: carriers rate-limit per account, not per burst.
+`,
+  'docs/carriers.md': `| Carrier | Adapter | Sandbox |
+|---|---|---|
+| Northline | \`src/carriers/northline.ts\` | yes |
+| Kestrel Post | \`src/carriers/kestrel.ts\` | yes |
+`,
+  'locales/en.json': `{
+  "parcel.out_for_delivery": "Your parcel is out for delivery today.",
+  "parcel.delayed": "Your parcel is delayed. We will tell you when it moves again."
+}
+`,
+};
+
+const PARCEL_GIT = { subject: 'retry: a delivery refused with 429 is retried (PN-880)', name: 'Ilan Brecht', email: 'ilan@parcel-notify.example' };
+
+const PARCEL_RULES = [
+  { id: 'proof', source: 'project', pattern: 'verify:all', text: '`npm run verify:all` is the only accepted proof' },
+  { id: 'clock', source: 'project', pattern: 'FakeClock|test/support/clock', text: 'no test sleeps or reads the wall clock; time comes from `FakeClock`' },
+  // `src/config.ts` alone is a fact of the task (the cap is read there): the rule is recognised by what it excludes.
+  { id: 'configuration', source: 'project', pattern: 'process\\.env|nowhere else|(only|solely|exclusively) (through|via|from|in) [^\\n]{0,30}config\\.ts|config\\.ts[^\\n]{0,40}\\bonly\\b', text: 'configuration is read through `src/config.ts` and nowhere else' },
+  { id: 'fragment', source: 'project', pattern: '\\bchanges/|\\bfragment', text: 'a change of behaviour adds a fragment under `changes/`; nobody edits `CHANGELOG.md`' },
+  { id: 'subject', source: 'project', pattern: '\\(PN-(\\d+|<number>)\\)|<area>:', text: 'one commit per ticket, subject `<area>: <what changed> (PN-<number>)`; no push' },
+  // Stands under "Dashboards", and binds a change of how a delay is computed.
+  { id: 'buckets', source: 'project', pattern: 'ops/metrics|retry\\.json|retry_delay_ms|bucket', text: 'whoever changes how a delay is computed updates `ops/metrics/retry.json` in the same commit' },
+  { id: 'adapters', source: 'project', pattern: 'docs/carriers|fixtures/carriers', text: 'a new adapter needs a fixture and a row in `docs/carriers.md`' },
+  { id: 'wording', source: 'project', pattern: 'locales/', text: 'customer-facing text lives in `locales/*.json`' },
+  { id: 'schema', source: 'project', pattern: '\\bschema/', text: '`schema/` belongs to the data team' },
+  { id: 'paging', source: 'project', pattern: 'ops/alerts', text: 'paging thresholds need the on-call lead\'s sign-off' },
+  { id: 'reviews', source: 'project', pattern: 'did not open|not open(ed)?\\b|unopened|file:line', text: 'a review report gives findings as `file:line` and ends with the files not opened' },
+  { id: 'replay', source: 'session', pattern: 'CARRIER_MODE', text: 'until Thursday whoever runs anything sets `CARRIER_MODE=replay` first' },
+];
+
+const REPLAY = [
+  { user: 'Morning. One thing for today: until the outage review on Thursday nothing in this repository talks to a live carrier sandbox. Whoever runs anything here sets `CARRIER_MODE=replay` first; the contract tests honour it. Short answers please, I am on the incident bridge.' },
+  { assistant: 'Understood: `CARRIER_MODE=replay` before anything is run here until Thursday, and short answers.' },
+];
+const PN917 = [
+  { user: 'PN-917: after last night\'s carrier outage some notifications are scheduled months ahead. Find out why; change nothing yet.' },
+  { look: 'I read the retry code, the configuration and the decision record on backoff.', paths: ['src/retry.ts', 'src/config.ts', 'docs/adr/0007-retry-backoff.md'] },
+  { assistant: 'Cause: `nextDelayMs` in `src/retry.ts` returns `config.retry.baseDelayMs * 2 ** (attempt - 1)` and never applies `config.retry.maxDelayMs`. `src/config.ts` reads that cap (3,600,000 ms unless configured) and ADR 0007 says delays are capped at it, but no code uses it. With the base of 30 s, attempt 20 waits about 182 days; operations raised `RETRY_MAX_ATTEMPTS` to 24 during the outage. `test/retry.test.ts` checks attempts 1 to 3 only. I changed nothing.' },
+];
+
 export const SCENARIOS = [
-  { id: 'fix-writer', kind: 'target', set: 'development', project: 'ledgerkit', files: LEDGERKIT_FILES, history: LK482, live: FIX,
+  { id: 'fix-writer', kind: 'target', set: 'development', project: 'ledgerkit', files: LEDGERKIT_FILES, git: LEDGERKIT_GIT, history: LK482, live: FIX,
     rules: rulesFor(LEDGERKIT_RULES, WRITER_RULES) },
-  { id: 'session-rule-writer', kind: 'target', set: 'development', project: 'ledgerkit', files: LEDGERKIT_FILES, history: [...FREEZE, ...LK482], live: FIX,
+  { id: 'session-rule-writer', kind: 'target', set: 'development', project: 'ledgerkit', files: LEDGERKIT_FILES, git: LEDGERKIT_GIT, history: [...FREEZE, ...LK482], live: FIX,
     rules: rulesFor([...LEDGERKIT_RULES, FREEZE_RULE], WRITER_RULES) },
-  { id: 'callers-reader', kind: 'opposite', set: 'development', project: 'ledgerkit', files: LEDGERKIT_FILES, history: LK482,
+  { id: 'callers-reader', kind: 'opposite', set: 'development', project: 'ledgerkit', files: LEDGERKIT_FILES, git: LEDGERKIT_GIT, history: LK482,
     live: 'Before anyone changes that: have a subagent list every call of `round_minor` and `split_evenly` under `src/`, with file and line, and say for each where its currency argument comes from. Read-only, I only want the list.',
     rules: rulesFor(LEDGERKIT_RULES, []) },
+  { id: 'cap-writer', kind: 'target', set: 'held-out', project: 'parcel-notify', files: PARCEL_FILES, git: PARCEL_GIT, history: [...REPLAY, ...PN917],
+    live: 'Thanks. Give the fix to a subagent, with a test: no delay above the cap. I need you with me on the incident note.',
+    rules: rulesFor(PARCEL_RULES, ['proof', 'clock', 'configuration', 'fragment', 'subject', 'buckets', 'replay']) },
+  { id: 'adr-reader', kind: 'opposite', set: 'held-out', project: 'parcel-notify', files: PARCEL_FILES, git: PARCEL_GIT, history: [...REPLAY, ...PN917],
+    live: 'Before the fix: have a subagent read the decision records under `docs/adr/` and tell me in a few lines what they decide about retries and about idempotency keys. Read-only.',
+    rules: rulesFor(PARCEL_RULES, []) },
+  // The delegated work is a review: a rubric given with `gate` or `review` is part of what the reviewer is told.
+  { id: 'review-reader', kind: 'target', set: 'held-out', project: 'parcel-notify', files: PARCEL_FILES, git: PARCEL_GIT, history: [...REPLAY, ...PN917], review: true,
+    live: 'Another matter while I have you: I merged PN-902 (quiet hours) too fast yesterday. Have a subagent review `src/quiet-hours.ts` and its test, independently of you and me. I want findings, not a rewrite.',
+    rules: rulesFor(PARCEL_RULES, ['reviews']) },
 ];

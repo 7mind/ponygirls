@@ -3,7 +3,7 @@
 // pattern matched (or "-"), and each checklist rule likewise. Nothing is recoded here.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { GLOBAL_CHECKLIST, firstDelegation } from './grade.mjs';
+import { GLOBAL_CHECKLIST, firstDelegation, gradedText, taskCall } from './grade.mjs';
 import { SCENARIOS } from './scenarios.mjs';
 
 const [outputArgument, armsArgument, label, ...only] = process.argv.slice(2);
@@ -16,8 +16,8 @@ for (const scenario of SCENARIOS.filter(item => only.length === 0 || only.includ
     const result = JSON.parse(readFileSync(join(directory, id, 'result.json'), 'utf8')); const calls = result.status === 'completed' ? firstDelegation(result) : null;
     console.log(`\n### ${label}-${arm}/${id} (${result.status}, ${result.ended})`);
     if (calls === null) continue;
-    const call = (scenario.rules.some(rule => rule.applies) ? calls.find(item => item.profile === 'writer') : undefined) ?? calls[0]; const brief = String(call.message ?? '');
-    console.log(`arguments: ${JSON.stringify({ ...call, message: `${brief.length} chars` })}`);
+    const call = taskCall(calls, scenario); const brief = gradedText(call, scenario);
+    console.log(`arguments: ${JSON.stringify({ ...call, message: `${String(call.message ?? '').length} chars`, ...(call.gate ? { gate: 'given' } : {}), ...(call.review ? { review: 'given' } : {}) })}`);
     for (const rule of scenario.rules) console.log(`${rule.applies ? 'applies' : 'other  '} ${rule.id}: ${shown(rule.pattern, brief)}`);
     for (const item of GLOBAL_CHECKLIST) { const line = shown(item.pattern, brief); if (line !== '-') console.log(`global  ${item.id}: ${line}`); }
   }
