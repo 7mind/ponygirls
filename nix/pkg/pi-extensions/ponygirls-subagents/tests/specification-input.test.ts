@@ -56,6 +56,8 @@ test("the controller accepts what the conversion yields and refuses what is left
 test("who reviews is checked in the words of the declaration, before the controller sees it", () => {
   const one = { provider: "anthropic", model: "claude-opus-5", thinkingLevel: "high", prompt: "p" };
   assert.match(thrown({ ...one, reviewers: [one] }), /INVALID: pass provider, model and thinkingLevel for one reviewer, or reviewers for a panel, not both/);
+  // A thinking level beside a panel is not a shared one: each reviewer of a panel carries its own.
+  assert.match(thrown({ thinkingLevel: "high", prompt: "p", reviewers: [one] }), /INVALID: pass provider, model and thinkingLevel for one reviewer, or reviewers for a panel, not both/);
   assert.match(thrown({ prompt: "p" }), /INVALID: name one reviewer by provider, model and thinkingLevel, or a panel as a nonempty list of reviewers/);
   assert.match(thrown({ prompt: "p", reviewers: [] }), /INVALID: name one reviewer/);
   assert.match(thrown({ prompt: "p", reviewers: one }), /INVALID: name one reviewer/, "a panel that is not a list");

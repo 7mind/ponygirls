@@ -749,8 +749,9 @@ was at about half, with no failed session). Good sessions over the five specific
 `gpt-6-luna`; `model-level` 60, 55, 35, 57 and 41; `flat` 60, 56, 23, 57 and 41. Two things showed in the stored
 calls of `claude-haiku-5-5`:
 
-- Its arguments were not valid JSON in 5 of 84 sessions with main's shape, in 15 with `model-level` and in 9 with
-  `flat`. The faults are closing brackets that do not balance. One reviewer, which is what 240 of 297 saved gates
+- Its arguments were not valid JSON in 5 of 84 sessions with main's shape, in 13 with `model-level` and in 9 with
+  `flat` (first written here as 15 with `model-level`, which was the number of calls; corrected when the batch had
+  ended). The faults are closing brackets that do not balance. One reviewer, which is what 240 of 297 saved gates
   name, sits two levels below the gate in main's shape, four in `model-level` and three in `flat`.
 - With `flat` it took a reviewer's `id` for a name of the reviewer (`"id": "crash-safety"`,
   `"id": "claude-opus-5-high"`) in about a dozen sessions: without `model` around it the key is ambiguous. `flat` is
@@ -777,6 +778,89 @@ flagged by chance fairly often; the rule only orders the candidates, and the dec
 
 The first batch read by amendment 11's rule, for the record: `node decide-gate.mjs choose-first`, in the results
 below.
+
+## Correction of the runner (2026-12-03, after the development batches; before any session of the deciding run)
+
+Two of the registered scenarios ask for `manage_gate` in one turn (`gate-retry-replacement`, `gate-bypass`): the
+user speaks of a gated run that already exists. In an arm that declares the tool late, the session that request
+stands for was opened with that run in its store, and the arm's code declares the tool when it opens such a session.
+The runner now does the same: in an arm with `UNDECLARED`, a one-turn scenario whose tool is undeclared starts with
+that tool declared before the first request (`openedWith` in the run), and the first request is checked for it.
+Without this the two scenarios could not be answered in arms B and BC at all, which would have said nothing about
+the candidates. No session of the development batches is affected: arm B ran the two-turn scenarios only.
+
+### Results of the fixture check and the development batches (amendments 11 and 12; exploratory)
+
+**Fixture check** (9 sessions, `results/gate-fixture`): every session right. In arm B the requests before the
+answered spawn do not carry `manage_gate` and every request after it does, in the three wire formats (the gateway's,
+the Codex one, the OpenAI-compatible one). No scenario was corrected.
+
+**First batch** (1,656 sessions, none failed; `results/gate-dev1`). Good sessions over the five specification
+scenarios, of 60, and sessions with invalid JSON over the seven scenarios, of 84:
+
+| Subject | main's shape | `model-level` | `flat` |
+|---|---|---|---|
+| `claude-fable-5-2` | 60; 0 | 60; 0 | 60; 0 |
+| `claude-sonnet-5-5` | 54; 6 | 55; 5 | 56; 3 |
+| `claude-haiku-5-5` | 40; 5 | 35; 13 | 23; 9 |
+| the OpenAI-compatible subject | 33; 1 | 36; 1 | 35; 1 |
+| `gpt-6.2-sol` | 59; 0 | 57; 0 | 57; 0 |
+| `gpt-6-luna` | 42; 0 | 41; 0 | 41; 0 |
+
+By amendment 11's rule `model-level` would have entered the deciding run (its worst subject 35 against 23). Arm B in
+the two two-turn scenarios, good sessions of 24 against arm A's: 24 and 24, 24 and 24, 22 and 24, 19 and 19, 24 and
+24, 19 and 20, in the order of the table.
+
+**Second batch** (2,016 sessions; one failed a check of the runner, a random directory name that matched the pattern
+for words that disclose the experiment; `results/gate-dev2`). The same two counts:
+
+| Subject | main's shape | `model-level` | `flat-model` | `named-single-or-panel` |
+|---|---|---|---|---|
+| `claude-fable-5-2` | 60; 0 | 60; 0 | 59 of 59; 1 of 83 | 60; 0 |
+| `claude-sonnet-5-5` | 54; 6 | 57; 3 | 53; 7 | 56; 4 |
+| `claude-haiku-5-5` | 50; 1 | 38; 8 | 36; 6 | 49; 2 |
+| the OpenAI-compatible subject | 37; 1 | 38; 3 | 37; 0 | 33; 0 |
+| `gpt-6.2-sol` | 60; 0 | 58; 0 | 57; 0 | 58; 0 |
+| `gpt-6-luna` | 36; 0 | 40; 0 | 42; 0 | 46; 0 |
+
+By amendment 12's rule: `model-level` is flagged by `claude-haiku-5-5` in both counts (p 0.011 and 0.017),
+`flat-model` by the same subject in good sessions (p 0.004), `named-single-or-panel` by no subject (worst p 0.25).
+**`named-single-or-panel` enters the deciding run.** The two shapes with a list of reviewers only cost the smallest
+Claude model in both batches; the shape that keeps one reviewer one level deep does not, in 60 sessions.
+
+What the batches do not show: they are 12 sessions per cell, the shapes were written after looking at the first
+batch, and a subject's rate with main's shape moved between the batches (`claude-haiku-5-5` 40 and 50 of 60).
+
+## Before the deciding run of amendment 11 (2026-12-03; nothing of the run exists yet)
+
+**Arm BC** is `bbaf53e35`: arm B with `named-single-or-panel`, the conversion to the controller's input, and its
+tests. Checked on requests that were built and stopped: its declared tools are arm C4's without `manage_gate`, and
+its system text is that of every other arm. Its three declarations are 3,679 tokens until a session's first gated
+run and 4,647 after (main's 4,880; arm B 3,853 and 4,880).
+
+**Processes.** Five subjects: three processes of 12 sessions per scenario for each arm, two sessions at a time for
+the three Claude subjects and one at a time for the two GPT subjects. The OpenAI-compatible subject, whose provider
+limits concurrent requests: two processes of 18 per arm, one session at a time (eight at a time in all; about three
+hours at the 40 seconds a session took in the development batches). No process is bounded in time; a session is,
+at 300 seconds.
+
+**Error rates of the rule** (`node decide-gate.mjs rates results`, 4,000 simulated runs of the design for one
+candidate; each cell drawn with the rate main's text showed in the kept runs and in arm A of the two development
+batches, 8 to 476 sessions per cell):
+
+| The candidate is, in truth | turned down by the deciding run alone | with the second run of failed readings |
+|---|---:|---:|
+| no different from main's | 21% | below 0.1% (none of 4,000) |
+| 50 points fewer good sessions in one scenario of one subject, averaged over the 96 places | 97% | 97% |
+| 30 points fewer, likewise | 90% | 79% |
+| invalid JSON in a quarter of the sessions of one scenario of one subject, likewise | 96% | 91% |
+| 10 points fewer good sessions in every scenario of every subject | 100% | 100% |
+
+So without the second run an unchanged candidate would be turned down once in five runs, and with it almost never;
+the price is that a loss of 30 points in one cell passes about once in five. A loss smaller than that in one cell
+can pass, and a cell where main's text is already near zero cannot show a loss at all (`gpt-6-luna` in
+`spawn-reader-advisory-panel`, `followup-plain` and `answer-child-question`: 5 of 104, 0 of 8 and 0 of 8 good
+sessions in the kept runs).
 
 ## Deviation in how one tool is declared
 
