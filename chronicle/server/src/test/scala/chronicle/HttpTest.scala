@@ -166,7 +166,7 @@ class HttpTest extends munit.FunSuite {
                 val minted=receive().result.asInstanceOf[Result.Token].result
                 inbox.offer("TOKEN:"+minted.secret.get)
                 // Revocation is observed on the next operation of the SAME open socket.
-                s.database.transaction(x => Sql.exec(x,"DELETE FROM ch_sessions WHERE owner='a'"))
+                s.database.transaction(x => Sql.exec(x,"DELETE FROM ponygirls_account_sessions WHERE owner='a'"))
                 ws.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),Operation.Whoami())).noSpaces,true).get(10,TimeUnit.SECONDS)
                 val secret=inbox.poll(10,TimeUnit.SECONDS).stripPrefix("TOKEN:")
                 val response=receive().result.asInstanceOf[Result.Error]

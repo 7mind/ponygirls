@@ -26,7 +26,7 @@ class StaticTokenTest extends munit.FunSuite {
   test("BG GoodCommunication: reconciliation rotates without changing creation, forbids revoke, removes mappings and protects issued collisions") {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped") }
     val c=Fixtures.config(); val db=new Database(c,IndexProfileCatalog.current(c)); db.initialize()
-    db.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations,ch_sessions CASCADE"); () })
+    db.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations,ponygirls_account_sessions CASCADE"); () })
     val old=Wire.secret(); val t=token("a",old); val managed=c.copy(staticTokens=List(t)); managed.validate()
     Fixtures.initialize(managed); val auth=new Auth(db,managed)
     assertEquals(auth.bearer(old).user.scopes,List(Scope.Ingest))
@@ -70,7 +70,7 @@ class StaticTokenTest extends munit.FunSuite {
   private def started(run: (Config,Database) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped") }
     val c=Fixtures.config(); val db=new Database(c,IndexProfileCatalog.current(c)); db.initialize()
-    try { db.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations,ch_sessions CASCADE"); () }); run(c,db) } finally { try db.initialize() finally db.close() }
+    try { db.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations,ponygirls_account_sessions CASCADE"); () }); run(c,db) } finally { try db.initialize() finally db.close() }
   }
   // Pinned before the credential store's move (slice C1; row 3 of section 3 of its design). A token is judged by `NOT t.revoked
   // AND u.enabled` (Auth.bearer) and by nothing else, and no statement of a start touches the tokens of a user it disables
@@ -136,7 +136,7 @@ class StaticTokenTest extends munit.FunSuite {
     assertEquals(granted.scopes,List(Scope.Read))
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped") }
     val c=Fixtures.config(); val db=new Database(c,IndexProfileCatalog.current(c)); db.initialize()
-    db.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations,ch_sessions CASCADE"); () })
+    db.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations,ponygirls_account_sessions CASCADE"); () })
     val secret=Wire.secret(); val file=token("a",secret).tokenFile
     def start(t: StaticTokenConfig): (Boolean,String) = {
       val managed=c.copy(staticTokens=List(t)); val started=new Database(managed,IndexProfileCatalog.current(managed))
