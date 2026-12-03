@@ -339,6 +339,38 @@ provider between the two runs would show as a difference. If a rule fails, the t
 still differ from arm A's return to arm A's text; if reading 3 fails, the sentence is taken out. Nothing is run
 after that: arm A's text needs no run, and the confirmation can bring no text back.
 
+## Amendment 7 (2026-12-03, while the confirmation ran; before any GPT run was read)
+
+The protocol left GPT models out as a third-party plan. The user then said that the GPT models of Pi's `openai-codex`
+provider may be used as subjects. They matter: in the experimenter's saved sessions since 2026-11-20 `gpt-6.2-sol`
+is the model of 27 governing sessions (at `max` and `medium`), and those sessions declare the sixteen tools.
+
+**Subjects added.** `gpt-6.2-sol` at `medium` and `gpt-6-luna` at `low` (the smallest of the provider's current
+models, as a probe; it is not used in the saved sessions). `gpt-6.2-astra` is left out: four times the list price of
+`gpt-6.2-sol`. The provider is built into Pi and uses the stored login: the runner is given Pi's credential file
+(`AUTH_PATH`), which it reads and refreshes under Pi's lock like any other Pi process, and no provider extension.
+
+**What these subjects are sent** (requests built and stopped; `openai-codex-responses`): the same system text as the
+other subjects (`6bbe2509f4a0` in arm A, `40aff9f6894d` in arms B and F); the tools in an `additional_tools` item of
+the conversation, the sixteen under test 32,198 characters in arm A and 28,922 in arm F. For these models
+`paper_research` and `context_recall` arrive in arm A with their union of objects intact: the empty parameter list
+is a matter of Pi's Anthropic adapter only. So for GPT the flat declaration is a change of form, not a repair.
+A fixture check of four sessions (arm F, four scenarios) ran before this was written: four right calls, 11 seconds.
+
+**Batch.** Per subject: the 31 scenarios with 4 sessions each in arm A (main at `ae090e53c`) and arm F (the final
+text, `a32c7c9a4`), side by side; the six inbox requests with 6 sessions each in arm B (`43d457f71`) and arm F.
+
+**Readings**, as for the confirmation (amendment 6): the four rules for F against A; reading 3 for F against B. If a
+rule fails, the tools of the group concerned that still differ from arm A's return to arm A's text; if reading 3
+fails, the sentence is taken out. One exception, stated beforehand: `paper_research` and `context_recall` cannot
+return to arm A's declaration, which leaves Claude models without parameters (0 of 12 good sessions in every batch
+against 12 of 12). If a GPT subject does worse with the flat declaration, that is reported to the user with its
+counts and not decided here.
+
+Also run now, as rule 3 asks after the confirmation's first reading: for haiku/low the scenarios
+`spawn-writer-nested-repo` and `followup-plain` with 8 more sessions per arm, A and F side by side (both tools are
+the same text in the two arms).
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
