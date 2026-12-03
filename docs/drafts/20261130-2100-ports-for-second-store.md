@@ -2140,4 +2140,3 @@ first `scripts/verify manure` of the slice failed to compile Manure's test sourc
 - The creators' part of the identity history compares the name with `created_by_user` exactly; a declared id is
   retained under its owner key, so (unlike a service whose owner keys are its ids) a declared `Alice` does not
   retain the imperative name `alice`. As before on PostgreSQL, and as the double had it.
-||||||| 3785928dd
