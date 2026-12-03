@@ -11,10 +11,24 @@
 -- row 35. The shared account tables and their columns stay: the earlier release does not read them. Because
 -- ponygirls_account_tokens is left empty and the ledger row is gone, nothing waits there to come back: a later start of
 -- this release moves the tokens that the earlier release holds then, those copied back among them.
--- Refused before any change, since the earlier release's table cannot hold such a row (none exists by this release's
--- own writes): a token whose id is not a UUID in its canonical text, and a token whose owner has no row in ch_users.
+-- Refused before any change: a token that the earlier release's table or a later move of this release cannot take.
+-- None exists by this release's own writes; such a row was written by hand.
+--   An id that is not a UUID in its canonical text (lower case, with its hyphens): the earlier table's uuid column would
+--   give the id another text, and two ids could become one. Every id that this release writes is canonical: the move
+--   writes `id::text` of a uuid, a mint writes the text of a random UUID (ChronicleAccounts' rule TokenIds.Uuid), and a
+--   configured token's id is the text of the UUID that its configuration declares. The script folds or changes no id.
+--   An owner that has no row in ch_users: the earlier table's foreign key does not take it.
+--   A time of creation outside the years 0001 to 9999 of UTC (before 0001-01-01T00:00:00Z, at or after
+--   10000-01-01T00:00:00Z, or not finite): the earlier table could hold any text, but step 2 of migration 035 takes a
+--   year of four digits only, so a later start could not move such a row again. No server writes one: a time of
+--   creation is the server's clock. (A row of the earlier table at hour 24 or second 60 of 9999-12-31 is such a time
+--   once it has moved: PostgreSQL reads that text as the first instant of year 10000.)
 -- Which they are: SELECT id FROM public.ponygirls_account_tokens t WHERE t.id !~
--- '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' OR NOT EXISTS (SELECT 1 FROM public.ch_users u WHERE u.id = t.owner).
+-- '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' OR NOT EXISTS (SELECT 1 FROM public.ch_users u WHERE u.id = t.owner)
+-- OR t.created_at < '0001-01-01T00:00:00Z' OR t.created_at >= '10000-01-01T00:00:00Z'. What to do with one, with the
+-- server stopped: correct it in ponygirls_account_tokens (its id to the canonical text where no other row has that id,
+-- its created_at to a time within those years), or remove the token, which then no longer works; then run the script
+-- again.
 -- It addresses every object in the schema public, as the other down scripts do.
 --   psql -X -q -v ON_ERROR_STOP=1 [-v mode=preflight] -f chronicle/scripts/down-035-shared-tokens.sql    (changes nothing; prints the plan)
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=dry-run -f …    (every change, then ROLLBACK)
@@ -31,7 +45,7 @@
 -- check is made before a plan is offered and again inside the transaction, once that holds the view. To compare
 -- definitions as PostgreSQL prints them, whatever its way of printing, the script makes one temporary view of its own
 -- session with the definition of 035 (also in a preflight; it is gone with the session). `refused-tokens`: a token of
--- the two kinds above is held; the two counts say how many of each.
+-- the kinds above is held; the four counts say how many of each (a token may be counted under more than one).
 -- Any refusal happens before the first change and exits 3. One transaction: a cut run changed nothing; run the preflight
 -- again.
 -- Tested by chronicle/server/src/test/scala/chronicle/SharedTokensMigrationTest.scala.
@@ -134,29 +148,36 @@ ROLLBACK;
 DO $$ BEGIN RAISE EXCEPTION 'down-035 refused before any change: the view under the name ch_tokens is not the one that migration 035 leaves'; END $$;
 \endif
 -- Every held token, judged once: whether its id is a UUID in the canonical text (the text that the earlier release's
--- uuid column prints, so that no two ids become one and a token keeps its id) and whether its owner has a row.
+-- uuid column prints, so that no two ids become one and a token keeps its id), whether its owner has a row, and
+-- whether its time of creation lies in the years 0001 to 9999 of UTC (a time that is not finite lies outside them).
 WITH judged AS (
   SELECT t.id, t.revoked, t.managed,
     t.id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' AS id_uuid,
-    EXISTS (SELECT 1 FROM public.ch_users u WHERE u.id = t.owner) AS owner_known
+    EXISTS (SELECT 1 FROM public.ch_users u WHERE u.id = t.owner) AS owner_known,
+    t.created_at < make_timestamptz(1, 1, 1, 0, 0, 0, 'UTC') AS created_early,
+    t.created_at >= make_timestamptz(10000, 1, 1, 0, 0, 0, 'UTC') AS created_late
   FROM public.ponygirls_account_tokens t)
 SELECT count(*) AS d_held,
-  count(*) FILTER (WHERE id_uuid AND owner_known) AS d_copied,
+  count(*) FILTER (WHERE id_uuid AND owner_known AND NOT created_early AND NOT created_late) AS d_copied,
   count(*) FILTER (WHERE NOT id_uuid) AS d_no_uuid,
   count(*) FILTER (WHERE NOT owner_known) AS d_no_owner,
-  count(*) FILTER (WHERE NOT (id_uuid AND owner_known)) > 0 AS d_refused,
+  count(*) FILTER (WHERE created_early) AS d_early,
+  count(*) FILTER (WHERE created_late) AS d_late,
+  count(*) FILTER (WHERE NOT (id_uuid AND owner_known AND NOT created_early AND NOT created_late)) > 0 AS d_refused,
   -- The plan token binds every held token, by its id and how it is judged and kept, and the counts.
-  md5(concat_ws('|', coalesce(string_agg(concat_ws(':', id, id_uuid, owner_known, revoked, managed), ',' ORDER BY id), ''), count(*))) AS d_rows
+  md5(concat_ws('|', coalesce(string_agg(concat_ws(':', id, id_uuid, owner_known, created_early, created_late, revoked, managed), ',' ORDER BY id), ''), count(*))) AS d_rows
 FROM judged \gset
 SELECT (SELECT count(*) FROM public.ch_schema_migrations WHERE version = 35) AS d_ledger \gset
-SELECT md5(concat_ws('|', :'d_rows', :d_held, :d_copied, :d_no_uuid, :d_no_owner, :d_ledger)) AS d_plan \gset
+SELECT md5(concat_ws('|', :'d_rows', :d_held, :d_copied, :d_no_uuid, :d_no_owner, :d_early, :d_late, :d_ledger)) AS d_plan \gset
 \echo DOWN035.tokens.held|:d_held
 \echo DOWN035.tokens.refused.id_no_uuid|:d_no_uuid
 \echo DOWN035.tokens.refused.owner_without_user|:d_no_owner
+\echo DOWN035.tokens.refused.created_before_year_1|:d_early
+\echo DOWN035.tokens.refused.created_after_year_9999|:d_late
 \if :d_refused
 ROLLBACK;
 \echo DOWN035.result|refused-tokens
-DO $$ BEGIN RAISE EXCEPTION 'down-035 refused before any change: the shared account table holds a token whose id is no UUID in its canonical text or whose owner has no row in ch_users; the script''s header says how to find them'; END $$;
+DO $$ BEGIN RAISE EXCEPTION 'down-035 refused before any change: the shared account table holds a token whose id is no UUID in its canonical text, whose owner has no row in ch_users or whose time of creation lies outside the years 0001 to 9999; the script''s header says how to find them'; END $$;
 \endif
 \echo DOWN035.tokens.copied_back|:d_copied
 \echo DOWN035.ledger|:d_ledger
@@ -181,7 +202,8 @@ CREATE TABLE public.ch_tokens(id uuid PRIMARY KEY, owner text NOT NULL REFERENCE
   revoked boolean NOT NULL DEFAULT false, static_config boolean NOT NULL DEFAULT false, operate_jobs boolean NOT NULL DEFAULT false);
 -- `info` as the server writes it (TokenInfo: id, name, scopes, createdAt, revoked; its `revoked` is false in every row,
 -- the column holds the fact). The time of creation is printed as the server prints an instant: in UTC, the seconds
--- always, and of the fraction no digit, three or six, as the stored microseconds need.
+-- always, and of the fraction no digit, three or six, as the stored microseconds need. Its year has four digits:
+-- every time outside the years 0001 to 9999 was refused above.
 INSERT INTO public.ch_tokens(id, owner, hash, info, revoked, static_config, operate_jobs)
 SELECT t.id::uuid, t.owner, t.digest,
   jsonb_build_object('id', t.id, 'name', t.name, 'scopes', to_jsonb(array_remove(t.scopes, 'OperateJobs')),
