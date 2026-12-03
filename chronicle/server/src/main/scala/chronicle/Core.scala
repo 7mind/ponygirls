@@ -323,7 +323,9 @@ object Password {
 }
 /** A bearer identity's token: its id and whether it has the account-plane scope OperateJobs (JobOperations). */
 final case class TokenAuthority(id: UUID, operateJobs: Boolean)
-final case class Identity(user: UserInfo, browser: Boolean, credentialHash: String, token: Option[TokenAuthority] = None) {
+/** `session`: the id of a browser identity's session in the shared account library's table, as its resolution read it;
+  * a re-check judges the session stored under the digest with this id and this owner. */
+final case class Identity(user: UserInfo, browser: Boolean, credentialHash: String, token: Option[TokenAuthority] = None, session: Option[String] = None) {
   def requireScope(s: Scope): Unit = Check(user.scopes.contains(s), "forbidden", "scope required")
   def requireBrowser(): Unit = Check(browser, "forbidden", "browser session required")
   /** A token with OperateJobs; any other credential is refused exactly as `requireBrowser` refuses a bearer. */
