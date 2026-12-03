@@ -279,6 +279,40 @@ final class ClickHouseStorageSuite extends ChatSuite {
     })
   }
 
+  test("a read through the background that waits for a place and is cancelled leaves the line at once, while each of the places is still held by an open unit: whoever cancelled it has returned and the background counts it no longer; a read that comes where it stood is admitted to the line, where a read beyond the line was refused admission-full before, and it is answered when one of the two units has ended, the other still open") {
+    // The wait's time is the longest an admission takes: nothing in this case is the end of a wait's time.
+    val admissions = ClickHouseAdapter.Admissions.copy(background = AdmissionConfig(2, 1, 10.minutes))
+    run(ClickHouseAdapter.database.flatMap(ClickHouseAdapter.engine(_)).evalMap { engine =>
+      val built = ClickHouseAdapter.storage(engine, NoAccounts, admissions = admissions)
+      built.migrate.as(built)
+    }.use { storage =>
+      val gates = Vector.fill(2)(new Gate)
+      for {
+        _ <- storage.chat.transaction(session(_, "alice", "pi:a1"))
+        holding <- gates.traverse(gate => storage.background.read(_ => gate.pass()).start)
+        _ <- gates.traverse_(gate => awaited(gate.opened))
+        waiting <- storage.background.read(_.roomIds).start
+        _ <- eventually("a third unit of the background waits for a place")(storage.backgroundReads.map(_ == 3))
+        beyond <- storage.background.read(_.roomIds).attempt
+        canceller <- waiting.cancel.start
+        // Asked for no longer than half the time for which the fixture lets a unit stay open: both still are then.
+        returned <- canceller.join.as(true).timeoutTo(10.seconds, IO.pure(false))
+        counted <- storage.backgroundReads
+        open <- holding.traverse(unit => unit.join.as(false).timeoutTo(1.milli, IO.pure(true)))
+        _ = assertEquals((returned, counted, open), (true, 2, Vector(true, true)), "whoever cancelled the waiting read has returned, the background counts the two open units alone, and both are open")
+        replacement <- storage.background.read(_.roomIds).attempt.start
+        _ <- eventually("the read that came where it stood waits for a place")(storage.backgroundReads.map(_ == 3))
+        // One of the two units ends; the other is still open.
+        _ <- IO(gates(0).go.countDown()) *> holding(0).joinWithNever
+        answered <- replacement.joinWithNever
+        other <- storage.backgroundReads
+        _ <- IO(gates(1).go.countDown()) *> holding(1).joinWithNever
+        free <- storage.backgroundReads
+        _ = assertEquals((beyond.left.toOption, answered, other, free), (Option[Throwable](RuntimeFailure("admission-full")), Right(Vector(MainRoom)), 1, 0))
+      } yield ()
+    })
+  }
+
   test("a serving process's admissions follow the connections its listener takes: as many units that only read, units that may write (and 16 more for what no connection waits for) and pulls may wait as there are connections, 32 units read at once and 8 of them are the background's, each waits 30 s at the most, and the engine's configuration has the first two; the largest listener's stay within what an admission holds") {
     run(ClickHouseAdapter.database.use { database => IO {
       val production = EngineConfig.production(ClickHouseAdapter.config(database).endpoint)

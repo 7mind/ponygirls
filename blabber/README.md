@@ -1366,6 +1366,12 @@ Why 32 at once: the server answers 32 of a pull's reads at once as fast as one, 
 (the table below). The engine's own production bounds, 8 at once and 64 waiting, would hold 474 such reads a second
 and refuse the 73rd pull of a room that a commit wakes.
 
+A unit of the background that is cancelled while it waits for a place (a live socket that closes while its hint's
+read waits; the server stopping) leaves the line at once: it is counted no longer, one more may wait where it stood,
+and whoever cancelled it waits for nothing. That admission keeps its free places and its line in one state
+(`blabber.storage.clickhouse.Places`), in which a unit whose wait ends, by its 30 s or by a cancellation, in the
+instant in which a place is given to it passes that place on: a place is held by a unit that runs, or free.
+
 **Measured** (the storage through its ports and, where a line says so, through the service or the routes; production's
 shape of the store and bounds of the engine, the admissions of a listener of 1 000 connections; an owned server of
 the pinned ClickHouse on the shared host of 128 cores; each group began below a 1-minute load of 64, and the load is
