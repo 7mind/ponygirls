@@ -57,6 +57,7 @@ class ProviderCoolDownStateTest extends munit.FunSuite {
   * the holds, whose ends a case lets come by moving the store's time. The cases of an order run once per claim order
   * (ProviderBackoffFixtures.orders). */
 abstract class ProviderCoolDownContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   private val annotation=IndexingStage.Annotation; private val embedding=IndexingStage.Embedding
   private def lanes(order: ClaimOrderSetting,backoff: Boolean=true)(f: ProviderCase[ContractStore] => Unit): Unit = scenario(adapter,order,continuations=false,backoff)(f)
   private val coolDown=Worker.CoolDown(1.second,2,8.seconds)

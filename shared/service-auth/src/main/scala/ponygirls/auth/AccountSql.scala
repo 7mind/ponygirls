@@ -165,7 +165,8 @@ private[auth] final class PostgresAccounts(c: Connection) extends AccountReposit
   def pinSession(digest: String): Option[StoredSession] = Sql.rows(c, "SELECT * FROM ponygirls_account_sessions WHERE digest=? FOR UPDATE", digest)(readSession).headOption
   def insertSession(row: StoredSession): Unit = Sql.exec(c, "INSERT INTO ponygirls_account_sessions(id,owner,digest,password_identity,expires_at) VALUES(?,?,?,?,?::timestamptz)",
     row.id, row.owner, row.digest, row.passwordIdentity, Sql.Absent(row.expiresAt.map(_.toString)))
-  def deleteSession(digest: String): Unit = Sql.exec(c, "DELETE FROM ponygirls_account_sessions WHERE digest=?", digest)
+  /** The statement of before, and the number of rows it says it removed: no statement is added for the answer. */
+  def deleteSession(digest: String): Boolean = Sql.changed(c, "DELETE FROM ponygirls_account_sessions WHERE digest=?", digest) > 0
   def allTokens: Vector[StoredToken] = Sql.rows(c, "SELECT * FROM ponygirls_account_tokens")(readToken)
   def tokenByDigest(digest: String): Option[StoredToken] = Sql.rows(c, "SELECT * FROM ponygirls_account_tokens WHERE digest=?", digest)(readToken).headOption
   def pinToken(digest: String): Option[StoredToken] = Sql.rows(c, "SELECT * FROM ponygirls_account_tokens WHERE digest=? FOR SHARE", digest)(readToken).headOption
@@ -197,6 +198,13 @@ private object Sql {
     bind(statement, args)
     statement.execute()
     ()
+  }
+  /** `exec`, answering the number of rows the statement says it changed: the count of the statement's completion,
+    * which the server sends with every statement, so that nothing more is asked of it. */
+  def changed(c: Connection, sql: String, args: Param*): Int = Using.resource(c.prepareStatement(sql)) { statement =>
+    bind(statement, args)
+    statement.execute()
+    statement.getUpdateCount
   }
   def rows[A](c: Connection, sql: String, args: Param*)(read: ResultSet => A): Vector[A] = Using.resource(c.prepareStatement(sql)) { statement =>
     bind(statement, args)

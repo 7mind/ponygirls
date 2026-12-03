@@ -4,7 +4,7 @@ import chronicle.api.SearchFilter
 import java.nio.charset.StandardCharsets.UTF_8
 
 /** `scope`: the sessions the catalog is confined to ([[SessionScope]]; none: the reader's whole corpus). */
-final case class TagSearchQuery(query: String,filter: SearchFilter,afterTag: Option[String],limit: Int,scope: SessionScope=SessionScope.none)
+final case class TagSearchQuery(query: String,filter: SearchFilter,afterTag: Option[String],limit: Int,scope: SessionScope)
 
 private[chronicle] object TagSearchPolicy {
   val maximumQueryUnits=2048

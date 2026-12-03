@@ -19,7 +19,7 @@ import scala.concurrent.duration.*
 abstract class ClaimOrderReplayContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ClaimOrderFixtures.*
   // The spec's queue: 892 sources ingested and a bulk apply, then a replay of 150 ticks.
-  override val munitTimeout=5.minutes
+  override val munitTimeout=adapter.caseBound(5.minutes)
   private def ingestAll(a: SessionArchive,owner: String,count: Int): List[IngestReceipt] =
     withPool(8)(pool => (0 until count).map(_ => async(pool)(a.ingest(owner,Fixtures.snapshot()))).map(_.get).toList)
   private def fail(s: ContractStore,jobs: Iterable[UUID]): Unit = jobs.foreach(id => s.plant(id)(_.copy(state=JobState.Failed,attempts=5,error=Some("model-http"))))
