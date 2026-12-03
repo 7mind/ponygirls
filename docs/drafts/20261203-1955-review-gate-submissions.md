@@ -81,7 +81,9 @@ the other flake's check of its patched copy of this tree.
   string, the recorded verdict has no `reason` key;
 - of a blocked verdict: its `advisories`, when the list is not empty, after the same check of
   findings that the advisories of an approval pass (same function, same messages). Without the key,
-  or with an empty list, the recorded verdict has no `advisories` key.
+  or with an empty list, the recorded verdict has no `advisories` key. A null list is read as an
+  absent one, as it is beside an approval and a revision (a null `reason` beside those two is
+  refused, see below).
 
 A submission that carries neither is recorded exactly as before the change.
 
