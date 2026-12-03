@@ -69,7 +69,7 @@ test("a real session declares manage_gate from the request after its first revie
   const worker = { provider: "gate-fixture", id: "scripted" };
   writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { [worker.provider]: provider } }));
   writeFileSync(join(dir, "subagents-policy.json"), JSON.stringify({ allowedModels: [worker] }));
-  const spawn = { task_name: "reviewed-child", message: "finish", profile: "reader", isolation: "none", model: worker, review: { model: worker, thinkingLevel: "off", prompt: "Say whether the child finished." } };
+  const spawn = { task_name: "reviewed-child", message: "finish", profile: "reader", isolation: "none", model: worker, review: { provider: worker.provider, model: worker.id, thinkingLevel: "off", prompt: "Say whether the child finished." } };
   // The tools each request of the governing model declares, in the order of the requests.
   const declared: string[][] = [];
   const results: string[] = [];
