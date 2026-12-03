@@ -1,0 +1,100 @@
+== 1. Status pane, /compaction (120 columns)
+── Compaction ───────────────────────────────────────────────────────────────────────────────────── ok · next at 750k ──
+  State          ok · last 2h 14m ago · 12 on this branch
+  Context        412k / 1.0M tokens · compacts at 750k
+  Last           threshold · 10m24s · 781k in → 66.4k out (25.4k thinking) · $8.90
+  Summary        94.1k of 120k characters · model text 83.0k, file lists 11.1k · 52% of the model's output limit
+
+  Compact at     750k tokens (75% of the window) · session override
+  Summary limit  30k tokens (120k characters) · global
+  Thinking       the session's level (max) · default
+  Keep recent    20k tokens · settings.json
+
+  Branch         12 compactions · 7 failed attempts · 1 cut-off retry
+  Spent          $102 on summaries · $80 on failed attempts · 3h42m compacting
+  Summary size   31.1k characters at the first · peak 222k · 94.1k now
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ scroll  d details  esc close
+
+== 2. The same at 80 columns
+── Compaction ───────────────────────────────────────────── ok · next at 750k ──
+  State          ok · last 2h 14m ago · 12 on this branch
+  Context        412k / 1.0M tokens · compacts at 750k
+  Last           threshold · 10m24s · 781k in → 66.4k out (25.4k thinking)
+                 · $8.90
+  Summary        94.1k of 120k characters · model text 83.0k, file lists 11.1k
+                 · 52% of the model's output limit
+
+  Compact at     750k tokens (75% of the window) · session override
+  Summary limit  30k tokens (120k characters) · global
+  Thinking       the session's level (max) · default
+  Keep recent    20k tokens · settings.json
+
+  Branch         12 compactions · 7 failed attempts · 1 cut-off retry
+  Spent          $102 on summaries · $80 on failed attempts · 3h42m compacting
+  Summary size   31.1k characters at the first · peak 222k · 94.1k now
+────────────────────────────────────────────────────────────────────────────────
+↑↓ scroll  d details  esc close
+
+== 3. Status pane while compaction is failing (120 columns)
+── Compaction ─────────────────────────────────────────────────────────────────────── attention · last attempt failed ──
+  State          last automatic attempt failed · cut off at the output limit, retried once · 18m ago
+  Next           automatic attempt when the context reaches 928k · /compact tries now
+  Context        903k / 1.0M tokens · compacts at 900k
+  Failed         threshold · 24m06s · 1.56M in → 189k out (36k thinking) · $20.05
+  Summary        222k characters, no limit set · model text 211k, file lists 11.0k
+                 · its last request used 94% of the model's output limit
+
+  Compact at     900k tokens (window − 100k) · settings.json
+  Summary limit  none · settings.json
+  Thinking       the session's level (max) · settings.json
+  Keep recent    20k tokens · settings.json
+
+  Branch         11 compactions · 7 failed attempts
+  Spent          $93 on summaries · $80 on failed attempts · 5h12m compacting
+  Summary size   31.1k characters at the first · 222k now
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ scroll  d details  esc close
+
+== 4. Attempts, behind d (120 columns)
+── Compaction ───────────────────────────────────────────────────────────────────────────────────── ok · next at 750k ──
+Attempts on this branch, newest first. Summary sizes in characters; a dot is a value Pi did not record                  
+(attempts made before this extension was loaded have no duration, and failed ones no usage).                            
+                                                                                                                        
+#   when         trigger    result             in    out  thinking  summary    took    cost                             
+12  3 Dec 11:52  threshold  ok               781k  66.4k     25.4k    94.1k  10m24s   $8.90                             
+    3 Dec 11:18  threshold  cut off ×2      1.56M   189k     36.0k        ·  24m06s  $20.05                             
+    3 Dec 10:59  threshold  cut off          781k   128k         ·        ·  18m47s       ·                             
+    3 Dec 10:40  threshold  cut off          781k   128k         ·        ·  18m26s       ·                             
+11  2 Dec 22:30  threshold  ok, split turn   748k   132k     36.0k     222k  19m23s  $11.25                             
+10  2 Dec 12:58  threshold  ok, split turn   781k   109k     29.3k     186k       ·  $10.60                             
+9   2 Dec 02:33  threshold  ok, split turn   749k  77.1k     24.8k     125k       ·   $9.08                             
+8   1 Dec 13:08  threshold  ok, split turn   771k  59.1k     23.1k    90.3k       ·   $8.53                             
+                                                                                                                        
+Settings in force: compact at 750k (session), summary limit 30k tokens (global ~/.pi/agent/compaction.json),            
+thinking at the session's level (default), keep recent 20k (settings.json). Project settings: .pi/compaction.json       
+(none).                                                                                                                 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ scroll  d facts  esc close
+
+== 5. Settings pane, /compaction settings (120 columns)
+── Compaction settings   session   project   global  ───────────────────────────────────────────────────────────────────
+      SETTING                 HERE     EFFECTIVE
+▌  ✎  Compact at              75%      75% · session                                                                    
+   ✎  Summary limit           inherit  30k tokens · global
+   ✎  Thinking for summaries  inherit  the session's level · default
+   ✎  Keep recent             inherit  20k tokens · managed
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Context size at which automatic compaction starts: a share of the model's window (75%) or tokens (750k).
+Now: 75% (session)
+Applies to this session only.
+↑↓ select  tab scope  ⏎ edit  r inherit  esc close
+
+== 6. Border badge
+ 🗃️ 
+
+ 🗜️ failed   🗃️ 
+
+== 7. Pi's failure line with the patch
+Auto-compaction failed: Summarization failed: generation hit the token cap and the summary is incomplete (after one shorter retry).
+Next automatic attempt when the context reaches 928k tokens; /compact tries now.
