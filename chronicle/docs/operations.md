@@ -639,19 +639,27 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   survive both ways. It returns the tokens that the shared table holds: a revoked token that was removed there (beyond
   the 100 newest of its user, above) does not come back. Its lines are `DOWN035.<key>|<count>` (no id, owner, name or
   digest); `DOWN035.result|absent` means that nothing or a table is under the name: the tokens have not moved there.
-  It refuses, before any change and in every mode (`DOWN035.result|refused-tokens`, exit 3, with four counts), a
+  It refuses, before any change and in every mode (`DOWN035.result|refused-tokens`, exit 3, with five counts), a
   token that the previous release's table or a later move of this release cannot take: an id that is no UUID in its
   canonical text (`tokens.refused.id_no_uuid`: that table's uuid column would give it another text), an owner without
-  a row in `ch_users` (`tokens.refused.owner_without_user`), and a time of creation outside the years 0001 to 9999 of
+  a row in `ch_users` (`tokens.refused.owner_without_user`), a time of creation outside the years 0001 to 9999 of
   UTC (`tokens.refused.created_before_year_1`, `tokens.refused.created_after_year_9999`, a time that is not finite
-  among them: migration 035 takes a year of four digits only, so a later start could not move such a row again). No
-  row that this release wrote is one: the move writes an id as the text of a uuid, a mint the text of a random UUID,
-  a configured token's id is the UUID of its configuration, and a time of creation is the server's clock. Such a row
-  was written by hand (one case comes through the move: a token of the previous release's table whose time was
-  written as hour 24 or second 60 of 9999-12-31, which PostgreSQL reads as the first instant of year 10000). The
-  script's header gives the query that finds them. With the server stopped, correct the row in
+  among them: migration 035 takes a year of four digits only, so a later start could not move such a row again),
+  and a row that the migration would refuse as the script writes it (`tokens.refused.row_not_carriable`: the script
+  forms the rows it is about to write and applies to them the predicate of the migration and of the check script; of
+  the shared table's columns that is a name that is empty, or scopes that, without the job-operation right, are
+  none, more than 16 or 15 beside the right, not all different, or hold an empty text, a control character or no
+  text; a token whose only scope is the right is one). A token is counted under every count whose condition it
+  meets. No row that this release wrote is one: the move writes an id as the text of a uuid, a mint the text of a
+  random UUID, a configured token's id is the UUID of its configuration, a time of creation is the server's clock,
+  and a mint and a configuration take a name that is not empty and Chronicle's own scopes, `Read` beside the right.
+  Such a row was written by hand (one case comes through the move: a token of the previous release's table whose
+  time was written as hour 24 or second 60 of 9999-12-31, which PostgreSQL reads as the first instant of year 10000).
+  The script's header gives the two statements that find them. With the server stopped, correct the row in
   `ponygirls_account_tokens` (its id to the canonical text where no other row has that id, its `created_at` to a time
-  within those years) or remove the token, which then no longer works, and run the script again. A relation under
+  within those years, its name to one that is not empty, its scopes to 1 to 16 different texts that are not empty
+  and hold no control character, 15 beside the right) or remove the token, which then no longer works, and run the
+  script again. A relation under
   the name that is neither a table nor a view (a materialized view, a foreign or partitioned table, a sequence, a
   composite type, an index) is refused before a plan in every mode, `DOWN035.relation|<kind>` and
   `DOWN035.result|refused-another-relation`, exit 3, and nothing is read from it;
