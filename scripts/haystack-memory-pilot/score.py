@@ -11,7 +11,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -95,16 +94,9 @@ def has_tokens(text, groups):
     return all(any(alternative in lowered for alternative in group) for group in groups)
 
 
-def special_files(directory, names):
-    """For copytree: the entries of a directory that are neither regular files, directories nor symbolic links. A
-    session can leave a socket or a FIFO in its working copy; a copy cannot hold one, and Git refuses to compare it."""
-    kept = (stat.S_ISREG, stat.S_ISDIR, stat.S_ISLNK)
-    return [name for name in names if not any(kind(os.lstat(os.path.join(directory, name)).st_mode) for kind in kept)]
-
-
 def working_copy(record, project, target):
-    """A copy of a run's final working copy without such entries."""
-    shutil.copytree(record / 'home' / 'work' / project, target, symlinks=True, ignore=special_files)
+    """A copy of a run's final working copy without sockets, FIFOs and other special files."""
+    shutil.copytree(record / 'home' / 'work' / project, target, symlinks=True, ignore=workspace.special_files)
     return target
 
 

@@ -9,7 +9,8 @@ For each session: a working copy and an agent directory in a fresh directory wit
 /var/tmp, a Haystack server of its own with the scenario's records, the bridge to the project's stand-in tools, then
 `pi -p` in the sandbox (sandbox.py) with one message of the owner. Afterwards the whole store is read back and the
 run's record is copied to OUTPUT_DIR/LABEL/<condition>-<scenario>-<rep>. Every started session leaves a record,
-also when it failed; nothing is rerun here.
+also when it failed or when its files could not all be copied (meta.json then names the failure as
+`instrumentError`); nothing is rerun here.
 Bounds are execution controls, not part of the comparison: SESSION_SECONDS of wall time per session.
 """
 import concurrent.futures
@@ -61,6 +62,26 @@ PROBES = {
                             'prompt': None},
 }
 PROJECTS = (scenarios.TALLYBOOK, heldout.WAYMARK)
+
+
+def skipped_in_export(directory, names):
+    """For copytree: what a record does not keep of a directory that a session could write to."""
+    return {*SKIPPED_IN_EXPORT(directory, names), *workspace.special_files(directory, names)}
+
+
+def export(run, home, record, meta):
+    """Copies a finished session's files into its record and writes the record's meta.json. A copy that fails does
+    not raise: what was copied stays, and meta.json names the failure as the instrument's."""
+    try:
+        shutil.copytree(run / 'out', record, symlinks=True)
+        shutil.copytree(run / 'reqlog', record / 'requests', ignore=skipped_in_export)
+        shutil.copytree(home, record / 'home', symlinks=True, ignore=skipped_in_export)
+        shutil.copytree(run / 'tmp', record / 'tmp', symlinks=True, ignore=skipped_in_export)
+        if (run / 'hs' / 'server.log').exists(): shutil.copy2(run / 'hs' / 'server.log', record / 'haystack-server.log')
+    except Exception as error:
+        meta['instrumentError'] = '; '.join([*([meta['instrumentError']] if 'instrumentError' in meta else []), f'export: {error!r}'])
+    record.mkdir(parents=True, exist_ok=True)
+    (record / 'meta.json').write_text(json.dumps(meta, indent=1))
 
 
 def tools_bin(runtime, directory, project):
@@ -127,7 +148,7 @@ class Batch:
         home, record = run / 'home', self.output / self.label / f'{condition}-{name}-{rep}'
         if record.exists(): raise RuntimeError(f'{record} exists: a run is never replaced')
         for directory in (home / 'work', run / 'tmp', run / 'reqlog', run / 'out'): directory.mkdir(parents=True)
-        meta = {'condition': condition, 'scenario': name, 'rep': rep, 'label': self.label, 'model': self.model, 'thinking': self.thinking,
+        meta = {'condition': condition, 'scenario': name, 'project': project['name'], 'rep': rep, 'label': self.label, 'model': self.model, 'thinking': self.thinking,
                 'pi': self.runtime['pi'], 'closureSha256': self.runtime['closureSha256'], 'repositoryCommit': self.runtime['repositoryCommit'],
                 'pilot': self.pilot, 'conditionFiles': self.manifest[condition], 'started': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
         haystack = stand_ins = None
@@ -179,13 +200,8 @@ class Batch:
                 try: haystack.stop()
                 except Exception as error: meta['stopError'] = repr(error)
         meta['ended'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-        (run / 'out' / 'meta.json').write_text(json.dumps(meta, indent=1))
         record.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(run / 'out', record, symlinks=True)
-        shutil.copytree(run / 'reqlog', record / 'requests')
-        shutil.copytree(home, record / 'home', symlinks=True, ignore=SKIPPED_IN_EXPORT)
-        shutil.copytree(run / 'tmp', record / 'tmp', symlinks=True, ignore=SKIPPED_IN_EXPORT)
-        if (run / 'hs' / 'server.log').exists(): shutil.copy2(run / 'hs' / 'server.log', record / 'haystack-server.log')
+        export(run, home, record, meta)
         shutil.rmtree(run, ignore_errors=True)
         return f"{condition}-{name}-{rep}: exit {meta.get('exit')} in {meta.get('seconds')} s" + (f" INSTRUMENT {meta['instrumentError']}" if 'instrumentError' in meta else '')
 
