@@ -1544,5 +1544,46 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     yield ()
   }}.unsafeRunSync() }
 
+  // ---- A finish that finds its artifact publishing, at the route (slice M-R1, owner decision Q354). ----
+
+  test("a finish that finds its artifact publishing and whose recovery the store fails is answered 503 unavailable with Retry-After 5, whatever the class, and the artifact stays publishing; the finish made again completes it and is answered the conflict, and the one after it the ready artifact") { leg.resource.use { f => failingApp(f).flatMap { (faults,h) =>
+    val content = Exact.utf8("left publishing")
+    def finish(id: String): Request[IO] = command(wire.Command.FinishUpload(id),Some(f.token))
+    /** The status, the failure's code and the Retry-After of a finish of `id`. */
+    def answered(id: String): IO[(Int,Option[wire.ErrorCode],Option[String])] = h.app.run(finish(id)).flatMap { response =>
+      response.as[String].map { text =>
+        (response.status.code,
+          scala.util.Try(CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)).result).toOption.collect { case wire.Result.Error(failure) => failure.code },
+          response.headers.headers.find(_.name == CIString("Retry-After")).map(_.value))
+      }
+    }
+    /** An upload with all its bytes that a publication marked `publishing` and left there. */
+    val left: IO[String] = for
+      a <- f.artifacts.init(f.identity,InitUpload("left",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry("a.txt",false,content.length,SecretCodec.sha256(content))),None,Vector.empty,None,None))
+      _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"a.txt",0,content,SecretCodec.sha256(content))
+      _ <- f.metadata.transaction(_.put(a.artifact.copy(state=UploadState.Publishing)))
+    yield a.artifact.id
+    def state(id: String): IO[Option[UploadState]] = f.metadata.transaction(_.artifact(id).map(_.state))
+    for
+      // The units of a recovering finish that nothing fails: the last of them is the recovery's.
+      first <- left
+      units <- faults.units *> h.app.run(finish(first)).flatMap(_.body.compile.drain) *> faults.units.map(_.count(_.startsWith("metadata.")))
+      _ <- IO(assert(units >= 3,s"a recovering finish's units: $units"))
+      _ <- StoreFaults.classes.traverse_ { cause => for
+        id <- left
+        _ <- faults.fail("metadata",cause,FaultPoint.Refused,units-1)
+        refused <- answered(id)
+        between <- state(id)
+        again <- answered(id)
+        done <- answered(id)
+        after <- state(id)
+        _ <- IO {
+          assertEquals((refused,between),((503,Option[wire.ErrorCode](wire.ErrorCode.Unavailable),Option("5")),Option(UploadState.Publishing)),cause.getMessage)
+          assertEquals((again,done,after),((409,Option[wire.ErrorCode](wire.ErrorCode.StateConflict),Option.empty[String]),(200,Option.empty[wire.ErrorCode],Option.empty[String]),Option(UploadState.Ready)),cause.getMessage)
+        }
+      yield () }
+    yield ()
+  }}.unsafeRunSync() }
+
 final class HttpMemorySuite extends HttpContract(MemoryLeg)
 final class HttpPostgresSuite extends HttpContract(PostgresLeg)
