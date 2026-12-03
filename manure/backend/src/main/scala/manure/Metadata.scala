@@ -61,8 +61,11 @@ trait MetadataReads:
     * whose expiry is at or before `now` and every artifact in `uploading`, as the store holds them when the call
     * reads. A store may answer more, up to every id. Fewer than `limit` are answered only when no id that has to be
     * answered follows the last one. The caller judges each artifact again, in a unit of its own and by its own
-    * clock: an id answered needlessly costs that unit and nothing else, and an artifact that becomes due after the
-    * call is answered by a later one. */
+    * clock: an id answered needlessly costs that unit and nothing else. A pass deletes what was due when its page
+    * was read. What becomes due during a pass (an expiry that passes after the page) is deleted by that pass or by
+    * the next, by the store's choice: a store that answers every id has it judged in that pass, one that answers
+    * only what may be due answers it at the next. It is refused to every reader from its expiry on either way,
+    * whatever the sweeper has done. */
   def due(after: Option[String], limit: Int, now: Double): Vector[String]
   def catalogue(selection: CataloguePolicy.Selection): Vector[Artifact]
   def externalPassword(id: String): Option[ExternalPasswordSecret]

@@ -885,6 +885,52 @@ abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
       // Nine due, two a call: five units; the three that became due after the first unit wait for the next pass.
       parts => assertEquals(parts,(5,(0,3,3),2,0)))
   }
+  /** Two ready artifacts on one page, the first expired and the second expiring a second later, with the clock moved
+    * past the second's expiry after the page was read: which of the two the pass left stored and what it says it
+    * removed, what a reader of the second is answered then (its information, its file), what the next pass
+    * removes, and whether the second is stored after it. */
+  private def crossed(f: BackendFixture): IO[((Boolean,Boolean),Int,(String,String),Int,Boolean)] = Semaphore[IO](1L).flatMap { gate =>
+    val calls = new StoreCalls(f.metadata)
+    val service = new Artifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+    def ready(seconds: Int): IO[Artifact] = for
+      initialized <- f.artifacts.init(f.identity,request().copy(expiresInSeconds=Some(seconds)))
+      _ <- f.artifacts.putChunk(f.identity,initialized.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
+      a <- f.artifacts.finish(f.identity,initialized.artifact.id)
+    yield a
+    def answered[A](work: IO[A]): IO[String] = work.attempt.map(_.fold({ case e: DomainError => e.code; case e => throw e },_ => "served"))
+    for
+      first <- ready(60)
+      second <- ready(62)
+      _ <- IO { f.clock.now += 61 }
+      _ <- calls.afterNextRead(IO { f.clock.now += 2 })
+      removed <- service.sweep()
+      stored <- (f.metadata.read(_.artifact(first.id).nonEmpty),f.metadata.read(_.artifact(second.id).nonEmpty)).tupled
+      reader <- (answered(f.artifacts.info(f.identity,second.id)),answered(f.artifacts.openContent(second.id,"資料/file.txt",None,None,Some(f.identity)).use(_ => IO.unit))).tupled
+      next <- service.sweep()
+      after <- f.metadata.read(_.artifact(second.id).nonEmpty)
+    yield (stored,removed,reader,next,after)
+  }
+  test("an expiry that passes during a pass, after its page was read: a store that answers every id deletes the artifact in that pass, a store that answers only what may be due leaves it to the next pass, which deletes it; it is refused to every reader from its expiry on either way") {
+    // The leg's store answers every id, and the artifact's unit judges by the clock as it is then: as at the base.
+    assertEquals(BackendFixture.resource(postgres).use(crossed).unsafeRunSync(),((false,false),2,("not-found","not-found"),0,false))
+    if !postgres then
+      assertEquals(BackendFixture.memory(MemoryChoices(dueOnly=true,part=None)).use(crossed).unsafeRunSync(),((false,true),1,("expired","not-found"),1,false))
+  }
+  test("a finish that finds the artifact publishing and whose recovery the store fails answers state-conflict, whatever the class, as it answers every recovery, and leaves the artifact publishing; a later finish completes it") { run { f => failing(f).flatMap { (faults,service) =>
+    StoreFaults.classes.traverse_ { cause => for
+      a <- staged(f)
+      // The unit that marks it ready is refused: publishing, with its tree published.
+      _ <- faults.fail("metadata",cause,FaultPoint.Refused,2)
+      _ <- raises(cause,service.finish(f.identity,a.id))
+      // The recovering finish: its lookup, then the recovery's unit, which the store fails as well.
+      _ <- faults.fail("metadata",cause,FaultPoint.Refused,1)
+      _ <- fails("state-conflict",service.finish(f.identity,a.id))
+      left <- stored(f,a.id)
+      _ <- fails("state-conflict",service.finish(f.identity,a.id))
+      done <- service.finish(f.identity,a.id)
+      _ <- IO(assertEquals((left,done.state),(Option(UploadState.Publishing),UploadState.Ready),cause.getMessage))
+    yield () }
+  }}}
   test("the limits against a store's bound on what one unit of work changes: the defaults fit the bound of the design, and a limit that lets one artifact's receipts, one artifact's grants or one manifest pass it is refused config") {
     val limits = Limits()
     limits.within(UnitBound.Engine)

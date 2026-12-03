@@ -2792,6 +2792,7 @@ work, on both stores (`StoreFaults` in `StoreProbes.scala`):
 | A file's second unit (`Http.serveFile`) | no `503` can be answered: the head (`200`, `Content-Length`) was sent after the first unit, and the file is opened when the body is read. A failure there, of any class, ends the body, of which nothing arrives, and no `Retry-After` was sent. The route as it stood; whether it should open before it answers is the owner's | `HttpContract` |
 | The account plane | `503 unavailable`; on the sign-in route with the protocol's `Retry-After` and no cookie, also when the session was made behind a lost answer; on its other routes without `Retry-After`, as before the slice; a refused sign-out leaves the session live | `AccountHttpContract` |
 | A publication, a deletion | the failure is raised as the store gave it and the state is the crash window's: `uploading` or `publishing` (the next `finish` answers `state-conflict` once and completes), an artifact as it was, or one deleted with its trees left to the cleaner | `ArtifactsContract` |
+| A finish that finds the artifact `publishing` | recovers it and answers `state-conflict` whatever the recovery raised, a failure of the store of any class included, as at the base: the artifact stays `publishing`, and a later finish completes it. Whether this path should answer `503` is the owner's | `ArtifactsContract` |
 | The sweeper | the pass ends at the deletion that failed, before the grants' sweep and the cleaner; the next pass makes it | `ArtifactsContract` |
 | A start | one line, `manure failure stage=… code=<the class's code> error=StorageFailure …`, at `database` (the observation), `schema`, `start` (the unit of the binding, which no stage names), `auth`, `reconcile` and `projection`; the next start succeeds | `RuntimeContract` |
 | The indexing worker | `conflict-with-writer` at a unit of a claimed job: made again at once, the job is published; any other class ends the attempt; a refused claim costs the job nothing | `SearchContract` |
@@ -2829,7 +2830,11 @@ every unit that writes, the imperative and the indexing dispatcher, and the clea
 store and stays a unit that may write, asking for `ids`: it removes every tree no artifact names, so it must be
 ordered after every unit that could name one. A page of `due` or of `ids` is shorter than asked only when nothing
 that has to be answered follows; the sweeper's unit for an id reads the artifact again and judges it by its own
-clock, as before.
+clock, as before. A pass deletes what was due when its page was read. What becomes due during a pass (an expiry
+that passes after the page) is deleted by that pass or by the next, by the store's choice: PostgreSQL, which
+answers every id, has it judged in that pass, as at the base; a store that answers only what may be due answers
+it at the next pass (the design's 2.2). It is refused to every reader from its expiry on either way, whatever the
+sweeper has done; a case crosses an expiry after the page on both.
 
 ### 14.3 The sentences
 
@@ -2982,5 +2987,10 @@ place, and the three behaviours pinned as designed) (`mutations/summary.txt`).
 - `MemoryMetadata.indexing.read` runs as a unit of the in-memory store that may write, as before.
 - `HttpContract` is still not under `DerivationsOutsideUnits` (the design's section 16 leaves that to S2-MT); the
   cases this slice added to it are not either.
-- On the shared legs, a case that builds its own `Artifacts` over a semaphore runs the single gate over the shared
-  lease: the case's text says so.
+- **Left for S2-MT: the constructor shapes the existing cases call.** `Artifacts` over a semaphore and `Accounts`
+  without `LaterParts` stay, since cases that existed build them. A kept shape hides two choices of the wiring:
+  which failures are the store's own (the shape knows the four classes, not the wiring's failure type), and the
+  gate's kind (on the shared legs such a case runs the single gate over the shared lease). The fixture's own
+  services, the hand-built starts included, take the wiring's `LaterParts` and the leg's gate; the shape of
+  `Artifacts` over a `Gate` without `LaterParts`, which only this slice's lines used, is gone. S2-MT rewrites the
+  fixture and removes the two that are left.

@@ -198,8 +198,8 @@ object BackendFixture:
     faults = new TestFaults
     payloads = new FilesystemPayloads(root,cfg.limits)
     // The fixture's own service fails a call of the payloads made outside the gate's side for it ([[GatedPayloads]]).
-    service = new Artifacts(repo,new GatedPayloads(payloads,gate),cfg.limits,clock,auth,lease,gate,faults)
-    _ <- Resource.eval(new Accounts(repo,auth).initialize() *> service.initialize())
+    service = new Artifacts(repo,new GatedPayloads(payloads,gate),cfg.limits,clock,auth,lease,gate,faults,wired)
+    _ <- Resource.eval(new Accounts(repo,auth,wired).initialize() *> service.initialize())
   yield BackendFixture(cfg,cfg.dataDir,root,lease,auth,auth.authenticate(token).get,auth.authenticate(otherToken).get,clock,faults,repo,service,payloads,token,transactions,index,stores.search,backend)
   private def postgresSearch(config: Config): PostgresSearch = new PostgresSearch(PostgresSearch.retrieval(config),new SearchProjection(config))
   private final class PostgresBackend(database: JdbcDatabase,transactions: JdbcTransactions,lease: RootLease) extends StoreBackend:
@@ -250,8 +250,8 @@ object BackendFixture:
         new PostgresRootBinding(database,transactions,index)))
       gate <- Resource.eval(Semaphore[IO](1L))
       auth = new Auth(config.users,config.accounts)
-      artifacts = new Artifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,auth,files.lease,gate,NoFaults)
-      accounts = new Accounts(stores.metadata,auth)
+      artifacts = new Artifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,auth,files.lease,Gate.single(gate),NoFaults,wired)
+      accounts = new Accounts(stores.metadata,auth,wired)
       search = new Search(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),None)
       _ <- Resource.eval(Main.startup(config,true,None,files,stores.binding,accounts,artifacts,stores.search,lines))
     yield Started(artifacts,search,new SearchWorker(stores.search.indexing,None,config.embedding),stores.metadata,accounts)
@@ -304,6 +304,9 @@ object BackendFixture:
     * services over one `MemoryStore`, of which the start is a client while it runs, then `Main.startup`. The services
     * and the start use the store's ports as `around` hands them on. */
   private val standardError: String => IO[Unit] = line => IO(System.err.println(line))
+  /** What the graph binds for a later part's failure: the wiring's word on its store's failures, to standard error.
+    * The services the fixture builds by hand take it, as the graph's do. */
+  private val wired: LaterParts = manure.plugins.StorageWiring.laterParts(line => System.err.println(line))
   private def memoryService(store: MemoryStore,config: Config,recover: Boolean,authority: Option[RootAuthorityProvider],
     around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] = for
     process <- Resource.eval(IO(kinds.get))
@@ -319,8 +322,8 @@ object BackendFixture:
     stores = around(StartStores(memory,memory.search,new MemoryRootBinding(store,lease)))
     metadata = stores.metadata
     auth = new Auth(config.users,config.accounts)
-    artifacts = new Artifacts(metadata,new FilesystemPayloads(root,config.limits),config.limits,SystemDomainClock,auth,lease,gate,NoFaults)
-    accounts = new Accounts(metadata,auth)
+    artifacts = new Artifacts(metadata,new FilesystemPayloads(root,config.limits),config.limits,SystemDomainClock,auth,lease,gate,NoFaults,wired)
+    accounts = new Accounts(metadata,auth,wired)
     search = new Search(stores.search,lease,config,auth,SystemDomainClock,new SearchProjection(config),models)
     _ <- Resource.eval(Main.startup(config,recover,authority,files,stores.binding,accounts,artifacts,stores.search,lines))
   yield Started(artifacts,search,new SearchWorker(stores.search.indexing,models,config.embedding),metadata,accounts)
