@@ -114,7 +114,7 @@ function payloadParts(payload) {
 }
 
 /** Checks the one request of a run and reduces what the subject was sent to values that are equal across a cell. */
-function payloadProfile(payload, work, request) {
+function payloadProfile(payload, work, request, expectedTools) {
   if (DISCLOSING.test(work)) throw new Error(`Working directory discloses the experiment: ${work}`);
   const { system, conversation, tools, effort } = payloadParts(payload);
   if (system.trim() === '') throw new Error('The request has no leading system prompt');
@@ -123,7 +123,7 @@ function payloadProfile(payload, work, request) {
     throw new Error(`The conversation is not the scenario's request alone: ${conversation.map(message => `${message.role}:${textOf(message.content).slice(0, 60)}`).join(' | ')}`);
   }
   const names = tools.map(tool => tool.name).sort();
-  if (names.join(',') !== EXPECTED_TOOLS.join(',')) throw new Error(`Declared tools differ from the protocol's: ${names.join(',')}`);
+  if (names.join(',') !== expectedTools.join(',')) throw new Error(`Declared tools differ from the protocol's: ${names.join(',')}`);
   if (payload.model !== MODEL) throw new Error(`The request names model ${payload.model}`);
   const tested = tools.filter(tool => TESTED_TOOLS.includes(tool.name)).sort((left, right) => left.name.localeCompare(right.name));
   return { requestModel: payload.model, effort, specification: specificationShape(tested), systemChars: system.length, systemSha256: hash(system.split(work).join('<CWD>')),
@@ -173,6 +173,10 @@ async function run(scenario, rep) {
   const state = { turn: 1, turnRequests: 0, turnStart: 0, admitted: 0, answered: 0, gated: false };
   // The tools whose call ends the session: the scenario's, and those of its alternatives and first steps.
   const awaited = new Set([scenario, ...(scenario.alternatives ?? []), ...(scenario.firstSteps ?? [])].map(item => item.tool));
+  // A one-turn scenario that asks for a tool the arm declares late stands for a session opened with a gated run in
+  // its store: the tool is declared before the first request, as the arm's code does when it opens such a session.
+  const openedWith = prelude === undefined ? UNDECLARED.filter(name => awaited.has(name)) : [];
+  const expectedTools = [...EXPECTED_TOOLS, ...openedWith].sort();
   const replies = () => manager.getBranch().filter(entry => entry.type === 'message' && entry.message.role === 'assistant').map(entry => entry.message);
   const lastTurn = () => prelude === undefined || state.turn === 2;
   const called = () => lastTurn() && replies().slice(state.turnStart).some(reply => reply.content.some(part => part.type === 'toolCall' && awaited.has(part.name)));
@@ -198,15 +202,17 @@ async function run(scenario, rep) {
   try {
     const opened = await openSession(manager, work, guard, error => { const text = String(error.error ?? error); if (!text.includes(STOPPED)) result.errors.push(`extension: ${text.slice(0, 300)}`); });
     session = opened.session; result.api = opened.api;
-    result.activeTools = session.getActiveToolNames().sort();
     const registered = session.getAllTools().map(tool => tool.name);
-    if (session.model.id !== MODEL || session.thinkingLevel !== thinking || result.activeTools.join(',') !== EXPECTED_TOOLS.join(',') || UNDECLARED.some(name => !registered.includes(name))) throw new Error(`Session configuration mismatch: ${session.model.id} ${session.thinkingLevel} [${result.activeTools}]`);
+    const startsWith = session.getActiveToolNames().sort().join(',');
+    if (openedWith.length > 0) { session.setActiveToolsByName([...session.getActiveToolNames(), ...openedWith]); result.openedWith = openedWith; }
+    result.activeTools = session.getActiveToolNames().sort();
+    if (session.model.id !== MODEL || session.thinkingLevel !== thinking || startsWith !== EXPECTED_TOOLS.join(',') || result.activeTools.join(',') !== expectedTools.join(',') || UNDECLARED.some(name => !registered.includes(name))) throw new Error(`Session configuration mismatch: ${session.model.id} ${session.thinkingLevel} [${result.activeTools}]`);
     const first = prelude === undefined ? scenario.request : prelude.request;
     await session.prompt(first); await settle(session);
     if (payloads.length !== 1) throw new Error(`Expected a first request, saw ${payloads.length}`);
     // Written before it is checked: a request the check refuses is what one needs to read.
     writeFileSync(join(directory, 'first-request.json'), JSON.stringify(payloads[0], null, 1));
-    const { tested, ...profile } = payloadProfile(payloads[0], work, first);
+    const { tested, ...profile } = payloadProfile(payloads[0], work, first, expectedTools);
     result.profile = profile;
     writeFileSync(join(output, `tools-${profile.toolsSha256.slice(0, 12)}.json`), JSON.stringify(tested, null, 1));
     if (prelude !== undefined && !DRY) {
