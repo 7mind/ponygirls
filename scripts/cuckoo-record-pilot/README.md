@@ -1149,6 +1149,7 @@ one. Found after the batch was seen; it may be chance (two-sided Fisher probabil
 Change, registered before any run. A confirmation cell: sonnet/medium, `tools-builtins`, scenario `h1` only, 36
 sessions per arm, arms A and D1 from the frozen copies of batch 3, at the same time. D1 is adopted unless its
 sessions with an entry of its own for every stated objective by its turn are fewer than arm A's by more than 5 of
-36. With the rates of batch 3 that guard rejects a description that changes nothing about once in 18 times and
-keeps one with batch 3's difference about once in 10. If D1 is not adopted, the shipped description stays. The
-guard is the experimenter's addition to the owner's reading (Q353) and can only keep the shipped text.
+36. By the binomial distribution with the rates of batch 3 (20 of 24, and 13 of 24), that guard rejects a
+description that changes nothing once in 25 times and keeps one with batch 3's difference once in 11. If D1 is not
+adopted, the shipped description stays. The guard is the experimenter's addition to the owner's reading (Q353) and
+can only keep the shipped text.
