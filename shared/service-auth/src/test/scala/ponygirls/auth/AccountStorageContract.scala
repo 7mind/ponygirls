@@ -233,7 +233,7 @@ abstract class AccountStorageContract extends munit.FunSuite {
     withEffects(serviceRules, told) { (storage, _) =>
       val secret = "configured.synthetic-managed-secret"
       val managed = ManagedToken("11111111-2222-4333-8444-555555555555", "alice", Secrets.digest(secret), "Managed by configuration", Vector("read", "raw"))
-      storage.transaction(_.install(None, declared, users, Some(Vector(managed)))).unsafeRunSync()
+      storage.transaction(_.install(imperativeAccountsOn = false, declared, users, Some(Vector(managed)))).unsafeRunSync()
       val session = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None)).unsafeRunSync().session
       // The reads: the grant by the secret and by the credential, and live by the kind.
       val (bySecret, byCredential, sessionLive, tokenLive, crossed) = storage.read { reads =>
@@ -259,7 +259,7 @@ abstract class AccountStorageContract extends munit.FunSuite {
       assertEquals(storage.transaction(store => (store.pin(users, session.credential), store.browser(users, session.secret))).unsafeRunSync(), (false, None))
       assertEquals(told.all, Vector("installing", s"sessionEnded:alice:${session.credential.tokenId}"))
       // The installation that lists no token removes the managed one; the issued one stays.
-      storage.transaction(_.install(None, declared, users, Some(Vector.empty))).unsafeRunSync()
+      storage.transaction(_.install(imperativeAccountsOn = false, declared, users, Some(Vector.empty))).unsafeRunSync()
       assertEquals(storage.read(store => (store.grant(users, secret), store.tokens("alice").map(_.id))).unsafeRunSync(), (None, Vector(issued.token.id)))
       // A view that wraps a store and states nothing of an operation refuses it: it must pass the call on.
       val wrapped = storage.transaction { store =>
@@ -268,7 +268,7 @@ abstract class AccountStorageContract extends munit.FunSuite {
           def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = store.issue(users, session, name)
         }
         Vector[() => Any](() => view.live(users, session.credential), () => view.grant(users, secret), () => view.pin(users, session.credential), () => view.endSession(users, session.credential),
-          () => view.lockOwners(Vector("alice"), Vector.empty), () => view.install(None, declared, users, None), () => view.sessions(() => users))
+          () => view.lockOwners(Vector("alice"), Vector.empty), () => view.install(imperativeAccountsOn = false, declared, users, None), () => view.sessions(() => users))
           .map(call => scala.util.Try(call()).failed.toOption.map(_.getClass.getSimpleName))
       }.unsafeRunSync()
       assertEquals(wrapped.distinct, Vector(Some("UnsupportedOperationException")))
@@ -285,13 +285,13 @@ abstract class AccountStorageContract extends munit.FunSuite {
       // An installation whose effect throws installs nothing, by each of the store's installations: no fingerprint
       // (the sign-in is refused) and no token.
       told.failInstalling = true
-      failed(storage.transaction(_.install(None, declared, users, managed)))
+      failed(storage.transaction(_.install(imperativeAccountsOn = false, declared, users, managed)))
       failed(storage.transaction(_.installDeclared(declared, users)))
       failed(own(checked, declared, None))
       unauthorized()
       assertEquals((told.installations, storage.read(store => (store.bearer(users, secret), store.tokens("alice"))).unsafeRunSync()), (3, (None, Vector.empty)))
       told.failInstalling = false
-      storage.transaction(_.install(None, declared, users, managed)).unsafeRunSync()
+      storage.transaction(_.install(imperativeAccountsOn = false, declared, users, managed)).unsafeRunSync()
       own(checked, declared, None).unsafeRunSync()
       assertEquals((told.installations, storage.read(_.bearer(users, secret)).unsafeRunSync().map(_.tokenId)), (5, Some("cfg-a")))
       val session = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None)).unsafeRunSync().session
@@ -326,13 +326,13 @@ abstract class AccountStorageContract extends munit.FunSuite {
       val alice = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, None)).unsafeRunSync().session
       val (ivan, judy) = (member("ivan"), member("judy"))
       // The accounts on, by both installations: nothing ends.
-      storage.transaction(_.install(Some(settings), declared, users, None)).unsafeRunSync()
+      storage.transaction(_.install(imperativeAccountsOn = true, declared, users, None)).unsafeRunSync()
       own(checked, declared, Some(settings)).unsafeRunSync()
       assertEquals((live(ivan), live(judy), live(alice), told.ended), (true, true, true, Vector.empty))
       // It is not given whether they are on: refused, and nothing ends.
       refused("config")(storage.transaction(_.installDeclared(declared, users)))
       // The accounts off, by install: the sessions of both imperative accounts end, the declared user's stays.
-      storage.transaction(_.install(None, declared, users, None)).unsafeRunSync()
+      storage.transaction(_.install(imperativeAccountsOn = false, declared, users, None)).unsafeRunSync()
       assertEquals((live(ivan), live(judy), live(alice)), (false, false, true))
       assertEquals(told.ended.toSet, Set(s"sessionEnded:ivan:${ivan.credential.tokenId}", s"sessionEnded:judy:${judy.credential.tokenId}"))
       // And by the storage's own installation: a session made since, by a process that has the accounts on.
@@ -388,7 +388,7 @@ abstract class AccountStorageContract extends munit.FunSuite {
   test("sessionEnded is told by the unit that removed the session and by no unit after it: after a sign-out by the credential, a sign-out by the secret finds no session, and a sign-in that presents it, a revocation, an installation and its sweep remove nothing of it and tell nothing; each session is told once, by the unit that removed it") {
     val told = new Told
     withEffects(AccountRules.standard.copy(installation = AccountInstallation.Sweeping), told) { (storage, _) =>
-      storage.transaction(_.install(None, declared, users, None)).unsafeRunSync()
+      storage.transaction(_.install(imperativeAccountsOn = false, declared, users, None)).unsafeRunSync()
       def signIn(previous: Option[String]): AccountLogin = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, previous)).unsafeRunSync()
       val (ended, kept) = (signIn(None).session, signIn(None).session)
       def of(session: AccountSession): String = s"sessionEnded:alice:${session.credential.tokenId}"
@@ -401,7 +401,7 @@ abstract class AccountStorageContract extends munit.FunSuite {
       assertEquals(after.replaced, None)
       storage.transaction(_.sessions(() => users).revokeSessions("alice", Some(kept.credential))).unsafeRunSync()
       assertEquals(told.ended, Vector(of(ended), of(after.session)), "the revocation removed the one session that was neither kept nor gone")
-      storage.transaction(_.install(None, declared, users, None)).unsafeRunSync()
+      storage.transaction(_.install(imperativeAccountsOn = false, declared, users, None)).unsafeRunSync()
       storage.transaction(_.logout(users, kept.secret)).unsafeRunSync()
       assertEquals(told.ended, Vector(of(ended), of(after.session), of(kept)))
       assertEquals(storage.read(store => Vector(ended, after.session, kept).map(session => store.browser(users, session.secret))).unsafeRunSync(), Vector(None, None, None))

@@ -50,6 +50,10 @@ object ImperativeAccountSql {
     */
   def directory(c: Connection, settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser] =
     accounts(c, settings, declared, DirectoryRead, DirectoryRead, Derived.none, Clock.systemUTC()).directory
+  /** `directory`, given whether the imperative accounts are on in place of their settings, of which the directory asks
+    * nothing else: for an installation, which is given the switch (`AccountSql.install`). The same one query, no lock. */
+  private[auth] def directory(c: Connection, imperativeAccountsOn: Boolean, declared: DeclaredDirectory): Vector[AccountUser] =
+    ImperativeAccounts.directory(new PostgresImperativeUsers(c), imperativeAccountsOn, declared)
 
   /** `ImperativeAccounts.administrator` on this connection: the account's effective admin flag, read in the caller's
     * transaction without locks. */
