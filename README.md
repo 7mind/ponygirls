@@ -217,11 +217,9 @@ nix run .#haystack-cli -- --help
 
 The configured CLI wrappers installed by enabled Home Manager modules supply lazy
 URL/token-file defaults without reading credentials for help or overriding runtime sources. Haystack's wrapper
-also passes `--allow-http` when the configured URL is spelled `http://127.0.0.1`, `http://localhost` or
+also passes `--allow-http` only when the configured URL is spelled `http://127.0.0.1`, `http://localhost` or
 `http://[::1]` (lower case), with or without a port and with or without a trailing slash, which the CLI refuses
-without the flag. It does not for any other spelling, and an explicit `--url` (whatever its value) or a runtime
-`HAYSTACK_URL` that is not the configured string gets no flag from it: the caller passes `--allow-http` as
-before. Human account cookies
+without the flag. Human account cookies
 are separate from bearer credentials. Chronicle's bearer read/ingest commands use
 explicit `--auth bearer`; Haystack documents its `--auth token|session` selection.
 Private CLI state is not automatically exposed to agent sandboxes: use a separate
@@ -250,8 +248,8 @@ beside the modules, not in these packages:
 | Manure (`nix/hm/manure.nix`) | `nix/hm/manure/context.md` | `manure` (`manure/skill/SKILL.md`) | `nix/hm/manure/listing.txt` |
 
 For Haystack, Pi also declares the tools that only read (`get`, `search`, `retrieve`) to the model without
-`tool_search`, and `nix/hm/pi.nix` adds them to the default of `pi.subagentsAllowedTools` while the MCP registry has
-the `haystack` server; `put` stays behind `tool_search`. The record
+`tool_search`, and `nix/hm/pi.nix` adds them to the default of `pi.subagentsAllowedTools` when the Haystack client
+is enabled; `put` stays behind `tool_search`. The record
 types these texts ask agents to write are described in [`haystack/docs/record-types.md`](haystack/docs/record-types.md).
 
 ---
@@ -921,12 +919,11 @@ Haystack and Manure.
   `homeManagerModules.chronicle` configures MCP access and the opt-in Linux
   systemd user collector; it is also included in `dev-llm`. With MCP access
   it contributes an AGENTS.md section, the skill `recall-sessions` and the
-  line Pi lists the server by; outside `dev-llm` each is contributed only
-  where the composition declares its option as an option of its own, as
-  that module's `tools.nix` (`assetBundles`) and `pi.nix`
-  (`pi.mcpServerOverrides`) declare them. In Pi the
-  server's Authorization header falls back to the configured `tokenFile`
-  when neither a runtime `CHRONICLE_TOKEN` nor a runtime
+  line Pi lists the server by; outside `dev-llm` each is contributed where
+  the composition has the option it is contributed to (`assetBundles` of
+  that module's `tools.nix`, `pi.mcpServerOverrides` of its `pi.nix`). In
+  Pi the server's Authorization header falls back to the configured
+  `tokenFile` when neither a runtime `CHRONICLE_TOKEN` nor a runtime
   `CHRONICLE_TOKEN_FILE` is nonempty, so a direct `pi` launch connects
   without `chronicle-run`; Claude Code and Codex still take the token from
   their environment (`chronicle-run`, yolo).

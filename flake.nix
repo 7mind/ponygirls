@@ -141,13 +141,15 @@
             # ast_grep_search tool by default, the least-privilege
             # codegraph default only when a `codegraph` MCP server is
             # configured (never from yolo/codegraph-bootstrap state), and
-            # Haystack's three read tools only when a `haystack` one is. Minimal
+            # Haystack's three read tools only when the Haystack client is
+            # enabled and its server is in the registry. Minimal
             # evalModules with narrow leaf stubs only — never a full machine
             # config — so the conditional default cannot enable unrelated
             # options or recurse into the HM config.
-            evalAllowedTools = mcpServers: piExtra: (nixpkgs.lib.evalModules {
+            evalAllowedTools = evalAllowedToolsWith [ ];
+            evalAllowedToolsWith = clientModules: mcpServers: piExtra: (nixpkgs.lib.evalModules {
               specialArgs = { pkgs = import nixpkgs { inherit system; }; };
-              modules = [
+              modules = clientModules ++ [
                 ./nix/hm/pi.nix
                 ({ lib, ... }: {
                   options.assertions = lib.mkOption { type = lib.types.listOf lib.types.attrs; default = [ ]; };
@@ -179,10 +181,18 @@
             wildcardOverride = evalAllowedTools { codegraph = { command = "/bin/false"; }; } { subagentsAllowedTools = [ "mcp__codegraph__*" ]; };
             haystackServer = { haystack = { url = "http://127.0.0.1:47328/mcp"; }; };
             haystackReadGrant = [ "mcp__haystack__get" "mcp__haystack__search" "mcp__haystack__retrieve" ];
-            haystackDefault = evalAllowedTools haystackServer { };
-            bothDefault = evalAllowedTools ({ codegraph = { command = "/bin/false"; }; } // haystackServer) { };
-            haystackDisabledOverride = evalAllowedTools haystackServer { subagentsAllowedTools = [ ]; };
-            haystackOwnOverride = evalAllowedTools haystackServer { subagentsAllowedTools = [ "mcp__haystack__get" ]; };
+            # The Haystack client as this default sees it: its enable option. Without this module the composition
+            # has no Haystack client at all, and a `haystack` entry in the registry is one registered by hand.
+            haystackClient = enabled: { lib, ... }: {
+              options.smind.hm.dev.llm.haystack.enable = lib.mkOption { type = lib.types.bool; default = enabled; };
+            };
+            haystackDefault = evalAllowedToolsWith [ (haystackClient true) ] haystackServer { };
+            bothDefault = evalAllowedToolsWith [ (haystackClient true) ] ({ codegraph = { command = "/bin/false"; }; } // haystackServer) { };
+            handRegisteredWithoutClient = evalAllowedTools haystackServer { };
+            handRegisteredClientDisabled = evalAllowedToolsWith [ (haystackClient false) ] haystackServer { };
+            enabledWithoutServer = evalAllowedToolsWith [ (haystackClient true) ] { } { };
+            haystackDisabledOverride = evalAllowedToolsWith [ (haystackClient true) ] haystackServer { subagentsAllowedTools = [ ]; };
+            haystackOwnOverride = evalAllowedToolsWith [ (haystackClient true) ] haystackServer { subagentsAllowedTools = [ "mcp__haystack__get" ]; };
             # HM-level wiring for subagentsWorktreeRoot: null by default,
             # absolute paths pass through as literal strings, and relative or
             # empty values trip the absolute-path assertion. Same narrow leaf
@@ -329,6 +339,11 @@
           assert wildcardOverride == [ "mcp__codegraph__*" ];
           assert haystackDefault == [ "ast_grep_search" ] ++ haystackReadGrant;
           assert bothDefault == [ "mcp__codegraph__codegraph_explore" "ast_grep_search" ] ++ haystackReadGrant;
+          # A `haystack` entry registered by hand grants nothing, with the client absent or disabled; nor does an
+          # enabled client whose server is not in the registry.
+          assert handRegisteredWithoutClient == [ "ast_grep_search" ];
+          assert handRegisteredClientDisabled == [ "ast_grep_search" ];
+          assert enabledWithoutServer == [ "ast_grep_search" ];
           assert haystackDisabledOverride == [ ];
           assert haystackOwnOverride == [ "mcp__haystack__get" ];
           assert builtins.all (asset: builtins.elem asset managedPiAssets) [ "AGENTS.md" "skills" "prompts" "models.json" "keybindings.json" ];
