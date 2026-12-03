@@ -46,6 +46,6 @@ private[clickhouse] final class ClickHouseChatStore(engine: ClickHouseEngine, sh
   def transaction[A](work: ChatTransaction => A): IO[A] =
     engine.write(view => work(new ClickHouseChatWrites(new ChatUnit(view, Some(view), shape, layout), view, shape, index, judged(view))))
   def read[A](work: ChatReads => A): IO[A] =
-    engine.read(view => work(new ClickHouseChatReads(new ChatUnit(view, None, shape, layout), shape, index, judged(view))))
+    engine.read(view => work(new ClickHouseChatReads(new ChatUnit(view, None, shape, layout), index, judged(view))))
   def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)
 }
