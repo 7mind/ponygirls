@@ -405,7 +405,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
     })
   }
 
-  test("an operation is one unit of the engine, and the adapter asks for the chat rows in a handful of statements: an attach, a post and a pull each send one opening read, read the room with its participants or the participant with its room in one statement, and commit one block") {
+  test("an operation is one unit of the engine, a pull two (the unit that reads its answer, and its step), and the adapter asks for the chat rows in a handful of statements: an attach, a post and each unit of a pull send one opening read, read the room with its participants or the participant with its room in one statement, and an attach, a post and a pull's step commit one block") {
     run(ClickHouseAdapter.database.flatMap(database => ClickHouseAdapter.recorded(database)).use { (engine, wire) =>
       def sent[A](operation: IO[A]): IO[List[String]] = IO(wire.requests.size).flatMap(before => operation *> IO(wire.requests.drop(before).map(ClickHouseStorageSuite.named)))
       def chat(statements: List[String]): List[String] = statements.filterNot(_.startsWith("index: "))
@@ -421,8 +421,11 @@ final class ClickHouseStorageSuite extends ChatSuite {
         _ = assertEquals(chat(attach), List("opening read", "several reads", "block", "read-back"), "the room, its head, the counter, the creator's identity and the participants in one statement")
         _ = assertEquals(chat(post), List("opening read", "several reads", "key of blabber.request", "block", "read-back"))
         _ = assertEquals(post.count(_.startsWith("index: ")) > 0, true, "the message's source is put through the index in the post's unit")
-        _ = assertEquals(waiting, List("opening read", "several reads", "block", "read-back"), "a pull whose cursor is the head reads no message")
-        _ = assertEquals(pull, List("opening read", "several reads", "range of blabber.message", "block", "read-back"))
+        // A pull is two units. The first only reads its answer: the opening read, the participant with its room in
+        // one statement and, where messages lie above the cursor, their range. The second is its step: the opening
+        // read, the rows it decides its pulls from in one statement, the block and the read-back.
+        _ = assertEquals(waiting, List("opening read", "several reads", "opening read", "several reads", "block", "read-back"), "a pull whose cursor is the head reads no message")
+        _ = assertEquals(pull, List("opening read", "several reads", "range of blabber.message", "opening read", "several reads", "block", "read-back"))
         _ = assertEquals(history, List("opening read", "several reads", "range of blabber.message"))
       } yield ()
     })
