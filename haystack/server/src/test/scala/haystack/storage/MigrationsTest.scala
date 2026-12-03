@@ -109,7 +109,9 @@ class MigrationsTest extends ContractSuite {
     _ <- legacy(db)
     _ <- db.transaction(c => Sql.update(c, "INSERT INTO schema_migrations(version) VALUES('9999-future')"))
     before <- snapshot(db)
-    _ <- expectFault(Migrations.initialize(db, Activity), "config")
+    unknown <- expectFault(Migrations.initialize(db, Activity), "config")
+    // The text of a refused schema, as every build has told it: the store is not retired, and no line says more.
+    _ = assertEquals(unknown.message, "unknown database migration")
     after <- snapshot(db); _ = assertEquals(after, before)
     versions <- db.transaction(c => Sql.rows(c, "SELECT version FROM schema_migrations ORDER BY version")(_.getString(1)))
     _ = assertEquals(versions, Vector("0001-initial", "0002-search", "0003-tags", "9999-future"))

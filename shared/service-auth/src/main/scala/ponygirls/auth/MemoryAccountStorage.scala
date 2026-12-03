@@ -106,7 +106,7 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     * composition ([[MemoryMonitor]]), in whose `unit` the whole installation runs and through which its failure
     * passes, and keeps or undoes them there. */
   def checked[S <: AccountSnapshot[S]](check: S => Unit): DeclaredInstallation[S] = DeclaredInstallation.Own(s =>
-    IO.blocking(unit(rows.transaction(imperativeUsers.transaction(preferences.transaction(store.installChecked(s.imperative, s.declared, s.users, None)(check(s))))))))
+    IO.blocking(unit(rows.transaction(imperativeUsers.transaction(preferences.transaction(store.installChecked(s.imperative.isDefined, s.declared, s.users, None)(check(s))))))))
   /** The reads of the rows for a caller that holds the monitor: a unit of work of another store of the composition (a
     * service's unit that judges its caller) reads the account rows through it, as the units that ended left them,
     * without opening a unit of this storage and without waiting for one. Each call is refused for a caller that does

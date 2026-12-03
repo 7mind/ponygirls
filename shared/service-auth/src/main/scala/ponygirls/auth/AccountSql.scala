@@ -88,18 +88,20 @@ sealed class AccountSqlOperations private[auth] (rules: AccountRules, effects: A
   /** The whole installation on the caller's connection (`AccountStore.install`): the directory lock, the shared
     * check of the declared ids and logins against the imperative accounts (`ImperativeAccountSql.installDeclared`),
     * then the reconciliation of `users` with the managed tokens and, under `AccountInstallation.Sweeping`, the sweep
-    * under the merged directory that `imperative` and `declared` give. Under the standard rules and without managed
-    * tokens it sends the statements of `ImperativeAccountSql.installDeclared(c, declared)(reconcile(c, users))`. */
-  def install(c: Connection, imperative: Option[ImperativeSettings], declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]]): Unit =
-    installChecked(c, imperative, declared, users, managed)(())
+    * under the merged directory. `imperativeAccountsOn`: whether imperative accounts are on: under
+    * `AccountInstallation.Sweeping` the merged directory holds the active imperative accounts exactly then. It is the
+    * switch, not the accounts' settings: no key file is read for an installation. Under the standard rules and without
+    * managed tokens it sends the statements of `ImperativeAccountSql.installDeclared(c, declared)(reconcile(c, users))`. */
+  def install(c: Connection, imperativeAccountsOn: Boolean, declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]]): Unit =
+    installChecked(c, imperativeAccountsOn, declared, users, managed)(())
   /** `install` with a rule of the service on what is being installed, run on the connection after the shared check
     * and before the reconciliation: an error `check` raises refuses the installation. */
-  private[auth] def installChecked(c: Connection, imperative: Option[ImperativeSettings], declared: DeclaredDirectory, users: Vector[AccountUser],
+  private[auth] def installChecked(c: Connection, imperativeAccountsOn: Boolean, declared: DeclaredDirectory, users: Vector[AccountUser],
       managed: Option[Vector[ManagedToken]])(check: => Unit): Unit = {
     new PostgresAccounts(c).lockDirectory()
     val sweeping = rules.installation == AccountInstallation.Sweeping
     // One read of the imperative accounts: the shared check and, for a sweep, the merged directory.
-    val merged = ImperativeAccountSql.directory(c, if (sweeping) imperative else None, declared)
+    val merged = ImperativeAccountSql.directory(c, sweeping && imperativeAccountsOn, declared)
     check
     accounts(c).install(users, Option.when(sweeping)(users ++ merged.filter(_.origin == AccountOrigin.Imperative)), managed, true)
   }
