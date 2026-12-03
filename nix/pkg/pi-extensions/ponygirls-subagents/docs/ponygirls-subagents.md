@@ -361,6 +361,76 @@ is not replayed. There is no crash-durable exactly-once governing-notice receipt
 If there is no known selected level, `requestedThinkingLevel` is also
 `"unresolved"`. Managed reviewer status uses the same fields.
 
+## Compaction settings of workers
+
+A worker is a Pi session on an agent directory of its own
+(`worker-agent-dirs/<agent id>`), whose `settings.json` holds only what the
+worker itself writes (cache warming off), and it loads no extensions. What it
+compacts with is given by the supervisor at every launch of a worker process
+(new agent, reload, restore, gate reviewer), for the worker's model:
+
+| given | from | when |
+|---|---|---|
+| `reserveTokens`, `keepRecentTokens` | the governing session's `settings.json` compaction block as Pi resolves it: agent directory file, project file when the governing session trusts its project, `compaction.modelOverrides["<provider>/<id>"]` | always |
+| `summaryTokens`, `thinkingLevel` | the same block | when the block sets them |
+| `compactAtTokens` | `compaction-defaults.json` in the agent directory, by model id | when the file names the model id |
+
+Not given: `compaction.enabled`, and the values of the `ponygirls-compaction`
+extension's own layers (`/compaction`: session, project, global).
+
+The supervisor reads through a port (`SupervisorOptions.workerCompaction`,
+supplied by `index.ts` from `src/parent-compaction.ts`); the governing
+session's project trust is the one its context reported at the latest
+attachment or governing tool call. Both files are read in the agent directory
+as Pi resolves it, made absolute (`parentAgentDir()`: a leading `~` of
+`PI_CODING_AGENT_DIR` expanded, a relative value taken from the process's
+working directory), which is where the governing session's own Pi and the
+compaction extension read them; the reading refuses a directory that is not
+absolute. The values travel in the initialize payload
+(`compaction`), which the worker validates like the rest of the payload:
+exactly these keys, non-negative safe integers, a thinking level Pi knows, a
+positive threshold.
+
+In the worker a `compaction_settings` handler returns them at every resolution
+of the compaction settings. `reserveTokens` is `window − compactAtTokens` when
+a threshold was given and the session model's window is known and holds it
+with Pi's built-in reserve left (`compactAtTokens ≤ window − 16384`),
+otherwise the given reserve. This is the rule the `ponygirls-compaction`
+extension applies to the same file; both take it and the file's format from
+`nix/pkg/pi-extensions/compaction-defaults.ts`. The worker's own
+`settings.json` is not written for this and no environment variable carries
+settings.
+
+Consequences:
+
+- with a reserve of 100000 in `settings.json`, a worker compacts at window −
+  100000 instead of window − 16384, and a worker on a model the defaults file
+  names at that threshold (750000 on a window of 1000000);
+- a worker on a model whose window is not larger than the given reserve
+  compacts at every turn boundary that leaves something to compact, as the
+  governing session does on such a model with the same `settings.json`;
+- values are resolved at a launch: a resident worker keeps them until its next
+  launch;
+- a worker's own settings manager still reads `<workdir>/.pi/settings.json` as
+  a trusted project file. Given fields go before that file; fields that were
+  not given (and settings other than compaction) still come from it.
+
+Faults:
+
+| fault | effect |
+|---|---|
+| `settings.json` (agent directory, or the trusted project's) cannot be read or parsed | the launch fails with the path and the parser's text; Pi itself would go on with built-in values |
+| `settings.json` cannot be locked: Pi reads each existing settings file under a lock, a directory `<file>.lock` beside it. Another process holds it beyond Pi's ten retries of 20 ms, a killed process left it (it counts as held for up to 10 s), or the directory cannot be made | the launch fails with the path and the lock's error |
+| the compaction block holds a value Pi refuses | the launch fails with Pi's text and the paths read |
+| `compaction-defaults.json` cannot be read or decoded | the launch fails with its path; an absent file means no threshold |
+| the worker's Pi has no `compaction_settings` event, or its check refuses a value | the worker refuses to initialize with the reason |
+
+A failed launch is reported like any other fault of a launch: `spawn_agent`
+returns the error and the agent's task run ends `failed` with the text; a task
+that needed a reload ends `failed` with `reload failed: <text>`; a reviewer's
+evaluation fails with the text. No worker process or lease stays behind, and
+the agent can be given a task again once the file is repaired.
+
 ## Usage accounting
 
 `usage` in `list_agents` / `read_agent` (per agent) carries `inputTokens`,

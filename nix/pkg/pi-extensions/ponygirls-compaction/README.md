@@ -61,6 +61,13 @@ Files: `{ "version": 1, "compactAt": { "unit": "percent", "value": 75 },
 every field optional (`"unit": "tokens"` for a token threshold). The defaults
 file: `{ "version": 1, "compactAtTokens": { "<model id>": 750000 } }`.
 
+The defaults file has a second reader: the `ponygirls-subagents` supervisor
+gives each worker it launches the file's threshold for the worker's model id
+(with the `settings.json` compaction block for that model), and the worker
+turns it into a reserve under the rule below. Workers load no extensions, so
+nothing set with `/compaction` reaches them. The file's format and that rule
+are in `../compaction-defaults.ts`, used by both extensions.
+
 What Pi receives (`compaction_settings`):
 
 - only the fields a layer above `settings.json` decides: `reserveTokens` when

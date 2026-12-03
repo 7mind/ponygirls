@@ -1,7 +1,7 @@
 # Compaction that terminates on long sessions: Pi patch, settings, extension
 
-Status: implemented on 2026-12-03 as designed below; results in section 7. It takes effect with a
-Home Manager switch and a restart of each Pi session. Owner's direction (Q336, verbatim): "I think we could do A+B and even
+Status: implemented on 2026-12-03 as designed below, the workers' settings of 5.4 included; results
+in section 7. It takes effect with a Home Manager switch and a restart of each Pi session. Owner's direction (Q336, verbatim): "I think we could do A+B and even
 modify the threshold (C). Let me explain: we could bake Pi patch but also an extension which would
 allow us to see compaction stats and modify settings on the fly using our session-project-global
 pattern".
@@ -354,9 +354,149 @@ longest chains of all (29, 24 and 18 compactions, a model of another family) sta
 characters. Workers end before their summaries grow; failed attempts are not recorded there
 either, so this says nothing about attempts that failed for other reasons.
 
-Not changed in this work. Giving workers the parent's compaction settings is a change of
-`ponygirls-subagents` (the initialize payload and the worker's settings manager) and is the owner's
-to ask for.
+Not changed in that work; asked of the owner as Q349 and decided the same day: section 5.4.
+
+### 5.4 Workers are given the parent's compaction settings (owner's decision of 2026-12-03, Q349)
+
+The owner's answer, verbatim (option B): "As A, and the supervisor also resolves the threshold for
+the worker's model from compaction-defaults.json, so that workers on those models compact at 750k
+too." Option A was: "Workers get the parent's settings.json compaction block (reserve 100k, keep
+recent 20k, summary limit 30k tokens), passed by the supervisor when a worker starts."
+
+**What a worker is given.** At every launch of a worker process (a new agent, a reload of an
+evicted one, a restore, a gate reviewer), for the worker's model, the supervisor resolves and puts
+into the initialize payload:
+
+1. the compaction block of the parent's `settings.json` as Pi resolves it for that model:
+   `reserveTokens` and `keepRecentTokens`, and `summaryTokens` and `thinkingLevel` when set. "The
+   parent's" means the agent directory's `settings.json`, the governing session's project
+   `settings.json` when that project is trusted, and `compaction.modelOverrides` for the worker's
+   provider and model id. `enabled` is not given: a worker has no user who could compact by hand;
+2. the threshold of `compaction-defaults.json` (5.2) for the worker's model id, when the file has
+   one.
+
+Nothing of what `/compaction` set in the parent (the extension's session, project and global
+values) is given: the owner's option names `settings.json` and the defaults file. A worker loads no
+extensions, as before.
+
+**How a worker applies it.** The worker turns the threshold into a reserve with the context window
+its own session uses (the supervisor does not always know it): the threshold applies when the
+window is known and holds it with Pi's built-in reserve left (threshold ≤ window − 16384, the rule
+of 5.2), and the reserve is then window − threshold; otherwise the reserve of (1) stands. It hands
+the values to Pi through a `compaction_settings` handler (3.7) of an in-process extension, as the
+existing statistics collector is loaded. They replace what the worker's own settings give for those
+fields at every resolution, and survive every save of the worker's settings (an override applied to
+the settings manager would be dropped by the first save). A field that was not given stays as the
+worker's own settings have it.
+
+**Where the rule lives.** The defaults file now has two readers in two processes. Its format and
+the rule "which reserve a threshold gives on a window" move to one module without dependencies,
+`nix/pkg/pi-extensions/compaction-defaults.ts`, used by the compaction extension (its managed
+layer) and by `ponygirls-subagents`. A test compares that rule with the extension's resolution of
+its managed layer over a table of windows and thresholds.
+
+**Faults.** The files are read at each launch. A `settings.json` that cannot be parsed (Pi itself
+then runs on its built-in values and says so in its own interface; a launch has no such interface:
+measured, an unparsable file gives reserve 16384 and an entry in the manager's error list), a
+compaction block Pi refuses, or a defaults file that cannot be decoded fails the launch with the
+fault's text and the file's path, before a worker process exists; no worker is started with other
+settings. The same holds when a settings file cannot be locked: Pi reads each existing settings
+file under a lock (a directory `<file>.lock` beside it), so a lock another process holds beyond
+Pi's ten retries of 20 ms, a lock left by a killed process (it counts as held for up to 10 s) or a
+directory in which the lock cannot be made fails the launch with the path and the lock's error.
+Both files are looked for in the agent directory as Pi resolves it (a leading `~` expanded, a
+relative path taken from the process's working directory): that is where the governing session's
+own Pi and the compaction extension read them. The reading takes that directory as an absolute
+path and refuses another. A worker given settings that
+its Pi cannot take (no `compaction_settings` event, a value Pi's own check refuses) refuses to
+initialize. The handler itself cannot fail: Pi reports a
+handler's exception or invalid result as an extension error and goes on with the worker's own
+settings, which a worker has nobody to show to.
+
+**Without a source.** The supervisor reads the parent's settings through a port. A supervisor
+built without it (the extension's tests, other users of its classes) gives nothing, and the
+worker's own settings decide as before.
+
+**Not changed, seen while designing this.** A worker's own settings manager reads
+`<workdir>/.pi/settings.json` as a trusted project file whatever the governing session's trust in
+that project is (measured with the built package: a compaction block in such a file is in force in
+the worker). What a worker is given here goes before that file for the given fields; the file's
+other settings (retry, and `summaryTokens` or `thinkingLevel` when the parent sets none) still
+apply. Passing the parent's trust decision to the worker's settings manager is a separate change.
+
+**Consequences, stated.**
+
+- A worker on a model whose window is not larger than the parent's reserve compacts at every turn
+  boundary that leaves something to compact, as the parent itself does on such a model with the
+  same `settings.json` (Pi compacts above window − reserve). With a reserve of 100,000 that is any
+  window of 100,000 tokens or less; such a worker compacted at window − 16384 before. No worker
+  model of the stored sessions has such a window (the smallest seen compacts near 256k).
+- Workers on the other models now compact 83,616 tokens earlier than before (the parent's reserve
+  of 100,000 instead of 16,384), and those on the Anthropic 1M-window models at 750,000 instead of
+  983,616.
+- The values are resolved at each launch: a change of `settings.json` or of the defaults file
+  reaches a resident worker with its next launch, not while it runs.
+
+**Constraints from the consumer flake** (it copies the extension tree and patches it by exact
+text): `index.ts` keeps the line `import { GoverningModels } from "./src/parent-models.ts";`,
+`src/worker-launch.ts` keeps `PI_SUBAGENTS_WORKER: "1",`, and the `ParentModels` interface and
+`GoverningModels` are not changed (the consumer replaces that class).
+
+### 5.5 Unit W after its first review (2026-12-03, binding)
+
+The first candidate (commit `762ff37d9`) was approved with five recorded findings (R1 to R5). A
+fixed list of 25 single mutations written from 5.4 before the candidate existed was run on a
+snapshot of it: all 25 were killed. The run's positive control, run first and alone, hung: that is
+correction 1. Corrections, each with its source:
+
+1. **A test that fails and hangs in two of five runs** (the coordinator's runs that included it:
+   one of three runs of the four test files together without any mutation, with `ENOTEMPTY` read
+   in its output; the one run under the mutation list's first positive control, which changes an
+   unrelated check; a run of the file alone passed. An earlier text of this line said that all
+   five were without a mutation). The test "a real worker refuses to initialize with
+   compaction settings Pi's check refuses" removes its directory in an after-hook registered before
+   the hooks that kill its four worker processes. After-hooks run in the order they were
+   registered, and a hook that throws stops the later ones (measured with a two-line probe): a
+   worker that writes while the directory is being removed gives `ENOTEMPTY`, the workers are then
+   never killed, and the test process does not exit (four such workers were alive 16 minutes
+   later; thirteen directories of that test were left in the temporary directory by the writer's
+   runs and the coordinator's). Every test that starts worker processes ends them and waits for
+   their exit before it removes their directory, in one teardown in which the removal is the last
+   step and a failed step cannot leave a worker alive.
+2. **Both files are found in the agent directory as Pi resolves it** (R5). The port passes Pi's
+   own resolution of that directory (`getAgentDir()` of the SDK, made absolute), as the compaction
+   extension finds the same files, and the reading refuses a directory that is not absolute.
+   Before, the two files were found by two rules: a directory given as `~/…` gave the settings of
+   one place and looked for the defaults file in another, silently.
+3. **A settings file that cannot be locked** (R4) is a fault of 5.4 and is named in the fault
+   lists of the extension's README and documentation; a test holds the lock and expects the failed
+   reading with the file's path.
+4. **The worker's refusal is tested in a real worker** (R1): on an SDK root that differs from the
+   real one only in the module the worker probes (`dist/core/compaction/compaction.js`: once
+   without the check function, once with a function that refuses), initialization is refused with
+   the reason and no session is made. Without this, removing the worker's call of the check passes
+   every test, and a worker on a Pi without the event would run on its own settings, silently.
+5. **Given values against the worker's own project file** (R3c): two real-worker runs with a
+   `<workdir>/.pi/settings.json` that sets a reserve and a summary limit. A given reserve goes
+   before the file's (no compaction where the file's reserve alone would compact); a summary limit
+   that was not given stays as the file has it (the summary request states the file's limit).
+
+Recorded and not changed, with the reason:
+
+- R2 (the extension is loaded without a host agent directory, untested): the governing extension
+  always passes that directory, and a worker without it refuses every model but the scripted one
+  of the tests (`MODEL_UNAVAILABLE: no approved credential store`), so the case exists in tests
+  only.
+- R3a (a throwing port at a gate reviewer's launch) and R3b (a launch that restores a checkpoint):
+  the port is called in the one function all launches go through, and its throw takes the path
+  that function's other faults before a worker exists already take at each of its three callers.
+- R3d (a given thinking level in force in a real worker): the level is handed over by the same
+  code as the summary limit, which a real worker shows; the owner's settings set no level.
+- R3e (trust captured again at a re-attachment): one assignment; the reading's use of trust is
+  tested.
+- Outside this unit: the payload check's refusal of an unknown profile has no test at the base
+  (the first positive control of the mutation run survived for that reason; it was replaced by
+  one an existing test kills).
 
 ## 6. Out of scope, named
 
@@ -443,6 +583,64 @@ to ask for.
   there first after the Home Manager switch); the launchers' sharing of the defaults file on a
   real named profile (their profile tests cover the lists).
 - Outside the change: subagent workers (5.3).
+
+### 7.3 Results for the workers' settings (2026-12-03, sections 5.4 and 5.5)
+
+- Unit W: two candidates, each approved by its reviewer with recorded findings only (`762ff37d9`;
+  `5663815d5` after the corrections of 5.5). The first review of the first candidate was blocked by
+  the coordinator's own acceptance script, not by a finding: the script took its test counts from
+  the output of its `nix build` and failed on an empty output when every check was already built.
+  It was corrected (the verdict is the exit status of `nix build`; counts come from the stored
+  build logs), shown to pass on the candidate and to fail on a planted failing assertion, and the
+  same candidate was reviewed again.
+- Tests: `ponygirls-subagents` 865 → 892, `ponygirls-compaction` 89 → 90; none skipped.
+- Single mutations: a list of 25, written from 5.4 before the first candidate existed, on a
+  snapshot of it: 25 killed, each by a named test. Three entries added for the corrections before
+  they existed; on a snapshot of the corrected candidate all 28 killed. Positive control: the first
+  one (the payload check's refusal of an unknown profile) survived, because the base has no test
+  of that refusal; a second one, which an existing test asserts, was killed. The snapshots' hash
+  manifests were equal before and after each run.
+- Repeated runs of the unit's test files that start real worker processes, 12 runs on a snapshot,
+  each with a temporary directory of its own: before the corrections 11 of 12 left the test's
+  directory behind, and in 2 of 5 earlier runs the test failed and the test process hung (5.5,
+  correction 1, which says what the five were); after them 12 of 12 exit 0, leave nothing of
+  their own and no worker process (in the gate, and again on the merged head). The flake check
+  had passed three times in a row on the defective test.
+- Cleared by hand afterwards, all of this unit's own test runs: four orphaned worker processes,
+  13 directories of the defective test, 2 directories of tests that a mutation had made fail
+  before their clean-up, and 185 empty directories that a helper of the base's tests makes at
+  import and never removes (one per test process).
+- Merged with main `ae090e53c` (head `15d8aa7b1`): all 135 flake checks evaluate; the 22 whose
+  derivation differs from main's build; `nix flake check --no-build` passes; every member of
+  `verify-all` is in the store.
+- The consumer flake that copies the extension tree and patches it by exact text, evaluated and
+  built read-only with this repository's input overridden to the head: its check of the patched
+  tree passes at the unit's base and at the head (20 tests of its own and 10 of this tree's
+  `parent-model.test.ts`), and the owner's home configuration evaluates with no failed assertion.
+- In the real host: a real `pi` process in a private terminal, a scripted provider, a disposable
+  agent directory. The parent spawns one reader and gives it two tasks; the worker's second answer
+  reports a context of 150,000 tokens on a window of 200,000. Runs differ in one thing each:
+
+| run | extension tree | the parent's files | the worker |
+|---|---|---|---|
+| A | main `ae090e53c` | `settings.json`: reserve 100000, keep recent 1, summary limit 250 | no summary request, no compaction |
+| B | head `15d8aa7b1` | the same | compacts: two summary requests, the history one states 1000 characters (the turn-prefix request states none, as in Pi) |
+| C | the consumer flake's patched tree of that head | the same | as B |
+| D0 | head | `settings.json`: reserve 16384, keep recent 1 | no summary request, no compaction |
+| D | head | as D0, and a defaults file giving the worker's model id 120000 | compacts; no limit stated |
+| E | head | a defaults file of version 2 | no worker process and no worker request: the spawn fails with "Invalid compaction defaults in <path>: Expected version 1", and the second task's reload fails with the same cause |
+
+  In every run the worker's own `settings.json` held only the cache-warming line, `pi` exited
+  with status 0 and no process it had started was left. Scripts and evidence: `tui-unit-w/` in
+  the debug notes of 2026-12-03.
+- Not exercised: a real model; a project the governing session does not trust (the fixture
+  trusts always; the reading's use of trust is unit-tested); a lock held by another Pi process
+  (unit test); a gate reviewer and a restore in the real host (the port is called in the one
+  function every launch goes through).
+- Recorded by the second review and left: the wiring test gives a relative agent directory only,
+  so replacing Pi's resolution by a plain `resolve` of the environment value would pass it (a
+  literal `~` would then be looked for under the working directory); a failing teardown replaces
+  the failed assertion in a test's report.
 
 ## 8. Prompt wording and measurements
 

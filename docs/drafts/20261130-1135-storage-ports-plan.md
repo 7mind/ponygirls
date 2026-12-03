@@ -15,10 +15,76 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-03 16:35 UTC, host clock)
+## State and how to resume (2026-12-03 17:28 UTC, host clock)
 
-- **Update 2026-12-03 16:35 UTC (read this first; the bullets below are older and their lists of running
-  slices are superseded by this one).** `main` is `ae090e53c`: the **tenth landing** (2026-12-03 16:23:49 UTC, second
+- **Update 2026-12-03 17:28 UTC (read this first; the bullets below are older and their lists of running
+  slices are superseded by this one).** `main` is `ae090e53c` (the **tenth landing**, 2026-12-03 16:23:49 UTC; nothing landed since). The integration
+  branch `agent/storage-ports-2` is `7a0d4ccfe` plus this commit; it holds no held commit (`held-check.sh`). The
+  update of 16:35 UTC below stays true for what landed, the hold, the report for ClickHouse and the lists "still to
+  ask" and "to tell the owner"; this one replaces its list of what runs. **Read `.local/storage-ports/pending-plan-notes.md`
+  after this bullet: it holds what happened after this commit.**
+  **Running (agent / task run; each sends one line "<slice> delivering at <commit>" before it delivers, and the
+  integrator then replaces the queued review by one under the prepared rubric, after the gate's checks have ended,
+  never while one runs: AR22):**
+  (1) **X9-4**, the combined engine, second author (`d618d361…` / `38e0597a…`; worktree
+  `wt-ponygirls-engine-combined`): text, the merge of `ae090e53c` and the reduced provider files are committed
+  (`8ff50ef3c`); its verification runs (hours). Prepared rubric: `gates/x9-4-r2/gate-compact.json` (Q348, Q352,
+  the comment's pointer in the last commit). **It reaches the integration branch as one squashed commit, never by
+  a merge** (`git merge --squash` of its final head on a detached worktree; the listed held commits forbid the
+  merge). If Chronicle's publications reach the integration branch first, it merges again and its pinned lists
+  follow.
+  (2) **A3-2**, Chronicle's publications, second author (`22f8c06e…` / `898a074a…`; worktree
+  `wt-ponygirls-chronicle-clickhouse-publication`): delivered `03d1b92b7` (17:15 UTC; `7a0d4ccfe` merged; layout
+  5; record section 15; 46 suites / 458 cases on the ClickHouse leg). The second family's reviewer ended with a
+  protocol error (an evidence reference); when the gate has ended, `manage_gate retry_review` with a rubric made by
+  `mkgate.py` from `briefs/a3-2-gate.json` plus: the sentence on evidence references, `StorePart.Search` for the
+  one hints case, the renumbering to 15. **Its check `chronicle-clickhouse-jvm` took 3,119 s of the fixture's
+  3,600**: see H14.
+  (3) **C2b**, Chronicle's tokens (`d9135228…` / `2f96e054…`; worktree `wt-ponygirls-chronicle-tokens-on-library`):
+  in repair with rulings (the way back refuses a creation time outside the years 0001 to 9999 and a relation of
+  another kind, the latter in `down-034` too; the rehearsal's check, Q357; a case of two starts at once; texts).
+  After its delivery: a rubric with these rulings (start from `briefs/c2b-gate-retry.json`), and **the integrator
+  runs both rehearsals on its final head** (`chronicle-rehearsals.sh WORKTREE HEAD OUTDIR`) before the merge.
+  (4) **H13**, the owned ClickHouse fixture (`2f835c7a…`; worktree `wt-ponygirls-owned-clickhouse-ports`): the code
+  (`2f292416f`: ports, kill, the control gate) is approved by the first family; the second family's one required
+  change was ruled to be text; H13-3 (`d1eb2f97…`, `9cc1ed156`) is that text, in its last round, with two more
+  wording findings. Next: the integrator writes the three places with the fewest claims that hold and the author
+  applies them (one more round of both families); then the merge (lanes: the fixture's self-test, the engine's
+  lane, one service's ClickHouse lane), **and AR19 and AR21 are retired**. Then **H13-2**: the terminating
+  signals' handler never raises and every wait is a bounded poll; SIGCHLD at its default before any child; every
+  accepted and queued control request answered and the serving read bounded; the provisioned lane's port; the
+  power-loss fixture's launch without the watchdog.
+  (5) **S2-B2**, Blabber's pull in steps (`ca68b367…` / `cdaeacf5…`; worktree `wt-ponygirls-blabber-pull-in-steps`,
+  from `7a0d4ccfe`): the step is in and the held suites pass on the adapter. Prepared rubric:
+  `gates/s2-b2-r2/gate-compact.json` (the head is not compared; Q358; Q359; the hook's rulings).
+  (6) **P1-4**, held (`c96bd138…` / `8f5a35ad…`; worktree `wt-ponygirls-clickhouse-server-per-service` at
+  `62200b58d`): the making of a state root made safe. Never merged into the integration branch; when approved,
+  `agent/storage-ports-2-held` is made from the integration head plus it.
+  **Open and idle:** A4a's author `a189552e…` (compacted, about 15 % of its context: for Activity's published
+  revision once A3-2 is merged, with a contract case on three stores) and X5's `93baa38d…` (for X5-2).
+  **Owner decisions since 16:35 (each for its scope):** Q358 (ClickHouse-only cases that pin how an adapter runs an
+  operation follow a slice whose design changes that: told, not asked; AR25), Q359 (a change that only moves how a
+  case obtains its store into a fixture is told, not asked; AR26), Q360 (the held slice's arrangement of
+  `clickhouse-unit-restart-policy-vm` stays). **No question of this session is pending.**
+  **To start as places free, in this order:** **H14** (Chronicle's ClickHouse lane in parts, each with an owned
+  server of its own, every suite in exactly one part by a rule and not a list, the check's name kept for the whole
+  leg; no test, assertion or bound changes: the lane is at 87 % of the fixture's bound with A3-2 and the combined
+  engine adds a statement to every read; **binding before A3-2 and X9 are both on the integration branch**);
+  S2-MT (Manure's fixture for three stores), then M-R1 (Q354, Q355); R5 (the shared retrieval adapter's reads by
+  weight and one staged `INSERT` for a batch's sources; binding before Blabber's store is called fit for
+  production); H13-2; A4b (search and the tag rows) and A4c; X7 after the engine's squash; C3 after C2b; S2-B4
+  after S2-B2; G4-2c; H12-3.
+  **Tools added today** (all under `.local/storage-ports/`): `mkgate.py FULL_GATE.json SLUG` (rubrics as read-only
+  files under `rubrics/`, checks as scripts under `gates/SLUG/`; AR24), `held-check.sh REV`,
+  `end-orphaned-test-clusters.sh DIR COUNT`, `chronicle-rehearsals.sh`.
+  **For the next report to the owner, beyond the 16:35 list:** the integrator's brief for S2-B2 had the pull's
+  rule wrong in one point and the author caught it; the rule of Q358 was applied to a third case
+  (`ClickHouseBlabberStorageSuite`'s `background eq chat`); two authors of the held slice and one of the fixture
+  ran to the end of their context, each replaced or cut small; three sets of PostgreSQL test clusters left by the
+  integrator's interruptions of running gate checks were found and ended (the rule AR22 since); a Nix registry
+  outside the host was asked once by H13's author (`nix eval nixpkgs#…`; nothing of the repository was sent);
+  H14 was started on the integrator's own decision.
+- **Update 2026-12-03 16:35 UTC (superseded by the update above as to what runs).** `main` is `ae090e53c`: the **tenth landing** (2026-12-03 16:23:49 UTC, second
   attempt; logs `.local/storage-ports/landing-ae090e53-1/`; the first attempt, on `4c840fbd8`, did not run because
   `main` had moved), after the ninth (`46e53e1c3`, 13:52:27). Other sessions move `main` too (four times today).
   The integration branch `agent/storage-ports-2` is at `eab576e2d` plus this plan commit; `main` is an ancestor.
@@ -6707,6 +6773,166 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   a case that the reduced files lack. Its rule, accepted: it delivers at the commit it verified and merges again
   only if a later head touches what the lanes or checks read (Chronicle's publications would be such a head).
   Before its delivery it sends its one line; the reviewers then get a rubric with Q348, Q352 and the comment.
+- 2026-12-03 16:39 UTC: **S2-B2 started** (Blabber's pull on ClickHouse in two parts: the answer at a snapshot, the
+  acknowledgements of waiting pulls written together in steps; the readers' and the writers' admission): a new
+  agent `ca68b367-8e3b-4a9c-9435-8fbc003ec601`, task run `cdaeacf5-f100-4b4e-87c3-2813df9c5423`, worktree
+  `wt-ponygirls-blabber-pull-in-steps`, branch `agent/blabber-pull-in-steps` from `7a0d4ccfe`; brief
+  `s2-b2-blabber-pull-in-steps.md` (16,700 bytes); gate `s2-b2-gate-as-registered.json` (both families, three
+  rounds; the second family's guarantees are the port's own sentences, quoted from `ChatStore.pull`'s Scaladoc).
+  **A difference between the design and the engine, put into the brief:** the design's 2.3 has a step of at most
+  256 pulls read its rows by one `getAll`; the engine's bound is 256 keys and 64 ranges a call (the first form,
+  1,024 keys, was refused by the server). The author decides from the code and a measurement between a step
+  bounded by one call's keys and a step whose reads are a fixed small number of calls at its start; the step's
+  size is a named constant with a case at that size. It tells the integrator what the constructor hook for held
+  steps holds before it builds it (13.5). The engine's change will probably reach the integration branch while
+  it works: its own new cases' pinned lists follow it at that merge, nothing else.
+- 2026-12-03 16:48 UTC: **H13's second candidate `2f292416f`, the second family under the rubric with the third
+  part: revise, one required change** (`H13-control-teardown-drops-refusals`; the first family's verdict is not
+  in; the gate has one round). The gate keeps a late verb from being carried out (the reviewer agrees), but the
+  refusal that the docstring promises ("it is refused with 'the fixture is ending'") can be lost in the wrapper's
+  last instants: a request accepted by the control thread and not yet answered, or one queued behind it, when the
+  main thread closes the listener and the process exits; the caller then reads an end of stream or a reset. Also:
+  the control thread's read of a connection has no bound (so on the base). **Intended ruling, to be given when the
+  run has ended** (it changes the integrator's own sentence of 14:32, "every later one is answered with a
+  refusal"): the interlock is that no verb begins, and it holds; that a late caller gets that particular answer
+  is a courtesy which the fixture gives while it still answers. So: the docstring and the README say exactly
+  that; the control command says one line, and no traceback, where the socket is gone or closes without an
+  answer; **the complete end of the control channel (every accepted and queued request answered, a bounded read)
+  goes to H13-2**, whose first part redesigns the wrapper's waits and signal handling anyway. Reason: the caller
+  in that state is a leftover of a workload whose main process has ended; nothing reads its answer; and each
+  round of new code in this fixture has drawn a further round of findings while the two corrections that end
+  observed lane failures wait. As a small task H13-3 on the same author (85 % of its context) with both families.
+- 2026-12-03 17:04 UTC: **H13's second candidate `2f292416f`: the first family approves** (two advisories: the
+  power-loss fixture's launch and its missing gate; the gate case's control socket path, longer than the wrapper's
+  own), **the second requires one change** (the note of 16:48). The gate had one round and ended
+  `review_limit_reached`. **Ruled as noted, in H13-3** (same agent `2f835c7a`, task run
+  `d1eb2f97-1866-47a2-ad35-aa50bb1b4b22`, brief `h13-3-control-channel-text.md`, 6,049 bytes; both families, two
+  rounds): text only. The interlock (no verb is carried out once the wrapper has begun to end) holds and stays;
+  the fixture's docstrings and the README no longer promise a late caller an answer; **answering every accepted
+  and queued request before the wrapper exits and a bound on the serving thread's read go to H13-2**, with the two
+  older findings of the signal handling, the other fixtures' ports, the power-loss fixture and the self-test's
+  socket path. The gate's check `code-unchanged` compares the fixture's syntax tree without its docstrings with
+  that of `2f292416f` (tried on the unchanged head: the same tree, 17 docstrings).
+- 2026-12-03 17:04 UTC: **gates are registered through `.local/storage-ports/mkgate.py FULL_GATE.json SLUG` from
+  now on (session rule AR24):** each reviewer's rubric is a read-only file under `.local/storage-ports/rubrics/`,
+  named with its size and sha256 in a short inline prompt that also carries the default reviewer guidance and the
+  verdict's form; each check is a read-only script under `.local/storage-ports/gates/SLUG/`. Tried first: a
+  read-only agent of the second family read a file under that directory (16:48 UTC). A registered rubric is never
+  edited; a new registration takes a new slug. First used for H13-3 (`h13-3`); prepared for X9-4's review
+  (`x9-4-r2`: the rubric with Q348 decided, Q352, and the comment's pointer in the last commit; its three cheap
+  checks pass on `8ff50ef3c`).
+- 2026-12-03 17:04 UTC: **owner decision Q358 (2), a standing rule (session rule AR25):** "As option 1, and as a
+  standing rule: a case that runs on a ClickHouse leg only and pins HOW the adapter runs an operation (its
+  statements, its units, its costs, or which of the outcomes that the port allows it gives) follows a slice whose
+  design changes that; it is told in the slice's report and the plan's Log with old and new, each as a commit of
+  its own, not asked. A contract case, a case of another leg, a bound, and any assertion of what a port
+  guarantees still come to you." It decides S2-B2's two cases of `ClickHouseStorageSuite` (a pull beside a
+  detach by a second engine answers empty and is judged twice where it failed `conflict-with-writer`; the pinned
+  lists of a pull alone become the reading unit and the step, 6 and 7 statements where they were 4 and 5), and
+  it lets stand the two expectations that followed production's retention part in S2-B3.
+  **Applied by the integrator to a third case of S2-B2, told and not asked:** `ClickHouseBlabberStorageSuite`'s
+  own case "background is chat, … [clickhouse]" (the leg's class in `BlabberStorageContract.scala`, no case of the
+  abstract contract): its term `storage.background eq storage.chat` becomes a read through `background` of what
+  a post through `chat` stored, because the design's 3.3 puts a bound on the background's reading units in front
+  of the same store (the port promises capacity "where the backend separates one", not identity). Old and new go
+  into the slice's report; the bound gets a case of its own.
+- 2026-12-03 17:04 UTC: **S2-B2, rulings on its first four questions.** (1) The hook for held steps (13.5 iii):
+  accepted as one constructor value of the ClickHouse storage (`unit`: how a step's unit is run; `taken`: how
+  many pulls a step took), `Main` naming `StepHook.None`; it holds a step before its unit reaches the writers'
+  queue and nothing inside a step. Conditions: the production value is `transaction(work)` and nothing else; a
+  step whose unit ends before its work began fails the pulls that wait at that moment and no loop of failing
+  steps runs while pulls wait; both points of a failure through `unit` on the adapter (refused; lost after the
+  commit); the batching suites take their store through a fixture type in a commit of its own that changes no
+  case's body. (2) **One existing case of the batching suites builds its own in-memory store in its first three
+  lines** ("a step that the store fails fails every pull it took, …"): those lines become one fixture call, the
+  other 31 lines untouched, so that the case also runs on the adapter; **put to the owner as Q359** (with the
+  option of a standing rule for a change that only moves how an existing case obtains its store into a fixture).
+  (3) The two cases of Q358. (4) The third case above.
+- 2026-12-03 17:18 UTC: **owner decision Q359 (2), a standing rule (session rule AR26):** "Yes, and as a standing rule:
+  a change that only moves how an existing case obtains its store into a fixture, so that its unchanged body runs
+  on one more leg, with the same construction on every leg it ran on before, is a fixture change: told in the
+  slice's report and the plan's Log with the removed and added lines, each as a commit of its own, not asked. Any
+  other line of a case's body, its name and every assertion still come to you." S2-B2's author was told.
+- 2026-12-03 17:18 UTC: **P1-3 delivered `62200b58d`** (held; the integration head `7a0d4ccfe` merged) **and both
+  families have read it: the first approves with four advisories, the second requires five changes**
+  (`evidence/clickhouse-server-per-service/reviews/p1-3-*.json`). All nine concern the making of a state root
+  with full privileges, which P1-3 introduced in place of the tmpfiles rule: (second family) the real places of
+  all configured roots are not compared (a nested pair whose outer root is absent; a former root named by a final
+  link); the privileged step works by paths that an account which can write a custom parent could redirect; two
+  makings at once can publish an empty root; the cleanup of a leftover takes a name and an allowlist for proof and
+  lists the directory twice; the stage's name can pass 255 bytes; (first family) the same privileged path; three
+  starts that are refused for ever without cause or way out (a file system without the no-replace rename, a long
+  name, a root of this server's record under another owner); sentences and one case that the hash's move left
+  behind; **a volume that is not mounted gets a new empty root** (no mount dependency in the unit). The author is
+  at 80 % of its context and the repair is a round of the last one's size: **the repair goes to a successor
+  (P1-4)**; the author was told to change nothing and to write `HANDOVER-4.md`. **Rulings for P1-4, decided:**
+  (1) a making runs under an exclusive lock taken on the root's real parent directory (no two makings overlap;
+  a lock that cannot be taken refuses with a line); (2) the stage's name is of a namespace the README reserves,
+  of a fixed length, derived from the root's name and the server's; (3) every step of a making is relative to two
+  descriptors (the pinned parent's and the stage's), and after the rename the name is checked to hold the very
+  directory that was staged; (4) a leftover is reclaimed only under the lock, only if it is a directory of that
+  name, the caller's or the server's user's, private, holding nothing but a making's files, each a regular file
+  that was looked at, its record (if any) this server's; exactly the names that were looked at are unlinked;
+  anything else is left with a line; (5) with full privileges a root is made only where every directory on the
+  way to it, as configured and as resolved, is root's and not writable by group or others, the way walked and
+  pinned component by component; otherwise refused before any side effect, with the directory named; (6) a
+  server's manifest names every configured root, current and former, and real places are compared before a
+  parent is made (others' and former roots with their final link resolved; the server's own final name never
+  followed); (7) the first family's advisories built (the errno's name in the two lines; a line of its own for a
+  file system that cannot rename without replacing; "give it its owner"; the stale sentences; the include case
+  with its allowing setting; `RequiresMountsFor=` of the root in every NixOS server's unit, named among the
+  lines in which the kept unit differs from the base's). **Found by the integrator while preparing it and put to
+  the owner as Q360:** P1-2 changed the arrangement of the existing VM check
+  `clickhouse-unit-restart-policy-vm` (it forces the new `ExecStartPre` empty there, because under emulation
+  the command's start lengthened every failing attempt and the count in 75 s fell from 12 to 9, below the
+  check's 10); the assertion is unchanged; nobody had asked.
+- 2026-12-03 17:23 UTC: **owner decision Q360 (1), for its scope:** "Keep it as built: this check replaces the
+  processes the unit runs, and the root command is one of them; the count and its bounds stay. What the command
+  does under systemd stays with the two other VM checks." (the held slice's arrangement of
+  `clickhouse-unit-restart-policy-vm`).
+- 2026-12-03 17:23 UTC: **P1-4 started** (held; the making of a state root made safe: what both reviews of P1-3
+  require): a new agent `c96bd138-ef5c-48ad-97e6-ebd96806318e`, task run `8f5a35ad-8584-44ed-a50e-0959ac7b6f42`,
+  the same worktree and branch (`agent/clickhouse-server-per-service` at `62200b58d`); brief
+  `p1-4-clickhouse-roots-made-safely.md` (11,560 bytes); gate `gates/p1-4/` with the rubrics
+  `rubrics/p1-4-1-…md` and `p1-4-2-…md` (both families, three rounds; the first gate registered through
+  `mkgate.py`, AR24). P1-3's author (`010fbcff`, 85 % of its context) wrote `HANDOVER-4.md` (which finding it
+  believes and where it lives, the nearest cases, what is costly to learn, an untested draft kept beside it) and
+  is closed; its review was stopped after the gate's checks had ended (no check running; no test server left).
+  **Rulings as given to P1-4** (they refine those noted at 17:18 by what the handover showed): R1 with full
+  privileges a root is made only below directories that root alone controls (the way walked from `/` component
+  by component; refused before any side effect otherwise; without privileges the walk pins and judges no owner);
+  R2 everything after the walk is relative to held descriptors, the rename by descriptors, replacing nothing, the
+  entry checked afterwards by device and inode; R3 a staging directory of the maker's with a lock and a making's
+  name of fixed length; a leftover removed only when provably a making's, by the names of one listing; R4 **the
+  configured roots come from a file at a fixed path that the module writes**, so that adding a key changes no
+  other server's unit (a manifest that named them would restart every server at each added key, which the
+  modules check and the VM's layout switch assert does not happen); two servers on one real place are both
+  refused; R5 the first family's advisories, with `RequiresMountsFor=` of the root in every NixOS server's unit;
+  R6 the restart-policy check untouched (Q360).
+- 2026-12-03 17:27 UTC: **S2-B2, a mistake of the integrator's brief corrected on the author's question:** the brief's
+  items 2, 6 and 8 and both registered rubrics said that a step lets a pull's answer stand where the mark *and the
+  room's head* are the answer's. The port and the design's 2.6 (a) say otherwise
+  (`PullRule.Since.OnlyAcknowledgements`: "The answer stands whatever the head of the room has become"; the head is
+  compared only by `Since.Unknown`, for a store without a mark). The author built the port's form and asked;
+  confirmed. The corrected rubrics, with the owner's Q358 and Q359 and the rulings on the hook, are prepared as
+  `gates/s2-b2-r2/` (`rubrics/s2-b2-r2-…`) and replace the registered ones after the gate's checks have run on
+  its delivery (it sends its line first). Its status at 17:24: the step is in; the three ClickHouse-only cases and
+  the fixture commit are made as ruled; on the adapter with its steps held the batching suites pass (15 + 1), the
+  pull contract 9, the failure contracts 10 + 4, `ClickHouseStorageSuite` 24.
+- 2026-12-03 17:27 UTC: **H13-3** (the fixture's text on its control channel's end; no line of code: the gate compares
+  the syntax tree without docstrings): `8fb493723`, then `9cc1ed156`. The first family approves (one advisory
+  for H13-2's brief: name the two signal-handling findings in it). **The second family required three corrections
+  of wording in round 1 and two more in round 2** (a queued caller *can* time out, it need not wait for its
+  timeout; an admitted verb is allowed to finish, which is not the same as having had an effect). All true, all
+  wording. To end it: the integrator writes the three places himself with the fewest claims that hold (no verb
+  that was not admitted before the mark can start or kill the server; nothing is promised of answers at the end,
+  and a missing answer says nothing of an admitted request's effect; the serving read has no bound), the author
+  applies them, one more round of both families.
+- 2026-12-03 17:27 UTC: **A3-2 delivered `03d1b92b7`** (17:15 UTC; `7a0d4ccfe` merged; layout 5; its record section
+  is 15; the gate's four checks exit 0). The second family's reviewer ended with a protocol error of its verdict's
+  form (an evidence reference that does not resolve, as in P1-2's gate); the first family is reading. When the
+  gate has ended: `retry_review` under a rubric through `mkgate.py` with the sentence on evidence references and
+  the rulings since its registration (`StorePart.Search` for the one hints case; the renumbering).
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
