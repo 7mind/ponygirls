@@ -333,7 +333,21 @@ class TargetDurabilityTests(unittest.TestCase):
                     self.assertEqual(result.result.failure.code,cp.ErrorCode.Unavailable)
                 finally:probe.close()
                 stalled.close();stalled=None
-                self.assertEqual(client(server,token,root).list_artifacts()['artifacts'],[])
+                # The server gives its admission back when it has seen this close (measured 1.2 to 6.1 ms after it), and
+                # nothing orders the next request after that. The request is made again while it is refused as the probe
+                # was, for at most the seconds of that refusal's Retry-After (the 5 asserted above) from the close, and
+                # must then be served; any other error fails at once. The client reports a store failure's 503 as it
+                # reports this refusal (the two differ in the Connection header, which it does not keep), so that would
+                # be asked again too.
+                closed=time.monotonic();refusals=0
+                while True:
+                    try:listed=client(server,token,root).list_artifacts();break
+                    except ManureError as error:
+                        if (error.http_status,error.code,error.retry_after)!=(503,'unavailable','5'):raise
+                        refusals+=1;waited=time.monotonic()-closed
+                        if waited>=int(error.retry_after):
+                            self.fail(f'the request after the close was refused 503 unavailable {refusals} times over {waited:.1f} s, past the {error.retry_after} s of the refusal\'s Retry-After')
+                self.assertEqual(listed['artifacts'],[])
             finally:
                 if stalled is not None:stalled.close()
                 server.close()
