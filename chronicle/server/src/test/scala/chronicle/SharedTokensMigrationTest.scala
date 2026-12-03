@@ -1021,35 +1021,133 @@ FOR EACH ROW WHEN (
     assertEquals(bearer(new Auth(db,config),token.secret),Right(("a",Some(token.id),List(Scope.Read),false)))
   }}
 
+  /** The start lock (PostgresLifecycle: pg_advisory_xact_lock(71393721)) as the catalog shows one that is waited for. */
+  private val startLockWaitedFor="SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=0 AND objid=71393721 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())"
+  /** How many sessions wait for a lock that the session of this id holds. */
+  private val waitedForBy="SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))"
+  /** Whether the session of this id waits for a lock (how many locks it waits for). */
+  private val waits="SELECT count(*) FROM pg_locks WHERE pid=? AND NOT granted"
+  /** A connection of a case's own, outside the service's pool, in a transaction; and its session's id. */
+  private def barrier(config: Config): (Connection,Int) = {
+    val c=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
+    c.setAutoCommit(false)
+    val pid=Sql.one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get
+    c.commit()
+    (c,pid)
+  }
+  /** Each barrier's transaction ended and its connection closed, whatever the one before it raised. */
+  private def let(barriers: Connection*): Unit = barriers.toList match {
+    case Nil => ()
+    case barrier::rest => try { try barrier.rollback() finally barrier.close() } finally let(rest*)
+  }
+  /** What two starts must leave on a database of the release before 034 that held `token` and one session: both views,
+    * the ledger's rows 34 and 35, the session and the token in the library's tables once. */
+  private def movedOnce(db: Database,token: Planted): Unit = db.transaction { c =>
+    assertEquals((List("ch_sessions","ch_tokens").map(kindUnder(c,_)),Sql.rows(c,"SELECT version FROM ch_schema_migrations WHERE version IN(34,35) ORDER BY version")(_.getInt(1))),(List(Some("v"),Some("v")),List(34,35)))
+    assertEquals((Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1)),held(c).map(row => (row.id,row.name))),(Some(1),List((token.id.toString,"of the release before 034"))))
+  }
+
   // Two starts at once. The start lock lets one run its first phase while the other waits, and the second then finds
   // both moves done. Barriers in PostgreSQL, no timing: another connection holds the earlier table of tokens shared, so
   // the first start waits inside its first phase, at the guarded statement of 005, and holds the start lock; the second
   // start is then seen in the catalog waiting for that lock; only then is the barrier released.
-  test("two starts at once on a database of the release before 034: the second waits for the start lock while the first is inside its first phase; both end well, the session and the token are in the library's tables once, the ledger has its rows 34 and 35, both views are there, and both credentials work") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+  // The start lock orders the first phases and nothing after them. A start's backfill follows its first phase and
+  // begins with one read of ch_revisions and ch_revision_info; where that read of the first start falls between the
+  // second start's migrations 006 and 009, PostgreSQL ends one of the two starts (the case below). So this case
+  // orders that read as well, by a second barrier and no timing. A gate asks for ch_chunks shared while the first
+  // start is held, which has had that table exclusively since 001: the gate has it from the end of that start's first
+  // phase. The second start then takes the start lock and waits for the gate at 001, where it asks for ch_chunks
+  // exclusively and holds nothing that the backfill reads. The first start makes its backfill beside it and is seen
+  // waiting for the start lock, at its last phase; only then is the gate opened, and the second start's first phase
+  // runs while the first start holds no table.
+  test("two starts at once on a database of the release before 034: the second waits for the start lock while the first is inside its first phase, and is then held at the first table it takes exclusively until the first has made its backfill; both end well, the session and the token are in the library's tables once, the ledger has its rows 34 and 35, both views are there, and both credentials work") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
     db.initialize(); earlier(db); beforeSessions(db)
     val cookie=Wire.secret()
     val token=db.transaction { c => Sql.exec(c,"INSERT INTO ch_sessions(hash,owner) VALUES(?,'a')",Wire.hash(cookie)); planted(c,"a",name="of the release before 034") }
     assertEquals(db.transaction(c => (List("ch_sessions","ch_tokens").map(kindUnder(c,_)),List(34,35).map(ledger(c,_)),List("ponygirls_account_sessions","ponygirls_account_tokens").map(table => Sql.one(c,s"SELECT count(*) FROM $table")(_.getInt(1))))),
       (List(Some("r"),Some("r")),List(false,false),List(Some(0),Some(0))))
     def seen(sql: String,args: Sql.Param*): Unit = { McpTestFixtures.await(IO.blocking(db.transaction(c => Sql.one(c,sql,args*)(_.getInt(1)).get)))(_>=1).unsafeRunSync(); () }
-    val holder=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
+    val (holder,holderPid)=barrier(config); val (gate,gatePid)=barrier(config)
     val (first,second)=try {
-      holder.setAutoCommit(false)
       exec(holder,"LOCK TABLE ch_tokens IN ACCESS SHARE MODE")
-      val pid=Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get
       val first=Future(service(config)(_.initialize()))(scala.concurrent.ExecutionContext.global)
-      seen("SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)
+      seen(waitedForBy,holderPid)
+      val gated=Future(exec(gate,"LOCK TABLE ch_chunks IN ACCESS SHARE MODE"))(scala.concurrent.ExecutionContext.global)
+      seen(waits,gatePid)
       val second=Future(service(config)(_.initialize()))(scala.concurrent.ExecutionContext.global)
-      // The start lock (PostgresLifecycle: pg_advisory_xact_lock(71393721)) as the catalog shows one that is waited for.
-      seen("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=0 AND objid=71393721 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())")
+      seen(startLockWaitedFor)
       holder.rollback()
+      // The gate has its table: the first start's first phase has ended. The second start waits for the gate: it has
+      // the start lock. The start lock is waited for again: by the first start, whose backfill is made.
+      Await.result(gated,60.seconds)
+      seen(waitedForBy,gatePid)
+      seen(startLockWaitedFor)
+      gate.rollback()
       (first,second)
-    } finally { try holder.rollback() finally holder.close() }
+    } finally let(holder,gate)
     Await.result(first,60.seconds); Await.result(second,60.seconds)
-    db.transaction { c =>
-      assertEquals((List("ch_sessions","ch_tokens").map(kindUnder(c,_)),Sql.rows(c,"SELECT version FROM ch_schema_migrations WHERE version IN(34,35) ORDER BY version")(_.getInt(1))),(List(Some("v"),Some("v")),List(34,35)))
-      assertEquals((Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1)),held(c).map(row => (row.id,row.name))),(Some(1),List((token.id.toString,"of the release before 034"))))
-    }
+    movedOnce(db,token)
+    val auth=new Auth(db,config)
+    assertEquals((auth.browser(cookie).user.id,bearer(auth,token.secret)),("a",Right(("a",Some(token.id),List(Scope.Read),false))))
+  }}}
+
+  // Two starts at once in the schedule in which they do not both end well, pinned as the service has it today; the
+  // slice on a start beside another process changes it. A start's backfill is not under the start lock (PostgresLifecycle:
+  // "nothing but the table locks of their statements orders a batch and another process's first phase") and begins
+  // with one read of ch_revisions joined to ch_revision_info (ArchiveProjection.backfill), which takes ch_revisions
+  // shared and then ch_revision_info. Every start's first phase takes ch_revision_info exclusively at migration 006
+  // and ch_revisions exclusively at 009. Where the first start's read falls between the second's 006 and 009, each
+  // holds what the other waits for, and PostgreSQL ends one of them after its deadlock timeout (docs/operations.md
+  // says of a start beside a serving process that PostgreSQL ends a request, or the start, where each holds what the
+  // other waits for, and says it of another start). The window is made certain by barriers in PostgreSQL, no timing.
+  // The first start is held inside its first phase at the library initialiser's index statement (`park` has the
+  // shared session table exclusively), where it has ch_generations and ch_revisions exclusively. Behind it queue
+  // `gate`, which asks for ch_generations shared, and `hold`, which asks for ch_revisions exclusively; the second
+  // start waits for the start lock. The first start is let go: its first phase ends, `gate` and `hold` have their
+  // tables, the second start runs its migrations up to 008, where it waits for `gate` at ch_generations with
+  // ch_revision_info since 006, and the first start's read waits for `hold` at ch_revisions. `hold` lets go: the read
+  // has ch_revisions and waits for ch_revision_info. `gate` lets go: the second start reaches 009.
+  // Which of the two PostgreSQL ends is its deadlock check's choice and not this schedule's: the start in whose
+  // session the check first finds the circle, a second (deadlock_timeout) after that session began to wait. That is
+  // the first start if the second has reached 009 by then, and the second otherwise: of 30 runs of this case on the
+  // test host, the first 29 times and the second once. Either way the moves are made once: an ended first start had
+  // committed its first phase, an ended second start leaves nothing of its own.
+  test("two starts at once where the first's backfill read falls between the second's migrations 006 and 009: each holds what the other waits for and PostgreSQL ends exactly one of them (40P01), which fails with the start's line of the stage migrate, code jdbc-40P01; the other ends well, the session and the token are in the library's tables once, the ledger has its rows 34 and 35 and both views are there; the ended start, made again, ends well, and both credentials work") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    db.initialize(); earlier(db); beforeSessions(db)
+    val cookie=Wire.secret()
+    val token=db.transaction { c => Sql.exec(c,"INSERT INTO ch_sessions(hash,owner) VALUES(?,'a')",Wire.hash(cookie)); planted(c,"a",name="of the release before 034") }
+    def seen(sql: String,args: Sql.Param*): Unit = { McpTestFixtures.await(IO.blocking(db.transaction(c => Sql.one(c,sql,args*)(_.getInt(1)).get)))(_>=1).unsafeRunSync(); () }
+    /** A start: how it ended, well or with the failure of the store that ended it. */
+    def start(): Option[StorageFailure] = try { service(config)(_.initialize()); None } catch { case failure: StorageFailure => Some(failure) }
+    val (park,parkPid)=barrier(config); val (gate,gatePid)=barrier(config); val (hold,holdPid)=barrier(config)
+    val ends=try {
+      exec(park,"LOCK TABLE ponygirls_account_sessions IN ACCESS EXCLUSIVE MODE")
+      val first=Future(start())(scala.concurrent.ExecutionContext.global)
+      seen(waitedForBy,parkPid)
+      val gated=Future(exec(gate,"LOCK TABLE ch_generations IN ACCESS SHARE MODE"))(scala.concurrent.ExecutionContext.global)
+      seen(waits,gatePid)
+      val held=Future(exec(hold,"LOCK TABLE ch_revisions IN ACCESS EXCLUSIVE MODE"))(scala.concurrent.ExecutionContext.global)
+      seen(waits,holdPid)
+      val second=Future(start())(scala.concurrent.ExecutionContext.global)
+      seen(startLockWaitedFor)
+      park.rollback()
+      Await.result(gated,60.seconds); Await.result(held,60.seconds)
+      // The second start waits for the gate at 008; the first start's read waits for the hold at ch_revisions.
+      seen(waitedForBy,gatePid); seen(waitedForBy,holdPid)
+      hold.rollback()
+      // The read has ch_revisions and waits for ch_revision_info, which the second start has had since 006.
+      seen("SELECT count(*) FROM pg_locks l JOIN pg_class r ON r.oid=l.relation WHERE r.relname='ch_revision_info' AND r.relnamespace=current_schema()::regnamespace AND NOT l.granted")
+      gate.rollback()
+      List(Await.result(first,60.seconds),Await.result(second,60.seconds))
+    } finally let(park,gate,hold)
+    // Exactly one of the two is ended, by PostgreSQL's deadlock check; its line is the one a start's process ends with.
+    val ended=ends.flatten
+    assertEquals(ended.map(failure => (failure.failureClass,failure.state)),List((StorageFailureClass.Fault,Some("40P01"))),s"the first start, then the second: ${ends.map(_.fold("ended well")(failure => s"${failure.failureClass} ${failure.state}"))}")
+    assertEquals(Main.failureLine(ponygirls.runtime.StartFailure.StageFailure("migrate",None,ended.head)),"chronicle failure stage=migrate code=jdbc-40P01 error=JdbcFailure message=\"database-unavailable\"")
+    movedOnce(db,token)
+    // The ended start, made again.
+    service(config)(_.initialize())
+    movedOnce(db,token)
     val auth=new Auth(db,config)
     assertEquals((auth.browser(cookie).user.id,bearer(auth,token.secret)),("a",Right(("a",Some(token.id),List(Scope.Read),false))))
   }}}
