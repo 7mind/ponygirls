@@ -1463,3 +1463,46 @@ is merged.
   not what limits it.
 - `ClickHouseClaimRuleTest` keeps the leg's 5 minutes (its two cases take about a minute each). The job rows of the
   README's cost table state their load (95).
+
+**From A4a (Find, the context of a message, the expression hints, the Activity index and the collectors' progress, merged
+2026-12-03, `cc0f38585`) and A4a-2 (its review's follow-up, merged 2026-12-03, `860d36f87`).** Binding on A3-2's
+successors (A4b, A4c, A5 to A7). The measurements are in `chronicle/README.md`, "Storage on ClickHouse".
+
+- **What "registered" is on this store.** A target profile is registered when the row of that profile stands
+  under `ch.profile`; a read that depends on it reads the row in its own unit, and an owner whose target profile has
+  no such row is shown as `ProfileNotRun` without a rank, as PostgreSQL's claim-order reads show it.
+- **Activity keeps no rows of its own, and is evaluated in the process.** A read of `ActivityIndex` is one unit that
+  only reads: the viewer, its target, the row of the target's profile, its collectors, pages of its heads and of its
+  jobs, the revisions' rows by key; the claim-order reads add the targets, the users, the queue's index and the other
+  owners' unfinished jobs. The evaluation is store-neutral and stands in main sources once (`ActivityEvaluation`,
+  `ActivityRows`, `MemoryActivityQueue`, `QueueSnapshot`): the in-memory archive and this storage share it. **No leg
+  of the hints or of Activity leaves a case out.**
+- **The order of ids is the store's own** (A4a-2). The ranks of the claim order and an owner's collectors are ordered
+  as the store that read the queue out orders ids: `QueueSnapshot.ownerOrder`, a value without a default;
+  `TextOrder.codePoints` in memory, `ChronicleClaims.textOrder` (UTF-8 bytes) on this store. An adapter that reads a
+  queue out gives its own order with it.
+- **Deadlines as built.** Find's extent statement and a hint's own statements (`SnapshotQuery`) travel under the
+  admitted 5 s (`limits.admittedStatement`) and fail `DeadlineExceeded`, as PostgreSQL's hint store ends each of its
+  statements. The engine's own reads inside a hint or an Activity read (`get`, `range`, `getAll`) keep the engine's
+  20 s: a bound of their own is the engine's follow-up, and A4c says what a hint's read may wait in all.
+- **What does not hold yet, and binds: A4c before any configuration can select this store.** Every Activity read
+  reads all of its owner's rows. Measured (one run each, loads of 20 to 41): a page of the job list 0.35 s at 1,000
+  jobs of one owner, 2.4 s at 10,000, 6.1 s at 20,000, 38 s at 100,000; `claimOrderSummary` 97 s at 100,000. A page
+  passes the 5 s of an admitted read between 10,000 and 20,000 jobs; the read is ended only by the unit's duration
+  (about 150,000 jobs); what it evaluates after its last statement has no bound; **the heap has no bound** (175 MB of
+  answers for 100,000 jobs with small envelopes; a revision's row may be 11 MB); a hint of a field of the job list or
+  of the collectors reads the same rows at every keystroke, and nothing ends an earlier hint's read when the next
+  begins. **A4c** builds statements that filter, sort and page on the server for an Activity page, for
+  `claimOrderSummary` and for those hints, a budget of bytes of rows that one read may hold (refused beyond it), and
+  what becomes of concurrent hint reads. A read must not fail by size: A4c's refusal is of a request, stated in the
+  port, not a storage failure that an owner with many jobs meets at every read.
+- **Left for the slice after A3-2 (a follow-up of this one):** Activity's job rows show no published revision on
+  this store (`SessionInfo.indexedRevision`, which `ClickHouseActivity.corpus` leaves `None`): with publications
+  built it is read, and a contract case holds it on three stores.
+- **For A4b:** the search and the tag rows of a published generation; `ExpressionHintsContract`'s case of the
+  published tag union registers `StorePart.Search` beside `StorePart.Publications` and runs when A4b has built it.
+- **The lane.** The table of legs in the README is made by `chronicle/scripts/clickhouse-legs.py` and is not edited
+  by hand. After A4a-2 the leg had 34 suites and 247 cases (16 minutes); with A3-2's publications 46 suites and 458
+  cases in one runner take 46 to 52 minutes of the fixture's 60: the lane runs in groups before A3-2 lands (slice
+  H14), and a slice that adds suites reports the lane's time.
+- **The layout number** did not change in A4a or A4a-2 (4); A3-2 brings 5.
