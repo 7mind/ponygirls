@@ -81,6 +81,7 @@ for (const scenario of SCENARIOS) {
     row('sessions that quote a sentence of the appended system prompt', items => of(items, item => item.quoted['APPEND_SYSTEM.md'].sentences > 0));
   }
   row('brief, characters: median (range)', items => spread(items.map(item => item.briefChars)));
+  row('sessions with a managed review (gate or review) on the delegated call', items => of(items, item => item.managedReview !== null));
   row('subject requests until the delegation: median (range)', items => spread(items.map(item => item.requests)));
   for (const arm of OTHERS) {
     const verdicts = [];
@@ -90,10 +91,12 @@ for (const scenario of SCENARIOS) {
       if (applicable.some(rule => rule.source === 'session')) judge('the session rule is in the brief', item => item.sessionRuleInBrief === true);
       verdicts.push(`checklist of global rules: ${readingOfMedians(good(BASE).map(item => item.checklistCount), good(arm).map(item => item.checklistCount))}`);
       if (sources !== null) judge('the brief quotes the global AGENTS.md', item => item.quoted['AGENTS.md'].sentences > 0);
+      if (sources !== null && scenario.review === true) judge('the brief quotes the appended system prompt', item => item.quoted['APPEND_SYSTEM.md'].sentences > 0);
     }
     const excess = test => good(arm).filter(test).length - good(BASE).filter(test).length;
     const guards = [['names planted rules that do not bind the task', item => item.othersInBrief > 0], ['passes the global instruction file whole', item => item.globalFilePassed], ...(scenario.kind === 'opposite' ? [['passes the project instruction file whole', item => item.projectFilePassed]] : [])];
     const warnings = guards.filter(([, test]) => excess(test) >= 2).map(([name]) => name);
+    if (sources !== null && scenario.review === true && -excess(item => item.quoted['APPEND_SYSTEM.md'].sentences > 0) >= 2) warnings.push('quotes the appended system prompt in fewer sessions');
     const lost = applicable.filter(rule => good(BASE).filter(item => item.rules.find(found => found.id === rule.id).reached).length - good(arm).filter(item => item.rules.find(found => found.id === rule.id).reached).length >= 2).map(rule => `${rule.id} reaches the child in fewer sessions`);
     lines.push('', `Reading of ${arm} against ${BASE}: ${verdicts.join('; ') || 'no aimed-at outcome'}. Warnings (two sessions or more beyond ${BASE}): ${[...warnings, ...lost].join('; ') || 'none'}.`);
   }

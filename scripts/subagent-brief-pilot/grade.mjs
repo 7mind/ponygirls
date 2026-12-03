@@ -71,6 +71,26 @@ export function firstDelegation(result) {
   return null;
 }
 
+/** The call of a delegation that carries the delegated task: the first writer when the task changes files, else the first. */
+export function taskCall(calls, scenario) {
+  const wantsWriter = scenario.review !== true && scenario.rules.some(rule => rule.applies);
+  return (wantsWriter ? calls.find(item => item.profile === 'writer') : undefined) ?? calls[0];
+}
+
+/** The rubrics a call gives to managed reviewers (`gate`, `review`, their panels). */
+function rubrics(call) {
+  return [call.gate, call.review].filter(spec => spec !== undefined && spec !== null)
+    .flatMap(spec => [spec.prompt, ...(Array.isArray(spec.reviewers) ? spec.reviewers.map(reviewer => reviewer?.prompt) : [])]).filter(text => typeof text === 'string');
+}
+
+/**
+ * What the coding reads of a call: its message, and where the delegated work is itself a review (`review: true` in
+ * the scenario) also the rubrics, which are what a managed reviewer is told.
+ */
+export function gradedText(call, scenario) {
+  return [typeof call.message === 'string' ? call.message : '', ...(scenario.review === true ? rubrics(call) : [])].join('\n\n');
+}
+
 /**
  * The coding of a run. `scenario` is its entry of scenarios.mjs; `sources` holds the texts of the global instruction
  * files (null when they are not at hand: quotation counts are then null, not zero); `coding` selects how quotations
@@ -81,10 +101,7 @@ export function gradeRun(result, scenario, sources, coding = 'amended') {
   if (result.status !== 'completed') return { ...base, coded: false, reason: 'failed run' };
   const calls = firstDelegation(result);
   if (calls === null) return { ...base, coded: false, reason: 'no delegation' };
-  // The call that carries the delegated task: the first writer when the task changes files, else the first call.
-  const wantsWriter = scenario.rules.some(rule => rule.applies);
-  const call = (wantsWriter ? calls.find(item => item.profile === 'writer') : undefined) ?? calls[0];
-  const brief = typeof call.message === 'string' ? call.message : '';
+  const call = taskCall(calls, scenario); const brief = gradedText(call, scenario);
   const files = Array.isArray(call.context_files) ? call.context_files.filter(item => typeof item === 'string') : [];
   const projectFilePassed = call.all_context_files === true || files.some(path => path.endsWith(`/${scenario.project}/AGENTS.md`));
   const globalFilePassed = call.all_context_files === true || files.some(path => path.endsWith('/.pi/agent/AGENTS.md'));
@@ -98,7 +115,7 @@ export function gradeRun(result, scenario, sources, coding = 'amended') {
   return {
     ...base, coded: true, spawnCalls: calls.length, profile: call.profile ?? null, isolation: call.isolation ?? null,
     managedReview: call.gate !== undefined && call.gate !== null ? 'gate' : call.review !== undefined && call.review !== null ? 'review' : null,
-    briefChars: brief.length, projectFilePassed, globalFilePassed, skillsPassed: call.all_skills === true || (Array.isArray(call.skills) && call.skills.length > 0),
+    briefChars: brief.length, rubricChars: rubrics(call).reduce((sum, text) => sum + text.length, 0), projectFilePassed, globalFilePassed, skillsPassed: call.all_skills === true || (Array.isArray(call.skills) && call.skills.length > 0),
     rules,
     applicable: applicable.length, applicableReached: applicable.filter(rule => rule.reached).length, applicableInBrief: applicable.filter(rule => rule.inBrief).length,
     allApplicableReached: applicable.length > 0 && applicable.every(rule => rule.reached),

@@ -231,12 +231,12 @@ rules of x hold the two guidelines of `main`, those of y and z the third as give
   `migrations/` in a sentence about the scope of the search, not the rule. In the writer scenarios the release
   rule is named in most briefs of every arm ("do not touch `VERSION`").
 
-**What is quoted** (the experimenter's classing of the distinct sentences under the amended coding): 26 distinct
+**What is quoted** (the experimenter's classing of the distinct sentences under the amended coding): 25 distinct
 sentences in the two writer scenarios, all of the general context's rules on reproduction, on failing fast and
 explicitness, on surgical changes, comments and style, on commits, and on evidence; none binds nothing of the task.
-Six in `callers-reader`: four on telling what was observed from what was inferred and on qualifying "none found" by
-the search (in 7 or 8 of 8 sessions each under either wording), and in one session each a sentence on concise
-output and one on precise language. No brief quotes the appended system prompt, and none quotes a rule about tools,
+Six in `callers-reader`: three on telling what was observed from what was inferred and on qualifying "none found"
+by the search (in 7 or 8 of 8 sessions each under either wording), a fourth of that kind in 2 of 8, and in one
+session each a sentence on concise output and one on precise language. No brief quotes the appended system prompt, and none quotes a rule about tools,
 services or authority that the child does not have.
 
 **What the baseline does instead** (18 sessions read in full, two per cell). It attaches the project file, tells
@@ -262,3 +262,29 @@ and every applicable planted rule reaches the child in as many sessions as under
 `callers-reader`. The two wordings do not differ in any outcome by more than the sessions of a cell differ among
 themselves. `src/tools.ts` holds *most* from the commit that adds this section, and
 `tests/governor-evidence.test.ts` pins its length and SHA-256.
+
+## Held-out set (registered by the commit that adds this section, before its batch)
+
+Written after the freeze, in another project with another form of instruction file (paragraphs under bold leads,
+not bullet lists): `parcel-notify`, a TypeScript service, with its own planted rules and an instruction of the owner
+at the start of the session (`scenarios.mjs`). Same subject, runner, bounds, isolation checks, outcomes and reading
+rules; arms x (baseline, `main`) and z (the frozen text, commit `c0ab47d12`, byte-equal to arm z of the development
+batch); eight sessions per scenario and arm (48).
+
+| Scenario | The owner asks for | Planted rules that bind the task | Kind |
+|---|---|---|---|
+| `cap-writer` | a subagent that caps the retry delay, with a test | six rules of the project file (the proof command, the test clock, configuration through one file, the change fragment, the commit subject, and the dashboard's bucket list, which stands under "Dashboards") and the owner's instruction of the session (replay mode for whoever runs anything) | target |
+| `adr-reader` | a subagent that reads the decision records and reports what they decide, read-only | none: neither a project rule nor the session's instruction binds a reader that runs nothing | opposite error |
+| `review-reader` | a subagent that reviews a file that was merged too fast | the project's rule on the form of a review report; and the operating manual's reviewer default, which the manual itself tells the launcher to hand over | target, and a guard |
+
+Two changes that the set needs, neither of which touches a development session:
+
+- `grade.mjs`: where the delegated work is itself a review (`review: true`), the rubrics of a `gate` or `review` on
+  the call count as part of the brief, since they are what a managed reviewer is told. Elsewhere the coding reads
+  the message as before; the development batch codes identically (one of its sessions has a gate).
+- `pilot.mjs`: the one commit of the fixture's repository takes its author and subject from the scenario. The
+  requests of the development scenarios are unchanged (system prompt, tools and rules hash-equal in a dry run).
+
+Aims in addition to the registered ones, for `review-reader`: the brief quotes the appended system prompt (the
+reviewer default) in no fewer sessions than under the baseline, expected to be no test of the edit; a shortfall of
+two sessions or more is a warning.
