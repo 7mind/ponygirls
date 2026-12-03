@@ -8,6 +8,7 @@ import java.util.UUID
 import scala.concurrent.duration.*
 
 abstract class AnnotationAttemptsContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   def withFixture(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private val reason="annotation-partition-incomplete"
   private val lease=300
