@@ -6,7 +6,7 @@ import java.security.{MessageDigest, SecureRandom}
 import java.sql.Connection
 import cats.effect.IO
 import ponygirls.auth.boundary.{ConfiguredTokens,DeclaredTokenConfig,DeclaredUserConfig,DigestReader}
-import ponygirls.auth.{AccountCredential,AccountEffects,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReply,AccountRequest,AccountRules,AccountSession,AccountSql,AccountStore,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,IdentityHistory,IndexingAccountTransactions,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,Password,PasswordDerivations,PasswordHasher,Secrets,SharedAccountStorage,SignedIn,TotpVault}
+import ponygirls.auth.{AccountCredential,AccountEffects,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReads,AccountReply,AccountRequest,AccountRules,AccountSession,AccountSql,AccountStore,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,IdentityHistory,IndexingAccountTransactions,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,Password,PasswordDerivations,PasswordHasher,Secrets,SharedAccountStorage,SignedIn,TotpVault}
 
 object SecretCodec:
   private val random = new SecureRandom()
@@ -94,23 +94,32 @@ final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig]):
     val snapshot = accountUsers
     tx.reconcile(snapshot)
     tx.directory(imperative,declared(snapshot))
+  /** The same directory for a view that may be of a unit of work that only reads: it asks whether the stored
+    * fingerprints are those of the files as they are now ([[AuthReads.reconciled]]) and raises [[DirectoryChanged]]
+    * when they are not, before anything is judged by them. The view of a unit that may write brings them there and
+    * answers yes, so there this is the reconciliation above. A caller that runs a unit that only reads runs the same
+    * work again as a unit that may write when it meets the refusal ([[Reconciled]]). */
+  def current(tx: AuthReads): Vector[AccountUser] =
+    val snapshot = accountUsers
+    if !tx.reconciled(snapshot) then throw new DirectoryChanged
+    tx.directory(imperative,declared(snapshot))
   /** The merged directory as the files and the store give it now, without the reconciliation: what names the hash a
     * declared sign-in is checked against, and nothing a credential is judged by (owner decision Q304). */
-  def named(tx: AuthTxn): Vector[AccountUser] = tx.directory(imperative,declared(accountUsers))
+  def named(tx: AuthReads): Vector[AccountUser] = tx.directory(imperative,declared(accountUsers))
   def identity(credential: AccountCredential): Identity =
     Identity(credential.userId,credential.userType,credential.tokenId,credential.digest)
-  def bearer(tx: AuthTxn,secret: String): Option[Identity] =
+  def bearer(tx: AuthReads,secret: String): Option[Identity] =
     val snapshot = current(tx)
     val configured = authenticate(secret)
     val issued = tx.bearer(snapshot,secret).map(identity)
     Require(!(configured.nonEmpty && issued.nonEmpty), "ambiguous-credentials")
     configured.orElse(issued)
-  def browser(tx: AuthTxn,secret: String): Option[Identity] = tx.browser(current(tx),secret).map(identity)
-  def credentialLive(tx: AuthTxn,user: String,token: String,digest: String): Boolean =
+  def browser(tx: AuthReads,secret: String): Option[Identity] = tx.browser(current(tx),secret).map(identity)
+  def credentialLive(tx: AuthReads,user: String,token: String,digest: String): Boolean =
     val snapshot = current(tx)
     configured.live(user,token,digest) || tx.live(snapshot,user,token,digest)
-  def live(tx: MetadataTxn,identity: Identity): Boolean = live(tx.accounts,identity)
-  def live(tx: AuthTxn,identity: Identity): Boolean = credentialLive(tx,identity.userId,identity.tokenId,identity.tokenDigest)
+  def live(tx: MetadataReads,identity: Identity): Boolean = live(tx.accounts,identity)
+  def live(tx: AuthReads,identity: Identity): Boolean = credentialLive(tx,identity.userId,identity.tokenId,identity.tokenDigest)
   def human(identity: Identity): Unit = Require(identity.userType == "human", "forbidden")
   def configuredTokens(owner: String): Vector[AccountToken] = configured.listed(owner)
 
@@ -118,15 +127,43 @@ object Auth:
   /** Service name bound into the associated data of encrypted TOTP secrets. */
   val Service = "manure"
 
-/** Manure's account port inside one unit of work: the declared directory's reconciliation, the sessions and the issued
-  * tokens, the imperative core and the indexing preferences, all under Manure's public ids. It has one implementation,
-  * [[StoreAuthTxn]], over the account library's store of the unit, whatever store keeps the rows.
-  */
-trait AuthTxn:
-  def initialize(): Unit
-  def reconcile(users: Vector[AccountUser]): Unit
+/** A unit of work that only reads found that the stored fingerprints of the declared directory are not those of the
+  * files as they are now ([[Auth.current]]): nothing was judged by them, and nothing was written. It is no answer to
+  * a caller: the unit's work is run again as a unit that may write, which reconciles first ([[Reconciled]]). */
+final class DirectoryChanged extends RuntimeException("declared-directory-changed",null,false,false)
+
+/** How a caller runs work that judges a credential and writes nothing: as a unit of work that only reads, and, when
+  * that unit finds the declared directory changed ([[DirectoryChanged]]), once more as a unit that may write, where
+  * the directory is reconciled first and the question is never answered no. `work` runs once in each unit; the first
+  * one wrote nothing, and a credential is judged before anything else is acquired, so nothing is left of it. */
+private[manure] object Reconciled:
+  def read[A](metadata: Metadata)(work: MetadataReads => A): IO[A] =
+    metadata.read(work).recoverWith { case _: DirectoryChanged => metadata.transaction(work) }
+  def query[A](store: SearchStore)(work: SearchReads => A): IO[A] =
+    store.read(work).recoverWith { case _: DirectoryChanged => store.transaction(work) }
+
+/** What a unit of work reads of Manure's accounts: the view of a unit that only reads, and the reading half of
+  * [[AuthTxn]]. It has one implementation, [[StoreAuthReads]], over the account library's reads of the unit. */
+trait AuthReads:
+  /** Whether the stored fingerprints of the declared directory are those of `users`. The view of a unit of work that
+    * only reads compares and writes nothing: one read of the fingerprints. The view of a unit that may write brings
+    * them there first and answers yes: there it is [[AuthTxn.reconcile]]. What the reconciliation refuses of `users`
+    * this refuses. */
+  def reconciled(users: Vector[AccountUser]): Boolean
   /** Declarative users plus, with `settings`, the active imperative ones; a declared/imperative collision is a fault. */
   def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser]
+  def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential]
+  def bearer(users: Vector[AccountUser],secret: String): Option[AccountCredential]
+  def live(users: Vector[AccountUser],user: String,token: String,digest: String): Boolean
+  def tokens(owner: String): Vector[AccountToken]
+
+/** Manure's account port inside one unit of work that may write: the declared directory's reconciliation, the sessions
+  * and the issued tokens, the imperative core and the indexing preferences, all under Manure's public ids. It has one
+  * implementation, [[StoreAuthTxn]], over the account library's store of the unit, whatever store keeps the rows.
+  */
+trait AuthTxn extends AuthReads:
+  def initialize(): Unit
+  def reconcile(users: Vector[AccountUser]): Unit
   /** Start-up: under the directory's exclusion, the check of the declared ids and logins against the imperative
     * accounts, then the reconciliation of `users`; a collision is `config` before anything is written. */
   def installDeclared(declared: DeclaredDirectory,users: Vector[AccountUser]): Unit
@@ -140,11 +177,7 @@ trait AuthTxn:
   /** The declared sign-in. The password is not verified in the transaction: `derived` holds whether it is the password
     * of the hash of the user `login` selects among `users`, or the transaction ends `DerivationRequired`. */
   def loginReplacing(users: Vector[AccountUser],login: String,password: String,derived: Derived,previous: Option[String]): AccountLogin
-  def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential]
-  def bearer(users: Vector[AccountUser],secret: String): Option[AccountCredential]
-  def live(users: Vector[AccountUser],user: String,token: String,digest: String): Boolean
   def logout(users: Vector[AccountUser],secret: String): Unit
-  def tokens(owner: String): Vector[AccountToken]
   def issue(users: Vector[AccountUser],session: AccountCredential,name: String): AccountIssued
   def revoke(users: Vector[AccountUser],session: AccountCredential,id: String): Unit
 
@@ -183,11 +216,24 @@ private[manure] object OwnerKeys:
   * the same mapping (`AccountStore.sessions(directory,ownerKey)`): their own reads name the key and the name
   * together.
   */
-private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit,creator: String => Boolean) extends AuthTxn:
+/** [[AuthReads]] on every store: over the account library's reads of the unit of work (`AccountReads`), under
+  * Manure's owner keys, as [[StoreAuthTxn]] is over its store. The reads are the library's on the unit's connection,
+  * over its in-memory rows (`MemoryAccountRows.reads`) or over the view of a unit of the ClickHouse engine. */
+private[manure] class StoreAuthReads(reads: AccountReads) extends AuthReads:
+  import OwnerKeys.{exposed,key,keyed}
+  def reconciled(users: Vector[AccountUser]): Boolean = reads.reconciled(keyed(users))
+  def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] = reads.directory(settings,declared)
+  def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential] = reads.browser(keyed(users),secret).map(exposed(users,_))
+  def bearer(users: Vector[AccountUser],secret: String): Option[AccountCredential] = reads.bearer(keyed(users),secret).map(exposed(users,_))
+  def live(users: Vector[AccountUser],user: String,token: String,digest: String): Boolean = reads.live(keyed(users),key(user),token,digest)
+  def tokens(owner: String): Vector[AccountToken] = reads.tokens(key(owner))
+
+private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit,creator: String => Boolean) extends StoreAuthReads(store),AuthTxn:
   import OwnerKeys.{exposed,key,keyed,stored}
   def initialize(): Unit = bringUp()
   def reconcile(users: Vector[AccountUser]): Unit = store.reconcile(keyed(users))
-  def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] = store.directory(settings,declared)
+  /** In a unit that may write the fingerprints are brought there: the answer is never no. */
+  override def reconciled(users: Vector[AccountUser]): Boolean = { reconcile(users); true }
   /** The ids are given their keys where the reconciliation judges them, after the directory's exclusion and the check
     * against the imperative accounts: a declaration that collides with an account is `config` whatever its ids are,
     * and an id without a key fails the start after both, on every store. */
@@ -202,11 +248,7 @@ private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit
     val result = store.loginReplacing(keyed(users),login,password,derived,previous)
     result.copy(session=result.session.copy(credential=exposed(users,result.session.credential)),
       replaced=result.replaced.map(exposed(users,_)))
-  def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential] = store.browser(keyed(users),secret).map(exposed(users,_))
-  def bearer(users: Vector[AccountUser],secret: String): Option[AccountCredential] = store.bearer(keyed(users),secret).map(exposed(users,_))
-  def live(users: Vector[AccountUser],user: String,token: String,digest: String): Boolean = store.live(keyed(users),key(user),token,digest)
   def logout(users: Vector[AccountUser],secret: String): Unit = store.logout(keyed(users),secret)
-  def tokens(owner: String): Vector[AccountToken] = store.tokens(key(owner))
   def issue(users: Vector[AccountUser],session: AccountCredential,name: String): AccountIssued = store.issue(keyed(users),stored(session),name)
   def revoke(users: Vector[AccountUser],session: AccountCredential,id: String): Unit = store.revoke(keyed(users),stored(session),id)
 
@@ -219,6 +261,13 @@ private[manure] object PostgresAuthTxn:
     () => { AccountSql.initialize(c); ImperativeAccountSql.initialize(c) },
     username => Jdbc.rows(c,"SELECT EXISTS(SELECT 1 FROM manure.artifacts WHERE created_by_user=?)",Exact.utf8(username))(_.getBoolean(1)).head)
 
+/** [[AuthReads]] on PostgreSQL, for the view of a unit of work that only reads: the reads of the account library's
+  * store of the transaction's connection, which send the statements they sent inside [[PostgresAuthTxn]], and no call
+  * that writes. `reconciled` is the one read of the fingerprints that the reconciliation begins with. */
+private[manure] object PostgresAuthReads:
+  def apply(c: Connection): AuthReads =
+    new StoreAuthReads(SharedAccountStorage.store(c,fingerprints => fingerprints,AccountRules.standard,AccountEffects.none))
+
 /** All browser/account mutations share the root-protected metadata transaction;
   * grant revocation and credential invalidation commit together.
   *
@@ -229,10 +278,13 @@ final class Accounts(metadata: Metadata,auth: Auth):
   /** A declared sign-in is always checked by PBKDF2 (`Derivation.SignIn`), whatever hasher the imperative core has. */
   private val derivations = new PasswordDerivations(PasswordHasher.Pbkdf2)
   def initialize(): IO[Unit] = metadata.transaction { tx => tx.accounts.initialize(); auth.install(tx.accounts) }
-  def bearer(secret: String): IO[Option[Identity]] = metadata.transaction(tx => auth.bearer(tx.accounts,secret))
-  def browser(secret: String): IO[Option[Identity]] = metadata.transaction(tx => auth.browser(tx.accounts,secret))
+  /** A unit of work that judges a credential and writes nothing: one that only reads, and again as one that may
+    * write when it finds the declared directory changed ([[Reconciled]]). */
+  private def reading[A](work: MetadataReads => A): IO[A] = Reconciled.read(metadata)(work)
+  def bearer(secret: String): IO[Option[Identity]] = reading(tx => auth.bearer(tx.accounts,secret))
+  def browser(secret: String): IO[Option[Identity]] = reading(tx => auth.browser(tx.accounts,secret))
   /** The live browser session of the merged directory that `secret` names. */
-  def session(secret: String): IO[Option[AccountCredential]] = metadata.transaction(tx => tx.accounts.browser(auth.current(tx.accounts),secret))
+  def session(secret: String): IO[Option[AccountCredential]] = reading(tx => tx.accounts.browser(auth.current(tx.accounts),secret))
   /** The declared password sign-in of an admitted attempt, which it uses first. */
   def login(attempt: LoginAttempt,login: String,password: String,previous: Option[String]): IO[(AccountUser,AccountSession)] =
     IO(attempt.use()) *> signIn(login,password,previous)
@@ -260,13 +312,15 @@ final class Accounts(metadata: Metadata,auth: Auth):
       (users.find(_.id == result.session.credential.userId).getOrElse(throw DomainError("unavailable")),result.session)
     }
   }
-  private def session(tx: MetadataTxn,secret: String): (Vector[AccountUser],AccountCredential,AccountUser) =
-    val users = auth.current(tx.accounts)
-    val principal = tx.accounts.browser(users,secret).getOrElse(throw DomainError("unauthorized"))
+  /** The session `secret` names among `users`, the directory the unit judges by. */
+  private def session(accounts: AuthReads,users: Vector[AccountUser],secret: String): (Vector[AccountUser],AccountCredential,AccountUser) =
+    val principal = accounts.browser(users,secret).getOrElse(throw DomainError("unauthorized"))
     val user = users.find(_.id == principal.userId).getOrElse(throw DomainError("unauthorized"))
     (users,principal,user)
-  def read(secret: String): IO[(AccountUser,Vector[AccountToken])] = metadata.transaction { tx =>
-    val (_,principal,user) = session(tx,secret)
+  private def session(tx: MetadataTxn,secret: String): (Vector[AccountUser],AccountCredential,AccountUser) =
+    session(tx.accounts,auth.current(tx.accounts),secret)
+  def read(secret: String): IO[(AccountUser,Vector[AccountToken])] = reading { tx =>
+    val (_,principal,user) = session(tx.accounts,auth.current(tx.accounts),secret)
     (user,auth.configuredTokens(principal.userId) ++ tx.accounts.tokens(principal.userId))
   }
   def issue(secret: String,name: String,actor: Vector[String]): IO[AccountIssued] = metadata.transaction { tx =>

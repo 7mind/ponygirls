@@ -50,9 +50,11 @@ final class StoreFaults:
   }
   def metadata(underlying: Metadata): Metadata = new Metadata:
     def transaction[A](body: MetadataTxn => A): IO[A] = around("metadata","transaction")(underlying.transaction(body))
+    override def read[A](body: MetadataReads => A): IO[A] = around("metadata","read")(underlying.read(body))
     override lazy val background: Metadata = StoreFaults.this.metadata(underlying.background)
   def search(underlying: SearchStore): SearchStore = new SearchStore:
     def transaction[A](body: SearchTxn => A): IO[A] = around("search","transaction")(underlying.transaction(body))
+    override def read[A](body: SearchReads => A): IO[A] = around("search","read")(underlying.read(body))
     lazy val indexing: RetrievalStore = new RetrievalStore:
       private val inner = underlying.indexing
       def namespace: String = inner.namespace
@@ -75,3 +77,55 @@ object StoreFaults:
   /** The classes after which nothing of the unit exists. */
   val nothingExists: Vector[StorageFailure] = classes.filter(_.failureClass != StorageFailureClass.OutcomeUnknown)
   val unknown: StorageFailure = StorageFailure(StorageFailureClass.OutcomeUnknown,None)
+
+/** A [[Metadata]] over the fixture's that tells, unit by unit, the unit's kind (`read` or `transaction`) and the calls
+  * of its view that the cases watch, in their order: `ids`, `due`, `artifacts`, `artifact ID`, `delete ID`,
+  * `sweepGrants`, `revokeArtifact ID`, `revokeCredential`. A store that counts its units and its calls by kind: how a
+  * case sees which entry of the port a caller uses and what it asks there. Nothing else of a unit changes.
+  */
+final class StoreCalls(underlying: Metadata):
+  private val seen = new ConcurrentLinkedQueue[StoreCalls.Seen]
+  private val afterRead = new AtomicReference(Option.empty[IO[Unit]])
+  /** The units that ended since the last call, in the order in which they ended. */
+  def units: IO[Vector[StoreCalls.Seen]] = IO {
+    val out = Vector.newBuilder[StoreCalls.Seen]
+    var next = seen.poll()
+    while next != null do { out += next; next = seen.poll() }
+    out.result()
+  }
+  /** Runs `action` once, after the next unit of work that only reads has ended. */
+  def afterNextRead(action: IO[Unit]): IO[Unit] = IO(afterRead.set(Some(action)))
+  private final class Calls:
+    private val made = Vector.newBuilder[String]
+    def add(call: String): Unit = synchronized { made += call; () }
+    def all: Vector[String] = synchronized(made.result())
+  private final class WatchedReads(tx: MetadataReads,calls: Calls) extends MetadataReads:
+    export tx.{artifact as _,artifacts as _,ids as _,due as _,*}
+    def artifact(id: String): Option[Artifact] = { calls.add("artifact " + id); tx.artifact(id) }
+    def artifacts(after: Option[String],limit: Int): Vector[Artifact] = { calls.add("artifacts"); tx.artifacts(after,limit) }
+    def ids(after: Option[String],limit: Int): Vector[String] = { calls.add("ids"); tx.ids(after,limit) }
+    def due(after: Option[String],limit: Int,now: Double): Vector[String] = { calls.add("due"); tx.due(after,limit,now) }
+  private final class WatchedTxn(tx: MetadataTxn,calls: Calls) extends MetadataTxn:
+    export tx.{artifact as _,artifacts as _,ids as _,due as _,delete as _,sweepGrants as _,revokeArtifact as _,revokeCredential as _,*}
+    def artifact(id: String): Option[Artifact] = { calls.add("artifact " + id); tx.artifact(id) }
+    def artifacts(after: Option[String],limit: Int): Vector[Artifact] = { calls.add("artifacts"); tx.artifacts(after,limit) }
+    def ids(after: Option[String],limit: Int): Vector[String] = { calls.add("ids"); tx.ids(after,limit) }
+    def due(after: Option[String],limit: Int,now: Double): Vector[String] = { calls.add("due"); tx.due(after,limit,now) }
+    def delete(id: String) = { calls.add("delete " + id); tx.delete(id) }
+    def sweepGrants(now: Double) = { calls.add("sweepGrants"); tx.sweepGrants(now) }
+    def revokeArtifact(id: String) = { calls.add("revokeArtifact " + id); tx.revokeArtifact(id) }
+    def revokeCredential(user: String,token: String) = { calls.add("revokeCredential"); tx.revokeCredential(user,token) }
+  private def over(target: Metadata): Metadata = new Metadata:
+    def transaction[A](body: MetadataTxn => A): IO[A] = IO(new Calls).flatMap { calls =>
+      target.transaction(tx => body(new WatchedTxn(tx,calls))).guarantee(IO { seen.add(StoreCalls.Seen("transaction",calls.all)); () })
+    }
+    override def read[A](body: MetadataReads => A): IO[A] = IO(new Calls).flatMap { calls =>
+      target.read(tx => body(new WatchedReads(tx,calls))).guarantee(IO { seen.add(StoreCalls.Seen("read",calls.all)); () })
+        .flatTap(_ => IO(afterRead.getAndSet(None)).flatMap(_.getOrElse(IO.unit)))
+    }
+    override lazy val background: Metadata = over(target.background)
+  /** The watched store. */
+  val metadata: Metadata = over(underlying)
+object StoreCalls:
+  /** One unit of work that ended: its kind and the watched calls of its view. */
+  final case class Seen(kind: String,calls: Vector[String])

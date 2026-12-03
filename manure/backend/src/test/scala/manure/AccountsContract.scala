@@ -435,5 +435,49 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
     }
   }}
 
+  // ---- Units of work that only read (slice S2-PM, design 2.2). ----
+
+  test("a credential whose password file changed is refused in a unit that only reads as in one that may write: the read finds the directory changed, judges and writes nothing, and the same work as a unit that may write reconciles, ends the session and keeps the token; while the directory is unchanged a credential costs one unit that only reads") { run { f =>
+    val faults = new StoreFaults
+    val accounts = new Accounts(faults.metadata(f.metadata),f.auth)
+    val file = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
+    /** The kinds of the units `work` takes, and its answer. */
+    def units[A](work: IO[A]): IO[(Vector[String],A)] = faults.units *> work.flatMap(answer => faults.units.map(_ -> answer))
+    /** At the port: whether a unit that only reads honours the session, or the failure it ends with. */
+    def reads(secret: String): IO[Either[Throwable,Boolean]] = f.metadata.read(tx => f.auth.browser(tx.accounts,secret).nonEmpty).attempt
+    val one = Vector("metadata.read")
+    val two = Vector("metadata.read","metadata.transaction")
+    for
+      (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+      issued <- accounts.issue(session.secret,"read-or-write",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
+      unchanged <- (units(accounts.browser(session.secret)),units(accounts.bearer(issued.secret)),units(accounts.session(session.secret)),units(accounts.read(session.secret))).tupled
+      _ <- IO {
+        assertEquals((unchanged._1._1,unchanged._2._1,unchanged._3._1,unchanged._4._1),(one,one,one,one))
+        assert(unchanged._1._2.nonEmpty && unchanged._2._2.nonEmpty && unchanged._3._2.nonEmpty)
+      }
+      original <- IO.blocking(Files.readString(file))
+      _ <- IO.blocking(Files.writeString(file,Password.hash("replacement-password".toCharArray)+"\n"))
+      // The read judges nothing by fingerprints that are not those of the files, and leaves them as they were.
+      first <- reads(session.secret)
+      again <- reads(session.secret)
+      _ <- IO(assert(Vector(first,again).forall(_.left.exists(_.isInstanceOf[DirectoryChanged])),s"a read on a changed directory: $first, $again"))
+      refused <- units(accounts.browser(session.secret))
+      // Reconciled by that unit: a read now answers, as a unit that may write does; the token is live again.
+      after <- reads(session.secret)
+      writing <- f.metadata.transaction(tx => f.auth.browser(tx.accounts,session.secret).nonEmpty)
+      token <- units(accounts.bearer(issued.secret))
+      _ <- IO {
+        assertEquals(refused,(two,None))
+        assertEquals((after,writing),(Right(false),false))
+        assertEquals(token._1,one); assert(token._2.nonEmpty)
+      }
+      // The file as it was is a change again: the session stays ended, the token is judged after the reconciliation.
+      _ <- IO.blocking(Files.writeString(file,original))
+      restored <- units(accounts.bearer(issued.secret))
+      ended <- units(accounts.browser(session.secret))
+      _ <- IO { assertEquals(restored._1,two); assert(restored._2.nonEmpty); assertEquals(ended,(one,None)) }
+    yield ()
+  }}
+
 final class AccountsMemorySuite extends AccountsContract(false)
 final class AccountsPostgresSuite extends AccountsContract(true)

@@ -32,9 +32,11 @@ object Stores:
   def counted(stores: Stores): Stores = Stores(new CountedMetadata(stores.metadata),new CountedSearch(stores.search))
   private final class CountedMetadata(underlying: Metadata) extends Metadata:
     def transaction[A](body: MetadataTxn => A): IO[A] = underlying.transaction(ponygirls.auth.UnitsOpen.unit(body))
+    override def read[A](body: MetadataReads => A): IO[A] = underlying.read(ponygirls.auth.UnitsOpen.unit(body))
     override lazy val background: Metadata = new CountedMetadata(underlying.background)
   private final class CountedSearch(underlying: SearchStore) extends SearchStore:
     def transaction[A](body: SearchTxn => A): IO[A] = underlying.transaction(ponygirls.auth.UnitsOpen.unit(body))
+    override def read[A](body: SearchReads => A): IO[A] = underlying.read(ponygirls.auth.UnitsOpen.unit(body))
     def indexing: ponygirls.retrieval.RetrievalStore = underlying.indexing
     def reproject(): IO[Unit] = underlying.reproject()
 /** A fixture's data on one backend, PostgreSQL or memory. */
@@ -161,7 +163,10 @@ object BackendFixture:
     base <- Resource.eval(IO.blocking(config(temp,url,token,other,21474836480L)))
     cfg = base.copy(database=base.database.copy(user=role._1,passwordFile=role._2))
   yield (cfg,token,other)
-  def resource(postgres: Boolean,quota: Long = 21474836480L): Resource[IO,BackendFixture] = for
+  def resource(postgres: Boolean,quota: Long = 21474836480L): Resource[IO,BackendFixture] = build(postgres,quota,MemoryChoices.asPostgres)
+  /** The fixture in memory over a store that was told what to do where the ports leave a store a choice. */
+  def memory(choices: MemoryChoices): Resource[IO,BackendFixture] = build(false,21474836480L,choices)
+  private def build(postgres: Boolean,quota: Long,choices: MemoryChoices): Resource[IO,BackendFixture] = for
     temp <- temporary
     url <- if postgres then ownedDatabase else Resource.pure[IO,String]("jdbc:postgresql://127.0.0.1:1/unused")
     token <- Resource.eval(IO(SecretCodec.token()))
@@ -179,7 +184,7 @@ object BackendFixture:
       val sql = Files.readString(source.resolve("manure/migration/schema.sql"))
       Using.resource(c.createStatement())(_.execute(sql)); CatalogueProjection.initialize(c); search.initialize(c)
     }})
-    backend = (db,transactions).tupled.fold[StoreBackend](new MemoryBackend(lease))((d,t) => new PostgresBackend(d,t,lease))
+    backend = (db,transactions).tupled.fold[StoreBackend](new MemoryBackend(lease,choices))((d,t) => new PostgresBackend(d,t,lease))
     stores = backend.stores(cfg)
     repo = stores.metadata
     gate <- Resource.eval(Semaphore[IO](1L))
@@ -197,8 +202,8 @@ object BackendFixture:
       Stores.counted(Stores(new PostgresMetadata(transactions,lease,search),new PostgresSearchStore(transactions,lease,search)))
     def bootstrap(config: Config): IO[Unit] = transactions.transaction(c => postgresSearch(config).initialize(c))
     def binding(config: Config): RootBindingStore = new PostgresRootBinding(database,transactions,postgresSearch(config))
-  private final class MemoryBackend(lease: RootLease) extends StoreBackend:
-    private val store = new MemoryStore
+  private final class MemoryBackend(lease: RootLease,choices: MemoryChoices) extends StoreBackend:
+    private val store = new MemoryStore(choices)
     def stores(config: Config): Stores =
       val metadata = new MemoryMetadata(store,lease,config)
       Stores.counted(Stores(metadata,metadata.search))
@@ -212,7 +217,7 @@ object BackendFixture:
       ownerToken <- Resource.eval(IO(SecretCodec.token()))
       otherToken <- Resource.eval(IO(SecretCodec.token()))
       base <- Resource.eval(IO.blocking(config(temp,"jdbc:postgresql://127.0.0.1:1/unused",ownerToken,otherToken,21474836480L)))
-    yield Deployment(base,ownerToken,otherToken,new MemoryDeployment(new MemoryStore))
+    yield Deployment(base,ownerToken,otherToken,new MemoryDeployment(new MemoryStore(MemoryChoices.asPostgres)))
   private def started(services: manure.plugins.RuntimeServices): Started =
     Started(services.artifacts,services.search,services.worker,services.metadata,services.accounts)
   /** The store of `base`'s database. Its arrangements run as the runtime role, except the import record, which the

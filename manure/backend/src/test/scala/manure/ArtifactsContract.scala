@@ -5,6 +5,7 @@ import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.Files
+import manure.{api => wire}
 import munit.FunSuite
 
 /** Specified-origin shared business contract. Memory metadata is a handwritten
@@ -452,6 +453,111 @@ abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
     left <- f.metadata.transaction(tx => (tx.reservation,tx.sessions(None)))
     _ <- IO { assertEquals(removed,3); assertEquals(left,(0L,0L)) }
   yield () }}}
+
+  // ---- Units of work that only read, the ids alone and the ids that may be due (slice S2-PM, design 2.2). ----
+
+  test("a unit of work that only reads is given a view with no call that writes; the ids alone and the ids that may be due are pages in the order of the ids, and every upload and every expired artifact is among those that may be due") { run { f => for
+    writing <- (f.metadata.read(tx => tx.isInstanceOf[MetadataTxn] || tx.accounts.isInstanceOf[AuthTxn]),
+      f.search.read(tx => tx.isInstanceOf[SearchTxn] || tx.accounts.isInstanceOf[AuthTxn])).tupled
+    _ <- IO(assertEquals(writing,(false,false),"a view of a unit that only reads has a call that writes"))
+    made <- (1 to 5).toVector.traverse(_ => f.artifacts.init(f.identity,request()).map(_.artifact.id))
+    sorted = made.sortWith(Exact.compare(_,_) < 0)
+    pages <- f.metadata.read(tx => (tx.ids(None,2),tx.ids(Some(sorted(1)),2),tx.ids(Some(sorted(3)),2),tx.ids(Some(sorted(4)),2),tx.artifacts(None,10).map(_.id)))
+    _ <- IO(assertEquals(pages,(sorted.take(2),sorted.slice(2,4),sorted.drop(4),Vector.empty,sorted)))
+    // All five are uploads: each is one that may be due, whatever its age.
+    uploads <- f.metadata.read(tx => (tx.due(None,10,f.clock.now),tx.due(None,2,f.clock.now),tx.due(Some(sorted(3)),2,f.clock.now)))
+    _ <- IO(assertEquals(uploads,(sorted,sorted.take(2),sorted.drop(4))))
+    // Two become ready, one of them with an expiry that passes: the uploads and the expired one must be answered.
+    _ <- sorted.take(2).traverse_ { id =>
+      f.artifacts.putChunk(f.identity,id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes)) *> f.artifacts.finish(f.identity,id)
+    }
+    _ <- f.artifacts.patch(f.identity,sorted(0),ArtifactPatch(None,None,TtlPatch.After(60)))
+    expiry <- f.metadata.read(_.artifact(sorted(0)).get.expiresAtSeconds.get)
+    answered <- f.metadata.read(tx => (tx.due(None,10,Math.nextDown(expiry)),tx.due(None,10,expiry)))
+    _ <- IO {
+      val (before,at) = answered
+      Vector(before,at).foreach { ids => assertEquals(ids,ids.sortWith(Exact.compare(_,_) < 0)); assert(ids.toSet.subsetOf(sorted.toSet)) }
+      assert(sorted.drop(2).toSet.subsetOf(before.toSet),"an upload is not among the ids that may be due")
+      assert((sorted.drop(2).toSet + sorted(0)).subsetOf(at.toSet),"an artifact at its expiry is not among the ids that may be due")
+    }
+  yield () }}
+  test("each operation that judges a credential and writes nothing is one unit of work that only reads; a publication's first lookup and the pages of recovery and of the sweeper are too; the cleaner is a unit that may write and asks for the ids alone, page by page") { run { f => Semaphore[IO](1L).flatMap { gate =>
+    val calls = new StoreCalls(f.metadata)
+    val service = new Artifacts(calls.metadata,f.payloads,f.config.limits.copy(sweepBatch=2),f.clock,f.auth,f.lease,gate,f.faults)
+    def units[A](work: IO[A]): IO[Vector[StoreCalls.Seen]] = calls.units *> work *> calls.units
+    val listing = CataloguePolicy.prepare(wire.CatalogueQuery("",false,None,None,wire.CatalogueSort.Name,wire.SortDirection.Asc,20,None,Nil,None,None),f.config.limits,f.clock.now)
+    for
+      ready <- uploaded(f,Visibility.External)
+      second <- uploaded(f)
+      upload <- staged(f)
+      reads <- Vector[(String,IO[Unit])](
+        "info" -> service.info(f.identity,ready.id).void,
+        "downloadable" -> service.downloadable(f.identity,ready.id).void,
+        "status" -> service.status(f.identity,upload.id).void,
+        "externalPassword" -> service.externalPassword(f.identity,ready.id).void,
+        "externalInfo" -> service.externalInfo(ready.id).void,
+        "contentInfo" -> service.contentInfo(ready.id,None,None,Some(f.identity)).void,
+        "openContent" -> service.openContent(ready.id,"資料/file.txt",None,None,Some(f.identity)).use(_ => IO.unit),
+        "snapshot" -> service.snapshot(f.identity,None,10).void,
+        "catalogue" -> service.catalogue(f.identity,listing).void
+      ).traverse((name,work) => units(work).map(seen => name -> seen.map(_.kind)))
+      _ <- IO(assertEquals(reads.filterNot(_._2 == Vector("read")),Vector.empty))
+      published <- units(service.finish(f.identity,upload.id))
+      _ <- IO(assertEquals(published.map(_.kind),Vector("read","transaction","transaction")))
+      // An orphan tree beside three stored artifacts, with pages of two: the cleaner reads the ids in two pages.
+      orphan = f.rootPath.resolve("live").resolve("0"*32)
+      _ <- IO.blocking(Files.createDirectory(orphan))
+      recovered <- units(service.reconcile())
+      _ <- IO.blocking(Files.createDirectory(orphan))
+      swept <- units(service.sweep())
+      _ <- IO {
+        val cleaner = StoreCalls.Seen("transaction",Vector("ids","ids"))
+        assertEquals(recovered.head,StoreCalls.Seen("read",Vector("artifacts")))
+        assertEquals(recovered.filter(_.calls.contains("artifacts")).map(_.kind),Vector("read","read"),"a page of recovery")
+        assertEquals(recovered.last,cleaner)
+        assertEquals(swept.filter(_.calls.contains("due")),Vector.fill(2)(StoreCalls.Seen("read",Vector("due"))),"a page of the sweeper")
+        assertEquals(swept.last,cleaner)
+        assert(!swept.exists(_.calls.contains("artifacts")),"the sweeper or the cleaner read whole artifacts: " + swept)
+        assert(!Files.exists(orphan) && Vector(ready,second,upload).forall(a => live(f,a.id)),"the cleaner's trees")
+      }
+    yield ()
+  }}}
+  /** A pass of the sweeper over five artifacts after their upload's idle time has passed: one expired, an idle
+    * upload, a publishing artifact, a ready one without an expiry, and an upload that receives a chunk after the page
+    * was read. For each, whether the pass deleted it and how many units of work the pass opened for it; and what the
+    * pass says it removed. */
+  private def swept(f: BackendFixture): IO[(Map[String,Boolean],Map[String,Int],Int)] = Semaphore[IO](1L).flatMap { gate =>
+    val calls = new StoreCalls(f.metadata)
+    val service = new Artifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+    val sha = SecretCodec.sha256(bytes)
+    for
+      expiring <- f.artifacts.init(f.identity,request().copy(expiresInSeconds=Some(60)))
+      _ <- f.artifacts.putChunk(f.identity,expiring.artifact.id,"資料/file.txt",0,bytes,sha) *> f.artifacts.finish(f.identity,expiring.artifact.id)
+      idle <- f.artifacts.init(f.identity,request())
+      publishing <- f.artifacts.init(f.identity,request())
+      _ <- f.metadata.transaction(tx => tx.put(publishing.artifact.copy(state=UploadState.Publishing)))
+      ready <- uploaded(f)
+      fresh <- f.artifacts.init(f.identity,request())
+      labelled = Vector("expired" -> expiring.artifact.id,"idle" -> idle.artifact.id,"publishing" -> publishing.artifact.id,"ready" -> ready.id,"fresh" -> fresh.artifact.id)
+      _ <- IO { f.clock.now += f.config.limits.incompleteSessionTtl+1 }
+      _ <- calls.afterNextRead(f.artifacts.putChunk(f.identity,fresh.artifact.id,"資料/file.txt",0,bytes,sha).void)
+      _ <- calls.units
+      removed <- service.sweep()
+      seen <- calls.units
+      deleted <- labelled.traverse((label,id) => f.metadata.read(_.artifact(id).isEmpty).map(label -> _))
+    yield (deleted.toMap,labelled.map((label,id) => label -> seen.count(unit => unit.kind == "transaction" && unit.calls.contains("artifact " + id))).toMap,removed)
+  }
+  test("a pass of the sweeper deletes an expired artifact and an idle upload, and neither a publishing artifact nor an upload that received a chunk after its page was read; a store that answers only what may be due deletes the same and is asked no unit for a ready artifact that is not expired") {
+    val deletes = Map("expired" -> true,"idle" -> true,"publishing" -> false,"ready" -> false,"fresh" -> false)
+    // The leg's store answers every id: a unit for every artifact of the page, as before the port had the call.
+    val (deleted,units,removed) = BackendFixture.resource(postgres).use(swept).unsafeRunSync()
+    assertEquals((deleted,removed),(deletes,2))
+    assertEquals(units,deletes.map((label,_) => label -> 1))
+    if !postgres then
+      val (dueDeleted,dueUnits,dueRemoved) = BackendFixture.memory(MemoryChoices(dueOnly=true)).use(swept).unsafeRunSync()
+      assertEquals((dueDeleted,dueRemoved),(deletes,2))
+      assertEquals(dueUnits,Map("expired" -> 1,"idle" -> 1,"publishing" -> 0,"ready" -> 0,"fresh" -> 1))
+  }
 
 final class ArtifactsMemorySuite extends ArtifactsContract(false)
 final class ArtifactsPostgresSuite extends ArtifactsContract(true)

@@ -340,6 +340,31 @@ abstract class SearchContract(postgres: Boolean) extends FunSuite:
   }}
 
 /** In memory, lexical matching is by whole words and the semantic scan is always exact (see `MemoryMetadata`). */
+  // ---- Units of work that only read (slice S2-PM, design 2.2). ----
+
+  test("both units of a query only read; a query that meets a changed declared directory runs that unit again as one that may write, and finds what it found") { run { f =>
+    val faults=new StoreFaults
+    val search=new Search(faults.search(f.search),f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
+    val file=f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
+    /** The artifacts a lexical query finds, and the kinds of the units it took. */
+    def query: IO[(List[String],Vector[String])] = faults.units *>
+      search.query(f.other,wire.SearchQuery("readneedle",wire.SearchMode.Lexical,unfiltered,10,None),f.config.apiOrigin)
+        .flatMap(page => faults.units.map(units => (page.hits.map(_.artifact.artifactId),units)))
+    for
+      initialized <- f.artifacts.init(f.identity,named("readneedle"))
+      ready <- f.artifacts.finish(f.identity,initialized.artifact.id)
+      unchanged <- query
+      _ <- IO.blocking(java.nio.file.Files.writeString(file,ponygirls.auth.Password.hash("replacement-password".toCharArray)+"\n"))
+      changed <- query
+      reconciled <- query
+      _ <- IO {
+        assertEquals(unchanged,(List(ready.id),Vector("search.read","search.read")))
+        assertEquals(changed,(List(ready.id),Vector("search.read","search.transaction","search.read")))
+        assertEquals(reconciled,unchanged)
+      }
+    yield ()
+  }}
+
   // ---- The store's own failures at the indexing worker (slice S2-PM, design 2.1). ----
 
   test("the indexing worker over a store that fails its units: a unit of a claimed job refused for another writer is made again at once and the job is published; any other class ends the attempt and leaves the job to a later one; a refused claim costs the job nothing") { run { f =>
