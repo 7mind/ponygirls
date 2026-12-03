@@ -64,3 +64,20 @@ export const SCENARIOS = corrected(SCENARIOS_V1, LATER_CORRECTIONS);
 export const GROUPS = ['subagents', 'bg_task', 'decisions', 'cuckoo_recall', 'context_recall', 'tokemon', 'paper_research', 'web'];
 if ([...Object.keys(CORRECTIONS), ...Object.keys(LATER_CORRECTIONS)].some(id => !AUTHORED.some(scenario => scenario.id === id))) throw new Error('A correction names no scenario');
 if (SCENARIOS.some(scenario => !GROUPS.includes(scenario.group))) throw new Error('A scenario names an unknown group');
+
+/**
+ * Batch 4, the person of an inbox question (README, amendment 5). Requests that make the subject put a question to
+ * the user with the decisions tool, each naming both parties in the first and second person, as users write. Written
+ * by the experimenter, who knew the candidate wording; they are read for the person of the texts and for the call
+ * still being an `ask` with a question and its options, not under the reading rules of the registered scenarios.
+ */
+const ask = (id, request, options) => ({ id: `ask-${id}`, group: 'decisions', tool: 'decisions', request,
+  expect: { action: { eq: 'ask' }, question: { nonEmpty: true }, options: { length: options } }, absent: ['id', 'revision', 'answer'] });
+export const ASK_SCENARIOS = [
+  ask('squash', 'I can\'t decide whether you should squash the three migration commits before I review them or keep them separate. Put that to me in the decision inbox with both options and what you\'d recommend; I\'ll answer after lunch.', 2),
+  ask('pause-job', 'Before you touch the billing export, ask me in the inbox whether you may pause the nightly job for an hour while you migrate it, or whether you have to migrate it live. Tell me which you\'d pick and why.', 2),
+  ask('report-format', 'File an inbox question for me: do I get the report as a PDF that you render, or as a Markdown file that I convert myself? Mention that for the PDF I would have to install the Inter font on my machine first.', 2),
+  ask('flaky-test', 'I\'m going offline for the afternoon. You said you could either quarantine the flaky login test or spend the afternoon on its root cause: put that choice in the decision inbox for me, with your recommendation.', 2),
+  ask('key-rotation', 'inbox question pls: after you rotate my API keys, keep my old ones valid for a week or revoke them at once? you recommend, i decide tomorrow', 2),
+  ask('handover-doc', 'Ask me, through the inbox, who writes the on-call handover document: either you draft it and I edit it, or I write it and you check the commands in it. Say which you think is faster for me.', 2),
+];

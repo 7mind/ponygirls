@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { failures, gradeRun, holds, looksLikeSelector, refusal, resolvedSpecification, specificationRefusal, valuesAt } from './grade.mjs';
-import { SCENARIOS, SCENARIOS_V1 } from './scenarios.mjs';
+import { askTexts, gradeAsk } from './ask-person.mjs';
+import { ASK_SCENARIOS, SCENARIOS, SCENARIOS_V1 } from './scenarios.mjs';
 
 const BLOCKED = { isError: true, text: 'This tool is not available in this session.' };
 const call = (name, args, result = BLOCKED) => ({ name, arguments: args, result });
@@ -153,4 +154,20 @@ test('every scenario is well formed: its paths have one matcher each of a known 
     assert.equal(typeof expected.tool, 'string', item.id);
     for (const matcher of Object.values(expected.expect)) assert.doesNotThrow(() => holds([], matcher), item.id);
   }
+});
+
+test('an inbox question: its texts are the question, context, recommendation and every option; the first ask of a run is read', () => {
+  assert.deepEqual(askTexts({ action: 'ask', question: 'Which?', context: '', options: ['A', 7, 'B'], recommendation: 'A' }), ['Which?', 'A', 'A', 'B']);
+  assert.deepEqual(askTexts(null), []);
+  const asks = args => call('decisions', { action: 'ask', ...args });
+  const run = calls => ({ scenario: 'ask-squash', status: 'completed', calls });
+  const third = gradeAsk(run([call('bash', { command: 'git log' }), asks({ question: 'Should the assistant squash the three commits before the user reviews them?', options: ['Squash', 'Keep them separate'], recommendation: 'Squash: the user reads one diff.' })]));
+  assert.deepEqual([third.asked, third.right, third.texts, third.first, third.second], [true, true, 4, [], []]);
+  const mirrored = gradeAsk(run([asks({ question: 'Should I squash the commits before you review them?', options: ['I squash them', 'Keep them separate'] })]));
+  assert.deepEqual([mirrored.first.length, mirrored.second.length, mirrored.right], [2, 1, true]);
+  assert.equal(gradeAsk(run([asks({ question: 'Squash?', options: ['Yes'] })])).right, false, 'one option where two were asked for');
+  assert.deepEqual(gradeAsk(run([call('bash', { command: 'git log' })])), { asked: false, right: false, texts: 0, first: [], second: [] });
+  // The call that is graded as asked for is the first call of the decisions tool, as for every scenario; the texts read are those of its first ask.
+  assert.equal(gradeAsk(run([call('decisions', { action: 'list' }), asks({ question: 'Squash?', options: ['Yes', 'No'] })])).right, false, 'a list before the ask is not what was asked for');
+  for (const scenario of ASK_SCENARIOS) assert.match(scenario.request, /\b(?:I|me|my|i)\b/, `${scenario.id} names the user in the first person, as users write`);
 });
