@@ -12,7 +12,7 @@ volume at the end; only a container that carries this run's label is ever stoppe
 
 The loopback ports chosen here (the native server's HTTP port and the four others of the embedded configuration; the one
 port a container is published on) are numbers the kernel gives to no socket by itself: they lie outside its range of
-automatic ports (PORT_RANGE_FILE, read at each run), in PORT_BAND where that is outside the range, above the range once
+automatic ports (PORT_RANGE_FILE, read at each run), in PORT_BAND where that is outside the range, above both once
 PORT_BAND has none to give. Each is held by this process against other fixtures until it ends, bound once on 127.0.0.1
 before it is handed out, and handed out once (free_port). So the server finds its ports free after every `kill`, and two
 fixtures that run at once never get the same number. Where the host leaves no such number the run ends with exit
@@ -72,9 +72,11 @@ NATIVE_OTHER_PORTS=('tcp_port','interserver_http_port','mysql_port','postgresql_
 # The kernel's range of automatic ports, first and last: its numbers go to any socket bound to port 0 and to any outgoing
 # connection, at any time. A port chosen there is some day another socket's when the server binds it, again, after a `kill`.
 PORT_RANGE_FILE='/proc/sys/net/ipv4/ip_local_port_range'
-# Where the server's ports come from when the kernel's range leaves it free, as its default (32768..60999) does: above
-# the privileged ports and the thousands in which most daemons have their default ports (ClickHouse's own 8123, 9000,
-# 9004, 9005 and 9009 among them), and below 30000, from where Kubernetes and Docker Swarm publish ports by default.
+# Where the server's ports come from when the kernel's range leaves it free, as its default (32768..60999) does. No
+# number below it is ever handed out: it is above the privileged ports, above the thousands in which most daemons have
+# their default ports (ClickHouse's own 8123, 9000, 9004, 9005 and 9009 among them) and above every port that fetch
+# refuses to connect to (the highest is 10080; the lane of Haystack's transport suite reaches the server by Node's
+# fetch). It ends below 30000, from where Kubernetes and Docker Swarm publish ports by default.
 PORT_BAND=range(20000,30000)
 PORTS_END=65536
 # A fixture holds a port number by a socket bound to this abstract Unix name followed by the number.
@@ -210,16 +212,17 @@ def automatic_ports():
 def free_port():
     """A loopback port for this run's server, which binds it later and again after every `kill`. What holds:
     - The number is outside the kernel's range of automatic ports as read now, so no socket gets it without naming it:
-      from PORT_BAND where that is outside the range, and from above the range once PORT_BAND has none to give.
+      from PORT_BAND where that is outside the range, and from above both once PORT_BAND has none to give.
     - This process holds the number until it ends, by a socket bound to the abstract Unix name PORT_HOLD+number: another
       fixture is refused that name and passes the number over, also while this run's server is away. The name lives
       and ends with the socket: the kernel closes it with the process however that ends (SIGKILL too), no file stays
       behind, and a name is one per network namespace, as a port is. The server is given no setting for this.
-    - Only the holder of the name binds the number, once, on 127.0.0.1, to learn that it is free now: no fixture's test
-      meets another fixture's server. The numbers are tried in random order and none is handed out twice in a run.
+    - Only the holder of the name binds the number, once, on 127.0.0.1, to learn that nothing has it now (without
+      SO_REUSEADDR: a number that an earlier server's closed connections still hold is passed over too): no fixture's
+      test meets another fixture's server. The numbers are tried in random order, none is handed out twice in a run.
     Raises Usage when no number is left; the kernel's own choice (port 0) is never taken instead."""
     first,last=automatic_ports()
-    rooms=([port for port in PORT_BAND if not first<=port<=last],[port for port in range(last+1,PORTS_END) if port not in PORT_BAND])
+    rooms=([port for port in PORT_BAND if not first<=port<=last],range(max(last+1,PORT_BAND.stop),PORTS_END))
     elsewhere,refused,reason=0,0,None
     for room in rooms:
         for port in random.sample(room,len(room)):
@@ -240,7 +243,7 @@ def free_port():
             HELD_PORTS[port]=hold
             return port
     raise Usage(f'no loopback port for the server: the kernel hands out {first}..{last} by itself ({PORT_RANGE_FILE}), and of the '
-        f'{sum(map(len,rooms))} numbers the fixture takes ({PORT_BAND.start}..{PORT_BAND.stop-1} outside that range, then those above it) none is '
+        f'{sum(map(len,rooms))} numbers the fixture takes ({PORT_BAND.start}..{PORT_BAND.stop-1} outside that range, then those above both) none is '
         f'left: {len(HELD_PORTS)} are this run\'s, {elsewhere} held by other fixtures, {refused} refused by a bind on 127.0.0.1'
         +(f' (the last: {reason})' if refused else ''))
 
