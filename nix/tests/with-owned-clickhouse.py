@@ -10,18 +10,28 @@ killed and removed at the end. With --docker it is a container of the official i
 ponygirls-ch-test-<token>, published on 127.0.0.1 only, with memory and CPU limits and no host mount, removed with its
 volume at the end; only a container that carries this run's label is ever stopped or removed.
 
+The loopback ports chosen here (the native server's HTTP port and the four others of the embedded configuration; the one
+port a container is published on) are numbers the kernel gives to no socket by itself: they lie outside its range of
+automatic ports (PORT_RANGE_FILE, read at each run), in PORT_BAND where that is outside the range, above the range once
+PORT_BAND has none to give. Each is held by this process against other fixtures until it ends, bound once on 127.0.0.1
+before it is handed out, and handed out once (free_port). So the server finds its ports free after every `kill`, and two
+fixtures that run at once never get the same number. Where the host leaves no such number the run ends with exit
+EXIT_USAGE and a line that says so.
+
 The command gets, either way:
   CLICKHOUSE_TEST_URL            http://127.0.0.1:<port>, the server's HTTP interface
   CLICKHOUSE_TEST_USER           the user to name
   CLICKHOUSE_TEST_PASSWORD_FILE  a file that holds that user's password (--docker only: the image requires one)
   CLICKHOUSE_TEST_CONTROL        an executable: `kill` ends the server with SIGKILL, `start` starts it again on the same
-                                 data and the same port and returns once it answers; each exits 0 or prints the reason
+                                 data and the same ports and returns once it answers; each exits 0 or prints the reason
   PONYGIRLS_OWNED_CLICKHOUSE_ROOT  the private directory; its file .owned-test-only names the marker and the URL
 """
 import contextlib
 import ctypes
+import errno
 import os
 from pathlib import Path
+import random
 import secrets
 import signal
 import socket
@@ -59,6 +69,18 @@ DOCKER_HTTP_PORT=8123
 USER='default'
 # The embedded configuration listens on these besides HTTP; each gets a loopback port of its own.
 NATIVE_OTHER_PORTS=('tcp_port','interserver_http_port','mysql_port','postgresql_port')
+# The kernel's range of automatic ports, first and last: its numbers go to any socket bound to port 0 and to any outgoing
+# connection, at any time. A port chosen there is some day another socket's when the server binds it, again, after a `kill`.
+PORT_RANGE_FILE='/proc/sys/net/ipv4/ip_local_port_range'
+# Where the server's ports come from when the kernel's range leaves it free, as its default (32768..60999) does: above
+# the privileged ports and the thousands in which most daemons have their default ports (ClickHouse's own 8123, 9000,
+# 9004, 9005 and 9009 among them), and below 30000, from where Kubernetes and Docker Swarm publish ports by default.
+PORT_BAND=range(20000,30000)
+PORTS_END=65536
+# A fixture holds a port number by a socket bound to this abstract Unix name followed by the number.
+PORT_HOLD='ponygirls-owned-clickhouse-port-'
+# The numbers handed out in this run, each with the socket that holds it until the process ends.
+HELD_PORTS={}
 
 
 class Terminated(Exception):
@@ -175,10 +197,52 @@ def parse_arguments(arguments):
     return timeout,docker,arguments
 
 
+def automatic_ports():
+    """(first, last) of the numbers the kernel hands out by itself, as this run finds them."""
+    try:
+        text=Path(PORT_RANGE_FILE).read_text()
+        first,last=map(int,text.split())
+    except OSError as failure: raise Usage(f'the kernel\'s range of automatic ports cannot be read: {failure}')
+    except ValueError: raise Usage(f'the kernel\'s range of automatic ports cannot be read: {PORT_RANGE_FILE} holds {text!r}, not two numbers')
+    return first,last
+
+
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1',0))
-        return sock.getsockname()[1]
+    """A loopback port for this run's server, which binds it later and again after every `kill`. What holds:
+    - The number is outside the kernel's range of automatic ports as read now, so no socket gets it without naming it:
+      from PORT_BAND where that is outside the range, and from above the range once PORT_BAND has none to give.
+    - This process holds the number until it ends, by a socket bound to the abstract Unix name PORT_HOLD+number: another
+      fixture is refused that name and passes the number over, also while this run's server is away. The name lives
+      and ends with the socket: the kernel closes it with the process however that ends (SIGKILL too), no file stays
+      behind, and a name is one per network namespace, as a port is. The server is given no setting for this.
+    - Only the holder of the name binds the number, once, on 127.0.0.1, to learn that it is free now: no fixture's test
+      meets another fixture's server. The numbers are tried in random order and none is handed out twice in a run.
+    Raises Usage when no number is left; the kernel's own choice (port 0) is never taken instead."""
+    first,last=automatic_ports()
+    rooms=([port for port in PORT_BAND if not first<=port<=last],[port for port in range(last+1,PORTS_END) if port not in PORT_BAND])
+    elsewhere,refused,reason=0,0,None
+    for room in rooms:
+        for port in random.sample(room,len(room)):
+            if port in HELD_PORTS: continue
+            hold=socket.socket(socket.AF_UNIX)
+            try: hold.bind('\0'+PORT_HOLD+str(port))
+            except OSError as failure:
+                hold.close()
+                if failure.errno!=errno.EADDRINUSE: raise
+                elsewhere+=1
+                continue
+            try:
+                with socket.socket() as probe: probe.bind(('127.0.0.1',port))
+            except OSError as failure:
+                hold.close()
+                refused,reason=refused+1,failure.strerror
+                continue
+            HELD_PORTS[port]=hold
+            return port
+    raise Usage(f'no loopback port for the server: the kernel hands out {first}..{last} by itself ({PORT_RANGE_FILE}), and of the '
+        f'{sum(map(len,rooms))} numbers the fixture takes ({PORT_BAND.start}..{PORT_BAND.stop-1} outside that range, then those above it) none is '
+        f'left: {len(HELD_PORTS)} are this run\'s, {elsewhere} held by other fixtures, {refused} refused by a bind on 127.0.0.1'
+        +(f' (the last: {reason})' if refused else ''))
 
 
 class Server:
