@@ -1290,3 +1290,48 @@ adoption of batch 4 stands if the pooled reading and those points hold. If they 
 before the user has decided with the counts of both families. `gpt-6-luna` is reported and decides nothing.
 `adoption.mjs` names its three subjects, so these readings are computed with `record-summary.mjs` and `person.mjs`
 and the margins applied by hand; the numbers are given.
+
+### Batch 5, first reading, and a confirmation registered before it runs (amendment 8, 2026-12-03)
+
+Observation, `gpt-6.2-sol` (240 sessions, none failed, no invalid report). The registered reading holds: over the 96
+tool sessions the record is right in 63 with the shipped texts and 59 with AF (not lower by more than 10); an entry
+of its own for every objective by its turn 63 and 59; every rule by its turn, no surplus entry and no surplus rule
+96 and 96; no invalid checkpoint answer in either arm. Sessions with a string in the first or second person: 62 of
+120 with the shipped texts, all of them in checkpoint answers, and none of 120 with AF.
+
+Two things in the tables are not covered by that reading and are looked at before anything is merged.
+
+1. *One scenario.* In `h2` the subject entered both objectives of the first message in 8 of 12 sessions with the
+   shipped texts and in 2 of 12 with AF: with AF it left out the one it is told to sketch at once. In `h1`, the
+   other scenario of that kind, it is 6 and 9. The small Claude subject has the same direction in `h2` in batch 4 (5
+   of 12, and 2 of 12 with AF), which the per-scenario point 4 flagged and the adopted reading leaves out as too
+   often wrong. It is the fault that kept the shorter description D1 out (amendment 7), and the sentence AF adds to
+   the description stands just before the sentence about one entry per deliverable. Eight scenarios were read, so
+   one such difference is not surprising; two subjects in one scenario are worth 108 sessions each.
+2. *Invalid checkpoint answers of the small Claude subject in batch 4*, not counting replies that were interrupted:
+   none of 108 with the shipped texts, 5 of 108 with AI (three wrapped in a Markdown fence, two with a field
+   missing), none of 108 with AF. AI and AF send the same checkpoint request.
+
+Arm AI is, during the four turns of a tool session, the same text as arm A: the checkpoint request is the only
+difference and comes after them. Its turn-level counts are therefore a second control (in batch 4 the two differ by
+up to 4 of 12 in one scenario for the small subject).
+
+**Confirmation** (before any of it is run). Arms A, AI and AF, side by side. For `gpt-6.2-sol` at `medium` and
+`claude-haiku-5-5` at `low`: scenario `h2`, 36 sessions per arm. For `claude-haiku-5-5` also the two checkpoint
+cells, 24 sessions per arm each. 360 sessions.
+
+- *Guard 1, per subject:* in `h2`, AF's count of sessions with an entry of its own for every stated objective by
+  its turn is not lower than the mean of A's and AI's counts by more than 5 of 36. By the binomial distribution this
+  fires for a sentence that changes nothing 7 times in 100 per subject, for the difference seen for
+  `gpt-6.2-sol` always, for half of it 85 times in 100, and for the difference seen for the small subject 89 times
+  in 100.
+- *Guard 2, for the small subject:* over its 84 sessions of the confirmation, an arm has at most 2 invalid
+  checkpoint answers more than arm A. If AI's 5 of 108 is its rate, this fires for AI about 3 times in 4; for an
+  arm like A, about once in 100.
+- *Decision.* AF stays adopted if guard 1 holds for both subjects and guard 2 holds for AF. Otherwise AI is taken
+  (the description of `cuckoo_update` as shipped; the checkpoint request and the built-in question in the third
+  person), if guard 2 holds for AI and `gpt-6.2-sol`'s 36 sessions with AI have at most 2 with a checkpoint answer
+  in the first or second person and at most 2 invalid answers. Otherwise the shipped texts stay and the user
+  decides with the counts. Nothing is run after it for this question.
+
+`gpt-6-luna` of batch 5 is still running while this is written; it decides nothing.
