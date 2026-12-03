@@ -324,7 +324,10 @@ answer that is not the server's, a store that is not there.
   has their sentences. Here `lockOwners` and `pin` take nothing and read the unit's one state: of a unit that pins a
   credential and writes, and a unit that ends that credential, the one that commits second is refused
   (`ClickHouseAccountRaceSuite`, both orders); a unit that only pins commits nothing. A sign-out by the credential
-  therefore queues behind a long unit of the same process, as every unit that writes does.
+  therefore queues behind a long unit of the same process, as every unit that writes does. A session's end is told
+  (`AccountEffects.sessionEnded`) by the unit that removed it: `deleteSession` answers by the row as the unit reads
+  it, which is the truth here, because a unit that removed a session which another unit removed first loses its
+  commit with everything it told through its view, and a unit that begins afterwards reads no row.
 - An effect for a change of an indexing preference: no member of `AccountEffects` is decided for it.
 - Fewer statements for a unit: a unit reads a row again each time the logic asks (the engine keeps no read cache), and
   the two reads that keep a session or a token unique are two statements.

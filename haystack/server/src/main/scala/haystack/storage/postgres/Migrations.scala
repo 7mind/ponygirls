@@ -4,6 +4,7 @@ import cats.effect.IO
 import haystack.domain.{Fault,ItemKey,OperationDigest,QualifiedId}
 import haystack.storage.{Retirement,StoreStanding,TransferRefusal,TransferRefused}
 import java.sql.{Connection,PreparedStatement}
+import ponygirls.auth.AccountExportSql
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import ponygirls.runtime.JdbcDatabase
@@ -43,6 +44,14 @@ object Migrations {
     case List(Retired(successor, content)) => Some(Some(Retirement(successor, content)))
     case _ => None
   }
+  /** The versions of the account tables as this binary's account library writes them. They are asked only of tables
+    * that the library does not call current (`AccountExportSql.current`), to tell a version above this binary's, which
+    * a later build wrote and this binary's start refuses, from one below, which its start brings up. */
+  private val AccountVersions = Vector("ponygirls_account_schema" -> 2, "ponygirls_imperative_schema" -> 1)
+  /** Whether an account table is at a version above this binary's: a later build laid the database out. */
+  private[postgres] def accountsLater(c: Connection): Boolean = !AccountExportSql.current(c) && AccountVersions.exists { (table, own) =>
+    Sql.rows(c,"SELECT to_regclass(?) IS NOT NULL",Seq(table))(_.getBoolean(1)).head && Sql.rows(c,s"SELECT version FROM $table")(_.getInt(1)).exists(_ > own)
+  }
   /** Whether the recorded versions are of a database that is retired and that this binary does not export: an
     * earlier build laid it out and retired it. */
   private[postgres] def retiredEarlier(applied: Set[String]): Boolean = known(applied).exists(_.nonEmpty)
@@ -52,6 +61,8 @@ object Migrations {
     def notCurrent(): Nothing = throw TransferRefused(TransferRefusal.SourceNotCurrent)
     if (!Sql.rows(c,"SELECT to_regclass('schema_migrations') IS NOT NULL")(_.getBoolean(1)).head) notCurrent()
     val retirement = known(recorded(c)).getOrElse(notCurrent())
+    // A build takes back only what it can read: a retired store whose account tables a later build wrote is not this binary's.
+    if (retirement.nonEmpty && accountsLater(c)) throw TransferRefused(TransferRefusal.RetiredByLater)
     StoreStanding(PostgresExport.origin(c).getOrElse(notCurrent()),retirement)
   }
   /** Why a start refuses a ledger that holds `unknown` besides this binary's migrations. A store the migration tool
@@ -82,11 +93,15 @@ object Migrations {
   /** Takes a retired database back: removes exactly the row of `retirement`, under the schema lock. A database that
     * is not retired is left as it is; one that is retired otherwise, or holds another row no migration wrote, is
     * refused, and nothing is removed. The ledger need not hold every migration of this binary ([[known]]): a database
-    * an earlier build retired is taken back as that build left it, and the next start applies what is missing. */
+    * an earlier build retired is taken back as that build left it, and the next start applies what is missing. One
+    * whose account tables are at a version above this binary's was retired by a later build: it is refused, as in
+    * [[standing]], since this binary's start would refuse the database it took back. */
   def restore(database: JdbcDatabase, retirement: Retirement): IO[Unit] = IO(row(retirement)).flatMap(text => database.transaction { c =>
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
     known(recorded(c)) match {
-      case Some(Some(held)) if held == retirement => Sql.update(c,"DELETE FROM schema_migrations WHERE version=?",text)
+      case Some(Some(held)) if held == retirement =>
+        if (accountsLater(c)) throw TransferRefused(TransferRefusal.RetiredByLater)
+        Sql.update(c,"DELETE FROM schema_migrations WHERE version=?",text)
       case Some(None) => ()
       case Some(Some(_)) => throw TransferRefused(TransferRefusal.SourceRetired)
       case None => throw TransferRefused(TransferRefusal.SourceNotCurrent)

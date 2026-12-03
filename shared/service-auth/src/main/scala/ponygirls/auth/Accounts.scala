@@ -48,7 +48,15 @@ private[auth] trait AccountRepository {
     * at a time. ClickHouse: nothing to take; of two units that write, the one that commits second is refused. */
   def pinSession(digest: String): Option[StoredSession]
   def insertSession(row: StoredSession): Unit
-  def deleteSession(digest: String): Unit
+  /** Removes the session under the digest and answers whether this call removed a row: false when none is stored
+    * under it, and nothing changes then. On a store whose units read and write side by side the answer is of the
+    * write itself and not of an earlier read: PostgreSQL answers the number of rows its `DELETE` removed, which is
+    * none when another unit removed the row and committed after this unit read it (a unit that holds the row makes
+    * the `DELETE` wait, and it answers for the row as that unit left it). In memory and on ClickHouse the answer is
+    * the row as this unit reads it: no other unit runs beside this one in memory, and on ClickHouse a unit that
+    * removed a row which another unit removed first does not commit (`conflict-with-writer`), so that nothing of it
+    * exists, whatever it answered and told. */
+  def deleteSession(digest: String): Boolean
   def allTokens: Vector[StoredToken]
   def tokenByDigest(digest: String): Option[StoredToken]
   /** As `pinSession`, for the token under the digest, shared: units that hold one token so do not wait for each
@@ -59,7 +67,7 @@ private[auth] trait AccountRepository {
   /** The owner's tokens: those not revoked first, then by creation time, then by id. */
   def tokens(owner: String): Vector[StoredToken]
   def insertToken(row: StoredToken): Unit
-  /** Nothing changes when the token is not stored; so for `deleteToken` and `deleteSession`. */
+  /** Nothing changes when the token is not stored; so for `deleteToken`. */
   def revokeToken(id: String): Unit
   def deleteToken(id: String): Unit
   /** Writes the stored token under `id` again with this digest, name and list of scopes, and as not revoked. Its
@@ -109,11 +117,12 @@ private[auth] final class Accounts(repository: AccountRepository, clock: Clock, 
     users.get(row.owner).exists { user =>
       eligible(user) && currentBy(user, fingerprint) && user.passwordHash.exists(hash => Secrets.equal(Secrets.digest(hash), row.passwordIdentity))
     } && row.expiresAt.forall(end => now().isBefore(end))
-  /** Removes a session and tells the service (`AccountEffects.sessionEnded`): every removal of a session is this. */
-  private def end(owner: String, id: String, digest: String): Unit = {
-    repository.deleteSession(digest)
-    effects.sessionEnded(owner, id)
-  }
+  /** Removes a session and tells the service of it (`AccountEffects.sessionEnded`) when this unit removed it: every
+    * removal of a session is this. The caller has read the session in this unit; where units run side by side
+    * another unit can have removed it since, by its credential and under no exclusion of the owner (`endSession`).
+    * That unit removed the session and told it: this one tells nothing, and goes on as it would have. */
+  private def end(owner: String, id: String, digest: String): Unit =
+    if (repository.deleteSession(digest)) effects.sessionEnded(owner, id)
   /** Whether the state of its owner lets a token authenticate (`AccountRules.ownerTokens`): the owner is eligible in
     * the directory and, unless the rule is `Gated`, its entry is the one last installed. */
   private def tokenOwner(owner: String, users: Map[String, AccountUser]): Boolean = users.get(owner).exists { user =>

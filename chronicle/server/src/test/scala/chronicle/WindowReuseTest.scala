@@ -62,7 +62,7 @@ abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
   private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   import WindowReuseFixtures.*
-  override val munitTimeout=2.minutes
+  override val munitTimeout=adapter.caseBound(2.minutes)
   private def withStore(run: (ContractStore,SessionArchive,Config) => Unit): Unit = {
     val base=Fixtures.config()
     adapter.store(base.copy(indexing=base.indexing.copy(incrementalPublication=false)))(store => run(store,store.archive,store.config))

@@ -145,7 +145,7 @@ def read_session(event):
     return resolved
 
 
-def expected_blocks(tool, arguments, result, session=None):
+def expected_blocks(tool, arguments, result, session):
     blocks = []
 
     def add(field, kind, session_id, view, metadata, text):

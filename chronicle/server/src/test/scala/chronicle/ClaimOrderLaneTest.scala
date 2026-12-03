@@ -16,6 +16,7 @@ import java.util.UUID
   * claim (B1), needs another transaction beside the claim or a point inside it: those cases are the PostgreSQL leg's
   * (ClaimOrderLaneTest). */
 abstract class ClaimOrderLaneContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
   private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   protected val lane0=ClaimLane.of(0,1); protected val bulkLane=ClaimLane.of(1,1); protected val freshLane=ClaimLane.of(2,1)

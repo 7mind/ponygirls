@@ -21,19 +21,21 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   import ClaimOrderFixtures.*
   /** The bound of the case whose body this thread is starting, where a leg declared one for it ([[restartFlagOffBound]]). */
   private val startingBound=new ThreadLocal[Duration]
-  /** The bound of a case of this suite: 5 minutes on every leg (sources of up to 9,600 messages indexed through the
-    * worker, and queues of 702 sources), but for the one case that a leg gives a bound of its own.
+  /** The bound of a case of this suite: the suite's own, 5 minutes (sources of up to 9,600 messages indexed through
+    * the worker, and queues of 702 sources), or, for the one case that a leg gives a bound of its own, that bound;
+    * either of them through the adapter, from which every contract class takes its bound (`StoreAdapter.caseBound`,
+    * the leg's rule, which gives no shorter one than it is asked about).
     *
     * munit (1.3.6) has a bound for a suite, not for a case, but asks for it each time a case starts: `BaseFunSuite.test`
     * puts a call of `munitTimeout` before a case's body, on the thread that starts the body. The transform below sets
     * [[startingBound]] around that start for the tagged case alone, and only on a leg that declares a bound for it: every
-    * other case, and that case on every other leg, is asked about with nothing set and has the suite's 5 minutes. Were
-    * the bound asked for on another thread, or the transform not applied, the case would have the suite's bound too:
-    * the mechanism can fail only towards the shorter bound, and it cannot give a leg's bound to another case, since
-    * the thread's value is removed when the case's start returns. Of these members only the tag is read while the
-    * class is constructed (the cases are registered then): the thread's value and a leg's bound are read when a case
-    * starts. */
-  override def munitTimeout: Duration = Option(startingBound.get).getOrElse(5.minutes)
+    * other case, and that case on every other leg, is asked about with nothing set and has the suite's 5 minutes as
+    * its leg gives them. Were the bound asked for on another thread, or the transform not applied, the case would
+    * have the suite's bound too: the mechanism can fail only towards the shorter bound, and it cannot give a leg's
+    * bound to another case, since the thread's value is removed when the case's start returns. Of these members only
+    * the tag is read while the class is constructed (the cases are registered then): the thread's value, a leg's
+    * bound and the adapter's rule are read when a case starts. */
+  override def munitTimeout: Duration = adapter.caseBound(Option(startingBound.get).getOrElse(5.minutes))
   /** Marks the case of the restart's queue under today's order ("T11 (25 Nov restart), flag off"). An object, so that it
     * is there when the case is registered, wherever the cases stand in this class. */
   private object RestartFlagOff extends munit.Tag("RestartFlagOff")

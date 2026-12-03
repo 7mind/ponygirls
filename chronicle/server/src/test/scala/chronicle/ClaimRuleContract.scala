@@ -14,7 +14,7 @@ import scala.concurrent.duration.*
 abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
   private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
-  override val munitTimeout=5.minutes
+  override val munitTimeout=adapter.caseBound(5.minutes)
   private val lease=300
   private val lanes=Vector(ClaimLane.of(0,1),ClaimLane.of(1,1),ClaimLane.of(2,1),ClaimLane.of(3,1))
   private val owners=List("a","b","c")

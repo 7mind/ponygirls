@@ -22,6 +22,7 @@ import scala.collection.mutable.ListBuffer
   * ArchivePublishedFormatTest the two named "Blackbox GoodCommunication ...". Each of those suites says of the cases
   * it keeps why PostgreSQL alone has them. The last cases state the port's guarantees. */
 abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   private def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   private val east=List(1.0,0.0,0.0)
   private def snapshot(texts: List[String]): IngestRequest = {
@@ -632,7 +633,7 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
 
   test("producerSessions: the sessions a producer's session id names for a reader, heads published or not: the reader's own, the shared ones only when the reader owns none, and none for an id that only sessions the reader may not read carry") { withStore { s =>
     def head(owner: String,producer: String,subagent: Option[String]): UUID = { val base=snapshot(List("needle")); s.archive.ingest(owner,base.copy(source=base.source.copy(producerSessionId=producer,subagentId=subagent))).sessionId }
-    def named(reader: String,producer: String): List[ProducerSession] = s.archiveIndex.producerSessions(reader,producer)
+    def named(reader: String,producer: String): List[ProducerSession] = s.archiveIndex.producerSessions(reader,producer,ReadBudget.unrestricted)
     val main=head("a","p-main",None); val sub=head("a","p-main",Some("agent-1")); val planted=head("b","p-main",None); val theirs=head("b","p-theirs",None); val both=List(head("b","p-two",None),head("b","p-two",None))
     val gone=head("a","p-gone",None); s.purge(gone)
     assertEquals(named("a","p-main"),List(ProducerSession(main,"a",None),ProducerSession(sub,"a",Some("agent-1"))).sortBy(_.id.toString))

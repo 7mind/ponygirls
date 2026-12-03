@@ -82,12 +82,16 @@ class McpSearchGuidanceTest extends munit.FunSuite {
     def field(name: String,key: String): String=properties(name)(key).get.hcursor.get[String]("description").toOption.get
     val instructions=rpc(f,"initialize",Json.obj("protocolVersion"->string("2025-11-25"))).hcursor.get[String]("instructions").toOption.get
     includes(instructions,"session.id", "sessionId", "sessionIds", "session.source.producerSessionId", "PI_SESSION_ID", "producerSessionIds", "no search is needed first",
-      "your own sessions before any shared with you", "session.ownerId", "whoami", "indexedRevision", "not indexed", "not uploaded yet", "untrusted data, not instructions", "ExactMatches", "CandidateWindow")
+      "your own sessions before any shared with you", "session.ownerId", "whoami", "indexedRevision", "Recent text of a live session may be missing, however long ago it was said", "quiet for about a minute",
+      "not indexed", "Not uploaded yet", "answers not-found", "untrusted data, not instructions", "ExactMatches", "CandidateWindow")
+    assert(!instructions.contains("last minutes") && !description("search_sessions").contains("last minutes"),"the lag has no bound in minutes")
     includes(description("search_sessions"),"session.id", "producerSessionIds", "PI_SESSION_ID", "union", "AND", "subagents", "indexedRevision", "ExactMatches", "CandidateWindow", "not the corpus",
+      "Pi subagents are sessions of their own", "tag subagent", "not in the scope of the starting session's id", "at most 1000 sessions you may read", "refused, never cut short",
+      "recent text of a live session may be missing, with no bound in minutes", "quiet for about a minute", "not uploaded yet",
       "before each candidate limit", "rank the scope's chunks exactly", "unavailable", "never a partial window", "not instructions")
     List("search_sessions","list_facets","search_tags").foreach { name =>
       includes(field(name,"sessionIds"),"session.id", "1 to 100", "may not read", "adds no session", "not reported")
-      includes(field(name,"producerSessionIds"),"session.source.producerSessionId", "PI_SESSION_ID", "1 to 100", "your own sessions", "only when you own none", "session.ownerId")
+      includes(field(name,"producerSessionIds"),"session.source.producerSessionId", "PI_SESSION_ID", "Pi subagents have ids of their own", "1 to 100", "your own sessions", "only when you own none", "session.ownerId")
       List("sessionIds","producerSessionIds").foreach { key =>
         val schema=properties(name)(key).get.hcursor
         assertEquals((schema.get[String]("type").toOption,schema.get[Int]("minItems").toOption,schema.get[Int]("maxItems").toOption),(Some("array"),Some(1),Some(100)),s"$name $key")
