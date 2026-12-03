@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
-import { SqliteSpool } from '../src/spool.ts';
+import { spoolBusy, SqliteSpool } from '../src/spool.ts';
 
 const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
@@ -64,6 +64,17 @@ test('SpoolWait a command whose spool stays locked gives up after its wait of 10
     }
     assert.deepEqual(controlsOf(state), { paused: false, exclusions: [] });
   } finally { holder.close(); rmSync(dir, { recursive: true }); }
+});
+
+test('SpoolWait a failure of SQLite other than a lock that outlasted the wait stays collector-failed', async () => {
+  const { dir, state, config, spoolFile } = fixture();
+  try {
+    writeFileSync(spoolFile, 'not a database '.repeat(100));
+    const { status, stdout, stderr } = await command(config, dir, ['--exclusions']);
+    assert.deepEqual({ status, stdout, stderr }, { status: 1, stdout: '', stderr: '{"code":"collector-failed"}\n' });
+    // SQLITE_NOTADB (26), as the storage lets it through.
+    assert.throws(() => new SqliteSpool(state), (error: unknown) => error instanceof Error && 'errcode' in error && error.errcode === 26 && !spoolBusy(error));
+  } finally { rmSync(dir, { recursive: true }); }
 });
 
 /** A module a command under test loads first: at each close of a database, the process writes to stderr the wait that
