@@ -14,7 +14,9 @@ import scala.concurrent.duration.*
   * and the statement's selection disagree on fails here: a candidate the statement left out is a job the rule's plan
   * takes and the store's claim does not. */
 final class ClickHouseClaimRuleTest extends munit.FunSuite with ClickHouseContentFixtures {
-  override val munitTimeout: Duration = 10.minutes
+  /** The leg's bound (`ClickHouseAdapter.LegBound`, 5 minutes): the two cases took 53.4 s and 46.8 s in the lane's run
+    * of 0369f8f9e, at a 1-minute load of 41 at the lane's start. */
+  override val munitTimeout: Duration = ClickHouseAdapter.LegBound
   private val lease = 300
   private val lanes = Vector(ClaimLane.of(0, 1), ClaimLane.of(1, 1), ClaimLane.of(2, 1), ClaimLane.of(3, 1))
   private val owners = List("a", "b", "c")

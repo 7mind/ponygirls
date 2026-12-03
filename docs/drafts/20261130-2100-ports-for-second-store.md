@@ -1461,6 +1461,57 @@ and `members` as statements of the adapter, the report (S2-B4); selection in `Co
 lanes and the module (S2-B6); the migration (S2-BM). The counterparts of `PostgresSearchSuite`,
 `PostgresIndexingPreferenceSuite` and `PostgresAccountRacesSuite` on this store are not built.
 
+**Follow-up of the review: a page of messages by weight (slice S2-B1-2, 2026-12-03).** Branch
+`agent/blabber-message-page`, base `3785928dd`; evidence `.local/storage-ports/evidence/blabber-message-page/`. The
+review approved S2-B1 with one advisory, to be corrected before a configuration can select the store.
+
+*What it found.* `StoreShape.messagePage` was the engine's answer bound over six bytes for each byte of
+`limits.bodyBytes`. A control character of a body is six characters of the row's JSON document, and the answer, in
+which that document is one JSON string, doubles its backslash: seven bytes; and nothing else of a row was counted.
+With bodies above about 37 KB a page of consecutive bodies of control characters, which any participant that may post
+can store, was beyond the answer (ten rows of 1 MiB: 70 MiB against 64), and every pull behind them, the room list
+of everyone with a mark below them, a history and the projection at start then failed `store-unavailable` at every
+attempt, where PostgreSQL answers. Reproduced by a case of `ClickHouseStorageSuite` that failed on the base (the
+review's example: answers of 1 MiB, bodies of 16 384 bytes, ten posts through the service; five reads, each
+`store-unavailable`) and passed there with the engine's bound alone at 64 MiB.
+
+*What changed.* A page is the answer bound over the weight of the heaviest row the limits admit in an answer, at most
+256 (`MessageWeight`: counted on the row as the codec encodes it, every text at the longest `Syntax` admits: 2 070
+bytes, the digits of `bodyBytes`, 7 for each byte of the body, 215 for each recipient and 116 for each of
+`participantsPerRoom - 1` outlooks; a topic's 2 765 where bodies are below 52 bytes): 256 rows at the example's limits
+and 8 at bodies of 1 MiB, where it was 10. Limits whose heaviest message one answer cannot hold are refused where the
+shape is built (`ConfigFault` with that weight and the engine's bound). Every range of messages is made in one
+function of the adapter, which refuses more than a page. `StoreShape.production(maxAnswerBytes, bodyBytes)` keeps its
+form and counts the two other limits at the most a configuration admits (`Limits.MaxParticipantsPerRoom`,
+`Limits.MaxRecipients`, from which `Config` now takes its two bounds; no key and no accepted value changed). Of the
+two ways the review left open this is the count: the other, a read that shrinks when its answer is refused, needs a
+refusal of a range's answer that the engine does not have (an answer beyond the bound is a lost answer, which ends
+the unit; `getAll` refuses by weight, and its ranges read every version under their prefix). Held by
+`MessageWeightSuite`, without a server (every character from U+0001 to U+10FFFF in a body, every shape of `Syntax` in
+a message's row, the page, the refusal), and by three more cases of `ClickHouseStorageSuite` (the heaviest row of a
+small and of the largest configuration, 7 515 817 bytes, weighed in the server's answers to the byte; a page of nine
+such rows on an engine whose answer holds nine and not ten); sixteen mutations (`mutations/summary.txt`).
+
+*Found, not changed.* (i) The count holds for the limits the shape is given. A store that was served with a larger
+`limits.bodyBytes` holds rows that a smaller one does not count, and nothing records the limits a store was served
+with or checks them at a start: for S2-B5 (a start refused while the store holds a body above `limits.bodyBytes`,
+which one statement over `n2` finds; or the limits recorded with the layout). (ii) `Keys.due` counts a time's
+nanoseconds in a `Long`: a message created after 2262-04-11 fails with an `ArithmeticException`, below the year 2286
+that its own bound names. (iii) A page of participants is within an answer by the same count (a row of 2 853 bytes at
+the most, 256 of each kind 0.8 MiB); like the adapter's other pages of a fixed number of rows (1 000 rooms, members
+or keys a statement: 1.6 MB at the most) it is held against no engine whose answer is smaller. (iv) Read in the
+shared retrieval adapter and not run: a page of a search holds the text of each hit's chunk, six bytes for a byte of
+a control character, and the adapter states an answer's bound as a limit of the store. Fifty hits of chunks of
+`retrieval.maxChunkBytes` are beyond 64 MiB where that is above 223 696, and `Config` admits 262 144 (75 MiB): for
+S2-B3, or a bound of `Config` where this store is selected (S2-B5).
+
+*The design's B9*, as it should read: "A range of messages is read in pages of at most 256 rows and at most the
+engine's answer bound divided by the weight of the heaviest row the limits admit in an answer: seven bytes for each
+byte of `limits.bodyBytes` (a control character is `\u00XX` in the row's document, and the answer doubles its
+backslash), 215 for each of `limits.recipients`, 116 for each of `limits.participantsPerRoom - 1` outlooks and about
+2 080 for the rest; limits whose heaviest row one answer cannot hold are refused when the store's shape is built. At
+the default 256 rows, at a body limit of 1 MiB eight." 13.5 (ii) then says eight where it says ten.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
@@ -1861,6 +1912,27 @@ and no source of the product changed with the merge. **Found and not changed:** 
 pass purges a source and reads what the purge left (`purge`, `leftBehind`: slice A5 on that storage) and names
 `Content`, `Jobs` and `Publications` only; it becomes a case of the ClickHouse leg with A3 and needs `Accounts`
 then.
+
+### 10.8 What a claim ends on its way: the guarantee, not the unit (slice A2-2, 2026-12-03)
+
+The review of slice A2 (Chronicle's jobs on ClickHouse) found one sentence of `JobClaims` that the ClickHouse storage
+does not keep to the letter, and no effect by which an observer could tell. Of the Running jobs of older revisions
+that a claim ends superseded the port said: "That is a unit of its own, which stays whatever becomes of the claim."
+On ClickHouse a claim is a read and then units that each decide at their own head. What the read finds is ended by
+a unit of its own, as the sentence said. A job that becomes endable after that read (its lease ends meanwhile) is
+found only by the unit of the take, which ends it in its own block, with the take, and not at all when that unit
+fails. PostgreSQL ends in a transaction of its own what that transaction finds, and leaves a job that becomes
+endable after it to a later claim. Nothing the port promises differs between the two: such a job writes on neither
+store, its head job is offered by neither store in that unit, and the port already said that a later claim ends
+what this one could not. Decided: the port states the guarantee and not the unit.
+
+| Where | Before | Now | Read in the stores |
+|---|---|---|---|
+| `JobClaims`, "What it ends on its way" | "That is a unit of its own, which stays whatever becomes of the claim." | "A job that is such when the claim begins is ended before the claim's take and stays ended whatever becomes of the take. One that becomes such only while the claim is under way (its lease ends, or its source's head moves on, after the claim began) is ended by this claim or left to a later one: a store may end it in the unit of the claim's take, where a claim that fails has not ended it." | PG: `supersedeEndedLeases`, a transaction of its own before the take's; what becomes endable after it waits for a later claim. Memory: under its one monitor the supersession, then the take. ClickHouse: `Claims.supersede` in a unit of its own where the claim's read found a job to end, and once more in the take's unit (`Claims.take`), where it ends what became endable since. `ClaimRuleContract`, "a claim's supersession is a unit of its own: it stays when the store refuses the claim's take, which ends no job lease-exhausted and takes none", holds the first sentence on the three legs; the second allows and asserts nothing |
+
+The other sentences of the paragraph are as they were, word for word: the `lease-exhausted` jobs end in the unit of
+the take, and a claim that finds nothing to end and no candidate writes nothing. No statement of PostgreSQL and no
+code of any store changed with the sentence.
 
 ## 11. The bound of a source id (slice R3, 2026-12-02, owner decision Q307)
 
