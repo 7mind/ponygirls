@@ -229,13 +229,33 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
         }
       }
     }
+  /** Publishes an upload whose bytes are all there, and answers the ready artifact; a ready artifact is answered as
+    * it is.
+    *
+    * An artifact found `publishing` is the work of another publication, which a failure or the end of a process left
+    * between its two units of work. This finish recovers it and does not answer it. What it answers says what became
+    * of the recovery:
+    *
+    *  - `state-conflict` when the recovery succeeded. The conflict is real: this finish found another publication's
+    *    work and completed it (or, where no tree of the artifact was whole, took it back to `uploading`). The finish
+    *    made again answers the artifact as it is then.
+    *  - '''The store's failure, as the store gave it''', when the recovery failed with one ([[LaterParts.ofStore]]:
+    *    any of its classes, or the failure type the wiring names). A route answers it `503 unavailable` with
+    *    `Retry-After` (owner decision Q354): the store refused, and nothing the caller sent is in conflict with
+    *    anything. The artifact is still `publishing`, and a finish made again recovers it.
+    *  - `state-conflict` when the recovery failed otherwise, with a file error or a refusal that is not the store's,
+    *    as it always did. The artifact is still `publishing`; what it lacks is not a later moment.
+    */
   def finish(identity: Identity,id: String): IO[Artifact] = mutating {
     read { tx =>
       Require(auth.live(tx,identity), "unauthorized"); owned(tx,identity.userId,id)
     }.flatMap { a =>
       a.state match
         case UploadState.Ready => IO.pure(a)
-        case UploadState.Publishing => recover(a).attempt *> IO.raiseError(DomainError("state-conflict"))
+        case UploadState.Publishing => recover(a).attempt.flatMap {
+          case Left(refused) if later.ofStore(refused) => IO.raiseError(refused)
+          case _ => IO.raiseError(DomainError("state-conflict"))
+        }
         case UploadState.Uploading =>
           metadata.transaction { tx =>
             Require(auth.live(tx,identity), "unauthorized")
