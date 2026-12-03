@@ -100,6 +100,26 @@ def wait_sleep(test,database):
     test.fail('did not observe owned target worker in controlled PostgreSQL wait')
 
 
+def answered_within(test,sock,seconds):
+    """Status and header fields of the response that `sock` receives within `seconds`; None if it receives nothing.
+
+    Bytes that are no response head by then, or the peer's end of the connection, fail `test` with what was read.
+    """
+    deadline=time.monotonic()+seconds;read=b'';ended=False
+    while b'\r\n\r\n' not in read and not ended:
+        remaining=deadline-time.monotonic()
+        if remaining<=0:break
+        sock.settimeout(remaining)
+        try:block=sock.recv(4096)
+        except TimeoutError:break
+        ended=not block;read+=block
+    if not read and not ended:return None
+    lines=read.partition(b'\r\n\r\n')[0].decode('latin-1').split('\r\n');status=lines[0].split(' ')
+    if b'\r\n\r\n' not in read or len(status)<2 or not status[0].startswith('HTTP/') or not status[1].isdigit():
+        test.fail(f'no response head within {seconds} s: read {read[:200]!r}'+(' and the end of the connection' if ended else ''))
+    return int(status[1]),{key.lower():value.strip() for key,_,value in (line.partition(':') for line in lines[1:])}
+
+
 class TargetDurabilityTests(unittest.TestCase):
     def test_all_scalar_casefold_probe_runs_in_actual_source_bound_executable(self):
         env={k:v for k,v in os.environ.items() if k in ('PATH','JAVA_HOME')}
@@ -322,7 +342,23 @@ class TargetDurabilityTests(unittest.TestCase):
                 rid=uuid4();payload=cp.dumps(cp.ClientEnvelope(rid,cp.API_VERSION,cp.Command_InitUpload('pending',cp.ArtifactKind.Directory,cp.Visibility.Internal,None,[],[],None,None)))
                 stalled=socket.create_connection(('127.0.0.1',server.bound_port),timeout=10)
                 head=(f'POST /api/current HTTP/1.1\r\nHost: 127.0.0.1:{server.bound_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n').encode()
-                stalled.sendall(head+payload[:1]);time.sleep(.2)
+                # The server counts a request out when its response's stream has ended, which can be after the client has
+                # read the reply, and a request whose head is parsed while another is counted is refused for good. The
+                # stalled request follows the fixture's readiness request at once: in 1 of 1,000 runs on one processor it
+                # was so refused, and the probe was served. So the case's 0.2 s are spent reading the stalled connection.
+                # Its refusal there (503 with Retry-After 5; it came 1.0 to 3.4 ms after the send in the four runs that
+                # showed it) makes the request again on a new connection, for at most the seconds of that Retry-After
+                # from the first send; any other reply fails at once; with none in the 0.2 s the probe follows. A refusal
+                # later than the 0.2 s would not be seen, and a store failure's 503 for this request reads as a refusal.
+                sent=time.monotonic();refusals=0
+                while True:
+                    stalled.sendall(head+payload[:1]);answer=answered_within(self,stalled,.2)
+                    if answer is None:break
+                    status,after=answer[0],answer[1].get('retry-after')
+                    if (status,after)!=(503,'5'):self.fail(f'the stalled request was answered {status} with Retry-After {after!r}, not refused 503 with Retry-After 5')
+                    refusals+=1;waited=time.monotonic()-sent
+                    if waited>=int(after):self.fail(f'the stalled request was refused {refusals} times over {waited:.1f} s, past the {after} s of the refusal\'s Retry-After')
+                    stalled.close();stalled=socket.create_connection(('127.0.0.1',server.bound_port),timeout=10)
                 probe=http.client.HTTPConnection('127.0.0.1',server.bound_port,timeout=5)
                 try:
                     version=cp.dumps(cp.ClientEnvelope(uuid4(),cp.API_VERSION,cp.Command_Version()))
