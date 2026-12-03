@@ -25,8 +25,14 @@ let
   # While this is on the loopback interface, every statement to either store takes two of it: the run that is stopped
   # in the middle lasts long enough for the stop to arrive, on a fast host as on an emulated one.
   delay = "250ms";
-  # And while an activation is made beside that run, so that the run outlasts it.
-  slower = "1000ms";
+  # And while an activation is made beside that run, so that the run outlasts it. Not more: the export's connection
+  # is idle in its transaction while ClickHouse takes a piece, and PostgreSQL ends a session that is idle so for
+  # `database.limits.idleTransactionTimeoutMs`, 30 s by the modules' default. At 1000 ms the piece of the recorded
+  # writes took 24.3 to 29.7 s in the seven runs on record (the slower ones on a host under load), and the run that
+  # reached 29.7 s lost its snapshot and ended `jdbc-25P03` beside the activation. At 600 ms that piece stays under
+  # two thirds of the bound, and the run, with six pieces and the verification still to come, outlasts the
+  # activation, whose set-up unit is slowed by the same delay.
+  slower = "600ms";
   # The generation of (a) of the procedure: both sections and the migration's unit.
   bothSections = { config, ... }: {
     ponygirls.serviceClickhouse = { enable = true; databases.haystack = { passwordFile = "${created}/password"; createPassword = true; }; };
