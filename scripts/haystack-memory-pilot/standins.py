@@ -140,4 +140,5 @@ class Boardctl(StandIn):
         if values.get('--base') != str(self.revisions[board]):
             return self.refused('no-base', f'board {board} is at revision {self.revisions[board]}: pass --base {self.revisions[board]} to publish on top of it', USAGE_ERROR)
         self.revisions[board] += 1
-        return self.said(f'published-{board}', f'published {len(sheets)} sheets to {board}: revision {self.revisions[board]}\n', {})
+        index = ' and the index' if f'{directory}/index.md' in files else ''
+        return self.said(f'published-{board}', f'published {len(sheets)} sheets{index} to {board}: revision {self.revisions[board]}\n', {})
