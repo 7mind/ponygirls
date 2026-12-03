@@ -29,6 +29,12 @@ Input: 1374 messages, 1.48M characters of serialised conversation, previous summ
 characters; 781k input tokens. Limit stated in the prompt: 120,000 characters. One run per variant:
 differences between variants of the same thinking level are within what one run can show.
 
+What a replay is here: one request, the history-summary request of the pending compaction (the
+larger of the two requests a split turn makes), built from a copy of the session file with Pi's own
+preparation functions and prompt text and sent to the model directly. The turn-prefix request was
+not issued, and the request was not compared with the bytes the live session sent. The first row
+of the table is the live session, not a replay. Both requests through Pi's own code: section 7.1.
+
 | variant | thinking | stop | output tokens (thinking) | summary characters | time | cost |
 |---|---|---|---|---|---|---|
 | stock prompt, session level (seven attempts in the live session) | max | length | 128,000 | discarded | 18.5 min | about 11 dollars |
@@ -56,6 +62,10 @@ Two sessions kept out of the tuning, same wording, thinking max, same limit:
 
 All seven replays with a size instruction ended with `stop`: 54k to 100k characters against the
 limit of 120,000, and at most 52% of the model's output limit.
+
+The wording gained two sentences after these runs (3.8 and 3.9: the size without Pi's file lists,
+and not copying those lists), drawn from counts over the stored summaries of all three sessions.
+With respect to those two sentences no session was held out.
 
 ## 3. Pi patch `compaction-summary-bounds.patch`
 
@@ -349,17 +359,19 @@ not in the pinned catalogue keeps 900k until the catalogue is refreshed with a P
 | build | session | previous summary | result | requests | output tokens (thinking) | model text | Pi's lists | time | cost |
 |---|---|---|---|---|---|---|---|---|---|
 | round 1 (`cd3bec12f`) | eng-4811, the stuck one | 222,046 | ok, no retry | 2 (split turn) | 71,277 (27,787) | 98,944 | 10,690 | 666 s | 9.12 dollars |
-| final (`4cbc2dcbe`) | scann-cd, kept out of the tuning | 147,006, a quarter of it a copied list | ok, no retry | 2 (split turn) | 64,101 (19,113) | 99,618 | 37,225 | 559 s | 3.95 dollars |
+| final (`4cbc2dcbe`) | scann-cd (not used for the wording of section 2; its stored summaries were among those counted for 3.9) | 147,006, a quarter of it a copied list | ok, no retry | 2 (split turn) | 64,101 (19,113) | 99,618 | 37,225 | 559 s | 3.95 dollars |
 
   In the second, the new summary holds Pi's lists once and no copy by the model.
 - In a real terminal (private tmux server, disposable agent directory, the built package of
   `4cbc2dcbe`, no extension) against a scripted provider with a window of 20000 tokens, 2026-12-03
   13:25 UTC: a summary cut off at the output limit got one more request, at the lowest thinking
-  level and with the retry note, whose limit was 4000 characters (the model's output tokens, no
-  limit being configured); cut off again, the failure line carried the pause ("Automatic compaction
-  is paused until the context has grown by 4096 tokens, …"); the next turn, below the resume size,
-  made no summary request; overflow recovery on the turn after it and `/compact` were not held
-  back; `/compact` with the provider answering normally compacted; Pi exited with status 0.
+  level and with the retry note; cut off again, the failure line carried the pause ("Automatic
+  compaction is paused until the context has grown by 4096 tokens, …"); the next turn, below the
+  resume size, made no summary request; overflow recovery on the turn after it and `/compact` were
+  not held back; `/compact` with the provider answering normally compacted; Pi exited with status
+  0. The note's limit, 4000 characters (the model's output tokens, no limit being configured), was
+  read on the second cut-off, on the overflow path: the provider's log pattern missed it on the
+  first.
 - Not exercised against the real model: the retry of a cut-off summary and the back-off (unit
   tests and the scripted provider above; a run with the real model needs a cut-off first, about 20
   dollars and 25 minutes).
