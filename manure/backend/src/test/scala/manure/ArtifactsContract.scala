@@ -564,6 +564,48 @@ abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
       assertEquals((dueDeleted,dueRemoved),(deletes,3))
       assertEquals(dueUnits,Map("expired" -> 1,"idle" -> 1,"publishing" -> 0,"expired publishing" -> 1,"ready" -> 0,"fresh" -> 1))
   }
+  /** An upload without an expiry that is idle when a pass begins and receives a chunk after the pass read its page;
+    * the clock then moves on by the idle time, or by a second more when `past`, before the pass goes on to the
+    * upload's unit. What the chunk was acknowledged with and by how many seconds the upload was past the idle time
+    * since that chunk when the pass went on; whether the pass left it stored, what the pass says it removed, how many
+    * units of work it opened for the upload, and whether anything of it is left under the root after the pass. */
+  private def idleAgain(past: Boolean)(f: BackendFixture): IO[(Option[(Long,Double)],Boolean,Int,Int,Boolean)] = Semaphore[IO](1L).flatMap { gate =>
+    val calls = new StoreCalls(f.metadata)
+    val service = new Artifacts(calls.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+    val idle = f.config.limits.incompleteSessionTtl
+    for
+      upload <- f.artifacts.init(f.identity,request())
+      id = upload.artifact.id
+      _ <- IO { f.clock.now += idle+1 }
+      chunk <- Deferred[IO,(Long,Double)]
+      _ <- calls.afterNextRead(for
+        received <- f.artifacts.putChunk(f.identity,id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
+        _ <- IO { f.clock.now += (if past then idle+1 else idle) }
+        active <- f.metadata.read(_.artifact(id).get.lastActivityAt)
+        _ <- chunk.complete((received,f.clock.now-active-idle))
+      yield ())
+      _ <- calls.units
+      removed <- service.sweep()
+      seen <- calls.units
+      committed <- chunk.tryGet
+      stored <- f.metadata.read(_.artifact(id).nonEmpty)
+      left <- IO.blocking(Vector("staging/"+id,"staging/"+id+".json","live/"+id).exists(name => Files.exists(f.rootPath.resolve(name))))
+    yield (committed,stored,removed,seen.count(unit => unit.kind == "transaction" && unit.calls.contains("artifact " + id)),left)
+  }
+  test("an upload that received a chunk after its page was read is judged by its unit's own clock: it is kept while it has not been idle for the idle time since that chunk, and deleted in that pass, with its trees, when it has, on a store that answers every id and on one that answers only what may be due") {
+    // The pass read its page while the upload was idle; the chunk then made it active; the pass went on when it had
+    // been without activity for the idle time itself, which is not idle yet, or for a second more, which is.
+    val kept = (Option((bytes.length.toLong,0.0)),true,0,1,true)
+    val deleted = (Option((bytes.length.toLong,1.0)),false,1,1,false)
+    // The leg's store answers every id, as PostgreSQL does: the unit's clock decides, as before the port had `due`.
+    assertEquals(BackendFixture.resource(postgres).use(idleAgain(past=false)).unsafeRunSync(),kept)
+    assertEquals(BackendFixture.resource(postgres).use(idleAgain(past=true)).unsafeRunSync(),deleted)
+    if !postgres then
+      // An upload is among the ids that may be due whatever its age: its unit is opened there too, and decides.
+      val dueOnly = MemoryChoices(dueOnly=true,part=None)
+      assertEquals(BackendFixture.memory(dueOnly).use(idleAgain(past=false)).unsafeRunSync(),kept)
+      assertEquals(BackendFixture.memory(dueOnly).use(idleAgain(past=true)).unsafeRunSync(),deleted)
+  }
 
   // ---- The four operations in parts, and the limits check (slice S2-PM, design 2.5). ----
 

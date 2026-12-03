@@ -308,7 +308,14 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     *
     * A pass reads, page by page, the ids that may be due ([[MetadataReads.due]]) and opens a unit of work for each
     * id answered, which reads the artifact again and judges it by this process's clock: an id answered needlessly
-    * deletes nothing, and an artifact that becomes due after its page was read is the next pass's.
+    * deletes nothing. A pass deletes what was due when its page was read and still is when its unit judges it. What
+    * becomes due during a pass (an expiry that passes after the page) is that pass's or the next's, by what the
+    * store answers: a store that answers every id has it judged in that pass, one that answers only what may be due
+    * answers it at the next.
+    *
+    * The unit judges an upload's idleness by its own clock too, also for an upload that received a chunk after its
+    * page was read: it is kept while it has not been idle for `incompleteSessionTtl` since that chunk, and deleted in
+    * that pass when it has, which takes a pass held up between the page and the unit for longer than the idle time.
     *
     * An expired artifact is deleted whatever its state, as it always was; one that is idle only while it is an
     * upload. A publication that is running holds the gate's mutating side, so the unit of a pass meets a
