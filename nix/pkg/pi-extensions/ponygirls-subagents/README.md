@@ -142,6 +142,16 @@ everything; omitted passes nothing.
 The governing session offers what pi loaded for its current run; a child
 can pass on only what it holds. Extensions are never loaded in children.
 
+A child therefore holds none of its owner's instructions: no instruction
+file (global, project or its worktree's), no appended system prompt, and
+nothing the user told the owner in the conversation. A `spawn_agent` prompt
+guideline (governing session and nesting children alike) says so and asks
+the delegating side to put the parts of its instructions that apply to the
+task into the brief, each quoted with its source, to leave out the rest,
+and to pass a whole file with `context_files` only when most of it applies
+to the child. The survey of saved sessions and the live comparison behind
+that wording are in `scripts/subagent-brief-pilot/` (repository root).
+
 ## Configure
 
 `~/.pi/agent/subagents-policy.json` is optional; it registers repositories
