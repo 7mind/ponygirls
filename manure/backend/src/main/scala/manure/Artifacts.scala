@@ -22,11 +22,14 @@ object NoFaults extends Faults:
   * resource and the validated root lease outlive every unit of work.
   */
 final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
-  clock: DomainClock, auth: Auth, root: RootLease, gate: Gate, faults: Faults):
+  clock: DomainClock, auth: Auth, root: RootLease, gate: Gate, faults: Faults, later: LaterParts):
+  /** The service where no wiring names its store's own failure type ([[LaterParts.classified]]). */
+  def this(metadata: Metadata, payloads: Payloads, limits: Limits, clock: DomainClock, auth: Auth, root: RootLease, gate: Gate, faults: Faults) =
+    this(metadata,payloads,limits,clock,auth,root,gate,faults,LaterParts.classified)
   /** The service behind a gate of the single kind over `gate`, a semaphore of one permit: the gate as it was before
     * it had sides ([[Gate.single]]). */
   def this(metadata: Metadata, payloads: Payloads, limits: Limits, clock: DomainClock, auth: Auth, root: RootLease, gate: Semaphore[IO], faults: Faults) =
-    this(metadata,payloads,limits,clock,auth,root,Gate.single(gate),faults)
+    this(metadata,payloads,limits,clock,auth,root,Gate.single(gate),faults,LaterParts.classified)
   /** The gate's side of an operation that only reads: held from before its unit until its file, if any, is open. */
   private def reading[A](work: IO[A]): IO[A] = gate.reading(work)
   /** The gate's side of every other operation: held through its units and its file work. Every call of `payloads`
@@ -93,10 +96,12 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   }
   /** Asks the store again for what an operation left to remove, a unit of work each, while it answers that more is
     * left ([[MetadataTxn.delete]], "In parts"). The operation it follows stands whatever happens here: a failure
-    * ends the asking, and what is left leaves with the grants' sweep when it expires. */
-  private def remaining(part: MetadataTxn => Boolean): IO[Unit] = metadata.transaction(part).attempt.flatMap {
-    case Right(true) => remaining(part)
-    case _ => IO.unit
+    * of the store ends the asking with one line ([[LaterParts]]), and what is left leaves with the grants' sweep
+    * when it expires; any other failure is raised. */
+  private def remaining(operation: String,part: MetadataTxn => Boolean): IO[Unit] = metadata.transaction(part).attempt.flatMap {
+    case Right(true) => remaining(operation,part)
+    case Right(false) => IO.unit
+    case Left(error) => later.failed(operation,error)
   }
   /** A change of the visibility revokes the artifact's grants first, in the unit that changes it. Where the store
     * removes them in parts, a unit ends at the part it removed, with the artifact as it was, and the patch runs
@@ -138,7 +143,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       tx.put(a.copy(externalPasswordHash=Some(SecretCodec.sha256(password))))
       tx.putExternalPassword(id,Some(ExternalPasswordSecret(password)))
       (password,tx.revokeArtifact(id))
-    }.flatMap((password,more) => (if more then remaining(_.revokeArtifact(id)) else IO.unit).as(password))
+    }.flatMap((password,more) => (if more then remaining("rotation",_.revokeArtifact(id)) else IO.unit).as(password))
   }
   /** Like rotation, available in every state (including expired records) until
     * deletion. This read does not refresh activity, rotate or revoke grants.
@@ -304,7 +309,15 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     *
     * A pass reads, page by page, the ids that may be due ([[MetadataReads.due]]) and opens a unit of work for each
     * id answered, which reads the artifact again and judges it by this process's clock: an id answered needlessly
-    * deletes nothing, and an artifact that becomes due after its page was read is the next pass's. */
+    * deletes nothing, and an artifact that becomes due after its page was read is the next pass's.
+    *
+    * An expired artifact is deleted whatever its state, as it always was; one that is idle only while it is an
+    * upload. A publication that is running holds the gate's mutating side, so the unit of a pass meets a
+    * `publishing` mark only of a publication that is not running.
+    *
+    * The grants' sweep reads the clock once a pass, in its first unit, as it always did. Where the store removes
+    * in parts, the later parts keep that cutoff: a pass ends with the grants that were due when it began, and those
+    * that become due meanwhile are the next pass's. */
   def sweep(): IO[Int] =
     val metadata = this.metadata.background
     def batch(after: Option[String],removed: Int): IO[Int] = metadata.read(_.due(after,limits.sweepBatch,clock.now)).flatMap { ids =>
@@ -327,8 +340,11 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
         if ids.size == limits.sweepBatch then batch(Some(ids.last),total) else IO.pure(total)
       }
     }
-    def grants: IO[Unit] = metadata.transaction(_.sweepGrants(clock.now)).flatMap(more => if more then grants else IO.unit)
-    batch(None,0).flatTap(_ => grants *> cleanupOrphans(metadata))
+    def grants(cutoff: Option[Double]): IO[Unit] = metadata.transaction { tx =>
+      val at = cutoff.getOrElse(clock.now)
+      (at,tx.sweepGrants(at))
+    }.flatMap((at,more) => if more then grants(Some(at)) else IO.unit)
+    batch(None,0).flatTap(_ => grants(None) *> cleanupOrphans(metadata))
   private def issue(tx: MetadataTxn,a: Artifact,identity: Option[Identity],passwordHash: Option[String]): (String,Double) =
     val value = SecretCodec.token()
     val expiry = math.min(clock.now+limits.grantTtl,a.expiresAtSeconds.getOrElse(Double.PositiveInfinity))

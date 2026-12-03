@@ -98,6 +98,9 @@ final class StoreCalls(underlying: Metadata):
   }
   /** Runs `action` once, after the next unit of work that only reads has ended. */
   def afterNextRead(action: IO[Unit]): IO[Unit] = IO(afterRead.set(Some(action)))
+  private val afterCall = new AtomicReference(Option.empty[(String,IO[Unit])])
+  /** Runs `action` once, after the next unit of work that may write and made the watched call `call` has ended. */
+  def afterNextUnitThatCalls(call: String)(action: IO[Unit]): IO[Unit] = IO(afterCall.set(Some((call,action))))
   private final class Calls:
     private val made = Vector.newBuilder[String]
     def add(call: String): Unit = synchronized { made += call; () }
@@ -121,6 +124,10 @@ final class StoreCalls(underlying: Metadata):
   private def over(target: Metadata): Metadata = new Metadata:
     def transaction[A](body: MetadataTxn => A): IO[A] = IO(new Calls).flatMap { calls =>
       target.transaction(tx => body(new WatchedTxn(tx,calls))).guarantee(IO { seen.add(StoreCalls.Seen("transaction",calls.all)); () })
+        .flatTap(_ => IO(afterCall.getAndUpdate(armed => armed.filterNot((call,_) => calls.all.contains(call)))).flatMap {
+          case Some((call,action)) if calls.all.contains(call) => action
+          case _ => IO.unit
+        })
     }
     override def read[A](body: MetadataReads => A): IO[A] = IO(new Calls).flatMap { calls =>
       target.read(tx => body(new WatchedReads(tx,calls))).guarantee(IO { seen.add(StoreCalls.Seen("read",calls.all)); () })
