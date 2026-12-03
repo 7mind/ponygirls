@@ -47,11 +47,9 @@ function sumReported(store: import("../src/store.ts").RunStore): { input: number
 test("U1 restart totals keep each op own receipt (no aggregate re-account)", async () => {
   const { mkSup } = await import("./ctl-worker.ts");
   const { tick } = await import("./ctl-worker.ts");
-  const { mkdtempSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
+  const { testDir } = await import("./test-dirs.ts");
   const { FileRunStore } = await import("../src/store.ts");
-  const dir = mkdtempSync(join(tmpdir(), "subagents-u1-"));
+  const dir = testDir("subagents-u1-");
   const outer = handle(CG, async (_id, _p, _s, _u, ctx) => {
     await (ctx as { executeTool: (n: string, a: unknown) => Promise<unknown> }).executeTool("mcp__n__x", {});
     return { content: [{ type: "text", text: "out" }], details: {}, usage: fullUsage(1, 1) };

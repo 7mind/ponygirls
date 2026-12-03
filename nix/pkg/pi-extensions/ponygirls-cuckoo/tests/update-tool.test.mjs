@@ -44,15 +44,19 @@ const brief = set => ({ objectives: set.objectives.map(item => [item.id, item.st
 test('the guidance for the update tool is the wording that was measured with live models', () => {
   const tool = fixture(true).tools.get(UPDATE_TOOL);
   const sha256 = text => createHash('sha256').update(text, 'utf8').digest('hex');
-  // Length and SHA-256 of the guidelines (joined by newlines) and of the description: the wording frozen for batch 2 of
-  // scripts/cuckoo-record-pilot and adopted by its registered rule. A deliberate change of the wording updates these
-  // values and should come with runs of that pilot; the earlier wording recorded no objective in most of its sessions
-  // with a mid-sized model.
+  // Length and SHA-256 of the guidelines (joined by newlines) and of the description: the guidelines as frozen for
+  // batch 2 of scripts/cuckoo-record-pilot, the description of that batch with the sentence on the third person that
+  // batch 4 measured (arm AF), each adopted by its registered rule. A deliberate change of the wording updates these
+  // values and should come with runs of that pilot: the wording before batch 2 recorded no objective in most sessions
+  // of a mid-sized model, and two shorter descriptions kept the record worse (batch 3).
   assert.equal(tool.promptGuidelines.length, 6);
   assert.equal(tool.promptGuidelines.join('\n').length, 2108);
   assert.equal(sha256(tool.promptGuidelines.join('\n')), '225a0d04b2f4fad4408a91df670f7e40e14f9619bf4f9147e04b7a4ba521ab3a');
-  assert.equal(tool.description.length, 1530);
-  assert.equal(sha256(tool.description), '09f3346c61e14246667e59964008e0731f5e987d6e1f4dbd547375f075a94674');
+  assert.equal(tool.description.length, 1619);
+  assert.equal(sha256(tool.description), '6b95c964bc06dbaf30c220f5dbb9a2d1c7ee5acee3c2b55d06aebc5485551154');
+  // Specified by the user: the record's texts name the assistant and the user. The sentence is the second of the
+  // description; at its end it went with a worse record for a small model (batch 3).
+  assert.match(tool.description, /^cuckoo_update edits the numbered record [^.]+\. Write its texts in the third person: "the assistant" and "the user", never I, we or you\. One edit per call/);
 });
 
 // Specified Behavioral-Active / Blackbox-Group: the registered tool over a real in-memory session tree.

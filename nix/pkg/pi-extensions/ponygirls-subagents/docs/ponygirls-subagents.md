@@ -238,6 +238,10 @@ concatenation of attributed verdicts and errors from all candidate rounds after
 the task settles, with the same `offset`/`length`/`nextOffset` contract.
 `result.reviewCount` indicates how many reports are available; `task_run_id`
 selects a historical run. Feedback is durable and is not cut at `result_limit`.
+A verdict is shown as it was recorded: with the answer text (`reason`) of an
+approval or a revision and the advisories of a blocked verdict when the
+reviewer gave them. A verdict recorded before the gate kept these two has
+neither, whatever its reviewer sent.
 
 - **Retention.** By default the first 8,000 characters are kept. `spawn_agent`
   takes `result_limit` (characters, an integer from 8,000 to 524,288) to
@@ -411,9 +415,10 @@ Consequences:
   governing session does on such a model with the same `settings.json`;
 - values are resolved at a launch: a resident worker keeps them until its next
   launch;
-- a worker's own settings manager still reads `<workdir>/.pi/settings.json` as
-  a trusted project file. Given fields go before that file; fields that were
-  not given (and settings other than compaction) still come from it.
+- a worker's own settings manager reads `<workdir>/.pi/settings.json` only
+  when the governing session trusts its project (next section). Given fields
+  go before that file; fields that were not given (and settings other than
+  compaction) then come from it.
 
 Faults:
 
@@ -430,6 +435,55 @@ returns the error and the agent's task run ends `failed` with the text; a task
 that needed a reload ends `failed` with `reload failed: <text>`; a reviewer's
 evaluation fails with the text. No worker process or lease stays behind, and
 the agent can be given a task again once the file is repaired.
+
+## Project trust of workers
+
+A worker's resource loader is created without extensions, skills, prompt
+templates, themes and context files, so the one file of its working directory
+its Pi can read is the project settings file, `<workdir>/.pi/settings.json`.
+Whether it is read is given by the supervisor at every launch of a worker
+process (new agent, reload, restore, gate reviewer):
+
+| given | from | when |
+|---|---|---|
+| `projectTrusted` | the governing session's trust in its own project, as its context reported it (`ctx.isProjectTrusted()`) at the latest attachment or governing tool call | always; `false` when the supervisor has no source |
+
+The supervisor reads through a port (`SupervisorOptions.workerProjectTrusted`,
+a function without arguments that returns a boolean, supplied by `index.ts`
+from the session binding's recorded decision: the value the compaction port
+uses for the governing project's own file). The value travels in the
+initialize payload (`projectTrusted`), which the worker validates like the
+rest of the payload: a boolean when present.
+
+In the worker the settings manager is created with an explicit trust option
+that is true exactly when the payload says `true`. Pi takes a missing option,
+and one given as `undefined`, as trusted, so the option is never left out.
+
+Consequences:
+
+- a worker of a governing session that does not trust its project does not
+  read `<workdir>/.pi/settings.json`; a file there that cannot be parsed has
+  no effect either;
+- a supervisor built without the port tells every worker `false`, and a
+  worker whose payload has no `projectTrusted` does not read the file: no
+  decision is not trust;
+- the decision is one for every worker of the session, wherever its working
+  directory is (governing directory, worktree, repository below it, prepared
+  workspace, registered repository). It is not narrowed by kind of workspace,
+  and Pi's trust file is not consulted for the worker's directory: a worker
+  in another tree reads that tree's project file when the governing session
+  trusts its own project;
+- the decision is read at a launch: a resident worker keeps it until its next
+  launch;
+- cache warming stays off in a worker whatever the file says (Pi reads it from
+  the agent directory's file alone).
+
+Faults:
+
+| fault | effect |
+|---|---|
+| the port throws, or returns something that is not a boolean | the launch fails with the text, before a worker process exists, reported as the faults of the compaction port are |
+| the payload's `projectTrusted` is not a boolean | the worker refuses to initialize (`initialize.projectTrusted must be a boolean`) and makes no session |
 
 ## Usage accounting
 

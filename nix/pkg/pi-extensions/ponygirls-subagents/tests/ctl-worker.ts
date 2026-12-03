@@ -4,9 +4,6 @@
  * real worker's shapes (`ok` flags, find_entry/checkpoint payloads).
  */
 import { randomUUID } from "node:crypto";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { GovernorContext, WorkerFactory, WorkerPort } from "../src/supervisor.ts";
 import { Supervisor } from "../src/supervisor.ts";
 import type { WorkerEvent } from "../src/protocol.ts";
@@ -19,6 +16,7 @@ import { DummyWorkspaceManager, type WorkspaceManager } from "../src/workspace.t
 import { defaultSupervisorPolicy, type SupervisorPolicy } from "../src/policy.ts";
 import type { SchedulerLimits } from "../src/scheduler.ts";
 import { testGovernor } from "./fake-worker.ts";
+import { testDir } from "./test-dirs.ts";
 
 type ToolHandler = (p: ToolRequest, envelope?: { taskRunId?: string | null; executionGeneration?: number | null }) => Promise<{ content: string; isError: boolean }>;
 
@@ -137,7 +135,7 @@ export function mkSup(opts: {
   governor?: () => GovernorContext;
   onChange?: () => void;
 }): { sup: Supervisor; dir: string; workers: CtlWorker[]; byAgent: (agentId: string) => CtlWorker[]; executors: { sandbox: DummyToolExecutor; host: DummyToolExecutor } } {
-  const dir = opts.dir ?? mkdtempSync(join(tmpdir(), "subagents-ctl-"));
+  const dir = opts.dir ?? testDir("subagents-ctl-");
   const policy = defaultSupervisorPolicy();
   policy.allowedModels = [{ provider: "p", id: "m" }];
   opts.policy?.(policy);

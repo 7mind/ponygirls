@@ -211,8 +211,9 @@ What a worker is not given: `compaction.enabled` (a worker has no user who
 could compact by hand), and anything `/compaction` set in the governing
 session (the compaction extension's session, project and global values).
 A field that is not given (`summaryTokens`, `thinkingLevel` when
-`settings.json` sets none) stays as the worker's own settings have it,
-which includes a `.pi/settings.json` of its working directory.
+`settings.json` sets none) stays as the worker's own settings have it.
+These include a `.pi/settings.json` of its working directory only when the
+governing session trusts its project (next section).
 
 Faults fail the launch; no worker runs on other settings:
 
@@ -231,6 +232,41 @@ Faults fail the launch; no worker runs on other settings:
 A change of either file reaches a loaded worker with its next launch, not
 while it runs. A supervisor built without a source for these settings
 (`SupervisorOptions.workerCompaction`) gives nothing.
+
+## What a child reads of its working directory
+
+A child's pi session loads no extensions, skills, prompt templates, themes
+or context files from its working directory. The one file there its Pi can
+read is the project settings file, `<working directory>/.pi/settings.json`,
+and it reads that file only when the governing session trusts its project.
+
+- The decision is the governing session's about its own project: what its
+  context reported (`ctx.isProjectTrusted()`) when the session was attached
+  and at its latest governing tool call. It is the decision the reading of
+  the governing session's compaction settings (previous section) uses for
+  the governing project's own file.
+- It is read at each launch of a worker process (a new agent, a reload of
+  an unloaded one, a restore, a gate reviewer) and travels in the
+  initialize payload (`projectTrusted`). The worker creates its Pi settings
+  with exactly that decision: only `true` lets Pi read the file.
+- No decision is not trust. A supervisor built without a source for it
+  (`SupervisorOptions.workerProjectTrusted`) tells every worker `false`,
+  and a worker whose payload does not have the field does not read the
+  file. A value that is not a boolean is refused: the worker does not
+  initialize.
+- One decision for every worker of the session, wherever its working
+  directory is: the governing directory, a worktree, a repository below
+  it, a prepared workspace or a registered repository elsewhere. A worker
+  in another tree reads that tree's project file when the governing
+  session trusts its own project, and not otherwise. Pi's trust file is
+  not consulted for the worker's directory.
+- A running worker keeps the decision it was launched with; its next
+  launch reads it again.
+
+A file that is not read has no effect at all, a file that cannot be parsed
+included. A file that is read sets what Pi takes from a project settings
+file (retry, transport, thinking budgets, the compaction fields the worker
+was not given, and so on); cache warming stays off in a worker either way.
 
 ## Configure
 
@@ -741,6 +777,23 @@ each with its own timeout (default 120 s, at most 600 s); a non-zero exit
 forbids approval. `promisedOutputs` (writers only) name files the
 deliverable must contain; they are part of the reviewed candidate.
 
+The definitions of the subagent tools are long (`spawn_agent`, `send_message`
+and `manage_gate` about 2,850, 1,430 and 1,030 tokens for a Claude model) and
+repeat the gate's fields at four places. Shorter ones were compared with them
+in `scripts/tool-definition-pilot` and are not used: with the gate declared
+once and referred to, a mid-sized model sent `review: {}`; with the fields
+declared without their descriptions, or with shortened tool descriptions,
+another model put a reviewer's thinking level inside `model`, which the gate
+refuses. For `spawn_agent` a run of its own decided, six models with both
+texts at the same time: with the shorter description a small model started a
+writer in a prepared work tree as asked in 6 of 36 sessions, against 26 and
+25 of 36 with this one, which says for each of the two paths which isolation
+it goes with. Shorter texts of `list_agents`, `read_agent` and `close_agent`
+showed no fault of their own; they went back with the group, as that
+comparison's rule says. What the comparison did change here: `close_agent`
+named a default cap of 32 after the scheduler's default had moved to 48, and
+now takes the number from the scheduler.
+
 The main execution settling records a *candidate*, not success. Each managed
 reviewer reads the paused workspace and returns one structured decision
 through `submit_gate_decision`. Terminal outcomes are `passed`,
@@ -768,7 +821,16 @@ for the entire panel, then combines findings in reviewer declaration order
 (with reviewer attribution, including overlapping finding IDs). Every reviewer
 must approve for a gate to pass; any execution/protocol error produces
 `gate_error`, otherwise any blocked verdict produces `gate_blocked`, otherwise
-any revision request triggers one combined repair. The round limit counts
+any revision request triggers one combined repair. An approval may omit
+`blockers` or send an empty list (it is recorded without the key either way);
+an approval with a non-empty list, or with `blockers` that is not a list, is a
+protocol error (`approve must not carry blockers`). So are two forms of the
+fields the gate keeps beside the verdict: an approval or a revision whose
+`reason` is present and is not a string (`reason must be a string`), and a
+blocked verdict whose `advisories` do not pass the check that an approval's
+advisories pass (that check's message, for example `advisories must be an
+array`, `finding.id must be nonempty` or `evidence ref … does not resolve to
+the candidate view`). The round limit counts
 **candidates**, not individual reviewers. Checks run once before the panel and
 are rechecked once on unanimous approval.
 
@@ -808,6 +870,15 @@ all reviews finish, so queued tasks cannot change it under the reviewers.
 `reviewCount`. After the task settles, `view=reviews` returns the concatenated,
 attributed structured verdicts and failure diagnostics from **every round**,
 including blockers, advisories, blocked reasons and missing prerequisites.
+Each verdict is printed as JSON, as the gate recorded it. Beside the findings
+it holds what else the reviewer submitted: of an approval and of a revision
+the answer text (`reason`), unchanged, as the last key; of a blocked verdict
+its `advisories`, as the last key. An empty text or an empty list is recorded
+as none, without the key. Both are shown here only: the repair message a
+writer receives and the findings shown to the reviewers of the next round hold
+neither. A verdict recorded before the gate kept the two has neither key, and
+nothing is added to it when the journal is read: for such a record the absence
+does not say that the reviewer gave none.
 `task_run_id` selects an older run. Like result text, review text is paged using
 `offset` / `length`; follow `nextOffset` until `null` to receive everything.
 Reports are not cut at the main agent's `result_limit`, fit the tool's output
