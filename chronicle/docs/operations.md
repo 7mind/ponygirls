@@ -522,7 +522,8 @@ below).
   keeps running while a start installs another declaration of a user answers `401` to that user's sessions and sign-ins,
   also for a user that start added or enabled again, and for the accounts of the imperative plane while the stand-by has
   `accounts.enabled` off, until it is restarted with the new configuration. Before this release it followed `ch_users`
-  as the start wrote it. - **A start beside a serving stand-by, after the first application.** A later start no longer
+  as the start wrote it.
+- **A start beside a serving stand-by, after the first application.** A later start no longer
   takes the session table exclusively, and it ends no check of a session that is in flight. Its first transaction still
   takes tables in the order of its migrations and holds each to its end: exclusively `ch_jobs` (003), `ch_tokens` (005)
   and then `ch_users` (009), which every check of a credential reads; after that the shared session and token tables in
