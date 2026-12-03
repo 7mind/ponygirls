@@ -18,13 +18,17 @@ import munit.FunSuite
 /** Actual http4s adapter + real FS, over the in-memory store and over real PG; target-process/socket/browser legs are
   * additional suites, not substituted by these controlled request tests.
   */
-abstract class HttpContract(leg: StoreLeg) extends FunSuite:
+abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
   private def request(method: Method,path: String,token: Option[String] = None,origin: Option[String] = None): Request[IO] =
     var r = Request[IO](method,Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"))
     token.foreach(v => r = r.putHeaders(Header.Raw(CIString("Authorization"),"Bearer " + v)))
     origin.foreach(v => r = r.putHeaders(Header.Raw(CIString("Origin"),v)))
     r
   private val gate = CredentialGate.resource.use(IO.pure).unsafeRunSync()
+  /** The test hasher the helpers give their account planes, as the guard sees it (`UnitsOpen.hasher`): a hash or a
+    * check it makes on a thread that is running the work of a unit of the store fails the case. The helpers name it
+    * as they did. PBKDF2 needs no such passing: the guard sees it where it is computed. */
+  private val FastPasswordHasher: PasswordHasher = ponygirls.auth.UnitsOpen.hasher(ponygirls.auth.FastPasswordHasher)
   private def app(f: BackendFixture,adjust: Config => Config = c => c,hasher: PasswordHasher = FastPasswordHasher): Http =
     adapter(f,f.metadata,f.artifacts,adjust,hasher)
   private def adapter(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config,hasher: PasswordHasher): Http =
