@@ -431,6 +431,56 @@ asked for is not lower than arm B's by more than 13 (for no difference at a rate
 20; a drop of ten points is caught about 3 times in 4). Otherwise it is taken out and the user is told. Whatever it
 shows is reported, and nothing follows it.
 
+## Results (2026-12-03)
+
+**The deciding run of amendment 8** (392 sessions, none failed). Haiku at `low`, arms B and C side by side, 196
+sessions each: calls as asked for 136 in arm B and 158 in arm C; `ask` calls with a text in the first or second
+person 166 of 195 and 2 of 196. Arm C is not lower, so the sentence stays. The two arms' rates for one request
+differ from run to run by more than the earlier margin: `ask-pause-job` 13 and 27 of 28, `ask-key-rotation` 4 and
+13, `ask-flaky-test` 9 and 6.
+
+**The final text** is commit `7623f1ac6`: arm F with `list_agents`, `read_agent` and `close_agent` as arm A has
+them. Against main it changes `paper_research`, `web_search`, `web_read`, `bg_task`, `decisions`, `cuckoo_recall`,
+`context_recall` and `tokemon` (and `blabber` and `cuckoo_memory`, which no scenario exercises: they are not declared
+by default), and corrects one number in `close_agent`. The eight changed tools were in arm F of the confirmation and
+of the GPT batch with exactly this text; the subagent tools are main's.
+
+**What the runs support, per subject** (good sessions of 124, main against the final text of the confirmation):
+
+| Subject | main | final text | where main fails and the final text does not |
+|---|---:|---:|---|
+| `claude-fable-5-2` at `high` | 109 | 124 | `paper_research` 0 and 12 of 12, `context_recall` 6 and 8 of 8 |
+| `claude-sonnet-5-5` at `medium` | 102 | 121 | `paper_research` 0 and 12, `context_recall` 5 and 8, `web_read`'s selector 0 and 4 of 4 |
+| `claude-haiku-5-5` at `low` | 92 | 115 | `paper_research` 0 and 12, `context_recall` 0 and 8, `web_read`'s selector 2 and 4 |
+| fourth subject at `high` | 102 | 111 | `decisions` 7 and 11 of 12 (`web_read`'s selector 3 and 2 of 4: no gain for it) |
+| `gpt-6.2-sol` at `medium` | 118 | 124 | `web_read`'s selector 0 and 4 |
+| `gpt-6-luna` at `low` | 100 | 102 | `web_read`'s selector 1 and 3 |
+
+What may be said: for these six subjects and these 31 requests, the eight changed tools are called no worse than
+main's, and three of them better where main's declaration was defective (H1 and H2 as stated beforehand: a root
+union that reaches Claude models as an empty parameter list, and a selector described as a question). Nothing here
+supports a shorter text for the subagent tools: four attempts lost (amendments 2, 3, 5 and 6), each for one subject
+in one or two scenarios, and the last return (amendment 8) was made on a difference that two runs of one text also
+show. What may not be said: that the changed tools are as good in long sessions, after a refusal, with a larger
+tool menu, or for other models.
+
+**The sentence for inbox questions.** With it, `ask` calls with a text in the first or second person fell from 35
+of 35 to 0 of 34 (`claude-fable-5-2`), 40 of 40 to 0 of 40 (`claude-sonnet-5-5`), 201 of 235 to 2 of 236
+(`claude-haiku-5-5`, with the deciding run), 39 of 39 to 3 of 36 (fourth subject), 36 of 36 to 0 of 36
+(`gpt-6.2-sol`) and 35 of 35 to 6 of 36 (`gpt-6-luna`). What remains is an option written as the user's own words
+("I convert it myself").
+
+**Counts.** 6,968 sessions in seven sets (`results/`: batches 1 to 4, the confirmation with its top-ups and the two
+added replications, the GPT batch, the deciding run); 119 failed, 97 of them in batch 1 at a provider's rate limit,
+the others with provider errors or a session's deadline, each reported with its cell. Batches 1 to 3 are
+development: their arm B is not the final text.
+
+**What the experimenter got wrong, for the next such pilot.** Margins were registered before their false-alarm
+rates were known: a per-scenario rule on 4 and then 12 sessions and a margin of 3 calls of 40 both fired on
+differences that two runs of one text show (4 and 9 of 24; 33 and 28 of 40). A baseline run twice, side by side,
+before the first comparison would have shown it. And one tool group was corrected four times at about 250 sessions
+per subject each, where one larger comparison of the group alone would have cost less.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
