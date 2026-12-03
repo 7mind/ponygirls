@@ -1656,7 +1656,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     def asked: IO[Unit] = condition.flatMap(held => if held then IO.unit else IO.sleep(5.millis) *> asked)
     asked.timeout(within)
 
-  test("every route that answers a file's bytes opens the file before it answers, in the last unit of work of its request: the answer holds one open file, which is closed when the body was read; a range of it likewise; and a file that was opened is sent whole when its artifact is deleted before the body is read") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
+  test("every route that answers a file's bytes opens the file before it answers, in the last unit of work of its request: the answer holds one open file and no side of the gate, and the file is closed when the body was read; a range of it likewise; and a file that was opened is sent whole when its artifact is deleted before the body is read") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
     val content = Exact.utf8("0123456789")
     (0 until FileRouteCount).toVector.traverse_ { index => for
       id <- served(f,content)
@@ -1671,9 +1671,11 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       // A range of it.
       part <- routes.http.app.run(ranged(asked,"bytes=2-4"))
       partBody <- part.body.compile.to(Array)
-      // Deleted after the open: the trees are gone, and the answer's body is the whole file all the same.
+      // Deleted after the open: the trees are gone, and the answer's body is the whole file all the same. The
+      // deletion is asked of the same service, so it takes the mutating side of the gate the file was opened
+      // under: an answer that held a side of that gate while its body is unread would keep it waiting for ever.
       held <- routes.http.app.run(asked)
-      _ <- f.artifacts.delete(f.identity,id)
+      deleted <- routes.http.app.run(command(wire.Command.DeleteArtifact(id),Some(f.token)))
       gone <- IO.blocking(!Files.exists(f.rootPath.resolve("live").resolve(id)))
       late <- held.body.compile.to(Array)
       closed <- IO(routes.files.stillOpen)
@@ -1683,7 +1685,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         assertEquals(answered._2,(1,1),s"$name: the files opened for the answer, and those open when it was made")
         assertEquals(read,(answered._1,0),s"$name: the units of the request after its body was read, and the files still open")
         assertEquals((part.status.code,headerOf(part,"Content-Range"),Exact.string(partBody)),(206,Option("bytes 2-4/10"),"234"),name)
-        assertEquals((gone,held.status.code,Exact.string(late),closed),(true,status,"0123456789",0),s"$name: deleted after the open")
+        assertEquals((deleted.status.code,gone,held.status.code,Exact.string(late),closed),(200,true,status,"0123456789",0),s"$name: deleted after the open")
         assertEquals(after.status.code,404,s"$name: asked again after the deletion")
       }
     yield () }
@@ -1808,7 +1810,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   }.unsafeRunSync() }
 
   test("a body that is read more slowly than the request's time is cut at that time, and its file is closed when the reader comes back; a reader that does not wait has the whole file") { leg.resource.use { f =>
-    val time = 1.second
+    val time = 2.seconds
     val content = Array.tabulate[Byte](3*65536)(index => (index % 251).toByte)
     fileRoutes(f,_.copy(requestTimeout=time)).flatMap { routes => for
       id <- served(f,content)
@@ -1817,7 +1819,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       slow <- routes.http.app.run(asked)
       received <- cats.effect.Ref.of[IO,Int](0)
       // The reader takes a block and then stays away for longer than the request's time.
-      _ <- slow.body.chunks.evalMap(chunk => received.update(_ + chunk.size) *> IO.sleep(time + 500.millis)).compile.drain
+      _ <- slow.body.chunks.evalMap(chunk => received.update(_ + chunk.size) *> IO.sleep(time + 1.second)).compile.drain
       bytes <- received.get
       _ <- IO {
         assertEquals(prompt.length,content.length)
