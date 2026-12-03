@@ -31,7 +31,8 @@ import scala.jdk.CollectionConverters.*
   * that changes nothing, a query by words for members of 3, 128 and 512 rooms with the id prefixes and without, and
   * retention's parts over a burst of a room. `profile`: retention's part over messages that were embedded (jobs,
   * accepted vectors, publications) and over the same messages without a profile. `bound`: a batch of the projection
-  * of the largest bodies a configuration admits against the engine's bound of a unit. Each section waits while the
+  * of the largest bodies a configuration admits against the engine's bound of a unit. `heavy`: retention's part of
+  * 256 messages of the largest body, each embedded in batches of four chunks. Each section waits while the
   * host's 1-minute load is 64 or more, and each line names the load it was taken at. */
 object ClickHouseSearchMeasurements {
   private def load: Double = scala.util.Using.resource(scala.io.Source.fromFile("/proc/loadavg"))(_.mkString.split(' ').head.toDouble)
@@ -301,12 +302,55 @@ object ClickHouseSearchMeasurements {
     }
   }
 
+  /** Retention's part of 256 messages of the largest body a configuration admits, each embedded by the worker in the
+    * example's batches of four chunks: what a part costs where its sources hold many rows, and, counted from what the
+    * engine measures of a row it deletes, from where on a part is more than a unit may change. */
+  private def heavy: IO[Unit] = ClickHouseAdapter.database.flatMap(database => engineOf(database).map(database -> _)).use { case (database, (engine, wire)) =>
+    val index = ClickHouseBlabberStorage.index(Projection, Some(ScriptedEmbedding.space), IndexingPolicy.defaults)
+    val shape = StoreShape.production(64L * 1024 * 1024, Limits.MaxBodyBytes)
+    val random = new scala.util.Random(17L)
+    val largest = { val text = new StringBuilder; while (text.length < Limits.MaxBodyBytes - 16) text.append(s"word${random.nextInt(Words)} "); text.toString.trim }
+    val (room, messages, batch) = ("heavy", 256, 4)
+    def lastBlock: String = {
+      val row = database.rows("SELECT count() AS versions, sum(length(body) + length(key) + length(kind)) AS bytes FROM control WHERE seq = (SELECT max(seq) FROM control WHERE kind = 'commit')").head
+      s"${row.whole("versions")} row versions, ${row.whole("bytes")} bytes of text"
+    }
+    for {
+      storage <- storageOf(engine, shape, index)
+      now <- IO.realTimeInstant
+      writer <- storage.chat.transaction { unit => unit.lockOrCreateRoom(room, Fixtures.RetentionDays, "writer", now); member(unit, room, "writer", s"pi:$room") }
+      _ <- fill(storage.chat, room, writer, messages, 4, _ => largest, seq => now.plusMillis(seq.toLong), indexed = true)
+      embedding = new ScriptedEmbedding
+      worker = SearchIndex.worker(storage.index.get, embedding.client, batch, 120, 500.millis, IO.realTimeInstant, _ => IO.unit)
+      drain = { def more(done: Int): IO[Int] = worker.once.flatMap(worked => if (worked) more(done + 1) else IO.pure(done)); more(0) }
+      (worked, embedded) <- timed(drain)
+      accepted <- IO.blocking(database.rows("SELECT count() AS rows, max(lengthUTF8(key)) AS key FROM control WHERE kind = 'retrieval.accepted'").head)
+      chunks = blabber.retrieval.MessageProjection.chunkCount(largest, Projection.maxChunkBytes)
+      _ <- say(s"retention's part over the largest bodies with a profile: $worked messages of ${largest.length} bytes and $chunks chunks embedded by the worker in batches of $batch in ${f"${embedded / 1e9}%.0f"} s; " +
+        s"the index holds ${accepted.whole("rows")} rows of accepted vectors, ${accepted.whole("rows") / messages} a message, load $load")
+      _ <- quiet
+      at <- IO(load)
+      before <- IO(wire.counts)
+      (part, nanos) <- timed(storage.chat.transaction { unit => unit.lockRoom(room); unit.expire(room, now.plusSeconds(86400)) })
+      after <- IO(wire.counts)
+      block <- IO.blocking(lastBlock)
+      _ <- say(s"  a part of ${part.messages} such messages (load $at before, $load after): ${ms(nanos)} ms; ${after(0) - before(0)} statements, ${after(4) - before(4)} rows read; its block $block")
+      // What the engine measures of a row a unit deletes: 512 bytes and the UTF-8 bytes of its kind and of its key.
+      measure = 512L + "retrieval.accepted".length + accepted.whole("key")
+      most = blabber.retrieval.MessageProjection.MaxSourceChunks.toLong
+      _ <- say(s"  counted, not run: a deleted row of accepted vectors measures $measure bytes in a unit's block (its key is ${accepted.whole("key")} bytes here), and a unit may change ${UnitLimits.MaxBytes} bytes and ${UnitLimits.MaxRows} row versions. " +
+        s"One source of the most chunks a configuration admits ($most), embedded in batches of one chunk: $most such rows, ${measure * most} bytes. " +
+        s"A part is beyond a unit's bytes from ${UnitLimits.MaxBytes / measure} such rows on: ${UnitLimits.MaxBytes / measure / 256} a message for a part of 256, ${UnitLimits.MaxBytes / measure / 8} for a part of 8")
+    } yield ()
+  }
+
   def main(arguments: Array[String]): Unit = {
     val size = arguments.headOption.map(_.toInt).getOrElse(100000)
     val sections = arguments.lift(1).fold(Set("size", "profile", "bound"))(_.split(',').toSet)
     println(s"search measurements: sections ${sections.toVector.sorted.mkString(", ")}, load $load")
     def section(name: String, program: IO[Unit]): Unit = if (sections(name)) program.handleErrorWith(error => say(s"section $name FAILED: $error")).unsafeRunSync()
     section("bound", bound)
+    section("heavy", heavy)
     section("profile", profile)
     section("size", large(size))
     println(s"search measurements: done, load $load")
