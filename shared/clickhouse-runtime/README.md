@@ -625,8 +625,9 @@ the managed provider (`haystack/scripts/test-clickhouse-provisioned.sh`, check `
 
 The suites never start a server. `nix/tests/with-owned-clickhouse.py COMMAND…` owns one and gives the command
 `CLICKHOUSE_TEST_URL`, `CLICKHOUSE_TEST_USER`, `CLICKHOUSE_TEST_PASSWORD_FILE` (Docker only),
-`CLICKHOUSE_TEST_CONTROL` (`kill`: SIGKILL; `start`: the same data and port again) and
-`PONYGIRLS_OWNED_CLICKHOUSE_ROOT`, whose marker file names the server's URL: the suites refuse any other server.
+`CLICKHOUSE_TEST_CONTROL` (`kill`: SIGKILL, answered when the server has ended; `start`: the same data and ports
+again) and `PONYGIRLS_OWNED_CLICKHOUSE_ROOT`, whose marker file names the server's URL: the suites refuse any other
+server.
 
 - Without `--docker`: a process of the binary named by `CLICKHOUSE_BIN` (the pinned shells set it to the flake's
   nixpkgs build, 26.10.4.207), embedded configuration, loopback ports chosen by the wrapper, data in a private
@@ -635,12 +636,22 @@ The suites never start a server. `nix/tests/with-owned-clickhouse.py COMMAND…`
   `ponygirls-ch-test-<token>`, published on `127.0.0.1` only, 6 GiB and 4 CPUs, no host mount, removed with its volume
   at the end. Only a container that carries the run's label is ever stopped or removed.
 
-The wrapper takes the server's loopback ports from outside the kernel's range of automatic ports
-(`/proc/sys/net/ipv4/ip_local_port_range`, read at each run), so that the kernel gives none of them to another socket
-while the server is away between `kill` and `start`: from 20000 to 29999 where that lies outside the range, as with the
-kernel's default, and from above the range once those give none; where no such number is free it ends with a line that
-says so. It holds each number against other wrappers while it lives, so that two runs at once never get the same one,
-and binds it once before the server gets it.
+A `start` after a `kill` finds the server's ports and its data directory free, by two things the wrapper does. Without
+either a lane failed now and then at a `start`: the fixture answered "the server ended while starting" and the cases
+after it lost their connection. The server's own line, which the fixture's answer carries, says which of the two it
+was.
+
+- The ports (`Listen [127.0.0.1]:<port> failed … Address already in use`). The wrapper takes them from outside the
+  kernel's range of automatic ports (`/proc/sys/net/ipv4/ip_local_port_range`, read at each run), so that the kernel
+  gives none of them to another socket while the server is away: from 20000 to 29999 where that lies outside the range,
+  as with the kernel's default, and from above the range once those give none; where no such number is free it ends
+  with a line that says so. It holds each number against other wrappers while it lives, so that two runs at once never
+  get the same one, and binds it once before the server gets it.
+- The end of the killed server (`Code: 76 … Cannot lock file …/data/status. Another server instance in same directory
+  is already running`). The native server is started without ClickHouse's watchdog process
+  (`CLICKHOUSE_WATCHDOG_ENABLE=0` in its environment, as the managed provider's launcher has it), so the process the
+  wrapper signals and waits for is the server itself: `kill` returns when the server has ended, and nothing of it holds
+  the data directory or a port any more. A container is waited for until it has stopped (`docker wait`).
 
 Suites (munit): `WireSuite`, `ClientSuite`, `EncodingSuite`, `UnitMachineSuite` (the protocol's every branch against
 scripted answers and a clock the test moves) run without a server. `OwnedServerSuite`, `ClientServerSuite`,
