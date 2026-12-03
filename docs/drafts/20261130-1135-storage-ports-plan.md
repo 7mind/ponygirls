@@ -15,10 +15,146 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-03 15:01 UTC, host clock)
+## State and how to resume (2026-12-03 16:35 UTC, host clock)
 
-- **Update 2026-12-03 15:01 UTC (read this first; the bullets below are older and their lists of running
-  slices are superseded by this one).** `main` is `46e53e1c3`: the **ninth landing** (2026-12-03 13:52:27 UTC, second attempt; logs
+- **Update 2026-12-03 16:35 UTC (read this first; the bullets below are older and their lists of running
+  slices are superseded by this one).** `main` is `ae090e53c`: the **tenth landing** (2026-12-03 16:23:49 UTC, second
+  attempt; logs `.local/storage-ports/landing-ae090e53-1/`; the first attempt, on `4c840fbd8`, did not run because
+  `main` had moved), after the ninth (`46e53e1c3`, 13:52:27). Other sessions move `main` too (four times today).
+  The integration branch `agent/storage-ports-2` is at `eab576e2d` plus this plan commit; `main` is an ancestor.
+  The landing branch `agent/storage-ports-2-landing` is at `ae090e53c` (worktree
+  `.worktrees/wt-ponygirls-landing`; the detached `.worktrees/wt-ponygirls-landing-prebuild` is the tree the
+  landing script runs on).
+  **On `main` since the tenth landing:** S2-B3 with S2-B3-2 (Blabber's search at size), A4a-2, S2-PM with S2-PM-2
+  (Manure's ports for a second store: step 1 is complete for Manure's ports), the third paragraph of the provider
+  README's notice (Q351). **Merged on the integration branch and not landed:** documents only (the Blabber
+  design's section 18; the plan).
+  **A landing:** fast-forward the landing branch to the integration head; `held-check.sh` on it; check out the
+  prebuild worktree at it (no process may name it); dry-run `.#verify-all` and the twelve VM and browser checks
+  and `chronicle-clickhouse-jvm` on that head; pre-build VM and browser checks only at a load below 32 through
+  `build-checks-gated.sh`, and `chronicle-clickhouse-jvm` alone, where a dry run shows them to build; then
+  `LOAD_WAIT_SECONDS=14400 land-storage-ports-2.sh WORKTREE HEAD OUTDIR`. Exit 78: `main` moved; merge `main`
+  into the integration branch (after `held-check.sh main` and a look at the overlap) and land that head.
+  **Held back from `main` by the owner (Q334, Q348, Q351; AR20).** (1) Slice P1, branch
+  `agent/clickhouse-server-per-service` (P1-3 running on it); when approved it is merged on a new branch
+  `agent/storage-ports-2-held` (the integration branch plus P1), **never on the integration branch**. (2) The
+  combined engine's history (`agent/engine-combined` with the three engine branches before it): **X9 reaches the
+  integration branch as one squashed commit with one parent** (`git merge --squash` of X9-4's final head on a
+  detached worktree of the integration head; that head's last commit reduces the provider's README and sandbox
+  check to the integration branch's plus the section "The server's clock"); the branch tips stay refs. (3) The
+  third finding's closure is part of held P1. `.local/storage-ports/held-commits.txt` lists `a6e3018e2` (P1's
+  first commit), `6fa2bff0b` and `550f67381` (the two first commits of the engine's history);
+  `land-storage-ports-2.sh` refuses a head that contains one (exit 80); `held-check.sh REV` runs the same function:
+  **run it on a head before merging it into the integration branch.** To lift the hold, on the owner's word: the
+  lines leave the list (or `none`), then the held branches are merged with their history. No README, plan entry
+  or commit message that can land names a statement or a form of an unreported defect: kinds and consequences
+  only. The report for ClickHouse has three findings and waits for the owner to send it:
+  `.local/storage-ports/upstream-report/` (`clickhouse-report.md`, `verify.py`, `verify-run-3.txt`,
+  `main-provider/`; the draft of two findings is kept beside it).
+  **No owner question is pending.** Answered today, each for its scope: Q337, Q338, Q341, Q342 (AR21), Q343, Q348,
+  Q351, Q352 (AR23: a test double that fabricates a server's answer follows what a real server answers when the
+  engine begins to require it; told, not asked), Q354 and Q355 (Manure's replies when the store fails: one slice
+  after S2-MT), Q357 (the rehearsal's check).
+  **Running (agent / task run; all are `wait_agent` targets; a cursor of 112044 or later):**
+  **C2b** `d9135228-788e-4144-aee7-bd50f9174330` / `2f96e054-221f-4682-82fc-8123e98c7a42` (Chronicle's tokens
+  onto the account library; candidate `965dceed1`; **in repair** after both verdicts: the first family approved
+  with four advisories, the second requires changes of the way back. Rulings sent at 15:45, 16:12, 16:14 and
+  16:20 UTC: the id's refusal stays; a creation time outside the years 0001 to 9999 is refused by the way back at
+  both ends; another kind of relation under the old name is refused, in `down-035` and, as a commit of its own
+  with one case, in `down-034`; Q357's check as a commit of its own; one case of two starts at once; one of a
+  shadowing schema; texts. It sends "C2b delivering at <commit>": wait for that round's `gate.evidence`, then
+  `interrupt_agent` and `manage_gate retry_review` with `briefs/c2b-gate-retry.json` **extended by those rulings**
+  (the file is the rubric registered at 15:44; `nix/pkg/chronicle/source.nix` and the sessions' script and suite
+  must be admitted by its scope check). **Before its merge the integrator runs both on-demand rehearsals on its
+  final head:** `.local/storage-ports/chronicle-rehearsals.sh WORKTREE SHORT_HEAD NEW_OUTDIR` on a clean detached
+  worktree (the first run's logs and README: `evidence/chronicle-tokens-on-library/integrator-rehearsal-965dceed1/`));
+  **A3-2** `22f8c06e-5c2c-4821-96bc-47b894d7e5e4` / `898a074a-ffae-4849-9054-ce62a2997c4f` (Chronicle's
+  publications on ClickHouse, a second author: one real defect of overlapping calls of one claim being closed by
+  a revision of the staged generation's row, four findings ruled as the ports' own sentences, the merge with A4a
+  and A4a-2; brief `a3-2-chronicle-publication-repairs-and-merge.md`, gate `a3-2-gate.json`; a new
+  `StorePart.Search` for the one case that waits for the search's slice; layout 5; **its record section becomes
+  15**, since 14 is Manure's; its lane on the first merge: 46 suites, 447 cases, 2,711 s);
+  **H13** `2f835c7a-05de-4a8f-b51f-bed785580775` / `d614f324-2bab-4c7b-b207-19ee414c03db` (the owned ClickHouse
+  fixture; candidate `2f292416f`: ports outside the kernel's range, `kill` that returns when the server has
+  ended, the range's validation, the control channel's end; under review by both families, the gate's last round,
+  rubric `briefs/h13-gate-retry-2.json`; its author is at 85 % of its context, so what the round leaves goes to a
+  successor; **when it is merged retire AR19 and AR21**);
+  **P1-3** `010fbcff-ecc3-4cd2-a00d-8600db90941b` / `166e40ae-2c6d-499f-9028-bc0c0d10b2eb` (held; a server's state
+  root is made whole or not at all and no rule adjusts one that is there; on its branch the notice's third
+  paragraph is replaced by what the closure does; brief `p1-3-clickhouse-roots-made-whole.md`, gate
+  `p1-3-gate.json`);
+  **X9-4** `d618d361-3185-4afd-ac15-5d2d45764643` / `38e0597a-a5a2-490f-8eaa-dcf71dcfb8c0` (the combined engine, a
+  second author; its last commit `8ff50ef3c` is made on the merge of `ae090e53c` and its verification runs, hours:
+  six lanes and nine checks one at a time. It sends "X9-4 delivering at <commit>": wait for `gate.evidence`, then
+  `interrupt_agent` and `retry_review` with `briefs/x9-4-gate.json` **extended by** Q348 as decided, Q352 for the
+  double's commit `3b1b937d2`, and the last commit's four files (the provider's two, the engine README's pointer
+  and a comment's pointer in `CollectionSuite`, both at "The restricted user")).
+  Idle and kept open: A4a's author `a189552e-f7ee-4665-ae2b-e14f4a02f927` (for the follow-up after A3-2's merge:
+  the published revision in Activity's job rows with a contract case on three stores; a case that pins the bounds
+  of the claim-order reads), X5's `93baa38d-4b84-4597-866d-70c3e783a34a` (X5-2).
+  **For each task that settles:** `python3 .local/storage-ports/verdict.py TASK_RUN OUT_PREFIX [CHARS]`; rule on
+  every finding; a ruling that came after a gate's rubric reaches a reviewer only through a new registration; **a
+  gate is interrupted only after its round's `gate.evidence`, never while a check runs (AR22), and test servers
+  with init as their parent are looked for afterwards** (`end-orphaned-test-clusters.sh DIR COUNT`); an approved
+  branch is trial-merged on a detached worktree, checked with `merged-check.sh` or `chronicle-lanes.sh` (or, where
+  the author's verified head and the merged tree have the same inputs for a check, by building the verify target
+  on the merged tree), then the integration branch is fast-forwarded and the worktrees removed. **A rubric quotes
+  the design's sentence for a guarantee and does not paraphrase it. A script that a slice edits and does not run
+  (an on-demand rehearsal) is run by the integrator before the merge**: one such check was on `main` unable to
+  pass.
+  **At the merges:** X9-4: by the squash; apply `.local/storage-ports/haystack-readme-poll-sentences.patch` in
+  the same commit if it still applies (X9 changes that README too); run every ClickHouse lane on the merged tree;
+  then tell P1-3's author (its one case of `ProvisionedClickHouseTest`), start X7
+  (`briefs/x7-server-checks-the-head.md`, with the first family's advisory on the restaging advice and on what
+  pins `StageTooOld`'s words), then X3; X5-2 with the power-loss fixture's launch. Whoever of A3-2, X9-4 and C2b
+  merges after another Chronicle slice meets its pinned lists and counts on the merged tree; the README's
+  "Tests." table of `chronicle/README.md` is made by `chronicle/scripts/clickhouse-legs.py`. C2b: then C3. H13:
+  then H13-2 (the terminating signals' handler never raises, every wait a bounded poll, SIGCHLD's default
+  disposition, each with a case of the interlock's self-test; the provisioned fixture's port; the owned
+  PostgreSQL fixture's port; the power-loss fixture's launch without the watchdog, with a run of its `measure`
+  and `kill` scenarios).
+  **To start as slots free** (eight agents at once, reviewers included): S2-B2
+  (`briefs/s2-b2-blabber-pull-in-steps.md.draft`, to be brought to the Blabber design's section 18 first);
+  S2-MT (Manure's fixture for three stores; it removes the constructors without `LaterParts` and `Gate.single`'s
+  kept shapes; the Manure design's section 9 and the record's 14.9) and after it **M-R1** (Q354: every `503` for
+  a failure of the store carries `Retry-After: 5`, the account plane's too, and a recovering finish answers `503`
+  with it; Q355: the file route opens the file before it answers; both families; the cases of S2-PM that pin
+  today's replies change with it, each listed with its decision); R5 (the retrieval adapter's reads by weight: a
+  search page of 50 large chunks, a part's publications in `held`, the accepted rows' range, one staged `INSERT`
+  for a batch's sources; **binding before Blabber's ClickHouse store is called fit for production**); A4b
+  (Chronicle's search on ClickHouse: the tag rows in the publication's units, the hints' published tag union,
+  `StorePart.Search`) and A4c (Activity and the hints by statements on the server, a byte budget, a bound for the
+  engine's `get`, `range`, `getAll`), both binding before anything selects Chronicle's store and better started
+  after X9's merge, since their pinned lists stand on the engine's wire; a harness slice for the length of
+  Chronicle's ClickHouse lane (45 minutes on A3-2's merged tree; the ten slowest suites are asked of its author);
+  G4-2c; H12-3; S2-B4 (with it the owner's question Q-B10 of the Blabber design: whether the bound of 512 rooms
+  stands on this store and whether a search gets a deadline of its own).
+  **Integrator's small items:** an amendment of the Chronicle design for A4a and A4a-2 (Activity in the process,
+  A4c, the store's order of ids, `StorePart.Search` and A4b); a section of the accounts design for C2b when it is
+  merged (what it built; Q337, Q338, Q341, Q343, Q357 answered; a start beside a mint or a revocation); S2-B5-4's
+  advisory; a reader subagent for skill candidates from today's patterns (a successor from a state file when an
+  author's context ends; a rubric that paraphrases a design more strongly than the design; interrupting a gate
+  only after its evidence; edited scripts that nobody ran; a held history landed as a squash).
+  **To tell the owner in the next report (told, not asked):** the eighth, ninth and tenth landings and what is
+  merged; the correction of the hold's guard (two ways it admitted a held head; neither could fire on today's
+  list) and its two new lines for the engine's history; the fixture's second defect, H13's three parts and the
+  two older defects of its signal handling that go to H13-2; that the integrator's interruptions of running gate
+  checks left 32 PostgreSQL test clusters, ended, with AR22, and that six older clusters (2026-11-25 to 11-30)
+  are left for him to say; four authors whose context was used up and their successors; the rubrics that
+  overstated a design; Blabber's retention that stops for good in configurations of small chunks or small batches
+  and the batch of the largest bodies at the engine's bound (R5); six seconds for a search of a member of 512
+  rooms; Chronicle's ClickHouse lane at 45 minutes; C2b's rehearsal check that was on `main` unable to pass, and
+  the integrator's own slip in that run (two native images built outside the host's lock beside a landing's
+  verification); the down scripts' gaps that C2b's review found, one of them in the sessions' script on `main`;
+  H13's author's one `nix eval nixpkgs#…` (a registry outside the host; the exact command with its report);
+  P1-2's work trees under `/home/pavel/p12` (removed); and from before: the two replaced commits of 2026-12-03
+  morning; S2-B3's two existing expectations that follow the part of 256; the measured margin of the T11 case;
+  H12's advisory on a spool statement that gives up inside a daemon cycle; C2a's findings (the forward migrations
+  unqualified while the scripts name `public`); S2-B1-3's record that is never lowered; H12's needless
+  interruption; C2a's deleted logs and its trees under `/home/pavel/c2a`; P1's first author who built a failed
+  VM check again unchanged; X5's open power-loss findings; R3's PostgreSQL key limits; the live-provider leg not
+  run for CH-M1 to CH-M1-3; H10's munit advisory.
+- **Update 2026-12-03 15:01 UTC (superseded by the update above as to what runs).** `main` is `46e53e1c3`: the **ninth landing** (2026-12-03 13:52:27 UTC, second attempt; logs
   `.local/storage-ports/landing-46e53e1c-1/`, the first attempt's `landing-ec308e26-1/`), after the eighth
   (`0bcdd29d7`, 12:32:46). The integration branch `agent/storage-ports-2` is at `096b4a0f1` plus this plan commit;
   `main` is an ancestor. The landing branch `agent/storage-ports-2-landing` is at `46e53e1c3` (worktree
@@ -6372,6 +6508,205 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   and `/home/pavel/compat/pg` (2026-11-25): for the owner to say. The two guards of the first attempts counted
   wrongly (the `awk` process itself; the wrapper's command name) and signalled nothing: the third attempt's
   selection is the script's.
+- 2026-12-03 15:13 UTC: **owner decision Q348 (1), for its scope:** "Hold it with P1: the engine lands as one
+  squashed commit without the provider-side detail (the clock section lands); the detail and the branch's history
+  stay off `main` until I lift the hold." Done for it: **the hold's list gained the two first commits of the
+  engine's history** (`6fa2bff0b`, the collection slice's; `550f67381`, the protocol hardening's: every one of
+  the 131 commits that `agent/engine-combined`, `agent/engine-collection`, `agent/engine-floor-check` and
+  `agent/engine-protocol-hardening` had beyond `main` and the integration branch descends from one of them), so
+  the landing script refuses any head that holds a commit of that history (exit 80); tried through
+  `held-check.sh`: the four engine branches and P1's refused, the integration branch, the landing branch, `main`
+  and every other local branch admitted. **X9 reaches the integration branch as one commit with one parent**
+  (`git merge --squash` of X9-4's final head, whose last commit reduces the provider's two files; the branch tip
+  stays a ref). The lines the engine's branch adds outside those two files were read for the same kind of detail
+  (at `cfcceea5f`): the engine README's paragraph on who may run a pass says of the provider's rule no more than
+  the notice on `main` says; it lands as it is. X9-4's author was told; nothing of its task changes. **To lift
+  the hold later: P1's line and these two leave the list together (or `none`), then the held branches are merged
+  with their history.**
+- 2026-12-03 15:13 UTC: **`main` moved by another session's work** (`46e53e1c3` → `239b49fe1`, 23 commits: the
+  compaction bounds of the Pi packages and extensions, the yolo launchers, a flake check, a draft; no file that
+  the integration branch changed since the ninth landing). **Merged into the integration branch: `6da68d7cd`**
+  (no conflict). The tenth landing starts from it.
+- 2026-12-03 15:13 UTC: **a further finding of the same family as the two of Q334, put to the owner as Q351**
+  (found by P1-2's author; the integrator ran it himself on a stock server, 25 of 25 observations with the
+  report's other statements, and on the provider as `main` has it, through the provisioned fixture as a key's
+  user, 5 of 5; no value printed or kept). The report's draft for ClickHouse has it as a third finding; the
+  earlier draft, script and output are kept beside it. Its closure is on the held branch (P1-2, and P1-3's ruled
+  item). Options put to him: as for the two, with one consequence-only sentence on `main` now (recommended); the
+  same without a sentence until the hold is lifted; or also landing that part of the closure ahead of P1.
+  **Until he answers, no committed document says what the finding is.**
+- 2026-12-03 15:30 UTC: **owner decision Q351 (1), for its scope:** "As for the two: it goes into the report (you
+  send it); its closure stays with held P1; one consequence-only sentence joins the notice at the head of
+  `nix/clickhouse/README.md` and lands now: a key's user can read the environment variables of the server's
+  process, so keep secrets out of the environment of the server's unit." Done: integrator commit `4c840fbd8` on
+  the integration branch (the notice's third paragraph, by consequence; it names what the provider's own launcher
+  puts there, the SHA-256 of the administrator's secret, as the README's section "Accounts" already says, a
+  secret of 48 random bytes of the provider's making). The integrator's own runs: a stock 26.10.4.207 in a
+  loopback-only namespace (the report's script, 25 of 25 observations) and **the provider as `main` has it**
+  (`239b49fe1`, through the provisioned fixture, as a key's user with the five privileges: 5 of 5; a canary from
+  the launcher's caller's environment came back; nothing of the environment printed or kept;
+  `.local/storage-ports/upstream-report/main-provider/`). The report for ClickHouse has three findings now
+  (`clickhouse-report.md`, `verify-run-3.txt`); the draft of two is kept beside it in case it was sent. P1-3's
+  author was told: on the held branch the notice's paragraph is replaced by what the closure does.
+- 2026-12-03 15:30 UTC: **the tenth landing was started on `4c840fbd8`** (task `bgt-c1ca6e2d9ba2909e`, logs
+  `.local/storage-ports/landing-4c840fbd-1/`): S2-B3 with S2-B3-2, A4a-2, the notice of Q351, with `main`
+  `239b49fe1` merged. Dry runs on that head: of `verify all` only Blabber's seven members are to build (the
+  package, the native artifact and its lane, `blabber-jvm`, `blabber-clickhouse-jvm`, the native contract lane,
+  the module's server); the twelve VM and browser checks and `chronicle-clickhouse-jvm` are built
+  (`blabber-browser` depends on the web client alone), so no pre-build.
+- 2026-12-03 15:56 UTC: **the tenth landing's first attempt did not run** (`landing-4c840fbd-1/`: exit 78 at its
+  first check, 15:30:08: `main` had moved again, to `a51164ae8`, by another session's eight commits of a pilot
+  under `scripts/subagent-brief-pilot` and `docs/`; nothing was built or verified by it).
+- 2026-12-03 15:56 UTC: **S2-PM is approved and on the integration branch.** Its third candidate `363a3cb7f` had
+  been approved by the first family with three advisories and sent back by the second with one change and one
+  advisory at the gate's last round; ruled (the sweep's unit judges an upload's idleness by its own clock, as
+  the design's 2.2 says in so many words, so an upload that received a chunk after its page was read is deleted
+  in the same pass once it has been idle again for the configured time; PostgreSQL does the same today) and
+  given to **a second author** as S2-PM-2 (agent `4497d15c`, task run `fa87033a`, brief
+  `s2-pm-2-manure-ports-last-cases.md`; the first author's context was used up): a case for that outcome beside
+  the existing one, an unredeemed one-time grant refused after its credential ended in parts, one test line that
+  waited for ever where a sign-in failed, the record's 14.7 and 14.8 and a new 14.10; no line of main code but 19
+  of Scaladoc. **Both families approved `ec07bec04`** (no advisory). On it: `Test/compile` exit 0; Manure's
+  backend lane 46 suites / 857 cases; `scripts/verify manure` exit 0 with nothing left to build
+  (`manure-backend` 46 / 857, `manure-native` 89 / 411). Merge `e975dadc8` (its tree is byte for byte the
+  author's verified head, since that head held the integration head). **With it step 1 is complete for Manure's
+  four ports.** Worktree removed, branch kept at `ec07bec04`, agent closed. Left for S2-MT: the two constructor
+  shapes without `LaterParts`, `HttpContract` under the derivation guard. **Put to the owner:** Q354 (every
+  `503` of the account plane with `Retry-After`, and a recovering finish answering `503` in place of
+  `state-conflict` when the store failed) and Q355 (the file route answers a file's head before it opens the
+  file); both are the service as it stands on PostgreSQL, neither blocks.
+- 2026-12-03 15:56 UTC: **`main` `a51164ae8` merged into the integration branch: `ae090e53c`** (no conflict, no
+  file in common). Dry runs on it: of `verify all` only Blabber's seven members are to build; the thirteen
+  pre-built checks are built. **The tenth landing's second attempt was started on `ae090e53c`** (task
+  `bgt-9effd68851342df6`, logs `landing-ae090e53-1/`): S2-B3 with S2-B3-2, A4a-2, S2-PM with S2-PM-2, the
+  notice of Q351.
+- 2026-12-03 15:56 UTC: **C2b delivered `965dceed1`** (18 commits; the integration head `096b4a0f1` merged;
+  report kept as `evidence/chronicle-tokens-on-library/report-candidate-1.as-delivered.md`). As reported: on
+  the delivered head `Test/compile` exit 0, `scripts/verify chronicle` exit 0 (fast 80 / 926,
+  `chronicle-backend-full` 233 / 2,455, `chronicle-clickhouse-jvm` 34 / 247), the restart acceptance 8 of 8;
+  41 mutations, none survived; the trace 75 steps with every outcome equal; cost (medians, ms): resolution 0.3
+  to 0.4 before and 0.4 to 0.6 after, a mint or a revocation 1.0 to 1.6 and 1.5 to 2.1, a job mutation 2.9 to
+  4.0 and 3.3 to 4.2. **Reported and ruled:** a mint or a revocation and a start that writes its owner can each
+  wait for the other (the design's 2.9 order against a start's hold of `ch_users`): one more way of a kind the
+  base has and `operations.md` documents, while the old way through the tokens' table is gone; the first
+  family is asked to assess the window. **Not run by the author: the two on-demand rehearsals with native
+  executables of an earlier release (edited for `down-035`); the integrator runs them before the merge.** The
+  gate's first rubric was replaced after its checks had run (the owner's Q341 and Q343 and the rulings came
+  after it was written): new task run `2f96e054-221f-4682-82fc-8123e98c7a42`, gate `c2b-gate-retry.json`. One
+  verdict had been given under the first rubric, the second family's: three required changes (the way back
+  refuses an id in another spelling than the canonical text; a creation time at the last instant of year 9999
+  comes back in a text the earlier release cannot read and a later start refuses; a materialized view under the
+  name is reported as absent) and two advisories. Ruled and sent: the first stays as built with the remedy
+  said; the second is built (the instant and the server's text preserved, the check's predicate unchanged, the
+  later start's refusal stated as the exception and pinned); the third is built, in `down-034` too (the same
+  three lines; a commit and a case of its own).
+- 2026-12-03 15:56 UTC: **owner decision Q352 (2), a standing rule for the engine's slices (session rule AR23):**
+  "Yes, and as a standing rule for the engine's slices: a test double that fabricates a server's answer is
+  brought to what a real server answers when the engine begins to require it; it is told in the slice's report
+  and the plan's Log, not asked. Any other change of a case's arrangement, and every assertion, still comes to
+  you." First use, told here: X9-4's merge met Chronicle's `MeasuredWire.ending` (`ClickHouseFindTest.scala:23`),
+  which fabricated a statement ended at its time bound without the statement's query id; the combined engine
+  tells such a code only of the statement's own answer, so two cases of today got `store-unavailable` for
+  `deadline`. The double now names the request's own query id, in a commit of its own; no assertion changed.
+- 2026-12-03 16:08 UTC: **two owner decisions on Manure's replies when the store fails, each for its own scope**
+  (read from the decisions inbox at 16:08 UTC). **Q354 (1):** "Change both: every `503` for a failure of the store
+  carries `Retry-After: 5`, on the account plane too, and a recovering finish answers `503` with it when the store
+  failed (`state-conflict` stays for a real conflict). One small slice in Manure's chain, before anything can
+  select ClickHouse for Manure." **Q355 (1):** "Open before answering: a slice in Manure's chain (with or after
+  S2-MT), both review families, cases for the deletion race and for a store failure on both stores." Planned as
+  one slice after S2-MT, **M-R1** (both families): the cases of S2-PM that pin today's replies (the account
+  plane's `503` without the header; a recovering finish's `state-conflict` on a store failure; the file route's
+  three ends) change with it, each listed with the decision that allows it; PostgreSQL's statements unchanged,
+  only replies and, for the file route, the order of its two units.
+- 2026-12-03 16:11 UTC: **the integrator ran Chronicle's two on-demand rehearsals on C2b's delivered head
+  `965dceed1`** with native executables of the tree and of the earlier release each script names (15:59 to 16:05
+  UTC, loads 46 to 61; `.local/storage-ports/chronicle-rehearsals.sh`; logs and a README in
+  `evidence/chronicle-tokens-on-library/integrator-rehearsal-965dceed1/`). `test-raw-compat.sh` (earlier release
+  `66fce48e6`): exit 0, 18 checks; `down-035` (1 token) then `down-034` (2 sessions) with native executables, the
+  earlier server then started and served. **`test-jobs-compat.sh` (earlier release `dca197e25`): exit 1 at its
+  14th check**, which asks for the text `stage=migrate` in the earlier server's output: that release (22 November)
+  is older than the commit that gave a failed start its line with a stage (`f18569147`, 23 November) and ends with
+  exit status 1 and a stack trace (`JdbcFailure: database-unavailable` from `chronicle.Database.initialize`). The
+  check came with C2a's edit of the script, **which is on `main` since the ninth landing and was never run**; C2b
+  kept it. A probe with that one check reading the exit status and the frame of the initialisation (not evidence;
+  `probe-jobs-compat/`): exit 0, 34 checks, the whole way back (`down-035` 7 tokens, `down-034` 2 sessions), the
+  earlier server serving with the configured token's id and creation time kept, and this tree's server again on
+  the same database. **Put to the owner as Q357** (the check reads what that release does, recommended; or also
+  the database's own error line; or the check taken out); C2b's author corrects it in its repair as a commit of
+  its own. **A slip of the integrator's script in that run:** its builds were meant to run under the host's
+  shared verify lock and did not (a redirection on an assignment is made after its substitutions have run:
+  "flock: 9: Bad file descriptor"); two native images of earlier releases were built, 145 s each, beside the tenth
+  landing's `scripts/verify all`. Corrected in the script at 16:09 UTC; both rehearsals are run again on C2b's
+  final head before its merge.
+- 2026-12-03 16:32 UTC: **TENTH LANDING: `main` `a51164ae8` → `ae090e53c` at 16:23:49 UTC, second attempt**
+  (logs `.local/storage-ports/landing-ae090e53-1/`; the first attempt, on `4c840fbd8`, did not run because
+  `main` had moved under it). On `ae090e53c`: `scripts/verify all` exit 0 in 21 minutes (15:54:43 to 16:15:26,
+  loads 27 to 75), 73 members: 6 built (Blabber's: `blabber-jvm` 52 suites / 1,137 cases, `blabber-clickhouse-jvm`
+  15 / 301, the native lane 8 cases, the native contract lane 140, the package, the module's server), 67 reused;
+  restart acceptance POOL 8 of 8 in 464 s; indexing recovery exit 0. Reused, built for exactly that tree by the
+  slices' own verifications and read from the built outputs: `manure-backend` 46 / 857, `manure-native` 89 / 411,
+  `chronicle-backend-full` 232 / 2,428, `chronicle-clickhouse-jvm` 34 / 247; the twelve VM and browser checks.
+  **It carried:** S2-B3 with S2-B3-2 (Blabber's search at size and what a retention part is bounded by), A4a-2
+  (Chronicle's Activity ranks and collectors in the store's own order of ids; a hint's statement bound),
+  **S2-PM with S2-PM-2 (Manure's four ports restated for a second store: with it step 1 is complete for Manure's
+  ports)**, the third paragraph of the provider README's notice (Q351), the plan, and two merges of `main`'s
+  work of other sessions. The integration branch is one document commit ahead (`eab576e2d`: the Blabber design's
+  section 18, what S2-B3 and S2-B3-2 built, measured and left; binding on the later slices and on R5; a new open
+  question for the owner in it, Q-B10: whether the bound of 512 rooms stands on this store and whether a search
+  gets a deadline of its own, to be asked with S2-B4's figures).
+- 2026-12-03 16:32 UTC: **owner decision Q357 (1), for its scope:** "The check reads what that release does: exit
+  status not zero and the frame of its database initialisation in its output; the script's header says that this
+  release prints a stack trace and no stage line. Every other check stays. Then I run both rehearsals again on
+  C2b's final head before its merge." ("I" is the integrator.) C2b's author makes it in its repair as a commit of
+  its own.
+- 2026-12-03 16:32 UTC: **C2b's first candidate, both verdicts** (task run `2f96e054`, the review replaced at 15:44
+  by one under a rubric with Q341, Q343 and the rulings; one verdict of the second family had been given under
+  the first rubric and was ruled on as it stood). The first family: approve, four advisories. The second family:
+  revise. **Rulings (all sent; the author is repairing):** (1) the way back refuses an id that is not a UUID in
+  its canonical text: stays, said in the script's header with the three sources of an id, and the operator's
+  remedy in operations.md; (2) **a creation time outside the years 0001 to 9999 is refused by the way back
+  before any change**, counted at both ends (reproduced on the candidate: the way back wrote a year of five
+  digits and the next start was refused; a time before year 1 came back as another instant): the integrator's
+  first ruling (the server's own text and a stated exception) was withdrawn for this one, which the first
+  family named; the forward predicate stays `judged`'s; (3) under the name, anything that is neither the view of
+  the migration nor an ordinary table nor nothing is refused before a plan (a materialized view, a sequence, a
+  composite type and a partitioned table answered `absent`, exit 0): corrected in `down-035` **and in
+  `down-034`**, which has the same lines, as a commit of its own with one case; (4) operations.md's paragraph
+  on a start beside a mint or a revocation corrected as the first family read the code (a start whose
+  declaration changes any declared user; the initialiser's lock on the shared token table); **no kept run of
+  that deadlock in this slice: it belongs to the later slice for a start beside a serving process**; (5) texts on
+  when revoked tokens beyond the 100 newest go (shown first: of 130 revoked tokens of one owner the migrating
+  start of a database of the release before 035 keeps all 130, the one of a database of the release before 034
+  keeps the 100 newest) and on what the check script answers on a layout before 030 (exit 3,
+  `refused-missing-objects`); (6) one case of two starts at once on a database as the release before 034 left
+  it, held by a barrier and seen in the catalog, or the reason it cannot be had; one case of the way back under
+  a caller's search path with a shadowing schema; no new lock-timeout case (005's guarded statement takes the
+  same lock earlier: recorded as an equivalent mutation). A fact the author found on the way: PostgreSQL takes
+  no fraction with second 60, so `9999-12-31T24:00:00Z` and `9999-12-31T23:59:60Z` are the only four-digit texts
+  that name an instant beyond year 9999.
+- 2026-12-03 16:32 UTC: **H13's second candidate, `2f292416f`** (the range's validation; the control channel's
+  end as a third part: once the wrapper has begun to end no control verb begins, with kept runs before and
+  after, an orphan 5 times of 5 before, and a case of the interlock's self-test; the docstring's two server
+  lines; the index corrected on the other fixtures). The gate's checks passed on it (the self-test, six fixtures
+  at once, the lock measurement: 0 of 40 rounds held, the two Nix checks built). The second family, still under
+  the rubric of two parts, required three changes; **ruled:** two are real and older than the slice (a
+  terminating signal that cuts the first start or Popen's poll between the reaping and its recording; a caller
+  that ignores SIGCHLD) and **go to H13-2** with a change of the signal handling's design (a handler that never
+  raises, bounded polls, SIGCHLD's default disposition, each with a case of the interlock's self-test), together
+  with the other fixtures' ports and the power-loss fixture's launch; the third (restore the self-test to the
+  base) is not required: the repository admits cheap tests of a fixture's safety interlocks. The review was
+  replaced at 16:30 by one under a rubric with the third part and these rulings (`h13-gate-retry-2.json`, both
+  families, its last round; new task run `d614f324-2bab-4c7b-b207-19ee414c03db`). Its author is at 85 % of its
+  context: what the round leaves goes to a successor.
+- 2026-12-03 16:32 UTC: **X9-4's last commit is made, `8ff50ef3c`** (on the merge of `ae090e53c`), and its
+  verification runs (six lanes and nine checks one at a time; hours). Part 2 as reported: Chronicle's lists
+  (Find 2 cases, Activity 4, Collectors 1), the double under Q352 as a commit of its own, Blabber's two lists,
+  one conflict (`chronicle/README.md`). Part 3 as ruled: the provider's two files as on the integration branch
+  with the clock's section, and two pointers at the provider's README (the engine README's and a comment in
+  `CollectionSuite`) now name "The restricted user"; the integrator checked that no third place names a title or
+  a case that the reduced files lack. Its rule, accepted: it delivers at the commit it verified and merges again
+  only if a later head touches what the lanes or checks read (Chronicle's publications would be such a head).
+  Before its delivery it sends its one line; the reviewers then get a rubric with Q348, Q352 and the comment.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
