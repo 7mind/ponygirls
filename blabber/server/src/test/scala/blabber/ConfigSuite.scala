@@ -23,6 +23,8 @@ final class ConfigSuite extends munit.FunSuite {
     value.fold(parent.downField(path.last).delete)(replacement => parent.withFocus(_.mapObject(_.add(path.last, replacement)))).top.getOrElse(fail("no such member: " + path))
   }
   private def refused(json: Json): String = intercept[ConfigFault](Config.load(write(json))).message
+  /** The section `database` of a configuration that has it. */
+  private def postgresql(config: Config): PostgresqlConfig = config.postgresql.getOrElse(fail("the section database"))
 
   test("the example configuration loads and carries the production values") {
     val config = Config.load(example)
@@ -37,9 +39,9 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(config.authReload, 1000.millis)
     assertEquals(config.retrieval, RetrievalConfig(blabber.retrieval.ProjectionPolicy(8192), None, maxConcurrent = 2, maxQueued = 8, batchSize = 4,
       leaseSeconds = 120, pollInterval = 500.millis))
-    assertEquals(config.database.limits.maxConnections, 12)
-    assertEquals(config.databasePool, JdbcPoolSizing.partitioned(config.database.limits, None, None, 0).toOption.get)
-    assertEquals(config.databaseStartWait, 120.seconds)
+    assertEquals(postgresql(config).database.limits.maxConnections, 12)
+    assertEquals(postgresql(config).pool, JdbcPoolSizing.partitioned(postgresql(config).database.limits, None, None, 0).toOption.get)
+    assertEquals(postgresql(config).startWait, 120.seconds)
     // Design 4.2 and 4.10: the operator, a person and an administrator with a login and no token; a service account with a token.
     assertEquals(config.auth.users, Vector(
       DeclaredUserConfig("operator", "human", "Operator", Vector.empty, Some("operator"), Some("/var/lib/blabber/credentials/operator.pbkdf2"), enabled = true, admin = true),
@@ -282,8 +284,8 @@ final class ConfigSuite extends munit.FunSuite {
     val limits = exampleJson.hcursor.downField("database").downField("limits")
     val sized = limits.withFocus(_.mapObject(_.add("startWaitMs", Json.fromInt(5000)).add("requestConnections", Json.fromInt(6)).add("backgroundConnections", Json.fromInt(2)))).top.get
     val config = Config.load(write(sized))
-    assertEquals(config.databaseStartWait, 5.seconds)
-    assertEquals((config.databasePool.request, config.databasePool.background), (6, 2))
+    assertEquals(postgresql(config).startWait, 5.seconds)
+    assertEquals((postgresql(config).pool.request, postgresql(config).pool.background), (6, 2))
   }
 
   /** What a start that fails prints: one line on standard error. */

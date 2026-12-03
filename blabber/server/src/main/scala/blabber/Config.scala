@@ -8,6 +8,7 @@ import io.circe.{Decoder, HCursor, Json}
 import java.nio.file.{Files, LinkOption, Path, StandardOpenOption}
 import ponygirls.auth.{ImperativePolicy, IndexingPolicy}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
+import ponygirls.clickhouse.{ClickHouseWait, Endpoint}
 import ponygirls.losslessjson.LosslessJson
 import ponygirls.retrieval.{EmbeddingCodec, EmbeddingEndpoint, RetrievalError}
 import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
@@ -22,15 +23,28 @@ final case class AdministratorsConfig(othersDirect: Boolean)
   * `leaseSeconds`, `pollInterval`: the worker's claim lease and its wait when idle or after a failure. */
 final case class RetrievalConfig(policy: ProjectionPolicy, embedding: Option[EmbeddingEndpoint], maxConcurrent: Int, maxQueued: Int, batchSize: Int,
   leaseSeconds: Int, pollInterval: FiniteDuration)
+/** The section `database`: a PostgreSQL database, how long a start waits for it and the process's pool. */
+final case class PostgresqlConfig(database: JdbcConfig, startWait: FiniteDuration, pool: JdbcPoolSizing)
+/** The section `clickhouse`: the HTTP interface of a ClickHouse server, the database on it, which must exist, who asks,
+  * and how long a start waits for it. The engine's bounds are not configured: they are its production values. */
+final case class ClickHouseConfig(endpoint: Endpoint, startWait: FiniteDuration)
+/** The store a server keeps its state in, by the key `storage`, with that store's section. */
+enum StoreConfig {
+  case Postgresql(section: PostgresqlConfig)
+  case ClickHouse(section: ClickHouseConfig)
+}
+/** `store`: the selected store. `postgresql` and `clickhouse`: the sections `database` and `clickhouse` as the file has
+  * them, each validated when it is present whichever store is selected (a tool that reads both stores takes them from
+  * one file); the selected store's section is always present. */
 final case class Config(
   listenHost: String,
   listenPort: Int,
   maxConnections: Int,
   /** The dashboard's files (design 7.1), or none: the server then serves no page. */
   webRoot: Option[Path],
-  database: JdbcConfig,
-  databaseStartWait: FiniteDuration,
-  databasePool: JdbcPoolSizing,
+  store: StoreConfig,
+  postgresql: Option[PostgresqlConfig],
+  clickhouse: Option[ClickHouseConfig],
   auth: AuthConfig,
   authReload: FiniteDuration,
   limits: Limits,
@@ -42,10 +56,15 @@ final case class Config(
   retrieval: RetrievalConfig
 )
 
-/** Every member is required and no other member is accepted; the only optional ones are those the shared database
-  * runtime defines (`database.limits.startWaitMs`, `requestConnections`, `backgroundConnections`). Credential files
-  * are named by absolute paths. A failure names the member, never a value. */
+/** Every member is required and no other member is accepted. The optional ones: those the shared database runtime
+  * defines (`database.limits.startWaitMs`, `requestConnections`, `backgroundConnections`); `storage`, without which
+  * the store is PostgreSQL; the section of the store that is not selected (`clickhouse` beside PostgreSQL, `database`
+  * beside ClickHouse), validated when it is present; and in `clickhouse`, `passwordFile` and `startWaitMs`. Credential
+  * files are named by absolute paths. A failure names the member, never a value. */
 object Config {
+  /** The values of the key `storage`; without the key a server keeps its state in PostgreSQL. */
+  val Postgresql = "postgresql"
+  val ClickHouse = "clickhouse"
   private val MaxConfigBytes = 1024 * 1024
   /** A pull must end before Ember's idle timeout (60 s by default) closes its connection. */
   val MaxPullWait: FiniteDuration = 50.seconds
@@ -108,6 +127,8 @@ object Config {
     }
     def millis(key: String, min: Int, max: Int): FiniteDuration = int(key, min, max).millis
     def optionalInt(key: String, min: Int, max: Int): Option[Int] = Option.when(keys(key))(int(key, min, max))
+    /** Whether the object has the member, whatever its value. */
+    def has(key: String): Boolean = keys(key)
     def section(key: String, required: Set[String], optional: Set[String]): Section =
       new Section(cursor.downField(key).success.getOrElse(fail(path + key)), path + key + ".", required, optional)
     def sections(key: String, required: Set[String]): Vector[Section] =
@@ -157,25 +178,53 @@ object Config {
     if (bytes.length > MaxConfigBytes) throw ConfigFault("configuration file too large")
     val json = LosslessJson.parseUtf8(bytes, LosslessJson.StandardLimits).toOption.flatMap(value => io.circe.parser.parse(LosslessJson.encode(value)).toOption)
       .getOrElse(throw ConfigFault("configuration is not valid JSON"))
-    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "webRoot", "database", "auth", "authReloadMs", "limits", "live",
-      "presenceWindowMs", "retention", "administrators", "indexing", "retrieval"), Set.empty)
+    // The selector is read first: it decides which section is required. Without the key the store is PostgreSQL and
+    // the members required are those of a configuration that has never named a store.
+    val storage = json.hcursor.downField("storage").focus.fold(Postgresql)(_.asString.filter(Set(Postgresql, ClickHouse)).getOrElse(fail("storage")))
+    val (selected, other) = if (storage == ClickHouse) ("clickhouse", "database") else ("database", "clickhouse")
+    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "webRoot", selected, "auth", "authReloadMs", "limits", "live",
+      "presenceWindowMs", "retention", "administrators", "indexing", "retrieval"), Set("storage", other))
 
     val host = root.string("listenHost")
     if (com.comcast.ip4s.Host.fromString(host).isEmpty) fail("listenHost")
     // An absolute path of a directory (the package's web root), or null.
     val webRoot = root.optionalAbsolutePath("webRoot").map(Path.of(_))
     if (webRoot.exists(path => !Files.isDirectory(path))) fail("webRoot")
-    val d = root.section("database", Set("jdbcUrl", "user", "passwordFile", "limits"), Set.empty)
-    val l = d.section("limits", Set("maxConnections", "maxQueued", "queueTimeoutMs", "connectTimeoutMs", "statementTimeoutMs", "lockTimeoutMs",
-      "idleTransactionTimeoutMs", "socketTimeoutMs"), Set("startWaitMs", "requestConnections", "backgroundConnections"))
     val hour = 3600000
-    val database = JdbcConfig(d.string("jdbcUrl"), d.string("user"), Path.of(d.string("passwordFile")), JdbcLimits(
-      l.int("maxConnections", 1, 1024), l.int("maxQueued", 0, 65536), l.millis("queueTimeoutMs", 1, 600000), l.millis("connectTimeoutMs", 1, hour),
-      l.millis("statementTimeoutMs", 1, hour), l.millis("lockTimeoutMs", 1, hour), l.millis("idleTransactionTimeoutMs", 1, hour), l.millis("socketTimeoutMs", 1, hour)))
-    try database.validate() catch { case _: IllegalArgumentException | _: ponygirls.runtime.RuntimeFailure => fail("database") }
-    val startWait = l.optionalInt("startWaitMs", 1, hour).fold(DatabaseWait.defaultBound)(ms => DatabaseWait.startWait(ms.toLong).getOrElse(fail("database.limits.startWaitMs")))
-    val pool = JdbcPoolSizing.partitioned(database.limits, l.optionalInt("requestConnections", 1, 1024), l.optionalInt("backgroundConnections", 0, 1024), 0)
-      .getOrElse(fail("database.limits.requestConnections"))
+    // A section that is present is read and validated, whichever store is selected.
+    val postgresql = Option.when(root.has("database")) {
+      val d = root.section("database", Set("jdbcUrl", "user", "passwordFile", "limits"), Set.empty)
+      val l = d.section("limits", Set("maxConnections", "maxQueued", "queueTimeoutMs", "connectTimeoutMs", "statementTimeoutMs", "lockTimeoutMs",
+        "idleTransactionTimeoutMs", "socketTimeoutMs"), Set("startWaitMs", "requestConnections", "backgroundConnections"))
+      val database = JdbcConfig(d.string("jdbcUrl"), d.string("user"), Path.of(d.string("passwordFile")), JdbcLimits(
+        l.int("maxConnections", 1, 1024), l.int("maxQueued", 0, 65536), l.millis("queueTimeoutMs", 1, 600000), l.millis("connectTimeoutMs", 1, hour),
+        l.millis("statementTimeoutMs", 1, hour), l.millis("lockTimeoutMs", 1, hour), l.millis("idleTransactionTimeoutMs", 1, hour), l.millis("socketTimeoutMs", 1, hour)))
+      try database.validate() catch { case _: IllegalArgumentException | _: ponygirls.runtime.RuntimeFailure => fail("database") }
+      val startWait = l.optionalInt("startWaitMs", 1, hour).fold(DatabaseWait.defaultBound)(ms => DatabaseWait.startWait(ms.toLong).getOrElse(fail("database.limits.startWaitMs")))
+      val pool = JdbcPoolSizing.partitioned(database.limits, l.optionalInt("requestConnections", 1, 1024), l.optionalInt("backgroundConnections", 0, 1024), 0)
+        .getOrElse(fail("database.limits.requestConnections"))
+      PostgresqlConfig(database, startWait, pool)
+    }
+    val clickhouse = Option.when(root.has("clickhouse")) {
+      // No other member: a misspelt optional one would be a server asked without its password, or waited for otherwise
+      // than was written.
+      val h = root.section("clickhouse", Set("url", "database", "user"), Set("passwordFile", "startWaitMs"))
+      val uri = try new java.net.URI(h.string("url")) catch { case _: java.net.URISyntaxException => fail("clickhouse.url") }
+      if (uri.getPort == 0 || uri.getPort > 65535) fail("clickhouse.url")
+      val endpoint = Endpoint(uri, h.string("database"), h.string("user"), Option.when(h.has("passwordFile"))(Path.of(h.absolutePath("passwordFile"))))
+      // The engine's own rules for an endpoint (an `http` or `https` URL of a host without credentials, query or path; a
+      // database it can name in a statement; a user an HTTP header carries; an absolute password file), asked of one
+      // member at a time beside members that keep them, so that the failure names the member.
+      val sound = Endpoint(java.net.URI.create("http://localhost"), "blabber", "blabber", None)
+      Vector("url" -> sound.copy(uri = endpoint.uri), "database" -> sound.copy(database = endpoint.database), "user" -> sound.copy(user = endpoint.user),
+        "passwordFile" -> sound.copy(passwordFile = endpoint.passwordFile)).foreach { (member, probe) =>
+        try probe.validate() catch { case _: IllegalArgumentException => fail("clickhouse." + member) }
+      }
+      ClickHouseConfig(endpoint, h.optionalInt("startWaitMs", 1, hour).fold(ClickHouseWait.defaultBound)(ms =>
+        ClickHouseWait.startWait(ms.toLong).getOrElse(fail("clickhouse.startWaitMs"))))
+    }
+    // The root's members hold the selected store's section.
+    val store = if (storage == ClickHouse) StoreConfig.ClickHouse(clickhouse.getOrElse(fail("clickhouse"))) else StoreConfig.Postgresql(postgresql.getOrElse(fail("database")))
 
     // Design 4.2: Haystack's shape and key style, with Blabber's `reinstatedIds`; every member required (null where a value may be absent).
     val au = root.section("auth", Set("users", "reinstatedIds", "cookieSecure", "allowedHosts", "allowedOrigins", "insecureHttpOrigins", "accounts"), Set.empty)
@@ -233,7 +282,7 @@ object Config {
     }
     val retrieval = RetrievalConfig(policy, embedding, q.int("maxConcurrent", 1, MaxEmbeddingConcurrent), q.int("maxQueued", 0, MaxEmbeddingQueued), batchSize,
       q.int("leaseSeconds", MinLeaseSeconds, MaxLeaseSeconds), q.millis("pollIntervalMs", 1, hour))
-    Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), webRoot, database, startWait, pool, auth,
+    Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), webRoot, store, postgresql, clickhouse, auth,
       root.millis("authReloadMs", MinAuthReloadMs, MaxAuthReloadMs), limits, live,
       root.millis("presenceWindowMs", 1000, hour), RetentionConfig(r.int("defaultDays", 1, 3650), r.millis("sweepIntervalMs", 1000, 24 * hour)),
       AdministratorsConfig(a.boolean("othersDirect")), indexing, retrieval)

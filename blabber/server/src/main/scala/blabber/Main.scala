@@ -31,8 +31,13 @@ object Main extends IOApp {
         // The page's files are read once, here: check-config refuses what serve would refuse; migrate serves no page.
         (if (command == "migrate") IO.pure(None) else stage("web-root", WebRoot.load(config.webRoot))).flatMap { pages =>
         if (command == "check-config") IO.unit
-        else stage("database-wait", IO.interruptibleMany(DatabaseWait.await(config.database, config.databaseStartWait, line => System.err.println(s"$Service $line")))) *>
-          JdbcDatabase.service(config.database, poolSizing(config, address.nonEmpty)).adaptError(staged("database")).use { database =>
+        else config.store match {
+          // The configuration selects a store from here on; this `Main` builds PostgreSQL's storage alone, and refuses
+          // the other selection until it builds that storage too.
+          case StoreConfig.ClickHouse(_) => stage("config", IO.raiseError(ConfigFault("invalid configuration: storage")))
+          case StoreConfig.Postgresql(section) =>
+        stage("database-wait", IO.interruptibleMany(DatabaseWait.await(section.database, section.startWait, line => System.err.println(s"$Service $line")))) *>
+          JdbcDatabase.service(section.database, poolSizing(section, address.nonEmpty)).adaptError(staged("database")).use { database =>
             // What every caller is judged against, from the start on: the storage's chat transactions judge under it,
             // and the account layer publishes every reload into it.
             val published = new PublishedAuth(auth)
@@ -42,6 +47,7 @@ object Main extends IOApp {
               new Standing(() => published.current))
             stage("migrate", storage.migrate) *> address.fold(IO.unit)(serve(config, Path.of(path), auth, published, pages, storage, _))
           }
+        }
         }
       }.as(ExitCode.Success)
     case _ => IO.println("usage: blabber-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json").as(ExitCode.Error)
@@ -65,8 +71,8 @@ object Main extends IOApp {
   override protected def reportFailure(error: Throwable): IO[Unit] = IO(unobserved.report(error))
 
   /** The process's one pool: serving, the configured sizing; `migrate`, the compatible pool opened on use. */
-  private def poolSizing(config: Config, serving: Boolean): JdbcPoolSizing =
-    if (serving) config.databasePool else JdbcPoolSizing.compatible(config.database.limits)
+  private def poolSizing(section: PostgresqlConfig, serving: Boolean): JdbcPoolSizing =
+    if (serving) section.pool else JdbcPoolSizing.compatible(section.database.limits)
   private def listener(config: Config): (Host, Port) =
     (Host.fromString(config.listenHost).getOrElse(throw ConfigFault("invalid configuration: listenHost")), Port.fromInt(config.listenPort).getOrElse(throw ConfigFault("invalid configuration: listenPort")))
 
