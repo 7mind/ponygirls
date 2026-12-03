@@ -112,7 +112,15 @@ object Main extends IOApp:
     * against it, the schema, the binding, recovery. Every start goes through it, whichever store the wiring picked.
     */
   private[manure] def startup(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
-    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore): IO[Unit] = for
+    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore): IO[Unit] =
+    startup(config,recover,provider,files,store,accounts,artifacts,search,line => IO(System.err.println(line)))
+  /** The line of a start whose recovery passed artifacts by because the store ended their unit of work as too long:
+    * how many were left as they are, and the code ([[Artifacts.reconcile]]). */
+  private[manure] def passedByLine(left: Int): String =
+    s"manure warning stage=reconcile left=$left code=${ponygirls.storage.StorageFailureClass.UnitTooLong.code}"
+  /** That start-up, with the lines it writes beside its failure given to `lines`: the process's standard error. */
+  private[manure] def startup(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
+    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,lines: String => IO[Unit]): IO[Unit] = for
     // Read-only observation: no root-owner adoption or artifact mutation may
     // precede complete imported payload verification.
     observation <- store.observe().adaptError(firstUse)
@@ -156,7 +164,8 @@ object Main extends IOApp:
         }
     }
     _ <- stage("auth",if recover then accounts.initialize() else IO.unit)
-    _ <- stage("reconcile",if recover then artifacts.initialize() else IO.unit)
+    passedBy <- stage("reconcile",if recover then artifacts.initialize() else IO.pure(0))
+    _ <- if passedBy > 0 then lines(passedByLine(passedBy)) else IO.unit
     _ <- stage("projection",if recover then search.reproject() else IO.unit)
   yield ()
   /** A configured asset directory that does not exist would answer every request that needs it with a JSON not-found, so `serve`
