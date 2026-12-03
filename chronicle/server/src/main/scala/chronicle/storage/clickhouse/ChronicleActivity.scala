@@ -9,11 +9,13 @@ import java.util.UUID
 import ponygirls.clickhouse.{Parameter, ReadLimits, ReadView, Record, SnapshotQuery, SnapshotTable}
 
 /** The rows of a table of a unit's state, read whole however many they are: statement after statement in the order
-  * of the keys, each from where the one before ended. A statement answers the longest run of rows whose bodies
-  * measure at most `bytes` together (512 bytes a row and its body, the engine's measure), never fewer than one and
-  * at most `rows`. A row measures at most a sixth of what the engine answers ([[StorageLimits.rowBytes]]), so with
-  * that for `bytes` no statement's answer exceeds the engine's bound, whatever the table holds. All of them are
-  * statements of one unit: one state. */
+  * of the keys, each from where the one before ended. A statement answers the longest run of rows whose keys and
+  * bodies measure at most `bytes` together (512 bytes a row, its key and its body: a key holds an owner's id, which
+  * may be long), never fewer than one and at most `rows`. A row measures at most a sixth of what the engine answers
+  * ([[StorageLimits.rowBytes]]), so with that for `bytes` no statement's answer exceeds the engine's bound, whatever
+  * the table holds. All of them are statements of one unit: one state, and one unit's duration (the engine ends a
+  * unit's snapshot that long after its opening read, 60 s in production: a statement sent later fails
+  * `unit-too-long`). */
 private[clickhouse] object Paged {
   val Rows = 10000
   def all[A](view: ReadView, table: SnapshotTable, columns: String, bytes: Long, rows: Int = Rows)(decode: Record => A): Vector[A] = {
@@ -21,7 +23,7 @@ private[clickhouse] object Paged {
     var after = ""
     var more = true
     while (more) {
-      val page = view.select(SnapshotQuery(s"SELECT key, $columns, toUInt64(seen) AS seen FROM (SELECT key, $columns, sum(toInt64(length(body)) + 512) OVER (ORDER BY key ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS total, " +
+      val page = view.select(SnapshotQuery(s"SELECT key, $columns, toUInt64(seen) AS seen FROM (SELECT key, $columns, sum(toInt64(length(body)) + toInt64(length(key)) + 512) OVER (ORDER BY key ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS total, " +
         s"row_number() OVER (ORDER BY key ASC) AS place, count() OVER () AS seen FROM (SELECT key, body, s1, s2, n1, n2, t1, a1, a2 FROM ${table.name} WHERE key > {after:String} ORDER BY key ASC LIMIT {most:UInt64})) " +
         "WHERE total <= {bytes:Int64} OR place = 1 ORDER BY key ASC", List(table), List("after" -> Parameter.Text(after), "most" -> Parameter.Whole(rows.toLong), "bytes" -> Parameter.Whole(bytes)), None))(record =>
         (record.text("key"), decode(record), record.whole("seen")))
@@ -47,9 +49,12 @@ private[clickhouse] object Paged {
   * collectors, its sources with their heads, every job of those sources, and the description of every revision that
   * a job is of. PostgreSQL filters, sorts and pages in its statements; this store reads all of an owner's rows for
   * every page. The statements are bounded each ([[Paged]]; the revisions' rows by key, as many as one statement
-  * takes, and one by one where they measure too much together), so a read does not fail by the size of what an owner
-  * has; it lasts as long as reading it takes. Statements that filter and sort on the server are left to a later
-  * slice.
+  * takes, and one by one where they measure too much together), so no statement of a read fails by the size of what
+  * an owner has. The read as a whole is one unit and lasts as long as reading the owner's rows takes: one that is
+  * still reading when the unit's duration has passed (60 s in production) fails `DeadlineExceeded` (the engine's
+  * `unit-too-long`), which by the measured time is an owner of about 150,000 jobs, fewer under load. Statements
+  * that filter, sort and page on the server, for Activity's reads and for the hints that read the same rows, are
+  * left to a slice of their own (A4c).
   *
   * The claim-order reads also read the queue: every owner, every job that is Queued or Running (`ch.jobq`) with its
   * row and its source's.

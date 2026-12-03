@@ -339,8 +339,11 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     message's edge, the messages beside it, at most four a side, each with the point the side reaches in it; the
     costs of the excerpts. The excerpts are fetched last, after their charge. A row's cost is the read budget's
     measure of the row, computed in SQL (`Find.measure`); the contracts' cases hold it to `ReadBudget.bytes`. The
-    statements of both reads end after the admitted read's 5 seconds whatever the budget, as PostgreSQL's adapters
-    bound theirs, and a statement that the server ended is answered `deadline`. A cursor of Find is of the storage's
+    storage's own statements of both reads, the extent's among them, end after the admitted read's 5 seconds whatever
+    the budget, as PostgreSQL's adapters bound theirs, and a statement that the server ended is answered `deadline`;
+    the engine's two statements of the unit (the opening read, the source's rows) have the engine's bound. **Find has
+    no index**: it is one scan of the revision's folds, so a session whose folds take longer than 5 seconds to scan
+    answers `deadline` to every Find (the size, and whose the index is: "What is not built"). A cursor of Find is of the storage's
     instance, as PostgreSQL's reader has its own.
   - **`CollectorProgressStore`** (`ClickHouseCollectorProgress`): `ch.collector`, a row for each of an owner's
     collectors: the report as it came and when it was received, the sequence in `n1`. A report is one unit that may
@@ -363,13 +366,22 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     in-memory reference and for this store), over all of an owner's rows, which are read for every page. Every
     statement of a read is bounded: an owner's heads and jobs come in pages by key whose rows fit a sixth of what
     the engine answers (`Paged`), the revisions' rows by key, 256 a statement and one by one where they measure too
-    much together. So a read does not fail by what an owner has; it lasts as long as reading it takes (below).
-    **Left** (slice A4c): statements that filter, sort and page on the server, which the design's 2.4 and 5.2 name. A read is
+    much together. So no statement of a read fails by what an owner has. The read as a whole has a bound: it is one
+    unit, and the engine ends a unit's snapshot at the unit's duration from its opening read (60 s in production), so
+    a read that is still reading then fails `DeadlineExceeded` (below, with the size at which that is). The viewer
+    is an enabled user with a target whose profile the store has registered: the profile's row under `ch.profile`,
+    which a start of any deployment put, read in the read's unit. Whether this deployment executes that profile is
+    asked of its catalog by the job list and the summary, which are `unavailable` otherwise, and not by the
+    claim-order reads, which show such an owner's jobs as `ProfileNotRun` without a rank, as PostgreSQL's do.
+    **Left** (slice A4c): statements that filter, sort and page on the server, which the design's 2.4 and 5.2 name,
+    for Activity's reads and for the hints that read the same rows. A read is
     judged at the instant of the clock it is given, as PostgreSQL's. A source that its owner's prefix does not list
     is not shown, nor are its jobs: a purge removes it there (slice A5).
   - **`ExpressionHintStore`** (`ClickHouseExpressionHints`): the values of a field that a reader may be offered. The
     store keeps no rows for them: a read is one unit that only reads, over the rows that Activity reads, evaluated in
-    the process as Activity's reads are, so it grows with an owner's rows as they do. In the archive: of the heads
+    the process as Activity's reads are, so it grows with an owner's rows as they do and ends as they do, at every
+    keystroke of a field: for the fields of the job list and of the collectors that is A4c's to replace by a
+    statement on the server. In the archive: of the heads
     of the reader's own sources, each head revision's owner, project, branch, producer, model, recorded yolo
     profile, tags and latest time (the tags of a published generation come with publications, slice A3; what is
     shared, with groups, slice A5). Of Activity's collectors: the ids of the reader's reported collectors and of the
@@ -485,8 +497,8 @@ on a shared host whose 1-minute load was 33 to 37: they show the order and no mo
 | `discardCheckpoints`, a window's two embedding parts | 1 reading, 1 writing | 8: 2 and each part's value, held to its hash outside the writers' queue; a unit of 4 | 107 ms (load 95) |
 | `CollectorProgressStore.update`: a collector the owner did not have; a newer report; a repeat or an older report | 1, writing | 5: the opening read, the user's row and the collector's in one statement, the owner's count, the block of 1 row, its read-back; 4 for a collector the owner has; 2 and no block for a report that is not newer | 154 ms; 115 ms; 58 ms (load 54) |
 | `CollectorProgressStore.status` | 1, reading | 2: the opening read, the range of the owner's collectors | 34 ms (load 54) |
-| `ActivityIndex.jobs`, `summary`: an owner of 5 jobs | 1, reading | 6: the opening read, the viewer and its target, its collectors, a page of its heads, a page of its jobs, the revisions' rows by key | 57 ms (load 20) |
-| `ActivityIndex.claimOrderSummary`, `claimOrderJobs` | 1, reading | 11: those 6, the targets and the users, a page of the queue's index, the rows of the other owners' unfinished jobs and of their sources | 116 ms (load 20) |
+| `ActivityIndex.jobs`, `summary`: an owner of 5 jobs | 1, reading | 7: the opening read, the viewer and its target, the row of the target's profile, its collectors, a page of its heads, a page of its jobs, the revisions' rows by key | 63 ms (load 25) |
+| `ActivityIndex.claimOrderSummary`, `claimOrderJobs` | 1, reading | 12: those 7, the targets and the users, a page of the queue's index, the rows of the other owners' unfinished jobs and of their sources | 117 ms (load 25) |
 | `ExpressionHintStore.read`: the archive's values of a field; the job list's or the collectors'; no field | 1, reading | 4: the opening read, the reader's row, a page of its heads, their revisions' rows by key; 6, an Activity read's; 2 without a field | 48 ms; 104 ms; 25 ms (load 95) |
 | a window with one embedding part, annotation continuations off (`windowWork`, `reserveAnnotation`, `checkpoint`; `windowWork`, `authorizeModelDispatch`, `checkpoint`; `progress`) | 3 reading, 4 writing | 24: 3 × 2, 4 × 4, 2 staged values; 10 row versions. The design's 4.1 expected 1 + 2E reads and 3 + E units for E embedding parts: so built | |
 
@@ -513,13 +525,19 @@ Every read reads all of the owner's rows, so the statements, the bytes and the t
 | 100,000 | 407 | 175 MB | 38 s | 97 s | 25 |
 
 A page passes the 5 seconds of an admitted read between 10,000 and 20,000 jobs of one owner. Nothing ends the read
-there: `ActivityIndex` takes no budget, no statement of the read is long (its largest answer is 6.1 MB, a page of
-10,000 jobs), and the read answers when it has read everything, 38 s at 100,000 jobs. What the caller gets beyond
-5 seconds is therefore the answer, late, or its own timeout: no class of the store's. The claim-order reads grow
-faster than the rows: `MemoryActivityQueue` looks through the whole queue for what holds up each of the viewer's
-jobs. Statements that filter, sort and page on the server, for an Activity page and for `claimOrderSummary`, are
-what removes this. They are a slice of their own, **A4c**, which has to be merged before a configuration can select
-this store: until then Activity stops answering in time for an owner of somewhere between 10,000 and 20,000 jobs.
+there: `ActivityIndex` takes no budget and no statement of the read is long (its largest answer is 6.1 MB, a page of
+10,000 jobs), so beyond 5 seconds the caller gets the answer, late, or its own timeout. **What ends a read is the
+unit's duration.** A read is one reading unit; the engine ends the unit's snapshot 60 s after its opening read
+(`UnitLimits.production`), a statement sent later fails `unit-too-long`, and the caller gets the storage failure
+`DeadlineExceeded`. By the measured time (38 s of reading for the rows of 100,000 jobs at a load of 25) that is an
+owner of about 150,000 jobs, at every read; fewer under load, and for the claim-order reads the store's whole
+unfinished queue is read too. What a read evaluates in the process after its last statement has no bound, and the
+claim-order reads grow faster than the rows (`claimOrderSummary` 97 s at 100,000 jobs): `MemoryActivityQueue` looks
+through the whole queue for what holds up each of the viewer's jobs. A hint of a field of the job list or of the
+collectors reads the same rows, at every keystroke. Statements that filter, sort and page on the server, for an
+Activity page, for `claimOrderSummary` and for those hints, are what removes this. They are a slice of their own,
+**A4c**, which has to be merged before a configuration can select this store: until then Activity stops answering in
+time for an owner of somewhere between 10,000 and 20,000 jobs, and fails for one of about 150,000.
 
 **What one queue carries.** The units of a claimed job, one after another on one engine (`ClickHouseJobCostsTest`,
 24 of each on the suites' owned server; the host's 1-minute load 71 to 96 during the run; median, and the 90th
@@ -635,8 +653,14 @@ epoch than 0; the owner's retry, bulk retry and rebuild (A5), so a job's retry e
 for a rebuild, and a rebuild's run would still take another run's accepted work by reference; in the reuse of
 accepted work the published lineage's precedence, and what discarded embedding parts undo of a staged publication
 (A3); a publication's resume hint, which this store never has (it has no last phase: the port's sentence).
-Publications, generations, the chunks and passages of a session and the maintenance (A3); Activity's reads as
-statements on the server (A4c, before a configuration may select this store: above);
+Publications, generations, the chunks and passages of a session and the maintenance (A3); Activity's reads and the
+hints of the job list and of the collectors as statements on the server (A4c, before a configuration may select this
+store: above); an index for Find, which is one scan of the revision's folds that the server ends after 5 seconds: by
+the design's figures (5.2: about 1 ms a MiB of folded text above a floor of 13 ms; Q-C8: 0.5 to 1 s a GiB on four
+threads, 2 s a GiB read by one) a session of more than 2.5 to 10 GiB of folded text answers `deadline` to every
+Find, and the harness's session of 8 GiB and 2,000,000 messages takes 4 to 8 s. No session of that size was
+measured here. PostgreSQL turns to its epoch's trigram candidates after 1 s of scanning; here the index is the
+design's 5.3, which waits for the owner's answer to Q-C8;
 the archive index and search (A4b: the head's description, `ch.srcby`,
 holds no sort key yet); the credential store (sessions, tokens, groups, imperative accounts and the two counts of
 them, an owner's indexing choice), sharing and the owner's mutations (A5), so a source is read by its owner alone,
