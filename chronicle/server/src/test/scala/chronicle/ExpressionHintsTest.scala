@@ -174,7 +174,15 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
     }
   }
   test("Blackbox Atomic/GoodCommunication specified: opaque empty, long, control and Unicode identities/filter IDs are retained, while uninsertable whole values are omitted observably") {
-    val owners=List("","o"*50000,"o"*50000+"x","🙂é\t\n\u0001", "é","e\u0301")
+    // The owners are ids that a configuration may declare (DeclaredDirectoryRule: 1 to 128 characters without U+0000).
+    // Until that rule this case also had the empty id and ids of 50,000 and 50,001 characters, each omitted from the
+    // `user:` hints as a value that cannot be inserted; the largest admitted id is now of 128 characters (at most 384
+    // bytes), so the long pair is two ids at that bound, both offered. No other id reaches these hints: a head is a
+    // candidate only while its owner is enabled (Database.visible), and a user is enabled by a declaration or as an
+    // active imperative account. A whole value that cannot be inserted is the long collector below.
+    // This line and the comment above are commit 15deb1eab of the branch agent/chronicle-sessions-on-library (owner decision Q332),
+    // with the bound as a number where that branch names it, DeclaredDirectoryRule.maximumLength, which is not defined here yet.
+    val owners=List("o"*128,"o"*127+"x","🙂é\t\n\u0001", "é","e\u0301")
     val heads=owners.zipWithIndex.map { case (owner,n) => head(n+1,owner,"collector-"+n,List("owned-"+n),Nil,Nil) }
     val rows=heads.zipWithIndex.map { case (h,n) => Job(id(100+n),h.id,1,target,"own-reason") }
     fixture(Seed(heads,rows,Nil,owners,Set.empty,Set.empty)) { f =>
