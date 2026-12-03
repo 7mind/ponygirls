@@ -155,14 +155,16 @@ final class ClickHouseStartTest extends munit.FunSuite {
     val token = StaticTokenConfig(UUID.randomUUID(), "a", "synthetic", List(Scope.Read), Files.createTempDirectory("chronicle-test-").resolve("absent").toString)
     assertEquals(code(storage.start(declared(changed.copy(staticTokens = List(token))), reported)), "config")
     unchanged("unreadable tokens")
-    // A login another user holds: declared with it, and no longer declared.
+    // A login another user holds. Declared with it: two declared users with one login are refused by the declaration's
+    // rule, `config`, before a row is put (DeclaredDirectoryRule; until the start applied the rule, the store refused
+    // this one too, a Fault "login-held"). No longer declared: the store's own refusal.
     val twice = users(user => if (user.id == "b") user.copy(enabled = false) else if (user.id == "c") user.copy(login = "a") else user)
     val retained = declared(config.copy(users = config.users.filterNot(_.id == "c").map(user => if (user.id == "b") user.copy(login = "c") else user)))
-    List("declared with it" -> twice, "no longer declared" -> retained).foreach { (what, declaration) =>
-      val failure = intercept[StorageFailure](storage.start(declaration, reported))
-      assertEquals((failure.failureClass, failure.state), (StorageFailureClass.Fault, Some("login-held")), what)
-      unchanged(what)
-    }
+    assertEquals(code(storage.start(twice, reported)), "config")
+    unchanged("declared with it")
+    val failure = intercept[StorageFailure](storage.start(retained, reported))
+    assertEquals((failure.failureClass, failure.state), (StorageFailureClass.Fault, Some("login-held")), "no longer declared")
+    unchanged("no longer declared")
     // A registered profile and a registered space that the declaration describes otherwise.
     val profile = base.profiles.preferred
     val another = io.circe.Json.obj("another" -> io.circe.Json.fromInt(1))
@@ -277,18 +279,25 @@ final class ClickHouseStartTest extends munit.FunSuite {
     val storage = fixture.storage()
     List[() => Any](() => storage.activeImperativeAccounts(), () => storage.imperativeAccountsSealedByAnotherKey("key")).foreach(member => intercept[NotBuilt](member()))
   }}
-  test("a start refuses a user whose id or login no key of this store can hold, before it puts a row, and takes one at the bound; the owner's keys of an ingest then fit the engine's") { ClickHouseFixture { fixture =>
+  // Until the declared directory's rule (DeclaredDirectoryRule: an id and a login of at most 128 characters) this case
+  // declared an id and a login of Keys.MaxText+1 characters and an id of that many once each character is written as
+  // three, which the store refused for its keys ("a user's id or login is too long for a key of this store"), and an
+  // owner at the store's bound, Keys.MaxText/3 characters each written as three. A declaration reaches the store's
+  // check no longer: the rule refuses each of them first, and 128 characters are at most 384 in a key (`Keys.fits` for a
+  // user stays in the start, unreached through a declaration). The bound of a declared id is the rule's now: an owner
+  // of that length whose every character is written as three is taken.
+  test("a start refuses a user whose id or login is beyond the declared directory's rule, before it puts a row, and takes one at the bound; the owner's keys of an ingest then fit the engine's") { ClickHouseFixture { fixture =>
     val storage = fixture.storage()
     assertEquals(started(storage, base), filled)
     val before = (state(fixture), slots(fixture))
     def named(id: String, login: String): ArchiveDeclaration = declared(config.copy(users = config.users :+ config.users.head.copy(id = id, login = login)))
     List(named("x" * (Keys.MaxText + 1), "long-id"), named("long-login", "x" * (Keys.MaxText + 1)), named("/" * (Keys.MaxText / 3 + 1), "escaped")).foreach { declaration =>
       val refusal = intercept[DomainError](storage.start(declaration, line => fail(s"a refused start reported $line")))
-      assertEquals((refusal.code, refusal.detail), ("config", "a user's id or login is too long for a key of this store"))
+      assertEquals((refusal.code, refusal.detail), ("config", "invalid user: an id is 1 to 128 characters without U+0000, a login 1 to 128 characters without control characters"))
       assertEquals((state(fixture), slots(fixture)), before)
     }
     // An owner at the bound whose every character is written as three: a user of the store, whose ingest is stored.
-    val owner = "/" * (Keys.MaxText / 3)
+    val owner = "/" * chronicle.DeclaredDirectoryRule.maximumLength
     assertEquals(started(storage, named(owner, "at-the-bound")), filled)
     val receipt = storage.ingest(owner, Fixtures.snapshot())
     assertEquals((receipt.revision, storage.statuses(owner, 0, 100).jobs.map(_.id), storage.session(owner, receipt.sessionId).ownerId), (1, List(receipt.jobId), owner))
