@@ -127,7 +127,7 @@ final class LegacyFreeCheckTest extends munit.FunSuite {
     Seed("a generation of an unregistered profile",List(s"INSERT INTO ch_sources(id,owner,source_key) VALUES('$source','a','seeded-source')",
       s"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format) VALUES('$generation','$source',0,'unregistered-profile','ContextAwareProblems')"),
       Map("LP.generations.unregistered_profile"->"1")),
-    Seed("a session with a deadline",List("INSERT INTO ch_sessions(hash,owner,expires) VALUES('seeded-deadline-session','a',clock_timestamp()+interval '1 day')"),
+    Seed("a session with a deadline",List("INSERT INTO ponygirls_account_sessions(id,owner,digest,password_identity,expires_at) VALUES('seeded-deadline-session','a',md5('seeded')||md5('deadline'),md5('seeded')||md5('identity'),clock_timestamp()+interval '1 day')"),
       Map("LP.sessions.deadline"->"1")),
     // The current-format check (migration 22) forbids this row in a new write; it models a row older than the check (NOT VALID).
     Seed("a published old-format generation",List("ALTER TABLE ch_generations DROP CONSTRAINT ch_generations_current_format_check")++
@@ -137,11 +137,11 @@ final class LegacyFreeCheckTest extends munit.FunSuite {
     Seed("the legacy tables",List("ch_retained_profile_reads","ch_checkpoint_namespaces","ch_model_identity_migrations","ch_profile").map(table=>s"CREATE TABLE $table()"),
       Map("LF.legacy_tables_present"->"4")),
     Seed("no current-format constraint",List("ALTER TABLE ch_generations DROP CONSTRAINT ch_generations_current_format_check"),Map("LF.generations.current_format_constraint"->"0")))
-  test("an expected table that does not resolve: LF.missing|public.ch_sessions, LF.result|refused-missing-objects, exit 3, nothing counted") {
-    val ran=copy(noProductWrites,List("DROP TABLE ch_sessions CASCADE"))(checked)
+  test("an expected table that does not resolve: LF.missing|public.ponygirls_account_sessions, LF.result|refused-missing-objects, exit 3, nothing counted") {
+    val ran=copy(noProductWrites,List("DROP TABLE ponygirls_account_sessions CASCADE"))(checked)
     assertEquals((ran.exit,ran.last),(3,"LF.result|refused-missing-objects"),ran.err)
     assert(ran.err.contains("expected tables do not resolve"),ran.err)
-    assertEquals(ran.counters,Map("LF.missing"->"public.ch_sessions"))
+    assertEquals(ran.counters,Map("LF.missing"->"public.ponygirls_account_sessions"))
   }
   seeds.foreach { seed=>
     test(s"seeded: ${seed.name} -> ${seed.changed.map(_+"|"+_).mkString(", ")}, LF.result|legacy-present, exit 3") {

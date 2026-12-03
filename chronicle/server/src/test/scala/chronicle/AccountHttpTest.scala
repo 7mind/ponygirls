@@ -50,7 +50,7 @@ class AccountHttpTest extends munit.FunSuite {
   }
   // Removes the accounts a case created together with their projections, so no later suite sees them.
   private def clearImperative(database: Database): Unit = database.transaction { c =>
-    List("ch_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
+    List("ponygirls_account_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
     Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
     Sql.exec(c,"DELETE FROM ponygirls_imperative_users")
   }
@@ -76,7 +76,7 @@ class AccountHttpTest extends munit.FunSuite {
     }
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()
-      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ch_sessions,ch_mutations CASCADE"))
+      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
       services.database.initialize()
     })
     _ <- if(accounts.isEmpty) Resource.unit[IO] else Resource.make(IO.blocking(clearImperative(services.database)))(_ => IO.blocking(clearImperative(services.database)))
@@ -204,13 +204,13 @@ class AccountHttpTest extends munit.FunSuite {
         _ <- Resource.make(IO.blocking {
           val c=java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))
           c.setAutoCommit(false)
-          Sql.one(c,"SELECT hash FROM ch_sessions WHERE hash=? FOR UPDATE",sessionHash)(_.getString(1))
+          Sql.one(c,"SELECT digest FROM ponygirls_account_sessions WHERE digest=? FOR UPDATE",sessionHash)(_.getString(1))
           c
         })(c => IO.blocking { try c.rollback() finally c.close() }).use { holder =>
           Resource.make(f.post("a",admin,operator.cookie,overrideBody("inherit","synthetic")).start)(fiber => IO.blocking(holder.rollback()) *> fiber.cancel).use { request => for {
             pid <- IO.blocking(Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get)
             _ <- McpTestFixtures.await(IO.blocking(f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)(_.getInt(1)).get)))(_>=1)
-            _ <- IO.blocking { Sql.exec(holder,"DELETE FROM ch_sessions WHERE hash=?",sessionHash); holder.commit() }
+            _ <- IO.blocking { Sql.exec(holder,"DELETE FROM ponygirls_account_sessions WHERE digest=?",sessionHash); holder.commit() }
             reply <- request.joinWithNever
             _ <- IO(assertEquals((reply.status,reply.code),(Status.Unauthorized,"unauthorized")))
           } yield () }
@@ -309,7 +309,7 @@ class AccountHttpTest extends munit.FunSuite {
             mode match {
               case "logout" => auth.logout(auth.browser(logged.cookie.stripPrefix("chronicle_session=")))
               case "disabled" => f.services.database.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='a'"))
-              case "reassigned" => f.services.database.transaction(c => Sql.exec(c,"UPDATE ch_sessions SET owner='b' WHERE hash=?",Wire.hash(logged.cookie.stripPrefix("chronicle_session="))))
+              case "reassigned" => f.services.database.transaction(c => Sql.exec(c,"UPDATE ponygirls_account_sessions SET owner='b' WHERE digest=?",Wire.hash(logged.cookie.stripPrefix("chronicle_session="))))
             }
           }
           _ <- IO.blocking(holder.commit())
@@ -420,7 +420,7 @@ class AccountHttpTest extends munit.FunSuite {
         def state: (Option[Boolean],Option[Int],Option[String],Boolean) = {
           val stored=f.services.database.transaction { c => (
             Sql.one(c,"SELECT enabled FROM ch_users WHERE id=?",name)(_.getBoolean(1)),
-            Sql.one(c,"SELECT count(*) FROM ch_sessions WHERE owner=?",name)(_.getInt(1)),
+            Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions WHERE owner=?",name)(_.getInt(1)),
             Sql.one(c,"SELECT t.hash||' '||t.revoked||' '||i.status FROM ch_tokens t JOIN ponygirls_imperative_users i ON i.id=t.owner WHERE t.owner=?",name)(_.getString(1))) }
           (stored._1,stored._2,stored._3,scala.util.Try(auth.bearer(secret)).isSuccess)
         }
@@ -454,10 +454,12 @@ class AccountHttpTest extends munit.FunSuite {
 
   // Pinned before the credential store's move (slice C1; row 10 of section 3 of its design). The case above counts the session
   // rows; this is what their holder sees. A start with accounts off leaves every imperative account's row disabled
-  // (PostgresLifecycle.start: `UPDATE ch_users SET enabled=false`, the active accounts enabled again only
-  // `if(declaration.accountsEnabled)`) and then deletes the sessions of the disabled (`DELETE FROM ch_sessions WHERE owner
-  // IN(SELECT id FROM ch_users WHERE NOT enabled) OR expires <= clock_timestamp()`): sign-in is required again
-  // (CONTRACT.md), also once accounts are on again, where a session that was only refused would authenticate again.
+  // (PostgresLifecycle.project: `UPDATE ch_users SET enabled=false`, the active accounts enabled again only while the
+  // accounts are on) and ends their sessions: the library's installation sweeps every session whose owner is not in the
+  // directory it installs, which holds no imperative account while the switch is off (before the sessions moved: `DELETE
+  // FROM ch_sessions WHERE owner IN(SELECT id FROM ch_users WHERE NOT enabled) OR expires <= clock_timestamp()`). Sign-in
+  // is required again (CONTRACT.md), also once accounts are on again, where a session that was only refused would
+  // authenticate again.
   test("a start with accounts off ends an imperative account's sessions for good: its cookie is refused after that start and after the next one with accounts on, when a new sign-in is taken; a configured user's session lasts through every start") {
     fixture(Some(imperativeAccounts(false))).use { f =>
       def reads(cookies: String*): IO[List[(Status,Option[String])]] = cookies.toList.traverse(cookie => f.get(cookie).map(reply => reply.status -> reply.json.hcursor.downField("user").get[String]("id").toOption))
