@@ -216,7 +216,9 @@ nix run .#haystack-cli -- --help
 ```
 
 The configured CLI wrappers installed by enabled Home Manager modules supply lazy
-URL/token-file defaults without reading credentials for help or overriding runtime sources. Human account cookies
+URL/token-file defaults without reading credentials for help or overriding runtime sources. Haystack's wrapper
+also passes `--allow-http` when the configured URL is a loopback `http:` one (`127.0.0.1`, `localhost`, `[::1]`),
+which the CLI refuses without the flag; it does not when another `HAYSTACK_URL` or `--url` is in effect. Human account cookies
 are separate from bearer credentials. Chronicle's bearer read/ingest commands use
 explicit `--auth bearer`; Haystack documents its `--auth token|session` selection.
 Private CLI state is not automatically exposed to agent sandboxes: use a separate
@@ -234,6 +236,19 @@ stream framing, and uncertain-operation recovery.
 | `llm-skills` | The shared **skill set** — progressive-disclosure instruction documents (SKILL.md with metadata) every agent can be handed: baboon, constructive-test-taxonomy, dual-tests, environment, flake-mass-upgrade, flake-upgrade, haystack-skills-sort, independent-mutation-review, izumi, query-filters, resilient-ws-ui, subagent-campaign, tass, tui-testing. Metadata is validated at build time. |
 | `llm-contexts` | The shared **context fragments**: the general context every agent reads (CLAUDE.md / AGENTS.md memory) and Pi's repo-agnostic operating manual (appended into Pi's system prompt). |
 | `llm-context-with-env` | The general context combined with the sandbox-environment skill, for hosts running agents inside `yolo`. |
+
+The Home Manager client modules of the three services add their own text for agents when they are enabled; it lives
+beside the modules, not in these packages:
+
+| Client module | AGENTS.md section | Skills | Line Pi lists the MCP server by |
+|---|---|---|---|
+| Haystack (`nix/hm/haystack.nix`) | `nix/hm/haystack/context.md` | `haystack`, `haystack-github-accounting`, `haystack-skill-drafts` (`nix/hm/haystack/skills/`) | `nix/hm/haystack/listing.txt` |
+| Chronicle (`nix/hm/chronicle.nix`) | `nix/hm/chronicle/context.md` | `recall-sessions` (`nix/hm/chronicle/skills/`) | `nix/hm/chronicle/listing.txt` |
+| Manure (`nix/hm/manure.nix`) | `nix/hm/manure/context.md` | `manure` (`manure/skill/SKILL.md`) | `nix/hm/manure/listing.txt` |
+
+For Haystack, Pi also declares the tools that only read (`get`, `search`, `retrieve`) to the model without
+`tool_search`, and they join the default of `pi.subagentsAllowedTools`; `put` stays behind `tool_search`. The record
+types these texts ask agents to write are described in [`haystack/docs/record-types.md`](haystack/docs/record-types.md).
 
 ---
 
@@ -900,7 +915,10 @@ Haystack and Manure.
 - **`nixosModules.chronicle`** — the native archive/search server, consuming an
   explicit database connection, runtime credentials and optional reverse proxy.
   `homeManagerModules.chronicle` configures MCP access and the opt-in Linux
-  systemd user collector; it is also included in `dev-llm`.
+  systemd user collector; it is also included in `dev-llm`. With MCP access
+  it contributes an AGENTS.md section, the skill `recall-sessions` and the
+  line Pi lists the server by, so outside `dev-llm` it needs the options of
+  that module's `tools.nix` and `pi.nix`.
 
 - **`nixosModules.podman`** — a dedicated rootless Podman service account
   (`podsvc-llm`) with a group-restricted Docker-compatible socket at

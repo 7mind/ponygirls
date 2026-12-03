@@ -637,7 +637,11 @@ smind.hm.dev.llm.manure = {
 
 This sets `MANURE_URL` / `MANURE_TOKEN_FILE` / `MANURE_CACHE_DIR`
 session defaults, wires `programs.mcp.servers.manure` →
-`…/bin/manure-mcp`, and ships the CLI. Other tunables mirror the
+`…/bin/manure-mcp`, and ships the CLI. For agents it contributes the
+AGENTS.md section of `nix/hm/manure/context.md`, the skill
+(`skill/SKILL.md`) and, for Pi, the line the MCP server is listed by
+(`nix/hm/manure/listing.txt`, through `smind.hm.dev.llm.pi.mcpServerOverrides`,
+which a composition without the `dev-llm` module has to declare). Other tunables mirror the
 §3.1 closed set — nothing outside it without amendment.
 
 **Asset layout (release-critical):** UI sources live at `manure/web/{dashboard,unlock}/`

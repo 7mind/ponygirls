@@ -131,6 +131,9 @@ in
           env = mcpEnv;
         };
 
+      # The line Pi lists the server by: the stdio server sends no `instructions` to take one from.
+      smind.hm.dev.llm.pi.mcpServerOverrides.manure.description = lib.removeSuffix "\n" (builtins.readFile ./manure/listing.txt);
+
       # The CLI ships in the same package.
       home.packages = [ manureClient ];
 
@@ -162,56 +165,7 @@ in
       smind.hm.dev.llm.assetBundles = [
         ({
           skills = lib.optionalAttrs (skillBody != null) { manure = skillBody; };
-          context = [
-            ''
-              ## manure file & directory hosting
-
-              Prefer Manure for artifacts produced for human consumption:
-              summaries, briefs, reports, slides, diagrams, images, and other
-              deliverables. Publish the artifact and return its link, with a
-              concise explanation in chat. This is a preference, not a
-              requirement to turn every short chat answer into a file.
-              Respect user restrictions and applicable publication, privacy,
-              visibility, and expiry policies; this preference does not
-              authorize publishing secrets or private source data. Do not
-              assume public access is appropriate. If Manure is unavailable
-              or publication is not authorized, provide the artifact locally
-              and state that it was not published.
-
-              When sharing a Manure link with the user, always show the full URL as plain text on its own line.
-              Do not use Markdown links, angle brackets, or code formatting.
-              The URL must remain visible and copyable even when a terminal
-              cannot follow Markdown hyperlinks.
-
-              When Manure is available and publication is authorized, use it
-              to show the user UI/TUI mockups before implementing interface
-              changes. Publish a viewable mockup, return its link, and ask
-              for explicit confirmation of the proposed design. Wait for
-              that confirmation before implementing the design; silence or
-              an unanswered decision is not approval. Continue only work
-              independent of that decision. If Manure is unavailable or
-              publication is not authorized, show the mockup locally and
-              still ask for confirmation. Respect an explicit user waiver
-              of the mockup or confirmation step.
-
-              `manure` CLI + `manure-mcp` stdio tools publish files and
-              directories as artifacts (`internal` | `external(password)` |
-              `public`, optional TTL). Connection: `MANURE_URL` plus the
-              runtime `MANURE_TOKEN` or `MANURE_TOKEN_FILE`; configured
-              token files are fallbacks only when neither is nonempty.
-              Never export `MANURE_TOKEN` alongside `MANURE_TOKEN_FILE`
-              — both non-empty is `ambiguous-credentials` (exit 2, no
-              network). Uploads are chunk-resumable (`upload --resume
-              ID`, auto-resume on matching cache record); the cache
-              holds manifests only, never secrets. An `external`
-              password is returned ONCE by the generating call — resumed
-              uploads print null plus a `rotate-password` note; loss
-              recovery is `rotate-password` (any authenticated user).
-              Token-free external fetch uses the content URL plus
-              `--password[-file]` (grant flow, no URL secrets). Public
-              fetches need no token.
-            ''
-          ];
+          context = [ (builtins.readFile ./manure/context.md) ];
         })
       ];
     })

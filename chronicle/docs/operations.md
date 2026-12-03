@@ -664,6 +664,8 @@ smind.hm.dev.llm.chronicle = {
 };
 ```
 
+With `enable` the module also gives every harness an AGENTS.md section on when and how to consult the archive (`nix/hm/chronicle/context.md`) and the skill `recall-sessions`, and gives Pi the line it lists the server by (`nix/hm/chronicle/listing.txt`).
+
 For direct harness launches use `chronicle-run pi` (or `claude`/`codex`); yolo receives the validated runtime token through the existing sandbox credential mechanism. Do not put secrets in URLs, argv or the Nix store. Review the [collector README](../collector/README.md) before enabling native/yolo-profile discovery. Group acceptance shares all archived sessions with current and future members; sharing is direct, not transitive.
 
 ## Failure recovery

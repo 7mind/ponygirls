@@ -56,6 +56,9 @@ ID derive the same key.)
 
 ## 3. Record shape and write discipline
 
+The members of the record as agents are told to write them, beside the other
+record types and the members shared by all: [record types](record-types.md).
+
 - `type: github-issue|github-pr`, `status: actual`,
   `human-attention: required` (on first write), importance from evidence
   (not default-high).
