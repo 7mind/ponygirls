@@ -221,6 +221,32 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     }
   }}
 
+  test("the ranks of the claim-order reads are counted in the order in which this store's claim asks the owners, the bytes of their ids: of two owners whose ids order one way by UTF-16 code units and the other way by UTF-8 bytes, under today's order with one lane, successive real claims take the jobs in the order of their ranks, and an owner's `largeAhead` is the place of its sized job among those claims") { ClickHouseFixture { fixture =>
+    // U+1F600 is two UTF-16 units of which the first is D83D, below U+FF21's one unit; its UTF-8 bytes begin F0, above U+FF21's EF.
+    val (astral, wide) = ("\uD83D\uDE00 owner", "\uFF21 owner")
+    assert(astral < wide && Claims.textOrder.lt(wide, astral), "the two ids order differently by UTF-16 code units and by UTF-8 bytes")
+    val declaring = config.copy(users = config.users ++ List(astral -> "astral", wide -> "wide").map((id, login) => config.users.head.copy(id = id, login = login)))
+    val storage = started(fixture, fixture.engine(), declaring)
+    val planted = List("b" -> 1, astral -> 3, wide -> 3).flatMap((owner, count) => List.fill(count)(owner -> storage.ingest(owner, Fixtures.snapshot()).jobId))
+    // One job of each of the two owners is sized: it awaits the large-job permit, which every claim of a single lane has.
+    val sized = List(astral, wide).map(owner => owner -> planted.filter(_._1 == owner).last._2).toMap
+    sized.values.foreach(job => store(storage).plant(job)(_.copy(total = Some(150))))
+    val index = new ClickHouseActivity(storage, catalog, ActivityClaimOrderView(ClaimOrderMode.SourceId, 1), Clock.systemUTC())
+    val advertised = List("b", astral, wide).flatMap(owner => index.claimOrderJobs(owner, ActivityClaimOrderJobsQuery(jobs(50), None)).jobs.flatMap(job => job.ahead.map(job.jobId -> _))).sortBy(_._2)
+    val large = sized.map((owner, _) => owner -> index.claimOrderSummary(UserInfo(owner, owner, List(Scope.Read))).queue.largeAhead)
+    assertEquals(advertised.map(_._2), (0L until 7L).toList, "every candidate has a rank, 0 to 6 without gaps across the owners")
+    val profiles = catalog.knownProfiles
+    val claimed = advertised.map(_ => storage.claim(profiles, ClaimScope.AllOwners, 300, LargeJobs.Admitted).map(_.jobId))
+    assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300, LargeJobs.Admitted), None, "no candidate was left unranked")
+    // The claims asked the owners by the bytes of their ids: b, then the owner whose id begins with U+FF21, then the other.
+    assertEquals(claimed.flatten.map(job => planted.find(_._2 == job).get._1), List("b") ++ List.fill(3)(wide) ++ List.fill(3)(astral), "the owners in the order of the real claims")
+    assertEquals(claimed, advertised.map(rank => Option(rank._1)), "successive real claims take the jobs in the order of their ranks")
+    assertEquals(large, sized.map((owner, job) => owner -> Option(claimed.indexOf(Some(job)).toLong)), "an owner's largeAhead is the place of its sized job among the claims")
+    // The suites' own reading of this store's queue (the fixture's snapshot, over which ClickHouseClaimRuleTest asks the
+    // rule what a claim will do) has the owners as the store's claim asks them.
+    assertEquals(store(storage).queue.pairs(profiles, ClaimScope.AllOwners), storage.reading(Claims.pairs(_, profiles, ClaimScope.AllOwners, storage.ownersIndexing)), "the owners of the fixture's snapshot, in the claim's order")
+  }}
+
   test("what Activity's reads cost: the viewer and its target, the row of the target's profile, its collectors, a page of its heads and one of its jobs, and the revisions' rows by key; a claim-order read adds the owners, the queue's index and the rows of the other owners' unfinished jobs and of their sources") { ClickHouseFixture { fixture =>
     val (storage, wire) = measured(fixture, fixture.limits)
     (0 until 5).foreach(_ => storage.ingest("a", Fixtures.snapshot())); (0 until 3).foreach(_ => storage.ingest("b", Fixtures.snapshot()))

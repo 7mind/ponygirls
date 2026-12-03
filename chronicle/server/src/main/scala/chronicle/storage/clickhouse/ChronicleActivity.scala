@@ -128,7 +128,9 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
   /** The queue as the claim-order view reads it, with the viewer's rows: every user that has a target as an owner; the
     * viewer's jobs, of whatever state; and every other job that is Queued or Running, each with its source's owner and
     * head. A job that is neither Queued nor Running is no candidate of a claim and holds up none, so the view of the
-    * viewer's jobs is the same without the other owners' finished ones. */
+    * viewer's jobs is the same without the other owners' finished ones. The owners are in the order in which this
+    * store's claim asks them ([[Claims.pairs]], [[Claims.textOrder]]: the bytes of their ids), so the ranks of today's
+    * order (`ahead`, `largeAhead`), which are counted owner by owner, are the ranks of this store's claims. */
   private def queue(view: ReadView, read: Found, at: Instant): QueueSnapshot = {
     val bytes = storage.limits.rowBytes
     val indexing = storage.ownersIndexing
@@ -139,7 +141,7 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
     val others = byKey(view, Job, unfinished.map(id => Job.key(id))).map(row => JobRows.value(Job, row.body)).filter(_.unfinished)
     val sources = byKey(view, Src, others.map(_.source).distinct.map(source => Src.key(source))).map(SrcRow.value).map(source => source.id -> source).toMap
     QueueSnapshot(at, read.jobs.toList.map(job => QueueSnapshot.Row(job.ruled, read.viewer.id, read.heads(job.source), false)) ++
-      others.toList.flatMap(job => sources.get(job.source).map(source => QueueSnapshot.Row(job.ruled, source.owner, source.head, source.tombstone))), owners)
+      others.toList.flatMap(job => sources.get(job.source).map(source => QueueSnapshot.Row(job.ruled, source.owner, source.head, source.tombstone))), owners, Claims.textOrder)
   }
   /** The claim-order reads: the owner's authority only (a retained target that this deployment does not execute is
     * no failure of the read), in one unit with the queue, and an observation instant of microseconds at which the
