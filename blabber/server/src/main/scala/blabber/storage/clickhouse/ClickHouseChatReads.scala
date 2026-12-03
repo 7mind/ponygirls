@@ -13,8 +13,8 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   * first saw.
   *
   * '''Messages''' are read in ranges of their keys, which order by sequence, a page a statement
-  * ([[StoreShape.messagePage]]: as many of the heaviest rows the service admits as one answer of the engine holds;
-  * every such range is made in one place, [[page]]); the two visibility predicates of the model are evaluated here
+  * ([[StoreShape.page]]: as many of the heaviest rows the store may hold as one answer of the engine holds; every
+  * such range is made in one place, [[page]]); the two visibility predicates of the model are evaluated here
   * over what a range returned. A read that selects by visibility goes on, page after page, until it has what it was
   * asked for or the room has no more: linear in what it has to pass, as a scan to a `LIMIT` is. One count is a
   * statement of this adapter over the typed columns of the messages ([[pending]]), and so is the search for bodies
@@ -26,7 +26,7 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   *
   * `standing`: the caller's standing over the account rows as this unit reads them. `index`: the retrieval adapter,
   * whose reads take part in this unit through its view. */
-private[clickhouse] class ClickHouseChatReads(unit: ChatUnit, shape: StoreShape, index: ClickHouseRetrieval, val standing: CallerStanding) extends ChatReads {
+private[clickhouse] class ClickHouseChatReads(unit: ChatUnit, index: ClickHouseRetrieval, val standing: CallerStanding) extends ChatReads {
   import BlabberKinds.{Head, Member, Request}
   /** How many keys of rooms or of members one statement reads. */
   private val ListPage = 1000
@@ -105,21 +105,21 @@ private[clickhouse] class ClickHouseChatReads(unit: ChatUnit, shape: StoreShape,
     def from(after: Int, unread: Int, direct: Int): (Int, Int) =
       if (after >= room.lastSeq || (unread >= cap && direct >= cap)) (unread.min(cap), direct.min(cap))
       else {
-        val page = above(room.id, after, shape.messagePage)
+        val page = above(room.id, after, unit.messagePage)
         val counted = page.map(_.message).filter(m => m.kind == MessageKind.Chat && !m.sender.exists(_.participantId == person.id) && m.visibleTo(reader))
         val next = (unread + counted.size, direct + counted.count(_.to.exists(_.participantId == person.id)))
-        if (page.size < shape.messagePage) (next._1.min(cap), next._2.min(cap)) else from(page.last.message.seq, next._1, next._2)
+        if (page.size < unit.messagePage) (next._1.min(cap), next._2.min(cap)) else from(page.last.message.seq, next._1, next._2)
       }
     from(person.ackedSeq, 0, 0)
   }
 
   /** One range of the room's messages, of a page at the most: the one place that reads messages by a range. A page
-    * is what one answer of the engine holds of the heaviest rows the service admits ([[StoreShape.messagePage]]), so
-    * a range that asks for no more is answered, whatever its rows hold; one that asked for more could fail, the unit
-    * with it, and the same way at every attempt. A reader that asks for more has broken that, and is refused here
-    * before anything is read. */
+    * is what one answer of the engine holds of the heaviest rows the store may hold ([[StoreShape.page]], counted
+    * from the store's record of the largest body where the layout is learned), so a range that asks for no more is
+    * answered, whatever its rows hold; one that asked for more could fail, the unit with it, and the same way at
+    * every attempt. A reader that asks for more has broken that, and is refused here before anything is read. */
   private def page(room: String, beyond: Option[String], rows: Int, reverse: Boolean): Vector[StoredMessage] = {
-    if (rows > shape.messagePage) invariant("a range of more messages than a page")
+    if (rows > unit.messagePage) invariant("a range of more messages than a page")
     unit.range(KeyRange(BlabberKinds.Message, Keys.messages(room), beyond, rows, reverse)).map(BlabberRows.message)
   }
   /** One page of the room's messages above the sequence `after`, in the order of their sequences. */
@@ -129,7 +129,7 @@ private[clickhouse] class ClickHouseChatReads(unit: ChatUnit, shape: StoreShape,
   private def below(room: String, before: Long, rows: Int): Vector[StoredMessage] = page(room, Some(unit.messageKey(room, before)), rows, reverse = true)
   /** How many rows the next page asks for: what is still wanted and a few more, since some of a page may not be
     * selected; never more than a page. */
-  private def rows(wanted: Long, have: Int): Int = (wanted - have + ClickHouseChatReads.Spare).min(shape.messagePage.toLong).max(1L).toInt
+  private def rows(wanted: Long, have: Int): Int = (wanted - have + ClickHouseChatReads.Spare).min(unit.messagePage.toLong).max(1L).toInt
   /** The oldest `wanted` messages above `after` that `select` holds, oldest first: pages until it has them or the room
     * has no more. */
   private def oldest(room: String, after: Int, wanted: Long, select: Message => Boolean): Vector[Message] = {
@@ -175,15 +175,15 @@ private[clickhouse] class ClickHouseChatReads(unit: ChatUnit, shape: StoreShape,
     val cursor = after.max(0)
     def deliverable(m: Message): Boolean = m.seq > cursor && m.seq <= head && m.deliverableTo(participant)
     if (cursor >= head) Pending(head, Vector.empty, 0)
-    else if (head.toLong - cursor <= shape.messagePage) {
+    else if (head.toLong - cursor <= unit.messagePage) {
       val visible = above(found.id, cursor, head - cursor).map(_.message).filter(deliverable)
       Pending(head, visible.takeRight(limit), (visible.size - limit).max(0))
     } else {
       def from(before: Long, taken: Vector[Message]): (Vector[Message], Boolean) =
         if (taken.size >= limit) (taken, false) else {
-          val page = below(found.id, before, shape.messagePage)
+          val page = below(found.id, before, unit.messagePage)
           val all = taken ++ page.map(_.message).filter(deliverable)
-          if (page.size < shape.messagePage || page.last.message.seq <= cursor + 1) (all, true) else from(page.last.message.seq.toLong, all)
+          if (page.size < unit.messagePage || page.last.message.seq <= cursor + 1) (all, true) else from(page.last.message.seq.toLong, all)
         }
       val (taken, exhausted) = from(head.toLong + 1, Vector.empty)
       val newestFirst = taken.take(limit)
@@ -240,7 +240,9 @@ private[clickhouse] class ClickHouseChatReads(unit: ChatUnit, shape: StoreShape,
         List("bytes" -> Parameter.Whole(bytes.toLong), "beyond" -> Parameter.Text(beyond), "rows" -> Parameter.Whole(ListPage.toLong))))(_.text("key"))
       if (page.size < ListPage) found ++ page else keys(page.last, found ++ page)
     }
-    keys("", Vector.empty).grouped(shape.messagePage).flatMap(page => unit.all(page.map(BlabberKinds.Message -> _)).flatten.map(BlabberRows.message(_).message)).toVector
+    val found = keys("", Vector.empty)
+    if (found.isEmpty) Vector.empty
+    else found.grouped(unit.messagePage).flatMap(page => unit.all(page.map(BlabberKinds.Message -> _)).flatten.map(BlabberRows.message(_).message)).toVector
   }
 
   def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = retrieval.search(query, vector)
