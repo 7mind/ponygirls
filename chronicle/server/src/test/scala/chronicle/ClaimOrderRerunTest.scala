@@ -15,6 +15,7 @@ import scala.concurrent.duration.*
   * is the PostgreSQL leg's (ClaimOrderRerunTest). What a hold, a
   * failed attempt and an ended lease are under today's order, JobHoldsContract states on both stores. */
 abstract class ClaimOrderRerunContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import ClaimOrderFixtures.*
   /** How a case reads a job: its state and the code of its last failure. */
   protected type JobRead = UUID => (JobState,Option[String])
