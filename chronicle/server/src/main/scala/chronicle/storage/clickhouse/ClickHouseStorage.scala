@@ -336,9 +336,13 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   /** [[viewed]], with the extent of the view's revision: what a page of its content needs of it, by one statement over
     * the typed columns of the revision's row. The row itself, whose body holds the envelope, is megabytes that no
     * page charges: a page never fetches it. */
-  private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, RevisionExtent, Long) = {
+  private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, RevisionExtent, Long) =
+    paged(view, reader, id, selector, budget, bound(budget))
+  /** [[paged]] with `statement` for the time bound of the extent's statement: a read that bounds its statements
+    * whatever its budget (Find) bounds this one too. */
+  private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, statement: Option[FiniteDuration]): (StoredSource, ContentView, RevisionExtent, Long) = {
     val (source, selected, epoch) = viewed(view, reader, id, selector, budget)
-    (source, selected, Reads.extent(view, id, selected.revision, bound(budget)), epoch)
+    (source, selected, Reads.extent(view, id, selected.revision, statement), epoch)
   }
   /** The description of a view without a generation, which has no chunks: a generation is none of this store's until
     * publications are built (slice A3). The revision's row, with the envelope, is fetched last: once the reader may
@@ -390,9 +394,10 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       MessageLocation(selected, position, revision.messages) -> epoch
     }
   }
-  /** Find and the context of a message end their statements at the admitted read's bound whatever the caller's
-    * budget, as PostgreSQL's adapters give theirs five seconds, and answer a statement that was ended so as those
-    * adapters do: `deadline`, never an empty or a partial answer. */
+  /** Find and the context of a message end the storage's own statements at the admitted read's bound whatever the
+    * caller's budget (the extent's statement too), as PostgreSQL's adapters give theirs five seconds, and answer a
+    * statement that was ended so as those adapters do: `deadline`, never an empty or a partial answer. The engine's
+    * own two statements of the unit (its opening read, the source's rows) have the engine's bound. */
   private def ended[A](what: String)(read: => A): A =
     try read catch { case error: Throwable if StorageFailure.classOf(error).contains(StorageFailureClass.DeadlineExceeded) => throw DomainError("deadline", s"$what statement deadline exceeded") }
   /** The cursors of Find: of this storage's instance, as PostgreSQL's reader has its own; a restart invalidates them. */
@@ -405,7 +410,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     SessionMessageSearchPolicy.validate(literal, cursor, limit)
     val statement = Some(limits.admittedStatement)
     ended("message search")(answered(selector.generationId.nonEmpty) { view =>
-      val (source, selected, revision, epoch) = paged(view, reader, id, Some(selector), budget)
+      val (source, selected, revision, epoch) = paged(view, reader, id, Some(selector), budget, statement)
       val after = searchCursors.decode(reader, id, selected, literal, cursor)
       val held = Content.Held(source.owner, revision)
       val found = Find.matches(view, held, TextFold.fold(SnapshotProjection.text(literal)), after, limit + 1, statement)

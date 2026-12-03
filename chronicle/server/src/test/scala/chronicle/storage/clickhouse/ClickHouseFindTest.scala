@@ -216,9 +216,9 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     }
     val find = source ++ List(extent, "statement: find")
     val (anchor, last) = ("statement: the anchor's message", List("statement: costs of excerpts", "statement: excerpts"))
-    cost("searchSessionMessages, a page of 6 hits among 300 messages", find :+ "statement: ids of a page", List(engines, engines, engines, own, own))(of => assertEquals(storage.searchSessionMessages("a", of, view(1), "NEEDLE", None, 100).hits.size, 6))
+    cost("searchSessionMessages, a page of 6 hits among 300 messages", find :+ "statement: ids of a page", List(engines, engines, own, own, own))(of => assertEquals(storage.searchSessionMessages("a", of, view(1), "NEEDLE", None, 100).hits.size, 6))
     cost("searchSessionMessages, a page of 2 and its lookahead, admitted", find :+ "statement: ids of a page", List(engines, engines, own, own, own))(of => assertEquals(storage.searchSessionMessages("a", of, view(1), "needle", None, 2, limited(1000000)).hits.size, 2))
-    cost("searchSessionMessages, no message matches", find, List(engines, engines, engines, own))(of => assertEquals(storage.searchSessionMessages("a", of, view(1), "absent", None, 100).hits, Nil))
+    cost("searchSessionMessages, no message matches", find, List(engines, engines, own, own))(of => assertEquals(storage.searchSessionMessages("a", of, view(1), "absent", None, 100).hits, Nil))
     cost("readMessageContext, the anchor alone", source ++ List(extent, anchor) ++ last, List(engines, engines, own, own, own, own))(of => storage.readMessageContext("a", of, view(1), Span("m7", 0, 7), 0, 0))
     cost("readMessageContext, 64 bytes a side within the anchor's message", source ++ List(extent, anchor) ++ last, List(engines, engines, own, own, own, own))(of =>
       assertEquals(storage.readMessageContext("a", of, view(1), Span("m7", 500, 507), 64, 64).excerpts.size, 1))
