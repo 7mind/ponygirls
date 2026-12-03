@@ -38,7 +38,11 @@ object StorageWiring:
       .map(database => new ModuleDef { make[JdbcDatabase].fromValue(database) })
   /** The store `config` reaches, as `plan-root-identity` and `migrate-root-identity` use it. */
   def migration(config: Config): Resource[IO,RootMigrationStore] = PostgresRootMigration.resource(config)
-  /** Whether `error` is a failure of the store itself rather than a refusal with a domain code. */
+  /** Whether `error` is a failure of the store itself rather than a refusal with a domain code: the wiring's answer
+    * for the store it selected, which names the stage of a start that fails outside every stage. PostgreSQL's own
+    * failures are the JDBC runtime's and carry no class; the wiring of a store that classifies its failures
+    * (`ponygirls.storage.StorageFailure`) answers for those. Whatever the stage, the line's code is the failure's own:
+    * the class's code for a classified failure (`StartFailure`). */
   def failure(error: Throwable): Boolean = error.isInstanceOf[JdbcFailure]
 
 /** Explicit plugin graph, no native classpath scanning or handwritten constructor

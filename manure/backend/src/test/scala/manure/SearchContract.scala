@@ -340,5 +340,54 @@ abstract class SearchContract(postgres: Boolean) extends FunSuite:
   }}
 
 /** In memory, lexical matching is by whole words and the semantic scan is always exact (see `MemoryMetadata`). */
+  // ---- The store's own failures at the indexing worker (slice S2-PM, design 2.1). ----
+
+  test("the indexing worker over a store that fails its units: a unit of a claimed job refused for another writer is made again at once and the job is published; any other class ends the attempt and leaves the job to a later one; a refused claim costs the job nothing") { run { f =>
+    val configured=modelled(f.config)
+    val stores=f.backend.stores(configured)
+    val faults=new StoreFaults
+    val worker=new SearchWorker(faults.search(stores.search).indexing,Some(embedding),configured.embedding)
+    val search=new Search(stores.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),Some(embedding))
+    /** The artifacts a semantic query finds, and how many wait for the worker. */
+    def found: IO[(Int,Long)] = search.query(f.other,wire.SearchQuery("faultneedle",wire.SearchMode.Semantic,unfiltered,10,None),f.config.apiOrigin)
+      .map(page => (page.hits.size,page.pending))
+    def raises[A](cause: Throwable,work: IO[A]): IO[Unit] = work.attempt.map(result => assertEquals(result.left.toOption,Some(cause)))
+    val conflict=ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.ConflictWithWriter,None)
+    for
+      gate <- Semaphore[IO](1L)
+      artifacts=new Artifacts(stores.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
+      ready=(name: String) => artifacts.init(f.identity,named(name)).flatMap(initialized => artifacts.finish(f.identity,initialized.artifact.id))
+      _ <- f.backend.bootstrap(configured)
+      // One job as the worker makes it when nothing fails: its units, the last of which publishes.
+      _ <- ready("faultneedle one")
+      _ <- faults.units
+      first <- worker.once()
+      units <- faults.units.map(_.size)
+      one <- found
+      _ <- IO { assert(first && units >= 3,s"a job's units: $units"); assertEquals(one,(1,0L)) }
+      // The publication is refused for another writer: made again at once, within the attempt.
+      _ <- ready("faultneedle two")
+      _ <- faults.fail("indexing",conflict,FaultPoint.Refused,units-1)
+      second <- worker.once()
+      begun <- faults.units.map(_.size)
+      two <- found
+      _ <- IO { assert(second); assertEquals(begun,units+1,"the refused unit was not made again once"); assertEquals(two,(2,0L)) }
+      // Every other class at that unit ends the attempt: the job is not published by it, and is left to a later attempt.
+      _ <- StoreFaults.classes.filterNot(_ == conflict).zipWithIndex.traverse_ { (cause,i) => for
+        _ <- ready(s"faultneedle other $i")
+        _ <- faults.fail("indexing",cause,FaultPoint.Refused,units-1)
+        _ <- raises(cause,worker.once())
+        left <- found
+        _ <- IO(assertEquals(left,(2,(i+1).toLong),cause.getMessage))
+      yield () }
+      // A refused claim, whatever the class, gives the worker no job and costs the job nothing: the next claim takes it.
+      _ <- ready("faultneedle claimed")
+      _ <- StoreFaults.classes.traverse_(cause => faults.fail("indexing",cause,FaultPoint.Refused,0) *> raises(cause,worker.once()))
+      claimed <- worker.once()
+      last <- found
+      _ <- IO { assert(claimed); assertEquals(last,(3,3L)) }
+    yield ()
+  }}
+
 final class SearchMemorySuite extends SearchContract(false)
 final class SearchPostgresSuite extends SearchContract(true)

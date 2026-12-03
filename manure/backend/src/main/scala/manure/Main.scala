@@ -51,7 +51,10 @@ object Main extends IOApp:
     case _: java.nio.file.FileSystemException => ("filesystem","file system failure")
     case _: java.io.IOException => ("io","input/output failure")
     case _: IllegalArgumentException => ("configuration","invalid configuration")
-  private def safeFailure(error: Throwable): IO[ExitCode] =
+  /** The cause a failed command reports and the one line it ends with: the stage that failed and the code of the
+    * cause. A failure of the store itself keeps its own code at every stage: the JDBC runtime's, or the class's code
+    * of a classified failure (`unit-too-long`, `unit-too-large`, `conflict-with-writer`, `outcome-unknown`). */
+  private[manure] def failureLine(error: Throwable): (Throwable,String) =
     val (label,port,cause) = error match
       // The other unstaged database work is start-up's initialization unit of work after `schema`; its domain
       // refusals stay raw for Main.resources callers, its own failures are the database's.
@@ -60,7 +63,10 @@ object Main extends IOApp:
     val classified = StartFailure.classify(cause,category)
     val failure = if classified.code == StartFailure.Internal && cause.getClass.getName.startsWith("izumi.") then classified.copy(code = "wiring") else classified
     // Enumerated stage/category and fixed text ONLY. No stack/cause/SQL/path/provider detail.
-    IO { unobserved.settle(Some(cause)); System.err.println(StartFailure.line("manure",label,failure,port)) }.as(ExitCode.Error)
+    (cause,StartFailure.line("manure",label,failure,port))
+  private def safeFailure(error: Throwable): IO[ExitCode] =
+    val (cause,line) = failureLine(error)
+    IO { unobserved.settle(Some(cause)); System.err.println(line) }.as(ExitCode.Error)
   /** IOApp's default prints the stack trace of a failure no fiber observed; one sanitized `background` line instead. */
   private val unobserved = StartFailure.Unobserved(error => System.err.println(StartFailure.line("manure","background",StartFailure.classify(error,category),None)))
   override protected def reportFailure(error: Throwable): IO[Unit] = IO(unobserved.report(error))

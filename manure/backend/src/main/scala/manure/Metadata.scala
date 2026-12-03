@@ -12,6 +12,15 @@ import manure.storage.RootLease
   * quota SUM or session count cannot race with admission/deletion/publication.
   * The search index of the artifacts is part of the same store: `put` and `delete` keep it in step inside the
   * transaction, and [[SearchStore]] is how queries, the indexing worker and start-up reach it.
+  *
+  * '''Failures of the store.''' A unit of work fails with what `body` threw, and then nothing of it exists. A store
+  * may bound how long one unit lasts, the file work inside it included, and how much one unit changes, and it may
+  * fail a unit because another writer committed first: `unit-too-long`, `unit-too-large` and `conflict-with-writer`
+  * (`ponygirls.storage.StorageFailure`), after each of which nothing of the unit exists. Any other failure of the
+  * store leaves the outcome unknown, the whole unit or nothing; `outcome-unknown` is the code of a store that knows
+  * it could not tell. No caller makes a failed unit again in place: a request is answered `503` with `Retry-After`,
+  * an operation of several units is left in the state its crash window defines, a pass of the sweeper ends, a start
+  * ends with one line that carries the failure's code.
   */
 trait Metadata:
   def transaction[A](body: MetadataTxn => A): IO[A]

@@ -21,10 +21,13 @@ private[manure] object ManagementSearchPrincipal:
   * and [[MetadataTxn.delete]] project an artifact in the unit of work that changes it, so nothing here changes an
   * artifact and no caller keeps the two in step.
   *
-  * A unit of work of this port is atomic: what it writes becomes visible to other units of work and durable together
-  * when its effect succeeds, or not at all. It takes no part in the mutual exclusion of metadata transactions and
-  * must not rely on it: every call of a view reads committed data and the unit's own changes, and another unit of
-  * work may end between two calls of one unit (a store may exclude that, none promises it).
+  * A unit of work of this port is atomic: what it writes becomes visible to other units of work together, or not at
+  * all. It fails with what `body` threw, and then nothing of it exists. The store's own failures are those of
+  * [[Metadata]]: after `unit-too-long`, `unit-too-large` and `conflict-with-writer` nothing of the unit exists; any
+  * other failure of the store leaves the outcome unknown, the whole unit or nothing (`outcome-unknown` where the
+  * store knows it could not tell). It takes no part in the mutual exclusion of metadata transactions and must not
+  * rely on it: every call of a view reads committed data and the unit's own changes, and another unit of work may end
+  * between two calls of one unit (a store may exclude that, none promises it).
   */
 trait SearchStore:
   /** Runs `body` once as the unit of work of one query, over the accounts, the index and the snapshots of the store.

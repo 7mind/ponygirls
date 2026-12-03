@@ -1,6 +1,7 @@
 package manure
 
 import cats.effect.IO
+import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.Files
@@ -344,6 +345,113 @@ abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
     _ <- f.artifacts.delete(f.identity,a.artifact.id)
     _ <- IO(assertEquals(Files.readString(sentinel),"untouched"))
   yield () }}
+
+  // ---- The store's own failures at the callers of this service (slice S2-PM, design 2.1). ----
+
+  /** The fixture's service over a store that fails the units a case names ([[StoreFaults]]), with a gate of its own. */
+  private def failing(f: BackendFixture): IO[(StoreFaults,Artifacts)] = Semaphore[IO](1L).map { gate =>
+    val faults = new StoreFaults
+    (faults,new Artifacts(faults.metadata(f.metadata),f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults))
+  }
+  private def raises[A](failure: Throwable,work: IO[A]): IO[Unit] = work.attempt.map(result => assertEquals(result.left.toOption,Some(failure)))
+  private def stored(f: BackendFixture,id: String): IO[Option[UploadState]] = f.metadata.transaction(_.artifact(id).map(_.state))
+  private def live(f: BackendFixture,id: String): Boolean = Files.isDirectory(f.rootPath.resolve("live").resolve(id))
+  /** An upload with all its bytes, not finished. */
+  private def staged(f: BackendFixture): IO[Artifact] = for
+    initialized <- f.artifacts.init(f.identity,request())
+    _ <- f.artifacts.putChunk(f.identity,initialized.artifact.id,"資料/file.txt",0,bytes,SecretCodec.sha256(bytes))
+  yield initialized.artifact
+  test("a unit of a publication that the store fails leaves the state its crash window defines, whatever the class: nothing is made again in place, and the next finish completes it") { run { f => failing(f).flatMap { (faults,service) => for
+    _ <- StoreFaults.classes.traverse_ { failure => for
+      // The unit that marks the artifact as publishing is refused: nothing of it exists, and the upload is as it was.
+      a <- staged(f)
+      _ <- faults.fail("metadata",failure,FaultPoint.Refused,1)
+      _ <- raises(failure,service.finish(f.identity,a.id))
+      refused <- stored(f,a.id)
+      _ <- IO { assertEquals(refused,Some(UploadState.Uploading),failure.failureClass.code); assert(!live(f,a.id)) }
+      first <- service.finish(f.identity,a.id)
+      // The unit that marks it ready is refused: it stays publishing with its tree published; the next finish recovers
+      // it and answers the conflict once.
+      b <- staged(f)
+      _ <- faults.fail("metadata",failure,FaultPoint.Refused,2)
+      _ <- raises(failure,service.finish(f.identity,b.id))
+      marked <- stored(f,b.id)
+      _ <- IO { assertEquals(marked,Some(UploadState.Publishing),failure.failureClass.code); assert(live(f,b.id)) }
+      _ <- fails("state-conflict",service.finish(f.identity,b.id))
+      second <- service.finish(f.identity,b.id)
+      _ <- IO(assertEquals((first.state,second.state),(UploadState.Ready,UploadState.Ready),failure.failureClass.code))
+    yield () }
+    // The same two units kept their work and the store's answer was lost: the outcome is unknown, here the whole unit.
+    c <- staged(f)
+    _ <- faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,1)
+    _ <- raises(StoreFaults.unknown,service.finish(f.identity,c.id))
+    marked <- stored(f,c.id)
+    _ <- IO { assertEquals(marked,Some(UploadState.Publishing)); assert(!live(f,c.id)) }
+    _ <- fails("state-conflict",service.finish(f.identity,c.id))
+    recovered <- service.finish(f.identity,c.id)
+    d <- staged(f)
+    _ <- faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,2)
+    _ <- raises(StoreFaults.unknown,service.finish(f.identity,d.id))
+    answered <- service.finish(f.identity,d.id)
+    _ <- IO { assertEquals((recovered.state,answered.state),(UploadState.Ready,UploadState.Ready)); assert(live(f,c.id) && live(f,d.id)) }
+  yield () }}}
+  test("a deletion that the store fails leaves the artifact as it was, or deleted with its trees left to the cleaner; a pass of the sweeper ends at the deletion that failed, and the next pass makes it") { run { f => failing(f).flatMap { (faults,service) => for
+    _ <- StoreFaults.classes.traverse_ { failure => for
+      a <- uploaded(f)
+      _ <- faults.fail("metadata",failure,FaultPoint.Refused,0)
+      _ <- raises(failure,service.delete(f.identity,a.id))
+      kept <- f.artifacts.info(f.identity,a.id)
+      _ <- IO { assertEquals(kept.state,UploadState.Ready,failure.failureClass.code); assert(live(f,a.id)) }
+      _ <- service.delete(f.identity,a.id)
+      _ <- fails("not-found",service.delete(f.identity,a.id))
+      _ <- IO(assert(!live(f,a.id)))
+    yield () }
+    // The deletion kept its work and the answer was lost: the artifact is gone, its trees are the cleaner's.
+    b <- uploaded(f)
+    _ <- faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,0)
+    _ <- raises(StoreFaults.unknown,service.delete(f.identity,b.id))
+    _ <- fails("not-found",service.delete(f.identity,b.id))
+    _ <- IO(assert(live(f,b.id)))
+    _ <- service.sweep()
+    _ <- IO(assert(!live(f,b.id)))
+    // The sweeper, over two expired artifacts: the first deletion is refused.
+    _ <- StoreFaults.classes.traverse_ { failure => for
+      x <- f.artifacts.init(f.identity,request().copy(expiresInSeconds=Some(60)))
+      y <- f.artifacts.init(f.identity,request().copy(expiresInSeconds=Some(60)))
+      _ <- IO { f.clock.now += 61 }
+      _ <- faults.units
+      _ <- faults.fail("metadata",failure,FaultPoint.Refused,1)
+      _ <- raises(failure,service.sweep())
+      begun <- faults.units
+      left <- Vector(x,y).traverse(i => stored(f,i.artifact.id))
+      _ <- IO {
+        assertEquals(begun.size,2,failure.failureClass.code + ": the pass went on after the deletion that failed: " + begun)
+        assertEquals(left.map(_.nonEmpty),Vector(true,true),failure.failureClass.code)
+      }
+      removed <- service.sweep()
+      _ <- IO(assertEquals(removed,2,failure.failureClass.code))
+    yield () }
+  yield () }}}
+  test("what a client sends again after a unit of unknown outcome that did commit: a chunk is acknowledged again on its one receipt, and a second init makes a second upload beside the first") { run { f => failing(f).flatMap { (faults,service) => for
+    a <- f.artifacts.init(f.identity,request())
+    sha = SecretCodec.sha256(bytes)
+    _ <- faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,0)
+    _ <- raises(StoreFaults.unknown,service.putChunk(f.identity,a.artifact.id,"資料/file.txt",0,bytes,sha))
+    again <- service.putChunk(f.identity,a.artifact.id,"資料/file.txt",0,bytes,sha)
+    receipts <- f.metadata.transaction(_.receipts(a.artifact.id,"資料/file.txt"))
+    _ <- IO { assertEquals(again,bytes.length.toLong); assertEquals(receipts,Vector(Receipt(a.artifact.id,"資料/file.txt",0,bytes.length,sha))) }
+    before <- f.metadata.transaction(tx => (tx.reservation,tx.sessions(None)))
+    _ <- faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,0)
+    _ <- raises(StoreFaults.unknown,service.init(f.identity,request()))
+    second <- service.init(f.identity,request())
+    after <- f.metadata.transaction(tx => (tx.reservation,tx.sessions(None)))
+    _ <- IO(assertEquals(after,(before._1+2*bytes.length,before._2+2)))
+    // The upload nobody continues leaves with the idle sweep, its reservation with it.
+    _ <- IO { f.clock.now += f.config.limits.incompleteSessionTtl+1 }
+    removed <- service.sweep()
+    left <- f.metadata.transaction(tx => (tx.reservation,tx.sessions(None)))
+    _ <- IO { assertEquals(removed,3); assertEquals(left,(0L,0L)) }
+  yield () }}}
 
 final class ArtifactsMemorySuite extends ArtifactsContract(false)
 final class ArtifactsPostgresSuite extends ArtifactsContract(true)
