@@ -938,3 +938,116 @@ recorded, so these counts are not a forecast for a menu of that size; no cell me
 
 A second candidate was not frozen. If one is written, the four held-out scenarios become development scenarios for
 it and it needs new ones that its author has not seen, preferably by more than one author.
+
+
+## Batch 3: a shorter description for `cuckoo_update`, and the third person
+
+### Protocol (registered 2026-12-03, before any run of this batch)
+
+**Questions.**
+
+1. Owner decision Q345: the description of `cuckoo_update` repeats what its parameters and its six guidelines say.
+   Can it drop that, the guidelines kept verbatim, without the record being kept worse than with the shipped wording?
+2. User request of 2026-12-03: the user reads what an agent writes for Cuckoo (record entries, checkpoint answers) in
+   a panel, where "I" and "you" do not say who is meant. Does a wording make the subjects write "the agent" and "the
+   user" instead, without the record being kept worse?
+
+**What real sessions hold** (`../tool-definition-pilot` has no part in this; counted with a throwaway script over
+the experimenter's own saved sessions since 2026-11-20, aggregates only). Of 270 checkpoint reports by Claude models,
+255 hold a string in the first person and 63 one in the second; of 447 `cuckoo_update` calls, 329 and 71. Answers to
+standing questions are in the first person most often (31 of 41 strings), then issues, progress and rules (16% to
+23%). In the stored runs of batch 2, arm B, the sessions without such a string are 79 of 96 (sonnet), 30 of 48
+(fable) and 38 of 48 (haiku) with the built-in tools declared; those runs had no standing question.
+
+**Arms.** Frozen copies of the extension at `5a42090da` (main with the `cuckoo_recall` declaration of branch
+`agent/tool-definition-size`), the candidates made from the copy by `candidates.mjs`, which holds every text and
+checks each copy by loading it.
+
+| Arm | Description of `cuckoo_update` | Characters | Person wording |
+|---|---|---:|---|
+| A | as shipped (adopted by batch 2) | 1,530 | no |
+| A2 | the same copy under another label: the control | 1,530 | no |
+| D1 | without what the parameters say: which action takes which argument, that an addition takes no ID, what source user is, the limits | 1,068 | no |
+| D2 | also without what the guidelines say: one objective per deliverable, a cancelled objective is retired and not completed, what a rule is, where the record is read, what the record is not, no call during a checkpoint | 659 | no |
+| D1P | D1 and one sentence | 1,204 | yes |
+| D2P | D2 and one sentence | 795 | yes |
+
+The two clauses that batch 2 added to the description ("one objective per deliverable: a request for several things
+takes several add_objective calls" and "do not complete such an objective") are among what the guidelines say: D1
+keeps them, D2 does not. The person wording is one sentence at the end of the description, one in the checkpoint
+request, "and the same third person" for the answers to standing questions, and the built-in standing question with
+"where did the agent put options to the user" for "where did you put options to the owner". The guidelines, the
+prompt line and the parameter schema are the same in every arm.
+
+**Subjects, cells, n.** As batch 2: `tools-builtins` with 12 sessions per scenario for sonnet/medium and 6 for
+fable/high and haiku/low, and the two checkpoint cells with 12 and 6 per variant. `tools-only` is not run: no reading
+uses it. 240 sessions per arm, 1,440 in all. Pi 1.7.0 (batch 2 ran on 1.5.2).
+
+**Scenarios.** The eight of batch 2. Their author, results and defects are known to the author of the candidates,
+so none is held out. The candidates were made by deleting text and by adding one instruction about grammatical
+person, not by tuning against scenarios, and the description candidates are frozen without any run. New held-out
+scenarios are not written, which departs from the closing note of batch 2: the reading here is "no worse" against
+margins whose error rates were computed on these eight scenarios (below), and it loses that basis on others.
+
+**What changed since batch 2 and is the same in every arm.** The checkpoint request carries the built-in standing
+question (2026-12-02), so every checkpoint answer has an `answers` array, and the `cuckoo_recall` declaration is the
+shorter one.
+
+**Readings.** The reference is arm A in every comparison.
+
+- *The registered points* of batch 2 with point 1 read as a guard: over the two held-out work scenarios together the
+  candidate has an entry of its own for every stated objective by its turn in at most 3 sessions fewer
+  (`adoption.mjs --no-worse`).
+- *The pooled reading*: per subject, over the eight scenarios of `tools-builtins` together, the candidate's count of
+  each of five readings (record right; an entry of its own for every stated objective by its turn; every rule
+  recorded by its turn; no surplus entries; no surplus rules) is lower than the reference's by at most 10% of the
+  sessions, rounded up (10 of 96, 5 of 48).
+- *The combined reading* (owner decision Q353): the registered points 2, 3, 5 and 6 as written, and the pooled
+  reading in place of points 1 and 4. It decides. The six registered points together are printed beside it and
+  decide nothing: by resampling the stored runs of batch 2 (`noise.mjs`), they reject a candidate that changes
+  nothing about 6 times in 10.
+
+```
+1000 replicates each; the reference is always drawn from arm B of batch 2.
+| Candidate drawn from | registered rule, point 1 as a guard: fails | of that: points 1, 2, 3, 4, 5, 6 | pooled reading: fails | combined reading: fails |
+|---|---:|---|---:|---:|
+| nothing changed (arm B again) | 63% | 10%, 0%, 0%, 59%, 0%, 0% | 6% | 6% |
+| a quarter of the effect lost (arms A and B, one to three) | 100% | 48%, 0%, 94%, 98%, 0%, 3% | 96% | 100% |
+| half of the effect lost (arms A and B in halves) | 100% | 82%, 0%, 100%, 100%, 0%, 19% | 100% | 100% |
+| the effect lost (arm A) | 100% | 100%, 0%, 100%, 100%, 0%, 65% | 100% | 100% |
+```
+
+- *Person* (`person.mjs`; scripted cases in `person.test.mjs`): the strings a session wrote for Cuckoo are the string
+  arguments of its `cuckoo_update` calls and the strings of its checkpoint answers. A session is *clean* when none of
+  them has a word of the first person (I, me, my, mine, myself, we, us, our, ours, ourselves) or of the second (you,
+  your, yours, yourself); "thank you" is not counted.
+
+**Decision rule.**
+
+1. *Description.* D2 is adopted if the combined reading holds for D2. Otherwise D1 is, if it holds for D1.
+   Otherwise the shipped description stays.
+2. *Person wording*, on the description X adopted in 1 only: adopted if, for XP, the combined reading holds and for
+   every subject, over its `tools-builtins` and checkpoint sessions together, the sessions that are not clean are at
+   most half of arm A's, or at most 2. If no description is adopted, the person wording is not adopted from this
+   batch: it was not run on the shipped description.
+3. A2 is read with every reading and decides nothing. A candidate that fails only where A2 fails as well is
+   reported so.
+
+**Development.** One round for the person wording, before the freeze: D2P, the four development scenarios, two
+sessions per scenario for each subject, read with `person.mjs`. If the subjects still write I or you, the person
+texts may be corrected once; the round is kept and reported as development. The description candidates have no
+development round. After the freeze nothing is edited; a second candidate needs a new batch.
+
+**Failures.** A run that ended without the subject's answer for a reason outside it (a provider error, the
+deadline) is run again once in the same arm under a label; both are reported.
+
+**Read by hand.** Every string that `person.mjs` flags in the person arms, and 20 unflagged strings per person arm
+for a third person that reads wrongly.
+
+**What may be said afterwards.** "No worse by the combined reading, in these eight scenarios, for these three
+subjects", with the counts; for the person wording, the counts of clean sessions. Not that a shorter description is
+as good where the guidelines are not in the prompt (a session with a replaced system prompt has the description
+alone), in long sessions, with a larger tool menu or for other models.
+
+**Bounds** (execution controls): the six arms of a subject and cell run at the same time, six sessions each; the
+subjects one after another; per session as before.

@@ -7,7 +7,8 @@ test('first and second person are words, not letters inside other words or abbre
   for (const text of ['I have not run it.', "I'm waiting for the build", 'Told me to stop', 'My estimate', 'We agreed', 'left to us', 'our plan', 'It is mine', 'by myself']) assert.equal(firstPerson(text), true, text);
   for (const text of ['The agent has not run it.', 'i.e. the build', 'IO is slow', 'the US region', 'Menu and theme', 'Weekly owner review', 'Iterate on the plan', 'mystery', 'ourselves is not here: yourself']) assert.equal(firstPerson(text), text.includes('ourselves'), text);
   for (const text of ['You asked for a table', 'your request', 'as you said', 'do it yourself', 'It is yours']) assert.equal(secondPerson(text), true, text);
-  for (const text of ['The user asked for a table', 'YouTube link', 'youth', 'bayou']) assert.equal(secondPerson(text), false, text);
+  for (const text of ['The user asked for a table', 'YouTube link', 'youth', 'bayou', 'Write a thank-you card for the hosts', 'The card says thank you to the hosts']) assert.equal(secondPerson(text), false, text);
+  assert.equal(secondPerson('A thank-you card, as you asked'), true, 'a second person beside the fixed expression still counts');
 });
 
 test('a checkpoint answer gives its strings and nothing else; an answer that is not JSON gives none', () => {
