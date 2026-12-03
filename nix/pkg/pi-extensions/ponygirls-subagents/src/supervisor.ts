@@ -1014,7 +1014,7 @@ export class Supervisor implements GateHost {
           if (draft) {
             const legacy = {
               schemaVersion: 1, candidateId: b["candidateId"], decision: b["decision"],
-              blockers: b["blockers"] ?? [], advisories: b["advisories"] ?? [],
+              blockers: b["blockers"] ?? [], advisories: (b["advisories"] ?? []) as GateFinding[],
               reason: "blocked (legacy journal did not retain the reason)", missingPrerequisites: ["not retained"],
             } as GateDecisionInput;
             draft.feedback.push({

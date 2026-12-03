@@ -105,10 +105,15 @@ export interface GateFinding {
   evidenceRefs: string[];
 }
 
+/**
+ * A verdict as the gate records it. Optional: the answer text `reason` of an approval and of a revision, and
+ * the `advisories` of a blocked verdict (not empty when present). A record written before the gate kept them
+ * has neither, whatever its reviewer sent.
+ */
 export type GateDecisionInput =
-  | { schemaVersion: 1; candidateId: string; decision: "approve"; advisories: GateFinding[] }
-  | { schemaVersion: 1; candidateId: string; decision: "revise"; blockers: [GateFinding, ...GateFinding[]]; advisories: GateFinding[] }
-  | { schemaVersion: 1; candidateId: string; decision: "blocked"; reason: string; missingPrerequisites: [string, ...string[]] };
+  | { schemaVersion: 1; candidateId: string; decision: "approve"; advisories: GateFinding[]; reason?: string }
+  | { schemaVersion: 1; candidateId: string; decision: "revise"; blockers: [GateFinding, ...GateFinding[]]; advisories: GateFinding[]; reason?: string }
+  | { schemaVersion: 1; candidateId: string; decision: "blocked"; reason: string; missingPrerequisites: [string, ...string[]]; advisories?: [GateFinding, ...GateFinding[]] };
 
 export type GateTerminalOutcome =
   | "succeeded"
@@ -321,13 +326,22 @@ export function validateGateDecision(
     }
     return { ok: true, findings: list as GateFinding[] };
   };
+  // The answer text of an approval and of a revision is kept as given, as the last key; an empty one is no text.
+  const checkAnswerText = (): { ok: true; kept: { reason?: string } } | { ok: false; error: ReturnType<typeof err> } => {
+    const reason = d["reason"];
+    if (reason === undefined || reason === "") return { ok: true, kept: {} };
+    if (typeof reason !== "string") return { ok: false, error: err("GATE_PROTOCOL_ERROR", "reason must be a string") };
+    return { ok: true, kept: { reason } };
+  };
   if (d["decision"] === "approve") {
     // An empty list of blockers says what the absent key says; the recorded approval has no such key either way.
     const blockers = d["blockers"];
     if (blockers !== undefined && !(Array.isArray(blockers) && blockers.length === 0)) return { ok: false, error: err("GATE_PROTOCOL_ERROR", "approve must not carry blockers") };
     const advisories = checkFindings(d["advisories"] ?? [], "advisories");
     if (!advisories.ok) return advisories;
-    return { ok: true, decision: { schemaVersion: 1, candidateId: assignedCandidateId, decision: "approve", advisories: advisories.findings } };
+    const answer = checkAnswerText();
+    if (!answer.ok) return answer;
+    return { ok: true, decision: { schemaVersion: 1, candidateId: assignedCandidateId, decision: "approve", advisories: advisories.findings, ...answer.kept } };
   }
   if (d["decision"] === "revise") {
     const blockers = checkFindings(d["blockers"] ?? [], "blockers");
@@ -337,9 +351,11 @@ export function validateGateDecision(
     }
     const advisories = checkFindings(d["advisories"] ?? [], "advisories");
     if (!advisories.ok) return advisories;
+    const answer = checkAnswerText();
+    if (!answer.ok) return answer;
     return {
       ok: true,
-      decision: { schemaVersion: 1, candidateId: assignedCandidateId, decision: "revise", blockers: blockers.findings as [GateFinding, ...GateFinding[]], advisories: advisories.findings },
+      decision: { schemaVersion: 1, candidateId: assignedCandidateId, decision: "revise", blockers: blockers.findings as [GateFinding, ...GateFinding[]], advisories: advisories.findings, ...answer.kept },
     };
   }
   if (typeof d["reason"] !== "string" || !d["reason"]) {
@@ -351,6 +367,9 @@ export function validateGateDecision(
   for (const p of d["missingPrerequisites"] as unknown[]) {
     if (typeof p !== "string" || !p) return { ok: false, error: err("GATE_PROTOCOL_ERROR", "missingPrerequisites must be nonempty strings") };
   }
+  // A blocked verdict's advisories pass the check an approval's pass and are kept as the last key; an empty list is none.
+  const advisories = checkFindings(d["advisories"] ?? [], "advisories");
+  if (!advisories.ok) return advisories;
   return {
     ok: true,
     decision: {
@@ -359,6 +378,7 @@ export function validateGateDecision(
       decision: "blocked",
       reason: d["reason"] as string,
       missingPrerequisites: d["missingPrerequisites"] as [string, ...string[]],
+      ...(advisories.findings.length > 0 ? { advisories: advisories.findings as [GateFinding, ...GateFinding[]] } : {}),
     },
   };
 }
