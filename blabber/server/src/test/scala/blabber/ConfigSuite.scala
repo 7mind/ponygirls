@@ -341,4 +341,13 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(startFailure("check-config", configured.toString), (cats.effect.ExitCode.Error,
       "blabber failure stage=web-root code=config error=ConfigFault message=\"invalid configuration: webRoot: linked.txt is a symbolic link\"\n"))
   }
+
+  test("limits.recipients is admitted up to 256 and limits.participantsPerRoom up to 1 024, each refused one above: the two bounds are Limits.MaxRecipients and Limits.MaxParticipantsPerRoom, from which the storage on ClickHouse counts what a message weighs") {
+    assertEquals((Limits.MaxRecipients, Limits.MaxParticipantsPerRoom), (256, 1024))
+    def limits(member: String, value: Int): Json = change(List("limits", member), Some(Json.fromInt(value)))
+    assertEquals(Config.load(write(limits("recipients", 256))).limits.recipients, Limits.MaxRecipients)
+    assertEquals(refused(limits("recipients", 257)), "invalid configuration: limits.recipients")
+    assertEquals(Config.load(write(limits("participantsPerRoom", 1024))).limits.participantsPerRoom, Limits.MaxParticipantsPerRoom)
+    assertEquals(refused(limits("participantsPerRoom", 1025)), "invalid configuration: limits.participantsPerRoom")
+  }
 }
