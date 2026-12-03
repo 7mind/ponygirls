@@ -3013,11 +3013,22 @@ every unit that writes, the imperative and the indexing dispatcher, and the clea
 store and stays a unit that may write, asking for `ids`: it removes every tree no artifact names, so it must be
 ordered after every unit that could name one. A page of `due` or of `ids` is shorter than asked only when nothing
 that has to be answered follows; the sweeper's unit for an id reads the artifact again and judges it by its own
-clock, as before. A pass deletes what was due when its page was read. What becomes due during a pass (an expiry
-that passes after the page) is deleted by that pass or by the next, by the store's choice: PostgreSQL, which
-answers every id, has it judged in that pass, as at the base; a store that answers only what may be due answers
-it at the next pass (the design's 2.2). It is refused to every reader from its expiry on either way, whatever the
-sweeper has done; a case crosses an expiry after the page on both.
+clock, as before. A pass deletes what was due when its page was read and still is when its unit judges it. What
+becomes due during a pass (an expiry that passes after the page) is deleted by that pass or by the next, by the
+store's choice: PostgreSQL, which answers every id, has it judged in that pass, as at the base; a store that
+answers only what may be due answers it at the next pass (the design's 2.2). It is refused to every reader from
+its expiry on either way, whatever the sweeper has done; a case crosses an expiry after the page on both.
+
+**An upload that received a chunk after its page was read** (the third review's required change, ruled as
+designed: no line of the sweep changed). The unit judges an upload's idleness by its own clock as well. Such an
+upload is kept while, at its unit, it has not been idle for `incompleteSessionTtl` since that chunk, and it is
+deleted in the same pass when it has, which takes a pass held up between the page and the unit for longer than
+the idle time. The design's 2.2 says no more than this ("That unit still reads the artifact again and judges it
+by its own clock"), and the base's sweep has the same line, so PostgreSQL does it today. Two cases hold the two
+halves, on PostgreSQL, in memory and on the memory store that answers only what may be due: the one that
+existed, in which the pass goes on at once and the upload is kept, and one in which the clock is moved on after
+the chunk, by the idle time itself (kept: idle is more than that) and by a second more (deleted in that pass,
+with its trees).
 
 ### 14.3 The sentences
 
@@ -3114,16 +3125,14 @@ and `PostgresAdmissionSuite`. A case of these suites may make no database or sev
 by marks in the server's log: a JUnit run listener, added to the test sources for the trace's own sbt run and not
 part of the tree, sends one statement before and after each case. A unit is a transaction with the two statements
 the pool sends at its checkout. The base was traced twice before any line changed: 228 cases, 10 162 units, 226
-cases identical and 2 with the same statements in another order inside the transactions of start-up's `reproject`
-(artifact ids are random). Base against the slice, in every run, before and after each merge of the integration
-branch: 2 or 3 cases, as the random ids fall, have the same statements in another order, inside a transaction of
-`reproject` or among units that follow the order of the artifacts' ids (the base's two, and in some runs one more
-case that reprojects several artifacts); every other
-case but four, 221 or 222, is identical in units, sessions and order; **4 cases have 7 units added, each
-`BEGIN; SELECT pg_advisory_xact_lock; SELECT * FROM ponygirls_account_users; ROLLBACK` directly before the
-transaction that was there, which follows unchanged**; nothing else; 24 cases only in the slice. The grants'
-sweep is one transaction of two `DELETE … WHERE expires_at_value<=$1` in every case, as at the base. The evidence's
-index names the traced commit, which is the delivered one. The 7: in
+cases identical and 2 with the same statements in another order (below). Base against the slice, in every run,
+before and after each merge of the integration branch: 2 or 3 cases have the same statements in another order
+(below); every other case but four, 221 or 222, is identical in units, sessions and order; **4 cases have 7 units
+added, each `BEGIN; SELECT pg_advisory_xact_lock; SELECT * FROM ponygirls_account_users; ROLLBACK` directly
+before the transaction that was there, which follows unchanged**; nothing else; 26 cases only in the slice at
+`363a3cb7f` (22 at the first delivery, 24 after the first round's repair), and one more with the follow-up's
+case of 14.2. The grants' sweep is one transaction of two `DELETE … WHERE expires_at_value<=$1` in every case,
+as at the base. The evidence's index names the traced commits. The 7: in
 `AccountsContract`, "password replacement invalidates sessions, not API tokens …" (2), "a session or an issued
 token is judged against the directory presented with it …" (1) and G3+'s "an issued token's credential is judged
 by its owner, its id and its digest …" (1); in `AccountHttpContract`, "password-hash files are read again in every
@@ -3132,22 +3141,70 @@ such unit (no moved read is the first to meet the change there), and the last tw
 `PostgresAdmissionSuite`'s two cases of the sweep's re-read are identical, and no unit is added by the operations
 in parts.
 
+**The added unit is as long as what a unit reads before it judges a credential.** It is the two statements above
+in all 7, and in the 4 of the slice's own case of `AccountsContract`. Two other lengths follow from the code, and
+the comparison allows any and lists each unit with its statements. A query's unit takes no metadata lock, so
+there the transaction is the read of the fingerprints alone: one statement, which the slice's own case of
+`SearchPostgresSuite` shows. And on the content routes `Artifacts.authorized` reads the artifact, and the grant
+where one is presented, before it asks for the credential, so there the rolled-back transaction holds those
+reads too: the lock, the artifact, the grant and the fingerprints for a fetch with a grant of an internal
+artifact (four statements), the lock, the artifact and the fingerprints with a management identity alone
+(three). This last is read from the code: no traced case has a content request as the first moved read to meet
+a changed directory.
+
+**The cases with the same statements in another order** are three cases of the base, two or three of them in a
+run, as the artifacts' random ids fall. `compare-cases.py` now prints, under a case that only one of its two
+weakest comparisons holds, the units that are not at their place, with their lines in the two traces and what
+each begins with, and lists those cases at its end, so that a comparison says by itself what follows
+(`followup-1/trace/`).
+
+| Case | What is in another order | Where |
+|---|---|---|
+| `IndexingPreferenceSearchPostgresSuite`, "producer opt-out hides retained and new search content …" | one or both of: the artifacts inside one step of start-up's `reproject` (the transaction that begins with the page of `artifacts`); two units of the indexing worker that accept the vectors of two jobs, each in the other's place, since a pass of the worker claims the job whose source has the lowest id | the base against itself (both); every run against the slice |
+| `SearchPostgresSuite`, "start-up's reprojection changes no result and may be repeated …" | the artifacts inside four steps of `reproject` | the base against itself; six of the eight runs against the slice |
+| `SearchPostgresSuite`, "lexical/semantic/hybrid apply all exact metadata filters before counts and bounded selection" | not `reproject`: the unit in which the case itself publishes every due job (`publish` of `SearchContract`: one unit of the worker's index that claims, accepts and publishes until no job is due). Its two jobs change places | four of the eight runs against the slice, the one at `363a3cb7f` among them; not the base against itself |
+
+The third was read in the two traces at the lines the third review gave. In the base's (run 1) the unit is the
+transaction of lines 65631 to 65773, in that of `363a3cb7f` the one of lines 78833 to 78975. Its three claims
+stand at the same places in both (604, then 705 or 643, then 744 lines from the case's start; the third finds
+nothing due), and between them a job of 97 statements from its claim to the release of its savepoint, with 35
+vectors accepted, and a job of 35, with 4: in that order in the base's trace and the other way round at
+`363a3cb7f`. The claim takes the source with the lowest
+id (`ORDER BY s.id … LIMIT 1`), and the two artifacts' ids are drawn at random. Outside that transaction the two
+traces of the case are equal line for line. The base drew the same order in both of its runs, so its control
+does not show the case; a control of one tree that does is the pair of traces of `5f792f860` and `363a3cb7f`,
+whose trees under `manure/`, `shared/` and the build are the same: four cases in another order, this one among
+them, with the two above and one of the slice's own (the sweeper's pass, whose units follow the ids).
+
 ### 14.8 Cases, existing test files, mutations
 
-Manure's backend lane: 34 suites and 533 cases before, 46 and 854 after (the eleven shared legs, `GateSuite`, and
-the cases of 14.1 to 14.6 on each leg; the cases of a later part are the in-memory legs' alone). In the suite files that existed, five lines of the base are gone: one
-import of `AccountHttpContract`, and the four signatures of `PostgresAdmissionSuite`'s `SweepTrace` that answer
+Manure's backend lane: 34 suites and 533 cases before, 46 and 857 after (the eleven shared legs, `GateSuite`, and
+the cases of 14.1 to 14.6 on each leg; the cases of a later part are the in-memory legs' alone; 854 before the
+follow-up of the third review, which added one case on three legs). In the suite files that existed, six lines of
+the base are gone: one import of `AccountHttpContract`, one of `ArtifactsContract` (`cats.effect.IO` became
+`cats.effect.{Deferred,IO}`), and the four signatures of `PostgresAdmissionSuite`'s `SweepTrace` that answer
 `Boolean` now. Everything else there is added: the cases, and one member, `read`, in each double that implements
 `Metadata` with a transaction of its own (three inside cases of `AccountsContract`, three helpers of
 `AccountHttpContract`, one of `HttpContract`, `SweepTrace`), delegating to that double's `transaction`, so that
 what a case counts or observes is what it counted. `SweepTrace` also answers `ids` and `due`; its `due` observes
 the page through `artifacts`, the statement PostgreSQL's `due` sends, since its cases assert the page's artifacts.
-No case's arrangement or assertion changed. 40 mutations of main sources, each failing a case and taken back: 27
+No case's arrangement or assertion changed. Of the cases this slice had added, the follow-up changed one line:
+in the matrix of later units of `AccountsContract` the replacing sign-in's new session is read with `tryGet` and
+asserted to be there, so that a sign-in that failed fails the case by that assertion and cannot make it wait. It
+added to the same case the one-time grants that nobody redeemed: three of each credential that is ended in parts
+(a revoked token, a session signed out, a session replaced), of which the one that is still stored after the
+deciding unit is refused at its redemption. 44 mutations of main sources, each failing a case and taken back: 27
 of the first delivery (5 of 14.1, 7 of 14.2, 6 of 14.4, 3 of 14.5, 6 of 14.6) and 10 of the first round's repair
 (the cutoff, the later part's line and what it discards, the wiring's failure type, a later unit made again in
 place, and the three behaviours pinned as designed) and 3 of the second's (a reader served a file after its
 artifact's expiry, a replacing sign-in whose later parts ask for the new session's grants, a recovering finish
-that raises what its recovery raised) (`mutations/summary.txt`).
+that raises what its recovery raised) and 4 of the follow-up (the sweeper's unit judging an upload's idleness by
+the page's reading of the clock, and never deleting an upload that was active since the page: each fails the new
+case of 14.2 on its three legs and not the one that existed; a redemption that does not ask for the credential,
+which fails the new assertion and no case of the in-memory suites of `ArtifactsContract` and `HttpContract`, on
+which it was run as well; a replacing sign-in that fails when a later part fails, which fails its case by the
+new assertion and without a wait)
+(`mutations/summary.txt`, `followup-1/mutations/`).
 
 ### 14.9 Found, and not changed
 
@@ -3179,3 +3236,21 @@ that raises what its recovery raised) (`mutations/summary.txt`).
   services, the hand-built starts included, take the wiring's `LaterParts` and the leg's gate; the shape of
   `Artifacts` over a `Gate` without `LaterParts`, which only this slice's lines used, is gone. S2-MT rewrites the
   fixture and removes the two that are left.
+
+### 14.10 Follow-up of the third review (slice S2-PM-2, 2026-12-03)
+
+The third candidate, `363a3cb7f`, was approved by one review family with three advisories; the other required one
+change and gave one advisory. The integrator ruled on the five. No line of main code changed but comments; what
+changed is cases, sentences and two numbers.
+
+- **The required change, an upload that is idle again within a pass: as designed.** The review's rubric had said
+  that a pass never deletes an upload that received a chunk after its page was read. That is more than the
+  design's 2.2 says, and more than PostgreSQL does at the base. The sweep is as it was; the ruled behaviour, the
+  case that pins it and the sentences of `Artifacts.sweep` and of `due` are in 14.2.
+- **A one-time grant that nobody redeemed** is refused at its redemption after its credential was ended in parts,
+  while it is still stored: the redemption asks for the credential, as a fetch with a content grant does (14.8).
+  Before this the cases of an operation in parts held it for content grants alone.
+- **The replacing sign-in's case** cannot wait for a session that a failed sign-in never made (14.8).
+- **What the outputs show** (14.7, 14.8): 26 cases only in the slice, six lines of the base gone from the suite
+  files that existed, the third case with its statements in another order named for what it is, and the lengths
+  the added unit has where a unit reads before it judges a credential.
