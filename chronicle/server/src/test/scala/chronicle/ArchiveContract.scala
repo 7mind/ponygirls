@@ -851,6 +851,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         // epoch, at either of the two writes (a new row does not: it is no change of a user). A login is unique among
         // the users (`ch_users.login`): the store refuses a second one.
         val declared=declaration.users
+        // The declaration's rule, before a user is written: as PostgresLifecycle applies it.
+        DeclaredDirectoryRule(declared.map(user => user.id -> user.login))
         users.keys.toList.foreach(id => if(users(id).enabled) { users(id)=users(id).copy(enabled=false); secured() })
         declared.foreach { user =>
           if(users.exists((id,known) => id!=user.id && known.login==user.login)) throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException("the in-memory archive holds each login once"))

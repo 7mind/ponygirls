@@ -161,7 +161,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       }
     }
   }
-  def accountPlane: Resource[IO,AccountPlane] = AccountPlane.resource(config,auth.accounts,auth.clock)
+  def accountPlane: Resource[IO,AccountPlane] = AccountPlane.resource(auth.accounts,auth.declared,auth.clock)
   private def relativeAccountPath(r: Request[IO]): Option[String] =
     Some(r.uri.path.renderString).filter(_.startsWith(Http.accountPrefix+"/")).map(_.stripPrefix(Http.accountPrefix))
   def routes(ws: WebSocketBuilder2[IO],plane: AccountPlane): HttpRoutes[IO] = {
