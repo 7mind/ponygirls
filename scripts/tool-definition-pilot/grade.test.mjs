@@ -4,6 +4,7 @@ import test from 'node:test';
 import { failures, gradeRun, holds, looksLikeSelector, refusal, resolvedSpecification, specificationRefusal, valuesAt } from './grade.mjs';
 import { askTexts, gradeAsk } from './ask-person.mjs';
 import { ASK_SCENARIOS, SCENARIOS, SCENARIOS_V1 } from './scenarios.mjs';
+import { ALPHA, decide, fisherAtLeast, gradeSpawn, readings, SPAWN_SCENARIOS } from './decide-spawn.mjs';
 
 const BLOCKED = { isError: true, text: 'This tool is not available in this session.' };
 const call = (name, args, result = BLOCKED) => ({ name, arguments: args, result });
@@ -170,4 +171,34 @@ test('an inbox question: its texts are the question, context, recommendation and
   // The call that is graded as asked for is the first call of the decisions tool, as for every scenario; the texts read are those of its first ask.
   assert.equal(gradeAsk(run([call('decisions', { action: 'list' }), asks({ question: 'Squash?', options: ['Yes', 'No'] })])).right, false, 'a list before the ask is not what was asked for');
   for (const scenario of ASK_SCENARIOS) assert.match(scenario.request, /\b(?:I|me|my|i)\b/, `${scenario.id} names the user in the first person, as users write`);
+});
+
+test('the deciding run for spawn_agent: a reading fails only when the shorter text is on the worse side beyond chance', () => {
+  // The test itself, on tables small enough to count by hand.
+  assert.equal(fisherAtLeast(0, 24, 5, 48), 1);
+  assert.ok(Math.abs(fisherAtLeast(1, 1, 0, 1) - 1 / 2) < 1e-12); assert.ok(Math.abs(fisherAtLeast(2, 2, 0, 2) - 1 / 6) < 1e-12);
+  assert.ok(Math.abs(fisherAtLeast(1, 2, 1, 2) - 5 / 6) < 1e-12, 'one of two against one of two: 1 - C(2,0)C(2,2)/C(4,2)');
+  const cell = (good, invalidJson = 0, n = 24) => ({ n, good, invalidJson });
+  const arms = (a, a2, s) => ({ A: Object.fromEntries(SPAWN_SCENARIOS.map(id => [id, a(id)])), A2: Object.fromEntries(SPAWN_SCENARIOS.map(id => [id, a2(id)])), S: Object.fromEntries(SPAWN_SCENARIOS.map(id => [id, s(id)])) });
+  const same = arms(() => cell(23, 1), () => cell(24), () => cell(23, 1));
+  assert.equal(readings(same).length, 10); assert.ok(readings(same).every(item => item.holds));
+  // The fault that sent the tool back: invalid JSON in half of the sessions of one scenario.
+  const panel = 'spawn-reader-advisory-panel';
+  const seen = arms(() => cell(24), id => id === panel ? cell(23, 1) : cell(24), id => id === panel ? cell(12, 12) : cell(24));
+  assert.deepEqual(readings(seen).filter(item => !item.holds).map(item => `${item.reading}: ${item.kind}`), [`${panel}: good sessions`, `${panel}: invalid JSON`, 'all four: good sessions', 'all four: invalid JSON']);
+  assert.deepEqual(decide({ sonnet: seen, fable: same }).adopt, false); assert.equal(decide({ sonnet: seen, fable: same }).failed.length, 4);
+  assert.match(decide({ sonnet: seen }).failed[0], /^sonnet, spawn-reader-advisory-panel, good sessions: 12\/24 against 24\+23\/48 \(p 0\.0000\)$/);
+  // One-sided: a shorter text that is better, here without the fault main's text has, fails nothing.
+  const better = arms(id => id === 'spawn-gated-writer' ? cell(13, 11) : cell(24), id => id === 'spawn-gated-writer' ? cell(12, 12) : cell(24), () => cell(24));
+  assert.equal(decide({ haiku: better }).adopt, true);
+  // A little worse is within chance and holds; cells with fewer sessions are taken as they are.
+  const slightly = arms(() => cell(20, 0), () => cell(21, 0, 22), id => id === panel ? cell(17, 1, 20) : cell(17, 0, 20));
+  assert.ok(readings(slightly).every(item => item.holds && item.p >= ALPHA));
+  // The same fault in every scenario is beyond chance over the four, though not in any one of them: 4 of 80 against 0 of 184.
+  const spread = arms(() => cell(20, 0), () => cell(21, 0, 22), () => cell(17, 1, 20));
+  assert.deepEqual(readings(spread).filter(item => !item.holds).map(item => `${item.reading}: ${item.kind}`), ['all four: invalid JSON']);
+  // A run is graded with the pilot's grader, and arguments that were not valid JSON are told from other faults.
+  const broken = { scenario: 'spawn-gated-writer', calls: [{ name: 'spawn_agent', arguments: {}, result: { isError: true, text: 'Invalid arguments for tool "spawn_agent": Unexpected token' } }] };
+  assert.deepEqual(gradeSpawn(broken), { good: false, invalidJson: true });
+  assert.deepEqual(gradeSpawn({ scenario: 'spawn-gated-writer', calls: [{ name: 'bash', arguments: { command: 'ls' }, result: { isError: true, text: 'This tool cannot run in this session.' } }] }), { good: false, invalidJson: false });
 });
