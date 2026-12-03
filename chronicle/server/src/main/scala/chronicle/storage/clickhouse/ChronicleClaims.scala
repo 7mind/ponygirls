@@ -58,8 +58,9 @@ private[clickhouse] object ClickHouseAttempt {
   * ever held by another unit, so none is passed and no claim ends `Contended`.
   *
   * A job whose lease ends between a claim's units is found by the claim's last unit only: that unit ends it
-  * superseded in its own block, with its take, where the port names a unit of its own (the rule's plan at one head is
-  * applied whole; a claim that then fails has ended nothing of it, and a later claim does). */
+  * superseded in its own block, with its take, as the port allows (`JobClaims`, ''What it ends on its way''; the
+  * rule's plan at one head is applied whole; a claim that then fails has ended nothing of it, and a later claim
+  * does). */
 private[clickhouse] object Claims {
   import ChronicleKinds.*
   /** The order of a claim: today's, with or without the large-job permit, or the waiting order for a lane. */

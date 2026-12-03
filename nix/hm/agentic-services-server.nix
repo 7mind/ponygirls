@@ -37,13 +37,14 @@ let
   # The executable with its heap bound, if one is set, before the command, and what the command takes after the file.
   haystackServer = command: options: lib.concatStringsSep " " ([ "${cfg.haystack.package}/bin/haystack-server" ] ++ heap.arguments cfg.haystack.maxHeapMb ++ [ command "${haystackConfig}" ] ++ options);
   # The migration between the stores and the way back (haystack.migrateStore.enable; store.transfers). Their units
-  # and the server never run beside each other: the server's unit has a runtime directory and they have one between
-  # them, which systemd makes when a unit starts and removes when it has stopped, and each side asserts that the
-  # other's is absent (nix/nixos/haystack.nix says why not `Conflicts=`). No two of them run beside each other
-  # either (store.transferCheck says how).
+  # and the server never run beside each other, nor two of them: each of the four has a runtime directory of its own,
+  # which systemd makes when the unit starts and removes when it has stopped, and each asserts that the others it
+  # must not run beside are absent (nix/lib/service-clickhouse-options.nix, "THE INTERLOCK", has the argument;
+  # nix/nixos/haystack.nix says why not `Conflicts=`).
   haystackMigration = stores.haystack.enable && cfg.haystack.migrateStore.enable;
   haystackServing = "${cfg.unitPrefix}-haystack-serving";
-  haystackMigrating = "${cfg.unitPrefix}-haystack-migrating";
+  haystackMark = suffix: "${cfg.unitPrefix}-haystack-${suffix}";
+  haystackMarks = map haystackMark store.transferMarks;
   # The store sections of the other services, where they are enabled: no key of theirs is Haystack's.
   otherStores = {
     manure = if stores.manure.enable then cfg.manure.database.readinessUnit else null;
@@ -561,14 +562,15 @@ in
         let base = unit "Agentic services native Haystack" (setupDeps ++ [ "${cfg.unitPrefix}-haystack-migrate.service" ]) (haystackServer "serve" [ ]);
         in base // {
           Unit = { Description = "Agentic services native Haystack"; After = setupDeps ++ [ "${cfg.unitPrefix}-haystack-migrate.service" ]; Wants = setupDeps; Requires = [ "${cfg.unitPrefix}-haystack-migrate.service" ]; }
-            # Not while the migration runs: what a server writes to PostgreSQL then is not carried.
-            // lib.optionalAttrs haystackMigration { AssertPathExists = "!%t/${haystackMigrating}"; };
+            # Not while the migration runs (what a server writes to PostgreSQL then is not carried), nor while the
+            # store is taken back.
+            // lib.optionalAttrs haystackMigration { AssertPathExists = map (path: "!%t/${path}") haystackMarks; };
           # The directory is kept while the server waits for an automatic restart, and the condition is tested at
           # every start, automatic ones included (nix/nixos/haystack.nix says why an assertion alone is not enough).
           Service = base.Service // lib.optionalAttrs haystackMigration {
             RuntimeDirectory = haystackServing;
             RuntimeDirectoryPreserve = "restart";
-            ExecCondition = "${pkgs.coreutils}/bin/test ! -e %t/${haystackMigrating}";
+            ExecCondition = "${pkgs.coreutils}/bin/test " + lib.concatMapStringsSep " -a " (path: "! -e %t/${path}") haystackMarks;
           };
         };
     }
@@ -584,15 +586,15 @@ in
         Description = "Haystack ${its.summary} (an operator starts it; refused while ${cfg.unitPrefix}-haystack.service runs)";
         After = setupDeps ++ store.transferReadiness name cfg.haystack;
         Wants = setupDeps ++ store.transferReadiness name cfg.haystack;
-        # Not beside the server, and not beside another of these units, whose mark is the same.
-        AssertPathExists = [ "!%t/${haystackServing}" "!%t/${haystackMigrating}" ];
+        # Not beside the server, and not beside another of these units; nor beside a run by hand that holds its own mark.
+        AssertPathExists = map (path: "!%t/${path}") ([ haystackServing ] ++ haystackMarks);
         X-SwitchMethod = "keep-old";
       };
       Service = {
         Type = "oneshot";
-        ExecStartPre = "${store.transferCheck { inherit pkgs name; systemctl = "${pkgs.systemd}/bin/systemctl --user"; server = "${cfg.unitPrefix}-haystack.service"; unit = other: "${cfg.unitPrefix}-haystack-${other}.service"; }} %t/${haystackMigrating}";
+        ExecStartPre = "${store.transferCheck { inherit pkgs name; systemctl = "${pkgs.systemd}/bin/systemctl --user"; server = "${cfg.unitPrefix}-haystack.service"; unit = other: "${cfg.unitPrefix}-haystack-${other}.service"; }} %t/${haystackMark its.mark}";
         ExecStart = haystackServer its.command its.options;
-        RuntimeDirectory = haystackMigrating;
+        RuntimeDirectory = haystackMark its.mark;
         UMask = "0077";
         NoNewPrivileges = true;
         TimeoutStartSec = "infinity";
