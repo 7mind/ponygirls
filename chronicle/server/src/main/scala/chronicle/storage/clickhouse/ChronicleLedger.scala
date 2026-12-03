@@ -196,13 +196,27 @@ private[clickhouse] object Checkpoints {
     }
   }
   /** The checkpoint that another run of the claim's source and profile accepted for the key's content hash, of the
-    * rows of [[ChronicleKinds.CkHash]] under it (`IndexCheckpoints.reusable`): the newest revision's, then in the
-    * order of job, run, window and part; never the run's own. The published lineage's comes first once this storage
-    * publishes (slice A3: no generation exists before); a confirmed owner rebuild's run takes no other run's work
-    * once rebuilds exist (slice A5). */
-  def reusable(claim: Claim, key: CheckpointKey, rows: Vector[Row]): Option[StoredContent] = {
-    rows.map(CkHashRow.value).filter(candidate => candidate.stage == key.stage && (candidate.job, candidate.run) != (claim.jobId, claim.runId))
-      .sortBy(candidate => (-candidate.revision, candidate.job.toString, candidate.run.toString, candidate.window, candidate.part)).headOption
+    * rows of [[ChronicleKinds.CkHash]] under it (`IndexCheckpoints.reusable`): the published lineage's first, the
+    * work of a run that published a version of it up to the published one (`lineage`, [[published]]); then the
+    * newest revision's; then in the order of job, run, window and part; never the run's own. A checkpoint that the
+    * published lineage's root took by reference is not preferred here as PostgreSQL prefers it: this store keeps no
+    * row by which a reference is found from the checkpoint it names. A confirmed owner rebuild's run takes no other
+    * run's work once rebuilds exist (slice A5). */
+  def reusable(claim: Claim, key: CheckpointKey, rows: Vector[Row], lineage: Vector[StoredContent] => Set[UUID]): Option[StoredContent] = {
+    val candidates = rows.map(CkHashRow.value).filter(candidate => candidate.stage == key.stage && (candidate.job, candidate.run) != (claim.jobId, claim.runId))
+    val accepted = lineage(candidates)
+    candidates.sortBy(candidate => (!accepted(candidate.run), -candidate.revision, candidate.job.toString, candidate.run.toString, candidate.window, candidate.part)).headOption
+  }
+  /** Of the runs of `candidates`, those that published a version of the source's published lineage, up to the
+    * published one, in the unit's state: one statement over the lineage's versions, and none where the source has
+    * published nothing or the candidates are of one run, between which the lineage decides nothing. */
+  def published(view: ReadView, source: Option[StoredSource])(candidates: Vector[StoredContent]): Set[UUID] = {
+    val runs = candidates.map(_.run).distinct
+    source.flatMap(_.published).filter(_ => runs.size > 1).fold(Set.empty[UUID]) { of =>
+      view.select(ponygirls.clickhouse.SnapshotQuery("SELECT s1 AS run FROM vers WHERE n1 <= {version:Int64} AND position({runs:String}, s1) > 0 LIMIT {most:UInt64}",
+        List(ponygirls.clickhouse.SnapshotTable("vers", LVer.name, LVer.prefix(of.lineage))), List("version" -> ponygirls.clickhouse.Parameter.Whole(of.version.toLong),
+          "runs" -> ponygirls.clickhouse.Parameter.Text(runs.mkString(" ")), "most" -> ponygirls.clickhouse.Parameter.Whole(runs.size.toLong + 1L))))(record => Stored.id(LVer, record.text("run"))).toSet
+    }
   }
   /** The rows of [[ChronicleKinds.CkHash]] that a reuse reads for a content hash: the checkpoints that the source's
     * runs accepted for it, one for each run that annotated or embedded that content itself. */
@@ -329,7 +343,7 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
       authorized(found, prefix = false)
       accepted(view, claim, key, rows(0), rows(1)) match {
         case Some(value) => Left(Some(WindowWork.Accepted(value)))
-        case None => ranges.headOption.flatMap(Checkpoints.reusable(claim, key, _)) match {
+        case None => ranges.headOption.flatMap(Checkpoints.reusable(claim, key, _, Checkpoints.published(view, found.source))) match {
           case None => Left(None)
           case Some(candidate) => val checkpoint = named(view, candidate); Right(checkpoint -> Checkpoints.verified(view, claim.owner, claim.sessionId, checkpoint))
         }
@@ -340,7 +354,7 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
       case Right((read, value)) => leased(Authority.stale)(unit(Units.WindowWork) { view =>
         val (found, rows, ranges) = standing(view, claim, coordinates(claim, key), candidates)
         val job = authorized(found, prefix = false)
-        accepted(view, claim, key, rows(0), rows(1)).map(WindowWork.Accepted(_)).orElse(ranges.headOption.flatMap(Checkpoints.reusable(claim, key, _)).map { candidate =>
+        accepted(view, claim, key, rows(0), rows(1)).map(WindowWork.Accepted(_)).orElse(ranges.headOption.flatMap(Checkpoints.reusable(claim, key, _, Checkpoints.published(view, found.source))).map { candidate =>
           val checkpoint = named(view, candidate)
           val reused = if (checkpoint == read) value else Checkpoints.verified(view, claim.owner, claim.sessionId, checkpoint)
           Authority.rely(view, job)
@@ -352,8 +366,9 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     }
   }
   /** A read first holds every part's value to its hash, outside the writers' queue; one unit then removes the parts
-    * of its own head, having read the value of any part that the read did not hold. What a publication of the run
-    * staged from discarded embedding parts is written again once publications are built (slice A3). */
+    * of its own head, having read the value of any part that the read did not hold. Discarded embedding parts may be
+    * what the run's staged pieces were written from: the same unit reads the run's staged generation and, where its
+    * pieces are being staged, has them written again from the first step ([[Publication.invalidate]]). */
   def discardCheckpoints(claim: Claim, stage: IndexingStage, window: Int): Int = {
     if (stage == IndexingStage.Publication || window < 0) {
       reading { view => authorized(standing(view, claim)._1, prefix = false); () }
@@ -361,11 +376,12 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     }
     val parts = Vector(KeyRange(ChronicleKinds.Ckpt.name, CkptRow.window(claim.jobId, claim.runId, stage, window), None, Checkpoints.WindowParts + 1, reverse = false),
       KeyRange(ChronicleKinds.CkRef.name, CkRefRow.window(claim.jobId, claim.runId, stage, window), None, Checkpoints.WindowParts + 1, reverse = false))
-    def read(view: ReadView): (StoredJob, Vector[Row], Vector[Row]) = {
-      val (found, _, ranges) = standing(view, claim, Vector.empty, parts)
+    val staged = if (stage == IndexingStage.Embedding) Vector(ChronicleKinds.SGen.name -> SGenRow.key(claim.jobId, claim.runId)) else Vector.empty
+    def read(view: ReadView): (StoredJob, Vector[Row], Vector[Row], Option[Row]) = {
+      val (found, rows, ranges) = standing(view, claim, staged, parts)
       val job = authorized(found, prefix = false)
       Check(ranges.forall(_.size <= Checkpoints.WindowParts), "internal", s"a window holds more than ${Checkpoints.WindowParts} parts of a stage")
-      (job, ranges(0), ranges(1))
+      (job, ranges(0), ranges(1), rows.headOption.flatten)
     }
     def verify(view: ReadView, rows: Vector[Row], held: Set[String]): Set[String] = rows.map(CkptRow.value).filterNot(stored => held(stored.value)).map { stored =>
       Checkpoints.verified(view, claim.owner, claim.sessionId, stored)
@@ -373,9 +389,10 @@ private[clickhouse] trait CheckpointPorts extends IndexCheckpoints with ClaimUni
     }.toSet
     val held = reading { view => verify(view, read(view)._2, Set.empty) }
     leased(Authority.stale)(unit(Units.DiscardCheckpoints) { view =>
-      val (job, own, references) = read(view)
+      val (job, own, references, staging) = read(view)
       verify(view, own, held)
-      if (own.nonEmpty || references.nonEmpty) Authority.rely(view, job)
+      Authority.rely(view, job)
+      Publication.invalidate(view, staging)
       Checkpoints.discard(view, claim, own, references)
     })
   }

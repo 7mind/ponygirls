@@ -36,9 +36,17 @@ final class NotBuilt(what: String, slice: String) extends UnsupportedOperationEx
   *                          `IllegalArgumentException`, so every admitted read would fail
   * @param stagedRowBytes the most bytes of one staged row as it travels, a JSON object: the server takes none beyond
   *                       536 870 912 (`input_format_json_max_object_size`, which a staged `INSERT` leaves at the
-  *                       server's value); the bound here leaves 4 KiB for the row's own columns and names */
-final case class StorageLimits(answerBytes: Long, statement: FiniteDuration, admittedStatement: FiniteDuration, stagedRowBytes: Long) {
-  require(answerBytes >= 4096 && stagedRowBytes >= 4096, "invalid storage limits")
+  *                       server's value); the bound here leaves 4 KiB for the row's own columns and names
+  * @param maintenanceRows the most rows of recorded parts that one unit of a retirement, of the sweep of staged
+  *                        generations or of the removal of discarded pieces changes ([[Retiring]]): 500 in
+  *                        production; a case gives a small number
+  * @param lineageSegments the most open segments of its lineage that the switch of an incremental version may meet
+  *                        ([[Publication.openSegments]]): 16 384 in production. A switch that would meet more is
+  *                        refused `unit-too-large` (state `lineage-segments`) and nothing of it exists: each such
+  *                        segment is a row or three of the switch's block */
+final case class StorageLimits(answerBytes: Long, statement: FiniteDuration, admittedStatement: FiniteDuration, stagedRowBytes: Long, maintenanceRows: Int = StorageLimits.MaintenanceRows,
+  lineageSegments: Int = StorageLimits.LineageSegments) {
+  require(answerBytes >= 4096 && stagedRowBytes >= 4096 && maintenanceRows >= 1 && lineageSegments >= 1, "invalid storage limits")
   require(admittedStatement >= 1.milli && admittedStatement.toMicros % 1000 == 0, "the bound of an admitted read's statement is whole milliseconds")
   require(admittedStatement <= statement,
     s"a statement of an admitted read would be bounded at ${admittedStatement.toMillis} ms, and the engine lets a statement's own bound be ${statement.toMillis} ms at the most")
@@ -53,6 +61,13 @@ object StorageLimits {
   /** The most bytes of one staged row as it travels: the server's bound of a JSON object, less 4 KiB for the row's own
     * columns and names. */
   val StagedRowBytes: Long = 536870912L - 4096L
+  /** The most rows of recorded parts that one unit of the maintenance changes: a block of some 150 KiB, and the
+    * parts of 250 000 pieces. */
+  val MaintenanceRows: Int = 500
+  /** The most open segments of its lineage that an incremental version's switch may meet. A switch closes each one
+    * it meets and puts at most two parts of it again: at most some 50 000 row versions of about 700 bytes by the
+    * engine's measure beside its own ranges, a sixth of a block's bytes. */
+  val LineageSegments: Int = 16384
   /** The most a statement's own time bound may be on an engine of these bounds of a statement: how long its server
     * lets any statement run and, where that is less, its client's wait for an answer less the margin for the server's
     * end of the statement to arrive. The engine decides so where a unit runs a statement (`SnapshotQuery.within`); its
@@ -172,6 +187,16 @@ private[clickhouse] object Units {
   val Checkpoint = "checkpoint"
   val WindowWork = "windowWork"
   val DiscardCheckpoints = "discardCheckpoints"
+  /** A publication's units: its start, the record of a part of the passages and of the pieces, the removal of the
+    * recorded parts of discarded pieces, its switch. */
+  val PublishStart = "publishStart"
+  val PublishPassages = "publishPassages"
+  val PublishPieces = "publishPieces"
+  val PublishRewrite = "publishRewrite"
+  val PublishSwitch = "publishSwitch"
+  /** A unit of a retirement, and of the sweep of the staged generations. */
+  val Retire = "retire"
+  val SweepStaged = "sweepStaged"
 }
 /** A case's place around the units of a claimed job's operations (tests; production's changes nothing). `unit` is
   * given the work of the unit that an operation is about to make, under the operation's name ([[Units]]), and
@@ -181,6 +206,9 @@ private[clickhouse] object Units {
 trait UnitSeam {
   def unit[A](name: String, work: WriteView => A): WriteView => A
   def left(name: String): Unit
+  /** Runs inside the unit that records `part` of a publication, once the part's authority is decided and before
+    * anything of it is written: a case fails the part here, and nothing of it exists. */
+  def part(part: StagedPart): Unit = ()
 }
 object UnitSeam {
   val none: UnitSeam = new UnitSeam {
@@ -214,16 +242,20 @@ private[clickhouse] trait StorageUnits {
 /** Chronicle's storage in one database of a ClickHouse server, on one engine (`shared/clickhouse-runtime`): the one
   * object that is to implement every storage port of Chronicle, as the in-memory archive does, over the kinds of
   * [[ChronicleKinds]] in the database's `control` table and the staged tables of [[ChronicleTables]]. So far (slices A0
-  * and A1 of `docs/drafts/20261201-1717-chronicle-clickhouse-design.md`): [[AccessEpochs]], the first phase of
-  * [[ArchiveLifecycle.start]], `ingest` of [[SessionArchive]], and of [[SessionReads]] the description of a session,
-  * its messages, where a message stands and the status page; the members of the two ports that later slices build
+  * to A3 of `docs/drafts/20261201-1717-chronicle-clickhouse-design.md`): [[AccessEpochs]], the first phase of
+  * [[ArchiveLifecycle.start]], `ingest` of [[SessionArchive]], the claims and the operations of a claimed job
+  * ([[ClaimPorts]], [[ClaimOperations]], [[FailureRecords]], [[CheckpointPorts]]), publications
+  * ([[PublicationPorts]]: `publishProblems`, `publicationParent`, `retire`), of [[SessionReads]] the description of a
+  * session, its messages, its chunks, its passages and their spans, where a message stands and the status page, and
+  * the upkeep of what publications leave ([[maintenance]]); the members of the two ports that later slices build
   * raise [[NotBuilt]] ([[UnbuiltPorts]]). No configuration selects it.
   *
   * '''One state.''' Every operation of a port is one unit of `engine`: its reads are of the state at the head it
   * opened at, and what it writes is one block of the log or nothing. An operation that only reads is a unit that only
   * reads, which waits for no unit that writes, of this process or another. An `ingest` is a unit that reads, the
-  * staging of its rows, and the unit that writes ([[Ingest]]); a read that can return indexed content ends with a
-  * second unit that reads the indexing epoch again.
+  * staging of its rows, and the unit that writes ([[Ingest]]); a publication is a unit for its start, one for each
+  * part, whose rows are staged before it, and one for its switch ([[Publication]]); a read that can return indexed
+  * content ends with a second unit that reads the indexing epoch again.
   *
   * '''Order.''' One engine for a process and a database: in the process, units that may write run one at a time, in
   * the order they arrive. Between processes nothing waits: of two units that read the same head, whatever they name,
@@ -257,7 +289,8 @@ private[clickhouse] trait StorageUnits {
   *               that `engine` was opened with. There is no default: limits of another engine than this one let the
   *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
 final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
-  seam: UnitSeam = UnitSeam.none) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts {
+  seam: UnitSeam = UnitSeam.none) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
+  with PublicationPorts {
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
   /** A unit of this storage that only reads. */
   private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(work))
@@ -276,6 +309,11 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     answer
   }
   private[clickhouse] def staging[A](work: Staging => A): A = run(engine.staging(work))
+  protected def deployment: Config = config
+  protected def executable: IndexProfileCatalog = catalog
+  protected def storageLimits: StorageLimits = limits
+  private[clickhouse] def refusing(part: StagedPart): Unit = seam.part(part)
+  private[clickhouse] val retiring: Retiring = new Retiring(this, limits.maintenanceRows)
 
   // SessionArchive: ingest.
   val knownProfiles: Set[String] = catalog.knownProfiles
