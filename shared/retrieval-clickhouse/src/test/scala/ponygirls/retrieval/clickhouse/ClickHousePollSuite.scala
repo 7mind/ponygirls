@@ -30,9 +30,10 @@ final class ClickHousePollSuite extends ServerSuite with SentStatements {
   private def one(id: String, expires: Option[EpochSeconds] = None): SourceProjection = source(id, "alpha", Set("reader")).copy(expiresAt = expires)
   /** The index as a store over `engine`, as a service's worker has it, with what a case does between the two units of
     * a claim that found a job due: after the look has ended, before the unit that writes is asked for
-    * (`ClickHouseRetrieval.units` with its hook; a service's store has none). */
-  private final class Polled(index: ClickHouseRetrieval, engine: ClickHouseEngine, between: IO[Unit]) {
-    val store: RetrievalStore = index.units(engine, between)
+    * (`ClickHouseRetrieval.units` with its hook; a service's store has none). `opened`: what the case does inside the
+    * look, after its opening read and before it asks the queue. */
+  private final class Polled(index: ClickHouseRetrieval, engine: ClickHouseEngine, between: IO[Unit], opened: () => Unit = () => ()) {
+    val store: RetrievalStore = index.units(engine, between, opened)
   }
   /** An engine whose statements are recorded, with the index's tables. */
   private def watched(db: TestDatabase, index: ClickHouseRetrieval): Resource[IO, (ClickHouseEngine, RecordingWire)] = {
@@ -166,6 +167,41 @@ final class ClickHousePollSuite extends ServerSuite with SentStatements {
         assertEquals(runs, 4, "the case came between the look and the unit of each claim whose look found a job, and of no other")
         assertEquals(queue, Vector.empty)
       }
+    })
+  }
+
+  store.test("a poll whose look opened before a commit replaced the due job, and asks the queue after a later poll of the same index has moved the bound of the queue past that job, finds the job its own state holds: it asks under no bound learned at a later state. Its unit that writes decides again and claims the job that replaced it, once, and the later poll's unit finds nothing left") { db =>
+    val shared = index("bound-of-a-later-state")
+    run(Engines.engine(db, Engines.Units).evalTap(_.createTables(shared.tables)).use { engine =>
+      val backend = new ClickHouseBackend(db, engine)
+      val plain = shared.units(engine)
+      val (opened, resume, looked, proceed) = (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
+      // Two polls of one process, over the one object of the index. The first waits inside its look, after the opening
+      // read and before it asks the queue; the second waits between its look and its unit.
+      val first = new Polled(shared, engine, IO.unit, () => { opened.countDown(); Engines.await(resume) }).store
+      val second = new Polled(shared, engine, IO.blocking { looked.countDown(); Engines.await(proceed) }).store
+      (for {
+        _ <- plain.unit(_.put(one("j")))
+        early <- first.claim(30, t0).start
+        _ <- IO.blocking(Engines.await(opened))
+        // One unit removes the job the first poll's state holds and queues another, whose row is under a later head.
+        _ <- plain.unit { unit => unit.purge("j"); unit.put(one("k")) }
+        late <- second.claim(30, t0).start
+        _ <- IO.blocking(Engines.await(looked))
+        bound <- IO(shared.floor)
+        rows <- IO.blocking(backend.queue("bound-of-a-later-state"))
+        _ <- IO(resume.countDown())
+        claimed <- early.joinWithNever
+        _ <- IO(proceed.countDown())
+        left <- late.joinWithNever
+        replaced <- IO.blocking(List("j", "k").map(id => job(backend, shared, id).map(row => (row.state, row.attempts, row.fence))))
+      } yield {
+        assertEquals((rows.map(_.source), Some(bound)), (Vector("k"), rows.map(_.at).headOption), "the later look found the replacing job's row the oldest and left the index its head")
+        assert(bound > 0L, "the row of the job that was replaced lay below that bound")
+        assertEquals(claimed.map(claim => (claim.sourceId, claim.attempt, claim.fence)), Some(("k", 1, 1L)), "the earlier poll found a job due at its own state, and its unit claimed the job that is due now")
+        assertEquals(left, None, "the later poll's unit decides again and finds the job claimed")
+        assertEquals(replaced, List(None, Some((Running, 1, 1L))))
+      }).guarantee(IO { resume.countDown(); proceed.countDown() })
     })
   }
 

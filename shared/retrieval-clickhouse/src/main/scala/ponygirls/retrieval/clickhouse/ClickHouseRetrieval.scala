@@ -2,7 +2,7 @@ package ponygirls.retrieval.clickhouse
 
 import cats.effect.IO
 import java.time.Instant
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ReadView, StagedTable, WriteView}
 import ponygirls.retrieval.{CandidatePolicy, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.runtime.RuntimeFailure
@@ -121,7 +121,7 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
   /** The staged tables of the index: the chunks, the parked chunks and, with a profile, the vectors of its dimension. */
   val tables: List[StagedTable] = List(Names.Chunks, Names.Parked) ++ vectors
 
-  private val queueFloor = new AtomicLong(0L)
+  private val queueFloor = new AtomicReference(Bound(0L, 0L))
   private val layoutFound = new AtomicBoolean(false)
   /** A head below which the queue of this index's profile holds no row, now and from now on ([[Queue]] says why a
     * bound that was once true stays true): a claim declares the queue from it on. 0 until a unit of [[units]] with
@@ -130,17 +130,42 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
     * is the head of the oldest row that is left: while a job stays unfinished (its owner refuses, its source expired
     * and was not purged, it fails on every attempt), the bound stays at that job's row, and every claim reads all
     * that was put after it, with every version the table still holds. The look of the store's own claim reads the
-    * same, in a unit that only reads. */
-  private[clickhouse] def floor: Long = queueFloor.get
+    * same, in a unit that only reads.
+    *
+    * The bound is kept with the head of the state it was learned at ([[Bound]]), and is a bound for the states at
+    * that head and after it only: a unit asks for it by its own head ([[floorAt]]). */
+  private[clickhouse] def floor: Long = queueFloor.get.floor
+  /** The bound a unit whose state is at `head` may declare the queue from: the bound this object holds where it
+    * was learned at a state not later than that unit's, and 0, the whole queue, otherwise.
+    *
+    * Why the unit's own head decides, and not when the unit asks. A bound says that no row of the queue has a key
+    * below it. It was learned by a unit that ended well, in the state at that unit's head (`at`): the committed state
+    * as it was for a look, and for a unit that writes too, since one that took a row out of the queue before it asked
+    * leaves no bound ([[RetrievalViews.learned]]). The states of the store are one chain: the state at a later head
+    * holds every unit of the state at an earlier one, in the order of their slots, and nothing that was committed is
+    * taken back. So in a state at `at` or after it no row lies below the bound: those that lay there were deleted by
+    * then, a deleted key is never written again, and every row put since is under the head of a unit that landed
+    * after `at`, which is `at` or more and so not below the bound ([[Queue]]). A second engine on the database
+    * changes none of this: all it can do is land units in later slots of the same chain, whose rows of the queue are
+    * under their own heads. But the state at an earlier head can hold rows below the bound, those that were deleted
+    * between the two heads. A unit of this process that opened before the bound was learned and asks the queue after
+    * it (a look beside another poll's look; a unit that waited for its statement while a look ended) must not declare
+    * the queue from it: it would pass over a job that its own state holds and answer that nothing is due, when a
+    * job was due at its state and at every state since. It asks the whole queue, which is always right. */
+  private[clickhouse] def floorAt(head: Long): Long = {
+    val held = queueFloor.get
+    if (head >= held.at) held.floor else 0L
+  }
   /** Whether a unit of [[units]] that ended well, the look of the store's own claim among them, found the namespace
     * laid out as this binary writes it. */
   private[clickhouse] def verified: Boolean = layoutFound.get
   /** Takes what a unit found once the unit has ended well: only then is the state it read, with what it wrote, a state
     * of the store. A unit that failed may have read its own deletes, which no other unit will ever see. A unit that
     * only reads found it at its snapshot, which is a state of the store whatever committed meanwhile: an older state
-    * than a later unit's, perhaps, so the greater of two bounds is kept. */
+    * than a later unit's, perhaps, so the greater of two bounds is kept, with the head it was learned at (a bound
+    * learned at a later state is not the smaller one: bounds only grow along the chain). */
   private[clickhouse] def keep(found: Learned): Unit = {
-    found.floor.foreach(head => queueFloor.accumulateAndGet(head, (held, seen) => math.max(held, seen)))
+    found.floor.foreach(bound => queueFloor.accumulateAndGet(bound, (held, seen) => if (seen.floor > held.floor) seen else held))
     if (found.laidOut) layoutFound.set(true)
   }
 
@@ -210,7 +235,10 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
   /** [[units]] with an effect between the two units of a claim that found a job due: it runs after the look has
     * ended and before the unit that writes is asked for, and not at all where the look found none. A service's store
     * has none; the suites put another writer there. */
-  private[clickhouse] def units(engine: ClickHouseEngine, found: IO[Unit]): RetrievalStore = {
+  private[clickhouse] def units(engine: ClickHouseEngine, found: IO[Unit]): RetrievalStore = units(engine, found, () => ())
+  /** The same, with what a suite does inside the look of a claim as well: `opened` runs in the look's unit, after its
+    * opening read and before it asks the queue. */
+  private[clickhouse] def units(engine: ClickHouseEngine, found: IO[Unit], opened: () => Unit): RetrievalStore = {
     val index = this
     new RetrievalStore {
       def namespace: String = index.namespace
@@ -221,6 +249,7 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
       }.map { (result, unit) => index.keep(unit.learned); result }.adaptError(ClickHouseRetrieval.refused)
       def read[A](work: RetrievalReads => A): IO[A] = engine.read(view => work(index.reads(view))).adaptError(ClickHouseRetrieval.refused)
       def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = engine.read { view =>
+        opened()
         val look = new RetrievalViews(index, view)
         (look.due(leaseSeconds, now), look.learned)
       }.adaptError(ClickHouseRetrieval.refused).flatMap { (due, learned) =>
