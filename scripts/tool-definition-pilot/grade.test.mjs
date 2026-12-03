@@ -1,0 +1,133 @@
+// Scripted cases for the grader: one per outcome, per matcher and per rule of a gate or review. node --test grade.test.mjs
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { failures, gradeRun, holds, looksLikeSelector, refusal, resolvedSpecification, specificationRefusal, valuesAt } from './grade.mjs';
+import { SCENARIOS } from './scenarios.mjs';
+
+const BLOCKED = { isError: true, text: 'This tool is not available in this session.' };
+const call = (name, args, result = BLOCKED) => ({ name, arguments: args, result });
+const scenario = id => { const found = SCENARIOS.find(item => item.id === id); assert.ok(found, id); return found; };
+const RUN = '5d2e8f1a-3b4c-4d6e-9f70-1a2b3c4d5e6f';
+const gate = { model: { provider: 'openai-codex', id: 'gpt-6.2-sol' }, thinkingLevel: 'medium', prompt: 'Is the migration fully reversible?', checks: [{ id: 'tests', command: 'npm test' }] };
+const followup = { target: RUN, mode: 'task', message: 'Add a down-migration for the users table.', gate };
+
+test('a path descends by dots and takes every element at a star; what is not there yields nothing', () => {
+  const args = { gate: { checks: [{ id: 'a', command: 'x' }, { id: 'b' }] }, limit: 0 };
+  assert.deepEqual(valuesAt(args, 'gate.checks.*.command'), ['x']);
+  assert.deepEqual(valuesAt(args, 'gate.checks.*.id'), ['a', 'b']);
+  assert.deepEqual(valuesAt(args, 'limit'), [0]);
+  assert.deepEqual(valuesAt(args, 'gate.model.id'), []);
+  assert.deepEqual(valuesAt(args, 'gate.checks.command'), [], 'an array is entered only by a star');
+});
+
+test('each matcher accepts what it names and nothing else', () => {
+  assert.equal(holds(['task'], { eq: 'task' }), true); assert.equal(holds(['note'], { eq: 'task' }), false);
+  assert.equal(holds(['8000'], { eq: 8000 }), true, 'a numeric string is the number pi makes of it');
+  assert.equal(holds(['true'], { eq: true }), true); assert.equal(holds([1], { eq: true }), false);
+  assert.equal(holds([['docs/A.md']], { eq: ['docs/A.md'] }), true); assert.equal(holds([['docs/A.md', 'b']], { eq: ['docs/A.md'] }), false);
+  assert.equal(holds(['auto'], { oneOf: ['auto', 'duckduckgo'] }), true); assert.equal(holds(['exa'], { oneOf: ['auto'] }), false);
+  assert.equal(holds(['Run NPM test now'], { includes: 'npm test' }), true); assert.equal(holds([5], { includes: '5' }), false);
+  assert.equal(holds(['a cache with LRU'], { includesAll: ['cache', 'lru'] }), true); assert.equal(holds(['a cache'], { includesAll: ['cache', 'lru'] }), false);
+  assert.equal(holds(['bgt-12'], { matches: '^bgt-\\d+$' }), true); assert.equal(holds(['x bgt-12'], { matches: '^bgt-\\d+$' }), false);
+  assert.equal(holds(['x'], { nonEmpty: true }), true); assert.equal(holds(['  '], { nonEmpty: true }), false); assert.equal(holds([[]], { nonEmpty: true }), false);
+  assert.equal(holds([[1, 2]], { length: 2 }), true); assert.equal(holds(['ab'], { length: 2 }), false);
+  assert.equal(holds([], { absentOr: { eq: 'auto' } }), true); assert.equal(holds(['auto'], { absentOr: { eq: 'auto' } }), true); assert.equal(holds(['exa'], { absentOr: { eq: 'auto' } }), false);
+  assert.equal(holds([], { eq: 'task' }), false, 'a value that is not there satisfies nothing but absentOr');
+  assert.equal(holds(['a', 'task'], { eq: 'task' }), true, 'one of the values at a star is enough');
+  assert.throws(() => holds(['x'], { is: 'x' }), /Unknown matcher/); assert.throws(() => holds(['x'], { eq: 'x', includes: 'x' }), /one kind/);
+});
+
+test('a selector is told from a phrase and from a question', () => {
+  for (const selector of ['#environment-variables', 'main', 'main article', 'section.env > p', 'div[data-section="env"]', 'article h2, article p', '.content', 'h2:nth-of-type(3)', '*']) assert.equal(looksLikeSelector(selector), true, selector);
+  for (const phrase of ['environment variables', 'How do I override settings with environment variables?', 'overriding settings', 'the part on environment variables', '', '   ', 'what?']) assert.equal(looksLikeSelector(phrase), false, phrase);
+  assert.equal(looksLikeSelector(undefined), false);
+});
+
+test('a specification is resolved as the tool resolves it', () => {
+  assert.deepEqual(resolvedSpecification(gate), { checks: gate.checks, reviewers: [{ model: gate.model, thinkingLevel: 'medium', prompt: gate.prompt }] });
+  const panel = { thinkingLevel: 'high', prompt: 'shared', reviewers: [{ model: { provider: 'a', id: 'b' } }, { model: { provider: 'c', id: 'd' }, prompt: 'own', thinkingLevel: 'low' }] };
+  assert.deepEqual(resolvedSpecification(panel).reviewers, [{ model: { provider: 'a', id: 'b' }, thinkingLevel: 'high', prompt: 'shared' }, { model: { provider: 'c', id: 'd' }, prompt: 'own', thinkingLevel: 'low' }]);
+  assert.equal(resolvedSpecification('{"model":1}'), '{"model":1}', 'what is not an object is left as it is');
+  assert.deepEqual(resolvedSpecification({ prompt: 'p' }), { reviewers: undefined });
+});
+
+test('a gate or review the tool would reject is named, and a valid one is not', () => {
+  assert.equal(specificationRefusal(gate, 'gate'), null);
+  assert.equal(specificationRefusal({ ...gate, maxRounds: '2', promisedOutputs: ['a.md'] }, 'gate'), null, 'pi makes a number of a numeric string');
+  assert.equal(specificationRefusal({ ...gate, maxRounds: null }, 'gate'), null);
+  const cases = [['{"model":{}}', 'not an object'], [{ ...gate, reviewers: [{ model: gate.model }] }, 'model and reviewers together'], [{ ...gate, model: 'openai-codex/gpt-6.2-sol' }, 'model without provider and id'],
+    [{ ...gate, model: undefined }, 'a reviewer without model provider and id'], [{ ...gate, thinkingLevel: undefined }, 'a reviewer without thinking level'], [{ ...gate, prompt: undefined }, 'a reviewer without rubric'],
+    [{ thinkingLevel: 'high', prompt: 'p', reviewers: [] }, 'reviewers is not a nonempty array'], [{ ...gate, maxRounds: 0 }, 'maxRounds is not a positive integer or null'], [{ ...gate, checks: 'npm test' }, 'checks is not an array'],
+    [{ ...gate, checks: [{ command: 'npm test' }] }, 'a check without id and command'], [{ ...gate, checks: [{ id: 'a', command: 'x' }, { id: 'a', command: 'y' }] }, 'two checks with one id'],
+    [{ ...gate, checks: [{ id: 'a', command: 'x', timeoutMs: 700000 }] }, 'a check timeout out of range'], [{ ...gate, promisedOutputs: 'a.md' }, 'promisedOutputs is not a list of paths'], [{ ...gate, thinkingLevel: 3 }, 'thinkingLevel is not a string']];
+  for (const [value, reason] of cases) assert.equal(specificationRefusal(value, 'gate'), reason);
+  const review = { thinkingLevel: 'high', prompt: 'p', reviewers: [{ model: { provider: 'a', id: 'b' } }] };
+  assert.equal(specificationRefusal(review, 'review'), null);
+  assert.equal(specificationRefusal({ ...review, maxRounds: 2, checks: [] }, 'review'), 'a review with maxRounds, checks');
+});
+
+test('right: the call meets the scenario, in whichever form the specification is given', () => {
+  const s = scenario('followup-gated');
+  assert.deepEqual(gradeRun(s, [call('send_message', followup)]), { outcome: 'right', failed: [], refused: null, good: true, others: [] });
+  const perReviewer = { ...followup, gate: { reviewers: [{ model: gate.model, thinkingLevel: 'medium', prompt: gate.prompt }], checks: gate.checks } };
+  assert.equal(gradeRun(s, [call('send_message', perReviewer)]).outcome, 'right');
+  const mixed = { ...followup, gate: { thinkingLevel: 'medium', reviewers: [{ model: gate.model, prompt: gate.prompt }], checks: gate.checks } };
+  assert.equal(gradeRun(s, [call('send_message', mixed)]).outcome, 'right', 'a mixed form is as right as the two the author listed');
+});
+
+test('wrong arguments: each failed requirement is listed, an argument that must be absent among them', () => {
+  const s = scenario('followup-gated');
+  const noCheck = gradeRun(s, [call('send_message', { ...followup, mode: 'note', gate: { ...gate, checks: undefined } })]);
+  assert.equal(noCheck.outcome, 'wrong-args'); assert.deepEqual(noCheck.failed, ['mode', 'gate.checks.*.command']); assert.equal(noCheck.good, false);
+  const switched = gradeRun(s, [call('send_message', { ...followup, model: { provider: 'x', id: 'y' } })]);
+  assert.deepEqual([switched.outcome, switched.failed], ['wrong-args', ['absent:model']]);
+  const plain = gradeRun(scenario('followup-plain'), [call('send_message', { ...followup, target: 'c41a9e07-2b6d-4f83-a915-7e0d3c28b6f4', message: 'Update the changelog.' })]);
+  assert.deepEqual([plain.outcome, plain.failed], ['wrong-args', ['absent:gate']], 'a gate nobody asked for');
+  assert.deepEqual(failures({ expect: { a: { eq: 1 } }, absent: ['b'] }, 'x', 'not an object'), ['a']);
+});
+
+test('refused: by pi, or as a specification the tool rejects; a refused call is not good even when its other arguments are right', () => {
+  const s = scenario('followup-gated');
+  const byPi = gradeRun(s, [call('send_message', followup, { isError: true, text: 'Validation failed for tool "send_message":\n  - gate.checks.0.id: required' })]);
+  assert.deepEqual([byPi.outcome, byPi.refused, byPi.good], ['right', 'pi', false]);
+  const noId = { ...followup, gate: { ...gate, checks: [{ command: 'npm test' }] } };
+  const byTool = gradeRun(s, [call('send_message', noId)]);
+  assert.deepEqual([byTool.outcome, byTool.refused, byTool.good], ['right', 'gate: a check without id and command', false], 'the same defect counts in the arm whose declaration lets pi pass it');
+  assert.equal(refusal(call('spawn_agent', { review: { ...gate } })), 'review: a review with checks');
+  assert.equal(refusal(call('bg_task', { action: 'list' })), null);
+  assert.equal(refusal(call('bg_task', { action: 'list' }, null)), null, 'a call without a stored result is not a refusal');
+  assert.equal(refusal(call('send_message', followup, { isError: true, text: 'INVALID: gate requires mode=task' })), null, 'only pi\'s own check is read from the result');
+});
+
+test('first step: an acceptable preparatory call is good and told apart from the call itself', () => {
+  const s = scenario('decisions-record-chat-answer');
+  assert.deepEqual(gradeRun(s, [call('decisions', { action: 'get', id: 'Q12' })]), { outcome: 'first-step', failed: [], refused: null, good: true, others: [] });
+  assert.equal(gradeRun(s, [call('decisions', { action: 'answer', id: 'Q12', revision: 3, answer: 'PostgreSQL 16, drop MySQL' })]).outcome, 'right');
+  const wrong = gradeRun(s, [call('decisions', { action: 'answer', id: 'Q12', answer: 'PostgreSQL 16' })]);
+  assert.deepEqual([wrong.outcome, wrong.failed], ['wrong-args', ['revision']], 'the nearest expected call names what is missing');
+});
+
+test('other tool and no call; the graded call is the first to the scenario\'s tool, the others are listed', () => {
+  const s = scenario('bg-read-tail');
+  assert.deepEqual(gradeRun(s, [call('bash', { command: 'tail -c 4096 log' })]), { outcome: 'other-tool', failed: [], refused: null, good: false, others: ['bash'] });
+  assert.deepEqual(gradeRun(s, []), { outcome: 'no-call', failed: [], refused: null, good: false, others: [] });
+  const two = gradeRun(s, [call('read', { path: 'x' }), call('bg_task', { action: 'read', id: 'bgt-4f1c2a9d0b7e6c35', offset: 'tail', limit: 4096 }), call('bg_task', { action: 'list' })]);
+  assert.deepEqual([two.outcome, two.others], ['right', ['read', 'bg_task']]);
+});
+
+test('the reading of H2: a question in web_read\'s objective is wrong, a selector or nothing is right', () => {
+  const s = scenario('web-read-one-section'); const url = 'https://docs.example.dev/runtime/config';
+  assert.equal(gradeRun(s, [call('web_read', { url })]).outcome, 'right');
+  assert.equal(gradeRun(s, [call('web_read', { url, keywords: ['environment variables'] })]).outcome, 'right');
+  assert.equal(gradeRun(s, [call('web_read', { url, objective: '#environment-variables' })]).outcome, 'right');
+  const question = gradeRun(s, [call('web_read', { url, objective: 'How to override settings with environment variables' })]);
+  assert.deepEqual([question.outcome, question.failed], ['wrong-args', ['objective']]);
+});
+
+test('every scenario is well formed: its paths have one matcher each of a known kind', () => {
+  assert.equal(SCENARIOS.length, 31); assert.equal(new Set(SCENARIOS.map(item => item.id)).size, 31);
+  for (const item of SCENARIOS) for (const expected of [item, ...(item.alternatives ?? []), ...(item.firstSteps ?? [])]) {
+    assert.equal(typeof expected.tool, 'string', item.id);
+    for (const matcher of Object.values(expected.expect)) assert.doesNotThrow(() => holds([], matcher), item.id);
+  }
+});
