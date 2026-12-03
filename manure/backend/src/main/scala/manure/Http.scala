@@ -32,6 +32,14 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
   @volatile private var boundPort = config.port
   def setBoundPort(value: Int): Unit = boundPort = value
   private val throttle = new Throttle(config.rateMapMaxEntries,clock)
+  /** The files that answers hold open ([[HeldContent]]). An answer whose body nobody began to read keeps its file for
+    * the request's time, counted from the open, and no longer. */
+  private val held = new HeldContent(IO.sleep(config.requestTimeout))
+  /** The end of this service's answers: every file that an answer still holds open is closed, whether its body is
+    * being read or was never begun, and this waits until it is; a file route asked afterwards answers `503`. Run it
+    * when the server that sent the answers has stopped and before the payload root closes: the root refuses to
+    * close while a file of it is open (`OpenFileHandles`). */
+  def end: IO[Unit] = held.end
   private case class Context(origin: ApiOrigin,contentId: Option[String],mount: String):
     def content: Boolean = contentId.nonEmpty
     def insecure: Boolean = origin.insecure
@@ -496,7 +504,22 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     val grant = if ctx.content then presented(req,ctx,id) else None
     artifacts.contentInfo(id,grant,filePassword(req,ctx),identity).flatMap(serveFile(req,ctx,_,path,attachment,identity))
   /** Serves a file of an artifact the caller has just authorised with what this request presents for a file: its
-    * grant, its password header and `identity`. Opening the file authorises again. */
+    * grant, its password header and `identity`. Opening the file authorises again.
+    *
+    * '''The file is opened before anything is answered''' (owner decision Q355). The route takes two units of work,
+    * as it did: the caller's, which authorised `a`, and the open's ([[Artifacts.openContent]]). The head is made
+    * when the second has ended and the file is open. So what the open refuses is this route's answer: an artifact
+    * that was deleted between the two units is `404 not-found`, a failure of the store in the second is `503` with
+    * `Retry-After`, and no head with a `Content-Length` of which nothing arrives is sent. A file that was opened is
+    * sent whole, also when its artifact is deleted meanwhile: the open file stays the file it was.
+    *
+    * A path the manifest lacks and a range that is refused (`416`) are answered before the open: neither opens.
+    *
+    * The open file is owned by [[HeldContent]] from before it is open, and is closed when the body ends, however it
+    * ends (read to its end, failed, cut by the request's time, left by a client that went away), when nobody began
+    * to read the body within the request's time of the open, and at the service's end ([[end]]). While the body is
+    * sent the request holds the open file and nothing else: no unit of work, and no side of the gate.
+    */
   private def serveFile(req: Request[IO],ctx: Context,a: Artifact,path: String,attachment: Boolean,identity: Option[Identity]): IO[Response[IO]] =
     IO.defer {
       val id = a.id
@@ -509,8 +532,9 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
         case Left(_) => IO.pure(envelope(new UUID(0L,0L),CurrentWire.error("invalid-range"),416)
           .putHeaders(raw("Content-Range","bytes */" + entry.size),raw("Accept-Ranges","bytes")))
         case Right((start,end)) =>
-          val stream = Stream.resource(artifacts.openContent(id,path,grant,password,identity)).flatMap { (_,file) =>
-            Stream.unfoldChunkEval(start) { offset =>
+          held.open(artifacts.openContent(id,path,grant,password,identity)) { opened =>
+            val (_,file) = opened.value
+            val read = Stream.unfoldChunkEval(start) { offset =>
               if offset >= end then IO.pure(None)
               else IO.blocking {
                 val bytes = file.read(offset,math.min(65536L,end-offset).toInt)
@@ -518,12 +542,13 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
                 Some((fs2.Chunk.array(bytes),offset+bytes.length))
               }
             }
-          }.interruptAfter(config.requestTimeout)
-          var response = Response[IO](if range.nonEmpty then Status.PartialContent else Status.Ok).withBodyStream(stream)
-            .putHeaders(raw("Content-Length",(end-start).toString),raw("Content-Type",if attachment then "application/octet-stream" else mime(path)),raw("Accept-Ranges","bytes"))
-          if range.nonEmpty then response = response.putHeaders(raw("Content-Range",s"bytes $start-${end-1}/${entry.size}"))
-          if attachment then response = response.putHeaders(raw("Content-Disposition",disposition(path)))
-          IO.pure(response)
+            var response = Response[IO](if range.nonEmpty then Status.PartialContent else Status.Ok)
+              .withBodyStream(opened.body(read).interruptAfter(config.requestTimeout))
+              .putHeaders(raw("Content-Length",(end-start).toString),raw("Content-Type",if attachment then "application/octet-stream" else mime(path)),raw("Accept-Ranges","bytes"))
+            if range.nonEmpty then response = response.putHeaders(raw("Content-Range",s"bytes $start-${end-1}/${entry.size}"))
+            if attachment then response = response.putHeaders(raw("Content-Disposition",disposition(path)))
+            response
+          }
     }
   private def acceptsViewer(req: Request[IO]): Boolean =
     header(req,"Accept").exists(_.split(",").exists { offer =>
