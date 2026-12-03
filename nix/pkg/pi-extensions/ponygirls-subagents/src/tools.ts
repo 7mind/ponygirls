@@ -56,11 +56,15 @@ export interface TypeBuilder<S> {
 /**
  * System-prompt guidelines for whoever delegates (governing session and
  * nesting children): a subagent's view of external state is what its owner
- * observed and relayed, so relayed values carry their source and age.
+ * observed and relayed, so relayed values carry their source and age; and a
+ * subagent holds none of its owner's instructions (worker.ts discovers no
+ * instruction file, system prompt addition or skill), so the applicable ones
+ * travel in the brief.
  */
 export const DELEGATION_GUIDELINES: Readonly<Record<"spawn_agent" | "send_message", readonly string[]>> = {
   spawn_agent: [
     "A subagent reads external systems only through the tools in its grant (externalTools in list_agents). When its task depends on external state it cannot read (merge request targets, pipelines, issues, remote refs), read that state yourself immediately before delegating and give each value with its source and observation time.",
+    "A subagent does not inherit your instructions: it loads no AGENTS.md or other instruction file, gets none of your system prompt additions, and does not see your conversation. All it has of them is its brief (a managed reviewer: its rubric) and the skills and context files you pass. When you delegate, put into the brief the parts of your instructions that apply to the task, each quoted with its source (an instruction file, the system prompt, the user in this session, your own brief). Leave out what does not apply; pass a whole file with context_files only when most of it applies to the child.",
   ],
   send_message: [
     "When a subagent asks about external state you can read (merge request targets, pipelines, issues, remote refs), read it again before replying and give the value with its source and observation time. An earlier tool result, including the response that created the object, is history, not current state; if you cannot observe the state now, say so and give the earlier value only with its age.",

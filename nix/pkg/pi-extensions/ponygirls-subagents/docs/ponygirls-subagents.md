@@ -506,7 +506,9 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   working directory (no SYSTEM.md, AGENTS.md, skills, or settings
   packages) and load no extensions. The governing session's other prompt
   additions (appended system prompts, extension prompt sections) are not
-  transferred.
+  transferred. What applies of the owner's instructions therefore travels
+  in the brief; a `spawn_agent` prompt guideline tells the delegating side
+  so (README, "Skills and context files").
 - **No manual approvals.** Every child tool call is decided by grants
   alone: a granted call runs, anything else fails with `POLICY_DENIED`.
   There is no `ask` setting or approval mechanism.
