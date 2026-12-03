@@ -177,15 +177,18 @@ function secureFile(path: string): void {
   closeSync(fd); rejectSymlinks(path); chmodSync(path, 0o600);
 }
 const SPOOL_FILE = 'spool.sqlite';
+/** How long a statement of the spool waits for a lock that another connection holds before it gives up: a control
+ * command or the daemon waits for a short transaction of another process instead of failing. */
+const SPOOL_BUSY_TIMEOUT_MS = 10_000;
 export class SqliteStorage implements Storage {
   private readonly db: DatabaseSync;
   /** `create` makes and secures the directory, database and table when absent; `read-only` opens an existing database and changes nothing. */
   constructor(directory: string, access: 'create' | 'read-only' = 'create') {
     const path = join(directory, SPOOL_FILE);
-    if (access === 'read-only') { rejectSymlinks(path); this.db = new DatabaseSync(path, { readOnly: true }); this.db.exec('PRAGMA busy_timeout=1000;'); return; }
+    if (access === 'read-only') { rejectSymlinks(path); this.db = new DatabaseSync(path, { readOnly: true }); this.db.exec(`PRAGMA busy_timeout=${SPOOL_BUSY_TIMEOUT_MS};`); return; }
     secureDirectory(directory);
     secureFile(path); this.db = new DatabaseSync(path);
-    this.db.exec('PRAGMA busy_timeout=1000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS kv (bucket TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(bucket,key));');
+    this.db.exec(`PRAGMA busy_timeout=${SPOOL_BUSY_TIMEOUT_MS}; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS kv (bucket TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(bucket,key));`);
   }
   initialized(): boolean { return this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv'").get() !== undefined; }
   get<T>(bucket: string, key: string): T | undefined {
