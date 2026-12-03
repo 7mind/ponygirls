@@ -300,8 +300,8 @@ memory and a PostgreSQL suite: `ArtifactsContract`, `AccountsContract`, `Catalog
 `IndexingPreferenceSearchContract` (the started service with its worker, across restarts), `HttpContract`,
 `AccountHttpContract` (these two under the guard of owner decision Q266, `ponygirls.auth.DerivationsOutsideUnits`: the
 fixture counts every unit of work of both ports, and a case in which PBKDF2 is computed on a thread that is running
-one fails; the test hasher of the imperative core, which the cases name themselves, is not reported to it), and for
-the payload root `RootBindingContract` (what the two root ports state),
+one fails, and so does one in which the planes' test hasher, which both suites pass through `UnitsOpen.hasher`, hashes
+or checks there), and for the payload root `RootBindingContract` (what the two root ports state),
 `RootBindingPolicyContract`, `RootMigrationContract` and `RuntimeContract` (the binding policy, the root-identity
 commands and a deployment across starts). `BackendFixture.deployment` starts the service through `Main.resources` on
 PostgreSQL and through the same root claims and `Main.startup` over one `MemoryStore` in memory; its

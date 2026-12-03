@@ -405,8 +405,7 @@ PostgreSQL, and as a test double that repeated the library's rules in memory. It
 | a unit of the ClickHouse engine | `ClickHouseAccounts.writing(view, clock, history, rules, effects)(work)` (slice S2-A) |
 
 What such a port needs of `AccountStore`. Reused as they were: `directory`, `browser`, `bearer`, `tokens`,
-`installDeclared`, `loginReplacing`, `logout`, `issue`, `revoke`, `indexing`, `imperativeOver` (L2) and
-`MemoryAccountRows` (L2). Added by G3+, each with a body that refuses in a view that states nothing of it, and
+`loginReplacing`, `logout`, `issue`, `revoke`, `indexing`, `imperativeOver` (L2) and `MemoryAccountRows` (L2). Added by G3+, each with a body that refuses in a view that states nothing of it, and
 stated by every store of the library:
 
 | Member | Port sentence | PostgreSQL |
@@ -415,6 +414,7 @@ stated by every store of the library:
 | `AccountReads.reconciled(users)` | whether the stored fingerprints are those of `users`, which is exactly when `reconcile(users)` takes no lock and writes nothing: the read `reconcile` begins with, compared in the process; no lock, no write, nothing told. For a unit that only reads, which a service runs again as one that may write when the answer is no. No service calls it yet (Manure's slice S2-PM will) | `AccountSql.reconciled`: `SELECT * FROM ponygirls_account_users` |
 | `AccountReads.live(users, owner, id, digest)` | whether the credential stored under the digest with this id and owner is live, for a caller that does not hold its kind: the session is read first, and the token only when no live session is stored so. `live(users, credential)` of L2 judges by the kind the credential says, with one read | `AccountSql.live`, as before |
 | `AccountStore.sessions(directory, ownerKey)` | `sessions(directory)` for a boundary whose rows are kept under owner keys of its own: the directory, the users and the credentials have the service's ids, the rows and the exclusions the keys, `sessionEnded` the key; `retained` answers for a fingerprint row under the name's key or, without ASCII case, under the name itself | `SharedAccountSessions(c, ownerKey, …)`, as before |
+| `AccountStore.installDeclared(declared)(users)` | `installDeclared(declared, users)` with the users it reconciles given by name, for a boundary that derives them by a mapping that can fail (owner keys): they are asked for once, after the directory's exclusion and the shared check against the imperative accounts, where the reconciliation judges them. A collision is `config` and they are not asked for; their failure ends the unit after both, and nothing is written | `ImperativeAccountSql.installDeclared` with its reconciliation by name, as before |
 | `Derived.isEmpty` | whether no derivation was made: the first unit of an operation. A sign-in that holds none decides and writes nothing, so a service may leave what brings the store up to date to the units that hold one (Q304) | |
 | `MemoryAccountRows.holdsNothing` | whether the in-memory rows are as they were made, for a store that says whether it is pristine | |
 
