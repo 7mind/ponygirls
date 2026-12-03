@@ -677,4 +677,58 @@ final class ClickHousePublicationTest extends munit.FunSuite with ClickHouseCont
     assertEquals((root.revision, published.find(of => root.generationId.contains(of.id)).map(of => (of.version, of.parent, of.lineage == of.id))), (2, Some((Option(0), None, true))))
     assertEquals(read(storage, first.sessionId), whole(storage, values))
   }}
+
+  for ((by, retiring) <- List[(String, (ClickHouseStorage, Claim) => Unit)]("retire of the port" -> ((storage, claim) => storage.retire(claim)), "the maintenance's retire" -> ((storage, _) => storage.maintenance.retire.unsafeRunSync())))
+  test(s"a version whose parent a root replaced while its publication was under way reads nothing of a retired lineage and publishes nothing: before its read of the parent's pieces another job of the source switches to a root and $by takes the names of the parent's vectors; the read, its claim current and its lease intact, finds in its own snapshot that the parent is no longer published and stops the parts; the switch answers false and abandons the staged generation, the job stays Running under its claim, nothing of the version is published or held by a version, and a reader reads the root") { ClickHouseFixture { fixture =>
+    val storage = started(fixture); val model = new Scripted
+    val first = storage.ingest("a", request(long(150)))
+    // The first job publishes the parent, a root; its claim is kept: it publishes the replacing root below.
+    var root = Option.empty[Claim]
+    publishing(storage, model) { (claim, rows) => assertEquals(tried(storage.publishProblems(claim, rows)), Right(true)); root = Some(claim) }
+    val parent = view(storage, first.sessionId)
+    val second = storage.ingest("a", request(long(260), Some(store(storage).headSnapshot("a", first.sessionId).source), 1))
+    val reads = new AtomicInteger(0)
+    var answered = Option.empty[Either[String, Boolean]]
+    var left = Option.empty[JobState]
+    publishing(storage, model) { (claim, rows) =>
+      assertEquals((rows.parent.map(_.generation), parent.generationId.nonEmpty), (parent.generationId, true), "the publication continues the published root")
+      // Before the version's first read of its parent's pieces: another job of the source publishes a root, by the
+      // port's own switch, and the retirement of the replaced lineage runs. No operation of a port has a second job
+      // of one source and profile claimed beside a current claim on this store yet (an owner's profile switch will,
+      // slice A5): the first job's row is made Running again by the fixture, under the claim it had.
+      def replaced(): Unit = if (reads.getAndIncrement() == 0) {
+        val other = root.getOrElse(fail("the first job's claim was kept"))
+        store(storage).plant(other.jobId)(_.copy(state = JobState.Running, until = Some(store(storage).now.plusSeconds(300))))
+        assertEquals(tried(storage.publishProblems(other, new SyntheticRows(other, 3, 4, 3))), Right(true), "the other job's root switch")
+        assertEquals((view(storage, first.sessionId).generationId == parent.generationId, store(storage).retirements), (false, 1))
+        retiring(storage, other)
+        assertEquals((store(storage).retirements, batches(storage).filter(batch => parent.generationId.contains(batch.lineage) && batch.kind == RowKind.Piece).map(_.second).distinct), (0, Vector("")),
+          "the names of the parent's vectors are gone")
+        val job = jobOf(storage, claim.jobId)
+        assertEquals((job.state, job.until.exists(_ > store(storage).now.toEpochMilli)), (JobState.Running, true), "the version's claim is current and its lease intact")
+      }
+      answered = Some(HeldCall.answer(storage.publishProblems(claim, new ProblemRows {
+        def parent: Option[PublicationParent] = rows.parent
+        def passages(from: Int)(write: (Int, ProblemRows.Passages) => Unit): ProblemRows.Replayed = rows.passages(from)(write)
+        def pieces(from: Int, stored: ProblemRows.Stored)(write: (Int, Vector[ProblemRows.Piece]) => Unit): Unit = rows.pieces(from, new ProblemRows.Stored {
+          def passage(ordinal: Int): ProblemRows.Final = stored.passage(ordinal)
+          def carried(ordinals: Vector[Long]): Vector[ProblemRows.Final] = stored.carried(ordinals)
+          def members(from: Long, until: Long): Vector[ProblemRows.Piece] = { replaced(); stored.members(from, until) }
+        })(write)
+      })))
+      // The job as the switch's branch leaves it, before the worker of this attempt is told that nothing was published.
+      left = Some(jobOf(storage, claim.jobId).state)
+    }
+    assertEquals((answered, reads.get > 0), (Some(Right(false)), true), "the version's publication, which read its parent's pieces after the retirement")
+    val staged = stagings(storage)
+    assertEquals((staged.map(staging => (staging.job, staging.parent, staging.abandoned)), store(storage).staged(second.jobId), left),
+      (Vector((second.jobId, parent.generationId, true)), None, Some(JobState.Running)))
+    // Nothing of the version is published or held by a version of a lineage; the source's published generation is the root.
+    val now = view(storage, first.sessionId)
+    val version = staged.head.generation
+    assertEquals((now.revision, now.generationId.nonEmpty, now.generationId == parent.generationId, generations(storage, first.sessionId).filter(_.id == version).map(_.published),
+      rows(storage, LSeg).map(LSegRow.value).exists(_.origin == version), rows(storage, LVer).map(LVerRow.value).exists(_.generation == version)), (1, true, false, Vector(false), false, false))
+    val page = storage.pageChunks("a", first.sessionId, 0, 100, None)
+    assertEquals((page.chunks.map(_.text.take(14)), storage.passages("a", first.sessionId, 0, 100, None).total), ((0 until 12).map(ordinal => f"piece $ordinal%08d").toList, 3L), "a reader reads the root")
+  }}
 }
