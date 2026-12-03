@@ -69,6 +69,8 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     while (more) {
       val page = storage.searchSessionMessages("a", id, of, literal, cursor, limit)
       assert(page.hits.size <= limit && (page.hits.nonEmpty || count == 0)); assertEquals(page.view, of)
+      // A page goes on after the one before it: a Find that did not would never end.
+      assert(page.hits.headOption.forall(hit => hits.lastOption.forall(_.position < hit.position)), s"the page after position ${hits.lastOption.map(_.position)} begins at ${page.hits.headOption.map(_.position)}")
       hits ++= page.hits; count += 1; cursor = page.nextCursor; more = cursor.nonEmpty
     }
     hits -> count
