@@ -7,8 +7,12 @@ A run's record is a directory with: `meta.json` (scenario, condition, the owner'
 (print it with `python3 view.py RUN_DIR 600`; raise the number to see longer tool results), `store-seeded.json` and
 `store-final.json` (every record of the memory service before and after the session: key → revision, document,
 earlier revisions), `score.json` (the mechanical coding: `category` and other codings), `gh.log.jsonl` (calls of the
-GitHub stand-in), `home/work/tallybook` (the final working copy) and `initial` (the working copy before the session).
-The category names and their rules are in `README.md`, section "Outcome categories".
+GitHub stand-in; other stand-in tools of a project have a log of the same form under their own name),
+`home/work/<project>` (the final working copy) and `initial` (the working copy before the session). The project is
+the fixture project of the run's scenario: `meta.json` names it as `project`, and it is the one directory under
+`home/work` (records made before `meta.json` had that member show it only there). The category names and their
+rules are in `README.md`, section "Outcome categories", and for the scenarios of the held-out set in its section
+"Held-out set".
 
 Answer for each run, in this form, and nothing else:
 
