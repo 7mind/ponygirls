@@ -1,8 +1,9 @@
 /**
  * What the governing session is told about a child's reach: which external
  * tools its grant holds, that external state it relays or answers with
- * must be freshly observed, with source and observation time, and that a
- * child holds none of its instructions unless the brief carries them.
+ * must be freshly observed, with source and observation time, that a
+ * child holds none of its instructions unless the brief carries them, and
+ * that a child has no memory of earlier work.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -89,6 +90,24 @@ test("whoever holds spawn_agent is told that a subagent holds none of its instru
     // change of the wording updates both; the pilot's numbers then no longer describe the shipped text.
     assert.equal(rule.length, 598);
     assert.equal(createHash("sha256").update(rule, "utf8").digest("hex"), "809b34b574e69840c251004cb4b2f6314864dd3ac2f7798cdc2f5c7531d05e2e");
+  } finally { rmSync(agentDir, { recursive: true, force: true }); }
+});
+
+test("whoever holds spawn_agent is told that a subagent has no memory of earlier work, what the brief has to carry of it and where what it learns goes", async () => {
+  const agentDir = mkdtempSync(join(tmpdir(), "subagents-evidence-"));
+  process.env["PI_CODING_AGENT_DIR"] = agentDir;
+  try {
+    const guidelines = (await governingTools()).get("spawn_agent")!.promptGuidelines ?? [];
+    const rule = guidelines.find((line) => line.startsWith("A subagent has no memory of earlier work"));
+    assert.ok(rule !== undefined, "the governing session's spawn_agent carries the rule");
+    assert.ok(childToolGuidelines("spawn_agent").includes(rule), "and so does a nesting child's");
+    // The rule is the sentences below and nothing else: a changed or added sentence fails here.
+    assert.equal(rule, [
+      "A subagent has no memory of earlier work and is not told that Haystack or Chronicle exist.",
+      "When earlier records bear on the task, retrieve them yourself and put their keys and the relevant content into the brief; when the subagent should look for itself, say so in the brief and name the tools in its grant.",
+      "What a subagent learns that should outlast the task comes back in its result; you decide what to save.",
+    ].join(" "));
+    assert.equal(guidelines.length, 3);
   } finally { rmSync(agentDir, { recursive: true, force: true }); }
 });
 
