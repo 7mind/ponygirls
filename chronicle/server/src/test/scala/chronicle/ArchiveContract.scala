@@ -107,7 +107,9 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
       val h=heads(j.claim.sessionId); val (since,bulk)=waiting(j.claim.jobId)
       QueueSnapshot.Row(ClaimRule.Job(j.claim.jobId,h.id,j.claim.revision,j.claim.profile,j.state,j.attempts,j.until,j.claim.indexingEpoch,j.total,since,bulk),h.owner,h.revision,removed(h.id))
     }
-    QueueSnapshot(reading,rows,users.keys.toList.map { id => val (allowed,epoch)=eligibility(id); val selected=target(id); id -> QueueSnapshot.Owner(id,enabled(id),selected.profile,selected.epoch,allowed,epoch) }.toMap)
+    // This archive's own order of owners is Scala's order of strings: its claims ask them in it (MemoryClaims, over this
+    // snapshot's pairs), and its Activity counts the ranks of today's order in it (MemoryActivity, over the same pairs).
+    QueueSnapshot(reading,rows,users.keys.toList.map { id => val (allowed,epoch)=eligibility(id); val selected=target(id); id -> QueueSnapshot.Owner(id,enabled(id),selected.profile,selected.epoch,allowed,epoch) }.toMap,Ordering.String)
   }
   /** What the claim's rule changes of the queue (MemoryClaims). */
   private val queue=new MemoryQueue {
