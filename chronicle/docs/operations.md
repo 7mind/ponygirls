@@ -297,7 +297,8 @@ rebuild reset it. Every other failure is charged as before.
   older rollback run it first, then `down-028`.
 - **Migration 030** (applied by the start) adds `ch_tokens.operate_jobs` and `ch_mutations.token` (metadata-only, no
   rewrite): the OperateJobs grant of a token and the token that executed a mutation first (job operations for tokens,
-  CONTRACT.md).
+  CONTRACT.md). Since migration 035 the tokens are rows of the shared account table and the grant is the scope
+  `OperateJobs` of a token's row there; the column is added only on a database whose `ch_tokens` is still a table.
 - **Rollback past OPS.** Remove `"OperateJobs"` from configured tokens' `scopes` (the earlier release refuses a configuration
   that names it), then deploy the earlier release. No data step and no down script: the earlier release ignores both
   columns. Issued tokens with OperateJobs act with their typed scopes and regain OperateJobs if OPS returns; revoke them
@@ -428,11 +429,11 @@ offset under 16 hours and no second 60 with a fraction of a microsecond or more.
 
 ## The shared account tables, before the credential store moves
 
-Chronicle kept its browser sessions and its tokens in tables of its own (`ch_sessions`, `ch_tokens`). The sessions
-have moved, and a later release moves the tokens, into the tables of the shared account library that Haystack, Manure
-and Blabber use (`ponygirls_account_users`, `ponygirls_account_sessions`, `ponygirls_account_tokens`, with the ledger
-`ponygirls_account_schema`); each move is an offline step and has its own section here (the sessions: migration 034,
-below).
+Chronicle kept its browser sessions and its tokens in tables of its own (`ch_sessions`, `ch_tokens`). Both have moved,
+the sessions in one release and the tokens in the next, into the tables of the shared account library that Haystack,
+Manure and Blabber use (`ponygirls_account_users`, `ponygirls_account_sessions`, `ponygirls_account_tokens`, with the
+ledger `ponygirls_account_schema`); each move is an offline step and has its own section here (the sessions: migration
+034; the tokens: migration 035; both below). A deployment may take both in one start.
 
 - **The release before migration 034** makes those tables at a start, in the start's first transaction, and leaves
   them empty: no sign-in, session, token or start of it reads or writes a row of them. No migration number, and no
@@ -470,7 +471,7 @@ below).
   view under its name that says where the sessions went. From this release on a sign-in, a sign-out, a renewal and every
   check of a session read and write the shared table; the start installs the declared users there
   (`ponygirls_account_users`, one fingerprint a user) and ends every session that is not valid under the declaration it
-  installs. The tokens stay in `ch_tokens` until their own move. Three triggers of Chronicle on the shared table keep
+  installs. The tokens stayed in `ch_tokens` in that release and move with migration 035 (the next section). Three triggers of Chronicle on the shared table keep
   the security epoch: a removed session, a changed owner, digest or password identity, an end that is set, moved
   earlier or changed after it passed, and a `TRUNCATE` advance it, whoever does it.
 - **What is carried.** Every session that is valid when the migration takes its lock keeps its cookie: nobody signs in
@@ -494,14 +495,17 @@ below).
   migration takes `ch_sessions` exclusively and waits for every transaction that uses it, under the start's lock timeout
   (a start that cannot take it fails and leaves nothing). An earlier server that is still running afterwards answers
   every browser request with a `503` or `500` `unavailable` (the view has none of the table's columns: it accepts no
-  session and calls none invalid) and keeps answering bearer requests until the tokens move.
+  session and calls none invalid) and keeps answering bearer requests until the tokens move (migration 035: then
+  those fail the same way).
 - **The previous release cannot start on a moved database.** Its start fails in its migrate stage, at the trigger it
   makes on `ch_sessions`, which is a view now, and leaves nothing: `chronicle failure stage=migrate code=jdbc-42809
   error=JdbcFailure message="database-unavailable"` (42809: the object is of the wrong kind). This
   is deliberate: started there, that release would make an empty `ch_sessions` and serve, none of its revocations
   would reach the sessions in the shared table, and those would be valid again at the next start of this release.
 - **Rollback.** Stop the server and run `chronicle/scripts/down-034-shared-sessions.sql` (a preflight first, then
-  `mode=apply` with the confirmation it names) **before** starting the previous release. It puts `ch_sessions` back as
+  `mode=apply` with the confirmation it names) **before** starting the release before migration 034; on a database
+  whose tokens have moved as well, `chronicle/scripts/down-035-shared-tokens.sql` first (the next section), since that
+  release keeps its tokens in `ch_tokens`. It puts `ch_sessions` back as
   that release has it and copies back every session of an enabled user that was made under the password hash the user
   has now, each with its end as it is: a session past its end comes back with that end, the previous release refuses it
   by it and deletes it at its next start. A session of a disabled user and a session made under another password hash
@@ -525,11 +529,12 @@ below).
   as the start wrote it.
 - **A start beside a serving stand-by, after the first application.** A later start no longer
   takes the session table exclusively, and it ends no check of a session that is in flight. Its first transaction still
-  takes tables in the order of its migrations and holds each to its end: exclusively `ch_jobs` (003), `ch_tokens` (005)
-  and then `ch_users` (009), which every check of a credential reads; after that the shared session and token tables in
+  takes tables in the order of its migrations and holds each to its end: exclusively `ch_jobs` (003) and then
+  `ch_users` (009), which every check of a credential reads (and, until migration 035 moved the tokens, `ch_tokens` at
+  005); after that the shared session and token tables in
   `SHARE` mode (the library initialiser's index statements) and, in a start that changes a user or ends sessions, the
   library's exclusion of those owners. So every authenticated request waits from migration 009 until that transaction
-  ends (a bearer request from 005, as before), a few tens of milliseconds in a start that changes nothing: measured on
+  ends (until migration 035 a bearer request waited from 005), a few tens of milliseconds in a start that changes nothing: measured on
   the test host, such a start took 29 to 80 ms and the longest check or renewal beside it under 40 ms, and none was
   ended. A check of a session, a renewal, a sign-in and the two HTTP sign-outs reach `ch_users` before they hold
   anything that a start needs (the renewal reads its user's row before it takes its session's row), so they only wait.
@@ -537,8 +542,9 @@ below).
   its deadlock timeout): the request is answered `503` or `500` `unavailable` and can be sent again, or the start fails,
   leaves nothing and is started again. What can still meet a start that way: a unit that has checked its session or
   token, and so holds `ch_users`, and then uses a table which the start took before 009, while the start waits at 009: a
-  token's mint or revocation and the account read's list of tokens (`ch_tokens`), a mutation, a job operation or a read
-  that uses `ch_jobs`, `ch_chunks` or `ch_generations`, as before this release; a unit that holds a table which the
+  mutation, a job operation or a read that uses `ch_jobs`, `ch_chunks` or `ch_generations`, as before this release (and,
+  until migration 035, a token's mint or revocation and the account read's list of tokens, which used `ch_tokens`); a
+  unit that holds a table which the
   start takes after 009 and then needs `ch_users`, while the start waits for that table: every mutation over the
   WebSocket, its Logout among them, reads its receipt in `ch_mutations` (which the start takes in 030) before it takes
   its user's row, as before this release; and an operation of the imperative accounts (a sign-up, a sign-in, a change of
@@ -556,6 +562,120 @@ below).
   password, where it cost two.
 - `check-legacy-free.sql` reads the sessions with an end from the shared table (`LP.sessions.deadline`) and expects
   `ponygirls_account_sessions` in place of `ch_sessions`.
+
+## Tokens on the shared account tables (migration 035)
+
+- **Migration 035** (applied by the start and by `migrate`, in the start's first transaction, after migration 034) moves
+  the tokens, issued and configured, from `ch_tokens` into the shared account library's `ponygirls_account_tokens`, drops
+  `ch_tokens` and leaves a view under its name that says where the tokens went. From this release on a bearer request,
+  a mint, a revocation, the list of tokens and the check of a job operation read and write the shared table, and the
+  start installs the configured tokens there together with the declared users: a configured token is a row marked as
+  managed by configuration, the token files keep the secrets, and the table holds their SHA-256 digests, as `ch_tokens`
+  did. A token's scopes are texts of its row, the job-operation right the text `OperateJobs` after them
+  (`ch_tokens.operate_jobs` before). The move makes no trigger: no change of a token advances an epoch.
+- **What is carried.** Every token, with its secret, id, name, scopes, job-operation right and whether it is revoked:
+  nobody issues a token again because of the move, a collector keeps its token, and a receipt keeps naming the token
+  that executed it. A configured token keeps its time of creation through the move and the installation that follows
+  it. A token of a disabled user is carried, and refused while the user is disabled, as before. A time of creation is
+  kept to the microsecond: one that was stored with more decimals is cut.
+- **What a client can notice afterwards** (decided with the move). A token's name in a mint may hold no control
+  character (`400 invalid`; on the WebSocket the text is "invalid token name"); existing names stay as they are. Of a
+  user's revoked issued tokens the 100 newest are kept: a revocation beyond that removes the oldest revoked ones from
+  the list (a receipt still names such a token by its id). A value presented as a bearer credential that has neither
+  the form of the secrets the server makes nor the characters and lengths of a token file's secret is refused without
+  a lookup, with the answer of an unknown secret. A start that is refused for its configured tokens (an id that
+  another user's token or an issued token holds, a secret that another token holds, more than 100 tokens of one user)
+  ends with one line for all of these, and for a configured user that an account of the imperative plane has taken:
+  `chronicle failure stage=migrate code=config error=DomainError message="configured users or tokens conflict with
+  stored accounts or tokens (an id, a login or a token's secret already held, or more than 100 tokens of one owner) or
+  with the account schema"`. (The reconciliation of before named its cause: "static token ID collision", "static token
+  value collision", "active issued and configured token owner limit".) Such a start is refused before it writes its
+  users, where it was refused after them; either way it leaves nothing.
+- **Before the upgrade, on the serving release.** Run `psql -X -q -v ON_ERROR_STOP=1 -v mode=list -f
+  chronicle/scripts/check-shared-credentials.sql` (the section "The shared account tables, before the credential store
+  moves"). `tokens.not_carriable` is to be 0. This release refuses its start while a row of `ch_tokens` cannot be
+  carried, before it writes anything: `chronicle-server migrate` and `serve` end with `chronicle failure stage=migrate
+  code=migration-required error=DomainError message="ch_tokens holds N tokens that cannot be moved to the shared account
+  tables; list them with chronicle/scripts/check-shared-credentials.sql (mode=list), remove them by id with the server
+  stopped, then start again"`, and the previous generation still starts, since nothing was written. The rows that the
+  start refuses are exactly those that the script counts and `mode=list` names by id: a name that is no text or is
+  empty; scopes that are no list of 1 to 16 distinct non-empty texts without a control character (15 beside the
+  job-operation right); a time of creation that is not in the server's form or names no time; a hash that is not 64
+  lower-case hexadecimal digits; and the text `OperateJobs` among the scopes, whatever the row's `operate_jobs` says.
+  No row that the server wrote is one of them. The remedy is the removal of the listed rows by id with the server
+  stopped (`DELETE FROM ch_tokens WHERE id='<id>'`): those tokens stop working, and a receipt that names one keeps its
+  id. The script counts `ch_tokens`: it is run before this upgrade, and refuses (`refused-missing-objects`) once the
+  tokens have moved.
+- **An offline step.** Stop the serving release, a stand-by included, before the first start of this release: the
+  migration takes `ch_tokens` exclusively and waits for every transaction that uses it, under the start's lock timeout
+  (a start that cannot take it fails and leaves nothing). An earlier server that is still running afterwards answers
+  every bearer request with a `503` or `500` `unavailable` (the view has none of the table's columns: it accepts no
+  token and calls none invalid, so a collector retries), as it answers every browser request since migration 034.
+- **The previous release cannot start on a moved database.** Its start fails in its migrate stage, at the column it
+  adds to `ch_tokens` (migration 005), which is a view now, and leaves nothing: `chronicle failure stage=migrate
+  code=jdbc-42809 error=JdbcFailure message="database-unavailable"` (42809: the object is of the wrong kind). This is
+  deliberate: started there, that release would make an empty `ch_tokens`, answer `401` to every issued token, which a
+  collector takes as final, and write its configured tokens again beside the rows of the shared table.
+- **Rollback.** Stop the server and run `chronicle/scripts/down-035-shared-tokens.sql` (a preflight first, then
+  `mode=apply` with the confirmation it names) **before** starting the previous release; to go back past migration 034
+  as well, run `chronicle/scripts/down-034-shared-sessions.sql` after it, in that order. It puts `ch_tokens` back as
+  the previous release has it and copies back every token, issued and configured, active and revoked, whatever its
+  user's state: the id, the hash, the name, the scopes, the job-operation right and the configured mark in their
+  columns, and the time of creation in the text the server prints, so that a token is listed with the same time
+  before and after. It empties `ponygirls_account_tokens` and removes the ledger row; the shared tables themselves stay,
+  which the previous release ignores. A later start of this release moves again; tokens issued and revoked in between
+  survive both ways. Its lines are `DOWN035.<key>|<count>` (no id, owner, name or digest); `DOWN035.result|absent`
+  means that no view is under the name: the tokens have not moved there. It refuses, before any change
+  (`DOWN035.result|refused-tokens`, exit 3, with the two counts), a token whose id is no UUID in its canonical text and
+  a token whose owner has no row in `ch_users`: the previous release's table holds neither, and no row that this
+  release wrote is one; the script's header gives the query that finds them. It takes back the view of migration 035
+  and no other: a view under the name `ch_tokens` that is not that one is refused,
+  `DOWN035.result|refused-another-view`, exit 3, in the preflight and again inside the transaction that would change,
+  and nothing is changed. It knows the view from the catalog (its one text column `moved`, and its definition, the
+  constant text that the migration writes) and runs the query of no view under the name; for that comparison it makes
+  one temporary view of its own session. Like the other down scripts it addresses the schema `public`. If the view was
+  removed by hand and the previous release served without the script, the next start of this release ends no token
+  (that release could neither list nor revoke a token of the shared table), carries the tokens issued in between, and
+  keeps the shared table's row of a configured token that the previous release wrote again.
+- **A view under the name.** Migration 035 takes any view under the name `ch_tokens` for the moved state, as 034 does
+  for `ch_sessions`: a view put there by hand keeps a start from moving anything, and only the way back tells the
+  migration's view from another.
+- **A process and its declaration.** A token is refused while its user is not enabled, and works again once the user
+  is: nothing revokes a token for its user's state, and a changed password hash or login of the user leaves the
+  user's tokens working in every process. A server process judges that by its own configuration and by `ch_users` as
+  the last start wrote it, and the stricter of the two decides. So a stand-by that keeps running while a start disables
+  or removes a user refuses that user's tokens at once, as before this release. The other way round it does not follow:
+  beside a start that adds a user or enables one again, and for the accounts of the imperative plane while the
+  stand-by has `accounts.enabled` off, the stand-by answers `401` to that user's tokens until it is restarted with the
+  new configuration, where before this release it accepted them once that start had committed. A collector stops an
+  entry at a `401` until it is retried by hand: restart a stand-by with the configuration of the start.
+- **A start beside a serving stand-by, after the first application.** A later start takes no lock on the tokens: the
+  statements of migrations 005 and 030 for `ch_tokens` run only on a table, and the reconciliation's table lock is
+  gone. A bearer request therefore waits, as a browser request does, from migration 009, where the start takes
+  `ch_users`, until the start's first transaction ends, and no longer from 005; the wait ends none. The start reads the
+  shared token table once, and writes it only when its declaration changes a configured token, then under the
+  library's exclusion of that token's owner, which a mint and a revocation of the same owner take too: they take
+  effect one after the other. What can meet a start so that PostgreSQL ends one of the two (`deadlock detected`: the
+  request is answered `503` or `500` `unavailable` and can be sent again, or the start fails, leaves nothing and is
+  started again): the classes of the section above, without the token's mint, revocation and list that used
+  `ch_tokens`; and one that this release adds for a mint and a revocation, which take the library's exclusion of their
+  user before they read `ch_users`, as an operation of the imperative accounts does: a mint or a revocation that has
+  taken that exclusion when the start takes `ch_users`, while the start asks for the same user's exclusion (a start
+  that changes that user, ends a session of it or writes a configured token of it).
+- **Cost.** Resolving a token is three statements where it was one (the directory of imperative accounts, the token's
+  row, the user's row in `ch_users`); a secret that no token has costs two, a value of no admitted form one. A job
+  operation's mutation checks its token again with four (the user's row shared, the directory, the token's row held,
+  the token's row read again for its right) where it was one. The directory's statement reads every imperative
+  account's row, with the master switch on or off, as for a session: a check costs more the more such accounts the
+  database holds. A mint is 15 statements in its two transactions on the account route where it was 16, and 13 over
+  the WebSocket where it was 10; a revocation 16 where it was 16, and 14 where it was 10. A mint reads its user's
+  token rows once and a revocation twice (the limit; the removal of the revoked tokens beyond the 100 newest), where a
+  count was read. A start that changes nothing sends fewer statements than before (80 where it sent 94, with three
+  configured tokens): it reads the shared token table once, where the reconciliation locked `ch_tokens` and read and
+  wrote each configured token. Measured on the test host with one caller (medians): a resolution took 0.3 to 0.4 ms
+  before and 0.4 to 0.6 ms after, and 3 ms with 1,000 imperative accounts stored; a mint or a revocation 1.1 to 1.6 ms
+  before and 1.5 to 2.0 ms after; a job operation's mutation 3.3 to 4.0 ms before and 3.4 to 4.2 ms after; a start that
+  changes nothing about 30 ms before and after.
 
 ## Provider back-off (`indexing.providerBackoff`)
 
