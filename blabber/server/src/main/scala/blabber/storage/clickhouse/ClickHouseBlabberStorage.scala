@@ -1,0 +1,114 @@
+package blabber.storage.clickhouse
+
+import blabber.auth.{BlabberAuth, DeclaredIdRecords, Standing}
+import blabber.retrieval.{ProjectionPolicy, SearchIndex}
+import blabber.storage.{BlabberStorage, ChatStore}
+import cats.effect.IO
+import java.time.Clock
+import ponygirls.auth.{DeclaredInstallation, IdentityHistory, IndexingPolicy, IndexingService}
+import ponygirls.auth.clickhouse.{ClickHouseAccountStorage, ClickHouseAccounts, IndexingPreferenceLayout}
+import ponygirls.clickhouse.{ClickHouseEngine, KeyRange, ReadView, Row, WriteView}
+import ponygirls.retrieval.{EmbeddingSpace, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval, PreferenceRows}
+
+/** Blabber's storage in one database of a ClickHouse server, on one engine (`shared/clickhouse-runtime`): the chat
+  * rows ([[ClickHouseChatStore]], kinds `blabber.`), the shared account storage (`shared/service-auth-clickhouse`,
+  * kinds `account.`) and the shared retrieval index (`shared/retrieval-clickhouse`, kinds `retrieval.` and its staged
+  * tables). The three share the database's `control` table.
+  *
+  * '''What must change together is one unit of the engine.''' A chat unit puts its message's source through the index
+  * over the unit's own view, and the index reads the owners' indexing preferences, the account adapter's rows, in the
+  * same unit. A chat unit judges its caller from the account rows as its view reads them. An account unit that asks
+  * whether chat data names an account id reads the row `blabber.identity` through its own view. An installation of
+  * the declared directory reads and writes the rows `blabber.declared-id` through the view of the installing unit.
+  *
+  * '''The identities chat data retains.''' An account id is retained from the unit that first names it as a room's
+  * creator, as who archived a room, as a participant's owner, or as a message's account or a recipient's, and for
+  * the life of the store: the row is written once and no unit deletes it, so retention, which deletes messages and
+  * participants, releases no name here (owner decision Q294; the port says "at least while"). A name that chat data
+  * once held is refused to a new imperative account and, as a declared id new to the record, to an installation,
+  * until `auth.reinstatedIds` lists it.
+  *
+  * '''Order.''' One engine for a process and a database: units that may write run one at a time, in the order they
+  * arrive; units that only read wait for none of them. A second engine over the database (another process: a
+  * `migrate` beside `serve`) waits for nothing: of two units that read the same head one commits and the other fails
+  * `conflict-with-writer`. One serving process for a database (owner decision Q293).
+  *
+  * '''Capacity.''' The engine has one queue of units that write and one admission of units that read, so
+  * `background` is `chat`: a request waits behind at most the unit that retention, the projection at start or the
+  * worker has in the queue, never behind a whole pass.
+  *
+  * `retrieval`: the index of the database, whose rows the chat units write. `standing`: the rule by which a chat unit
+  * judges its caller. `clock` stamps the creation time of an issued token. `shape`: the store's own values
+  * ([[StoreShape]]). */
+final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickHouseRetrieval, standing: Standing, clock: Clock, shape: StoreShape)
+    extends BlabberStorage {
+  private val layout = new StoreLayout
+  val chat: ChatStore = new ClickHouseChatStore(engine, shape, layout, retrieval, standing, clock)
+  /** The one store: the engine separates no capacity for work that no request waits for. */
+  val background: ChatStore = chat
+  val accounts: ClickHouseAccountStorage =
+    new ClickHouseAccountStorage(engine, clock, (view, fingerprints) => ClickHouseBlabberStorage.identities(view, fingerprints))
+  def declared(check: (DeclaredIdRecords, BlabberAuth) => Unit): DeclaredInstallation[BlabberAuth] =
+    accounts.checked[BlabberAuth]((view, s) => check(new ClickHouseBlabberStorage.DeclaredRows(view), s))
+  def declaredIds: IO[Map[String, Boolean]] = engine.read(ClickHouseBlabberStorage.recorded)
+  /** The index's units of work, each a unit of the engine: beside the chat units in the one queue of units that
+    * write. */
+  val index: Option[RetrievalStore] = Option.when(retrieval.profile.nonEmpty)(retrieval.units(engine))
+  /** The engine's tables and the staged tables of the index, where they do not exist yet (several statements, each
+    * repeatable); then one unit that records the layout of the chat rows with the size of a bucket, the layout of the
+    * account kinds and the index's, or finds all three as this binary writes them, and then writes nothing. A store
+    * laid out by another version is refused in that unit. A store that is laid out keeps its own bucket, whatever
+    * this storage was built with. Of two processes that call it at once, one commits the unit and the other fails
+    * `conflict-with-writer` and, made again, finds the work done. */
+  def migrate: IO[Unit] = engine.createTables(retrieval.tables) *> engine.write { view =>
+    val bucket = StoreLayout.settle(view, shape.bucket)
+    ClickHouseAccounts.initialize(view)
+    (bucket, retrieval.migrate(view, None))
+  }.flatMap { (bucket, beyond) => IO(layout.learned(bucket)) *> (if (beyond.isEmpty) IO.unit else retrieval.migrate(engine)) }
+}
+object ClickHouseBlabberStorage {
+  /** The storage as a server opens it: with the index of [[index]] and the shape of a serving process. */
+  def apply(engine: ClickHouseEngine, policy: ProjectionPolicy, space: Option[EmbeddingSpace], indexing: IndexingPolicy, standing: Standing,
+    shape: StoreShape): ClickHouseBlabberStorage = new ClickHouseBlabberStorage(engine, index(policy, space, indexing), standing, Clock.systemUTC(), shape)
+  /** The shared retrieval library in Blabber on this store: one index of room and direct messages in the namespace
+    * `blabber`, account-controlled by the preference rows the account adapter writes for Blabber: a source's owner is
+    * its sender's account, whose indexing preference every query, claim, acceptance and publication reads. With an
+    * embedding space its profile is that space and the projection's policy. The semantic leg is exact on this store,
+    * and the lexical rule is the adapter's (`words-v1`). */
+  def index(policy: ProjectionPolicy, space: Option[EmbeddingSpace], indexing: IndexingPolicy): ClickHouseRetrieval =
+    new ClickHouseRetrieval(SearchIndex.Namespace, space.map(RetrievalProfile(_, policy.id)), ClickHouseRetrieval.CandidatesPerLeg, Some(
+      PreferenceRows(IndexingPreferenceLayout.Kind, IndexingPreferenceLayout.prefix(IndexingService.Blabber), IndexingPreferenceLayout.key,
+        IndexingPreferenceLayout.Enabled, IndexingPreferenceLayout.Epoch, indexing.defaultEnabled)))
+
+  /** Whether chat data has named the account id, in the state of `view`. */
+  private def named(view: ReadView, id: String): Boolean = view.get(BlabberKinds.Identity, Keys.identity(id)).nonEmpty
+  /** The names the shared module keeps from a new imperative account: the fingerprint rows, and every account id that
+    * chat data has named, read through the view of the account unit that asks. */
+  private def identities(view: ReadView, fingerprints: IdentityHistory): IdentityHistory = username => fingerprints.retained(username) || named(view, username)
+
+  private val RecordPage = 1000
+  /** The record of declared ids in the state of `view`, a page a statement. */
+  private def rows(view: ReadView): Vector[Row] = {
+    def from(beyond: Option[String], found: Vector[Row]): Vector[Row] = {
+      val page = view.range(KeyRange(BlabberKinds.DeclaredId, "", beyond, RecordPage, reverse = false))
+      if (page.size < RecordPage) found ++ page else from(Some(page.last.key), found ++ page)
+    }
+    from(None, Vector.empty)
+  }
+  private def recorded(view: ReadView): Map[String, Boolean] = rows(view).map(row => row.key -> BlabberRows.declaredRemoved(row)).toMap
+  /** The rows `blabber.declared-id` in the installing unit. Its reads are of the unit's one state with the unit's own
+    * writes; of two installations one commits after the other and reads what the earlier one left, or fails
+    * `conflict-with-writer`. The two times are the stamp of the installing unit; nothing reads them. */
+  private final class DeclaredRows(view: WriteView) extends DeclaredIdRecords {
+    def recorded: Map[String, Boolean] = ClickHouseBlabberStorage.recorded(view)
+    def install(id: String): Unit = {
+      if (view.get(BlabberKinds.DeclaredId, id).nonEmpty) throw new IllegalStateException("store invariant: a declared id is recorded once")
+      view.put(BlabberRows.declared(id, view.stamp, None))
+    }
+    /** An id the record does not hold is named in vain. */
+    def reinstate(id: String): Unit = view.get(BlabberKinds.DeclaredId, id).foreach(row => view.put(BlabberRows.declared(id, BlabberRows.declaredSince(row), None)))
+    def remove(id: String): Unit = view.get(BlabberKinds.DeclaredId, id).foreach(row => view.put(BlabberRows.declared(id, BlabberRows.declaredSince(row), Some(view.stamp))))
+    def ownsChatData(id: String): Boolean = named(view, id)
+  }
+}

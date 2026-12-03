@@ -45,6 +45,8 @@ trait PullFixture extends ChatSuite {
 }
 
 abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = adapter.bound
   private def check(name: String)(body: ChatStore => IO[Unit]): Unit = test(s"$name [${adapter.label}]") { run(adapter.store.use(body)) }
   /** A case over a store that fails where the case says: the store the pulls go to, and the failing store. */
   private def failing(name: String)(body: (ChatStore, FailingChatStore) => IO[Unit]): Unit =
@@ -296,6 +298,7 @@ abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
 final class MemoryChatPullSuite extends ChatPullContract(MemoryAdapter)
 final class PostgresChatPullSuite extends ChatPullContract(PostgresAdapter)
 final class BatchingChatPullSuite extends ChatPullContract(BatchingAdapter)
+final class ClickHouseChatPullSuite extends ChatPullContract(blabber.support.ClickHouseAdapter)
 /** The same contract on the test store in its second mode, in which a pull's answer stands beside a message that is
   * stored between it and its acknowledgement ([[BatchingPullStore.marking]]). */
 final class BatchingByMarkChatPullSuite extends ChatPullContract(BatchingByMarkAdapter)

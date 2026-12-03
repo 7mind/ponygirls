@@ -41,12 +41,24 @@ object PostgresFailingRoutes extends FailingRoutes {
   }
 }
 
+/** One owned ClickHouse database for the chat rows and the accounts, the store that fails between the routes and the
+  * storage's chat store. */
+object ClickHouseFailingRoutes extends FailingRoutes {
+  val label = "clickhouse"
+  val store: StoreAdapter = blabber.support.ClickHouseAdapter
+  def routes: Resource[IO, (Routes, FailingChatStore)] = ClickHouseLeg.backend.flatMap { backend =>
+    Routes.over(Fixtures.limits, chat => new FailingChatStore(chat), Fixtures.live, backend, told = true, SearchSetup.lexical, None)
+  }
+}
+
 /** What a client is answered, and what is logged, when the chat store itself fails the unit of work of a request or of
   * a live socket ([[blabber.storage.ChatStore]], "Failures of the store"), class by class: through the production
   * routes and the live hub over a store that fails where a case says ([[FailingChatStore]]), on the in-memory store
   * and on PostgreSQL. Neither store of today raises one of the classes by itself. No assertion shows a body or a
   * credential: replies print their status only. */
 abstract class StoreFailureHttpContract(world: FailingRoutes) extends ChatSuite {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = world.store.bound
   private def check(name: String)(body: (Routes, FailingChatStore) => IO[Unit]): Unit = test(s"$name [${world.label}]") { run(world.routes.use(body.tupled)) }
   private val conflict = FailingChatStore.failure(StorageFailureClass.ConflictWithWriter)
   private val unknown = FailingChatStore.failure(StorageFailureClass.OutcomeUnknown)
@@ -154,3 +166,4 @@ abstract class StoreFailureHttpContract(world: FailingRoutes) extends ChatSuite 
 final class MemoryStoreFailureHttpSuite extends StoreFailureHttpContract(MemoryFailingRoutes)
 final class PostgresStoreFailureHttpSuite extends StoreFailureHttpContract(PostgresFailingRoutes)
 final class BatchingStoreFailureHttpSuite extends StoreFailureHttpContract(BatchingFailingRoutes)
+final class ClickHouseStoreFailureHttpSuite extends StoreFailureHttpContract(ClickHouseFailingRoutes)

@@ -1,6 +1,6 @@
 # Full JVM suites as exact-input checks (Tier F): each runs its suite runner on an owned PostgreSQL cluster in the sandbox
-# (clickhouse-runtime-jvm, service-auth-clickhouse-jvm, retrieval-clickhouse-jvm, haystack-clickhouse-jvm and
-# chronicle-clickhouse-jvm: on an owned ClickHouse server; haystack-clickhouse-provisioned-jvm: on one the managed provider made; haystack-both-stores-jvm: on
+# (clickhouse-runtime-jvm, service-auth-clickhouse-jvm, retrieval-clickhouse-jvm, haystack-clickhouse-jvm, chronicle-clickhouse-jvm and
+# blabber-clickhouse-jvm: on an owned ClickHouse server; haystack-clickhouse-provisioned-jvm: on one the managed provider made; haystack-both-stores-jvm: on
 # an owned cluster and an owned ClickHouse server together).
 { pkgs, squishLib }:
 let
@@ -100,6 +100,16 @@ in {
     source = sources.blabberJvmTests;
     nativeBuildInputs = [ ];
     runner = "bash ${blabberRefusals} && ${withOwnedPostgres} bash blabber/scripts/test-postgres.sh";
+    reports = [ "blabber/server/target/test-reports" ];
+  };
+  # Blabber's storage on ClickHouse: the ClickHouse legs of the server's contract suites and what only that store has
+  # (the configuration ClickHouseSuites of blabberServer), against a ClickHouse server the runner owns, as
+  # clickhouse-runtime-jvm owns one. The in-memory, batching and PostgreSQL legs of the same suites are blabber-jvm.
+  blabber-clickhouse-jvm = suite {
+    name = "blabber-clickhouse-jvm";
+    source = sources.blabberClickhouseJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash blabber/scripts/test-clickhouse.sh";
     reports = [ "blabber/server/target/test-reports" ];
   };
   shared-jvm = suite {

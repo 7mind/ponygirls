@@ -12,10 +12,14 @@ import org.http4s.{Header, Method}
 import org.typelevel.ci.CIString
 import scala.concurrent.duration.*
 
-/** The routes over a chat store on the in-memory store: `store` builds it from the account layer of the routes. */
-abstract class HttpContract(store: ChatStore => ChatStore) extends ChatSuite {
+/** The routes over a chat store on a leg's storage, the in-memory one where none is given: `store` builds it from the
+  * storage's chat store. */
+abstract class HttpContract(store: ChatStore => ChatStore, leg: StorageLeg = MemoryLeg) extends ChatSuite {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = leg.bound
   private val SearchMaxUnits = blabber.application.SearchService.MaxQueryUnits
-  private def check(name: String, limits: Limits = Fixtures.limits)(body: Routes => IO[Unit]): Unit = test(name) { run(Routes.create(limits, store).use(body)) }
+  private def check(name: String, limits: Limits = Fixtures.limits)(body: Routes => IO[Unit]): Unit =
+    test(name) { run(leg.backend.flatMap(Routes.create(limits, store, Fixtures.live, _, told = true)).use(body)) }
   /** A refusal without a reason: the member is present and null. */
   private def assertFailure(reply: Reply, status: Int, code: String): api.Failure = refusal(reply, status, code, None)
   private def assertRefusal(reply: Reply, status: Int, code: String, reason: FaultReason): api.Failure = refusal(reply, status, code, Some(reason.wire))
@@ -442,7 +446,7 @@ abstract class HttpContract(store: ChatStore => ChatStore) extends ChatSuite {
   }
 
   test("an unexpected failure is unavailable, with a fixed message and a log line that names only its class") {
-    run(Routes.create(Fixtures.limits, _ => new BrokenStore("relation \"messages\" does not exist; password=hunter2")).use { routes => for {
+    run(leg.backend.flatMap(Routes.create(Fixtures.limits, _ => new BrokenStore("relation \"messages\" does not exist; password=hunter2"), Fixtures.live, _, told = true)).use { routes => for {
       reply <- routes.attach(Accounts.Alice, "pi:a1", "api")
       _ = assertEquals(assertFailure(reply, 503, "unavailable").message, "service unavailable")
       lines <- routes.lines.get
@@ -480,3 +484,5 @@ abstract class HttpContract(store: ChatStore => ChatStore) extends ChatSuite {
 final class HttpSuite extends HttpContract(identity)
 /** On the store that reads a pull's answer in one state and writes its acknowledgement later, with others. */
 final class BatchingHttpSuite extends HttpContract(blabber.support.BatchingPullStore.over(_))
+/** On Blabber's storage on ClickHouse: the chat rows and the accounts in one owned database. */
+final class ClickHouseHttpSuite extends HttpContract(identity, blabber.support.ClickHouseLeg)
