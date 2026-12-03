@@ -709,6 +709,14 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   it, and for the exclusion of every declared user when its declaration changes any declared user. (A request first
   resolves its session in a transaction of its own, which reads `ch_users`: one that arrives after the start took
   `ch_users` waits there and holds nothing. Read from the code; no run of this release provokes it.)
+  Another start can meet a start that way too, on any database and as before this release: the start lock orders the
+  first transactions of two starts and nothing after them. A start's backfill, which follows its first transaction,
+  begins with one read of `ch_revisions` and then of `ch_revision_info`, and every start's first transaction takes
+  `ch_revision_info` exclusively at migration 006 and `ch_revisions` exclusively at 009. Where one start's read
+  falls between the other's 006 and 009, each holds what the other waits for, and PostgreSQL ends one of the two: it
+  ends with `chronicle failure stage=migrate code=jdbc-40P01 error=JdbcFailure message="database-unavailable"`, and
+  the other start ends well. The ended start's first transaction was either committed before or leaves nothing: start
+  it again. (A case holds this schedule, made certain by barriers.)
 - **Cost.** Resolving a token is three statements where it was one (the directory of imperative accounts, the token's
   row, the user's row in `ch_users`); a secret that no token has costs two, a value of no admitted form one. A job
   operation's mutation checks its token again with four (the user's row shared, the directory, the token's row held,
