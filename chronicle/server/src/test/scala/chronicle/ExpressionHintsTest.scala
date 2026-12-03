@@ -186,7 +186,8 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
         else assertEquals(result.hints.map(h => Wire.parse(h.insertText).asString.get),List(owner))
       }
     }
-    val collector="long/"+"x"*50000
+    // 1,000 characters in all: over the 512 bytes a hint may measure, and within every store's keys (owner decision Q335).
+    val collector="long/"+"x"*995
     val own=head(1,"a",collector,List("long-collector-project"),Nil,Nil)
     fixture(seed.copy(heads=List(own),jobs=List(Job(id(10),own.id,1,target,"reason")),reports=List(Report("a",collector,now)))) { f =>
       assertEquals(labels(f,"a",jobs(ActivityJobScope.Current,Some(collector)),"project:"),List("long-collector-project"))
