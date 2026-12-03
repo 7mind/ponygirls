@@ -1,15 +1,16 @@
 package chronicle
 
-import cats.effect.{IO,Resource,Deferred}
+import cats.effect.{IO,Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import chronicle.api.*
-import java.sql.{Connection,DriverManager,PreparedStatement,ResultSet}
+import java.sql.{Connection,DriverManager}
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean,AtomicInteger}
 import ponygirls.runtime.{BlockingJdbcDatabase,JdbcConnectionFactory}
 import scala.concurrent.duration.*
+import scala.util.Using
 
 class AccountAuthorityTest extends munit.FunSuite {
   override val munitTimeout=90.seconds
@@ -29,7 +30,7 @@ class AccountAuthorityTest extends munit.FunSuite {
       val auth=new Auth(db,c)
       val secret=Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2
       val owner=auth.browser(secret)
-      db.transaction(x => Sql.exec(x,"UPDATE ch_sessions SET owner='b' WHERE hash=?",Wire.hash(secret)))
+      db.transaction(x => Sql.exec(x,"UPDATE ponygirls_account_sessions SET owner='b' WHERE digest=?",Wire.hash(secret)))
       val request=ClientEnvelope(UUID.randomUUID(),Operation.Logout())
       assertEquals(intercept[DomainError](auth.mutate(owner,request)).code,"unauthorized")
       assertEquals(auth.browser(secret).user.id,"b")
@@ -60,32 +61,21 @@ class AccountAuthorityTest extends munit.FunSuite {
     }}.unsafeRunSync()
   }
 
-  private final case class LookupPause(entered: CountDownLatch,release: CountDownLatch,pid: AtomicInteger,armed: AtomicBoolean) {
+  /** A pause between the two units of a configured user's sign-in: the first read the directory and ended for want of
+    * the password's derivation, which was then made; the second is about to read the directory again. The sign-in holds
+    * no transaction and no lock there. The directory's statement is the first of each unit: the pause is taken before
+    * the second one of an armed sign-in is prepared. */
+  private final case class UnitPause(entered: CountDownLatch,release: CountDownLatch,units: AtomicInteger,armed: AtomicBoolean) {
     private def invoke(target: Object,method: java.lang.reflect.Method,args: Array[Object]): Object =
       try method.invoke(target,args*) catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
     def connection(underlying: Connection): Connection = java.lang.reflect.Proxy.newProxyInstance(classOf[Connection].getClassLoader,Array(classOf[Connection]),(_,method,args) => {
       val arguments=if(args==null) Array.empty[Object] else args
-      val result=invoke(underlying,method,arguments)
-      if(method.getName=="prepareStatement" && arguments(0).asInstanceOf[String].startsWith("SELECT id,credential FROM ch_users")) {
-        val statement=result.asInstanceOf[PreparedStatement]
-        java.lang.reflect.Proxy.newProxyInstance(classOf[PreparedStatement].getClassLoader,Array(classOf[PreparedStatement]),(_,statementMethod,statementArgs) => {
-          val values=if(statementArgs==null) Array.empty[Object] else statementArgs
-          val selected=invoke(statement,statementMethod,values)
-          if(statementMethod.getName=="executeQuery") {
-            val rows=selected.asInstanceOf[ResultSet]
-            java.lang.reflect.Proxy.newProxyInstance(classOf[ResultSet].getClassLoader,Array(classOf[ResultSet]),(_,rowMethod,rowArgs) => {
-              val rowValues=if(rowArgs==null) Array.empty[Object] else rowArgs
-              val value=invoke(rows,rowMethod,rowValues)
-              if(rowMethod.getName=="close" && armed.getAndSet(false)) {
-                pid.set(Sql.one(underlying,"SELECT pg_backend_pid()")(_.getInt(1)).get)
-                entered.countDown()
-                Check(release.await(15,TimeUnit.SECONDS),"test","login lookup barrier release timed out")
-              }
-              value
-            }).asInstanceOf[ResultSet]
-          } else selected
-        }).asInstanceOf[PreparedStatement]
-      } else result
+      if(method.getName=="prepareStatement" && arguments(0).asInstanceOf[String].startsWith("SELECT * FROM ponygirls_imperative_users") && armed.get() && units.incrementAndGet()==2) {
+        armed.set(false)
+        entered.countDown()
+        Check(release.await(15,TimeUnit.SECONDS),"test","sign-in barrier release timed out")
+      }
+      invoke(underlying,method,arguments)
     }).asInstanceOf[Connection]
   }
 
@@ -93,16 +83,16 @@ class AccountAuthorityTest extends munit.FunSuite {
     test(s"BG GoodCommunication specified: $endpoint login cannot survive $change reconciliation between credential lookup and session insertion") {
       (for {
         original <- Resource.eval(config)
-        pause=LookupPause(new CountDownLatch(1),new CountDownLatch(1),new AtomicInteger(0),new AtomicBoolean(true))
+        pause=UnitPause(new CountDownLatch(1),new CountDownLatch(1),new AtomicInteger(0),new AtomicBoolean(false))
         runtime=BlockingJdbcDatabase.withConnectionFactory(original.jdbcConfig,new JdbcConnectionFactory {
           def open(url: String,properties: java.util.Properties): Connection=pause.connection(DriverManager.getConnection(url,properties))
         })
         db <- Resource.make(IO.blocking { val db=Database.withRuntime(original,IndexProfileCatalog.current(original),runtime); db.initialize(); db })(db => IO.blocking(db.close()))
       } yield (original,pause,db)).use { case (original,pause,db) =>
         val auth=new Auth(db,original)
-        val login=IO.blocking(if(endpoint=="legacy") Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2 else Fixtures.admitted(auth.accountLogin(_,"a","synthetic"))._2)
+        val login=IO.blocking { pause.armed.set(true); if(endpoint=="legacy") Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2 else Fixtures.admitted(auth.accountLogin(_,"a","synthetic"))._2 }
         Resource.make(login.start)(fiber => IO(pause.release.countDown()) *> fiber.cancel).use { loginFiber => for {
-          _ <- IO.blocking(assert(pause.entered.await(5,TimeUnit.SECONDS),"login must reach the post-lookup barrier"))
+          _ <- IO.blocking(assert(pause.entered.await(5,TimeUnit.SECONDS),"login must reach the barrier between its units"))
           changed <- IO.blocking {
             change match {
               case "disabled" => original.copy(users=original.users.map(u => if(u.id=="a") u.copy(enabled=false) else u))
@@ -113,15 +103,15 @@ class AccountAuthorityTest extends munit.FunSuite {
                 original.copy(users=original.users.map(u => if(u.id=="a") u.copy(passwordHashFile=file.toString) else u))
             }
           }
-          done <- Deferred[IO,Unit]
-          _ <- database(changed).use { _ => done.complete(()).void }.start.bracket { reconciliation => for {
-            _ <- IO.race(done.get,McpTestFixtures.await(IO.blocking(db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pause.pid.get())(_.getInt(1)).get)))(_>=1)).timeout(10.seconds)
-            _ <- IO(pause.release.countDown())
-            secret <- loginFiber.joinWithNever
-            _ <- reconciliation.joinWithNever
-            _ <- if(change=="password") IO.unit else IO.blocking(db.initialize())
-            _ <- IO.blocking(assertEquals(intercept[DomainError](auth.browser(secret)).code,"unauthorized"))
-          } yield () }(fiber => IO(pause.release.countDown()) *> fiber.cancel)
+          // The sign-in holds nothing between its units: the reconciliation is not held up and completes.
+          _ <- database(changed).use(_ => IO.unit).timeout(10.seconds)
+          _ <- IO(pause.release.countDown())
+          // Its second unit judges the user as the reconciliation left it, under the owner's exclusion: the projection
+          // row (disabled, removed) or the fingerprint (another password hash). It is refused and leaves no session.
+          outcome <- loginFiber.joinWithNever.attempt
+          _ <- IO(assertEquals(outcome.left.map { case d: DomainError => d.code; case other => other.toString }.map(_ => "a session"),Left("unauthorized")))
+          _ <- if(change=="password") IO.unit else IO.blocking(db.initialize())
+          _ <- IO.blocking(assertEquals(db.transaction(c => Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions WHERE owner='a'")(_.getInt(1))),Some(0)))
         } yield () }
       }.unsafeRunSync()
     }
