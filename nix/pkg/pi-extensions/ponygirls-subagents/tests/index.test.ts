@@ -15,6 +15,7 @@ import { join, relative } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BORDER_ORDER } from "@ponygirls/pi-ui";
 import { Supervisor } from "../src/supervisor.ts";
+import { WorkerHandle } from "../src/worker-launch.ts";
 
 type Submission = { message: unknown; options: Parameters<ExtensionAPI["enqueueMessage"]>[1] };
 type ToolExecute = (id: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: unknown) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
@@ -583,6 +584,44 @@ test("the port reads both files in the agent directory as Pi resolves it: a rela
       { reserveTokens: 100000, keepRecentTokens: 20000, compactAtTokens: 750000 });
   } finally {
     await extension.handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the supervisor the extension builds tells each launched worker the governing session's trust in its project as the last governing tool call recorded it", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-worker-trust-wiring-"));
+  const agentDir = join(dir, "agent");
+  const project = join(dir, "project");
+  mkdirSync(agentDir);
+  mkdirSync(project);
+  // No worker process is made: the handle's launch is a stand-in, and its initialize request is recorded and refused.
+  const initialized: Array<Record<string, unknown>> = [];
+  t.mock.method(WorkerHandle.prototype, "launch", async () => {});
+  t.mock.method(WorkerHandle.prototype, "request", async (operation: string, payload: unknown) => {
+    assert.equal(operation, "initialize", "a worker that was refused its session is asked nothing else");
+    initialized.push(payload as Record<string, unknown>);
+    return { ok: false, message: "the stand-in makes no session" };
+  });
+  const extension = await loadExtension(agentDir);
+  // A context object of its own for each call, as Pi gives one: the decision is the one of the call's context.
+  const context = (trusted: boolean) => ({ ...(extension.ctx as object), cwd: project, isProjectTrusted: () => trusted });
+  const told = (): unknown[] => initialized.map((payload) => payload["projectTrusted"]);
+  // spawn_agent is a governing tool call: it records its context's decision before its worker is launched.
+  const spawn = async (name: string, trusted: boolean): Promise<void> => {
+    const launched = initialized.length;
+    await extension.tools.get("spawn_agent")!(name, { task_name: name, message: "unused", profile: "reader", isolation: "none" }, undefined, undefined, context(trusted));
+    assert.equal(initialized.length, launched + 1, `one launch for ${name}`);
+    assert.equal(initialized.at(-1)!["workdir"], project);
+  };
+  try {
+    await spawn("untrusted", false);
+    assert.deepEqual(told(), [false]);
+    await spawn("trusted", true);
+    assert.deepEqual(told(), [false, true]);
+    await spawn("untrusted-again", false);
+    assert.deepEqual(told(), [false, true, false]);
+  } finally {
+    await extension.handlers.get("session_shutdown")!({ reason: "quit" }, context(false));
     rmSync(dir, { recursive: true, force: true });
   }
 });

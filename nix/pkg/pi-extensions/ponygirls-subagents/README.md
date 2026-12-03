@@ -200,8 +200,9 @@ What a worker is not given: `compaction.enabled` (a worker has no user who
 could compact by hand), and anything `/compaction` set in the governing
 session (the compaction extension's session, project and global values).
 A field that is not given (`summaryTokens`, `thinkingLevel` when
-`settings.json` sets none) stays as the worker's own settings have it,
-which includes a `.pi/settings.json` of its working directory.
+`settings.json` sets none) stays as the worker's own settings have it.
+These include a `.pi/settings.json` of its working directory only when the
+governing session trusts its project (next section).
 
 Faults fail the launch; no worker runs on other settings:
 
@@ -220,6 +221,41 @@ Faults fail the launch; no worker runs on other settings:
 A change of either file reaches a loaded worker with its next launch, not
 while it runs. A supervisor built without a source for these settings
 (`SupervisorOptions.workerCompaction`) gives nothing.
+
+## What a child reads of its working directory
+
+A child's pi session loads no extensions, skills, prompt templates, themes
+or context files from its working directory. The one file there its Pi can
+read is the project settings file, `<working directory>/.pi/settings.json`,
+and it reads that file only when the governing session trusts its project.
+
+- The decision is the governing session's about its own project: what its
+  context reported (`ctx.isProjectTrusted()`) when the session was attached
+  and at its latest governing tool call. It is the decision the reading of
+  the governing session's compaction settings (previous section) uses for
+  the governing project's own file.
+- It is read at each launch of a worker process (a new agent, a reload of
+  an unloaded one, a restore, a gate reviewer) and travels in the
+  initialize payload (`projectTrusted`). The worker creates its Pi settings
+  with exactly that decision: only `true` lets Pi read the file.
+- No decision is not trust. A supervisor built without a source for it
+  (`SupervisorOptions.workerProjectTrusted`) tells every worker `false`,
+  and a worker whose payload does not have the field does not read the
+  file. A value that is not a boolean is refused: the worker does not
+  initialize.
+- One decision for every worker of the session, wherever its working
+  directory is: the governing directory, a worktree, a repository below
+  it, a prepared workspace or a registered repository elsewhere. A worker
+  in another tree reads that tree's project file when the governing
+  session trusts its own project, and not otherwise. Pi's trust file is
+  not consulted for the worker's directory.
+- A running worker keeps the decision it was launched with; its next
+  launch reads it again.
+
+A file that is not read has no effect at all, a file that cannot be parsed
+included. A file that is read sets what Pi takes from a project settings
+file (retry, transport, thinking budgets, the compaction fields the worker
+was not given, and so on); cache warming stays off in a worker either way.
 
 ## Configure
 
