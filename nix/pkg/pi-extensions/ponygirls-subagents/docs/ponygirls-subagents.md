@@ -578,9 +578,10 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   additions (appended system prompts, extension prompt sections) are not
   transferred. What applies of the owner's instructions therefore travels
   in the brief; a `spawn_agent` prompt guideline tells the delegating side
-  so (README, "Skills and context files"). A further one says that a child
-  has no memory of earlier work: the records that bear on its task travel
-  in the brief, and what it learns comes back in its result.
+  so (README, "Skills and context files"). A further one covers earlier
+  work: a child inherits neither the owner's texts nor its history and has
+  Haystack's tools only where they are granted, so the records that bear on
+  its task travel in the brief, and what it learns comes back in its result.
 - **No manual approvals.** Every child tool call is decided by grants
   alone: a granted call runs, anything else fails with `POLICY_DENIED`.
   There is no `ask` setting or approval mechanism.

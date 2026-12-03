@@ -47,7 +47,8 @@ one), and every registered user can find it. `<level>` below is `internal`,
 - Find an earlier report before writing one:
   `manure search '<words> tag:<ticket>'`, then `manure fetch <id> <dir>` and
   read the files.
-- A new version that supersedes an earlier one (an artifact cannot be changed):
+- A new version that supersedes an earlier one (the content of an artifact
+  cannot be replaced):
   `manure upload report.md --access <level> --name '<title>' --tag report --tag series=<slug> --tag supersedes=<old id>`.
 - The evidence behind a Haystack record (logs, command output):
   `manure upload evidence/ --access <level> --name '<what it shows>' --tag evidence --tag <ticket>`,
@@ -55,7 +56,8 @@ one), and every registered user can find it. `<level>` below is `internal`,
 - Data and logs over 1 MiB, which a Haystack record cannot hold:
   `manure upload results.csv --access <level> --name '<title>' --tag dataset`.
 - A handoff bundle, a directory whose `README.md` says where the work stands
-  (the directory's page renders it below the listing):
+  (where the server has viewers enabled, the listing of a directory without
+  an index file shows it below):
   `manure upload handoff/ --access <level> --name '<ticket>: handoff' --tag <ticket>`.
 - A mock-up to show before an interface change:
   `manure upload mockup/ --access <level> --name '<title>' --tag mockup`.
@@ -63,8 +65,9 @@ one), and every registered user can find it. `<level>` below is `internal`,
 Tags: what it is (`report`, `plan`, `evidence`, `dataset`, `mockup`, `demo`),
 the ticket ID exactly as its tracker writes it, `series=<slug>` on an artifact
 that will have versions and `supersedes=<old id>` on each new version. Add
-`--hostname "$(hostname -s)"` and `--project-path <root of the main checkout>`
-to every upload: see [Upload metadata](#upload-metadata).
+`--hostname "$(hostname -s)"` and `--project-path <root of the main checkout>`,
+unless the host name or the path is itself something the owner would not show
+to every user of the instance: see [Upload metadata](#upload-metadata).
 
 ## Setup (bearer, never manufacture values)
 
@@ -233,16 +236,19 @@ example above).
 
 ## Upload metadata
 
-Always describe an artifact: name, tags, hostname, project path. Search finds
-an artifact by these and by the file paths inside it; tags, hostname and
-project path cannot be added later. CLI: `--name`, repeatable `--tag`,
+Describe an artifact: always a name and tags; hostname and project path
+unless one of them is itself sensitive. Search finds an artifact by these and
+by the file paths inside it. CLI: `--name`, repeatable `--tag`,
 `--hostname`, `--project-path`; MCP/Python: `name`, `tags` (string array),
 `hostname`, `project_path`. The client supplies none of them: without them the
 name is the source's name and the others are `[]`, `null`, `null`
 (hostname/current directory are never inferred). Metadata is visible to
 authorized management/search users and included in the search-provider corpus;
-do not put secrets or sensitive local paths in it. Metadata cannot be patched;
-upload a new artifact to change it.
+do not put secrets or sensitive local paths in it. Tags, hostname and project
+path cannot be changed after upload, and the content cannot be replaced: a new
+upload is the only way. Name, access and expiry can be changed later, in the
+dashboard or through the management API (`PatchArtifact`; `patch_artifact` of
+the Python client), not through the CLI or the MCP tools.
 
 Values are preserved exactly, without trimming or normalization. Up to 32 unique
 case-sensitive nonblank tags (128 Unicode scalars each), optional nonblank

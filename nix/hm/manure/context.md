@@ -1,8 +1,9 @@
 ## Manure: files and directories with links
 
 Manure keeps files and directories as artifacts whose content does not
-change. Each has a link that opens in a browser (viewers for Markdown, diffs,
-JSON, CSV, logs, images, PDF, terminal recordings), an access level
+change. Each has a link that opens in a browser (where the server has viewers
+enabled: for Markdown, diffs, JSON, CSV, logs, images, PDF, terminal
+recordings), an access level
 (`internal` | `external` with a password | `public`) and an optional expiry.
 Every registered user can list every artifact, and search and fetch those
 that are ready and have not expired. Use the `manure` CLI or the `mcp__manure`
@@ -21,10 +22,11 @@ and upload source files as they are. Give `--name` a descriptive title and add
 tags: what it is (`report`, `plan`, `evidence`, `dataset`, `mockup`, `demo`),
 the ticket ID exactly as its tracker writes it, `series=<slug>` on an artifact
 that will have versions and `supersedes=<old id>` on each new version. Pass
-`--hostname "$(hostname -s)"` and `--project-path <root of the main checkout>`.
-Tags, host and path cannot be changed after upload, and every registered user
-can read them: no secrets. When a Haystack record describes the work, put the
-artifact ID and URL into it.
+`--hostname "$(hostname -s)"` and `--project-path <root of the main checkout>`,
+unless the host name or the path is itself something the owner would not show
+to every user of the instance. Tags, host and path cannot be changed after
+upload, and every registered user can read them: no secrets. When a Haystack
+record describes the work, put the artifact ID and URL into it.
 
 Prefer Manure for artifacts produced for human consumption:
 summaries, briefs, reports, slides, diagrams, images, and other

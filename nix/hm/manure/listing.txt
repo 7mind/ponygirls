@@ -1,1 +1,1 @@
-Files and directories as linkable artifacts with browser viewers: reports, plans, evidence, data, mock-ups. Search it before producing a report again; upload what a person or a later session will need to open.
+Files and directories as linkable artifacts, with browser viewers where the server enables them: reports, plans, evidence, data, mock-ups. Search it before producing a report again; upload what a person or a later session will need to open.
