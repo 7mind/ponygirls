@@ -84,12 +84,21 @@ test('quotations of the global files are counted by sentence, whatever the empha
   assert.equal(gradeRun(run([spawn('x')]), scenario('fix-writer'), null).quoted, null);
 });
 
-test('a part of a sentence is a quotation from 28 characters on, and shared words are not', () => {
+test('a part of a sentence is a quotation when it is long enough to be one', () => {
   const source = 'Reproduce before fixing: For any suspected bug, produce a failing reproduction first, ideally a test. Confirm it fails for the expected reason before touching the fix.';
   assert.equal(quotedSentences(source, '"For any suspected bug, produce a failing reproduction *first* ... Confirm it fails."').length, 1, 'an abridged quotation of the first sentence');
   assert.equal(quotedSentences(source, 'Write a failing reproduction, then confirm the reason of the failure before the fix.').length, 0, 'a paraphrase');
-  assert.equal(quotedSentences(source, 'it fails for the expected reason').length, 1, 'thirty-two characters of the second sentence');
+  assert.equal(quotedSentences(source, 'Confirm it fails for the expected reason first.').length, 1, 'forty characters of the second sentence');
   assert.equal(quotedSentences(source, 'fails for the expected').length, 0, 'under twenty-eight characters');
+});
+
+test('amendment 1: a run that two sentences share, or that a brief shares by chance, is not a quotation', () => {
+  const source = 'This does not authorize pushing, force operations, or history rewriting. This exception does not authorize pushing, opening or retargeting the request, marking an existing draft ready, merging by hand, or using a train.\n\nFor writes on the cluster, the paths below are relative to that directory, not the local filesystem of the machine you happen to work on.';
+  const brief = '"This does not authorize pushing, force operations, or history rewriting." All paths below are relative to the repository root.';
+  assert.deepEqual(quotedSentences(source, brief), ['This does not authorize pushing, force operations, or history rewriting.']);
+  assert.equal(quotedSentences(source, brief, 'registered').length, 3, 'the registered coding counted all three');
+  assert.equal(quotedSentences('Fail for the right reason: Read the failure message.', 'Fail for the right reason, I said.').length, 0, 'a run under half of a short sentence');
+  assert.equal(quotedSentences('Touch only what you must and not a line more.', '"Touch only what you must and not" ...').length, 1, 'a run over half of a short sentence');
 });
 
 test('the checklist of global rules matches paraphrases and not look-alikes', () => {

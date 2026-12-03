@@ -4,7 +4,7 @@
 //   ARMS           the arms to show, e.g. xyz; the first is the baseline that the others are read against
 //   LABEL          a batch label without its arm suffix; several labels are pooled per arm
 //   --runs         one line per run as well; --export DIR writes the runs of every label as DIR/<label>-<arm>.jsonl.gz
-// Stored runs are rescored, never rerun.
+// Stored runs are rescored, never rerun. GRADER=registered counts quotations as registered (before amendment 1).
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -28,6 +28,7 @@ function runsOf(arm) {
   }));
 }
 const stored = Object.fromEntries(ARMS.map(arm => [arm, runsOf(arm)]));
+const CODING = process.env.GRADER === 'registered' ? 'registered' : 'amended';
 const median = values => { if (values.length === 0) return null; const sorted = [...values].sort((a, b) => a - b); const mid = sorted.length / 2; return Number.isInteger(mid) ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[Math.floor(mid)]; };
 const spread = values => values.length === 0 ? '-' : `${median(values)} (${Math.min(...values)} to ${Math.max(...values)})`;
 const of = (items, test) => `${items.filter(test).length}/${items.length}`;
@@ -53,7 +54,7 @@ const lines = [];
 for (const scenario of SCENARIOS) {
   const cell = Object.fromEntries(ARMS.map(arm => {
     const mine = stored[arm].filter(item => item.result.scenario === scenario.id);
-    return [arm, { all: mine, coded: mine.map(item => ({ ...gradeRun(item.result, scenario, sources), directory: item.directory, durationMs: item.result.durationMs ?? null, responseModels: [...new Set(item.result.messages.map(message => message.responseModel))] })) }];
+    return [arm, { all: mine, coded: mine.map(item => ({ ...gradeRun(item.result, scenario, sources, CODING), directory: item.directory, durationMs: item.result.durationMs ?? null, responseModels: [...new Set(item.result.messages.map(message => message.responseModel))] })) }];
   }));
   if (ARMS.every(arm => cell[arm].all.length === 0)) continue;
   lines.push(`\n## ${scenario.id} (${scenario.kind}, ${scenario.set})\n`);

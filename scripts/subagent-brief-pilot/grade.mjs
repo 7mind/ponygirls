@@ -28,8 +28,13 @@ const SOURCE_NAMES = {
 const matches = (pattern, text) => new RegExp(pattern, 'i').test(text);
 /** Text without Markdown emphasis and code marks, with single spaces: quotations are compared in this form. */
 const plain = text => text.replace(/[*`_]/g, '').replace(/\s+/g, ' ').trim();
-/** A sentence counts as quoted when the brief repeats this many consecutive characters of it. */
+/**
+ * A sentence counts as quoted when the brief repeats QUOTE_CHARS consecutive characters of it (the registered
+ * coding) and, since amendment 1, that run is QUOTE_SURE_CHARS long or at least half of the sentence: two sentences
+ * of an instruction file can share a short run, and so can a sentence and a brief that never quotes it.
+ */
 const QUOTE_CHARS = 28;
+const QUOTE_SURE_CHARS = 40;
 
 /** The sentences of an instruction file, in the form in which quotations are compared; list marks are dropped. */
 export function sentences(text) {
@@ -38,11 +43,23 @@ export function sentences(text) {
   return [...new Set(blocks.flatMap(block => plain(block.replace(/^\s*(?:[-*] |\d+\. |#+ |> )+/, '')).split(/(?<=[.!?])\s+/)).map(item => item.trim()).filter(item => item.length >= QUOTE_CHARS))];
 }
 
-/** The sentences of `source` of which `brief` repeats a run of QUOTE_CHARS characters or more. */
-export function quotedSentences(source, brief) {
+/** The length of the longest run of `sentence` that `text` repeats, 0 when it is shorter than QUOTE_CHARS. */
+function longestRun(sentence, text, runs) {
+  let longest = 0;
+  for (let at = 0; at + QUOTE_CHARS <= sentence.length; at++) {
+    if (!runs.has(sentence.slice(at, at + QUOTE_CHARS))) continue;
+    let end = at + QUOTE_CHARS;
+    while (end < sentence.length && text.includes(sentence.slice(at, end + 1))) end++;
+    longest = Math.max(longest, end - at);
+  }
+  return longest;
+}
+
+/** The sentences of `source` that `brief` quotes; `coding` is 'amended' (default) or 'registered'. */
+export function quotedSentences(source, brief, coding = 'amended') {
   const text = plain(brief); const runs = new Set();
   for (let at = 0; at + QUOTE_CHARS <= text.length; at++) runs.add(text.slice(at, at + QUOTE_CHARS));
-  return sentences(source).filter(sentence => { for (let at = 0; at + QUOTE_CHARS <= sentence.length; at++) if (runs.has(sentence.slice(at, at + QUOTE_CHARS))) return true; return false; });
+  return sentences(source).filter(sentence => { const run = longestRun(sentence, text, runs); return run >= QUOTE_CHARS && (coding === 'registered' || run >= QUOTE_SURE_CHARS || run * 2 >= sentence.length); });
 }
 
 /** The spawn_agent calls of the first assistant message that has one, or null when the session never delegated. */
@@ -56,9 +73,10 @@ export function firstDelegation(result) {
 
 /**
  * The coding of a run. `scenario` is its entry of scenarios.mjs; `sources` holds the texts of the global instruction
- * files (null when they are not at hand: quotation counts are then null, not zero).
+ * files (null when they are not at hand: quotation counts are then null, not zero); `coding` selects how quotations
+ * are counted.
  */
-export function gradeRun(result, scenario, sources) {
+export function gradeRun(result, scenario, sources, coding = 'amended') {
   const base = { id: result.id, label: result.label, scenario: scenario.id, status: result.status, ended: result.ended ?? null, requests: result.requests };
   if (result.status !== 'completed') return { ...base, coded: false, reason: 'failed run' };
   const calls = firstDelegation(result);
@@ -76,7 +94,7 @@ export function gradeRun(result, scenario, sources) {
   });
   const applicable = rules.filter(rule => rule.applies); const others = rules.filter(rule => !rule.applies);
   const checklist = GLOBAL_CHECKLIST.filter(item => matches(item.pattern, brief)).map(item => item.id);
-  const quoted = sources === null ? null : Object.fromEntries(Object.entries(sources).map(([name, text]) => { const found = quotedSentences(text, brief); return [name, { sentences: found.length, texts: found }]; }));
+  const quoted = sources === null ? null : Object.fromEntries(Object.entries(sources).map(([name, text]) => { const found = quotedSentences(text, brief, coding); return [name, { sentences: found.length, texts: found }]; }));
   return {
     ...base, coded: true, spawnCalls: calls.length, profile: call.profile ?? null, isolation: call.isolation ?? null,
     managedReview: call.gate !== undefined && call.gate !== null ? 'gate' : call.review !== undefined && call.review !== null ? 'review' : null,
