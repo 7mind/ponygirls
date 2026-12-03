@@ -39,6 +39,8 @@ final class ClickHouseCollectorsTest extends munit.FunSuite with ClickHouseConte
     assertEquals(collectors.update("b", first, at), CollectorProgressAck(7, true))
     assertEquals((collectors.status("b"), collectors.status("a").map(_._1.sequence)), (List(first -> at), List(9L)))
     assertEquals(intercept[DomainError](collectors.update("nobody", first, at)).code, "unauthorized")
+    // A collector's id that no key of this store holds is refused, as the port's caller refuses one beyond 128 characters.
+    assertEquals(intercept[DomainError](collectors.update("a", first.copy(collectorId = "c" * (Keys.MaxText + 1)), at)).code, "invalid")
     store(storage).disable("b")
     cost("CollectorProgressStore.update, a disabled owner", reads, 0)(assertEquals(intercept[DomainError](collectors.update("b", first.copy(sequence = 8), at)).code, "unauthorized"))
     assertEquals(collectors.status("b"), List(first -> at), "what a disabled owner's collectors reported stays")
