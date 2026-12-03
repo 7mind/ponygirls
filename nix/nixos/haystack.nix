@@ -10,6 +10,7 @@ let
   accounts = import ../lib/service-account-options.nix { inherit lib; };
   indexingPolicy = import ../lib/service-indexing-options.nix { inherit lib; };
   store = import ../lib/service-clickhouse-options.nix { inherit lib; };
+  heap = import ../lib/native-heap-options.nix { inherit lib; };
   onClickhouse = store.selected cfg;
   # Each store's section is rendered when its options are given; the service uses the selected one, and its units
   # wait for that one alone and load its password alone.
@@ -18,8 +19,9 @@ let
   # The stores' passwords as credential entries, by store. The units that set up and serve load the selected store's:
   # neither check-config, migrate nor serve reads the password of a section whose store is not selected, and a file
   # that does not exist yet (a provider creates it seconds after an activation that adds it) would keep a unit that
-  # loads it from starting. The section still names its place, `$CREDENTIALS_DIRECTORY/<name>`: a unit for the
-  # migration between the stores, ordered after both readiness units, loads both entries.
+  # loads it from starting. The section still names its place, `$CREDENTIALS_DIRECTORY/<name>`: the unit of the
+  # migration between the stores (haystack-migrate-store, below), ordered after both readiness units, loads both
+  # entries.
   storeCredentials = {
     ${store.postgresql} = lib.optional (cfg.database != null) "database-password:${cfg.database.passwordFile}";
     ${store.clickhouse} = lib.optional clickhousePassword "${clickhousePasswordCredName}:${cfg.clickhouse.passwordFile}";
@@ -78,6 +80,62 @@ let
     // indexingPolicy.render cfg.indexing));
   # The selected store's readiness unit.
   readiness = store.readiness cfg;
+  # The executable with its heap bound, if one is set, before the command, and what the command takes after the file.
+  server = command: options: lib.concatStringsSep " " ([ "${cfg.package}/bin/haystack-server" ] ++ heap.arguments cfg.maxHeapMb ++ [ command "${serverConfig}" ] ++ options);
+  # The migration between the stores (migrateStore.enable). It and the server never run beside each other: each unit
+  # has a runtime directory, which systemd makes when the unit starts and removes when it has stopped, and each asserts
+  # that the other's is absent. So a start of either is refused while the other runs, and neither is stopped by a start
+  # of the other (`Conflicts=` would stop the server whenever the migration is started, also by mistake and on a host
+  # that has been cut over, and would stop a running migration whenever anything starts the server).
+  # Three things an assertion alone leaves open are closed beside it. The server's directory is kept while the server
+  # waits for an automatic restart (RuntimeDirectoryPreserve=restart; without it the directory is gone in that wait,
+  # the migration is admitted, and the restart then starts the server beside it: systemd tests no assertion for a unit
+  # that is already activating). The server's unit tests the migration's directory with a condition of its own
+  # (ExecCondition), which runs at every start, automatic ones included, and skips the start without failing the unit.
+  # And the migration's unit asks the manager for the server's state before its command (store.transferCheck).
+  # The way back (`revert-store`, and the same with `--target-unreachable`) has units of its own, which stand in that
+  # interlock as the migration's unit does and share its mark: the server's unit is the same with them as without
+  # them. Since the mark is shared, no two of the three run beside each other (store.transferCheck says how).
+  serving = "haystack-serving";
+  migrating = "haystack-migrating";
+  # What a server loads, and the password of the store that is not selected: migrate-store and revert-store read
+  # both sections.
+  migrationCredentials = credentials ++ storeCredentials.${if onClickhouse then store.postgresql else store.clickhouse};
+  transferUnit = name: "haystack-${name}.service";
+  # A unit of store.transfers, for an operator to start: no target wants it and an activation leaves it as it is,
+  # running or not. After both stores' readiness units, which a start of it brings up if they are down (Wants, not
+  # Requires: a restart of a store's unit must not start a run again by itself, and a readiness unit that fails does
+  # not keep the run from starting); the unit named for an unreachable target after PostgreSQL's alone
+  # (store.transferReadiness). A oneshot: the run has no bound of time (a migration grows with the store), the unit
+  # ends with the command's exit status, and the command's lines are in the journal.
+  transfer = name: let its = store.transfers.${name}; in lib.mkIf cfg.migrateStore.enable {
+    description = "Haystack ${its.summary} (an operator starts it; refused while haystack.service runs)";
+    after = store.transferReadiness name cfg;
+    wants = store.transferReadiness name cfg;
+    restartIfChanged = false;
+    # Not beside the server, and not beside another of these units, whose mark is the same.
+    unitConfig.AssertPathExists = [ "!/run/${serving}" "!/run/${migrating}" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStartPre = "${store.transferCheck { inherit pkgs name; systemctl = "${config.systemd.package}/bin/systemctl"; server = "haystack.service"; unit = transferUnit; }} /run/${migrating}";
+      ExecStart = server its.command its.options;
+      User = "haystack";
+      DynamicUser = true;
+      TimeoutStartSec = "infinity";
+      UMask = "0077";
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+      CapabilityBoundingSet = "";
+      LoadCredential = migrationCredentials;
+      RuntimeDirectory = migrating;
+    };
+  };
+  # The store sections of the other services' modules, where a host has them: no key of theirs is Haystack's.
+  otherStores = lib.genAttrs [ "chronicle" "manure" ] (name:
+    let service = config.smind.services.${name} or null;
+    in if service == null || !(service.enable or false) then null else service.database.readinessUnit or null);
   backendLocation = {
     proxyPass = "http://${cfg.listenAddress}:${toString cfg.port}";
     proxyWebsockets = true;
@@ -168,6 +226,11 @@ in
     };
     database = import ../lib/service-database-options.nix { inherit lib; name = "haystack"; optional = true; };
     inherit (store.options) storage clickhouse;
+    migrateStore = store.migrateStoreOptions { unit = transferUnit; server = "haystack.service"; };
+    maxHeapMb = heap.option {
+      units = "haystack.service (`serve`), haystack-migrate-store.service (`migrate-store`) and the two units of going back (`revert-store`); haystack-setup.service runs `check-config` and `migrate` without it, which do not grow with the store";
+      sizing = "On ClickHouse the heap follows the corpus (haystack/server/README.md, \"Heap\"): size it for eight searches at once, each four times the bytes of the current items; the migration needs less than a server of the same store. On PostgreSQL the process stayed below 100 MB at 3 000 items.";
+    };
     indexing = indexingPolicy.options;
     retrieval = {
       policy = lib.mkOption { type = lib.types.str; default = "operator-approved-metadata-v1"; };
@@ -262,7 +325,9 @@ in
           assertion = cfg.proxy.enable || !cfg.proxy.openFirewall;
           message = "smind.services.haystack: proxy.openFirewall without proxy.enable opens ports for no virtual host.";
         }
-      ] ++ store.assertions "smind.services.haystack" cfg;
+      ] ++ store.assertions "smind.services.haystack" cfg
+        ++ store.migrateStoreAssertions "smind.services.haystack" cfg
+        ++ store.ownKeyAssertions "smind.services.haystack" cfg otherStores;
       warnings = lib.optional onClickhouse (store.backupWarning { context = "smind.services.haystack"; unit = "haystack.service"; });
 
       # check-config, then migrate, after the selected store's readiness unit (PostgreSQL's database unit, or the
@@ -289,7 +354,7 @@ in
         after = [ "network.target" "haystack-setup.service" ];
         requires = [ "haystack-setup.service" ];
         serviceConfig = {
-          ExecStart = "${cfg.package}/bin/haystack-server serve ${serverConfig}";
+          ExecStart = server "serve" [ ];
           User = "haystack";
           DynamicUser = true;
           Restart = "on-failure";
@@ -301,8 +366,20 @@ in
           PrivateTmp = true;
           CapabilityBoundingSet = "";
           LoadCredential = credentials;
+        } // lib.optionalAttrs cfg.migrateStore.enable {
+          RuntimeDirectory = serving;
+          RuntimeDirectoryPreserve = "restart";
+          ExecCondition = "${pkgs.coreutils}/bin/test ! -e /run/${migrating}";
         };
+      } // lib.optionalAttrs cfg.migrateStore.enable {
+        # Not while the migration runs: what a server writes to PostgreSQL then is not carried.
+        unitConfig.AssertPathExists = "!/run/${migrating}";
       };
+
+      # `migrate-store` and `revert-store` on the same file (migrateStore.enable).
+      systemd.services.haystack-migrate-store = transfer "migrate-store";
+      systemd.services.haystack-revert-store = transfer "revert-store";
+      systemd.services.haystack-revert-store-target-unreachable = transfer "revert-store-target-unreachable";
 
       # PostgreSQL's dump: only while PostgreSQL is the store.
       systemd.services.haystack-backup = lib.mkIf (cfg.backup.enable && !onClickhouse && cfg.database != null) {
