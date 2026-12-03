@@ -1,14 +1,4 @@
--- Extending a still-live cookie's lifetime is not a security-policy change.
--- Evaluate liveness at the row trigger, including time spent waiting for a row lock.
-DROP TRIGGER IF EXISTS ch_security_session_update ON ch_sessions;
-CREATE TRIGGER ch_security_session_update AFTER UPDATE ON ch_sessions
-FOR EACH ROW WHEN (
-  OLD IS DISTINCT FROM NEW AND (
-    OLD.hash IS DISTINCT FROM NEW.hash OR
-    OLD.owner IS DISTINCT FROM NEW.owner OR
-    NEW.expires < OLD.expires OR
-    OLD.expires <= clock_timestamp()
-  )
-) EXECUTE FUNCTION ch_advance_security_epoch();
-
+-- This file made the trigger of a changed browser session on ch_sessions (a still-live cookie's lifetime extended
+-- is no change of authority; liveness is judged at the row trigger). The sessions moved to the shared account table
+-- (migration 034), which has the trigger now; a database of this release has no ch_sessions. The ledger row stays.
 INSERT INTO ch_schema_migrations VALUES(14) ON CONFLICT DO NOTHING;

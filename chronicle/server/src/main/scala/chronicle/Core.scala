@@ -42,6 +42,24 @@ object AccountsConfig {
   val defaultEnrollmentTtlSeconds = 86400
 }
 object TokenPolicy { val maximumPerOwner = 100 }
+/** The rule of a declared directory, for the users of a configuration and of a declaration, each as its id and its
+  * login: ids distinct and logins distinct; an id of 1 to 128 characters without U+0000; a login of 1 to 128 characters,
+  * none of them a control character. It is the rule of the shared account library for the directory it is given
+  * (ponygirls.auth, `Accounts.directory`; the password hash is judged where the hash file is read, DeclaredUsers.load),
+  * stated here once so that the same users are refused wherever they are declared: a configuration when it is loaded
+  * (Config.validate) and a declaration at a start, before the start writes a user, on every store (PostgresLifecycle,
+  * and the in-memory store of the contracts). A refusal is `config` and names the rule, never a value. An empty id is
+  * refused: before the browser sessions moved to the shared account tables it was admitted (owner decisions P6c and
+  * P6d of docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md, section 3, rows 24, 30 and 31). */
+object DeclaredDirectoryRule {
+  val maximumLength = 128
+  def apply(users: List[(String,String)]): Unit = {
+    Check(users.map(_._1).distinct.size==users.size && users.map(_._2).distinct.size==users.size,"config","duplicate users")
+    Check(users.forall { (id,login) =>
+      id.nonEmpty && id.length<=maximumLength && !id.contains('\u0000') && login.nonEmpty && login.length<=maximumLength && !login.exists(_.isControl)
+    },"config",s"invalid user: an id is 1 to $maximumLength characters without U+0000, a login 1 to $maximumLength characters without control characters")
+  }
+}
 /** `operateJobs`: the account-plane scope OperateJobs (JobOperations), given only by naming it in `scopes`. */
 final case class StaticTokenConfig(id: UUID, userId: String, name: String, scopes: List[Scope], tokenFile: String, operateJobs: Boolean = false)
 final case class ModelConfig(endpoint: String, model: String, revision: String, credentialFile: String, timeoutSeconds: Int, maxResponseBytes: Int, requestPolicy: AnnotationRequestPolicy)
@@ -117,7 +135,7 @@ final case class Config(listenHost: String, listenPort: Int, allowedOrigin: Stri
     try jdbcConfig.validate() catch { case _: IllegalArgumentException => throw DomainError("config","invalid database configuration") }
     Check(DatabaseWait.startWait(databaseStartWaitMs).nonEmpty,"config",s"databaseLimits.startWaitMs must be ${DatabaseWait.minimumBound.toMillis}..${DatabaseWait.maximumBound.toMillis}")
     databasePool
-    Check(users.map(_.id).distinct.size == users.size && users.map(_.login).distinct.size == users.size, "config", "duplicate users")
+    DeclaredDirectoryRule(users.map(user => user.id -> user.login))
     accounts.foreach { a =>
       Check(a.enabled || !(a.signup.enabled || a.enrollment.enabled),"config","accounts.signup and accounts.enrollment require accounts.enabled")
       if(a.enabled) {
@@ -305,7 +323,9 @@ object Password {
 }
 /** A bearer identity's token: its id and whether it has the account-plane scope OperateJobs (JobOperations). */
 final case class TokenAuthority(id: UUID, operateJobs: Boolean)
-final case class Identity(user: UserInfo, browser: Boolean, credentialHash: String, token: Option[TokenAuthority] = None) {
+/** `session`: the id of a browser identity's session in the shared account library's table, as its resolution read it;
+  * a re-check judges the session stored under the digest with this id and this owner. */
+final case class Identity(user: UserInfo, browser: Boolean, credentialHash: String, token: Option[TokenAuthority] = None, session: Option[String] = None) {
   def requireScope(s: Scope): Unit = Check(user.scopes.contains(s), "forbidden", "scope required")
   def requireBrowser(): Unit = Check(browser, "forbidden", "browser session required")
   /** A token with OperateJobs; any other credential is refused exactly as `requireBrowser` refuses a bearer. */
