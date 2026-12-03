@@ -22,12 +22,12 @@ REVERTED = ['haystack revert-store source retired', 'haystack revert-store targe
     'haystack revert-store source restored: it starts again as it was when it was migrated, nothing written to the target since is carried back, and the target is to be emptied before a new migration']
 # A start on the ClickHouse store that was left for the PostgreSQL store it was migrated from, which the line names.
 LEFT = re.compile(r'haystack failure stage=migrate code=config error=Fault message="the store was left for the store it was migrated from, postgresql/[A-Za-z0-9._:/-]+, which is served again: empty this store before a new migration"')
-# The README's line for a host where the file of the ClickHouse password is gone with the server: the command of the
-# unit that is named for an unreachable target, with that unit's own assertions and mark and what it loads but that
-# password, all taken from the unit's file by one substitution.
+# The README's line for a host where the file of the ClickHouse password is gone with the server: a unit of the moment
+# with the mark of the unit that is named for an unreachable target and what that unit loads but that password, whose
+# command is that unit's question to the manager and then its command, all taken from the unit's file.
 BY_HAND_LINE = ('systemd-run --wait --collect --unit=' + BY_HAND[:-len('.service')] + ' -p DynamicUser=yes -p User=haystack '
-    + "$(systemctl cat " + UNREACHABLE + " | sed -n '/^LoadCredential=clickhouse-password:/d; s/^\\(AssertPathExists\\|RuntimeDirectory\\|LoadCredential\\)=/-p &/p') "
-    + "$(systemctl cat " + UNREACHABLE + " | sed -n 's/^ExecStart=//p')")
+    + "$(systemctl cat " + UNREACHABLE + " | sed -n '/^LoadCredential=clickhouse-password:/d; s/^\\(RuntimeDirectory\\|LoadCredential\\)=/-p &/p') "
+    + '/bin/sh -c "$(systemctl cat ' + UNREACHABLE + " | sed -n 's/^ExecStartPre=//p') && exec $(systemctl cat " + UNREACHABLE + " | sed -n 's/^ExecStart=//p')\"")
 
 def milestone(name):
     print('HAYSTACK_MIGRATE_STORE_VM_MILESTONE ' + name, flush=True)
@@ -343,15 +343,19 @@ assert configuration()['storage'] == 'clickhouse' and answers() == served, (answ
 milestone('after-the-refused-roll-back-the-clickhouse-generation-serves-what-it-served')
 
 # The way back, asked for while the server runs: each of its two units is refused by systemd as the migration's is,
-# its command does not run, and the server serves on. So is the README's line by hand, which carries the assertions
-# of the unit whose command it runs: run without the stop that stands above it, it is refused and nothing of it runs.
+# its command does not run, and the server serves on. So is the README's line by hand, whose command begins with the
+# question of the unit whose command it runs: run without the stop that stands above it, it ends with the question's
+# refusal as its exit status, and nothing of revert-store runs.
 server = snapshot([HAYSTACK])[HAYSTACK]
 for unit in (REVERT, UNREACHABLE):
     status, output = host.execute('systemctl start ' + unit + ' 2>&1')
     assert status != 0 and REFUSED + unit in output, (status, output)
     assert show(unit, 'ExecMainStartTimestampMonotonic') == '0' and show(unit, 'ActiveState') == 'inactive' and lines(unit) == [] and manager('Starting requested but asserts failed', unit) == 1, unit
 status, output = host.execute(BY_HAND_LINE + ' 2>&1')
-assert status != 0 and REFUSED + BY_HAND in output and lines(BY_HAND) == [] and manager('Starting requested but asserts failed', BY_HAND) == 1, (status, output)
+asked = lambda: [line for line in host.succeed('journalctl -b --no-pager -o cat _SYSTEMD_UNIT=' + BY_HAND).splitlines() if ' refused: ' in line]
+until(lambda: asked() == ["revert-store refused: haystack.service is active, and going back runs only while the server's unit is stopped (inactive or failed)"],
+    'the line by hand did not write the refusal of its question: ' + output + json.dumps(asked()))
+assert status == 1 and lines(BY_HAND) == [], (status, output, lines(BY_HAND))
 assert not any(host.execute('test -e /run/' + mark)[0] == 0 for mark in MARKS.values())
 after = snapshot([HAYSTACK])[HAYSTACK]
 assert (after['MainPID'], after['InvocationID'], after['ActiveState']) == (server['MainPID'], server['InvocationID'], 'active') and client('health') == {'ok': True, 'status': 200}
@@ -453,10 +457,10 @@ until(lambda: any(line.startswith('haystack migrate-store complete ') for line i
 second = lines()[earlier:]
 assert ended() == {'ActiveState': 'inactive', 'Result': 'success', 'ExecMainStatus': '0'} and second[1] == 'haystack migrate-store target begun', (ended(), second)
 assert second[-2:] == ['haystack migrate-store retire source', 'haystack migrate-store complete pieces=8'] and not any(line.startswith('haystack failure') for line in second), second
-# The line by hand, with the server's unit stopped and the password's file away: it takes the unit's assertions, its
-# mark and its credentials but that one from the unit's file. The command finds the row of the retirement, finds no
-# password it can use and takes that at once as a target that was not reached, says that the target is not retired,
-# and takes PostgreSQL back: exit status 0.
+# The line by hand, with the server's unit stopped and the password's file away: it takes the unit's mark, its
+# credentials but that one, its question and its command from the unit's file. The question passes; the command finds
+# the row of the retirement, finds no password it can use and takes that at once as a target that was not reached,
+# says that the target is not retired, and takes PostgreSQL back: exit status 0.
 host.succeed('mv ' + shlex.quote(PASSWORD) + ' ' + shlex.quote(PASSWORD + '.away'))
 began = time.monotonic()
 status, output = host.execute(BY_HAND_LINE + ' 2>&1')
