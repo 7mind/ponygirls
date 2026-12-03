@@ -17,7 +17,7 @@ import { validateInitializePayload, type WorkerCompaction } from "../src/protoco
 import { readParentCompaction } from "../src/parent-compaction.ts";
 import { assertPiTakes, compactionOverride } from "../src/worker-compaction.ts";
 import type { ResolvedModel } from "../src/types.ts";
-import { FakeWorker, TEST_MODEL, bothExecutors, testGovernor, until } from "./fake-worker.ts";
+import { FakeWorker, TEST_MODEL, bothExecutors, testGovernor, until, type FakeScript } from "./fake-worker.ts";
 
 const INITIALIZE = {
   taskText: "do it",
@@ -180,16 +180,17 @@ class RecordingWorker extends FakeWorker {
   }
 }
 
-function supervised(t: TestContext, workerCompaction: ((model: ResolvedModel) => WorkerCompaction) | undefined) {
+/** `scripts`: what the first, second, ... launched worker does; a worker beyond the list settles with a text. */
+function supervised(t: TestContext, workerCompaction: ((model: ResolvedModel) => WorkerCompaction) | undefined, scripts: FakeScript[] = []) {
   const dir = mkdtempSync(join(tmpdir(), "subagents-worker-compaction-"));
   const policy = defaultSupervisorPolicy();
-  policy.allowedModels = [{ provider: "test", id: "override" }];
+  policy.allowedModels = [{ provider: "test", id: "override" }, { provider: "test", id: "reviewer" }];
   const workers: RecordingWorker[] = [];
   const sup = new Supervisor({
     rootId: "root-1", governor: testGovernor, rootDir: dir, store: new InMemoryRunStore("root-1"), policy,
     schedulerLimits: { maxRunnable: 4, maxResidentWorkers: 8, maxOpenAgents: 32 },
     executors: bothExecutors(new DummyToolExecutor()), workspace: new DummyWorkspaceManager(),
-    workerFactory: () => { const worker = new RecordingWorker("settle-text"); workers.push(worker); return worker; },
+    workerFactory: () => { const worker = new RecordingWorker(scripts[workers.length] ?? "settle-text"); workers.push(worker); return worker; },
     ...(workerCompaction === undefined ? {} : { workerCompaction }),
   });
   t.after(async () => { await sup.shutdown(); rmSync(dir, { recursive: true, force: true }); });
@@ -223,6 +224,17 @@ test("each launched worker is sent what the port returns for the worker's own mo
   assert.deepEqual(workers[1]!.initialized.map((payload) => [payload["model"], payload["taskText"], payload["compaction"]]),
     [[CHILD_MODEL, null, { reserveTokens: 250000, keepRecentTokens: 20000, summaryTokens: 30000, compactAtTokens: 750000 }]]);
   for (const worker of workers) assert.equal(validateInitializePayload(worker.initialized[0]).ok, true);
+});
+
+test("a gate reviewer's worker is sent what the port returns for the reviewer's model", async (t) => {
+  const { sup, workers } = supervised(t, (model) => ({ reserveTokens: model.id === "reviewer" ? 250000 : 100000, keepRecentTokens: 20000 }), ["settle-text", "gate"]);
+  await sup.spawn("governor", { taskName: "gated", message: "work", profile: "reader", model: CHILD_MODEL,
+    gate: { model: { provider: "test", id: "reviewer" }, thinkingLevel: "low", prompt: "Accept only correct work.", maxRounds: 3 } }, "spawn");
+  await until(() => sup.list("governor")[0]?.taskOutcome === "passed", 5000, "gate pass");
+  assert.deepEqual(workers.map((worker) => worker.initialized.map((payload) => [(payload["model"] as ResolvedModel).id, payload["compaction"]])), [
+    [["override", { reserveTokens: 100000, keepRecentTokens: 20000 }]],
+    [["reviewer", { reserveTokens: 250000, keepRecentTokens: 20000 }]],
+  ]);
 });
 
 test("a supervisor without the port sends no compaction field", async (t) => {
