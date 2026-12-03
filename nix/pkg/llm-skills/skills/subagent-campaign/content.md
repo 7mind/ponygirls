@@ -47,11 +47,15 @@ A unit brief is a file at an absolute path; `test -s` it before spawning:
 - the report: at most N words, commits, each place the brief did not fit,
   evidence files by path.
 
-In this harness a child sees only its task message: no skills or context files
-unless you pass them, and no extensions, so by default no decision inbox (its
-question comes to you). A host-isolated child runs with your environment. A
-worktree writer starts from the committed base, and its changes stay in its
-worktree. Its result is cut at 8,000 characters unless you set `result_limit`.
+In this harness a child sees only its task message: no instruction file
+(`AGENTS.md`), nothing of your system prompt or conversation, no skills or
+context files unless you pass them, and no extensions, so by default no
+decision inbox (its question comes to you). The rules of your instructions that
+bind a unit's work therefore stand in its brief or in the campaign brief it
+cites, each quoted with its source. A host-isolated child runs with your
+environment. A worktree writer starts from the committed base, and its changes
+stay in its worktree. Its result is cut at 8,000 characters unless you set
+`result_limit`.
 
 ## 2. Review mechanics beyond the protocol
 
