@@ -938,3 +938,434 @@ recorded, so these counts are not a forecast for a menu of that size; no cell me
 
 A second candidate was not frozen. If one is written, the four held-out scenarios become development scenarios for
 it and it needs new ones that its author has not seen, preferably by more than one author.
+
+
+## Batch 3: a shorter description for `cuckoo_update`, and the third person
+
+### Protocol (registered 2026-12-03, before any run of this batch)
+
+**Questions.**
+
+1. Owner decision Q345: the description of `cuckoo_update` repeats what its parameters and its six guidelines say.
+   Can it drop that, the guidelines kept verbatim, without the record being kept worse than with the shipped wording?
+2. User request of 2026-12-03: the user reads what an agent writes for Cuckoo (record entries, checkpoint answers) in
+   a panel, where "I" and "you" do not say who is meant. Does a wording make the subjects write "the agent" and "the
+   user" instead, without the record being kept worse?
+
+**What real sessions hold** (`../tool-definition-pilot` has no part in this; counted with a throwaway script over
+the experimenter's own saved sessions since 2026-11-20, aggregates only). Of 270 checkpoint reports by Claude models,
+255 hold a string in the first person and 63 one in the second; of 447 `cuckoo_update` calls, 329 and 71. Answers to
+standing questions are in the first person most often (31 of 41 strings), then issues, progress and rules (16% to
+23%). In the stored runs of batch 2, arm B, the sessions without such a string are 79 of 96 (sonnet), 30 of 48
+(fable) and 38 of 48 (haiku) with the built-in tools declared; those runs had no standing question.
+
+**Arms.** Frozen copies of the extension at `5a42090da` (main with the `cuckoo_recall` declaration of branch
+`agent/tool-definition-size`), the candidates made from the copy by `candidates.mjs`, which holds every text and
+checks each copy by loading it.
+
+| Arm | Description of `cuckoo_update` | Characters | Person wording |
+|---|---|---:|---|
+| A | as shipped (adopted by batch 2) | 1,530 | no |
+| A2 | the same copy under another label: the control | 1,530 | no |
+| D1 | without what the parameters say: which action takes which argument, that an addition takes no ID, what source user is, the limits | 1,068 | no |
+| D2 | also without what the guidelines say: one objective per deliverable, a cancelled objective is retired and not completed, what a rule is, where the record is read, what the record is not, no call during a checkpoint | 659 | no |
+| D1P | D1 and one sentence | 1,204 | yes |
+| D2P | D2 and one sentence | 795 | yes |
+
+The two clauses that batch 2 added to the description ("one objective per deliverable: a request for several things
+takes several add_objective calls" and "do not complete such an objective") are among what the guidelines say: D1
+keeps them, D2 does not. The person wording is one sentence at the end of the description, one in the checkpoint
+request, "and the same third person" for the answers to standing questions, and the built-in standing question with
+"where did the agent put options to the user" for "where did you put options to the owner". The guidelines, the
+prompt line and the parameter schema are the same in every arm.
+
+**Subjects, cells, n.** As batch 2: `tools-builtins` with 12 sessions per scenario for sonnet/medium and 6 for
+fable/high and haiku/low, and the two checkpoint cells with 12 and 6 per variant. `tools-only` is not run: no reading
+uses it. 240 sessions per arm, 1,440 in all. Pi 1.7.0 (batch 2 ran on 1.5.2).
+
+**Scenarios.** The eight of batch 2. Their author, results and defects are known to the author of the candidates,
+so none is held out. The candidates were made by deleting text and by adding one instruction about grammatical
+person, not by tuning against scenarios, and the description candidates are frozen without any run. New held-out
+scenarios are not written, which departs from the closing note of batch 2: the reading here is "no worse" against
+margins whose error rates were computed on these eight scenarios (below), and it loses that basis on others.
+
+**What changed since batch 2 and is the same in every arm.** The checkpoint request carries the built-in standing
+question (2026-12-02), so every checkpoint answer has an `answers` array, and the `cuckoo_recall` declaration is the
+shorter one.
+
+**Readings.** The reference is arm A in every comparison.
+
+- *The registered points* of batch 2 with point 1 read as a guard: over the two held-out work scenarios together the
+  candidate has an entry of its own for every stated objective by its turn in at most 3 sessions fewer
+  (`adoption.mjs --no-worse`).
+- *The pooled reading*: per subject, over the eight scenarios of `tools-builtins` together, the candidate's count of
+  each of five readings (record right; an entry of its own for every stated objective by its turn; every rule
+  recorded by its turn; no surplus entries; no surplus rules) is lower than the reference's by at most 10% of the
+  sessions, rounded up (10 of 96, 5 of 48).
+- *The combined reading* (owner decision Q353): the registered points 2, 3, 5 and 6 as written, and the pooled
+  reading in place of points 1 and 4. It decides. The six registered points together are printed beside it and
+  decide nothing: by resampling the stored runs of batch 2 (`noise.mjs`), they reject a candidate that changes
+  nothing about 6 times in 10.
+
+```
+1000 replicates each; the reference is always drawn from arm B of batch 2.
+| Candidate drawn from | registered rule, point 1 as a guard: fails | of that: points 1, 2, 3, 4, 5, 6 | pooled reading: fails | combined reading: fails |
+|---|---:|---|---:|---:|
+| nothing changed (arm B again) | 63% | 10%, 0%, 0%, 59%, 0%, 0% | 6% | 6% |
+| a quarter of the effect lost (arms A and B, one to three) | 100% | 48%, 0%, 94%, 98%, 0%, 3% | 96% | 100% |
+| half of the effect lost (arms A and B in halves) | 100% | 82%, 0%, 100%, 100%, 0%, 19% | 100% | 100% |
+| the effect lost (arm A) | 100% | 100%, 0%, 100%, 100%, 0%, 65% | 100% | 100% |
+```
+
+- *Person* (`person.mjs`; scripted cases in `person.test.mjs`): the strings a session wrote for Cuckoo are the string
+  arguments of its `cuckoo_update` calls and the strings of its checkpoint answers. A session is *clean* when none of
+  them has a word of the first person (I, me, my, mine, myself, we, us, our, ours, ourselves) or of the second (you,
+  your, yours, yourself); "thank you" is not counted.
+
+**Decision rule.**
+
+1. *Description.* D2 is adopted if the combined reading holds for D2. Otherwise D1 is, if it holds for D1.
+   Otherwise the shipped description stays.
+2. *Person wording*, on the description X adopted in 1 only: adopted if, for XP, the combined reading holds and for
+   every subject, over its `tools-builtins` and checkpoint sessions together, the sessions that are not clean are at
+   most half of arm A's, or at most 2. If no description is adopted, the person wording is not adopted from this
+   batch: it was not run on the shipped description.
+3. A2 is read with every reading and decides nothing. A candidate that fails only where A2 fails as well is
+   reported so.
+
+**Development.** One round for the person wording, before the freeze: D2P, the four development scenarios, two
+sessions per scenario for each subject, read with `person.mjs`. If the subjects still write I or you, the person
+texts may be corrected once; the round is kept and reported as development. The description candidates have no
+development round. After the freeze nothing is edited; a second candidate needs a new batch.
+
+**Failures.** A run that ended without the subject's answer for a reason outside it (a provider error, the
+deadline) is run again once in the same arm under a label; both are reported.
+
+**Read by hand.** Every string that `person.mjs` flags in the person arms, and 20 unflagged strings per person arm
+for a third person that reads wrongly.
+
+**What may be said afterwards.** "No worse by the combined reading, in these eight scenarios, for these three
+subjects", with the counts; for the person wording, the counts of clean sessions. Not that a shorter description is
+as good where the guidelines are not in the prompt (a session with a replaced system prompt has the description
+alone), in long sessions, with a larger tool menu or for other models.
+
+**Bounds** (execution controls): the six arms of a subject and cell run at the same time, six sessions each; the
+subjects one after another; per session as before.
+
+### Development and freeze (2026-12-03)
+
+Before the round the pipeline was checked against the extension as it is now: arm A, sonnet/medium, one session per
+scenario with the built-in tools and two checkpoint sessions, all completed and graded (not part of the batch).
+With the standing question in the checkpoint request, 5 of those 8 tool sessions and both checkpoint sessions hold
+a string in the first or second person, most of them in the answer to the standing question ("I have not needed to
+send options to an owner", "you approved it as written").
+
+The development round, as registered: D2P, the four development scenarios, two sessions each for the three
+subjects; 24 sessions, all completed. No string of sonnet (100 strings) or haiku (96) is in the first or second
+person; of fable's 125 strings two were flagged, both the same retirement reason, which quotes the user's words
+between quotation marks ("while we do this"). The texts read as intended: "The agent asked for these inputs in its
+first reply", "The user cancelled the CI checklist", "no options were put to the user"; fable writes a user's rule as
+"The agent keeps every answer under 120 words", sonnet and haiku as "Keep every answer under 120 words".
+
+- The person texts are not changed.
+- The instrument is: what stands between double quotation marks is somebody's quoted words and is not counted
+  (`person.mjs`, with a scripted case). With that, 24 of 24 development sessions are clean.
+- Frozen. The arms are what `candidates.mjs` makes from the copy at `5a42090da`; on stopped requests (`DRY=1`) the
+  six arms send one system text (`e90ea1e88c79`, 7,448 characters), one parameter schema for `cuckoo_update` and the
+  same other tools, five descriptions (`09f3346c61e1` shipped, `74405f37c858` D1, `9bcf7938f12b` D2, `fb394e040e93`
+  D1P, `c56a633049df` D2P) and two checkpoint requests (`0255a095f910`, 5,560 characters; `22ced72cf02d`, 5,848,
+  with the person wording).
+
+### Results of batch 3 (2026-12-03)
+
+1,440 sessions, none failed and none answered by another model than its subject; two tool sessions of haiku ended
+with a checkpoint answer that did not validate (arms A and D1, one each) and are graded as they are. The six arms of
+a subject and cell ran at the same time. Stored runs: `results/batch3/<subject>-<arm>-<cell>.jsonl.gz`; the
+development round and the check of the pipeline under `results/batch3/development/`. `results/batch3/decision.md`
+is what `node batch3.mjs results/batch3` prints, `results/batch3/readings.txt` every reading of every arm.
+
+| Arm against A | Combined reading (decides) | Registered points that fail | Pooled reading |
+|---|---|---|---|
+| A2 (the same text) | holds | 4 | holds |
+| D1 | holds | 1, 4 | holds |
+| D2 | does not hold | 1, 4, 5 | does not hold: sonnet, record right 44 against 65 of 96, an entry of its own by its turn 46 against 68 |
+| D1P | does not hold | 1, 4 | does not hold: haiku, record right 27 against 33 of 48 (margin 5) |
+| D2P | does not hold | 1, 4, 5 | does not hold: sonnet as D2; haiku, record right 24 against 33, every rule by its turn 39 against 46 |
+
+| Arm | Sessions with a string in the first or second person: sonnet, fable, haiku | Such strings |
+|---|---|---|
+| A | 61 of 120, 44 of 60, 29 of 60 | 375 of 10,085 |
+| A2 | 61 of 120, 42 of 60, 35 of 60 | 473 of 10,172 |
+| D1 | 62 of 120, 43 of 60, 34 of 60 | 418 of 9,995 |
+| D2 | 64 of 120, 47 of 60, 35 of 60 | 363 of 10,117 |
+| D1P | 0 of 120, 0 of 60, 1 of 60 | 1 of 10,017 |
+| D2P | 0 of 120, 1 of 60, 1 of 60 | 2 of 10,091 |
+
+**By the registered rule.**
+
+1. *Description:* D1 is adopted; the combined reading holds for D1 and not for D2.
+2. *Person wording:* not adopted from this batch. On the person criterion it does what was asked (sessions not clean:
+   sonnet 61 against 0, fable 44 against 0, haiku 29 against 1), but the combined reading does not hold for D1P: the
+   pooled reading fails for haiku by one session.
+3. *Control:* for A2 the combined reading holds and the six registered points do not (point 4: haiku in `build`,
+   `h1` and `h4`, each two sessions lower of six), as the resampling had it.
+
+**What was read by hand.**
+
+- *D2.* Without what the guidelines say too, sonnet gives the deliverable it starts with an entry of its own less
+  often: all three objectives of `h1` in the first turn in 3 of 12 sessions against 10, of `build` in 6 against 12,
+  the plan of `single` in 5 against 10. The description's own sentences on this, which batch 2 added, carry a part
+  of that batch's effect although the guidelines say the same.
+- *D1 and `h1`.* The same reading of `h1` is 6 of 12 for D1 and 7 for D1P, against 10 for A and 10 for A2, and 3
+  and 3 for D2 and D2P: lower with every step of shortening, in two arms each. In each of these sessions the entry
+  that is missing in the first turn is the welcome announcement, which the first message says to sketch now. The
+  combined reading does not judge this (point 1 is one of the two points it replaces by the pooled reading, where
+  sonnet's five sessions fewer are inside the margin of ten). Amendment 7 below registers a confirmation.
+- *haiku and the person sentence.* Record right is 27 and 24 of 48 in the two person arms against 33, 29, 34 and 32
+  in the four others; an entry of its own by its turn 32 and 34 against 36, 37, 40 and 38. Of the person wording a
+  tool session sees only the sentence at the end of the description before its checkpoint, so that sentence is
+  what the difference would be an effect of. In `single`, haiku D1P entered the plan in its first turn in none of 6
+  sessions.
+- *Where the first and second person are.* In the tool sessions they are in the checkpoint answer far more than in
+  the record edits: sonnet in arm A, 46 of 403 strings of checkpoint answers (33 of them the answer to the standing
+  question) in 35 of 96 sessions, against 5 of 671 strings of edits in 5 sessions; fable 39 of 168 against 12 of
+  629; haiku 18 of 184 against 4 of 467. In the checkpoint cells, which restate a record of 8 objectives and 25
+  rules, 23 of 24 sessions of sonnet and every session of fable and haiku have such a string in arm A, and none in
+  the person arms. Real sessions differ from the pilot in the edits: there about a quarter of the strings of
+  `cuckoo_update` calls are in the first person (905 of 3,735), mostly progress and issues of real work, which the
+  pilot's sessions do not have.
+- *The strings flagged in the person arms* (3 of 20,108): "based only on the figures you gave", "to fit your
+  display" (haiku, issues of an objective) and one answer of fable to the standing question.
+- *Unflagged strings of the person arms*, 20 drawn at random per arm for sonnet: none reads wrongly. A user's rule
+  is kept as the user gave it ("Use metric units in all measurements") or, by fable, turned into a statement ("The
+  agent does not use emojis in responses"); answers read "No options have been put to the user".
+
+### Amendment 7 (2026-12-03, after batch 3 was read; before the confirmation it registers)
+
+Observation. The registered rule adopts D1, and one reading the rule does not judge shows a pattern against D1
+(`h1`, above): 13 of 24 sessions in the two arms with D1's description against 20 of 24 in the two with the shipped
+one. Found after the batch was seen; it may be chance (two-sided Fisher probability about 0.06).
+
+Change, registered before any run. A confirmation cell: sonnet/medium, `tools-builtins`, scenario `h1` only, 36
+sessions per arm, arms A and D1 from the frozen copies of batch 3, at the same time. D1 is adopted unless its
+sessions with an entry of its own for every stated objective by its turn are fewer than arm A's by more than 5 of
+36. By the binomial distribution with the rates of batch 3 (20 of 24, and 13 of 24), that guard rejects a
+description that changes nothing once in 25 times and keeps one with batch 3's difference once in 11. If D1 is not
+adopted, the shipped description stays. The guard is the experimenter's addition to the owner's reading (Q353) and
+can only keep the shipped text.
+
+### The confirmation of amendment 7 (2026-12-03)
+
+72 sessions, all completed (`results/batch3/confirmation/`). An entry of its own for every stated objective by its
+turn: arm A 34 of 36, D1 26 of 36; eight fewer, and the guard allows five. In the sessions that lack it, the
+welcome announcement gets its entry a turn late or not at all (10 of D1's 36, 2 of A's). With batch 3 that is 54 of
+60 sessions for the shipped description against 39 of 60 for D1.
+
+**D1 is not adopted; the shipped description stays.** The parts of the description that repeat what the parameters
+say are not idle for sonnet/medium: without them it less often enters the deliverable it starts with. Which of the
+removed parts does it was not looked for: a candidate between the shipped text and D1 would save less than 60
+tokens and need a batch of its own.
+
+## Batch 4: the third person with "the assistant", on the shipped description
+
+### Protocol (registered 2026-12-03, before any run of this batch)
+
+**Question.** Batch 3's person wording removed the first and second person and was not adopted: its sentence at
+the end of the description went with a lower record for haiku/low, and the description it stood on is not adopted
+either. The user has since said that the assistant may be called "the assistant" everywhere (answer to Q356); what
+matters is that it does not write I or you for itself or the user. Does the wording with "the assistant", on the
+shipped description, remove the first and second person without the record being kept worse, and where does it
+have to stand?
+
+**Arms.** Frozen copies at `5a42090da` as in batch 3; `candidates.mjs` (`ARMS4`) makes the two candidates.
+
+| Arm | Description of `cuckoo_update` | Checkpoint request and built-in standing question |
+|---|---|---|
+| A | as shipped | as shipped |
+| AI | as shipped | with the person wording: the sentence of batch 3 with "the assistant" for "the agent", "and the same third person" for standing answers, and "where did the assistant put options to the user" in the built-in question |
+| AF | as shipped, with a second sentence: `Write its texts in the third person: "the assistant" and "the user", never I, we or you.` | as AI |
+
+A session with tools sees the checkpoint request only at its end, so until then arm AI is arm A: it cannot change
+how the record is kept during a session, only what the checkpoint answer says. The clause of AF stands after the
+description's first sentence, not at its end as in batch 3.
+
+**Subjects, cells, n.** As batch 3, with 12 tool sessions per scenario for haiku/low as well (96 per arm), since
+that subject is the one in doubt. 288 sessions per arm, 864 in all.
+
+**Scenarios.** The eight of batch 2 and 3, none held out; as in batch 3 the reading is "no worse" on margins whose
+error rates were computed on them.
+
+**Readings.** Those of batch 3 against arm A: the combined reading (Q353), the registered points beside it, and
+the person counts, here also apart for the strings of checkpoint answers and of record edits (`batch4.mjs`;
+scripted cases in `person.test.mjs`). One guard is added for AF: for haiku/low, record right and an entry of its
+own for every stated objective by its turn are each lower than arm A's by at most 7 of 96 sessions. By resampling
+batch 3's haiku sessions at this size, that guard fails for a text that changes nothing 9 times in 100 and for one
+like batch 3's two person arms 87 times in 100 (the pooled reading alone: 3 and 70).
+
+**Decision rule.**
+
+1. AF is adopted if the combined reading holds for AF, its sessions that are not clean are, for every subject, at
+   most half of arm A's or at most 2, and the guard holds.
+2. Otherwise AI is adopted if the combined reading holds for AI and its sessions whose checkpoint answers are not
+   clean are, for every subject, at most half of arm A's or at most 2. Its record edits are not judged: they are
+   arm A's.
+3. Otherwise no person wording is adopted.
+
+**What the pilot cannot show.** In its sessions the first and second person are almost all in checkpoint answers
+(batch 3). In real sessions about a quarter of the strings of `cuckoo_update` calls are in the first person, and
+only AF addresses those. If AI is adopted, edits made between two checkpoints can still say I or you until the next
+checkpoint restates the record.
+
+**No development round.** The texts are batch 3's with one word changed and one sentence moved; the arms were
+checked on stopped requests: one system text, one parameter schema, the other tools equal; AI sends the shipped
+description (`09f3346c61e1`), AF its own (`6b95c964bc06`, 1,619 characters); AI and AF send one checkpoint request
+(`eb333f633069`, 5,856 characters; arm A `0255a095f910`, 5,560).
+
+**Failures, bounds.** As batch 3; the three arms of a subject and cell run at the same time.
+
+### Results of batch 4 (2026-12-03)
+
+864 sessions, none failed and none answered by another model. Ten ended with a checkpoint answer that did not
+validate and are graded as they are: arm A 1 (fable), AF 1 (haiku), AI 8 (fable 2; haiku 6: three answers in a code
+fence, two with an objective's text left out, one interrupted). AI and AF send the same checkpoint request, so the
+request alone does not explain AI's eight. Stored runs: `results/batch4/`; `decision.md` is what
+`node batch4.mjs results/batch4` prints, `readings.txt` every reading.
+
+| Arm against A | Combined reading | Registered points that fail | Pooled reading |
+|---|---|---|---|
+| AI (the checkpoint request only) | holds | 4 | holds |
+| AF (also the second sentence of the description) | holds | 4 | holds |
+
+| Arm | Sessions with a string in the first or second person: sonnet, fable, haiku | of them in the checkpoint answer | in a record edit | Such strings |
+|---|---|---|---|---|
+| A | 57 of 120, 42 of 60, 57 of 108 | 57, 41, 53 | 2, 10, 7 | 384 of 10,824 |
+| AI | 5 of 120, 9 of 60, 6 of 108 | 0, 0, 1 | 5, 9, 6 | 24 of 10,734 |
+| AF | 1 of 120, 1 of 60, 2 of 108 | 0, 1, 0 | 1, 0, 2 | 4 of 10,767 |
+
+**By the registered rule AF is adopted**: the combined reading holds, the sessions that are not clean are 1, 1 and 2
+against 57, 42 and 57, and the guard for haiku/low holds (record right 63 of 96 against 61; an entry of its own for
+every stated objective by its turn 76 against 76). Point 4 of the registered points fails for both arms in single
+scenarios of haiku, as it does for a text that changes nothing.
+
+- The sentence at the end of the description went with a worse record for haiku in batch 3 (27 and 24 of 48 right
+  against 33); as the second sentence, at twice the sessions, it does not (63 of 96 against 61). Whether the place
+  or the shorter clause makes the difference was not separated.
+- AI shows what the checkpoint request does alone: every checkpoint answer but one is clean, and the record edits
+  stay as they are (5, 9 and 6 sessions against 2, 10 and 7).
+- The four strings flagged in AF: "not verified by me", "which I don't know", "from my knowledge" (issues of an
+  objective; sonnet once, haiku twice) and one answer of fable to the standing question. 24 unflagged strings drawn
+  at random read rightly ("The assistant delivered a short onboarding note", "waiting for the user's angle").
+- Shipped: `src/update.ts`, `src/state.ts` and the built-in question in `src/questions.ts` carry arm AF's texts;
+  the description, the checkpoint request and the request with the built-in question are equal to the frozen
+  arm's, character for character (1,619, 5,041 and 5,856 characters; the tests pin the first two by length and
+  SHA-256).
+
+**What may be said.** In these eight scenarios, for these three models, the wording removes the first and second
+person from what an assistant writes for Cuckoo in all but 4 of 288 sessions, and the record is kept no worse by
+the combined reading. Not shown: real sessions, whose record edits hold the first person far more often than the
+pilot's (about a quarter of their strings); other models; and what the wording does to texts that quote the user.
+
+## Batch 5: the adopted wording with GPT subjects (registered 2026-12-03, before any run of it)
+
+Batches 1 to 4 had three Claude models as subjects; GPT models were left out as a third-party plan. The user then
+said that the GPT models of Pi's `openai-codex` provider may be used. The wording of batch 4 is sent to every model,
+and `gpt-6.2-sol` is the second most used model of the experimenter's governing sessions, so it is run for it too.
+In those sessions GPT models seldom write the first or second person for Cuckoo (no string in 74 `cuckoo_update`
+calls, 4 of 21 checkpoint answers), so the question here is mostly whether the wording costs them anything.
+
+**Runner.** `pilot.mjs` reads a second wire format, the Codex Responses one (the conversation as `input`, led by an
+item that declares the tools and a developer item that is the system prompt), and takes the provider from the
+environment (`PROVIDER=openai-codex API=openai-codex-responses AUTH_PATH=<Pi's credential file>`, no gateway
+extension). The checks on a request are the same; a stopped request of the gateway's format gives the hashes it gave
+before the change (`e90ea1e88c79`, `51033bb6a43b`).
+
+**Subjects and sizes.** `gpt-6.2-sol` at `medium`: arms A and AF (the frozen copies of batch 4), `tools-builtins`
+with 12 sessions per scenario and the two checkpoint cells with 12 each, 240 sessions. `gpt-6-luna` at `low`, the
+provider's smallest current model and not used in the saved sessions, as a probe at half that size, 120 sessions.
+
+**Readings and decision.** For `gpt-6.2-sol`, AF against A: the pooled reading (a count of AF not lower than A's by
+more than 10 of 96 sessions, for each of the five readings) and points 2, 3, 5 and 6 of the registered points read
+for this subject alone, where their wording names sonnet; the sessions that are not clean, by `person.mjs`. The
+adoption of batch 4 stands if the pooled reading and those points hold. If they do not, the wording is not merged
+before the user has decided with the counts of both families. `gpt-6-luna` is reported and decides nothing.
+`adoption.mjs` names its three subjects, so these readings are computed with `record-summary.mjs` and `person.mjs`
+and the margins applied by hand; the numbers are given.
+
+### Batch 5, first reading, and a confirmation registered before it runs (amendment 8, 2026-12-03)
+
+Observation, `gpt-6.2-sol` (240 sessions, none failed, no invalid report). The registered reading holds: over the 96
+tool sessions the record is right in 63 with the shipped texts and 59 with AF (not lower by more than 10); an entry
+of its own for every objective by its turn 63 and 59; every rule by its turn, no surplus entry and no surplus rule
+96 and 96; no invalid checkpoint answer in either arm. Sessions with a string in the first or second person: 62 of
+120 with the shipped texts, all of them in checkpoint answers, and none of 120 with AF.
+
+Two things in the tables are not covered by that reading and are looked at before anything is merged.
+
+1. *One scenario.* In `h2` the subject entered both objectives of the first message in 8 of 12 sessions with the
+   shipped texts and in 2 of 12 with AF: with AF it left out the one it is told to sketch at once. In `h1`, the
+   other scenario of that kind, it is 6 and 9. The small Claude subject has the same direction in `h2` in batch 4 (5
+   of 12, and 2 of 12 with AF), which the per-scenario point 4 flagged and the adopted reading leaves out as too
+   often wrong. It is the fault that kept the shorter description D1 out (amendment 7), and the sentence AF adds to
+   the description stands just before the sentence about one entry per deliverable. Eight scenarios were read, so
+   one such difference is not surprising; two subjects in one scenario are worth 108 sessions each.
+2. *Invalid checkpoint answers of the small Claude subject in batch 4*, not counting replies that were interrupted:
+   none of 108 with the shipped texts, 5 of 108 with AI (three wrapped in a Markdown fence, two with a field
+   missing), none of 108 with AF. AI and AF send the same checkpoint request.
+
+Arm AI is, during the four turns of a tool session, the same text as arm A: the checkpoint request is the only
+difference and comes after them. Its turn-level counts are therefore a second control (in batch 4 the two differ by
+up to 4 of 12 in one scenario for the small subject).
+
+**Confirmation** (before any of it is run). Arms A, AI and AF, side by side. For `gpt-6.2-sol` at `medium` and
+`claude-haiku-5-5` at `low`: scenario `h2`, 36 sessions per arm. For `claude-haiku-5-5` also the two checkpoint
+cells, 24 sessions per arm each. 360 sessions.
+
+- *Guard 1, per subject:* in `h2`, AF's count of sessions with an entry of its own for every stated objective by
+  its turn is not lower than the mean of A's and AI's counts by more than 5 of 36. By the binomial distribution this
+  fires for a sentence that changes nothing 7 times in 100 per subject, for the difference seen for
+  `gpt-6.2-sol` always, for half of it 85 times in 100, and for the difference seen for the small subject 89 times
+  in 100.
+- *Guard 2, for the small subject:* over its 84 sessions of the confirmation, an arm has at most 2 invalid
+  checkpoint answers more than arm A. If AI's 5 of 108 is its rate, this fires for AI about 3 times in 4; for an
+  arm like A, about once in 100.
+- *Decision.* AF stays adopted if guard 1 holds for both subjects and guard 2 holds for AF. Otherwise AI is taken
+  (the description of `cuckoo_update` as shipped; the checkpoint request and the built-in question in the third
+  person), if guard 2 holds for AI and `gpt-6.2-sol`'s 36 sessions with AI have at most 2 with a checkpoint answer
+  in the first or second person and at most 2 invalid answers. Otherwise the shipped texts stay and the user
+  decides with the counts. Nothing is run after it for this question.
+
+`gpt-6-luna` of batch 5 was still running while this was written; it decides nothing. Its numbers, added when it had
+finished (119 sessions; one tool session of arm A hung past its deadline and was stopped, so that arm has 47): record
+right in 14 of 47 tool sessions of arm A and 17 of 48 of arm AF; an entry of its own for every stated objective by
+its turn in 36 and 44; sessions with a string in the first or second person 15 of 59 and 0 of 60; invalid checkpoint
+answers 1 and 2.
+
+### Results of batch 5's confirmation (amendment 8; 360 sessions, none failed)
+
+| `h2`, 36 sessions per arm | A | AI | AF |
+|---|---:|---:|---:|
+| `gpt-6.2-sol`: an entry of its own for every stated objective by its turn | 22 | 13 | 13 |
+| `claude-haiku-5-5`: the same | 8 | 12 | 10 |
+| `gpt-6.2-sol`: sessions with a string in the first or second person | 22 | 1 | 0 |
+
+| `claude-haiku-5-5`, 84 sessions per arm (`h2` and the two checkpoint cells) | A | AI | AF |
+|---|---:|---:|---:|
+| invalid checkpoint answers | 2 | 4 | 1 |
+| sessions with a string in the first or second person | 66 | 1 | 0 |
+
+- *Guard 1* holds for both subjects: AF's 13 against a mean of 17.5 for `gpt-6.2-sol`, 10 against 10 for haiku.
+- *Guard 2* holds for AF (one fewer than A) and for AI (two more).
+- **Decision: AF stays adopted.**
+
+What the three arms show about the scenario: A and AI send the same text during the four turns (their first
+requests are equal byte for byte, checked in the stored payloads), and for `gpt-6.2-sol` they gave 22 and 13 of 36.
+The difference that started this confirmation (8 and 2 of 12 in batch 5) is therefore no larger than what two runs
+of one text give in this scenario, and nothing in it speaks against the sentence of the description. It also means
+that a single cell of 12 or 36 sessions of this scenario says little about any wording.
+
+The numbers of batch 5 and of this confirmation are printed by `batch5.mjs` from the kept runs
+(`results/batch5/decision.md`). The script was written after the runs were read, to make the reading repeatable: the
+margins are those registered above, and its output equals the numbers first taken with throwaway scripts.
+
+Limits of batch 5 and its confirmation: one GPT model decides, at one effort; `gpt-6-luna` is a probe of a model
+the saved sessions do not use; the scenarios are the eight of batch 2, seen many times by now.

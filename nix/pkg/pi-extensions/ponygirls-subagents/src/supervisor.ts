@@ -64,7 +64,7 @@ import { WorkerHandle, newWorkerBinding, type ToolPrepareRequest, type ToolPrepa
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { Tool as AiTool, ToolCall as AiToolCall } from "@earendil-works/pi-ai";
 import type { InitializeResponse, IpcEnvelope, ProviderAdmissionPayload, ProviderAdmissionResponse, WorkerCompaction, WorkerEvent } from "./protocol.ts";
-import { MAX_PAYLOAD_BYTES, parseWorkerCompaction } from "./protocol.ts";
+import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction } from "./protocol.ts";
 import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
 
 export type CallerId = AgentId | "governor" | "user";
@@ -292,6 +292,8 @@ interface AgentRuntime {
   parentModel: Model<Api> | null;
   /** The parent's compaction settings resolved for this runtime's model at its latest launch; null: none given. */
   compaction: WorkerCompaction | null;
+  /** Whether the governing session trusted its project at this runtime's latest launch; false before any launch. */
+  projectTrusted: boolean;
   backend: BackendSlot | null;
   worker: WorkerPort | null;
   runnableLease: LeaseTicket | null;
@@ -382,6 +384,13 @@ export interface SupervisorOptions {
    * workers are given nothing and their own settings decide.
    */
   workerCompaction?: (model: ResolvedModel) => WorkerCompaction;
+  /**
+   * Whether the governing session trusts its project, called at every launch of a worker process
+   * before the process is made; the worker's Pi reads the project settings file of its working
+   * directory only when this says true. A throw fails that launch with its text. Absent: every
+   * worker is told false (no governing decision is not trust).
+   */
+  workerProjectTrusted?: () => boolean;
   backends?: () => BackendRegistry;
   /** Admission capacity (index.ts passes the policy file's validated limits); depth comes from policy.maxDepth only. */
   schedulerLimits?: Partial<SchedulerLimits>;
@@ -456,6 +465,7 @@ function newRuntime(record: AgentRecord): AgentRuntime {
     thinkingLevel: "unresolved",
     parentModel: null,
     compaction: null,
+    projectTrusted: false,
     backend: null,
     worker: null,
     runnableLease: null,
@@ -1004,7 +1014,7 @@ export class Supervisor implements GateHost {
           if (draft) {
             const legacy = {
               schemaVersion: 1, candidateId: b["candidateId"], decision: b["decision"],
-              blockers: b["blockers"] ?? [], advisories: b["advisories"] ?? [],
+              blockers: b["blockers"] ?? [], advisories: (b["advisories"] ?? []) as GateFinding[],
               reason: "blocked (legacy journal did not retain the reason)", missingPrerequisites: ["not retained"],
             } as GateDecisionInput;
             draft.feedback.push({
@@ -2597,12 +2607,22 @@ export class Supervisor implements GateHost {
     return parseWorkerCompaction(this.opts.workerCompaction(model));
   }
 
+  /**
+   * What a worker launched now is told about the governing session's trust in its project; false
+   * without a source. Throws the source's fault, or what the payload check refuses.
+   */
+  private workerProjectTrustedNow(): boolean {
+    if (this.opts.workerProjectTrusted === undefined) return false;
+    return parseProjectTrusted(this.opts.workerProjectTrusted());
+  }
+
   /** Launch a worker process bound to this runtime (no work accepted yet). */
   private async launchWorker(rt: AgentRuntime): Promise<WorkerPort> {
     const model = rt.record.model;
     rt.thinkingLevel = "unresolved";
     rt.parentModel = null;
     rt.compaction = null;
+    rt.projectTrusted = false;
     rt.backend = null;
     const backend = model !== null && this.opts.backends !== undefined ? this.opts.backends().select(model) : null;
     if (backend === null && this.opts.parentModels !== undefined && model !== null) {
@@ -2612,6 +2632,8 @@ export class Supervisor implements GateHost {
     rt.contextWindow = rt.parentModel !== null ? rt.parentModel.contextWindow : null;
     // Read at each launch, before a process exists: a fault of the parent's files fails this launch.
     if (model !== null) rt.compaction = this.workerCompactionFor(model);
+    // The governing session's decision at this launch, not one kept from an earlier launch.
+    rt.projectTrusted = this.workerProjectTrustedNow();
     const worker = this.makeWorker(rt.record.id);
     rt.worker = worker;
     if (backend !== null) {
@@ -2705,6 +2727,7 @@ export class Supervisor implements GateHost {
       ...(rt.parentModel !== null ? { providerModel: rt.parentModel } : {}),
       ...(rt.backend !== null ? { providerBackend: rt.backend.worker } : {}),
       ...(rt.compaction !== null ? { compaction: rt.compaction } : {}),
+      projectTrusted: rt.projectTrusted,
       taskRunId: rt.record.currentTaskRunId,
       executionGeneration: rt.record.executionGeneration,
       workdir,

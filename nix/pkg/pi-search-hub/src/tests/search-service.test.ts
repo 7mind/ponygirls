@@ -239,6 +239,10 @@ describe("search tool service", () => {
     searchHub(pi);
     const search = tools.get("web_search")!.parameters;
     const read = tools.get("web_read")!.parameters;
+    // objective is sent to Jina as x-target-selector; a question there is "Unmatched selector" and the reader fails.
+    const webRead = tools.get("web_read")!;
+    expect((read as unknown as { properties: { objective: { description: string } } }).properties.objective.description).toMatch(/^A CSS selector, not a question/);
+    for (const text of [webRead.description, ...(webRead.promptGuidelines ?? [])]) expect(text).not.toMatch(/question/);
     expect(search).toMatchObject({ properties: {
       backend: { type: "string", enum: ["duckduckgo", "auto"] },
       rerank: { type: "string", enum: ["rrf", "lexical"] },
