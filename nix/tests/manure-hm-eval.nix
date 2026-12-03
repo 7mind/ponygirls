@@ -111,6 +111,7 @@ let
   realLinux = realCompose "x86_64-linux";
   realDarwin = realCompose "aarch64-darwin";
   piMcpJson = realLinux.config.home.file."/home/alice/.pi/agent/mcp.json".source;
+  section = builtins.readFile ../hm/manure/context.md;
   plainLinkRule = "always show the full URL as plain text on its own line";
   piHasPlainLinkRule = { config, ... }: lib.all
     (path: lib.hasInfix plainLinkRule config.home.file."${config.programs.pi.configDir}/${path}".text)
@@ -173,11 +174,10 @@ assert lib.all (a: a.assertion) linuxMod.config.assertions;
 assert lib.all (a: a.assertion) darwinMod.config.assertions;
 # Unrelated servers survive composition.
 assert linuxMod.config.programs.mcp.servers.codegraph.command == "/bin/false";
-# Usage notes reach the bundle; the client-owned SKILL joins when it lands.
-assert lib.all (b: b ? context) linuxMod.config.smind.hm.dev.llm.assetBundles;
-assert lib.any
-  (b: builtins.match ".*manure-mcp.*" (builtins.concatStringsSep "\n" (b.context or [ ])) != null)
-  linuxMod.config.smind.hm.dev.llm.assetBundles;
+# The bundle is the section of nix/hm/manure/context.md and the client-owned SKILL, as their files have them;
+# Pi lists the server by the line of nix/hm/manure/listing.txt.
+assert linuxMod.config.smind.hm.dev.llm.assetBundles == [ { context = [ section ]; skills.manure = builtins.readFile ../../manure/skill/SKILL.md; } ];
+assert linuxMod.config.smind.hm.dev.llm.pi.mcpServerOverrides == { manure.description = lib.removeSuffix "\n" (builtins.readFile ../hm/manure/listing.txt); };
 # Disabled: no package, no MCP entry, no vars, no binds, no bundles.
 assert disabledMod.config.home.packages == [ ];
 assert !(disabledMod.config.programs.mcp.servers ? manure);
@@ -191,14 +191,15 @@ assert disabledMod.config.smind.hm.dev.llm.yolo.extraReadWritePaths == [ ];
 assert ! lib.any (h: h.tags == [ "manure-cache" ]) disabledMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.host;
 assert ! lib.any (h: h.tags == [ "manure-cache" ]) disabledMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
 assert disabledMod.config.smind.hm.dev.llm.assetBundles == [ ];
+assert disabledMod.config.smind.hm.dev.llm.pi.mcpServerOverrides == { };
 # Runtime-only credentials need no configured tokenFile.
 assert partialMod.success;
 # [R8] the manure bundle survives the REAL merge machinery on both
 # systems, and the registry keeps both entries (no clobber).
 assert lib.all (a: a.assertion) realLinux.config.assertions;
 assert lib.all (a: a.assertion) realDarwin.config.assertions;
-assert lib.hasInfix "manure file & directory hosting" realLinux.config.smind.hm.dev.llm.merged.memoryText;
-assert lib.hasInfix "manure file & directory hosting" realDarwin.config.smind.hm.dev.llm.merged.memoryText;
+assert lib.hasInfix section realLinux.config.smind.hm.dev.llm.merged.memoryText;
+assert lib.hasInfix section realDarwin.config.smind.hm.dev.llm.merged.memoryText;
 assert piHasPlainLinkRule realLinux;
 assert piHasPlainLinkRule realDarwin;
 assert !(realLinux.config.programs.mcp.servers.manure.env ? MANURE_TOKEN_FILE);

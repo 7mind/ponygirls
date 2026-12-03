@@ -31,6 +31,10 @@ haystack get corporate-activity:example --json
   path, query or fragment. There is no URL-file parser. HTTPS is mandatory by
   default. `--allow-http` is an explicit per-invocation cleartext opt-in for an
   owned loopback test or a trusted encrypted private overlay; it is not TLS.
+  The `haystack` wrapper that the Home Manager client module generates passes
+  the flag by itself when the module's URL is a loopback `http:` one
+  (`127.0.0.1`, `localhost`, `[::1]`) and that URL is the one in effect: not
+  beside another `HAYSTACK_URL` or `--url`, and not when the flag is given.
 - Data commands select bearer if nonempty `HAYSTACK_TOKEN` or
   `HAYSTACK_TOKEN_FILE`/`--token-file` is configured, otherwise the origin's
   password session. `--auth token|session` selects explicitly. In bearer mode,
