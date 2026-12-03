@@ -15,7 +15,8 @@ import scala.jdk.CollectionConverters.*
 abstract class IndexingWorkerTest extends BackendSuite {
   import ControlledFixtures.*
   private val start=Instant.parse("2030-01-01T00:00:00Z")
-  /** The fixture's index with its units of work in progress counted, from before one begins until it has ended. */
+  /** The fixture's index with its units of work in progress counted, from before one begins until it has ended; its
+    * own claim, the worker's poll, is counted as one. */
   private def counted(f: IndexFixture,active: AtomicInteger): RetrievalStore = {
     val store=f.index.store
     new RetrievalStore {
@@ -23,6 +24,8 @@ abstract class IndexingWorkerTest extends BackendSuite {
       def controlsIndexing: Boolean = store.controlsIndexing
       def unit[A](work: RetrievalUnit => A): IO[A] = IO.uncancelable(_ => IO(active.incrementAndGet()) *> store.unit(work).guarantee(IO(active.decrementAndGet()).void))
       def read[A](work: RetrievalReads => A): IO[A] = IO.uncancelable(_ => IO(active.incrementAndGet()) *> store.read(work).guarantee(IO(active.decrementAndGet()).void))
+      // The store's own claim, whatever units it is made of, is in progress from before it begins until it has ended.
+      def claim(leaseSeconds: Int,now: Instant): IO[Option[WorkClaim]] = IO.uncancelable(_ => IO(active.incrementAndGet()) *> store.claim(leaseSeconds,now).guarantee(IO(active.decrementAndGet()).void))
       def failureCode(error: Throwable): Option[String] = store.failureCode(error)
     }
   }

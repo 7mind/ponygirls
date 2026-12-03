@@ -1,9 +1,10 @@
 package ponygirls.retrieval.clickhouse
 
 import cats.effect.IO
+import java.time.Instant
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ReadView, StagedTable, WriteView}
-import ponygirls.retrieval.{CandidatePolicy, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit}
+import ponygirls.retrieval.{CandidatePolicy, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailure
 
@@ -200,6 +201,7 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
         (work(unit), unit)
       }.map { (result, unit) => index.keep(unit.learned); result }.adaptError(ClickHouseRetrieval.refused)
       def read[A](work: RetrievalReads => A): IO[A] = engine.read(view => work(index.reads(view))).adaptError(ClickHouseRetrieval.refused)
+      def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = unit(_.claim(leaseSeconds, now))
       def failureCode(error: Throwable): Option[String] = error match {
         case failure: StorageFailure => Some(failure.failureClass.code)
         case failure: ClickHouseFailure => Some(failure.code)
