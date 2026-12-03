@@ -1169,3 +1169,5 @@ final class ClaimOrderAnnotationContinuationDummyTest extends AnnotationContinua
   * owned database of scripts/test-postgres.sh every case fails. */
 final class ClaimOrderAnnotationContinuationTest extends AnnotationContinuationTest with ClaimOrderContinuationRerun with ClaimOrderRequiresPostgres
 final class AnnotationContinuationClickHouseTest extends AnnotationContinuationContract(chronicle.storage.clickhouse.ClickHouseAdapter)
+/** The ClickHouse leg under the waiting order, as the in-memory and the PostgreSQL leg have one. */
+final class ClaimOrderAnnotationContinuationClickHouseTest extends AnnotationContinuationContract(chronicle.storage.clickhouse.ClickHouseAdapter) with ClaimOrderContinuationRerun
