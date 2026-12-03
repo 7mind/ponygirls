@@ -1,8 +1,9 @@
 // Batch 3: the candidate texts (README, "Batch 3") and the frozen copies of the extension that carry them.
-// Usage: node candidates.mjs BASE_DIR TARGET_ROOT
+// Usage: node candidates.mjs BASE_DIR TARGET_ROOT [4]
 //   BASE_DIR     a frozen copy of the extension as shipped (arm A): `git archive` of a commit with the node_modules
 //                links of the Nix check
-//   TARGET_ROOT  receives one directory per candidate arm (D1, D2, D1P, D2P), each BASE_DIR with its texts replaced
+//   TARGET_ROOT  receives one directory per candidate arm (D1, D2, D1P, D2P; with a last argument 4: AI, AF of
+//                batch 4), each BASE_DIR with its texts replaced
 // The copies are checked by loading them: the base must carry the shipped description, each copy its candidate's.
 import { cpSync, chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -57,10 +58,29 @@ export const PERSON = {
 };
 
 export const ARMS = {
-  D1: { description: D1, person: false },
-  D2: { description: D2, person: false },
-  D1P: { description: D1 + PERSON.description, person: true },
-  D2P: { description: D2 + PERSON.description, person: true },
+  D1: { description: D1, person: null },
+  D2: { description: D2, person: null },
+  D1P: { description: D1 + PERSON.description, person: PERSON },
+  D2P: { description: D2 + PERSON.description, person: PERSON },
+};
+
+/**
+ * Batch 4: the person wording with "the assistant" for "the agent" (the user's answer to Q356), on the shipped
+ * description. `second` is the clause for the description, placed after its first sentence instead of at its end.
+ */
+export const PERSON4 = {
+  second: 'Write its texts in the third person: "the assistant" and "the user", never I, we or you. ',
+  inquiry: {
+    after: PERSON.inquiry.after,
+    add: ' The user reads these strings in a panel, where I and you do not say who is meant: write them in the third person, call yourself "the assistant" and the user "the user", and never write I, me, my, we, our, you or your, also where you restate what the user said.',
+  },
+  standing: PERSON.standing,
+  question: { from: PERSON.question.from, to: 'where did the assistant put options to the user?' },
+};
+if (!SHIPPED.startsWith(OPENING)) throw new Error('The shipped description does not start with its opening sentence');
+export const ARMS4 = {
+  AI: { description: SHIPPED, person: PERSON4 },
+  AF: { description: OPENING + PERSON4.second + SHIPPED.slice(OPENING.length), person: PERSON4 },
 };
 
 const once = (source, text, what) => { if (source.split(text).length !== 2) throw new Error(`${what}: expected once in the source`); };
@@ -70,10 +90,10 @@ export function withDescription(source, description) {
   if (start === -1 || end === -1 || end < start) throw new Error('The description of cuckoo_update is not where it is expected');
   return `${source.slice(0, start)}    description: ${JSON.stringify(description)},\n${source.slice(end)}`;
 }
-/** The sources of state.ts and questions.ts with the person wording. */
-export function withPerson(state, questions) {
-  once(state, PERSON.inquiry.after, 'the sentence the inquiry wording follows'); once(state, PERSON.standing.from, 'the sentence on standing answers'); once(questions, PERSON.question.from, 'the built-in question');
-  return { state: state.replace(PERSON.inquiry.after, PERSON.inquiry.after + PERSON.inquiry.add).replace(PERSON.standing.from, PERSON.standing.to), questions: questions.replace(PERSON.question.from, PERSON.question.to) };
+/** The sources of state.ts and questions.ts with a person wording (`PERSON` of batch 3 or `PERSON4`). */
+export function withPerson(state, questions, person = PERSON) {
+  once(state, person.inquiry.after, 'the sentence the inquiry wording follows'); once(state, person.standing.from, 'the sentence on standing answers'); once(questions, person.question.from, 'the built-in question');
+  return { state: state.replace(person.inquiry.after, person.inquiry.after + person.inquiry.add).replace(person.standing.from, person.standing.to), questions: questions.replace(person.question.from, person.question.to) };
 }
 
 const sha = text => createHash('sha256').update(text).digest('hex').slice(0, 12);
@@ -83,24 +103,25 @@ async function descriptionOf(directory) {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const [baseArgument, targetArgument] = process.argv.slice(2);
-  if (baseArgument === undefined || targetArgument === undefined) throw new Error('Usage: node candidates.mjs BASE_DIR TARGET_ROOT');
+  const [baseArgument, targetArgument, batch] = process.argv.slice(2);
+  if (baseArgument === undefined || targetArgument === undefined || ![undefined, '4'].includes(batch)) throw new Error('Usage: node candidates.mjs BASE_DIR TARGET_ROOT [4]');
+  const arms = batch === '4' ? ARMS4 : ARMS;
   const base = resolve(baseArgument), target = resolve(targetArgument);
   if (await descriptionOf(base) !== SHIPPED) throw new Error('The base copy does not carry the description this file calls shipped');
   console.log(`A    description ${SHIPPED.length} chars ${sha(SHIPPED)}`);
-  for (const [name, arm] of Object.entries(ARMS)) {
+  for (const [name, arm] of Object.entries(arms)) {
     const directory = join(target, name);
     if (existsSync(directory)) throw new Error(`${directory} exists`);
     cpSync(base, directory, { recursive: true, verbatimSymlinks: true });
     const write = (path, text) => { chmodSync(join(directory, path), 0o644); writeFileSync(join(directory, path), text); chmodSync(join(directory, path), 0o444); };
     write('src/update.ts', withDescription(readFileSync(join(base, 'src/update.ts'), 'utf8'), arm.description));
-    if (arm.person) {
-      const changed = withPerson(readFileSync(join(base, 'src/state.ts'), 'utf8'), readFileSync(join(base, 'src/questions.ts'), 'utf8'));
+    if (arm.person !== null) {
+      const changed = withPerson(readFileSync(join(base, 'src/state.ts'), 'utf8'), readFileSync(join(base, 'src/questions.ts'), 'utf8'), arm.person);
       write('src/state.ts', changed.state); write('src/questions.ts', changed.questions);
     }
     if (await descriptionOf(directory) !== arm.description) throw new Error(`${name}: the copy does not carry its description`);
     const { INQUIRY } = await import(`${pathToFileURL(join(directory, 'src/state.ts')).href}?${Math.random()}`);
-    if (INQUIRY.includes(PERSON.inquiry.add) !== arm.person) throw new Error(`${name}: the checkpoint request ${arm.person ? 'lacks' : 'carries'} the person wording`);
-    console.log(`${name.padEnd(4)} description ${arm.description.length} chars ${sha(arm.description)} · person wording ${arm.person ? 'yes' : 'no'} · state.ts ${sha(readFileSync(join(directory, 'src/state.ts')))} questions.ts ${sha(readFileSync(join(directory, 'src/questions.ts')))}`);
+    if (arm.person === null ? INQUIRY.includes('third person') : !INQUIRY.includes(arm.person.inquiry.add)) throw new Error(`${name}: the checkpoint request ${arm.person === null ? 'carries a' : 'lacks its'} person wording`);
+    console.log(`${name.padEnd(4)} description ${arm.description.length} chars ${sha(arm.description)} · person wording ${arm.person === null ? 'no' : 'yes'} · state.ts ${sha(readFileSync(join(directory, 'src/state.ts')))} questions.ts ${sha(readFileSync(join(directory, 'src/questions.ts')))}`);
   }
 }

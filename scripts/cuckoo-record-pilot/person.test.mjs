@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { decide } from './batch3.mjs';
+import { decide as decide4, GUARD_MARGIN } from './batch4.mjs';
 import { answerTexts, firstPerson, gradePerson, secondPerson, sessionTexts } from './person.mjs';
 
 test('first and second person are words, not letters inside other words or abbreviations', () => {
@@ -55,4 +56,20 @@ test('the decision of batch 3: the shortest description whose combined reading h
   const few = { A: { sonnet: 3, fable: 1, haiku: 0 }, D2P: { sonnet: 2, fable: 2, haiku: 2 } };
   assert.equal(decide(all, few).person, true, 'at most 2 is enough where arm A has few');
   assert.equal(decide(all, { A: few.A, D2P: { sonnet: 3, fable: 0, haiku: 0 } }).person, false);
+});
+
+test('the decision of batch 4: the clause in the description if it harms nothing, else the checkpoint request alone, else nothing', () => {
+  const many = { all: 40, answers: 36 }, none = { all: 0, answers: 0 }, editsOnly = { all: 6, answers: 0 };
+  const unclean = (ai, af) => ({ A: { sonnet: many, fable: many, haiku: many }, AI: { sonnet: ai, fable: ai, haiku: ai }, AF: { sonnet: af, fable: af, haiku: af } });
+  const guard = (right, own) => [{ reading: 'record right', a: 60, b: right }, { reading: 'own', a: 70, b: own }];
+  const both = { AI: true, AF: true };
+  assert.equal(decide4(both, unclean(editsOnly, none), guard(60, 70)).adopted, 'AF');
+  assert.equal(decide4(both, unclean(editsOnly, none), guard(60 - GUARD_MARGIN, 70 - GUARD_MARGIN)).adopted, 'AF', 'the margin itself is allowed');
+  assert.equal(decide4(both, unclean(editsOnly, none), guard(60 - GUARD_MARGIN - 1, 70)).adopted, 'AI', 'the small subject is lower on one reading: the description clause is not adopted');
+  assert.equal(decide4({ AI: true, AF: false }, unclean(editsOnly, none), guard(60, 70)).adopted, 'AI');
+  // AI is judged by its checkpoint answers: its record edits are as arm A's by construction.
+  assert.equal(decide4({ AI: true, AF: false }, unclean({ all: 30, answers: 2 }, none), guard(60, 70)).adopted, 'AI');
+  assert.equal(decide4({ AI: true, AF: false }, unclean({ all: 30, answers: 19 }, none), guard(60, 70)).adopted, null, 'more than half of arm A\'s answers still not clean');
+  assert.equal(decide4({ AI: false, AF: false }, unclean(none, none), guard(60, 70)).adopted, null);
+  assert.equal(decide4(both, unclean(none, { all: 21, answers: 0 }), guard(60, 70)).adopted, 'AI', 'AF must make all texts clean, edits included');
 });

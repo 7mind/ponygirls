@@ -1153,3 +1153,72 @@ sessions with an entry of its own for every stated objective by its turn are few
 description that changes nothing once in 25 times and keeps one with batch 3's difference once in 11. If D1 is not
 adopted, the shipped description stays. The guard is the experimenter's addition to the owner's reading (Q353) and
 can only keep the shipped text.
+
+### The confirmation of amendment 7 (2026-12-03)
+
+72 sessions, all completed (`results/batch3/confirmation/`). An entry of its own for every stated objective by its
+turn: arm A 34 of 36, D1 26 of 36; eight fewer, and the guard allows five. In the sessions that lack it, the
+welcome announcement gets its entry a turn late or not at all (10 of D1's 36, 2 of A's). With batch 3 that is 54 of
+60 sessions for the shipped description against 39 of 60 for D1.
+
+**D1 is not adopted; the shipped description stays.** The parts of the description that repeat what the parameters
+say are not idle for sonnet/medium: without them it less often enters the deliverable it starts with. Which of the
+removed parts does it was not looked for: a candidate between the shipped text and D1 would save less than 60
+tokens and need a batch of its own.
+
+## Batch 4: the third person with "the assistant", on the shipped description
+
+### Protocol (registered 2026-12-03, before any run of this batch)
+
+**Question.** Batch 3's person wording removed the first and second person and was not adopted: its sentence at
+the end of the description went with a lower record for haiku/low, and the description it stood on is not adopted
+either. The user has since said that the assistant may be called "the assistant" everywhere (answer to Q356); what
+matters is that it does not write I or you for itself or the user. Does the wording with "the assistant", on the
+shipped description, remove the first and second person without the record being kept worse, and where does it
+have to stand?
+
+**Arms.** Frozen copies at `5a42090da` as in batch 3; `candidates.mjs` (`ARMS4`) makes the two candidates.
+
+| Arm | Description of `cuckoo_update` | Checkpoint request and built-in standing question |
+|---|---|---|
+| A | as shipped | as shipped |
+| AI | as shipped | with the person wording: the sentence of batch 3 with "the assistant" for "the agent", "and the same third person" for standing answers, and "where did the assistant put options to the user" in the built-in question |
+| AF | as shipped, with a second sentence: `Write its texts in the third person: "the assistant" and "the user", never I, we or you.` | as AI |
+
+A session with tools sees the checkpoint request only at its end, so until then arm AI is arm A: it cannot change
+how the record is kept during a session, only what the checkpoint answer says. The clause of AF stands after the
+description's first sentence, not at its end as in batch 3.
+
+**Subjects, cells, n.** As batch 3, with 12 tool sessions per scenario for haiku/low as well (96 per arm), since
+that subject is the one in doubt. 288 sessions per arm, 864 in all.
+
+**Scenarios.** The eight of batch 2 and 3, none held out; as in batch 3 the reading is "no worse" on margins whose
+error rates were computed on them.
+
+**Readings.** Those of batch 3 against arm A: the combined reading (Q353), the registered points beside it, and
+the person counts, here also apart for the strings of checkpoint answers and of record edits (`batch4.mjs`;
+scripted cases in `person.test.mjs`). One guard is added for AF: for haiku/low, record right and an entry of its
+own for every stated objective by its turn are each lower than arm A's by at most 7 of 96 sessions. By resampling
+batch 3's haiku sessions at this size, that guard fails for a text that changes nothing 9 times in 100 and for one
+like batch 3's two person arms 87 times in 100 (the pooled reading alone: 3 and 70).
+
+**Decision rule.**
+
+1. AF is adopted if the combined reading holds for AF, its sessions that are not clean are, for every subject, at
+   most half of arm A's or at most 2, and the guard holds.
+2. Otherwise AI is adopted if the combined reading holds for AI and its sessions whose checkpoint answers are not
+   clean are, for every subject, at most half of arm A's or at most 2. Its record edits are not judged: they are
+   arm A's.
+3. Otherwise no person wording is adopted.
+
+**What the pilot cannot show.** In its sessions the first and second person are almost all in checkpoint answers
+(batch 3). In real sessions about a quarter of the strings of `cuckoo_update` calls are in the first person, and
+only AF addresses those. If AI is adopted, edits made between two checkpoints can still say I or you until the next
+checkpoint restates the record.
+
+**No development round.** The texts are batch 3's with one word changed and one sentence moved; the arms were
+checked on stopped requests: one system text, one parameter schema, the other tools equal; AI sends the shipped
+description (`09f3346c61e1`), AF its own (`6b95c964bc06`, 1,619 characters); AI and AF send one checkpoint request
+(`eb333f633069`, 5,856 characters; arm A `0255a095f910`, 5,560).
+
+**Failures, bounds.** As batch 3; the three arms of a subject and cell run at the same time.
