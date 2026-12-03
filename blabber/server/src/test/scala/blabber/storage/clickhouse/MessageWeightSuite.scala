@@ -8,7 +8,7 @@ import java.time.Instant
 import ponygirls.auth.ImperativePolicy
 import ponygirls.clickhouse.Row
 
-/** What the page of a range of messages is counted from ([[MessageWeight]], [[StoreShape.messagePage]]), as far as no
+/** What the page of a range of messages is counted from ([[MessageWeight]], [[StoreShape.page]]), as far as no
   * server is needed for it: that the row it counts is the heaviest the service admits (every character a body and a
   * topic may hold, every shape of `Syntax` whose text a message's row keeps), what that row weighs, and the page and
   * the refusal that follow. That the count is what the server sends is held on the server
@@ -107,39 +107,55 @@ final class MessageWeightSuite extends munit.FunSuite {
     assertEquals((topic, MessageWeight.row(1, 2, 1), MessageWeight.row(51, 2, 1), MessageWeight.row(52, 2, 1)), (2765L, topic, topic, 2767L))
   }
 
-  test("a page is as many of the heaviest rows as one answer of the engine holds, 256 at the most: 256 at the suites' limits and 8 at bodies of 1 MiB on production's answers, where the first form's ten rows are beyond the answer") {
-    assertEquals(StoreShape.production(Production, 8192), StoreShape(1024, 256, 256, 8))
-    assertEquals(StoreShape.production(Production, 8192, 64, 16), StoreShape(1024, 256, 256, 8))
-    assertEquals(StoreShape.production(Production, Limits.MaxBodyBytes).messagePage, 8)
+  test("a page is as many of the heaviest rows as one answer of the engine holds, the shape's most rows at the most: 256 at the example's limit of a body and 8 at bodies of 1 MiB on production's answers, where the first form's ten rows are beyond the answer; the recipients and the outlooks are counted at the most a configuration admits") {
+    assertEquals(StoreShape.production(Production, 8192), StoreShape(1024, 256, 256, 8, Production, 8192))
+    /** The page of a store that was served with this limit of a body and no larger one. */
+    def page(answer: Long, body: Int): Int = StoreShape.production(answer, body).page(body)
+    assertEquals((page(Production, 8192), page(Production, 65536), page(Production, Limits.MaxBodyBytes)), (256, 105, 8))
     // The first form: the answer bound over six bytes for each byte of a body, and nothing else of a row.
     val before = (Production / (6L * Limits.MaxBodyBytes)).toInt
     assertEquals((before, before * MessageWeight.row(Limits.MaxBodyBytes, 2, 1) > Production), (10, true))
-    // Without the two other limits a page holds for the most a configuration admits of them.
-    assertEquals(StoreShape.production(Production, 65536), StoreShape.production(Production, 65536, Limits.MaxParticipantsPerRoom, Limits.MaxRecipients))
-    assertEquals((StoreShape.production(Production, 65536).messagePage, StoreShape.production(Production, 65536, 64, 16).messagePage), (105, 142))
     // The review's example: answers of 1 MiB and bodies of 16 384 bytes.
-    assertEquals((StoreShape.messagePage(MiB, 16384, 4, 2), StoreShape.production(MiB, 16384).messagePage), (8, 3))
-    // Whatever the limits and the answer: a page fits, and one row more would not, unless the page is the most rows.
-    for (answer <- Vector(MiB, 8 * MiB, Production, 1024 * MiB); body <- Vector(1, 1024, 8192, 65536); participants <- Vector(2, 64, 1024); recipients <- Vector(1, 16, 256)) {
-      val (page, row) = (StoreShape.messagePage(answer, body, participants, recipients), MessageWeight.row(body, participants, recipients))
-      assert(page >= 1 && page * row <= answer && (page == StoreShape.PageRows || (page + 1) * row > answer), (answer, body, participants, recipients, page, row).toString)
+    assertEquals(page(MiB, 16384), 3)
+    // The suites' shape reads its seven rows a statement, which production's answers hold of every body.
+    assertEquals(Vector(8192, Limits.MaxBodyBytes).map(body => StoreShape(16, 5, 7, 1, Production, body).page(body)), Vector(7, 7))
+    // Whatever the limit and the answer: a page fits, and one row more would not, unless the page is the most rows.
+    for (answer <- Vector(MiB, 8 * MiB, Production, 1024 * MiB); body <- Vector(1, 1024, 8192, 65536)) {
+      val (rows, row) = (page(answer, body), MessageWeight.row(body, Limits.MaxParticipantsPerRoom, Limits.MaxRecipients))
+      assert(rows >= 1 && rows * row <= answer && (rows == StoreShape.PageRows || (rows + 1) * row > answer), (answer, body, rows, row).toString)
     }
   }
 
-  test("limits whose heaviest message one answer of the engine cannot hold are refused where the shape is built, by the weight of that message as a point read returns it and the engine's bound; at that weight the page is one row") {
+  test("a page is counted from the larger of the store's record of the largest body and the limit of this configuration: a record above the limit makes the page smaller, one at or below it changes nothing; a record whose heaviest message one answer cannot hold is refused by that weight, the engine's bound and the record's name") {
+    val shape = StoreShape.production(Production, 65536)
+    assertEquals(Vector(1, 8192, 65536, 65537, 262144, Limits.MaxBodyBytes).map(shape.page), Vector(105, 105, 105, 105, 33, 8))
+    // The review's construction: a store served with bodies of 1 MiB, the limit then lowered to 64 KiB. Counted from
+    // the limit alone a page is 105 rows, and ten of the rows that the store holds are beyond the answer.
+    assert(10 * MessageWeight.row(Limits.MaxBodyBytes, 2, 1) > Production)
+    // The suites' seven rows a statement are within production's answers whatever the record.
+    assertEquals(StoreShape(16, 5, 7, 1, Production, 8192).page(Limits.MaxBodyBytes), 7)
+    // The engine's bound lowered below what the store has taken.
+    val lowered = StoreShape.production(4 * MiB, 8192)
+    assertEquals((lowered.page(8192), lowered.page(65536)), (17, 6))
+    assertEquals(intercept[ConfigFault](lowered.page(Limits.MaxBodyBytes)).message,
+      "the store's record of limits.bodyBytes, 1048576: a message it has admitted weighs up to 7515858 bytes in an answer of the store, and the store's engine takes answers of 4194304 bytes")
+  }
+
+  test("a limit of a body whose heaviest message one answer of the engine cannot hold is refused where the shape is built, however it is built, by the weight of that message as a point read returns it and the engine's bound; at that weight the page is one row") {
     val alone = MessageWeight.row(Limits.MaxBodyBytes, Limits.MaxParticipantsPerRoom, Limits.MaxRecipients) + MessageWeight.Alone
     assertEquals(alone, 7515858L)
-    assertEquals(StoreShape.production(alone, Limits.MaxBodyBytes).messagePage, 1)
+    assertEquals(StoreShape.production(alone, Limits.MaxBodyBytes).page(Limits.MaxBodyBytes), 1)
     assertEquals(intercept[ConfigFault](StoreShape.production(alone - 1, Limits.MaxBodyBytes)).message,
-      "limits.bodyBytes, limits.participantsPerRoom, limits.recipients: a message they admit weighs up to 7515858 bytes in an answer of the store, and the store's engine takes answers of 7515857 bytes")
-    // The same limits at an answer of 1 MiB, and the suites' limits at one that holds their body and not their row.
-    assert(intercept[ConfigFault](StoreShape.production(MiB, Limits.MaxBodyBytes)).message.endsWith("weighs up to 7515858 bytes in an answer of the store, and the store's engine takes answers of 1048576 bytes"))
-    assertEquals(intercept[ConfigFault](StoreShape.messagePage(7L * 8192 + 2048, 8192, 64, 16)).message,
-      "limits.bodyBytes, limits.participantsPerRoom, limits.recipients: a message they admit weighs up to 70207 bytes in an answer of the store, and the store's engine takes answers of 59392 bytes")
-    assertEquals(StoreShape.messagePage(70207L, 8192, 64, 16), 1)
-    intercept[IllegalArgumentException](StoreShape.messagePage(Production, 0, 64, 16))
-    intercept[IllegalArgumentException](StoreShape.messagePage(Production, 8192, 1, 16))
-    intercept[IllegalArgumentException](StoreShape.messagePage(Production, 8192, 64, 0))
+      "limits.bodyBytes: a message it admits weighs up to 7515858 bytes in an answer of the store, and the store's engine takes answers of 7515857 bytes")
+    // The same limit at an answer of 1 MiB, in the suites' form of a shape; and the example's limit at the least
+    // answer that holds its heaviest message, and at one byte less, by a change of a shape that was built.
+    assertEquals(intercept[ConfigFault](StoreShape(16, 5, 7, 1, MiB, Limits.MaxBodyBytes)).message,
+      "limits.bodyBytes: a message it admits weighs up to 7515858 bytes in an answer of the store, and the store's engine takes answers of 1048576 bytes")
+    val least = StoreShape.production(233167L, 8192)
+    assertEquals(least.page(8192), 1)
+    assertEquals(intercept[ConfigFault](least.copy(maxAnswerBytes = 233166L)).message,
+      "limits.bodyBytes: a message it admits weighs up to 233167 bytes in an answer of the store, and the store's engine takes answers of 233166 bytes")
+    intercept[IllegalArgumentException](StoreShape.production(Production, 0))
   }
 
   test("a page of participants is far within an answer by the same count: with every text at the longest the service admits, the row of a session that left weighs 2 853 bytes in an answer, a person's 2 066 and the row of an acknowledged state 372 at the most, so 256 of each are 0.8 MiB") {

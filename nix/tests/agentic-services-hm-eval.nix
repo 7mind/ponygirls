@@ -154,6 +154,10 @@ let
   transferOptions = name: lib.optionalString (name == "revert-store-target-unreachable") " --target-unreachable";
   transferNames = builtins.attrNames transfers;
   transferOf = name: config: (haystackUnits config)."ivm-haystack-${name}";
+  # Each unit's mark, a runtime directory of its own under the prefix; the server's unit tests the three.
+  marks = { migrate-store = "haystack-migrating"; revert-store = "haystack-reverting"; revert-store-target-unreachable = "haystack-reverting-target-unreachable"; };
+  absentUnder = prefix: map (mark: "!%t/${prefix}-${mark}") (builtins.attrValues marks);
+  noMarkUnder = prefix: "${pkgs.coreutils}/bin/test " + lib.concatMapStringsSep " -a " (mark: "! -e %t/${prefix}-${mark}") (builtins.attrValues marks);
   everyTransfer = holds: lib.all holds transferNames;
   haystackFile = config: "${config.lib.ponygirls.agenticServices.haystackConfig}";
   haystackCommand = config: "${config.smind.hm.services.agentic.haystack.package}/bin/haystack-server";
@@ -384,12 +388,12 @@ assert builtins.attrNames (haystackUnits migratingOnClickhouse)
   == [ "ivm-haystack" "ivm-haystack-migrate" "ivm-haystack-migrate-store" "ivm-haystack-revert-store" "ivm-haystack-revert-store-target-unreachable" ];
 # What each runs: its command on the file the server serves from (which names both password files), with
 # --target-unreachable after the file in the one unit that is named for it and in no other; a oneshot without a bound
-# of time that does not stay active, its mark the one directory of the three.
+# of time that does not stay active, its mark a directory of its own.
 assert lib.all (config: everyTransfer (name: builtins.removeAttrs (transferOf name config).Service [ "ExecStartPre" ] == { Type = "oneshot";
     ExecStart = "${haystackCommand config} ${transfers.${name}} ${haystackFile config}${transferOptions name}";
-    RuntimeDirectory = "ivm-haystack-migrating"; UMask = "0077"; NoNewPrivileges = true; TimeoutStartSec = "infinity"; }
+    RuntimeDirectory = "ivm-${marks.${name}}"; UMask = "0077"; NoNewPrivileges = true; TimeoutStartSec = "infinity"; }
   # Before the command, the question to the manager about the server's unit and the other two, and the mark's place.
-  && lib.hasSuffix "-${name}-while-the-server-is-stopped %t/ivm-haystack-migrating" (transferOf name config).Service.ExecStartPre)) [ migratingOnPostgresql migratingOnClickhouse migratingExternal ];
+  && lib.hasSuffix "-${name}-while-the-server-is-stopped %t/ivm-${marks.${name}}" (transferOf name config).Service.ExecStartPre)) [ migratingOnPostgresql migratingOnClickhouse migratingExternal ];
 assert (migrationOf migratingOnPostgresql).Service.ExecStart == "${haystackCommand cfg} migrate-store ${haystackFile migratingOnPostgresql}"
   && (transferOf "revert-store" migratingOnPostgresql).Service.ExecStart == "${haystackCommand cfg} revert-store ${haystackFile migratingOnPostgresql}"
   && (transferOf "revert-store-target-unreachable" migratingOnPostgresql).Service.ExecStart == "${haystackCommand cfg} revert-store ${haystackFile migratingOnPostgresql} --target-unreachable";
@@ -411,25 +415,28 @@ assert lib.all (config: everyTransfer (name: (transferOf name config).Unit.After
 assert everyTransfer (name: (transferOf name migratingExternal).Unit.After == [ "ivm-services-setup.service" ] && (transferOf name migratingExternal).Unit.Wants == [ "ivm-services-setup.service" ]);
 assert lib.all (config: everyTransfer (name: builtins.attrNames (transferOf name config).Unit == [ "After" "AssertPathExists" "Description" "Wants" "X-SwitchMethod" ]))
   [ migratingOnPostgresql migratingOnClickhouse migratingBounded migratingExternal ];
-# Never beside the server: the server's unit has a runtime directory and the three have one between them, and each
-# side asserts that the other's is absent; no Conflicts. Nor beside each other: each of the three asserts that their
-# own directory is absent too. The server's unit is the same with the units of the way back as it was without them.
-assert lib.all (config: everyTransfer (name: (transferOf name config).Unit.AssertPathExists == [ "!%t/ivm-haystack-serving" "!%t/ivm-haystack-migrating" ])
-  && (haystackUnits config).ivm-haystack.Unit == (haystackUnits bothOnPostgresql).ivm-haystack.Unit // { AssertPathExists = "!%t/ivm-haystack-migrating"; }
-  # The server's mark outlives its automatic restarts, and its own condition is tested at each of them.
+# Never beside the server, nor beside each other: each of the four units has a runtime directory of its own. Each of
+# the three asserts that the server's and the three's are absent (its own among them: only a run by hand makes that
+# while the unit is down); the server's unit asserts that the three's are absent; no Conflicts.
+assert lib.all (config: everyTransfer (name: (transferOf name config).Unit.AssertPathExists == [ "!%t/ivm-haystack-serving" ] ++ absentUnder "ivm")
+  && (haystackUnits config).ivm-haystack.Unit == (haystackUnits bothOnPostgresql).ivm-haystack.Unit // { AssertPathExists = absentUnder "ivm"; }
+  # The server's mark outlives its automatic restarts, and its own condition, which tests the three marks, is tested
+  # at each of them.
   && (haystackUnits config).ivm-haystack.Service == (haystackUnits bothOnPostgresql).ivm-haystack.Service // { RuntimeDirectory = "ivm-haystack-serving";
-    RuntimeDirectoryPreserve = "restart"; ExecCondition = "${pkgs.coreutils}/bin/test ! -e %t/ivm-haystack-migrating"; }
+    RuntimeDirectoryPreserve = "restart"; ExecCondition = noMarkUnder "ivm"; }
   && (haystackUnits config).ivm-haystack.Install == units.ivm-haystack.Install) [ migratingOnPostgresql ];
-assert (haystackUnits migratingOnClickhouse).ivm-haystack.Unit.AssertPathExists == "!%t/ivm-haystack-migrating" && (haystackUnits migratingOnClickhouse).ivm-haystack.Service.RuntimeDirectory == "ivm-haystack-serving";
+assert (haystackUnits migratingOnClickhouse).ivm-haystack.Unit.AssertPathExists == absentUnder "ivm" && (haystackUnits migratingOnClickhouse).ivm-haystack.Service.RuntimeDirectory == "ivm-haystack-serving";
+assert noMarkUnder "ivm" == "${pkgs.coreutils}/bin/test ! -e %t/ivm-haystack-migrating -a ! -e %t/ivm-haystack-reverting -a ! -e %t/ivm-haystack-reverting-target-unreachable";
 # Every other unit of the stack is the unit it is without the option.
 assert builtins.removeAttrs migratingOnPostgresql.systemd.user.services ([ "ivm-haystack" ] ++ map (name: "ivm-haystack-${name}") transferNames) == builtins.removeAttrs bothOnPostgresql.systemd.user.services [ "ivm-haystack" ];
 assert builtins.removeAttrs migratingOnClickhouse.systemd.user.services ([ "ivm-haystack" ] ++ map (name: "ivm-haystack-${name}") transferNames) == builtins.removeAttrs bothOnClickhouse.systemd.user.services [ "ivm-haystack" ];
 # Under another prefix the units and the runtime directories follow it.
 assert (let custom = extend { unitPrefix = lib.mkForce "custom"; haystack = stores.settings.postgresqlWithClickhouse // { migrateStore.enable = true; }; };
-  in lib.all (name: custom.systemd.user.services."custom-haystack-${name}".Unit.AssertPathExists == [ "!%t/custom-haystack-serving" "!%t/custom-haystack-migrating" ]
-      && custom.systemd.user.services."custom-haystack-${name}".Service.RuntimeDirectory == "custom-haystack-migrating"
-      && lib.hasSuffix " %t/custom-haystack-migrating" custom.systemd.user.services."custom-haystack-${name}".Service.ExecStartPre) transferNames
-    && custom.systemd.user.services.custom-haystack.Unit.AssertPathExists == "!%t/custom-haystack-migrating"
+  in lib.all (name: custom.systemd.user.services."custom-haystack-${name}".Unit.AssertPathExists == [ "!%t/custom-haystack-serving" ] ++ absentUnder "custom"
+      && custom.systemd.user.services."custom-haystack-${name}".Service.RuntimeDirectory == "custom-${marks.${name}}"
+      && lib.hasSuffix " %t/custom-${marks.${name}}" custom.systemd.user.services."custom-haystack-${name}".Service.ExecStartPre) transferNames
+    && custom.systemd.user.services.custom-haystack.Unit.AssertPathExists == absentUnder "custom"
+    && custom.systemd.user.services.custom-haystack.Service.ExecCondition == noMarkUnder "custom"
     && custom.systemd.user.services.custom-haystack.Service.RuntimeDirectory == "custom-haystack-serving"
     && lib.hasInfix "custom-haystack.service" custom.systemd.user.services.custom-haystack-migrate-store.Unit.Description);
 # The heap bound: no argument without the option; with it `-Xmx<n>m` before serve, before migrate-store and before

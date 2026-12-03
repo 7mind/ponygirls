@@ -24,6 +24,19 @@ final class TestFaults extends Faults:
       throw DomainError("unavailable")
 /** The storage ports of the service as one configuration builds them over a fixture's data. */
 final case class Stores(metadata: Metadata,search: SearchStore)
+object Stores:
+  /** `stores` with every unit of work of both ports counted for the guard of owner decision Q266
+    * (`ponygirls.auth.UnitsOpen`): the account work of Manure runs in these units, so a suite under
+    * `DerivationsOutsideUnits` fails a case in which a password is verified or hashed on a thread that is running the
+    * work of one. Nothing else of a unit changes: its work, its result and its failure are the store's. */
+  def counted(stores: Stores): Stores = Stores(new CountedMetadata(stores.metadata),new CountedSearch(stores.search))
+  private final class CountedMetadata(underlying: Metadata) extends Metadata:
+    def transaction[A](body: MetadataTxn => A): IO[A] = underlying.transaction(ponygirls.auth.UnitsOpen.unit(body))
+    override lazy val background: Metadata = new CountedMetadata(underlying.background)
+  private final class CountedSearch(underlying: SearchStore) extends SearchStore:
+    def transaction[A](body: SearchTxn => A): IO[A] = underlying.transaction(ponygirls.auth.UnitsOpen.unit(body))
+    def indexing: ponygirls.retrieval.RetrievalStore = underlying.indexing
+    def reproject(): IO[Unit] = underlying.reproject()
 /** A fixture's data on one backend, PostgreSQL or memory. */
 trait StoreBackend:
   /** The stores of the service configured by `config`, as a start of the service with that configuration builds them. */
@@ -175,14 +188,14 @@ object BackendFixture:
   private final class PostgresBackend(database: JdbcDatabase,transactions: JdbcTransactions,lease: RootLease) extends StoreBackend:
     def stores(config: Config): Stores =
       val search = postgresSearch(config)
-      Stores(new PostgresMetadata(transactions,lease,search),new PostgresSearchStore(transactions,lease,search))
+      Stores.counted(Stores(new PostgresMetadata(transactions,lease,search),new PostgresSearchStore(transactions,lease,search)))
     def bootstrap(config: Config): IO[Unit] = transactions.transaction(c => postgresSearch(config).initialize(c))
     def binding(config: Config): RootBindingStore = new PostgresRootBinding(database,transactions,postgresSearch(config))
   private final class MemoryBackend(lease: RootLease) extends StoreBackend:
     private val store = new MemoryStore
     def stores(config: Config): Stores =
       val metadata = new MemoryMetadata(store,lease,config)
-      Stores(metadata,metadata.search)
+      Stores.counted(Stores(metadata,metadata.search))
     def bootstrap(config: Config): IO[Unit] = IO.unit
     def binding(config: Config): RootBindingStore = new MemoryRootBinding(store,lease)
   /** A deployment for the suites that start the service more than once, or use the store beside its starts. */
