@@ -1498,7 +1498,12 @@ with or checks them at a start: for S2-B5 (a start refused while the store holds
 which one statement over `n2` finds; or the limits recorded with the layout). (ii) `Keys.due` counts a time's
 nanoseconds in a `Long`: a message created after 2262-04-11 fails with an `ArithmeticException`, below the year 2286
 that its own bound names. (iii) A page of participants is within an answer by the same count (a row of 2 853 bytes at
-the most, 256 of each kind 0.8 MiB); nothing refuses an engine whose answer is smaller than that.
+the most, 256 of each kind 0.8 MiB); like the adapter's other pages of a fixed number of rows (1 000 rooms, members
+or keys a statement: 1.6 MB at the most) it is held against no engine whose answer is smaller. (iv) Read in the
+shared retrieval adapter and not run: a page of a search holds the text of each hit's chunk, six bytes for a byte of
+a control character, and the adapter states an answer's bound as a limit of the store. Fifty hits of chunks of
+`retrieval.maxChunkBytes` are beyond 64 MiB where that is above 223 696, and `Config` admits 262 144 (75 MiB): for
+S2-B3, or a bound of `Config` where this store is selected (S2-B5).
 
 *The design's B9*, as it should read: "A range of messages is read in pages of at most 256 rows and at most the
 engine's answer bound divided by the weight of the heaviest row the limits admit in an answer: seven bytes for each
