@@ -18,7 +18,7 @@ export interface EffectivePreferences extends Preferences {
   policySource: PreferenceSource;
   featureSources: Readonly<Record<FeatureId, PreferenceSource>>;
 }
-export const DEFAULT_PREFERENCES: Readonly<Preferences> = Object.freeze({ enabled: false, showJson: false, policy: DEFAULT_POLICY, features: DEFAULT_FEATURES });
+export const DEFAULT_PREFERENCES: Readonly<Preferences> = Object.freeze({ enabled: true, showJson: false, policy: DEFAULT_POLICY, features: DEFAULT_FEATURES });
 export interface PreferenceStore { readonly path: string; read(): PreferenceOverrides; write(value: PreferenceOverrides): void }
 export type PreferenceChange =
   | { readonly field: 'enabled' | 'showJson'; readonly value: boolean | null }
