@@ -82,9 +82,14 @@ final class FailingStorage(inner: HaystackStorage, val failures: StoreFailures) 
     export store.{namespace, controlsIndexing, failureCode}
     def unit[A](work: RetrievalUnit => A): IO[A] = failures.unit(unitOperation, store.unit[A])(work)
     def read[A](work: RetrievalReads => A): IO[A] = failures.unit(readOperation, store.read[A])(work)
-    // The store's own claim is a unit of work of the index to a case that arms one, and one call of the store: refused,
-    // the store is not asked, whatever units its claim is made of.
-    def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = failures.call(unitOperation)(store.claim(leaseSeconds, now))
+    // The store's own claim is a unit of work of the index to a case that arms one. Refused, it is a unit of the store
+    // that claims and then fails inside the store, which keeps nothing of it, as `failures.unit` refuses a unit;
+    // otherwise it is the store's own call, whatever units that is made of.
+    def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = IO.defer(failures.take(unitOperation) match {
+      case Some((failure, FailurePoint.Refused)) => store.unit[Option[WorkClaim]] { view => view.claim(leaseSeconds, now); throw failure }
+      case Some((failure, FailurePoint.AfterCommit)) => store.claim(leaseSeconds, now) *> IO.raiseError(failure)
+      case None => store.claim(leaseSeconds, now)
+    })
   }
   val index: RetrievalStore = failing(inner.index, StorageOperation.IndexUnit, StorageOperation.IndexRead)
   val background: RetrievalStore = failing(inner.background, StorageOperation.BackgroundUnit, StorageOperation.BackgroundRead)
