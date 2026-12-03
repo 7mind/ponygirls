@@ -314,6 +314,8 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   protected def storageLimits: StorageLimits = limits
   private[clickhouse] def refusing(part: StagedPart): Unit = seam.part(part)
   private[clickhouse] val retiring: Retiring = new Retiring(this, limits.maintenanceRows)
+  /** The store's upkeep of what publications leave ([[ClickHouseMaintenance]]). */
+  val maintenance: chronicle.StorageMaintenance = new ClickHouseMaintenance(retiring)
 
   // SessionArchive: ingest.
   val knownProfiles: Set[String] = catalog.knownProfiles

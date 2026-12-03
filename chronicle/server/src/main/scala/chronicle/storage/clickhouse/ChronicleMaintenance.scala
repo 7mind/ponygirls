@@ -1,6 +1,7 @@
 package chronicle.storage.clickhouse
 
-import chronicle.GenerationRows
+import cats.effect.IO
+import chronicle.{GenerationRows, StorageMaintenance}
 import java.util.UUID
 import ponygirls.clickhouse.{Columns, KeyRange, Parameter, ReadLimits, ReadView, Row, SnapshotQuery, SnapshotTable, WriteView}
 
@@ -89,4 +90,18 @@ private[clickhouse] final class Retiring(storage: StorageUnits, bound: Int) {
     })
     all(RetireRow.Staged)
   }
+}
+
+/** [[StorageMaintenance]] on this store. `sweepStaged` and `retire` are [[Retiring]]'s. The other steps have no
+  * work on this store as it is built: there is no candidate mask to prune (the literal search reads the fragments of
+  * the segments that the heads hold); no source can be purged and no upload can be opened until their slices (A5,
+  * A6), so neither has left anything; and what reads cost the store is the engine's collection, which is run
+  * elsewhere. A step without work succeeds and changes nothing. */
+private[clickhouse] final class ClickHouseMaintenance(retiring: Retiring) extends StorageMaintenance {
+  def pruneCandidates: IO[Unit] = IO.unit
+  def deletePurged: IO[Unit] = IO.unit
+  def sweepUploads: IO[Unit] = IO.unit
+  def tune: IO[Unit] = IO.unit
+  def sweepStaged: IO[Unit] = IO.blocking(retiring.sweep())
+  def retire: IO[Unit] = IO.blocking(retiring.all(RetireRow.Lineage))
 }
