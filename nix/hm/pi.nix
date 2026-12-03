@@ -565,10 +565,12 @@ in
         applies to a model only when its window holds it with Pi's built-in
         reserve left (value <= window - 16384); otherwise settings.json
         decides for that model. Only a Pi process that loads the extension
-        reads the file: subagent workers keep the reserve of settings.json. A
-        model that is not in the pinned catalogue keeps it too, until the
-        catalogue is refreshed with a Pi upgrade or the model is named here.
-        The empty set leaves the file unmanaged.
+        reads the file. Subagent workers read neither it nor this module's
+        settings.json: each runs on an agent directory of its own and keeps
+        Pi's built-in compaction settings. A model that is not in the pinned
+        catalogue keeps the reserve of settings.json, until the catalogue is
+        refreshed with a Pi upgrade or the model is named here. The empty set
+        leaves the file unmanaged.
       '';
     };
 
@@ -936,8 +938,11 @@ in
             keepRecentTokens = 20000;
             # Size limit of a compaction summary in estimated tokens of 4
             # characters (120k characters), stated in the summary prompt. Holds
-            # in every Pi process that reads the settings, subagent workers
-            # included. No thinkingLevel: summaries think at the session's level.
+            # in every Pi process that reads this settings.json, with or without
+            # the compaction extension. Subagent workers do not read it: each
+            # runs on an agent directory of its own with Pi's built-in
+            # compaction settings (reserve 16384, no summary limit).
+            # No thinkingLevel: summaries think at the session's level.
             summaryTokens = 30000;
           };
           # User-requested: terminal progress (OSC 9;4; off by default in 0.78+),
