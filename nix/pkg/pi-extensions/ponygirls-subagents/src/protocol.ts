@@ -240,6 +240,50 @@ export interface ProviderAdmissionResponse {
   error?: string;
 }
 
+/** The thinking levels Pi accepts for compaction summary requests. */
+const COMPACTION_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type CompactionThinkingLevel = (typeof COMPACTION_THINKING_LEVELS)[number];
+
+/**
+ * What a worker is given of the parent's compaction settings (resolved for the worker's model at
+ * each launch): the `settings.json` block as Pi resolves it, without `enabled`, and the defaults
+ * file's threshold for the model id. The worker hands them to Pi through a `compaction_settings`
+ * handler; a field that is absent stays as the worker's own settings have it.
+ */
+export interface WorkerCompaction {
+  reserveTokens: number;
+  keepRecentTokens: number;
+  /** Present only when the parent's settings.json sets it. */
+  summaryTokens?: number;
+  /** Present only when the parent's settings.json sets it. */
+  thinkingLevel?: CompactionThinkingLevel;
+  /** Context size at which to compact; the worker turns it into a reserve where its model's window holds it. */
+  compactAtTokens?: number;
+}
+
+const WORKER_COMPACTION_FIELDS: readonly string[] = ["reserveTokens", "keepRecentTokens", "summaryTokens", "thinkingLevel", "compactAtTokens"];
+
+/** Strict check of the `compaction` field: exactly the known keys, each with a value Pi can take. */
+export function parseWorkerCompaction(raw: unknown): WorkerCompaction {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw err("INVALID", "initialize.compaction must be an object");
+  const value = raw as Record<string, unknown>;
+  for (const key of Object.keys(value)) {
+    if (!WORKER_COMPACTION_FIELDS.includes(key)) throw err("INVALID", `initialize.compaction has an unknown field: ${key}`);
+  }
+  const tokens = (field: string): boolean => typeof value[field] === "number" && Number.isSafeInteger(value[field]) && (value[field] as number) >= 0;
+  for (const field of ["reserveTokens", "keepRecentTokens"]) {
+    if (!tokens(field)) throw err("INVALID", `initialize.compaction.${field} must be a non-negative safe integer`);
+  }
+  if (value["summaryTokens"] !== undefined && !tokens("summaryTokens")) throw err("INVALID", "initialize.compaction.summaryTokens must be a non-negative safe integer");
+  if (value["thinkingLevel"] !== undefined && !COMPACTION_THINKING_LEVELS.some((level) => level === value["thinkingLevel"])) {
+    throw err("INVALID", `initialize.compaction.thinkingLevel must be one of ${COMPACTION_THINKING_LEVELS.join(", ")}`);
+  }
+  if (value["compactAtTokens"] !== undefined && (!tokens("compactAtTokens") || value["compactAtTokens"] === 0)) {
+    throw err("INVALID", "initialize.compaction.compactAtTokens must be a positive safe integer");
+  }
+  return value as unknown as WorkerCompaction;
+}
+
 /** Initialize payload (supervisor -> worker). */
 export interface InitializePayload {
   /** First task to prompt, or null to load the session without inference. */
@@ -270,6 +314,8 @@ export interface InitializePayload {
    * branch API; unknown leaves refuse resume rather than patching history.
    */
   restore?: { sessionFile: string; leafEntryId: string | null } | null;
+  /** The parent's compaction settings for this worker's model; omitted: the worker's own settings decide. */
+  compaction?: WorkerCompaction;
 }
 
 export interface InitializeResponse {
@@ -367,6 +413,13 @@ export function validateInitializePayload(raw: unknown): { ok: true; value: Init
     parseInstructionSet(p["instructions"]);
   } catch (e) {
     return { ok: false, error: err("INVALID", `initialize.instructions: ${(e as Error).message}`) };
+  }
+  if (p["compaction"] !== undefined) {
+    try {
+      parseWorkerCompaction(p["compaction"]);
+    } catch (e) {
+      return { ok: false, error: e as ReturnType<typeof err> };
+    }
   }
   return { ok: true, value: p as unknown as InitializePayload };
 }
