@@ -218,8 +218,9 @@ nix run .#haystack-cli -- --help
 The configured CLI wrappers installed by enabled Home Manager modules supply lazy
 URL/token-file defaults without reading credentials for help or overriding runtime sources. Haystack's wrapper
 also passes `--allow-http` when the configured URL is spelled `http://127.0.0.1`, `http://localhost` or
-`http://[::1]` (lower case, with or without a port), which the CLI refuses without the flag; it does not for any
-other spelling, nor when another `HAYSTACK_URL` or `--url` is in effect. Human account cookies
+`http://[::1]` (lower case, with or without a port), which the CLI refuses without the flag. It does not for any
+other spelling, and an explicit `--url` (whatever its value) or a runtime `HAYSTACK_URL` that is not the configured
+string gets no flag from it: the caller passes `--allow-http` as before. Human account cookies
 are separate from bearer credentials. Chronicle's bearer read/ingest commands use
 explicit `--auth bearer`; Haystack documents its `--auth token|session` selection.
 Private CLI state is not automatically exposed to agent sandboxes: use a separate
@@ -918,12 +919,14 @@ Haystack and Manure.
   `homeManagerModules.chronicle` configures MCP access and the opt-in Linux
   systemd user collector; it is also included in `dev-llm`. With MCP access
   it contributes an AGENTS.md section, the skill `recall-sessions` and the
-  line Pi lists the server by, so outside `dev-llm` it needs the options of
-  that module's `tools.nix` and `pi.nix`. In Pi the server's Authorization
-  header falls back to the configured `tokenFile` when neither a runtime
-  `CHRONICLE_TOKEN` nor a runtime `CHRONICLE_TOKEN_FILE` is nonempty, so a
-  direct `pi` launch connects without `chronicle-run`; Claude Code and Codex
-  still take the token from their environment (`chronicle-run`, yolo).
+  line Pi lists the server by; outside `dev-llm` each is contributed only
+  where the composition declares its option (`assetBundles` of that
+  module's `tools.nix`, `pi.mcpServerOverrides` of its `pi.nix`). In Pi the
+  server's Authorization header falls back to the configured `tokenFile`
+  when neither a runtime `CHRONICLE_TOKEN` nor a runtime
+  `CHRONICLE_TOKEN_FILE` is nonempty, so a direct `pi` launch connects
+  without `chronicle-run`; Claude Code and Codex still take the token from
+  their environment (`chronicle-run`, yolo).
 
 - **`nixosModules.podman`** — a dedicated rootless Podman service account
   (`podsvc-llm`) with a group-restricted Docker-compatible socket at

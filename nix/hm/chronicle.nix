@@ -1,6 +1,12 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, options, pkgs, ... }:
 let
   cfg = config.smind.hm.dev.llm.chronicle;
+  # Options of other modules of the harness (pi.nix, tools.nix) that a composition of this module need not have. A
+  # definition of an undeclared option fails the evaluation, also under a false mkIf, so what the module contributes
+  # to them is left out of `config` where they are not declared.
+  declared = path: lib.hasAttrByPath path options;
+  piOverridesDeclared = declared [ "smind" "hm" "dev" "llm" "pi" "mcpServerOverrides" ];
+  assetBundlesDeclared = declared [ "smind" "hm" "dev" "llm" "assetBundles" ];
   active = cfg.enable || cfg.collector.enable;
   baseUrl = if cfg.url == null then "" else lib.removeSuffix "/" cfg.url;
   runtimeToken = import ../lib/runtime-token.nix { inherit pkgs; };
@@ -139,7 +145,7 @@ in
     };
   };
 
-  config = lib.mkMerge [
+  config = lib.mkMerge ([
     (lib.mkIf active {
       assertions = [
         { assertion = cfg.url != null && cfg.url != ""; message = "Chronicle: url is required when MCP or collection is enabled."; }
@@ -165,24 +171,6 @@ in
         bearer_token_env_var = "CHRONICLE_TOKEN";
       };
       smind.hm.dev.llm.yolo.validatedSessionVariables.CHRONICLE_TOKEN = if cfg.tokenFile == null then "" else toString cfg.tokenFile;
-      smind.hm.dev.llm.pi.mcpServerOverrides = lib.mkMerge [
-        # The line Pi lists the server by, in the place of the first line of the server's `instructions`.
-        { chronicle.description = lib.removeSuffix "\n" (builtins.readFile ./chronicle/listing.txt); }
-        # Pi expands `Bearer ${CHRONICLE_TOKEN}` from its process environment, which a bare launch (outside yolo
-        # and chronicle-run) does not carry. A Pi `!command` header is resolved at connect time through the
-        # runtime-token transport, as Haystack's is: a runtime CHRONICLE_TOKEN still wins, the configured file
-        # is the fallback, and only its path enters the store.
-        (lib.mkIf (cfg.tokenFile != null) {
-          chronicle.headers.Authorization =
-            "!printf 'Bearer %s' \"$(${runtimeToken} CHRONICLE_TOKEN ${lib.escapeShellArg (toString cfg.tokenFile)})\"";
-        })
-      ];
-      smind.hm.dev.llm.assetBundles = [
-        {
-          skills.recall-sessions = builtins.readFile ./chronicle/skills/recall-sessions.md;
-          context = [ (builtins.readFile ./chronicle/context.md) ];
-        }
-      ];
     })
     (lib.mkIf (cfg.collector.enable && pkgs.stdenv.hostPlatform.isLinux) {
       systemd.user.services.chronicle-collector = {
@@ -197,5 +185,25 @@ in
         Install.WantedBy = [ "default.target" ];
       };
     })
-  ];
+  ] ++ lib.optional piOverridesDeclared (lib.mkIf cfg.enable {
+    smind.hm.dev.llm.pi.mcpServerOverrides = lib.mkMerge [
+      # The line Pi lists the server by, in the place of the first line of the server's `instructions`.
+      { chronicle.description = lib.removeSuffix "\n" (builtins.readFile ./chronicle/listing.txt); }
+      # Pi expands `Bearer ${CHRONICLE_TOKEN}` from its process environment, which a bare launch (outside yolo
+      # and chronicle-run) does not carry. A Pi `!command` header is resolved at connect time through the
+      # runtime-token transport, as Haystack's is: a runtime CHRONICLE_TOKEN still wins, the configured file
+      # is the fallback, and only its path enters the store.
+      (lib.mkIf (cfg.tokenFile != null) {
+        chronicle.headers.Authorization =
+          "!printf 'Bearer %s' \"$(${runtimeToken} CHRONICLE_TOKEN ${lib.escapeShellArg (toString cfg.tokenFile)})\"";
+      })
+    ];
+  }) ++ lib.optional assetBundlesDeclared (lib.mkIf cfg.enable {
+    smind.hm.dev.llm.assetBundles = [
+      {
+        skills.recall-sessions = builtins.readFile ./chronicle/skills/recall-sessions.md;
+        context = [ (builtins.readFile ./chronicle/context.md) ];
+      }
+    ];
+  }));
 }

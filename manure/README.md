@@ -641,7 +641,7 @@ session defaults, wires `programs.mcp.servers.manure` →
 AGENTS.md section of `nix/hm/manure/context.md`, the skill
 (`skill/SKILL.md`) and, for Pi, the line the MCP server is listed by
 (`nix/hm/manure/listing.txt`, through `smind.hm.dev.llm.pi.mcpServerOverrides`,
-which a composition without the `dev-llm` module has to declare). Other tunables mirror the
+where the composition has Pi's module and so declares that option). Other tunables mirror the
 §3.1 closed set — nothing outside it without amendment.
 
 **Asset layout (release-critical):** UI sources live at `manure/web/{dashboard,unlock}/`

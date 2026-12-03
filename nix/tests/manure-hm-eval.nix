@@ -174,10 +174,16 @@ assert lib.all (a: a.assertion) linuxMod.config.assertions;
 assert lib.all (a: a.assertion) darwinMod.config.assertions;
 # Unrelated servers survive composition.
 assert linuxMod.config.programs.mcp.servers.codegraph.command == "/bin/false";
-# The bundle is the section of nix/hm/manure/context.md and the client-owned SKILL, as their files have them;
-# Pi lists the server by the line of nix/hm/manure/listing.txt.
+# The bundle is the section of nix/hm/manure/context.md and the client-owned SKILL, as their files have them.
 assert linuxMod.config.smind.hm.dev.llm.assetBundles == [ { context = [ section ]; skills.manure = builtins.readFile ../../manure/skill/SKILL.md; } ];
-assert linuxMod.config.smind.hm.dev.llm.pi.mcpServerOverrides == { manure.description = lib.removeSuffix "\n" (builtins.readFile ../hm/manure/listing.txt); };
+# These compositions (the client with yolo and podman, and the stubs) do not have Pi's module: none of its options
+# is declared, the client evaluates enabled and disabled with its assertions true, and its registry entry is whole.
+assert lib.all (module: !(module.options.smind.hm.dev.llm ? pi)) [ linuxMod darwinMod disabledMod ];
+assert lib.all (a: a.assertion) disabledMod.config.assertions;
+assert linuxMcp == {
+  command = "${builtins.head linuxMod.config.home.packages}/bin/manure-mcp";
+  env = { MANURE_URL = "http://127.0.0.1:47329"; MANURE_CACHE_DIR = "/home/alice/.cache/manure"; };
+};
 # Disabled: no package, no MCP entry, no vars, no binds, no bundles.
 assert disabledMod.config.home.packages == [ ];
 assert !(disabledMod.config.programs.mcp.servers ? manure);
@@ -191,13 +197,14 @@ assert disabledMod.config.smind.hm.dev.llm.yolo.extraReadWritePaths == [ ];
 assert ! lib.any (h: h.tags == [ "manure-cache" ]) disabledMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.host;
 assert ! lib.any (h: h.tags == [ "manure-cache" ]) disabledMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
 assert disabledMod.config.smind.hm.dev.llm.assetBundles == [ ];
-assert disabledMod.config.smind.hm.dev.llm.pi.mcpServerOverrides == { };
 # Runtime-only credentials need no configured tokenFile.
 assert partialMod.success;
 # [R8] the manure bundle survives the REAL merge machinery on both
 # systems, and the registry keeps both entries (no clobber).
 assert lib.all (a: a.assertion) realLinux.config.assertions;
 assert lib.all (a: a.assertion) realDarwin.config.assertions;
+# With Pi's module in the composition, Pi lists the server by the line of nix/hm/manure/listing.txt.
+assert realLinux.config.smind.hm.dev.llm.pi.mcpServerOverrides.manure == { description = lib.removeSuffix "\n" (builtins.readFile ../hm/manure/listing.txt); };
 assert lib.hasInfix section realLinux.config.smind.hm.dev.llm.merged.memoryText;
 assert lib.hasInfix section realDarwin.config.smind.hm.dev.llm.merged.memoryText;
 assert piHasPlainLinkRule realLinux;
