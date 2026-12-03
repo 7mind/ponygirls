@@ -966,33 +966,44 @@ FOR EACH ROW WHEN (
     assertEquals(revoked("b"),all.drop(30))
   }}}
 
-  // The check script, which the refusal of step 2 names, reads the layout of the release before this one. On a database
-  // of an older layout it refuses and names the columns it lacks, before the upgrade and after a refused start alike:
-  // the phase that adds the columns left nothing. Once the table has them, by the statements of 005 and 030 themselves,
-  // it counts and lists.
-  test("the check script on a database of a layout before migration 030, and of one before 005, refuses and names the columns it lacks, also after a start of this release that was refused for a row that cannot be carried; once the table has those columns, by the statements of 005 and 030, it counts and lists that row, and after the row's removal the start moves the rest") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
-    List((List(earlierTable,earlierConfigured),List(earlierJobs),"public.ch_tokens.operate_jobs"),(List(earlierTable),List(earlierConfigured,earlierJobs),"public.ch_tokens.operate_jobs,public.ch_tokens.static_config")).foreach { (layout,lacking,missing) =>
-      db.initialize(); earlier(db,layout)
+  // The check script, which the refusal of step 2 names, judges every layout whose start this release migrates: a token
+  // table without the column of 030, or without those of 005 and 030, is read with the value those migrations give an
+  // existing row. So the operator's sequence holds on such a database as the refusal's text gives it: the script
+  // before the upgrade, the refused start (whose phase takes the added columns back), the script again, the listed
+  // row's removal, the start. The row with 16 scopes is carried only because no row of such a layout has the right.
+  // The receipts' table of such a layout lacks the column that names a token, which is migration 030's as well, and
+  // its sessions are in the earlier table: both moves run in the start that is taken.
+  test("on a database of a layout before migration 030, and of one before 005, the check script counts and lists the row that cannot be carried, before the upgrade and after the start that is refused for it, and changes nothing; after that row's removal by its id the start moves the rest") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    List(List(earlierTable,earlierConfigured),List(earlierTable)).foreach { layout =>
+      db.initialize(); earlier(db,layout); beforeSessions(db)
+      db.transaction(c => exec(c,"ALTER TABLE ch_mutations DROP COLUMN token"))
+      def columns()=db.transaction(c => List("ch_tokens","ch_mutations").map(table => Sql.rows(c,"SELECT column_name::text FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=? ORDER BY ordinal_position",table)(_.getString(1))))
+      val layoutColumns=columns()
+      assertEquals(layoutColumns,List(List("id","owner","hash","info","revoked")++Option.when(layout.size==2)("static_config"),List("owner","request_id","digest","result")))
       val (kept,nameless)=db.transaction { c =>
         val id=UUID.randomUUID(); val secret=Wire.secret()
         Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info) VALUES(?,'a',?,?::jsonb)",id,Wire.hash(secret),info(id,"kept",List(Scope.Read),"2026-10-01T08:00:00Z"))
         val nameless=UUID.randomUUID()
         Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info) VALUES(?,'a',?,?::jsonb)",nameless,Wire.hash(Wire.secret()),text(name="\"\"").replace("%s",nameless.toString))
+        val sixteen=UUID.randomUUID()
+        Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info) VALUES(?,'a',?,?::jsonb)",sixteen,Wire.hash(Wire.secret()),text(name="\"sixteen\"",scopes=(1 to 16).map(n => f"\"s$n%02d\"").mkString("[",",","]")).replace("%s",sixteen.toString))
         (Planted(id,secret),nameless)
       }
-      def refusedForItsLayout(): Unit = List(List("mode"->"list"),Nil).foreach { variables =>
-        val (exit,lines)=psql(check,config,variables*)
-        assertEquals((exit,lines.takeRight(2)),(3,List(s"CSC.missing|$missing","CSC.result|refused-missing-objects")),lines.mkString("\n"))
-      }
-      refusedForItsLayout()
-      assertEquals(intercept[DomainError](db.initialize()),refusal(1))
-      refusedForItsLayout()
-      db.transaction(c => exec(c,lacking*))
+      val rows=db.transaction(tableState)
+      // Before the upgrade: the count, and with mode=list the row's id; the default mode prints no id.
       assertEquals(notCarriable(config),("1",List(nameless.toString)))
+      val (countExit,counted)=psql(check,config)
+      assertEquals((countExit,printed(counted)("CSC.tokens.not_carriable"),printed(counted)("CSC.receipts.naming_a_token"),counted.last,counted.exists(_.startsWith("CSC.list."))),(0,"1","0","CSC.result|complete",false),counted.mkString("\n"))
+      // The start is refused with the text as it is, and its phase leaves the table as it was: the same columns and rows.
+      assertEquals(intercept[DomainError](db.initialize()),refusal(1))
+      assertEquals((columns(),db.transaction(tableState)),(layoutColumns,rows))
+      // The remedy the refusal names, where it names it.
+      assertEquals(notCarriable(config),("1",List(nameless.toString)))
+      assertEquals((columns(),db.transaction(tableState)),(layoutColumns,rows),"the script changes nothing")
       db.transaction(c => assertEquals(Sql.exec(c,"DELETE FROM ch_tokens WHERE id=?",nameless),1))
       assertEquals(notCarriable(config),("0",Nil))
       db.initialize()
-      assertEquals((db.transaction(c => (under(c)._1,held(c).map(_.name))),bearer(new Auth(db,config),kept.secret)),((Some("v"),List("kept")),Right(("a",Some(kept.id),List(Scope.Read),false))))
+      assertEquals((db.transaction(c => (under(c)._1,held(c).map(row => (row.name,row.scopes.size)))),bearer(new Auth(db,config),kept.secret)),((Some("v"),List(("kept",1),("sixteen",16))),Right(("a",Some(kept.id),List(Scope.Read),false))))
     }
   }}}
 
