@@ -3422,3 +3422,21 @@ changed is cases, sentences and two numbers.
 - **What the outputs show** (14.7, 14.8): 26 cases only in the slice, six lines of the base gone from the suite
   files that existed, the third case with its statements in another order named for what it is, and the lengths
   the added unit has where a unit reads before it judges a credential.
+
+### 14.11 What S2-MT changed of this section (2026-12-03)
+
+Slice S2-MT gave Manure's eleven contract suites a store leg (`StoreLeg`; the design of Manure on the ClickHouse
+engine, section 17). Three sentences of this section are superseded by it:
+
+- **14.6, "S2-MT's fixture for three stores gives a leg its kinds directly": it does not.** A leg carries no kinds.
+  They stay the suite's for its run (`BackendFixture.kinds`, set by the trait `SharedKinds`), and a store whose
+  wiring picks the shared kinds arranges them in its own fixtures.
+- **14.9, "S2-MT rewrites the fixture and removes the two that are left": the two constructor shapes stay**
+  (`Artifacts` over a semaphore, `Accounts` without `LaterParts`), with the cases that build them. Those cases'
+  lines are the owner's; what they build on a third store is decided when a ClickHouse leg reaches their suites.
+- **14.9, "`HttpContract` is still not under `DerivationsOutsideUnits`": it is now**, with its plane's test hasher
+  passed through `UnitsOpen.hasher`.
+
+The ports' own files no longer name PostgreSQL: `Metadata.scala` and `Auth.scala` import nothing of `java.sql`, and
+the adapters stand in `JdbcTransactions.scala`, `PostgresMetadata.scala` and `PostgresAuth.scala` (a move of text;
+the statement trace of 14.7's suites is equal: 255 cases, 11,930 units).

@@ -1,7 +1,7 @@
 # Compaction that terminates on long sessions: Pi patch, settings, extension
 
-Status: implemented on 2026-12-03 as designed below, the workers' settings of 5.4 included; results
-in section 7. It takes effect with a Home Manager switch and a restart of each Pi session. Owner's direction (Q336, verbatim): "I think we could do A+B and even
+Status: implemented on 2026-12-03 as designed below, the workers' settings of 5.4 and a worker's
+trust in its project (5.6) included; results in section 7. It takes effect with a Home Manager switch and a restart of each Pi session. Owner's direction (Q336, verbatim): "I think we could do A+B and even
 modify the threshold (C). Let me explain: we could bake Pi patch but also an extension which would
 allow us to see compaction stats and modify settings on the fly using our session-project-global
 pattern".
@@ -422,7 +422,8 @@ worker's own settings decide as before.
 that project is (measured with the built package: a compaction block in such a file is in force in
 the worker). What a worker is given here goes before that file for the given fields; the file's
 other settings (retry, and `summaryTokens` or `thinkingLevel` when the parent sets none) still
-apply. Passing the parent's trust decision to the worker's settings manager is a separate change.
+apply. Passing the parent's trust decision to the worker's settings manager was a separate change,
+asked of the owner as Q362 and decided the same day: section 5.6.
 
 **Consequences, stated.**
 
@@ -497,6 +498,111 @@ Recorded and not changed, with the reason:
 - Outside this unit: the payload check's refusal of an unknown profile has no test at the base
   (the first positive control of the mutation run survived for that reason; it was replaced by
   one an existing test kills).
+
+### 5.6 A worker follows the parent's trust in the project (owner's decision of 2026-12-03, Q362)
+
+Decision, verbatim: "A. A worker follows the parent's trust: the project file of its working
+directory is read only when the governing session trusts the project."
+
+**The defect.** A worker creates its settings manager with
+`SettingsManager.create(<working directory>, <its own agent directory>)` and no trust option. Pi's
+default for a missing option is "trusted" (measured with the built package; an option given as
+`undefined` is trusted too). So `<working directory>/.pi/settings.json` is merged into the worker's
+settings whatever the governing session decided about the project. Measured with such a file: 99
+retries, compaction switched off, the transport, the thinking budgets, and the shell path that Pi
+gives its built-in bash tool were all in force in such a manager; with `projectTrusted: false` none
+was. Not reachable by such a file: cache warming (Pi reads it from the agent directory's file
+alone; the worker's "off" stayed). The worker loads nothing else from that directory's `.pi`: its
+resource loader is created without extensions, skills, prompt templates, themes and context files
+and is never reloaded, so no system-prompt file is discovered either (read in `src/worker.ts`).
+
+**The rule.** A worker's Pi reads the project settings file of its working directory only when the
+initialize payload says that the governing session trusts its project.
+
+- The payload gains `projectTrusted`, a boolean. The worker creates its settings manager with an
+  explicit `projectTrusted`: true exactly when the payload says `true`. A payload without the
+  field, or with `false`, gives a manager that does not read the project file. A value that is not
+  a boolean is refused by the payload check.
+- The supervisor reads the decision through a port (`SupervisorOptions.workerProjectTrusted`, a
+  function without arguments that returns a boolean) at each launch of a worker process (a new
+  agent, a reload of an unloaded one, a restore, a gate reviewer) and puts it into every
+  initialize payload. A supervisor built without the port says `false`: no governing decision is
+  not trust.
+- The governing extension's port returns the governing session's decision as the extension last
+  recorded it: `ctx.isProjectTrusted()`, taken when the session is bound and again at every
+  governing tool call. It is the value the reading of the parent's compaction settings (5.4)
+  already uses for the parent's own project file.
+
+A port that throws, or that returns something else than a boolean, fails the launch with the cause
+before a worker process exists: no worker is started on a decision nobody made. (The governing
+extension's port returns a recorded value and cannot throw; the sentence binds the supervisor.)
+
+A running worker keeps the decision it was launched with; its next launch reads it again. Pi itself
+fixes a session's trust when it loads resources (session start and reload); the extension is bound
+again then (a retained binding is attached to the new context), which is where the decision is
+recorded for launches that no governing tool call precedes (a queued task's reload, a recovery, a
+queued reviewer).
+
+**Placement.** The property belongs to the one place that creates a worker's settings, the worker,
+and the decision to the side that holds it, the supervisor in the governing session. The supervisor
+cannot keep a worker from reading a file of its working directory by another means that holds for
+every kind of workspace (a mask exists in the sandbox only).
+
+**One decision for every worker of a session.** The decision is the governing session's about its
+own project, and every worker of that session gets it, wherever its working directory is. For a
+worker in the governing directory, in a worktree of the governing checkout or of a repository below
+the governing directory, that is the same project. A worker whose working directory is another tree
+(a prepared workspace elsewhere, a registered repository) reads that tree's project file when the
+governing session trusts its own project: as before for a trusted session, no longer for an
+untrusted one. Not narrowed here: narrowing needs a rule for what belongs to the governing project
+for each kind of workspace and for nested agents, and was not asked for. Pi's trust file is not
+consulted for the worker's directory either, so a stored refusal of a directory below a trusted one
+does not reach a worker there.
+
+**Consequences, stated.**
+
+- A supervisor built without the port (the extension's tests, other users of its classes) gets
+  workers that do not read project files; before, they always did.
+- With `defaultProjectTrust = "always"` (the owner's `settings.json`, from `nix/hm/pi.nix`) a
+  governing session trusts every project that Pi's trust file does not refuse, so there workers
+  keep reading project files. No `.pi/settings.json` exists in the checkouts under the owner's work
+  directory (searched four levels deep on 2026-12-03, worktrees left out).
+- The reading of the parent's compaction settings (5.4) is unchanged; what a worker is given of
+  them still goes before the worker's own settings, read or not.
+
+### 5.7 Unit T after its first review (2026-12-03, binding)
+
+The first candidate (commit `3cf723bbb`) was reviewed in full; the reviewer's verdict was to
+approve, with four recorded findings (R1 to R4). The gate did not record it: the reviewer's
+submission carried an empty list of blockers beside the approval, which the gate's protocol refuses
+(`approve must not carry blockers`), and a refused submission ends the review. The findings were
+read from the reviewer's session. The coordinator read the candidate's non-test code against 5.6
+(it is as stated) and ran the mutation list fixed before the code: 10 of 11 entries and the control
+were killed; the survivor is the reviewer's R3. No production code changes. Corrections:
+
+1. **The decision recorded when the session is bound again has no test** (R3; the list's surviving
+   entry: with that recording disabled every test passes, because in the tests every launch
+   follows a governing tool call, which records the decision itself). A test: a retained binding
+   is attached to a context whose decision differs from the one last recorded, and a launch that
+   no governing tool call precedes carries the new decision.
+2. **A port that throws has no test** (R1). A test of the sentence added to 5.6 above: the launch
+   fails with the port's text and no worker process is made.
+3. **A test that cannot fail for its reason is removed** (R2): "a project that is not trusted and
+   a settings file that is not JSON" passes whether the worker reads the file or not (Pi turns a
+   file it cannot parse into empty settings), and passed on the base. The coordinator's brief had
+   asked for it. It is deleted, with what only it used.
+
+Recorded and left: R4, a launch that restores a checkpoint is not tested apart from a reload
+(read: both go through the one function that reads the port and the one that builds the payload).
+
+Seen with this, outside the unit and not changed: a reviewer's submission that the gate's protocol
+refuses ends the review with an error instead of being returned to the reviewer for another
+submission, and an approval with an empty list of blockers is such a submission. The installed
+skill for such campaigns already says that an approval that carries blockers ends the run so, and
+names two remedies: the form of the verdict first in the rubric, and a re-review of the frozen
+candidate. The coordinator had applied neither to this review (the first is in the rubric of the
+corrections' review; the second was not used: the refused verdict was read instead). Put to the
+owner as Q366.
 
 ## 6. Out of scope, named
 
@@ -641,6 +747,80 @@ Recorded and not changed, with the reason:
   so replacing Pi's resolution by a plain `resolve` of the environment value would pass it (a
   literal `~` would then be looked for under the working directory); a failing teardown replaces
   the failed assertion in a test's report.
+
+### 7.4 Results for a worker's trust in its project (2026-12-03, sections 5.6 and 5.7)
+
+- Unit T: a first candidate (`3cf723bbb`) and corrections of tests only (`b4771cee4`; no production
+  file differs between the two). The first candidate was reviewed in full and the reviewer's
+  verdict was to approve with four recorded findings; the gate recorded an error instead of that
+  verdict (5.7), so the full review of the production code is one whose verdict was submitted and
+  refused, read by the coordinator from the reviewer's session. The corrections were reviewed as
+  corrections and approved, recorded by the gate, with three recorded findings (below).
+- Before the writer started, both acceptance commands were run on the base: the check of the flake
+  checks exits 0 and, with a planted failing assertion, 1 naming the test; the 12 repeated runs
+  pass 12 of 12 and, with a planted test that leaves a directory behind, fail 12 of 12.
+- Tests written first: on the base 12 of the 57 tests of the unit's five test files fail, each on
+  a requirement of 5.6 (the log is older than the first change of a production file).
+- Tests: `ponygirls-subagents` 892 → 909; none skipped. Repeated runs of the test files that start
+  real worker processes: 12 of 12 exit 0, leave nothing of their own and no worker process.
+- Single mutations: nine requirements written from 5.6 before the writer started, the positive
+  control named with them; 11 entries filled from the first candidate's source before its tests
+  were read. Run 1: 10 killed, each by a named test, the control killed; the survivor removed the
+  recording of the decision when a retained binding is attached again (5.7, correction 1). One
+  entry added for the sentence on a port that throws, before the corrections existed. Run 2, the
+  whole list on a snapshot of `b4771cee4`: 12 of 12 and the control killed, the former survivor by
+  the two new tests. Hash manifests equal before and after; no process and nothing in the shared
+  temporary directory left by either run (each run had a temporary directory of its own). The
+  list is a sample of the stated requirements, not coverage.
+- At `b4771cee4` against main `9ff3ffe0d` (main had not moved): all 135 flake checks evaluate; the
+  21 whose derivation differs from main's build; `nix flake check --no-build` passes; every member
+  of `verify-all` is in the store.
+- The consumer flake that copies the extension tree and patches it by exact text, read-only with
+  this repository's input overridden to `b4771cee4`: its check of the patched tree passes (20
+  tests of its own and 10 of this tree's `parent-model.test.ts`), and the owner's home
+  configuration evaluates with no failed assertion. That configuration sets
+  `defaultProjectTrust = "always"`: the owner's own sessions trust their projects, and their
+  workers go on reading project files.
+- In the real host: a real `pi` process in a private terminal, a scripted provider, a disposable
+  agent directory. The governing session spawns one reader and gives it two tasks; the worker's
+  second answer reports a context of 150,000 tokens on a window of 200,000, so a worker with
+  compaction on compacts once. Runs differ in the governing session's `defaultProjectTrust` and in
+  the project settings file of the working directory. Manipulation check, in every run: a second
+  project file that Pi appends to the system prompt only for a trusted project holds a marker, and
+  the provider logs for each request whether the marker is there; the governing session's
+  requests hold it in the runs labelled trusted and in no other (read in Pi: that file and
+  `ctx.isProjectTrusted()` ask the same settings manager). No worker's request holds it.
+
+| run | extension tree | the governing session | the project file | the worker |
+|---|---|---|---|---|
+| A2 | main `9ff3ffe0d` | does not trust | retry settings only | compacts once (control: the outcome occurs) |
+| A0 | main | does not trust | `compaction.enabled: false` | does not compact: it read the file |
+| A1 | main | trusts | the same | does not compact |
+| B2 | first candidate | does not trust | retry settings only | compacts once |
+| B0 | first candidate | does not trust | `compaction.enabled: false` | compacts once: the file is not read |
+| B1 | first candidate | trusts | the same | does not compact: the file is read |
+| C0 | the consumer flake's patched tree of `b4771cee4` | does not trust | the same | compacts once |
+| C1 | the same tree | trusts | the same | does not compact |
+| D0 | `b4771cee4` | does not trust | the same | compacts once |
+
+  In every run `pi` exited with status 0 and no process it had started was left. Scripts and
+  evidence: `tui-unit-t/` in the debug notes of 2026-12-03.
+- The sentence of the extension's documentation that a project file which cannot be parsed has no
+  effect when it is not read rests on a measurement of Pi's settings manager, not on a test of the
+  suite: with the trust option true the manager records an error for the project file, with false
+  it records none, and the settings are Pi's own in both.
+- Not exercised: a real model; a session whose trust changes while it runs; a worker in another
+  tree than the governing project; a gate reviewer, a reload and a restore in the real host (unit
+  tests with the fake worker; a restore is not tested apart from a reload, 5.7).
+- Recorded by the corrections' review and left, none of them a wrong result: the new test of the
+  attachment guards against a governing tool call between the attachment and the launch by
+  counting calls of one supervisor method only, so a later edit that added another such call would
+  make the test pass without the recording it tests (as written it makes none, and it fails under
+  the mutation); if that test's second attachment itself failed, its teardown would remove the
+  directory before the supervisor is shut down (no worker process exists there: the launch is a
+  stand-in); a port that throws is tested at the launch of a new agent only, not at a reload or a
+  reviewer's launch (read: the port is read in the one function every launch goes through, before
+  a worker is made).
 
 ## 8. Prompt wording and measurements
 

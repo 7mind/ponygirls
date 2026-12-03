@@ -232,7 +232,9 @@ large source sets. Payload hashing's aggregate byte bound is the exact receipt s
 
 The services and start-up see storage through four ports (`docs/drafts/20261130-1135-storage-ports-plan.md`, rules
 R1-R6). Only their adapters and the wiring (`ManurePlugin` and `StorageWiring` in `plugins/ManurePlugin.scala`) name
-PostgreSQL; `Main` keeps the order of a start and its stage names and names no backend.
+PostgreSQL; `Main` keeps the order of a start and its stage names and names no backend. The files that define the
+ports (`Metadata.scala`, `Auth.scala`, `Search.scala`, `RootBindingStore.scala`) import nothing of `java.sql` and
+nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand in files of their own.
 
 - `Metadata` (`Metadata.scala`) has two entries. `transaction[A](MetadataTxn => A)` is the unit of work of every
   change of artifacts, receipts, grants, recoverable passwords and accounts (`MetadataTxn.accounts: AuthTxn`): units
@@ -316,7 +318,10 @@ lease and the single gate. Whatever the kinds, every call of `Payloads` is made 
 mutating one for everything but `open`), a start's `initialize` excepted: where the lease is shared, that alone
 keeps the file work of two operations apart.
 
-PostgreSQL: `PostgresMetadata`, `PostgresReads` and `PostgresTxn` (`Metadata.scala`); `PostgresSearch` and `PostgresSearchStore`
+PostgreSQL: `PostgresMetadata`, `PostgresReads` and `PostgresTxn` (`PostgresMetadata.scala`, with the statements'
+helper `Jdbc` and the catalogue's SQL), over the transactions of `JdbcTransactions` (`JdbcTransactions.scala`);
+`PostgresAuthTxn` and `PostgresAuthReads` (`PostgresAuth.scala`), the account port over the library's store of the
+transaction's connection; `PostgresSearch` and `PostgresSearchStore`
 (`PostgresSearch.scala`): the index and `manure.search_versions` on the caller's connection, their bootstrap, a
 query's transaction on the request admission without the metadata lock, the worker's on the background admission,
 `reproject` in transactions of 1000 artifacts; `PostgresRootBinding` and `PostgresRootMigration`
@@ -339,12 +344,16 @@ rows (`MemoryAccountRows`, which refuse what the shared tables refuse) and gives
 the implementation PostgreSQL has. Where the ports leave a store a choice, a case tells the store what to do
 (`MemoryChoices`): to answer only the ids that may be due, or to remove a few grants or snapshots a call.
 
-Suites that state behaviour of the service run on both stores, each an abstract `…Contract(postgres: Boolean)` with a
-memory and a PostgreSQL suite: `ArtifactsContract`, `AccountsContract`, `CatalogueContract`, `SearchContract`,
+Suites that state behaviour of the service run on both stores, each an abstract `…Contract(leg: StoreLeg)` with a
+memory and a PostgreSQL suite. A leg (`StoreLeg.scala`) is what a contract needs of its store: the fixture of a
+backend (`resource`), a deployment, whether the store is the in-memory one (`memory`: the cases that tell that store
+what to do where the ports leave a choice run on those legs alone) and a name. `MemoryLeg` and `PostgresLeg` are the
+two; a further store's leg is an object of the trait in a file of its own, with its suites beside it, and no
+contract's file is edited for it. The contracts: `ArtifactsContract`, `AccountsContract`, `CatalogueContract`, `SearchContract`,
 `IndexingPreferenceSearchContract` (the started service with its worker, across restarts), `HttpContract`,
-`AccountHttpContract` (this suite and `AccountsContract` under the guard of owner decision Q266, `ponygirls.auth.DerivationsOutsideUnits`: the
+`AccountHttpContract` (these two and `AccountsContract` under the guard of owner decision Q266, `ponygirls.auth.DerivationsOutsideUnits`: the
 fixture counts every unit of work of both ports, and a case in which PBKDF2 is computed on a thread that is running
-one fails, and so does one in which the planes' test hasher, which both suites pass through `UnitsOpen.hasher`, hashes
+one fails, and so does one in which the planes' test hasher, which the three pass through `UnitsOpen.hasher`, hashes
 or checks there), and for the payload root `RootBindingContract` (what the two root ports state),
 `RootBindingPolicyContract`, `RootMigrationContract` and `RuntimeContract` (the binding policy, the root-identity
 commands and a deployment across starts). Each of the eleven runs a third time, in memory with the shared kinds of

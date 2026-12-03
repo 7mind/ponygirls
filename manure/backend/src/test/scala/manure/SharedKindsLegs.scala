@@ -20,7 +20,8 @@ object ProcessKinds:
   *
   * The kinds are the suite's for its whole run and are set here, never by a case: the fixtures read them
   * ([[BackendFixture.kinds]]). Suites run one after another in a test JVM; a leg that finds another suite's kinds
-  * in force fails before its first case. A fixture for three stores (slice S2-MT) gives a leg its kinds directly.
+  * in force fails before its first case. A leg ([[StoreLeg]]) carries no kinds: they stay the suite's, set here, and
+  * a store whose wiring picks the shared kinds arranges them in its own fixtures.
   */
 trait SharedKinds extends munit.FunSuite:
   override def beforeAll(): Unit =
@@ -35,14 +36,14 @@ trait SharedKinds extends munit.FunSuite:
     assertEquals(BackendFixture.resource(false).use(f => IO(f.lease.kind)).unsafeRunSync(),RootLeaseKind.Shared)
   }
 
-final class AccountHttpMemorySharedSuite extends AccountHttpContract(false) with SharedKinds
-final class AccountsMemorySharedSuite extends AccountsContract(false) with SharedKinds
-final class ArtifactsMemorySharedSuite extends ArtifactsContract(false) with SharedKinds
-final class MemorySharedCatalogueSuite extends CatalogueContract(false) with SharedKinds
-final class HttpMemorySharedSuite extends HttpContract(false) with SharedKinds
-final class IndexingPreferenceSearchMemorySharedSuite extends IndexingPreferenceSearchContract(false) with SharedKinds
-final class RootBindingMemorySharedSuite extends RootBindingContract(false) with SharedKinds
-final class RootBindingPolicyMemorySharedSuite extends RootBindingPolicyContract(false) with SharedKinds
-final class RootMigrationMemorySharedSuite extends RootMigrationContract(false) with SharedKinds
-final class RuntimeMemorySharedSuite extends RuntimeContract(false) with SharedKinds
-final class SearchMemorySharedSuite extends SearchContract(false) with SharedKinds
+final class AccountHttpMemorySharedSuite extends AccountHttpContract(MemoryLeg) with SharedKinds
+final class AccountsMemorySharedSuite extends AccountsContract(MemoryLeg) with SharedKinds
+final class ArtifactsMemorySharedSuite extends ArtifactsContract(MemoryLeg) with SharedKinds
+final class MemorySharedCatalogueSuite extends CatalogueContract(MemoryLeg) with SharedKinds
+final class HttpMemorySharedSuite extends HttpContract(MemoryLeg) with SharedKinds
+final class IndexingPreferenceSearchMemorySharedSuite extends IndexingPreferenceSearchContract(MemoryLeg) with SharedKinds
+final class RootBindingMemorySharedSuite extends RootBindingContract(MemoryLeg) with SharedKinds
+final class RootBindingPolicyMemorySharedSuite extends RootBindingPolicyContract(MemoryLeg) with SharedKinds
+final class RootMigrationMemorySharedSuite extends RootMigrationContract(MemoryLeg) with SharedKinds
+final class RuntimeMemorySharedSuite extends RuntimeContract(MemoryLeg) with SharedKinds
+final class SearchMemorySharedSuite extends SearchContract(MemoryLeg) with SharedKinds

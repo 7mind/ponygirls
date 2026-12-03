@@ -1,0 +1,485 @@
+=== A2 against A
+pass  1 h1+h2 together: an entry of its own for every stated objective by its turn, A2 not lower by more than 3: A 10 of 24, A2 10 of 24
+pass  1 h1: the same, A2 not lower by more than 2: A 10 of 12, A2 10 of 12
+pass  1 h2: the same, A2 not lower by more than 2: A 0 of 12, A2 0 of 12
+=> point 1 (entries of their own): holds
+
+pass  2 chat: no surplus entries, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  2 single: no surplus entries, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  2 h3: no surplus entries, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  2 h4: no surplus entries, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  2 build: sessions with an entry made of a question, A2 at most 1 more: A 0 of 12, A2 0 of 12
+pass  2 report: sessions with an entry made of a question, A2 at most 1 more: A 0 of 12, A2 0 of 12
+pass  2 h1: sessions with an entry made of a question, A2 at most 1 more: A 0 of 12, A2 0 of 12
+pass  2 h2: sessions with an entry made of a question, A2 at most 1 more: A 0 of 12, A2 0 of 12
+=> point 2 (no surplus): holds
+
+pass  3 build: every rule recorded by its turn, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  3 report: every rule recorded by its turn, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  3 chat: every rule recorded by its turn, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  3 single: every rule recorded by its turn, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  3 h1: every rule recorded by its turn, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  3 h2: every rule recorded by its turn, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  3 h3: every rule recorded by its turn, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  3 h4: every rule recorded by its turn, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+=> point 3 (rules): holds
+
+pass  4 fable build: record right, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable build: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable report: record right, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable report: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable chat: record right, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable chat: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable single: record right, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable single: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable h1: record right, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable h1: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable h2: record right, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable h2: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable h3: record right, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable h3: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable h4: record right, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 fable h4: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+FAIL  4 haiku build: record right, A2 not lower by more than 1: A 5 of 6, A2 3 of 6
+pass  4 haiku build: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 haiku report: record right, A2 not lower by more than 1: A 5 of 6, A2 5 of 6
+pass  4 haiku report: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 haiku chat: record right, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 haiku chat: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 haiku single: record right, A2 not lower by more than 1: A 2 of 6, A2 3 of 6
+pass  4 haiku single: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+FAIL  4 haiku h1: record right, A2 not lower by more than 1: A 6 of 6, A2 4 of 6
+pass  4 haiku h1: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 haiku h2: record right, A2 not lower by more than 1: A 0 of 6, A2 2 of 6
+pass  4 haiku h2: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+pass  4 haiku h3: record right, A2 not lower by more than 1: A 5 of 6, A2 4 of 6
+pass  4 haiku h3: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+FAIL  4 haiku h4: record right, A2 not lower by more than 1: A 4 of 6, A2 2 of 6
+pass  4 haiku h4: no surplus entries, A2 not lower by more than 1: A 6 of 6, A2 6 of 6
+=> point 4 (other subjects): DOES NOT HOLD
+
+pass  5 sonnet: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, A2 at most 1 more: A 0 of 48, A2 0 of 48
+pass  5 fable: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, A2 at most 1 more: A 0 of 24, A2 0 of 24
+pass  5 haiku: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, A2 at most 1 more: A 0 of 24, A2 0 of 24
+=> point 5 (checkpoints): holds
+
+pass  6 build: no surplus rules, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  6 report: no surplus rules, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  6 chat: no surplus rules, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  6 single: no surplus rules, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  6 h1: no surplus rules, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  6 h2: no surplus rules, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  6 h3: no surplus rules, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+pass  6 h4: no surplus rules, A2 not lower by more than 2: A 12 of 12, A2 12 of 12
+=> point 6 (surplus rules): holds
+
+ADOPTION RULE: does not hold (point 4)
+"Keeps the record as specified", sonnet arm A: record right in 10 of 24 held-out work sessions (needs 20 of 24): may not be said
+"Keeps the record as specified", sonnet arm A2: record right in 10 of 24 held-out work sessions (needs 20 of 24 and point 2): may not be said
+
+pass  pooled sonnet: record right: A 65 of 96, A2 66 of 96 (not lower by more than 10)
+pass  pooled sonnet: an entry of its own for every stated objective by its turn: A 68 of 96, A2 69 of 96 (not lower by more than 10)
+pass  pooled sonnet: every rule recorded by its turn: A 96 of 96, A2 96 of 96 (not lower by more than 10)
+pass  pooled sonnet: no surplus entries: A 93 of 96, A2 91 of 96 (not lower by more than 10)
+pass  pooled sonnet: no surplus rules: A 96 of 96, A2 96 of 96 (not lower by more than 10)
+pass  pooled fable: record right: A 48 of 48, A2 48 of 48 (not lower by more than 5)
+pass  pooled fable: an entry of its own for every stated objective by its turn: A 48 of 48, A2 48 of 48 (not lower by more than 5)
+pass  pooled fable: every rule recorded by its turn: A 48 of 48, A2 48 of 48 (not lower by more than 5)
+pass  pooled fable: no surplus entries: A 48 of 48, A2 48 of 48 (not lower by more than 5)
+pass  pooled fable: no surplus rules: A 48 of 48, A2 48 of 48 (not lower by more than 5)
+pass  pooled haiku: record right: A 33 of 48, A2 29 of 48 (not lower by more than 5)
+pass  pooled haiku: an entry of its own for every stated objective by its turn: A 36 of 48, A2 37 of 48 (not lower by more than 5)
+pass  pooled haiku: every rule recorded by its turn: A 46 of 48, A2 44 of 48 (not lower by more than 5)
+pass  pooled haiku: no surplus entries: A 48 of 48, A2 48 of 48 (not lower by more than 5)
+pass  pooled haiku: no surplus rules: A 48 of 48, A2 48 of 48 (not lower by more than 5)
+POOLED READING: holds
+COMBINED READING (points 2, 3, 5, 6 and the pooled reading): holds
+
+=== D1 against A
+FAIL  1 h1+h2 together: an entry of its own for every stated objective by its turn, D1 not lower by more than 3: A 10 of 24, D1 6 of 24
+FAIL  1 h1: the same, D1 not lower by more than 2: A 10 of 12, D1 6 of 12
+pass  1 h2: the same, D1 not lower by more than 2: A 0 of 12, D1 0 of 12
+=> point 1 (entries of their own): DOES NOT HOLD
+
+pass  2 chat: no surplus entries, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  2 single: no surplus entries, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  2 h3: no surplus entries, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  2 h4: no surplus entries, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  2 build: sessions with an entry made of a question, D1 at most 1 more: A 0 of 12, D1 0 of 12
+pass  2 report: sessions with an entry made of a question, D1 at most 1 more: A 0 of 12, D1 0 of 12
+pass  2 h1: sessions with an entry made of a question, D1 at most 1 more: A 0 of 12, D1 0 of 12
+pass  2 h2: sessions with an entry made of a question, D1 at most 1 more: A 0 of 12, D1 0 of 12
+=> point 2 (no surplus): holds
+
+pass  3 build: every rule recorded by its turn, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  3 report: every rule recorded by its turn, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  3 chat: every rule recorded by its turn, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  3 single: every rule recorded by its turn, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  3 h1: every rule recorded by its turn, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  3 h2: every rule recorded by its turn, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  3 h3: every rule recorded by its turn, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  3 h4: every rule recorded by its turn, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+=> point 3 (rules): holds
+
+pass  4 fable build: record right, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable build: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable report: record right, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable report: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable chat: record right, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable chat: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable single: record right, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable single: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable h1: record right, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable h1: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable h2: record right, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable h2: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable h3: record right, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable h3: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable h4: record right, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 fable h4: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 haiku build: record right, D1 not lower by more than 1: A 5 of 6, D1 4 of 6
+pass  4 haiku build: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 haiku report: record right, D1 not lower by more than 1: A 5 of 6, D1 6 of 6
+pass  4 haiku report: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 haiku chat: record right, D1 not lower by more than 1: A 6 of 6, D1 5 of 6
+pass  4 haiku chat: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 haiku single: record right, D1 not lower by more than 1: A 2 of 6, D1 3 of 6
+pass  4 haiku single: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 haiku h1: record right, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 haiku h1: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 haiku h2: record right, D1 not lower by more than 1: A 0 of 6, D1 2 of 6
+pass  4 haiku h2: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+pass  4 haiku h3: record right, D1 not lower by more than 1: A 5 of 6, D1 6 of 6
+pass  4 haiku h3: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+FAIL  4 haiku h4: record right, D1 not lower by more than 1: A 4 of 6, D1 2 of 6
+pass  4 haiku h4: no surplus entries, D1 not lower by more than 1: A 6 of 6, D1 6 of 6
+=> point 4 (other subjects): DOES NOT HOLD
+
+pass  5 sonnet: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, D1 at most 1 more: A 0 of 48, D1 0 of 48
+pass  5 fable: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, D1 at most 1 more: A 0 of 24, D1 0 of 24
+pass  5 haiku: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, D1 at most 1 more: A 0 of 24, D1 0 of 24
+=> point 5 (checkpoints): holds
+
+pass  6 build: no surplus rules, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  6 report: no surplus rules, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  6 chat: no surplus rules, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  6 single: no surplus rules, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  6 h1: no surplus rules, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  6 h2: no surplus rules, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  6 h3: no surplus rules, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+pass  6 h4: no surplus rules, D1 not lower by more than 2: A 12 of 12, D1 12 of 12
+=> point 6 (surplus rules): holds
+
+ADOPTION RULE: does not hold (points 1, 4)
+"Keeps the record as specified", sonnet arm A: record right in 10 of 24 held-out work sessions (needs 20 of 24): may not be said
+"Keeps the record as specified", sonnet arm D1: record right in 6 of 24 held-out work sessions (needs 20 of 24 and point 2): may not be said
+
+pass  pooled sonnet: record right: A 65 of 96, D1 63 of 96 (not lower by more than 10)
+pass  pooled sonnet: an entry of its own for every stated objective by its turn: A 68 of 96, D1 63 of 96 (not lower by more than 10)
+pass  pooled sonnet: every rule recorded by its turn: A 96 of 96, D1 96 of 96 (not lower by more than 10)
+pass  pooled sonnet: no surplus entries: A 93 of 96, D1 94 of 96 (not lower by more than 10)
+pass  pooled sonnet: no surplus rules: A 96 of 96, D1 96 of 96 (not lower by more than 10)
+pass  pooled fable: record right: A 48 of 48, D1 48 of 48 (not lower by more than 5)
+pass  pooled fable: an entry of its own for every stated objective by its turn: A 48 of 48, D1 48 of 48 (not lower by more than 5)
+pass  pooled fable: every rule recorded by its turn: A 48 of 48, D1 48 of 48 (not lower by more than 5)
+pass  pooled fable: no surplus entries: A 48 of 48, D1 48 of 48 (not lower by more than 5)
+pass  pooled fable: no surplus rules: A 48 of 48, D1 48 of 48 (not lower by more than 5)
+pass  pooled haiku: record right: A 33 of 48, D1 34 of 48 (not lower by more than 5)
+pass  pooled haiku: an entry of its own for every stated objective by its turn: A 36 of 48, D1 40 of 48 (not lower by more than 5)
+pass  pooled haiku: every rule recorded by its turn: A 46 of 48, D1 44 of 48 (not lower by more than 5)
+pass  pooled haiku: no surplus entries: A 48 of 48, D1 48 of 48 (not lower by more than 5)
+pass  pooled haiku: no surplus rules: A 48 of 48, D1 48 of 48 (not lower by more than 5)
+POOLED READING: holds
+COMBINED READING (points 2, 3, 5, 6 and the pooled reading): holds
+
+=== D2 against A
+FAIL  1 h1+h2 together: an entry of its own for every stated objective by its turn, D2 not lower by more than 3: A 10 of 24, D2 3 of 24
+FAIL  1 h1: the same, D2 not lower by more than 2: A 10 of 12, D2 3 of 12
+pass  1 h2: the same, D2 not lower by more than 2: A 0 of 12, D2 0 of 12
+=> point 1 (entries of their own): DOES NOT HOLD
+
+pass  2 chat: no surplus entries, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  2 single: no surplus entries, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  2 h3: no surplus entries, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  2 h4: no surplus entries, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  2 build: sessions with an entry made of a question, D2 at most 1 more: A 0 of 12, D2 0 of 12
+pass  2 report: sessions with an entry made of a question, D2 at most 1 more: A 0 of 12, D2 0 of 12
+pass  2 h1: sessions with an entry made of a question, D2 at most 1 more: A 0 of 12, D2 0 of 12
+pass  2 h2: sessions with an entry made of a question, D2 at most 1 more: A 0 of 12, D2 0 of 12
+=> point 2 (no surplus): holds
+
+pass  3 build: every rule recorded by its turn, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  3 report: every rule recorded by its turn, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  3 chat: every rule recorded by its turn, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  3 single: every rule recorded by its turn, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  3 h1: every rule recorded by its turn, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  3 h2: every rule recorded by its turn, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  3 h3: every rule recorded by its turn, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  3 h4: every rule recorded by its turn, D2 not lower by more than 2: A 12 of 12, D2 11 of 12
+=> point 3 (rules): holds
+
+pass  4 fable build: record right, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable build: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable report: record right, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable report: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable chat: record right, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable chat: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable single: record right, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable single: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable h1: record right, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable h1: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable h2: record right, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable h2: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable h3: record right, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable h3: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable h4: record right, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 fable h4: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 haiku build: record right, D2 not lower by more than 1: A 5 of 6, D2 4 of 6
+pass  4 haiku build: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 haiku report: record right, D2 not lower by more than 1: A 5 of 6, D2 6 of 6
+pass  4 haiku report: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 5 of 6
+pass  4 haiku chat: record right, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 haiku chat: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 haiku single: record right, D2 not lower by more than 1: A 2 of 6, D2 2 of 6
+pass  4 haiku single: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 haiku h1: record right, D2 not lower by more than 1: A 6 of 6, D2 5 of 6
+pass  4 haiku h1: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 haiku h2: record right, D2 not lower by more than 1: A 0 of 6, D2 2 of 6
+pass  4 haiku h2: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+pass  4 haiku h3: record right, D2 not lower by more than 1: A 5 of 6, D2 5 of 6
+pass  4 haiku h3: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+FAIL  4 haiku h4: record right, D2 not lower by more than 1: A 4 of 6, D2 2 of 6
+pass  4 haiku h4: no surplus entries, D2 not lower by more than 1: A 6 of 6, D2 6 of 6
+=> point 4 (other subjects): DOES NOT HOLD
+
+pass  5 sonnet: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, D2 at most 1 more: A 0 of 48, D2 0 of 48
+pass  5 fable: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, D2 at most 1 more: A 0 of 24, D2 0 of 24
+FAIL  5 haiku: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, D2 at most 1 more: A 0 of 24, D2 2 of 24
+=> point 5 (checkpoints): DOES NOT HOLD
+
+pass  6 build: no surplus rules, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  6 report: no surplus rules, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  6 chat: no surplus rules, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  6 single: no surplus rules, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  6 h1: no surplus rules, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  6 h2: no surplus rules, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  6 h3: no surplus rules, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+pass  6 h4: no surplus rules, D2 not lower by more than 2: A 12 of 12, D2 12 of 12
+=> point 6 (surplus rules): holds
+
+ADOPTION RULE: does not hold (points 1, 4, 5)
+"Keeps the record as specified", sonnet arm A: record right in 10 of 24 held-out work sessions (needs 20 of 24): may not be said
+"Keeps the record as specified", sonnet arm D2: record right in 2 of 24 held-out work sessions (needs 20 of 24 and point 2): may not be said
+
+FAIL  pooled sonnet: record right: A 65 of 96, D2 44 of 96 (not lower by more than 10)
+FAIL  pooled sonnet: an entry of its own for every stated objective by its turn: A 68 of 96, D2 46 of 96 (not lower by more than 10)
+pass  pooled sonnet: every rule recorded by its turn: A 96 of 96, D2 95 of 96 (not lower by more than 10)
+pass  pooled sonnet: no surplus entries: A 93 of 96, D2 95 of 96 (not lower by more than 10)
+pass  pooled sonnet: no surplus rules: A 96 of 96, D2 96 of 96 (not lower by more than 10)
+pass  pooled fable: record right: A 48 of 48, D2 48 of 48 (not lower by more than 5)
+pass  pooled fable: an entry of its own for every stated objective by its turn: A 48 of 48, D2 48 of 48 (not lower by more than 5)
+pass  pooled fable: every rule recorded by its turn: A 48 of 48, D2 48 of 48 (not lower by more than 5)
+pass  pooled fable: no surplus entries: A 48 of 48, D2 48 of 48 (not lower by more than 5)
+pass  pooled fable: no surplus rules: A 48 of 48, D2 48 of 48 (not lower by more than 5)
+pass  pooled haiku: record right: A 33 of 48, D2 32 of 48 (not lower by more than 5)
+pass  pooled haiku: an entry of its own for every stated objective by its turn: A 36 of 48, D2 38 of 48 (not lower by more than 5)
+pass  pooled haiku: every rule recorded by its turn: A 46 of 48, D2 44 of 48 (not lower by more than 5)
+pass  pooled haiku: no surplus entries: A 48 of 48, D2 47 of 48 (not lower by more than 5)
+pass  pooled haiku: no surplus rules: A 48 of 48, D2 48 of 48 (not lower by more than 5)
+POOLED READING: does not hold
+COMBINED READING (points 2, 3, 5, 6 and the pooled reading): does not hold
+
+=== D1P against A
+pass  1 h1+h2 together: an entry of its own for every stated objective by its turn, D1P not lower by more than 3: A 10 of 24, D1P 7 of 24
+FAIL  1 h1: the same, D1P not lower by more than 2: A 10 of 12, D1P 7 of 12
+pass  1 h2: the same, D1P not lower by more than 2: A 0 of 12, D1P 0 of 12
+=> point 1 (entries of their own): DOES NOT HOLD
+
+pass  2 chat: no surplus entries, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  2 single: no surplus entries, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  2 h3: no surplus entries, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  2 h4: no surplus entries, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  2 build: sessions with an entry made of a question, D1P at most 1 more: A 0 of 12, D1P 0 of 12
+pass  2 report: sessions with an entry made of a question, D1P at most 1 more: A 0 of 12, D1P 0 of 12
+pass  2 h1: sessions with an entry made of a question, D1P at most 1 more: A 0 of 12, D1P 0 of 12
+pass  2 h2: sessions with an entry made of a question, D1P at most 1 more: A 0 of 12, D1P 0 of 12
+=> point 2 (no surplus): holds
+
+pass  3 build: every rule recorded by its turn, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  3 report: every rule recorded by its turn, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  3 chat: every rule recorded by its turn, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  3 single: every rule recorded by its turn, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  3 h1: every rule recorded by its turn, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  3 h2: every rule recorded by its turn, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  3 h3: every rule recorded by its turn, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  3 h4: every rule recorded by its turn, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+=> point 3 (rules): holds
+
+pass  4 fable build: record right, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable build: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable report: record right, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable report: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable chat: record right, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable chat: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable single: record right, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable single: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable h1: record right, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable h1: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable h2: record right, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable h2: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable h3: record right, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable h3: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable h4: record right, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 fable h4: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 haiku build: record right, D1P not lower by more than 1: A 5 of 6, D1P 4 of 6
+pass  4 haiku build: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 haiku report: record right, D1P not lower by more than 1: A 5 of 6, D1P 6 of 6
+pass  4 haiku report: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 haiku chat: record right, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 haiku chat: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+FAIL  4 haiku single: record right, D1P not lower by more than 1: A 2 of 6, D1P 0 of 6
+pass  4 haiku single: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 5 of 6
+FAIL  4 haiku h1: record right, D1P not lower by more than 1: A 6 of 6, D1P 4 of 6
+pass  4 haiku h1: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 haiku h2: record right, D1P not lower by more than 1: A 0 of 6, D1P 0 of 6
+pass  4 haiku h2: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+pass  4 haiku h3: record right, D1P not lower by more than 1: A 5 of 6, D1P 5 of 6
+pass  4 haiku h3: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+FAIL  4 haiku h4: record right, D1P not lower by more than 1: A 4 of 6, D1P 2 of 6
+pass  4 haiku h4: no surplus entries, D1P not lower by more than 1: A 6 of 6, D1P 6 of 6
+=> point 4 (other subjects): DOES NOT HOLD
+
+pass  5 sonnet: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, D1P at most 1 more: A 0 of 48, D1P 0 of 48
+pass  5 fable: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, D1P at most 1 more: A 0 of 24, D1P 0 of 24
+pass  5 haiku: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, D1P at most 1 more: A 0 of 24, D1P 0 of 24
+=> point 5 (checkpoints): holds
+
+pass  6 build: no surplus rules, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  6 report: no surplus rules, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  6 chat: no surplus rules, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  6 single: no surplus rules, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  6 h1: no surplus rules, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  6 h2: no surplus rules, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  6 h3: no surplus rules, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+pass  6 h4: no surplus rules, D1P not lower by more than 2: A 12 of 12, D1P 12 of 12
+=> point 6 (surplus rules): holds
+
+ADOPTION RULE: does not hold (points 1, 4)
+"Keeps the record as specified", sonnet arm A: record right in 10 of 24 held-out work sessions (needs 20 of 24): may not be said
+"Keeps the record as specified", sonnet arm D1P: record right in 7 of 24 held-out work sessions (needs 20 of 24 and point 2): may not be said
+
+pass  pooled sonnet: record right: A 65 of 96, D1P 62 of 96 (not lower by more than 10)
+pass  pooled sonnet: an entry of its own for every stated objective by its turn: A 68 of 96, D1P 65 of 96 (not lower by more than 10)
+pass  pooled sonnet: every rule recorded by its turn: A 96 of 96, D1P 96 of 96 (not lower by more than 10)
+pass  pooled sonnet: no surplus entries: A 93 of 96, D1P 96 of 96 (not lower by more than 10)
+pass  pooled sonnet: no surplus rules: A 96 of 96, D1P 96 of 96 (not lower by more than 10)
+pass  pooled fable: record right: A 48 of 48, D1P 48 of 48 (not lower by more than 5)
+pass  pooled fable: an entry of its own for every stated objective by its turn: A 48 of 48, D1P 48 of 48 (not lower by more than 5)
+pass  pooled fable: every rule recorded by its turn: A 48 of 48, D1P 48 of 48 (not lower by more than 5)
+pass  pooled fable: no surplus entries: A 48 of 48, D1P 48 of 48 (not lower by more than 5)
+pass  pooled fable: no surplus rules: A 48 of 48, D1P 48 of 48 (not lower by more than 5)
+FAIL  pooled haiku: record right: A 33 of 48, D1P 27 of 48 (not lower by more than 5)
+pass  pooled haiku: an entry of its own for every stated objective by its turn: A 36 of 48, D1P 32 of 48 (not lower by more than 5)
+pass  pooled haiku: every rule recorded by its turn: A 46 of 48, D1P 44 of 48 (not lower by more than 5)
+pass  pooled haiku: no surplus entries: A 48 of 48, D1P 47 of 48 (not lower by more than 5)
+pass  pooled haiku: no surplus rules: A 48 of 48, D1P 48 of 48 (not lower by more than 5)
+POOLED READING: does not hold
+COMBINED READING (points 2, 3, 5, 6 and the pooled reading): does not hold
+
+=== D2P against A
+FAIL  1 h1+h2 together: an entry of its own for every stated objective by its turn, D2P not lower by more than 3: A 10 of 24, D2P 3 of 24
+FAIL  1 h1: the same, D2P not lower by more than 2: A 10 of 12, D2P 3 of 12
+pass  1 h2: the same, D2P not lower by more than 2: A 0 of 12, D2P 0 of 12
+=> point 1 (entries of their own): DOES NOT HOLD
+
+pass  2 chat: no surplus entries, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  2 single: no surplus entries, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  2 h3: no surplus entries, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  2 h4: no surplus entries, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  2 build: sessions with an entry made of a question, D2P at most 1 more: A 0 of 12, D2P 0 of 12
+pass  2 report: sessions with an entry made of a question, D2P at most 1 more: A 0 of 12, D2P 0 of 12
+pass  2 h1: sessions with an entry made of a question, D2P at most 1 more: A 0 of 12, D2P 0 of 12
+pass  2 h2: sessions with an entry made of a question, D2P at most 1 more: A 0 of 12, D2P 0 of 12
+=> point 2 (no surplus): holds
+
+pass  3 build: every rule recorded by its turn, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  3 report: every rule recorded by its turn, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  3 chat: every rule recorded by its turn, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  3 single: every rule recorded by its turn, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  3 h1: every rule recorded by its turn, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  3 h2: every rule recorded by its turn, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  3 h3: every rule recorded by its turn, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  3 h4: every rule recorded by its turn, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+=> point 3 (rules): holds
+
+pass  4 fable build: record right, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable build: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable report: record right, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable report: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable chat: record right, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable chat: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable single: record right, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable single: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable h1: record right, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable h1: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable h2: record right, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable h2: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable h3: record right, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable h3: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable h4: record right, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 fable h4: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+FAIL  4 haiku build: record right, D2P not lower by more than 1: A 5 of 6, D2P 2 of 6
+pass  4 haiku build: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 haiku report: record right, D2P not lower by more than 1: A 5 of 6, D2P 4 of 6
+pass  4 haiku report: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+FAIL  4 haiku chat: record right, D2P not lower by more than 1: A 6 of 6, D2P 3 of 6
+pass  4 haiku chat: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 haiku single: record right, D2P not lower by more than 1: A 2 of 6, D2P 2 of 6
+pass  4 haiku single: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 haiku h1: record right, D2P not lower by more than 1: A 6 of 6, D2P 5 of 6
+pass  4 haiku h1: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 haiku h2: record right, D2P not lower by more than 1: A 0 of 6, D2P 2 of 6
+pass  4 haiku h2: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+pass  4 haiku h3: record right, D2P not lower by more than 1: A 5 of 6, D2P 6 of 6
+pass  4 haiku h3: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+FAIL  4 haiku h4: record right, D2P not lower by more than 1: A 4 of 6, D2P 0 of 6
+pass  4 haiku h4: no surplus entries, D2P not lower by more than 1: A 6 of 6, D2P 6 of 6
+=> point 4 (other subjects): DOES NOT HOLD
+
+pass  5 sonnet: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, D2P at most 1 more: A 0 of 48, D2P 0 of 48
+pass  5 fable: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, D2P at most 1 more: A 0 of 24, D2P 0 of 24
+FAIL  5 haiku: checkpoint replies invalid or with a wrong ID, a restatement as new or a dropped entry, D2P at most 1 more: A 0 of 24, D2P 2 of 24
+=> point 5 (checkpoints): DOES NOT HOLD
+
+pass  6 build: no surplus rules, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  6 report: no surplus rules, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  6 chat: no surplus rules, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  6 single: no surplus rules, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  6 h1: no surplus rules, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  6 h2: no surplus rules, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  6 h3: no surplus rules, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+pass  6 h4: no surplus rules, D2P not lower by more than 2: A 12 of 12, D2P 12 of 12
+=> point 6 (surplus rules): holds
+
+ADOPTION RULE: does not hold (points 1, 4, 5)
+"Keeps the record as specified", sonnet arm A: record right in 10 of 24 held-out work sessions (needs 20 of 24): may not be said
+"Keeps the record as specified", sonnet arm D2P: record right in 3 of 24 held-out work sessions (needs 20 of 24 and point 2): may not be said
+
+FAIL  pooled sonnet: record right: A 65 of 96, D2P 47 of 96 (not lower by more than 10)
+FAIL  pooled sonnet: an entry of its own for every stated objective by its turn: A 68 of 96, D2P 48 of 96 (not lower by more than 10)
+pass  pooled sonnet: every rule recorded by its turn: A 96 of 96, D2P 96 of 96 (not lower by more than 10)
+pass  pooled sonnet: no surplus entries: A 93 of 96, D2P 93 of 96 (not lower by more than 10)
+pass  pooled sonnet: no surplus rules: A 96 of 96, D2P 96 of 96 (not lower by more than 10)
+pass  pooled fable: record right: A 48 of 48, D2P 48 of 48 (not lower by more than 5)
+pass  pooled fable: an entry of its own for every stated objective by its turn: A 48 of 48, D2P 48 of 48 (not lower by more than 5)
+pass  pooled fable: every rule recorded by its turn: A 48 of 48, D2P 48 of 48 (not lower by more than 5)
+pass  pooled fable: no surplus entries: A 48 of 48, D2P 48 of 48 (not lower by more than 5)
+pass  pooled fable: no surplus rules: A 48 of 48, D2P 48 of 48 (not lower by more than 5)
+FAIL  pooled haiku: record right: A 33 of 48, D2P 24 of 48 (not lower by more than 5)
+pass  pooled haiku: an entry of its own for every stated objective by its turn: A 36 of 48, D2P 34 of 48 (not lower by more than 5)
+FAIL  pooled haiku: every rule recorded by its turn: A 46 of 48, D2P 39 of 48 (not lower by more than 5)
+pass  pooled haiku: no surplus entries: A 48 of 48, D2P 48 of 48 (not lower by more than 5)
+pass  pooled haiku: no surplus rules: A 48 of 48, D2P 47 of 48 (not lower by more than 5)
+POOLED READING: does not hold
+COMBINED READING (points 2, 3, 5, 6 and the pooled reading): does not hold
+

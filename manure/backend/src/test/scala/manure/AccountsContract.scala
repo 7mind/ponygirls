@@ -11,8 +11,8 @@ import ponygirls.auth.{AccountFailure,AccountRequest,CredentialGate,DerivationRe
 /** Specified-origin behavioral blackbox contract; same cases against the
   * handwritten metadata dummy and production PostgreSQL/root/FS adapter.
   */
-abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
-  private def run(body: BackendFixture => IO[Unit]): Unit = BackendFixture.resource(postgres).use(body).unsafeRunSync()
+abstract class AccountsContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
+  private def run(body: BackendFixture => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
   private def code(error: Throwable): String = error match
     case e: DomainError => e.code
     case e: AccountFailure => e.code
@@ -534,9 +534,9 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
           left(ofReplaced),answered(a.id,ofReplaced)).tupled
       yield (honoured,out.isRight,ended,revocation,revoked,again.isRight,replaced)
     val refused = Vector("grant-required")
-    val whole = BackendFixture.resource(postgres).use(scenario).unsafeRunSync()
+    val whole = leg.resource.use(scenario).unsafeRunSync()
     assertEquals(whole,(Vector("honoured"),true,(true,(0,false),refused),(1,1),(true,(0,false)),true,(true,true,(0,false),refused)))
-    if !postgres then
+    if leg.memory then
       val parts = BackendFixture.memory(MemoryChoices(dueOnly=false,part=Some(2))).use(scenario).unsafeRunSync()
       // Six grants a credential, two a call: the first unit ends the credential and removes two; two more units
       // remove the rest, unless the case fails the second.
@@ -544,7 +544,7 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
   }
 
   // On the in-memory legs alone: PostgreSQL removes everything in one unit and has no later part to fail.
-  if !postgres then test("a token's revocation and a sign-out in parts: a later unit that fails, refused or behind a lost answer, leaves the credential ended and the operation answered, and is not made again in place; a grant that is left is refused, since its credential is asked; the revocation made again removes what is left, and a sign-out made again is refused") {
+  if leg.memory then test("a token's revocation and a sign-out in parts: a later unit that fails, refused or behind a lost answer, leaves the credential ended and the operation answered, and is not made again in place; a grant that is left is refused, since its credential is asked; the revocation made again removes what is left, and a sign-out made again is refused") {
     BackendFixture.memory(MemoryChoices(dueOnly=false,part=Some(2))).use { f =>
       val faults = new StoreFaults
       val accounts = new Accounts(faults.metadata(f.metadata),f.auth)
@@ -655,7 +655,7 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
     }.unsafeRunSync()
   }
 
-  if !postgres then test("a later part that fails after a credential was ended: a failure of the store, of each class or of the wiring's own failure type, is discarded with one line that says the operation and the failure's code and nothing of the credential; anything else is raised, the credential ended all the same") {
+  if leg.memory then test("a later part that fails after a credential was ended: a failure of the store, of each class or of the wiring's own failure type, is discarded with one line that says the operation and the failure's code and nothing of the credential; anything else is raised, the credential ended all the same") {
     BackendFixture.memory(MemoryChoices(dueOnly=false,part=Some(2))).use { f =>
       val faults = new StoreFaults
       val lines = new java.util.concurrent.ConcurrentLinkedQueue[String]
@@ -714,5 +714,5 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
     }.unsafeRunSync()
   }
 
-final class AccountsMemorySuite extends AccountsContract(false)
-final class AccountsPostgresSuite extends AccountsContract(true)
+final class AccountsMemorySuite extends AccountsContract(MemoryLeg)
+final class AccountsPostgresSuite extends AccountsContract(PostgresLeg)

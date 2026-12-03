@@ -110,7 +110,7 @@ interface SdkModules {
     open: (p: string) => SessionManagerLike;
     inMemory: (cwd?: string) => SessionManagerLike;
   };
-  SettingsManager: { create: (cwd: string, agentDir: string) => { setCacheWarmingMode: (m: string) => void } };
+  SettingsManager: { create: (cwd: string, agentDir: string, options: { projectTrusted: boolean }) => { setCacheWarmingMode: (m: string) => void } };
   DefaultResourceLoader: new (options: Record<string, unknown>) => ResourceLoaderLike;
   defineTool: (t: Record<string, unknown>) => Record<string, unknown>;
   ModelRuntime: { create: (options: Record<string, unknown>) => Promise<WorkerModelRuntime> };
@@ -1617,7 +1617,9 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
     if (!agentDir) throw new Error("PI_SUBAGENTS_AGENT_DIR is not set");
     mkdirSync(agentDir, { recursive: true });
     state.sessionDir = join(process.env["PI_SUBAGENTS_SESSIONS_DIR"] ?? join(agentDir, "sessions"), state.binding!.agentId);
-    const settingsManager = sdk.SettingsManager.create(init.workdir, agentDir);
+    // The project settings file of the working directory is read only when the governing session
+    // trusts its project. Always an explicit boolean: Pi takes a missing or undefined option as trusted.
+    const settingsManager = sdk.SettingsManager.create(init.workdir, agentDir, { projectTrusted: init.projectTrusted === true });
     // Parked/idle workers must not create ungoverned paid background requests.
     settingsManager.setCacheWarmingMode("off");
     const baseLoader = new sdk.DefaultResourceLoader({
