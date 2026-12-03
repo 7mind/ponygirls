@@ -790,7 +790,15 @@ beside the other keys of the configuration, where a PostgreSQL deployment has `"
   good, also for bodies of a few bytes: a history of 100 messages is 13 ranges where it was one (counted from the
   page, not measured). `ClickHouseMainSuite` holds both starts through `Main`: a start under 1 MiB on a store laid
   out under 8 192 raises the record and stores ten bodies of 1 MiB, more than one answer of the store holds; a start
-  under 8 192 again leaves the record, and a history, a pull and the room list answer them.
+  under 8 192 again leaves the record, and a history, a pull and the room list answer them. Of these the start
+  itself (its projection), the history and the pull depend on the record. The room list of that case does not: it
+  is asked by an account that has agent sessions and no person in the room, reads the newest message and makes no
+  unread count; the unread count's page is held against the storage (`ClickHouseStorageSuite`). With the page
+  counted from the configured limit alone, that third start ends `stage=projection code=store-unavailable` before
+  its ready line (a kept run of the storage's own mutation).
+  **`check-config` does not read the store and accepts a larger limit without a word; the first `migrate` or `serve`
+  with it raises the record, which cannot be taken back** (a page of 256 rows becomes 8 at 1 MiB). And no command of
+  `Main` shows the storage's refusal "migrate it first", because `serve` migrates before it serves.
 - **What a deployment provides.** One self-hosted, non-replicated ClickHouse server reachable at its HTTP interface,
   a user that may create tables and read and write in the database, and **the database itself**: the engine makes
   tables, never a database, and a start against a server without it ends at once (`code=clickhouse-81`). **One
@@ -976,6 +984,13 @@ counted nothing else; its ten rows of such bodies were 70 MiB.
   call that the engine bounds by what its rows measure and that is made key by key beyond that.
 - A page of participants is far within an answer by the same count: a participant's row weighs 2 853 bytes at the
   most and the row of its acknowledged state 372, so 256 of each are 0.8 MiB.
+- **Found and not changed: a connection after an answer that came before the request's body.** The service's
+  listener (Ember, as `Main` builds it) answers a request that is refused at its admission before the body is read:
+  `503` while a reload of the accounts is refused. The answer says `Connection: keep-alive`, and the listener then
+  closes the connection, so that the client's next request on it gets no answer and has to be sent on a new
+  connection (where the body arrived with the headers the connection stays open). Seen on ClickHouse with a raw
+  socket ("Selecting it"); it is of the routes and the listener, the same code on both stores, and not the store's
+  selection's to change.
 - **Found and not changed: a page of a search.** The shared retrieval adapter answers a page of a search with the
   text of each hit's chunk, and a control character of it is six bytes of the answer. A page is 50 hits at the most;
   where their chunks are above 223 696 bytes each it is beyond the 64 MiB of an answer, and a configuration admits
