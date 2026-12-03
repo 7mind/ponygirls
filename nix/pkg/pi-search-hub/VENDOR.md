@@ -168,6 +168,17 @@ same engine and inherited policy rather than an independent pipeline. It support
 {"action":"related","id":"arxiv:1706.03762","intent":"efficient attention","mode":"citers"}
 ```
 
+The tool declares one flat object of arguments, each naming the actions that
+take it. A union of one object per action reached Anthropic models as an empty
+parameter list (pi's Anthropic adapter keeps only the root's properties), so
+those models guessed argument names from the description. The tool maps a call
+to the request of its action, refuses a `mode` or `source` that belongs to
+another action, and ignores the other fields of other actions.
+
+`web_read`'s `objective` is sent to Jina as `x-target-selector`: it is a CSS
+selector. A question there makes that reader fail (`Unmatched selector`), which
+the tool's text now says in every place.
+
 | Source | Default tier | Search | Read | Related |
 |---|---|---|---|---|
 | Firecrawl Research Index | Main | Dedicated paper abstracts index | Metadata / question-relevant passages | Similar, citers, references |

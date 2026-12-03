@@ -4,14 +4,19 @@
 //   a source is a run directory of pilot.mjs (it holds summary.json) or a file written by export-results.mjs;
 //   several sources of one arm are joined with "+" (a top-up beside its batch).
 //   --runs prints one line per run; --flagged prints every call that is not good, as stored.
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { gradeRun } from './grade.mjs';
 import { GROUPS, SCENARIOS, SCENARIOS_V1 } from './scenarios.mjs';
 
 /** The runs of one source, whichever form it has. */
 export function loadRuns(source) {
-  if (statSync(source).isDirectory()) return JSON.parse(readFileSync(join(source, 'summary.json'), 'utf8')).results;
+  if (statSync(source).isDirectory()) {
+    if (existsSync(join(source, 'summary.json'))) return JSON.parse(readFileSync(join(source, 'summary.json'), 'utf8')).results;
+    // A process that was stopped before its end wrote no summary: its finished runs are read one by one, and a run
+    // that never finished stays 'running' and is reported with the failed ones.
+    return readdirSync(source).filter(name => existsSync(join(source, name, 'result.json'))).map(name => JSON.parse(readFileSync(join(source, name, 'result.json'), 'utf8')));
+  }
   return readFileSync(source, 'utf8').split('\n').filter(line => line !== '').map(line => JSON.parse(line));
 }
 const loadArm = sources => sources.split('+').flatMap(source => { if (!existsSync(source)) throw new Error(`No such source: ${source}`); return loadRuns(source); });
