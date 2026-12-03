@@ -17,7 +17,7 @@ OpenAI-compatible API whose provider name is given to the runner and recorded as
 `deepseek-ai/DeepSeek-V4-Pro-0813` at `high`. Pi 1.7.0 SDK. No claim about other models; nothing is pooled across
 subjects. GPT models are not covered: their provider here is a third-party plan.
 
-**Session.** One live response. A fresh session with pi's default system prompt, pi's built-in tools (`read`,
+**Session.** One live response (four requests at most since amendment 1). A fresh session with pi's default system prompt, pi's built-in tools (`read`,
 `bash`, `edit`, `write`) and the tools under test declared: `spawn_agent`, `send_message`, `manage_gate`,
 `read_agent`, `wait_agent`, `list_agents`, `interrupt_agent`, `close_agent`, `bg_task`, `decisions`,
 `cuckoo_recall`, `context_recall`, `tokemon`, `paper_research`, `web_search`, `web_read`. The user message is the
@@ -93,6 +93,52 @@ value a call needs, which real requests often do not. One coder, who knows the a
 
 **Bounds** (execution controls): 6 concurrent sessions; one provider request and 300 s per session; one hour per
 process. Results hold synthetic content only.
+
+## Amendment 1 (2026-12-03, after the fixture check; before any run of the batch)
+
+Observation. The fixture check (`claude-fable-5-2` at `high`, arm A, one session per scenario) ended with no call of
+the scenario's tool in 6 of the 13 subagent scenarios: before delegating the subject looked first, with `bash` at the
+repository the request names (four `spawn_agent` scenarios) or with `list_agents` and `read_agent` at the agent it
+was to reuse (two `send_message` scenarios). One response is too short for a subject that prepares its call, and the
+preparation is not an error.
+
+Change. A session runs up to four provider requests. Every call is still refused and recorded, now with the text
+"This tool cannot run in this session. Continue with what the request states."; the session ends before the request
+that would follow a call of the scenario's tool (or of the tool of an alternative or a first step). The graded call
+is the first such call of the session, and the calls before it are listed with the run. The checks of the request
+are made on the first request, whose conversation is the scenario's request alone. Nothing else changes: no tool
+runs, the outcomes and the reading rules are as registered, and "no call" now means none within four requests.
+
+## Corrections of fixtures (2026-12-03; before any run of the batch)
+
+The author's module is `scenarios.author.mjs`, unchanged (SHA-256 `cc74ffcc…`); its session log shows four tool
+calls, all reads of the one file it was given. `scenarios.mjs` applies three corrections to it:
+
+1. A gate or a review can be given in several equivalent forms: one `model` or a panel of one, a shared thinking
+   level and rubric or one per reviewer. The author listed three forms as alternatives in four scenarios, which
+   leaves the mixed ones out. The grader resolves a specification as the tool does (`normalizeGateSpec`), and the
+   expectations of `spawn-gated-writer`, `spawn-reader-advisory-panel`, `followup-gated` and
+   `gate-retry-replacement` are written once against the resolved form.
+2. `web-read-one-section`, the reading of H2: `objective` must be absent or something that can be a CSS selector.
+   This adds the matcher `cssSelector: true` (every simple selector has an id, a class, an attribute or a
+   pseudo-class, or is an HTML element).
+3. `decisions-list-answered`, from the fixture check: the request "Which of my open questions have I already
+   answered?" is also answered by listing all questions with their state, as the subject did; `status` may be
+   `answered` or `all`.
+
+The grader's `eq` applies the two coercions pi applies before a tool sees its arguments: a numeric string is its
+number, `"true"` and `"false"` are booleans.
+
+The fixture check also showed, with one session each: `papers-search-single-source` called with `limit` in the
+place of `numResults`, and `papers-citers` called with no arguments at all and refused by pi. Both are arm A's
+declaration reaching the subject without parameters (H1), not defects of the fixtures.
+
+## Deviation in how one tool is declared
+
+`bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
+extension registers them) without the extension's session hooks: with a session file they start a supervisor
+process for every session, and without one they post a notice into the conversation at a time the run does not
+control.
 
 ## Scenario format
 
