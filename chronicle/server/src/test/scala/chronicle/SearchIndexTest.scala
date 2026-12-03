@@ -847,6 +847,10 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     SessionScopePolicy.bounded(1000)
     val beyond=intercept[DomainError](SessionScopePolicy.bounded(1001))
     assertEquals((beyond.code,beyond.detail),("invalid","session scope names more than 1000 sessions; name fewer sessions"))
+    // The lookup of a read by a producer's id has the same bound and class, and a text of its own.
+    SessionScopePolicy.lookupBounded(1000)
+    val named=intercept[DomainError](SessionScopePolicy.lookupBounded(1001))
+    assertEquals((named.code,named.detail),("invalid","producer session id names more than 1000 sessions; read one by sessionId"))
     def head(owner: String,producer: String): UUID = { val base=Fixtures.snapshot(); s.archive.ingest(owner,base.copy(source=base.source.copy(producerSessionId=producer))).sessionId }
     val (one,_)=published(s,"a",List("needle one"),List(east),source=_.copy(producerSessionId="p-many"))
     (2 to 1000).foreach(_ => head("a","p-many"))
@@ -871,8 +875,10 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     // The 1,001st session of the reader's own that carries the id.
     head("a","p-many")
     refused(producers("p-many")); refused(SessionScope(List(one),List("p-many")))
+    // The lookup of a read by the id is refused in its own words: its caller named no scope and cannot name fewer
+    // sessions with one id; the way out is to read one of them by its own id.
     val lookup=intercept[DomainError](s.archiveIndex.producerSessions("a","p-many",ReadBudget.unrestricted))
-    assertEquals((lookup.code,lookup.detail),("invalid",SessionScopePolicy.tooManySessions))
+    assertEquals((lookup.code,lookup.detail),("invalid",SessionScopePolicy.lookupTooManySessions))
     // Nothing else changed: a scope within the bound and no scope are answered as before.
     assertEquals(sessions(found(s,"a",scope(one,other))),Set(one)); assertEquals(sessions(found(s,"a",SessionScope.none)),Set(one))
     assertEquals(s.archiveIndex.producerSessions("a","p-other",ReadBudget.unrestricted).map(_.id),List(other))
