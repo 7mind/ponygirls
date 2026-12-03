@@ -48,6 +48,7 @@ abstract class HttpContract(postgres: Boolean) extends FunSuite:
     val metadata = new Metadata:
       def transaction[A](body: MetadataTxn => A): IO[A] =
         IO(transactions.incrementAndGet()).flatMap(n => f.metadata.transaction(body).flatTap(_ => afterCommit(n)))
+      def read[A](body: MetadataReads => A): IO[A] = transaction(body)
     new Counted(adapter(f,metadata,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c,FastPasswordHasher),transactions)
   }
   private def command(c: wire.Command,token: Option[String],origin: Option[String] = None): Request[IO] =
@@ -1421,6 +1422,132 @@ abstract class HttpContract(postgres: Boolean) extends FunSuite:
       }
     yield ()
   }}
+
+  // ---- The gate's two sides (slice S2-PM, design 2.2 and 2.8). ----
+
+  test("a deletion beside readers of the same artifact: each open of the file gives the whole file or not-found, and each answer of the route is 404, or 200 with the whole file, or 200 whose body ends not-found because the artifact went between the route's two units of work; never another failure") { run { (f,h) =>
+    val content = Exact.utf8("read beside a deletion")
+    val upload: IO[String] = for
+      a <- f.artifacts.init(f.identity,InitUpload("beside",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry("a.txt",false,content.length,SecretCodec.sha256(content))),None,Vector.empty,None,None))
+      _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"a.txt",0,content,SecretCodec.sha256(content))
+      ready <- f.artifacts.finish(f.identity,a.artifact.id)
+    yield ready.id
+    val whole = "the whole file"
+    val absent = "not found"
+    val gone = "200, and the body ends not-found"
+    /** One request for the file through the route: how it ended. The route answers a file's head after one unit of
+      * work (`contentInfo`) and opens the file in a second one, when the body is read (`openContent`): an artifact
+      * deleted between the two leaves a 200 whose body ends with the second unit's refusal. That is the route as it
+      * stands, on every store; what must never happen is any other end. */
+    def request(id: String): IO[String] = h.app.run(this.request(Method.GET,s"/api/current/artifacts/$id/files/a.txt/content")).flatMap { response =>
+      response.body.compile.to(Array).attempt.map {
+        case Right(bytes) if response.status.code == 200 && java.util.Arrays.equals(bytes,content) => whole
+        case Right(_) if response.status.code == 404 => absent
+        case Left(refused: DomainError) if response.status.code == 200 && refused.code == "not-found" => gone
+        case other => s"a failure: status ${response.status.code}, body ${other.fold(_.getClass.getSimpleName,bytes => s"of ${bytes.length} bytes")}"
+      }
+    }
+    /** One open of the file by the service, which is what the gate's reading side is about: the file is read whole,
+      * also when its trees went after it was opened, or the artifact is absent. */
+    def open(id: String): IO[String] = f.artifacts.openContent(id,"a.txt",None,None,None).use((_,file) => IO.blocking(file.read(0,content.length))).attempt.map {
+      case Right(bytes) if java.util.Arrays.equals(bytes,content) => whole
+      case Left(refused: DomainError) if refused.code == "not-found" => absent
+      case other => s"a failure: ${other.fold(_.getClass.getSimpleName,bytes => s"${bytes.length} bytes")}"
+    }
+    /** Reads until the deletion has ended, and once more after it. */
+    def reader(read: IO[String],deleted: Deferred[IO,Unit]): IO[Vector[String]] =
+      def loop(seen: Vector[String]): IO[Vector[String]] = read.flatMap { answer =>
+        deleted.tryGet.flatMap(ended => if ended.isEmpty then loop(seen :+ answer) else read.map(last => seen :+ answer :+ last))
+      }
+      loop(Vector.empty)
+    (1 to 4).toVector.traverse_ { _ => for
+      id <- upload
+      deleted <- Deferred[IO,Unit]
+      requests <- (1 to 3).toVector.traverse(_ => reader(request(id),deleted).start)
+      opens <- (1 to 3).toVector.traverse(_ => reader(open(id),deleted).start)
+      _ <- f.artifacts.delete(f.identity,id)
+      _ <- deleted.complete(())
+      answered <- requests.traverse(_.joinWithNever)
+      opened <- opens.traverse(_.joinWithNever)
+      _ <- IO {
+        assertEquals(answered.flatten.toSet -- Set(whole,absent,gone),Set.empty[String])
+        assertEquals(opened.flatten.toSet -- Set(whole,absent),Set.empty[String])
+        assertEquals((answered ++ opened).map(_.last),Vector.fill(6)(absent))
+      }
+    yield () }
+  }}
+
+  // ---- The store's own failures at the routes (slice S2-PM, design 2.1). ----
+
+  /** The adapter over stores that fail the units a case names ([[StoreFaults]]). */
+  private def failingApp(f: BackendFixture): IO[(StoreFaults,Http)] = Semaphore[IO](1L).map { exclusion =>
+    val faults = new StoreFaults
+    val config = f.config.copy(apiOrigin=ApiOrigin.parse("http://127.0.0.1:47329"),port=47329)
+    val auth = new Auth(config.users,config.accounts)
+    val metadata = faults.metadata(f.metadata)
+    val artifacts = new Artifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults)
+    val search = new Search(faults.search(f.backend.stores(config).search),f.lease,config,auth,f.clock,new SearchProjection(config),None)
+    val accounts = new Accounts(metadata,auth)
+    (faults,new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
+      new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp)))
+  }
+  test("a unit that the store fails is answered 503 unavailable with Retry-After 5 at every route, whatever the class: the credential's unit and the operation's, of a command, a query and a file; nothing of a refused unit is stored; a file whose head was answered ends its body with the failure of its second unit") { BackendFixture.resource(postgres).use { f => failingApp(f).flatMap { (faults,h) =>
+    /** The status, the failure's code and the Retry-After of `r` when the unit `skip` units on of `port` fails. */
+    def answered(port: String,skip: Int,cause: Throwable,point: FaultPoint,r: Request[IO]): IO[(Int,Option[wire.ErrorCode],Option[String])] = for
+      _ <- faults.fail(port,cause,point,skip)
+      response <- h.app.run(r)
+      text <- response.as[String]
+    yield (response.status.code,
+      scala.util.Try(CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)).result).toOption.collect { case wire.Result.Error(failure) => failure.code },
+      response.headers.headers.find(_.name == CIString("Retry-After")).map(_.value))
+    /** The units of the metadata port that `r` takes when nothing fails. */
+    def unitsOf(r: Request[IO]): IO[Int] = faults.units *> h.app.run(r).flatMap(_.body.compile.drain) *> faults.units.map(_.count(_.startsWith("metadata.")))
+    val unavailable = (503,Option[wire.ErrorCode](wire.ErrorCode.Unavailable),Option("5"))
+    val content = Exact.utf8("abc")
+    val init = command(wire.Command.InitUpload("empty",wire.ArtifactKind.Directory,wire.Visibility.Internal,None,Nil,Nil,None,None),Some(f.token))
+    val query = command(wire.Command.Search(wire.SearchQuery("needle",wire.SearchMode.Lexical,wire.SearchFilter(None,None,None,Nil,None,None),1,None)),Some(f.token))
+    for
+      a <- f.artifacts.init(f.identity,InitUpload("needle",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry("a.txt",false,content.length,SecretCodec.sha256(content))),None,Vector.empty,None,None))
+      _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"a.txt",0,content,SecretCodec.sha256(content))
+      ready <- f.artifacts.finish(f.identity,a.artifact.id)
+      file = request(Method.GET,s"/api/current/artifacts/${ready.id}/files/a.txt/content")
+      get = command(wire.Command.GetArtifact(ready.id),Some(f.token))
+      // The last unit of a command is the operation's; the ones before it judge the credential. This init is stored.
+      reading <- unitsOf(get)
+      initializing <- unitsOf(init)
+      _ <- IO(assert(reading >= 2 && initializing >= 2,s"a command's units: $reading and $initializing"))
+      _ <- StoreFaults.classes.traverse_ { cause => for
+        credential <- answered("metadata",0,cause,FaultPoint.Refused,command(wire.Command.Whoami(),Some(f.token)))
+        operation <- answered("metadata",reading-1,cause,FaultPoint.Refused,get)
+        writing <- answered("metadata",initializing-1,cause,FaultPoint.Refused,init)
+        found <- answered("search",0,cause,FaultPoint.Refused,query)
+        delivered <- answered("search",1,cause,FaultPoint.Refused,query)
+        download <- answered("metadata",0,cause,FaultPoint.Refused,file)
+        _ <- IO(assertEquals(Vector(credential,operation,writing,found,delivered,download),Vector.fill(6)(unavailable),cause.getMessage))
+        // A file's head is answered after the request's first unit of work and the file is opened in a second one,
+        // when the body is read: a failure of the store there is no status any more. The body of the 200 ends with
+        // it, and no Retry-After was sent. That is the route as it stood before the store had classes.
+        arrived <- cats.effect.Ref.of[IO,Int](0)
+        opened <- faults.fail("metadata",cause,FaultPoint.Refused,1) *> h.app.run(file).flatMap { response =>
+          response.body.chunks.evalTap(chunk => arrived.update(_ + chunk.size)).compile.drain.attempt.map { body =>
+            (response.status.code,response.headers.headers.find(_.name == CIString("Content-Length")).map(_.value),response.headers.headers.exists(_.name == CIString("Retry-After")),body.left.toOption)
+          }
+        }
+        bytes <- arrived.get
+        _ <- IO(assertEquals((opened,bytes),((200,Option(content.length.toString),false,Option[Throwable](cause)),0),cause.getMessage))
+      yield () }
+      refused <- f.metadata.transaction(_.sessions(None))
+      // A unit that kept its work behind a lost answer is answered the same: the client cannot tell the two apart.
+      lost <- answered("metadata",initializing-1,StoreFaults.unknown,FaultPoint.AfterCommit,init)
+      kept <- f.metadata.transaction(_.sessions(None))
+      _ <- IO { assertEquals(lost,unavailable); assertEquals((refused,kept),(1L,2L)) }
+      // The same requests are answered once the store answers.
+      who <- h.app.run(command(wire.Command.Whoami(),Some(f.token)))
+      got <- h.app.run(file)
+      bytes <- got.body.compile.to(Array)
+      _ <- IO { assertEquals((who.status.code,got.status.code),(200,200)); assertEquals(Exact.string(bytes),"abc") }
+    yield ()
+  }}.unsafeRunSync() }
 
 final class HttpMemorySuite extends HttpContract(false)
 final class HttpPostgresSuite extends HttpContract(true)

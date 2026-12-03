@@ -32,9 +32,11 @@ object Stores:
   def counted(stores: Stores): Stores = Stores(new CountedMetadata(stores.metadata),new CountedSearch(stores.search))
   private final class CountedMetadata(underlying: Metadata) extends Metadata:
     def transaction[A](body: MetadataTxn => A): IO[A] = underlying.transaction(ponygirls.auth.UnitsOpen.unit(body))
+    override def read[A](body: MetadataReads => A): IO[A] = underlying.read(ponygirls.auth.UnitsOpen.unit(body))
     override lazy val background: Metadata = new CountedMetadata(underlying.background)
   private final class CountedSearch(underlying: SearchStore) extends SearchStore:
     def transaction[A](body: SearchTxn => A): IO[A] = underlying.transaction(ponygirls.auth.UnitsOpen.unit(body))
+    override def read[A](body: SearchReads => A): IO[A] = underlying.read(ponygirls.auth.UnitsOpen.unit(body))
     def indexing: ponygirls.retrieval.RetrievalStore = underlying.indexing
     def reproject(): IO[Unit] = underlying.reproject()
 /** A fixture's data on one backend, PostgreSQL or memory. */
@@ -52,6 +54,8 @@ final case class BackendFixture(config: Config,rootPath: Path,root: ConfinedDire
   auth: Auth,identity: Identity,other: Identity,clock: TestClock,faults: TestFaults,metadata: Metadata,
   artifacts: Artifacts,payloads: Payloads,token: String,database: Option[JdbcTransactions],postgres: Option[PostgresSearch],
   search: SearchStore,backend: StoreBackend)
+/** The storage ports a start uses, as one deployment builds them: what a case that fails a unit of a start wraps. */
+final case class StartStores(metadata: Metadata,search: SearchStore,binding: RootBindingStore)
 /** A started service as the suites use it, on either backend. */
 final case class Started(artifacts: Artifacts,search: Search,worker: SearchWorker,metadata: Metadata,accounts: Accounts)
 /** A deployment that is started more than once over the same data and payload root. `start` is the whole of start-up:
@@ -67,6 +71,11 @@ final case class Deployment(config: Config,ownerToken: String,otherToken: String
 trait DeploymentStore:
   /** `serve`'s start-up over the store; `authority` is the root authority the configuration would name. */
   def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started]
+  /** `serve`'s start-up over the store with its ports as `around` hands them on, for the cases that fail a unit of a
+    * start: the services of a start wired by hand, since the production graph has no place for a port of a case, and
+    * the one `Main.startup` over them. `lines` is given what the start writes beside its failure, which the process
+    * writes to its standard error. */
+  def startOver(config: Config,around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started]
   /** `migrate CONFIG`: start-up without recovery, released at once. */
   def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit]
   /** The start-up port over these root directories, as a start builds it; whoever holds it is a client of the store,
@@ -91,6 +100,9 @@ trait DeploymentStore:
   def imported(record: ImportedDestination): IO[Unit]
 
 object BackendFixture:
+  /** The kinds of the root lease and of the gate that the in-memory fixtures give their services: a suite's, for its
+    * whole run ([[SharedKinds]]). PostgreSQL's fixtures take the kinds its wiring picks, whatever is set here. */
+  private[manure] val kinds = new java.util.concurrent.atomic.AtomicReference(ProcessKinds.exclusive)
   val source: Path = Path.of(sys.env.getOrElse("MANURE_SOURCE_ROOT",throw new IllegalArgumentException("MANURE_SOURCE_ROOT required")))
   private def temporary: Resource[IO,Path] = Resource.make(IO.blocking(Files.createTempDirectory("manure-backend-test-"))) { path => IO.blocking {
     Using.resource(Files.walk(path))(_.iterator().asScala.toVector.sortBy(_.getNameCount).reverse.foreach(Files.deleteIfExists(_)))
@@ -155,7 +167,10 @@ object BackendFixture:
     base <- Resource.eval(IO.blocking(config(temp,url,token,other,21474836480L)))
     cfg = base.copy(database=base.database.copy(user=role._1,passwordFile=role._2))
   yield (cfg,token,other)
-  def resource(postgres: Boolean,quota: Long = 21474836480L): Resource[IO,BackendFixture] = for
+  def resource(postgres: Boolean,quota: Long = 21474836480L): Resource[IO,BackendFixture] = build(postgres,quota,MemoryChoices.asPostgres)
+  /** The fixture in memory over a store that was told what to do where the ports leave a store a choice. */
+  def memory(choices: MemoryChoices): Resource[IO,BackendFixture] = build(false,21474836480L,choices)
+  private def build(postgres: Boolean,quota: Long,choices: MemoryChoices): Resource[IO,BackendFixture] = for
     temp <- temporary
     url <- if postgres then ownedDatabase else Resource.pure[IO,String]("jdbc:postgresql://127.0.0.1:1/unused")
     token <- Resource.eval(IO(SecretCodec.token()))
@@ -165,7 +180,8 @@ object BackendFixture:
     cfg = role.map(r => base.copy(database=base.database.copy(user=r._1,passwordFile=r._2))).getOrElse(base)
     bridge <- Resource.eval(IO.blocking(PosixNative.shared(sys.env("MANURE_POSIX_LIBRARY"))))
     root <- Resource.make(IO.blocking(ConfinedDirectory.open(cfg.dataDir,bridge)))(r => IO.blocking(r.close()))
-    lease <- Resource.make(IO.blocking(root.lease()))(l => IO.blocking(l.close()))
+    process = if postgres then ProcessKinds.exclusive else kinds.get
+    lease <- Resource.make(IO.blocking(root.lease(process.lease)))(RootDirectories.close)
     db <- if postgres then JdbcDatabase.resource(cfg.database).map(Some(_)) else Resource.pure[IO,Option[JdbcDatabase]](None)
     transactions = db.map { d => new JdbcTransactions { def transaction[A](f: java.sql.Connection => A): IO[A] = d.transaction(c => lease.run(f(c))) } }
     index = transactions.map(_ => postgresSearch(cfg))
@@ -173,16 +189,17 @@ object BackendFixture:
       val sql = Files.readString(source.resolve("manure/migration/schema.sql"))
       Using.resource(c.createStatement())(_.execute(sql)); CatalogueProjection.initialize(c); search.initialize(c)
     }})
-    backend = (db,transactions).tupled.fold[StoreBackend](new MemoryBackend(lease))((d,t) => new PostgresBackend(d,t,lease))
+    backend = (db,transactions).tupled.fold[StoreBackend](new MemoryBackend(lease,choices))((d,t) => new PostgresBackend(d,t,lease))
     stores = backend.stores(cfg)
     repo = stores.metadata
-    gate <- Resource.eval(Semaphore[IO](1L))
+    gate <- Resource.eval(process.gate).map(new WatchedGate(_))
     auth = new Auth(cfg.users)
     clock = new TestClock(1700000000.125)
     faults = new TestFaults
     payloads = new FilesystemPayloads(root,cfg.limits)
-    service = new Artifacts(repo,payloads,cfg.limits,clock,auth,lease,gate,faults)
-    _ <- Resource.eval(new Accounts(repo,auth).initialize() *> service.initialize())
+    // The fixture's own service fails a call of the payloads made outside the gate's side for it ([[GatedPayloads]]).
+    service = new Artifacts(repo,new GatedPayloads(payloads,gate),cfg.limits,clock,auth,lease,gate,faults,wired)
+    _ <- Resource.eval(new Accounts(repo,auth,wired).initialize() *> service.initialize())
   yield BackendFixture(cfg,cfg.dataDir,root,lease,auth,auth.authenticate(token).get,auth.authenticate(otherToken).get,clock,faults,repo,service,payloads,token,transactions,index,stores.search,backend)
   private def postgresSearch(config: Config): PostgresSearch = new PostgresSearch(PostgresSearch.retrieval(config),new SearchProjection(config))
   private final class PostgresBackend(database: JdbcDatabase,transactions: JdbcTransactions,lease: RootLease) extends StoreBackend:
@@ -191,8 +208,8 @@ object BackendFixture:
       Stores.counted(Stores(new PostgresMetadata(transactions,lease,search),new PostgresSearchStore(transactions,lease,search)))
     def bootstrap(config: Config): IO[Unit] = transactions.transaction(c => postgresSearch(config).initialize(c))
     def binding(config: Config): RootBindingStore = new PostgresRootBinding(database,transactions,postgresSearch(config))
-  private final class MemoryBackend(lease: RootLease) extends StoreBackend:
-    private val store = new MemoryStore
+  private final class MemoryBackend(lease: RootLease,choices: MemoryChoices) extends StoreBackend:
+    private val store = new MemoryStore(choices)
     def stores(config: Config): Stores =
       val metadata = new MemoryMetadata(store,lease,config)
       Stores.counted(Stores(metadata,metadata.search))
@@ -206,7 +223,7 @@ object BackendFixture:
       ownerToken <- Resource.eval(IO(SecretCodec.token()))
       otherToken <- Resource.eval(IO(SecretCodec.token()))
       base <- Resource.eval(IO.blocking(config(temp,"jdbc:postgresql://127.0.0.1:1/unused",ownerToken,otherToken,21474836480L)))
-    yield Deployment(base,ownerToken,otherToken,new MemoryDeployment(new MemoryStore))
+    yield Deployment(base,ownerToken,otherToken,new MemoryDeployment(new MemoryStore(MemoryChoices.asPostgres)))
   private def started(services: manure.plugins.RuntimeServices): Started =
     Started(services.artifacts,services.search,services.worker,services.metadata,services.accounts)
   /** The store of `base`'s database. Its arrangements run as the runtime role, except the import record, which the
@@ -224,6 +241,20 @@ object BackendFixture:
     }
     def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] =
       authority.fold(Main.resources(config))(Main.resourcesWithAuthority(config,_)).map(started)
+    def startOver(config: Config,around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] = for
+      files <- RootDirectories.resource(config,true)
+      database <- JdbcDatabase.resource(config.database)
+      transactions = new RuntimeTransactions(database,files.lease)
+      index = postgresSearch(config)
+      stores = around(StartStores(new PostgresMetadata(transactions,files.lease,index),new PostgresSearchStore(transactions,files.lease,index),
+        new PostgresRootBinding(database,transactions,index)))
+      gate <- Resource.eval(Semaphore[IO](1L))
+      auth = new Auth(config.users,config.accounts)
+      artifacts = new Artifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,auth,files.lease,Gate.single(gate),NoFaults,wired)
+      accounts = new Accounts(stores.metadata,auth,wired)
+      search = new Search(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),None)
+      _ <- Resource.eval(Main.startup(config,true,None,files,stores.binding,accounts,artifacts,stores.search,lines))
+    yield Started(artifacts,search,new SearchWorker(stores.search.indexing,None,config.embedding),stores.metadata,accounts)
     def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = Main.buildResources(config,false,authority).use(_ => IO.unit)
     def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] =
       JdbcDatabase.resource(config.database).map(database => new PostgresRootBinding(database,new RuntimeTransactions(database,files.lease),postgresSearch(config)))
@@ -254,8 +285,9 @@ object BackendFixture:
     }
   private final class MemoryDeployment(store: MemoryStore) extends DeploymentStore:
     private def arrange(change: MemoryRootState => MemoryRootState): IO[Unit] = IO.blocking(store.rootUnit(None)(unit => unit.state = change(unit.state)))
-    def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] = memoryService(store,config,true,authority)
-    def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = memoryService(store,config,false,authority).use(_ => IO.unit)
+    def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] = memoryService(store,config,true,authority,identity,standardError)
+    def startOver(config: Config,around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] = memoryService(store,config,true,None,around,lines)
+    def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = memoryService(store,config,false,authority,identity,standardError).use(_ => IO.unit)
     def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] = store.client.as(new MemoryRootBinding(store,files.lease))
     def migration(config: Config): Resource[IO,RootMigrationStore] = MemoryRootMigration.resource(store,config)
     def observe: IO[RootOwnershipState] = IO.blocking(store.rootUnit(None)(_.observation))
@@ -269,20 +301,29 @@ object BackendFixture:
     def unbind: IO[Unit] = arrange(_.copy(binding=None))
     def imported(record: ImportedDestination): IO[Unit] = arrange(_.copy(destination=Some(record)))
   /** A start in memory, in `Main.buildResources`' order without the database: the claims on the root directories, the
-    * services over one `MemoryStore`, of which the start is a client while it runs, then `Main.startup`. */
-  private def memoryService(store: MemoryStore,config: Config,recover: Boolean,authority: Option[RootAuthorityProvider]): Resource[IO,Started] = for
-    files <- RootDirectories.resource(config,recover)
+    * services over one `MemoryStore`, of which the start is a client while it runs, then `Main.startup`. The services
+    * and the start use the store's ports as `around` hands them on. */
+  private val standardError: String => IO[Unit] = line => IO(System.err.println(line))
+  /** What the graph binds for a later part's failure: the wiring's word on its store's failures, to standard error.
+    * The services the fixture builds by hand take it, as the graph's do. */
+  private val wired: LaterParts = manure.plugins.StorageWiring.laterParts(line => System.err.println(line))
+  private def memoryService(store: MemoryStore,config: Config,recover: Boolean,authority: Option[RootAuthorityProvider],
+    around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] = for
+    process <- Resource.eval(IO(kinds.get))
+    files <- RootDirectories.resource(config,recover,process.lease)
     root = files.payload
     lease = files.lease
     models <- config.embedding.filter(_ => recover) match
       case None => Resource.pure[IO,Option[EmbeddingClient]](None)
       case Some(settings) => EmbeddingClient.resource(settings.endpoint,settings.maxConcurrent,settings.maxQueued,EmbeddingTelemetry.noop).map(Some(_))
-    gate <- Resource.eval(Semaphore[IO](1L))
+    gate <- Resource.eval(process.gate)
     _ <- store.client
-    metadata = new MemoryMetadata(store,lease,config)
+    memory = new MemoryMetadata(store,lease,config)
+    stores = around(StartStores(memory,memory.search,new MemoryRootBinding(store,lease)))
+    metadata = stores.metadata
     auth = new Auth(config.users,config.accounts)
-    artifacts = new Artifacts(metadata,new FilesystemPayloads(root,config.limits),config.limits,SystemDomainClock,auth,lease,gate,NoFaults)
-    accounts = new Accounts(metadata,auth)
-    search = new Search(metadata.search,lease,config,auth,SystemDomainClock,new SearchProjection(config),models)
-    _ <- Resource.eval(Main.startup(config,recover,authority,files,new MemoryRootBinding(store,lease),accounts,artifacts,metadata.search))
-  yield Started(artifacts,search,new SearchWorker(metadata.search.indexing,models,config.embedding),metadata,accounts)
+    artifacts = new Artifacts(metadata,new FilesystemPayloads(root,config.limits),config.limits,SystemDomainClock,auth,lease,gate,NoFaults,wired)
+    accounts = new Accounts(metadata,auth,wired)
+    search = new Search(stores.search,lease,config,auth,SystemDomainClock,new SearchProjection(config),models)
+    _ <- Resource.eval(Main.startup(config,recover,authority,files,stores.binding,accounts,artifacts,stores.search,lines))
+  yield Started(artifacts,search,new SearchWorker(stores.search.indexing,models,config.embedding),metadata,accounts)

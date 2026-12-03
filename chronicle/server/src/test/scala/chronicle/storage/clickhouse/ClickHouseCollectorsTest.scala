@@ -46,6 +46,16 @@ final class ClickHouseCollectorsTest extends munit.FunSuite with ClickHouseConte
     assertEquals(collectors.status("b"), List(first -> at), "what a disabled owner's collectors reported stays")
   }}
 
+  test("an owner's collectors are answered in the order of their ids' bytes whatever the ids hold, as PostgreSQL answers them by `ORDER BY collector_id` under the C collation: a key of this store writes an id's `/` as `%2F`, its `%` as `%25` and an empty id as `%`, so the keys' own order has `a/b` before `a-b` and `a.b` and the empty id after `#1`, the other way round than the ids' bytes") { ClickHouseFixture { fixture =>
+    val collectors = new ClickHouseCollectorProgress(started(fixture))
+    val ids = List("a/b", "a.b", "a-b", "a%b", "a0", "a", "#1", "", "\uFF21", "\uD83D\uDE00")
+    ids.foreach(id => assertEquals(collectors.update("a", report(id, 1), at), CollectorProgressAck(1, true), id))
+    val ordered = List("", "#1", "a", "a%b", "a-b", "a.b", "a/b", "a0", "\uFF21", "\uD83D\uDE00")
+    assertEquals(ids.sorted(using Claims.textOrder), ordered, "the ids in the order of their UTF-8 bytes")
+    assertEquals(ids.map(Keys.text).sorted(using Claims.textOrder).map(Keys.textOf), List("#1", "", "a", "a%b", "a/b", "a-b", "a.b", "a0", "\uFF21", "\uD83D\uDE00"), "the ids in the order of their keys")
+    assertEquals(collectors.status("a").map(_._1.collectorId), ordered)
+  }}
+
   test("the limit of an owner's collectors is of one head: of two engines that each report what would be the owner's hundredth collector, one makes it and the other's unit is refused for the other writer; made again it finds a hundred and is refused `invalid`, and the owner has a hundred") { ClickHouseFixture { fixture =>
     val gate = new UnitGate
     val storage = fixture.storage(fixture.engine(), config, fixture.limits, gate)

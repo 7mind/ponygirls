@@ -99,9 +99,49 @@ object StoreShape {
   val ProductionBucket = 1024
   /** The most rows of a page. */
   val PageRows = 256
-  /** A message's source is purged from the index by four statements, so a part of eight holds the writers' queue for
-    * about a quarter of a second (the design's 2.8, item 6). */
-  val ProductionExpiryPart = 8
+  /** How many messages a call of `expire` deletes at the most in a serving process, chosen by measurement (the
+    * design's 13.6 and 14; `blabber/README.md`, "Search at a chat's size"; the program is
+    * `ClickHouseSearchMeasurements` of the test sources). A part's sources are purged from the index in one call, by
+    * ranges of its keys, a thousand rows a range: a part's unit is nine statements where its sources hold no more
+    * rows of a kind than that, and one more for each further thousand of the rows of accepted vectors, of which a
+    * source keeps one for each batch of chunks the worker accepted and which the unit deletes one by one. Through
+    * the storage on an owned server, the median of a part's unit with its least and its most:
+    *
+    *  - messages of one chunk, each with a job, a row of accepted vectors and a publication (an index with a
+    *    profile), at a load of 43 to 47: 117 ms (105 to 134) for a part of 8, 113 ms (107 to 116) for 64, 147 ms (131
+    *    to 169) for 256, whose block is 1 537 row versions of the 1 048 448 a unit may change;
+    *  - the same messages in an index without a profile, at the same load: 89 ms (81 to 96), 97 ms (82 to 97) and
+    *    112 ms (92 to 115);
+    *  - a burst, 10 000 such messages of one room due at once, without a profile at a load of 29 to 40: 178 s in
+    *    1 250 parts of 8 (138 ms a part), 5.2 s in 40 parts of 256 (124 ms), 1.9 s in 10 parts of 1 024 (198 ms);
+    *  - 256 messages of the largest body a configuration admits (1 MiB, 128 chunks, embedded in batches of four: 32
+    *    rows of accepted vectors a message), at a load of 32: one part, 469 ms, 17 statements, 9 473 row versions.
+    *
+    * So a part of 256 messages of a chunk each holds the writers' queue about as long as a post does, and a backlog
+    * costs 0.5 ms a message where a part of 8 cost 17.8. A part of 1 024 was measured without a profile only.
+    *
+    * A part is a number of messages and not a weight, and three things bound it by what its sources hold with a
+    * profile (counted from the code and from measured bytes, not run at these sizes; an accepted batch is one
+    * `accept` of a source's job, `retrieval.batchSize` chunks):
+    *
+    *  - what a unit may change: a row of accepted vectors that a unit deletes measures 707 bytes in its block, and a
+    *    unit may change 268 402 943 bytes, so a part is refused `unit-too-large` from about 380 000 accepted batches
+    *    on, about 1 482 a message for this part (47 454 for a part of 8);
+    *  - the part's publications in one answer: the index reads them in one range of as many rows as the part names,
+    *    before the rows of accepted vectors, and a publication's row names a stage for each accepted batch, 39 bytes
+    *    in the answer, so a part of 256 published sources is an answer beyond the client's 64 MiB from about 1.72
+    *    million accepted batches on, about 6 700 a message;
+    *  - a thousand rows of accepted vectors in one answer: read from the part's first source on whatever the part
+    *    names, they are beyond 64 MiB where batches hold about 915 chunks or more, for a part of one message too.
+    *
+    * In the first case the unit is refused with its class and the storage halves the room's part, down to one
+    * message, until a part of the room ended well and left nothing ([[ExpiryMemory]]): by the counts that is what
+    * happens from about 1 482 to about 6 700 accepted batches a message. In the other two the unit fails at a read
+    * as an unavailable store, without a class: the part is not halved (an outage looks the same), the sweep of
+    * that room raises, and the pass ends there for every later room, at every pass. The remedy is the shared
+    * adapter's, reads by weight, binding before this store is fit for production. The value was 8 while a
+    * message's source was purged by four statements of its own. */
+  val ProductionExpiryPart = 256
   /** What the heaviest message with a body of `bodyBytes` weighs in the answer of a range. Of the three limits a
     * row's weight follows, the body's is the one counted as it is given: the recipients and the outlooks are counted
     * at the most a configuration admits (`Limits.MaxRecipients`, `Limits.MaxParticipantsPerRoom`), whatever the
