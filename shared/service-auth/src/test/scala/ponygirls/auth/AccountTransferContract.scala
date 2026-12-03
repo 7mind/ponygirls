@@ -180,6 +180,30 @@ abstract class AccountTransferContract extends munit.FunSuite {
         (IndexingPreference(IndexingChoice.Disable, IndexingChoice.Inherit, 1L), IndexingPreference.inherited))
     }
   }
+
+  test("a token's creation time is carried as the instant the first store holds, to the microsecond and at any date: the first instant of the year 1, the year 1000, either side of 15 October 1582, where a calendar changes, and now; the export gives that instant, and both stores list the token with it") {
+    // As PostgreSQL writes them, by the Gregorian calendar at every date: `java.sql.Timestamp` takes a date before
+    // 15 October 1582 by the Julian one, and each of the first four for another instant.
+    val times = Vector("0001-01-01T00:00:00Z", "1000-06-15T12:34:56.789012Z", "1582-10-04T23:59:59.999999Z", "1582-10-14T23:59:59.999999Z", "1582-10-15T00:00:00Z",
+      "2026-12-03T18:07:19.123456Z").map(Instant.parse)
+    val tokens = times.zipWithIndex.map((at, index) => StoredToken(s"issued-$index", "alice", Secrets.digest(s"synthetic-token-$index"), s"Created at $at", at, false, AccountScopes.Api, false))
+    withStores { (first, second) =>
+      first.storing(Vector.empty, tokens)
+      val exported = first.exporting(all(_, 1000)).flatten.collect { case record: AccountRecord.Token => record.row }
+      first.exporting(all(_, 4)).foreach(second.importing)
+      def listed(store: AccountTransferStore): Vector[String] = {
+        val listing = store.storage.read(_.tokens("alice")).unsafeRunSync().map(token => token.id -> token.createdAt).toMap
+        tokens.map(row => listing.get(row.id).fold("not listed")(_.getOrElse("no creation time")))
+      }
+      // What each answers for the tokens, in their order.
+      val answered = Vector[(String, Vector[String])](
+        "the export of the first store" -> tokens.map(row => exported.find(_.id == row.id).fold("no record")(_.createdAt.toString)),
+        "the listing of the first store" -> listed(first),
+        "the listing of the second store" -> listed(second))
+      val differing = for { (what, answers) <- answered; (at, answer) <- times.zip(answers) if answer != at.toString } yield s"$what: $answer for the token created at $at"
+      assertEquals(differing, Vector.empty)
+    }
+  }
 }
 
 /** The in-memory storage as a store of a migration. */

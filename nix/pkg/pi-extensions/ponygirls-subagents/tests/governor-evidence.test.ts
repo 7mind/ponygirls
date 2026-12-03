@@ -1,10 +1,12 @@
 /**
  * What the governing session is told about a child's reach: which external
- * tools its grant holds, and that external state it relays or answers with
- * must be freshly observed, with source and observation time.
+ * tools its grant holds, that external state it relays or answers with
+ * must be freshly observed, with source and observation time, and that a
+ * child holds none of its instructions unless the brief carries them.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -65,6 +67,28 @@ test("the governing session is told to give children fresh, attributed external 
     assert.match(reply, /source and observation time/);
     assert.match(reply, /not current state/);
     assert.match(tools.get("list_agents")!.description, /external tools/);
+  } finally { rmSync(agentDir, { recursive: true, force: true }); }
+});
+
+test("whoever holds spawn_agent is told that a subagent holds none of its instructions and what the brief has to carry", async () => {
+  const agentDir = mkdtempSync(join(tmpdir(), "subagents-evidence-"));
+  process.env["PI_CODING_AGENT_DIR"] = agentDir;
+  try {
+    const guidelines = (await governingTools()).get("spawn_agent")!.promptGuidelines ?? [];
+    const rule = guidelines.find((line) => line.startsWith("A subagent does not inherit your instructions"));
+    assert.ok(rule !== undefined, "the governing session's spawn_agent carries the rule");
+    assert.ok(childToolGuidelines("spawn_agent").includes(rule), "and so does a nesting child's");
+    // Whole sentences: a condition that moved to another sentence fails with a message one can read.
+    for (const sentence of [
+      "A subagent does not inherit your instructions: it loads no AGENTS.md or other instruction file, gets none of your system prompt additions, and does not see your conversation.",
+      "All it has of them is its brief (a managed reviewer: its rubric) and the skills and context files you pass.",
+      "When you delegate, put into the brief the parts of your instructions that apply to the task, each quoted with its source (an instruction file, the system prompt, the user in this session, your own brief).",
+      "Leave out what does not apply; pass a whole file with context_files only when most of it applies to the child.",
+    ]) assert.ok(rule.includes(sentence), sentence);
+    // Length and SHA-256 of the rule as the sessions of scripts/subagent-brief-pilot carried it. A deliberate
+    // change of the wording updates both; the pilot's numbers then no longer describe the shipped text.
+    assert.equal(rule.length, 598);
+    assert.equal(createHash("sha256").update(rule, "utf8").digest("hex"), "809b34b574e69840c251004cb4b2f6314864dd3ac2f7798cdc2f5c7531d05e2e");
   } finally { rmSync(agentDir, { recursive: true, force: true }); }
 });
 

@@ -422,6 +422,54 @@ abstract class RootMigrationContract(postgres: Boolean) extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
+  // ---- The store's own failures at the root-identity commands (slice S2-PM, design 2.1). ----
+
+  test("a root-identity command that meets a failure of the store is replayed with the same plan, whatever the class and the unit: every state a unit can have left accepts the plan") {
+    run { (deployment,config,token) =>
+      val authority=provider(originalVolume,originalPod)
+      val faults=new StoreFaults
+      val failing=deployment.store.migration(config).map(faults.migration)
+      val evidence="owned fixture: a store that fails the commands' units"
+      def raises[A](cause: Throwable,work: IO[A]): IO[Unit] = work.attempt.map(result => assertEquals(result.left.toOption,Some(cause)))
+      def status: IO[Option[String]] = deployment.store.observe.map(_.migration.map(_.status))
+      for
+        _ <- initialize(deployment,config,token)
+        // Planning is two units that cannot write: refused at either, it leaves nothing and is made again.
+        _ <- StoreFaults.classes.traverse_ { cause =>
+          faults.fail("snapshot",cause,FaultPoint.Refused,0) *> raises(cause,RootIdentityMigration.prepare(config,failing,authority,evidence)) *>
+            faults.fail("read",cause,FaultPoint.Refused,0) *> raises(cause,RootIdentityMigration.prepare(config,failing,authority,evidence))
+        }
+        plan <- RootIdentityMigration.prepare(config,failing,authority,evidence)
+        apply=RootIdentityMigration.applyPlan(config,failing,authority,plan,plan.sha256,RootMigrationCheckpoints.quiet)
+        // The unit that begins is refused: nothing of it exists.
+        _ <- StoreFaults.classes.traverse_(cause => faults.fail("exclusive",cause,FaultPoint.Refused,0) *> raises(cause,apply))
+        unbegun <- status
+        _ <- IO { assertEquals(unbegun,None); assert(!Files.exists(config.dataDir.resolve(RootMarker.Name.toString))) }
+        // It kept its work behind a lost answer: the receipt is pending, and the same plan resumes it.
+        _ <- faults.fail("exclusive",StoreFaults.unknown,FaultPoint.AfterCommit,0) *> raises(StoreFaults.unknown,apply)
+        begun <- status
+        // The unit that finishes is refused: the receipt stays pending with the marker on the root.
+        _ <- StoreFaults.classes.traverse_(cause => faults.fail("exclusive",cause,FaultPoint.Refused,1) *> raises(cause,apply))
+        unfinished <- deployment.store.observe
+        _ <- IO {
+          assertEquals((begun,unfinished.migration.map(_.status)),(Some(StoredRootMigration.Pending),Some(StoredRootMigration.Pending)))
+          assertEquals(unfinished.binding,Some(plan.legacy))
+          assert(Files.exists(config.dataDir.resolve(RootMarker.Name.toString)))
+        }
+        // It kept its work behind a lost answer: the plan is applied, and the command made again says so.
+        _ <- faults.fail("exclusive",StoreFaults.unknown,FaultPoint.AfterCommit,1) *> raises(StoreFaults.unknown,apply)
+        finished <- deployment.store.observe
+        replay <- apply
+        _ <- IO {
+          assertEquals((finished.migration.map(_.status),finished.migration.map(_.plan)),(Some(StoredRootMigration.Applied),Some(plan)))
+          assertEquals(finished.binding,Some(plan.portable))
+          assert(replay.replayed)
+        }
+        _ <- deployment.store.start(config,Some(authority)).use(_ => IO.unit)
+      yield ()
+    }
+  }
+
 final class RootMigrationMemorySuite extends RootMigrationContract(false)
 
 /** PostgreSQL only, beyond the contract: the receipt's trigger, which ordinary SQL meets and the port never does. */
