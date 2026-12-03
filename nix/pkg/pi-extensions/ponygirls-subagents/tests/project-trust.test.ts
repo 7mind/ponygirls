@@ -116,6 +116,22 @@ test("a supervisor without the port tells every worker false: a new agent, a rel
   });
 });
 
+test("a port that throws fails the start with its text: the task ends failed and no worker is made", async () => {
+  const fault = "the governing session's decision cannot be read: the binding was revoked";
+  await supervised(() => { throw new Error(fault); }, [], () => {}, async (sup, workers) => {
+    // A fault is not a decision: the worker is not started as if the port had said false, or true.
+    await assert.rejects(() => sup.spawn("governor", { taskName: "child", message: "work", profile: "reader", model: CHILD_MODEL }, "spawn"), (error: Error) => error.message === fault);
+    const child = sup.list("governor")[0]!;
+    assert.equal(sup.list("governor").length, 1);
+    assert.equal(child.taskOutcome, "failed");
+    const result = sup.read("governor", child.id, "result", 0, 10, null).result;
+    assert.deepEqual([result?.outcome, result?.detail], ["failed", fault]);
+    assert.equal(workers.length, 0, "no worker process was made");
+    const capacity = sup.admissionScheduler.snapshot();
+    assert.deepEqual([capacity.runnable, capacity.resident], [0, 0], JSON.stringify(capacity));
+  });
+});
+
 test("a port that returns something else than a boolean fails the start before a worker is made", async () => {
   for (const returned of ["yes", undefined, null, 1]) {
     await supervised((() => returned) as unknown as () => boolean, [], () => {}, async (sup, workers) => {
