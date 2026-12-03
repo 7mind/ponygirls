@@ -215,15 +215,52 @@ test("the badge: absent when all is well, shown after a failed automatic attempt
   assert.deepEqual(f.records().map((item) => [item.trigger, item.outcome]), [["threshold", "failed"], ["manual", "failed"], ["manual", "ok"]]);
 });
 
-test("an aborted attempt, or one another extension cancelled before this one saw it, leaves one record marked aborted and no badge", (t) => {
+test("an aborted attempt that began leaves one record marked aborted and no badge", (t) => {
   const f = fixture(t); f.emit("session_start");
   f.before("threshold"); f.advance(4000); f.fail("threshold", { aborted: true });
-  // Cancelled by a handler that ran earlier: no session_before_compact reached this extension.
-  f.advance(60000); f.fail("threshold", { aborted: true });
-  assert.deepEqual(f.records().map((record) => [record.outcome, record.startedAt === null, record.tokensBefore, record.error]),
-    [["aborted", false, 781000, null], ["aborted", true, null, null]]);
+  assert.deepEqual(f.records().map((record) => [record.outcome, record.startedAt, record.tokensBefore, record.error]), [["aborted", f.now() - 4000, 781000, null]]);
   assert.equal(f.badge(), null);
   assert.deepEqual(f.widgets, [[BADGE_KEY, undefined]], "the badge was never shown");
+});
+
+// The events are given to the extension's handlers here; tests/host.test.mjs drives the same cases through Pi.
+test("a failure with no beginning is no attempt: no record, the counts and the badge as they were", async (t) => {
+  const f = fixture(t); f.emit("session_start");
+  const refusals = () => {
+    f.fail("manual", { errorMessage: "Compaction failed: Nothing to compact (session too small)" });
+    f.fail("overflow", { errorMessage: "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model." });
+    f.fail("threshold", { aborted: true });
+    f.fail("threshold", { errorMessage: "Auto-compaction failed: x", stopReason: "error" });
+  };
+  refusals();
+  assert.deepEqual(f.records(), []);
+  assert.deepEqual(f.widgets, [[BADGE_KEY, undefined]], "no badge at any time");
+
+  f.before("threshold"); f.succeed("threshold", 100, 0);
+  refusals();
+  // A beginning for one trigger is not the beginning of a failure of another.
+  f.before("manual"); f.fail("overflow", { errorMessage: "Context overflow recovery failed after one compact-and-retry attempt." });
+  assert.deepEqual(f.records().map((record) => [record.trigger, record.outcome]), [["threshold", "ok"]]);
+  assert.equal(f.badge(), null, "the last compaction attempt succeeded");
+  await f.command("");
+  assert.match(f.notifications.at(-1).message, /^Compaction: ok · next at 900k\nState: ok · last just now · 1 on this branch$/m);
+  assert.match(f.notifications.at(-1).message, /^Branch: 1 compaction$/m);
+
+  f.before("threshold"); f.fail("threshold", { errorMessage: "Auto-compaction failed: y", stopReason: "length", resumeAtTokens: 928000 });
+  assert.equal(f.badge(), " 🗜️ failed ");
+  const shown = f.widgets.length;
+  refusals();
+  assert.equal(f.widgets.length, shown, "a refusal does not touch a badge that is shown either");
+  assert.deepEqual(f.records().map((record) => record.outcome), ["ok", "failed"]);
+});
+
+test("the resume size of a threshold failure is taken from its event, with or without a beginning", async (t) => {
+  const f = fixture(t); f.emit("session_start");
+  const next = async () => { await f.command(""); return /^Next: (.*)$/m.exec(f.notifications.at(-1).message)?.[1] ?? null; };
+  f.before("threshold"); f.fail("threshold", { errorMessage: "Auto-compaction failed: x", stopReason: "length", resumeAtTokens: 928000 });
+  f.fail("threshold", { errorMessage: "Auto-compaction failed: y", stopReason: "length", resumeAtTokens: 950000 });
+  assert.equal(await next(), "automatic attempt when the context reaches 950k · /compact tries now");
+  assert.equal(f.records().length, 1);
 });
 
 test("the back-off size is kept in memory only: shown after the failure, dropped on a model change, a branch change and a new session", async (t) => {

@@ -26,7 +26,7 @@ function reported(input, output) {
   return { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.25 } };
 }
 
-async function fixture(t, { earlier = [], byPath = false, compaction = {} } = {}) {
+async function fixture(t, { earlier = [], later = [], byPath = false, compaction = {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "compaction-host-"));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
@@ -38,7 +38,7 @@ async function fixture(t, { earlier = [], byPath = false, compaction = {} } = {}
   };
   const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: true, keepRecentTokens: KEEP_RECENT_TOKENS, ...compaction }, retry: { enabled: false } });
   const loader = new sdk.DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager: settings,
-    ...(byPath ? { additionalExtensionPaths: [extensionPath] } : { extensionFactories: [...earlier, (pi) => registerCompaction(pi, { stores, clock: () => now, timeZone: "UTC", home: dir })] }),
+    ...(byPath ? { additionalExtensionPaths: [extensionPath] } : { extensionFactories: [...earlier, (pi) => registerCompaction(pi, { stores, clock: () => now, timeZone: "UTC", home: dir }), ...later] }),
     noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
   await loader.reload();
   assert.deepEqual(loader.getExtensions().errors, []);
@@ -51,6 +51,8 @@ async function fixture(t, { earlier = [], byPath = false, compaction = {} } = {}
    * inside a turn, and also when it falls on a turn start that follows an entry without messages.
    */
   let prefixRequests = 0;
+  /** What the model answers to each turn in order: "overflow" is a context overflow error; when empty, a plain answer. */
+  const turnScript = [];
   let turns = 0;
   runtime.registerProvider("compaction-fixture", { api: "openai-completions", apiKey: "fixture-only", baseUrl: "http://fixture.invalid",
     models: [{ id: "scripted", name: "Scripted", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: CONTEXT_WINDOW, maxTokens: 8000 }],
@@ -59,6 +61,11 @@ async function fixture(t, { earlier = [], byPath = false, compaction = {} } = {}
       const message = (text, stopReason, usage) => ({ role: "assistant", content: [{ type: "text", text }], api: model.api, provider: model.provider, model: model.id, usage, stopReason, timestamp: Date.now() });
       if (!JSON.stringify(context).includes("context summarization assistant")) {
         turns += 1;
+        if (turnScript.shift() === "overflow") {
+          const refusal = { ...message("", "error", reported(0, 0)), errorMessage: "prompt is too long: 213462 tokens > 100000 maximum" };
+          queueMicrotask(() => { stream.push({ type: "error", reason: "error", error: refusal }); stream.end(); });
+          return stream;
+        }
         const compacted = JSON.stringify(context.messages).includes(SUMMARY_TEXT.slice(-19));
         const reply = message(`answer ${turns}`, "stop", reported(compacted ? COMPACTED_TOKENS : CONTEXT_TOKENS, 0));
         queueMicrotask(() => { stream.push({ type: "start", partial: reply }); stream.push({ type: "done", reason: "stop", message: reply }); stream.end(); });
@@ -100,7 +107,7 @@ async function fixture(t, { earlier = [], byPath = false, compaction = {} } = {}
   const records = () => manager.getBranch().filter((entry) => entry.type === "custom" && entry.customType === ATTEMPT_TYPE).map((entry) => entry.data);
   const badge = () => { const last = widgets.at(-1); return last === undefined ? null : last(null, PLAIN_THEME).render(80)[0]; };
   const status = async () => { await session.prompt("/compaction"); return notifications.at(-1).message; };
-  return { dir, session, manager, stores, summaries, summaryRequests, prefixRequests: () => prefixRequests, errors, widgets, notifications, records, badge, status, turns: () => turns, advance: (ms) => { now += ms; }, now: () => now };
+  return { dir, session, manager, stores, summaries, summaryRequests, turnScript, prefixRequests: () => prefixRequests, errors, widgets, notifications, records, badge, status, turns: () => turns, advance: (ms) => { now += ms; }, now: () => now };
 }
 
 /** Two finished turns: enough history that a compaction has something to summarise. */
@@ -217,27 +224,90 @@ test("real Pi: an aborted attempt leaves one record marked aborted and no badge"
   assert.deepEqual(f.errors, []);
 });
 
-test("real Pi: an attempt another extension cancels leaves one record marked aborted and no badge", { timeout: 30000 }, async (t) => {
+/** A second extension that sees every end of a failed attempt Pi announces, whether this extension records it or not. */
+function failureObserver() {
+  const failures = [];
+  return { failures, factory: (pi) => { pi.on("session_compact_failed", (event) => { failures.push({ reason: event.reason, aborted: event.aborted, errorMessage: event.errorMessage }); }); } };
+}
+
+test("real Pi: an attempt that began and was then cancelled by another extension leaves one record marked aborted and no badge", { timeout: 30000 }, async (t) => {
   let cancel = true;
-  const f = await fixture(t, { earlier: [(pi) => { pi.on("session_before_compact", () => (cancel ? { cancel: true } : undefined)); }] });
+  // Loaded after this extension: its handler runs after this one saw the attempt begin.
+  const f = await fixture(t, { later: [(pi) => { pi.on("session_before_compact", () => (cancel ? { cancel: true } : undefined)); }] });
   await seed(f);
+  f.advance(2000);
   await assert.rejects(f.session.compact(), /cancelled/);
-  assert.equal(f.summaryRequests.length, 0, "the earlier extension cancelled the attempt");
-  assert.deepEqual(f.records().map((record) => [record.trigger, record.outcome, record.startedAt, record.fromExtension]), [["manual", "aborted", null, false]],
-    "this extension saw only the end of the attempt");
-  // Pi does not hold automatic attempts back after a cancelled one: each check is an attempt, each leaves its record.
-  await f.session.prompt("/compaction at 40%");
-  await f.session.prompt(`${USER_TEXT} third question`);
-  assert.equal(f.summaryRequests.length, 0);
-  assert.ok(f.records().length > 1);
-  assert.ok(f.records().slice(1).every((record) => record.trigger === "threshold" && record.outcome === "aborted" && record.startedAt === null));
-  const cancelled = f.records().length;
+  assert.equal(f.summaryRequests.length, 0, "the other extension cancelled the attempt");
+  assert.deepEqual(f.records().map((record) => [record.trigger, record.outcome, record.startedAt, record.error, record.fromExtension]), [["manual", "aborted", f.now(), null, false]]);
   assert.equal(f.badge(), null);
   assert.deepEqual(f.widgets.filter((content) => content !== undefined), []);
   cancel = false;
   f.summaries.push("stop");
   await f.session.compact();
-  assert.deepEqual(f.records().slice(cancelled).map((record) => [record.trigger, record.outcome]), [["manual", "ok"]]);
+  assert.deepEqual(f.records().map((record) => [record.trigger, record.outcome]), [["manual", "aborted"], ["manual", "ok"]]);
+  assert.deepEqual(f.errors, []);
+});
+
+test("real Pi: an attempt cancelled before this extension saw it begin leaves no record and no badge", { timeout: 30000 }, async (t) => {
+  let cancel = true;
+  const observer = failureObserver();
+  // Loaded before this extension: Pi stops at its cancel, so no session_before_compact reaches this one.
+  const f = await fixture(t, { earlier: [observer.factory, (pi) => { pi.on("session_before_compact", () => (cancel ? { cancel: true } : undefined)); }] });
+  await seed(f);
+  await assert.rejects(f.session.compact(), /cancelled/);
+  assert.deepEqual(observer.failures, [{ reason: "manual", aborted: true, errorMessage: undefined }], "Pi announced the end of it");
+  assert.deepEqual(f.records(), []);
+  assert.equal(f.badge(), null);
+  cancel = false;
+  f.summaries.push("stop");
+  await f.session.compact();
+  assert.deepEqual(f.records().map((record) => [record.trigger, record.outcome]), [["manual", "ok"]]);
+  assert.deepEqual(f.errors, []);
+});
+
+test("real Pi: /compact twice in a row: the refused second one is no attempt", { timeout: 30000 }, async (t) => {
+  const observer = failureObserver();
+  const f = await fixture(t, { earlier: [observer.factory] });
+  await seed(f);
+  f.summaries.push("stop");
+  await f.session.compact();
+  await assert.rejects(f.session.compact(), /Nothing to compact|Already compacted/);
+  assert.equal(f.summaryRequests.length, 1, "Pi asked for no second summary");
+  assert.equal(observer.failures.length, 1, "Pi announced the refusal as a failed compaction");
+  assert.deepEqual([observer.failures[0].reason, observer.failures[0].aborted], ["manual", false]);
+  assert.match(observer.failures[0].errorMessage, /^Compaction failed: (Nothing to compact|Already compacted)/);
+  assert.deepEqual(f.records().map((record) => [record.trigger, record.outcome]), [["manual", "ok"]], "one ok record, no failed one");
+  const status = await f.status();
+  assert.match(status, /^Compaction: ok · next at 83\.6k\nState: ok · last just now · 1 on this branch$/m);
+  assert.match(status, /^Branch: 1 compaction$/m);
+  assert.doesNotMatch(status, /\d failed attempt|^Failed: |attempt failed/m, "no failed attempt in the facts");
+  assert.equal(f.badge(), null);
+  assert.deepEqual(f.widgets.filter((content) => content !== undefined), [], "no badge was shown at any time");
+  assert.deepEqual(f.errors, []);
+});
+
+// Driven as Pi does it: the model answers a turn with a context overflow error, Pi compacts once and
+// retries the turn, the retry overflows again, and Pi gives up without beginning another attempt.
+test("real Pi: overflow recovery that already used its one compaction gives up with no beginning: no record and no badge", { timeout: 30000 }, async (t) => {
+  const observer = failureObserver();
+  const f = await fixture(t, { earlier: [observer.factory] });
+  await seed(f);
+  f.turnScript.push("overflow", "overflow");
+  f.summaries.push("stop");
+  await f.session.prompt(`${USER_TEXT} third question`);
+  assert.equal(f.turns(), 4, "the overflowing turn and its one retry after the compaction");
+  assert.equal(f.summaryRequests.length, 1);
+  assert.equal(observer.failures.length, 1, "Pi announced that it gave up");
+  assert.deepEqual([observer.failures[0].reason, observer.failures[0].aborted], ["overflow", false]);
+  assert.match(observer.failures[0].errorMessage, /recovery failed after one compact-and-retry attempt/);
+  assert.deepEqual(f.records().map((record) => [record.trigger, record.outcome, record.startedAt]), [["overflow", "ok", f.now()]],
+    "the recovery compaction began and is recorded; the giving up is not");
+  assert.equal(f.badge(), null, "the last compaction attempt succeeded");
+  assert.deepEqual(f.widgets.filter((content) => content !== undefined), []);
+  const status = await f.status();
+  assert.match(status, /^State: ok · last just now · 1 on this branch$/m);
+  assert.match(status, /^Branch: 1 compaction$/m);
+  assert.doesNotMatch(status, /\d failed attempt|^Failed: |attempt failed/m, "no failed attempt in the facts");
   assert.deepEqual(f.errors, []);
 });
 

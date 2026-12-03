@@ -51,7 +51,7 @@ export interface SummarySizes {
 
 export interface AttemptRecord {
   version: 1;
-  /** Milliseconds since the epoch; null when the attempt ended before this extension saw it start. */
+  /** Milliseconds since the epoch; null for a success whose beginning this extension did not see. A failure is recorded only with a beginning. */
   startedAt: number | null;
   endedAt: number;
   trigger: Trigger;
