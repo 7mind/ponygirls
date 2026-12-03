@@ -61,13 +61,13 @@ private[clickhouse] object Paged {
 final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, catalog: IndexProfileCatalog, order: ActivityClaimOrderView, clock: Clock) extends ActivityEvaluation(clock) {
   import ChronicleKinds.{Job, JobBy, JobQ, Rev, Src, SrcBy, Target, User}
   private def instant(milliseconds: Long): Instant = Instant.ofEpochMilli(milliseconds)
-  /** The viewing owner: `unauthorized` unless it is an enabled user with a target; `unavailable` when its target is no
-    * profile the store has registered. */
-  private def viewer(view: ReadView, owner: String): QueueSnapshot.Owner = {
+  /** The viewing owner: `unauthorized` unless it is an enabled user with a target; where the read is Activity's own
+    * (`registered`), `unavailable` when its target is no profile the store has registered. */
+  private def viewer(view: ReadView, owner: String, registered: Boolean): QueueSnapshot.Owner = {
     Check(Keys.fits(owner), "unauthorized", "owner disabled")
     val rows = view.getAll(Vector(User.name -> User.key(owner), Target.name -> Target.key(owner)), Nil).rows
     val target = rows(0).map(UserRow.value).filter(_.enabled).flatMap(_ => rows(1)).map(TargetRow.value(_)._2).getOrElse(throw DomainError("unauthorized", "owner disabled"))
-    Check(storage.knownProfiles(target.profile), "unavailable", "index profile has no verified descriptor")
+    Check(!registered || storage.knownProfiles(target.profile), "unavailable", "index profile has no verified descriptor")
     val indexing = storage.ownersIndexing
     QueueSnapshot.Owner(owner, true, target.profile, target.epoch, indexing.allowed, indexing.epoch)
   }
@@ -77,8 +77,8 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
   /** What a read found of the viewer: its collectors' reports, its sources with their heads, the jobs of those
     * sources, and the revisions that the jobs and the heads are of. */
   private final case class Found(viewer: QueueSnapshot.Owner, reports: List[(CollectorProgressUpdate, Instant)], heads: Map[UUID, Int], jobs: Vector[StoredJob], revisions: Map[(UUID, Int), StoredRevision])
-  private def found(view: ReadView, owner: String): Found = {
-    val of = viewer(view, owner)
+  private def found(view: ReadView, owner: String, registered: Boolean = true): Found = {
+    val of = viewer(view, owner, registered)
     val bytes = storage.limits.rowBytes
     val reports = Collectors.of(view, owner).map(kept => kept.report -> kept.received)
     val heads = Paged.all(view, SnapshotTable("heads", SrcBy.name, SrcBy.prefix(owner)), "n1", bytes)(record => Stored.id(SrcBy, Stored.parts(SrcBy, record.text("key"))(1)) -> record.whole("n1").toInt).toMap
@@ -108,6 +108,9 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
     }
     ActivityRows(collectors.toList, jobs, read.reports)
   }
+  /** What the job list and the collectors' union are made of, for the hints of an expression ([[ClickHouseExpressionHints]]):
+    * of an enabled owner whatever its target profile, as PostgreSQL's hints read their corpus. */
+  private[clickhouse] def read(owner: String, now: Instant): ActivityRows = corpus(storage.reading(found(_, owner, registered = false)), now)
   /** The ordinary reads: only of an owner whose target profile this deployment executes. */
   protected def rows(owner: String, now: Instant): ActivityRows = {
     val read = storage.reading(found(_, owner))

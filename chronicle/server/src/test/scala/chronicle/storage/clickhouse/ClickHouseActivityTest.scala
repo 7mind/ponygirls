@@ -142,6 +142,58 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     assertEquals((after.total, after.jobs.map(_.job.id).toSet), (2L, Set(first.jobId, second.get.jobId)))
   }}
 
+  test("the hints of an expression are read with the rows that Activity reads, each read one unit: the archive's of the reader's heads, the collectors' of its reports and of its heads, the jobs' of the job list in its scope and under its collector; a candidate's fold begins with the prefix's, and only an enabled user is answered") { ClickHouseFixture { fixture =>
+    val (storage, wire) = measured(fixture, fixture.limits)
+    val at = Instant.parse("2026-10-26T12:00:00Z")
+    val clock = Clock.fixed(at, ZoneOffset.UTC)
+    val hints = new ClickHouseExpressionHints(storage, activity(storage, clock), clock)
+    def of(project: String, namespace: String): IngestRequest = { val request = Fixtures.snapshot(); request.copy(source = request.source.copy(collectorNamespace = namespace, producerSessionId = s"session of $project"), metadata = request.metadata.copy(project = Some(project))) }
+    // a: a source of two revisions (the older one's job ended superseded) and a source of one; b: a source of its own.
+    val first = of("Alpha", "host/one")
+    storage.ingest("a", first)
+    storage.ingest("a", again(first, 1).copy(metadata = first.metadata.copy(project = Some("alpine"))))
+    storage.ingest("a", of("beta", "host/two"))
+    storage.ingest("a", of("Zulu", "host/two"))
+    storage.ingest("b", of("private", "host/b"))
+    storage.fail(storage.claim(catalog.knownProfiles, ClaimScope.Owner("a"), 300).get, "model-timeout", IndexingStage.Embedding)
+    val (archive, collectors) = (ExpressionHintTarget.Archive(), ExpressionHintTarget.ActivityCollectors())
+    def jobs(scope: ActivityJobScope, collector: Option[String] = None): ExpressionHintTarget = ExpressionHintTarget.ActivityJobs(scope, collector)
+    def values(reader: String, target: ExpressionHintTarget, field: HintField, prefix: String = ""): List[String] = { val read = hints.read(reader, target, Some(field), prefix, 20); assertEquals((read.observedAt, read.truncated), (at, false)); read.values }
+    // The archive offers what the heads hold: not an older revision's project, not another owner's.
+    assertEquals((values("a", archive, HintField.Project), values("a", archive, HintField.Project, "AL"), values("a", archive, HintField.User), values("b", archive, HintField.Project)), (List("alpine", "beta", "Zulu"), List("alpine"), List("a"), List("private")))
+    // The job list offers every job's own revision's, in its scope and under its collector.
+    assertEquals(values("a", jobs(ActivityJobScope.All), HintField.Project), List("Alpha", "alpine", "beta", "Zulu"))
+    assertEquals((values("a", jobs(ActivityJobScope.Current), HintField.Project), values("a", jobs(ActivityJobScope.Historical), HintField.Project), values("a", jobs(ActivityJobScope.All, Some("host/two")), HintField.Project)),
+      (List("alpine", "beta", "Zulu"), List("Alpha"), List("beta", "Zulu")))
+    assertEquals((values("a", jobs(ActivityJobScope.Current), HintField.Reason), values("a", jobs(ActivityJobScope.Historical), HintField.Reason), values("a", jobs(ActivityJobScope.All), HintField.Reason, "MODEL")),
+      (List("model-timeout"), List(Jobs.supersededRevision), List("model-timeout")))
+    assertEquals((values("a", jobs(ActivityJobScope.All), HintField.Profile), values("a", jobs(ActivityJobScope.All), HintField.Collector)), (List(config.profile), List("host/one", "host/two")))
+    // The collectors: the heads' namespaces until a report names a collector they are under; its time in microseconds.
+    assertEquals(values("a", collectors, HintField.Collector), List("host/one", "host/two"))
+    new ClickHouseCollectorProgress(storage).update("a", CollectorProgressUpdate("host", 1, UUID.randomUUID(), CollectorPhase.Uploading, at.toString, CollectorCounters(1, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 7L), 100L, 90L, Some(10L), None), at.minusSeconds(60))
+    assertEquals((values("a", collectors, HintField.Collector), values("a", collectors, HintField.After), values("a", jobs(ActivityJobScope.All, Some("host")), HintField.Project)), (List("host"), List("2026-10-26T11:59:00.000000Z"), List("Alpha", "alpine", "beta", "Zulu")))
+    // Each read is one unit: the reader's row and the rows of its values in one state.
+    def cost(what: String, expected: List[String])(read: => Any): Unit = {
+      val sent = statements(wire)(read)
+      val started = System.nanoTime(); read; val millis = (System.nanoTime() - started) / 1000000
+      println(s"chronicle-clickhouse cost: $what: ${sent.size}: ${sent.map(_.name).mkString(", ")}; answered ${sent.map(_.answered).sum} bytes; $millis ms (one run; load ${java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')})")
+      assertEquals(sent.map(_.name), expected, what)
+    }
+    val page = "statement: a page of rows"
+    cost("ExpressionHintStore.read, the archive's projects", List("opening read", "key of ch.user", page, "several reads"))(values("a", archive, HintField.Project))
+    cost("ExpressionHintStore.read, the job list's reasons", List("opening read", "several reads", "range of ch.collector", page, page, "several reads"))(values("a", jobs(ActivityJobScope.All), HintField.Reason))
+    cost("ExpressionHintStore.read, no field", List("opening read", "key of ch.user"))(assertEquals(hints.read("a", archive, None, "", 20), HintValues(at, Nil, false)))
+    // A value too long to be offered is left out, and the read tells that it left one out.
+    val long = of("gamma", "host/two")
+    storage.ingest("a", long.copy(metadata = long.metadata.copy(gitBranch = Some("b" * 600))))
+    assertEquals(hints.read("a", archive, Some(HintField.Branch), "", 20), HintValues(at, List("main"), true))
+    assertEquals(hints.read("a", archive, Some(HintField.Branch), "m", 20), HintValues(at, List("main"), false))
+    // Only an enabled user is answered, whatever is asked.
+    store(storage).disable("b")
+    List[() => Any](() => hints.read("b", archive, Some(HintField.Project), "", 20), () => hints.read("b", archive, None, "", 20), () => hints.read("b", collectors, Some(HintField.Collector), "", 20),
+      () => hints.read("nobody", jobs(ActivityJobScope.All), Some(HintField.Reason), "", 20)).foreach(read => assertEquals(intercept[DomainError](read()).code, "unauthorized"))
+  }}
+
   test("what Activity's reads cost: the viewer and its target, its collectors, a page of its heads and one of its jobs, and the revisions' rows by key; a claim-order read adds the owners, the queue's index and the rows of the other owners' unfinished jobs and of their sources") { ClickHouseFixture { fixture =>
     val (storage, wire) = measured(fixture, fixture.limits)
     (0 until 5).foreach(_ => storage.ingest("a", Fixtures.snapshot())); (0 until 3).foreach(_ => storage.ingest("b", Fixtures.snapshot()))
