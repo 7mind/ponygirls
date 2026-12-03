@@ -352,6 +352,8 @@ export default function (pi: ExtensionAPI): void {
       }),
       // Each worker launch reads the governing session's compaction settings for the worker's model.
       workerCompaction: (model) => readParentCompaction({ cwd: binding.cwd, agentDir, projectTrusted: binding.projectTrusted }, model),
+      // Each worker launch is told the governing session's trust in its project as last recorded here.
+      workerProjectTrusted: () => binding.projectTrusted,
       governingRegistry: () => {
         if (!binding.governingActive || !binding.governingBaseCtx) return null;
         const base = binding.governingBaseCtx;
