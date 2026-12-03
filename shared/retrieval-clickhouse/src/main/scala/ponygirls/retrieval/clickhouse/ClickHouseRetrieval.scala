@@ -125,16 +125,19 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
   private val layoutFound = new AtomicBoolean(false)
   /** A head below which the queue of this index's profile holds no row, now and from now on ([[Queue]] says why a
     * bound that was once true stays true): a claim declares the queue from it on. 0 until a unit of [[units]] with
-    * a claim has ended well: then the claim reads the whole queue, once. It is what this object has seen and is
+    * a claim, or the look of the store's own claim, has ended well: then the claim reads the whole queue, once. It is
+    * what this object has seen and is
     * kept nowhere else; another object over the same namespace has its own. It is the head of the oldest row that
     * is left: while a job stays unfinished (its owner refuses, its source expired and was not purged, it fails on
     * every attempt), the bound stays at that job's row, and every claim reads all that was put after it, with every
-    * version the table still holds. */
+    * version the table still holds. The look of the store's own claim reads the same, in a unit that only reads. */
   private[clickhouse] def floor: Long = queueFloor.get
   /** Whether a unit of [[units]] that ended well found the namespace laid out as this binary writes it. */
   private[clickhouse] def verified: Boolean = layoutFound.get
   /** Takes what a unit found once the unit has ended well: only then is the state it read, with what it wrote, a state
-    * of the store. A unit that failed may have read its own deletes, which no other unit will ever see. */
+    * of the store. A unit that failed may have read its own deletes, which no other unit will ever see. A unit that
+    * only reads found it at its snapshot, which is a state of the store whatever committed meanwhile: an older state
+    * than a later unit's, perhaps, so the greater of two bounds is kept. */
   private[clickhouse] def keep(found: Learned): Unit = {
     found.floor.foreach(head => queueFloor.accumulateAndGet(head, (held, seen) => math.max(held, seen)))
     if (found.laidOut) layoutFound.set(true)
@@ -185,13 +188,28 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
     * the writers' queue. A unit with a claim that ended well leaves this object what it found of the queue
     * ([[floor]]) and of the namespace's layout, so the next claim reads less.
     *
+    * '''The store's own claim''' (`RetrievalStore.claim`, the indexing worker's poll) looks before it claims. A unit
+    * that only reads asks what a claim asks first ([[RetrievalViews.due]]: the claim's refusals, then the claim's
+    * statement over the queue, at that unit's snapshot and the server's clock of its opening read) and leaves this
+    * object what it found, as a unit with a claim does. Where it found no job due, the call answers None: it sent
+    * nothing through the writers' queue, whatever the queue holds, and waited for no unit that writes. Where it found
+    * one, a unit that writes makes `claim`, which decides again at its own state: it takes the first due job by id
+    * that it finds itself, which is another one when the job the look found was claimed, finished or withdrawn
+    * meanwhile, or none. So a claim costs the look more than a claim in a unit of the caller does (an opening read
+    * and the statement, outside the queue), and nothing is ever claimed on what the look saw. A job that becomes due
+    * after the look's opening read is found by the next call.
+    *
     * Failures. The four classes every storage port names reach the caller as the engine raises them
     * (`ponygirls.storage.StorageFailure`). The engine's `lease-ended` is no failure of the store: a unit that relied on
     * a claim's lease was refused because the lease had ended, and it fails `stale-claim`. The engine's
     * `store-unavailable` and `store-fault` and the failures of its admission are passed on as they are; nothing of such
     * a unit exists, which is more than the port's "outcome unknown" demands of a caller. `failureCode` names all of
     * them. */
-  def units(engine: ClickHouseEngine): RetrievalStore = {
+  def units(engine: ClickHouseEngine): RetrievalStore = units(engine, IO.unit)
+  /** [[units]] with an effect between the two units of a claim that found a job due: it runs after the look has
+    * ended and before the unit that writes is asked for, and not at all where the look found none. A service's store
+    * has none; the suites put another writer there. */
+  private[clickhouse] def units(engine: ClickHouseEngine, found: IO[Unit]): RetrievalStore = {
     val index = this
     new RetrievalStore {
       def namespace: String = index.namespace
@@ -201,7 +219,13 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
         (work(unit), unit)
       }.map { (result, unit) => index.keep(unit.learned); result }.adaptError(ClickHouseRetrieval.refused)
       def read[A](work: RetrievalReads => A): IO[A] = engine.read(view => work(index.reads(view))).adaptError(ClickHouseRetrieval.refused)
-      def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = unit(_.claim(leaseSeconds, now))
+      def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = engine.read { view =>
+        val look = new RetrievalViews(index, view)
+        (look.due(leaseSeconds, now), look.learned)
+      }.adaptError(ClickHouseRetrieval.refused).flatMap { (due, learned) =>
+        index.keep(learned)
+        if (due) found *> unit(_.claim(leaseSeconds, now)) else IO.pure(None)
+      }
       def failureCode(error: Throwable): Option[String] = error match {
         case failure: StorageFailure => Some(failure.failureClass.code)
         case failure: ClickHouseFailure => Some(failure.code)
