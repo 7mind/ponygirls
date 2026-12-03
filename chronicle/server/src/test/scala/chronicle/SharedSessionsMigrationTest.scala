@@ -395,27 +395,36 @@ FOR EACH ROW WHEN (
     assertEquals((exit,lines.takeRight(2)),(3,List("DOWN034.missing|public.ponygirls_account_sessions","DOWN034.result|refused-missing-objects")),lines.mkString("\n"))
   }}
 
-  test("down-034 takes back only the view that migration 034 left: another view under the name, with every table of the move there, is refused in every mode with exit 3 before a plan is offered, and nothing changes: a view of other columns, one with the column and another text, one with the text and a second column; a view put there between the preflight and the apply's lock is refused inside the apply's transaction and stays, with the sessions, the triggers and the ledger row") { OwnedDatabase.created("shared_sessions") { config => service(config) { db =>
+  test("down-034 takes back only the view that migration 034 left, which it knows from the catalog and without running a view's query: another view under the name, with every table of the move there, is refused in every mode with exit 3 before a plan is offered, and nothing changes: a view of other columns, one with the column and another text, one with the text and a second column, one that gives the migration's text from another query, and one whose query advances a sequence, which stays where it was; a view put there between the preflight and the apply's lock is refused inside the apply's transaction and stays, its query not run, with the sessions, the triggers and the ledger row") { OwnedDatabase.created("shared_sessions") { config => service(config) { db =>
     db.initialize()
     val auth=new Auth(db,config)
     assert(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2.nonEmpty)
     val database=OwnedDatabase.name(config)
+    // A sequence that a view's query advances when the view is evaluated: an advance survives any rollback, so the
+    // sequence shows whether the script ran the query of a view it then refused.
+    db.transaction(c => exec(c,"CREATE SEQUENCE shared_sessions_evaluated"))
+    val evaluating="CREATE VIEW ch_sessions AS SELECT nextval('shared_sessions_evaluated')::text AS moved"
     /** What the script must leave alone: what is under the name with its columns, the ledger row, Chronicle's triggers on
-      * the library's table and its sessions, and that no table of the earlier release is there. */
+      * the library's table and its sessions, and that no table of the earlier release is there; and whether the
+      * sequence was ever advanced. */
     def state()=db.transaction(c => (kindUnder(c),Sql.rows(c,"SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid='ch_sessions'::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum")(_.getString(1)),
-      ledger(c),triggersOf(c,"ponygirls_account_sessions").map(_._1),Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1))))
-    assertEquals(state(),(Some("v"),List("moved"),true,triggers,Some(1)))
+      ledger(c),triggersOf(c,"ponygirls_account_sessions").map(_._1),Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1)),
+      Sql.one(c,"SELECT is_called FROM shared_sessions_evaluated")(_.getBoolean(1))))
+    assertEquals(state(),(Some("v"),List("moved"),true,triggers,Some(1),Some(false)))
     assertEquals(down(config)._2.last,"DOWN034.result|preflight-complete")
     val modes=List(Nil,List("mode"->"dry-run"),List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->"0"))
     List("CREATE VIEW ch_sessions AS SELECT 'x'::text AS other" -> List("other"),
       "CREATE VIEW ch_sessions AS SELECT 'x'::text AS moved" -> List("moved"),
-      s"CREATE VIEW ch_sessions AS SELECT '$view'::text AS moved, 1 AS more" -> List("moved","more")).foreach { (another,columns) =>
+      s"CREATE VIEW ch_sessions AS SELECT '$view'::text AS moved, 1 AS more" -> List("moved","more"),
+      evaluating -> List("moved"),
+      // The migration's text as the row, from a query that is not the migration's: the definition decides, not the row.
+      s"CREATE VIEW ch_sessions AS SELECT format('%s','$view') AS moved" -> List("moved")).foreach { (another,columns) =>
       db.transaction(c => exec(c,"DROP VIEW ch_sessions",another))
-      assertEquals(state(),(Some("v"),columns,true,triggers,Some(1)))
+      assertEquals(state(),(Some("v"),columns,true,triggers,Some(1),Some(false)))
       modes.foreach { variables =>
         val (exit,lines)=down(config,variables*)
         assertEquals((exit,lines),(3,List(s"DOWN034.database|$database","DOWN034.result|refused-another-view")),s"$another $variables")
-        assertEquals(state(),(Some("v"),columns,true,triggers,Some(1)),s"$another $variables")
+        assertEquals(state(),(Some("v"),columns,true,triggers,Some(1),Some(false)),s"$another $variables: nothing changed, and the view's query was not run")
       }
     }
     // The view of 034 again, as its migration leaves it; its preflight offers a plan.
@@ -432,11 +441,11 @@ FOR EACH ROW WHEN (
       val pid=Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get
       val applying=Future(down(config,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->printed(preflight)("DOWN034.plan")))(scala.concurrent.ExecutionContext.global)
       McpTestFixtures.await(IO.blocking(db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)(_.getInt(1)).get)))(_>=1).unsafeRunSync()
-      exec(holder,"DROP VIEW ch_sessions","CREATE VIEW ch_sessions AS SELECT 'x'::text AS other")
+      exec(holder,"DROP VIEW ch_sessions",evaluating)
       holder.commit()
       val (exit,lines)=Await.result(applying,30.seconds)
       assertEquals((exit,lines.last),(3,"DOWN034.result|refused-another-view"),lines.mkString("\n"))
-      assertEquals(state(),(Some("v"),List("other"),true,triggers,Some(1)))
+      assertEquals(state(),(Some("v"),List("moved"),true,triggers,Some(1),Some(false)),"refused inside the transaction, and the view's query was not run there either")
     } finally { try holder.rollback() finally holder.close() }
   }}}
 }
