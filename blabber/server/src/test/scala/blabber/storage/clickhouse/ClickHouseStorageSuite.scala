@@ -583,7 +583,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
     val limits = Fixtures.limits.copy(bodyBytes = 1024, recipients = 2, participantsPerRoom = 4)
     val row = MessageWeight.row(limits.bodyBytes, limits.participantsPerRoom, limits.recipients)
     val seqs = (1 to 19).toVector
-    assertEquals((row, serving(9 * row, limits).messagePage), (10020L, 9))
+    assertEquals(row, 10020L)
     run(answering(9 * row, limits).use { (engine, storage) =>
       for {
         room <- heaviest(engine, storage, limits.recipients)
@@ -599,6 +599,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
             view.rooms(reader, Start, 1000).map(_.reading), view.chatMessages(room.room, None, 0, SearchService.ProjectionBatch).map(_.seq))
         }
         _ = assertEquals(read, (Some(seqs), Some(seqs), Some(seqs -> 0), Vector(Some(Reading(0, 19, 0))), seqs))
+        _ = assertEquals(serving(9 * row, limits).messagePage, 9, "each of them in pages of nine")
       } yield ()
     })
   }
