@@ -92,8 +92,9 @@ def registrations(contract, where):
     for marker in ('\nfinal class ', '\nclass '):
         if marker in body:
             body = body[:body.index(marker)]
+    # The parts are an expression: a list of parts, or a list with further parts (`worked++List(StorePart.Accounts)*`).
     by_part = [(sorted(set(re.findall(r'StorePart\.(\w+)', parts))), name, bool(interpolated))
-               for parts, interpolated, name in re.findall(r'\bon\(([^)]*)\)\((s?)"((?:[^"\\]|\\.)*)"', body)]
+               for parts, interpolated, name in re.findall(r'\bon\(((?:[^()]|\([^()]*\))*)\)\((s?)"((?:[^"\\]|\\.)*)"', body)]
     plain = len(re.findall(r'(?m)^\s*(?:\w+(?:\.\w+)*\.foreach \{ \w+ => )?test\(s?"', body))
     return by_part, plain
 

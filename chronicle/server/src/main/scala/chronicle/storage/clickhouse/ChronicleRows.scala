@@ -148,20 +148,27 @@ private[clickhouse] object Measure {
   }
 }
 
+/** A source's published generation as the source's row names it: the generation, its revision, and its lineage and
+  * version. The row repeats them so that the first statement of a read gives the session's view, a switch finds the
+  * lineage it replaces and the reuse of accepted work finds the published lineage, each without a second read. */
+private[clickhouse] final case class PublishedGeneration(generation: UUID, revision: Int, lineage: UUID, version: Int)
 /** A source as the store keeps it ([[ChronicleKinds.Src]]): its owner, the digest of its source key, its head revision
-  * and the epoch that revision is in, its published generation (none before a publication, slice A3) and whether it
-  * was purged. Written with its first revision and at every head switch. */
-private[clickhouse] final case class StoredSource(id: UUID, owner: String, key: String, head: Int, epoch: UUID, published: Option[UUID], tombstone: Boolean)
+  * and the epoch that revision is in, its published generation (none before a publication's switch) and whether it
+  * was purged. Written with its first revision, at every head switch and at every switch of a publication. */
+private[clickhouse] final case class StoredSource(id: UUID, owner: String, key: String, head: Int, epoch: UUID, published: Option[PublishedGeneration], tombstone: Boolean)
 private[clickhouse] object SrcRow extends RowCodec[StoredSource] {
   import Stored.*
   val kind: Kind = ChronicleKinds.Src
+  private def published(value: PublishedGeneration): Json = Json.obj("generation" -> Json.fromString(value.generation.toString), "revision" -> Json.fromInt(value.revision),
+    "lineage" -> Json.fromString(value.lineage.toString), "version" -> Json.fromInt(value.version))
   def row(source: StoredSource): Row = Row(kind.name, kind.key(source.id), Json.obj("owner" -> Json.fromString(source.owner), "key" -> Json.fromString(source.key),
-    "head" -> Json.fromInt(source.head), "epoch" -> Json.fromString(source.epoch.toString), "published" -> maybe(source.published.map(_.toString)),
+    "head" -> Json.fromInt(source.head), "epoch" -> Json.fromString(source.epoch.toString), "published" -> source.published.fold(Json.Null)(published),
     "tombstone" -> Json.fromBoolean(source.tombstone)).noSpaces, Columns.empty.copy(s1 = source.owner, n1 = source.head.toLong))
   def value(row: Row): StoredSource = {
     val body = fields(kind, row.body)
-    StoredSource(id(kind, row.key), body.text(kind, "owner"), body.text(kind, "key"), body.number(kind, "head"), body.id(kind, "epoch"),
-      body.maybeText(kind, "published").map(id(kind, _)), body.flag(kind, "tombstone"))
+    val published = body("published").filterNot(_.isNull).map(_.asObject.getOrElse(broken(kind))).map(of =>
+      PublishedGeneration(of.id(kind, "generation"), of.number(kind, "revision"), of.id(kind, "lineage"), of.number(kind, "version")))
+    StoredSource(id(kind, row.key), body.text(kind, "owner"), body.text(kind, "key"), body.number(kind, "head"), body.id(kind, "epoch"), published, body.flag(kind, "tombstone"))
   }
 }
 

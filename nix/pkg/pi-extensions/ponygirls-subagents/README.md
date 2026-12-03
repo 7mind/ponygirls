@@ -808,7 +808,16 @@ for the entire panel, then combines findings in reviewer declaration order
 (with reviewer attribution, including overlapping finding IDs). Every reviewer
 must approve for a gate to pass; any execution/protocol error produces
 `gate_error`, otherwise any blocked verdict produces `gate_blocked`, otherwise
-any revision request triggers one combined repair. The round limit counts
+any revision request triggers one combined repair. An approval may omit
+`blockers` or send an empty list (it is recorded without the key either way);
+an approval with a non-empty list, or with `blockers` that is not a list, is a
+protocol error (`approve must not carry blockers`). So are two forms of the
+fields the gate keeps beside the verdict: an approval or a revision whose
+`reason` is present and is not a string (`reason must be a string`), and a
+blocked verdict whose `advisories` do not pass the check that an approval's
+advisories pass (that check's message, for example `advisories must be an
+array`, `finding.id must be nonempty` or `evidence ref … does not resolve to
+the candidate view`). The round limit counts
 **candidates**, not individual reviewers. Checks run once before the panel and
 are rechecked once on unanimous approval.
 
@@ -848,6 +857,15 @@ all reviews finish, so queued tasks cannot change it under the reviewers.
 `reviewCount`. After the task settles, `view=reviews` returns the concatenated,
 attributed structured verdicts and failure diagnostics from **every round**,
 including blockers, advisories, blocked reasons and missing prerequisites.
+Each verdict is printed as JSON, as the gate recorded it. Beside the findings
+it holds what else the reviewer submitted: of an approval and of a revision
+the answer text (`reason`), unchanged, as the last key; of a blocked verdict
+its `advisories`, as the last key. An empty text or an empty list is recorded
+as none, without the key. Both are shown here only: the repair message a
+writer receives and the findings shown to the reviewers of the next round hold
+neither. A verdict recorded before the gate kept the two has neither key, and
+nothing is added to it when the journal is read: for such a record the absence
+does not say that the reviewer gave none.
 `task_run_id` selects an older run. Like result text, review text is paged using
 `offset` / `length`; follow `nextOffset` until `null` to receive everything.
 Reports are not cut at the main agent's `result_limit`, fit the tool's output
