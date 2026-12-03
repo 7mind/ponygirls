@@ -342,6 +342,14 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     statements of both reads end after the admitted read's 5 seconds whatever the budget, as PostgreSQL's adapters
     bound theirs, and a statement that the server ended is answered `deadline`. A cursor of Find is of the storage's
     instance, as PostgreSQL's reader has its own.
+  - **`CollectorProgressStore`** (`ClickHouseCollectorProgress`): `ch.collector`, a row for each of an owner's
+    collectors: the report as it came and when it was received, the sequence in `n1`. A report is one unit that may
+    write: the owner's user row and the collector's row in one statement; `unauthorized` unless the owner is an
+    enabled user; a report whose sequence is not above the kept one is acknowledged with the kept sequence and
+    writes nothing, so its unit sends no block; a collector the owner does not have is counted in by one statement
+    more, which answers a number, and refused beyond a hundred. The count and the row are of one head: between two
+    engines the second of two reports that would each make an owner's hundredth collector is refused for the other
+    writer and, made again, finds a hundred. No other unit writes the row; Activity reads it in the unit of its read.
   - **`ClaimedMessages`** (`StagedMessages`): what a claim reads of its revision's messages, each read a unit of its
     own, with `StoredMessages`' batches and bounds; `stale-claim` once the revision's segments are gone. A claim hands
     it out, with the binding id of the revision's row.
@@ -446,6 +454,8 @@ on a shared host whose 1-minute load was 33 to 37: they show the order and no mo
 | `loadPartial`, a partial found | 1, reading | 3: the 2, the kept parts from their stage | 45 ms (load 95) |
 | `windowWork` that takes another run's work by reference | 1 reading, 1 writing | 9: 4 (the authority with the content hash's rows, the checkpoint the newest names, its value); a unit of 5 that decides again (the value is not read twice) and puts the reference | 109 ms (load 95) |
 | `discardCheckpoints`, a window's two embedding parts | 1 reading, 1 writing | 8: 2 and each part's value, held to its hash outside the writers' queue; a unit of 4 | 107 ms (load 95) |
+| `CollectorProgressStore.update`: a collector the owner did not have; a newer report; a repeat or an older report | 1, writing | 5: the opening read, the user's row and the collector's in one statement, the owner's count, the block of 1 row, its read-back; 4 for a collector the owner has; 2 and no block for a report that is not newer | 154 ms; 115 ms; 58 ms (load 54) |
+| `CollectorProgressStore.status` | 1, reading | 2: the opening read, the range of the owner's collectors | 34 ms (load 54) |
 | a window with one embedding part, annotation continuations off (`windowWork`, `reserveAnnotation`, `checkpoint`; `windowWork`, `authorizeModelDispatch`, `checkpoint`; `progress`) | 3 reading, 4 writing | 24: 3 × 2, 4 × 4, 2 staged values; 10 row versions. The design's 4.1 expected 1 + 2E reads and 3 + E units for E embedding parts: so built | |
 
 **What Find and the context answer** (`ClickHouseFindTest`: the bytes of the answers, and the server's own count
