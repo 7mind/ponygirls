@@ -315,7 +315,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     yield ()
   }}
 
-  test("an account 503 raised outside the dispatcher carries no Retry-After, except on the sign-in route") { run { f =>
+  test("an account 503 raised outside the dispatcher carries Retry-After, on the sign-in route and on every other") { run { f =>
     val h = app(f)
     val file = ownerFile(f)
     for
@@ -328,7 +328,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       _ <- IO.blocking(Files.writeString(file,original))
       restored <- h.app.run(withCookie(request(Method.GET,Root),cookie))
       _ <- IO {
-        answers.zip(Vector(None,None,Some("5"))).foreach { case ((status,body,response),retry) =>
+        answers.zip(Vector(Some("5"),Some("5"),Some("5"))).foreach { case ((status,body,response),retry) =>
           assert(status == 503 && body == failure("unavailable"),s"unavailable: status $status")
           assert(headerValues(response,"Retry-After") == retry.toList,"Retry-After differs")
         }
