@@ -1,0 +1,153 @@
+-- Rollback of the browser sessions' move, migration 034 (docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md, 4.4).
+-- Run by an operator with the server stopped, before the release before 034 is started: that release cannot start on a
+-- moved database (its start fails at the view which migration 034 leaves under the name ch_sessions). This script drops the
+-- view and makes ch_sessions again as that release has it, with its three triggers; copies back every session that the
+-- shared account table holds and that is valid by the rows alone, each with its end: its owner enabled in ch_users, its
+-- password identity the SHA-256 of that owner's ch_users.credential, its end not passed; then deletes every session from
+-- ponygirls_account_sessions and drops Chronicle's three triggers on that table and the ledger row 34.
+-- Not copied back, and so ended: a session of a disabled owner, a session whose password identity is not its owner's
+-- credential's (the shared account library holds both dead; the earlier release judges a session by its row alone and would
+-- take it for valid), and a session past its end. The shared account tables, their fingerprints and their columns stay: the
+-- earlier release does not read them. Because ponygirls_account_sessions is left empty and the ledger row is gone, nothing
+-- waits there to come back: a later start of this release moves the sessions that the earlier release holds then, those
+-- copied back among them.
+--   psql -X -q -v ON_ERROR_STOP=1 [-v mode=preflight] -f chronicle/scripts/down-034-shared-sessions.sql    (read-only; prints the plan)
+--   psql -X -q -v ON_ERROR_STOP=1 -v mode=dry-run -f …    (every change, then ROLLBACK)
+--   psql -X -q -v ON_ERROR_STOP=1 -v mode=apply -v apply_irreversible=yes -v confirm_database=<name> -v expect_plan=<token> -f …
+-- Prints `DOWN034.<key>|<value>` lines, which carry counts and never a row, an owner or a digest; the last line is
+-- `DOWN034.result|<outcome>`. `absent`: ch_sessions is not the view of migration 034 (the move has not run here, or the
+-- earlier release's table is there), nothing to do. Any refusal happens before the first change and exits 3. One
+-- transaction: a cut run changed nothing; run the preflight again.
+-- Tested by chronicle/server/src/test/scala/chronicle/SharedSessionsMigrationTest.scala.
+\set ON_ERROR_STOP on
+\pset pager off
+\pset format unaligned
+\pset tuples_only on
+\pset fieldsep '|'
+\if :{?mode}
+\else
+\set mode preflight
+\endif
+\if :{?apply_irreversible}
+\else
+\set apply_irreversible no
+\endif
+\if :{?confirm_database}
+\else
+\set confirm_database ''
+\endif
+\if :{?expect_plan}
+\else
+\set expect_plan ''
+\endif
+SET search_path = pg_catalog, public;
+SET statement_timeout = 0;
+SET lock_timeout = '5s';
+SELECT :'mode' IN ('preflight', 'dry-run', 'apply') AS d_known, :'mode' = 'preflight' AS d_preflight, :'mode' = 'apply' AS d_apply,
+  coalesce((SELECT c.relkind = 'v' FROM pg_class c WHERE c.oid = to_regclass('public.ch_sessions')), false) AS d_present,
+  current_database() AS d_database \gset
+\if :d_known
+\else
+\echo DOWN034.result|refused-unknown-mode
+DO $$ BEGIN RAISE EXCEPTION 'down-034 refused: mode is preflight, dry-run or apply'; END $$;
+\endif
+\echo DOWN034.database|:d_database
+\if :d_present
+\else
+\echo DOWN034.result|absent
+\quit
+\endif
+-- What the move's view stands on: without one of them this is not a database that migration 034 left.
+SELECT coalesce(string_agg(name, ',' ORDER BY name), '') AS d_missing FROM (VALUES ('public.ponygirls_account_sessions'), ('public.ch_users'), ('public.ch_schema_migrations'),
+  ('public.ch_security_epoch')) required(name) WHERE to_regclass(name) IS NULL \gset
+SELECT :'d_missing' <> '' AS d_incomplete \gset
+\if :d_incomplete
+\echo DOWN034.missing|:d_missing
+\echo DOWN034.result|refused-missing-objects
+DO $$ BEGIN RAISE EXCEPTION 'down-034 refused before any change: a table that the move of migration 034 stands on is missing'; END $$;
+\endif
+\if :d_preflight
+BEGIN TRANSACTION READ ONLY ISOLATION LEVEL REPEATABLE READ;
+\else
+BEGIN;
+LOCK TABLE public.ch_users IN SHARE MODE;
+LOCK TABLE public.ponygirls_account_sessions IN ACCESS EXCLUSIVE MODE;
+\endif
+-- One instant judges every end, here and in the copy below.
+SELECT clock_timestamp() AS d_at \gset
+WITH judged AS (
+  SELECT s.id, coalesce(u.enabled, false) AS enabled,
+    u.id IS NOT NULL AND s.password_identity = encode(sha256(convert_to(u.credential, 'UTF8')), 'hex') AS own_identity,
+    s.expires_at IS NOT NULL AND s.expires_at <= :'d_at'::timestamptz AS ended
+  FROM public.ponygirls_account_sessions s LEFT JOIN public.ch_users u ON u.id = s.owner)
+SELECT count(*) AS d_held,
+  count(*) FILTER (WHERE enabled AND own_identity AND NOT ended) AS d_copied,
+  count(*) FILTER (WHERE NOT enabled) AS d_disabled,
+  count(*) FILTER (WHERE enabled AND NOT own_identity) AS d_identity,
+  count(*) FILTER (WHERE enabled AND own_identity AND ended) AS d_ended,
+  -- The plan token binds every held session, by its id and how it is judged, and the counts.
+  md5(concat_ws('|', coalesce(string_agg(concat_ws(':', id, enabled, own_identity, ended), ',' ORDER BY id), ''), count(*))) AS d_rows
+FROM judged \gset
+SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.ponygirls_account_sessions'::regclass AND NOT tgisinternal
+    AND tgname IN ('ch_security_sessions', 'ch_security_session_update', 'ch_security_truncate')) AS d_triggers,
+  (SELECT count(*) FROM public.ch_schema_migrations WHERE version = 34) AS d_ledger \gset
+SELECT md5(concat_ws('|', :'d_rows', :d_held, :d_copied, :d_disabled, :d_identity, :d_ended, :d_triggers, :d_ledger)) AS d_plan \gset
+\echo DOWN034.sessions.held|:d_held
+\echo DOWN034.sessions.copied_back|:d_copied
+\echo DOWN034.sessions.not_copied.disabled_owner|:d_disabled
+\echo DOWN034.sessions.not_copied.identity_not_the_owners|:d_identity
+\echo DOWN034.sessions.not_copied.past_their_end|:d_ended
+\echo DOWN034.triggers|:d_triggers
+\echo DOWN034.ledger|:d_ledger
+\echo DOWN034.plan|:d_plan
+\if :d_preflight
+ROLLBACK;
+\echo DOWN034.result|preflight-complete
+\quit
+\endif
+\if :d_apply
+SELECT :'apply_irreversible' = 'yes' AND :'confirm_database' = current_database() AND :'expect_plan' = :'d_plan' AS d_confirmed \gset
+\if :d_confirmed
+\else
+ROLLBACK;
+\echo DOWN034.result|refused-unconfirmed
+DO $$ BEGIN RAISE EXCEPTION 'down-034 refused before any change: apply needs apply_irreversible=yes, confirm_database=<this database> and expect_plan=<the preflight plan>'; END $$;
+\endif
+\endif
+DROP VIEW public.ch_sessions;
+-- As the release before 034 has it: 001.sql, with the end nullable (020), and the triggers of 009 and 020.
+CREATE TABLE public.ch_sessions(hash text PRIMARY KEY, owner text NOT NULL REFERENCES public.ch_users(id), expires timestamptz);
+INSERT INTO public.ch_sessions(hash, owner, expires)
+SELECT s.digest, s.owner, s.expires_at
+FROM public.ponygirls_account_sessions s JOIN public.ch_users u ON u.id = s.owner
+WHERE u.enabled AND s.password_identity = encode(sha256(convert_to(u.credential, 'UTF8')), 'hex')
+  AND (s.expires_at IS NULL OR s.expires_at > :'d_at'::timestamptz);
+CREATE TRIGGER ch_security_sessions AFTER DELETE ON public.ch_sessions
+FOR EACH ROW EXECUTE FUNCTION public.ch_advance_security_epoch();
+CREATE TRIGGER ch_security_session_update AFTER UPDATE ON public.ch_sessions
+FOR EACH ROW WHEN (
+  OLD IS DISTINCT FROM NEW AND (
+    OLD.hash IS DISTINCT FROM NEW.hash OR
+    OLD.owner IS DISTINCT FROM NEW.owner OR
+    (OLD.expires IS NULL AND NEW.expires IS NOT NULL) OR
+    (OLD.expires IS NOT NULL AND (
+      OLD.expires<=clock_timestamp() OR
+      (NEW.expires IS NOT NULL AND NEW.expires<OLD.expires)
+    ))
+  )
+) EXECUTE FUNCTION public.ch_advance_security_epoch();
+CREATE TRIGGER ch_security_truncate AFTER TRUNCATE ON public.ch_sessions
+FOR EACH STATEMENT EXECUTE FUNCTION public.ch_advance_security_epoch();
+-- Every session leaves the shared table, each through its trigger: the security epoch advances for each.
+DELETE FROM public.ponygirls_account_sessions;
+DROP TRIGGER IF EXISTS ch_security_sessions ON public.ponygirls_account_sessions;
+DROP TRIGGER IF EXISTS ch_security_session_update ON public.ponygirls_account_sessions;
+DROP TRIGGER IF EXISTS ch_security_truncate ON public.ponygirls_account_sessions;
+DELETE FROM public.ch_schema_migrations WHERE version = 34;
+\if :d_apply
+COMMIT;
+\echo DOWN034.result|applied
+\else
+ROLLBACK;
+\echo DOWN034.result|dry-run-complete
+\endif
