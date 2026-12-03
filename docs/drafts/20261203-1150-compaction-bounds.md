@@ -404,8 +404,10 @@ settings. The same holds when a settings file cannot be locked: Pi reads each ex
 file under a lock (a directory `<file>.lock` beside it), so a lock another process holds beyond
 Pi's ten retries of 20 ms, a lock left by a killed process (it counts as held for up to 10 s) or a
 directory in which the lock cannot be made fails the launch with the path and the lock's error.
-The agent directory must be an absolute path; another one is refused (Pi expands a leading `~` for
-`settings.json`, and the defaults file would be looked for elsewhere). A worker given settings that
+Both files are looked for in the agent directory as Pi resolves it (a leading `~` expanded, a
+relative path taken from the process's working directory): that is where the governing session's
+own Pi and the compaction extension read them. The reading takes that directory as an absolute
+path and refuses another. A worker given settings that
 its Pi cannot take (no `compaction_settings` event, a value Pi's own check refuses) refuses to
 initialize. The handler itself cannot fail: Pi reports a
 handler's exception or invalid result as an extension error and goes on with the worker's own
@@ -453,11 +455,16 @@ correction 1. Corrections, each with its source:
    the hooks that kill its four worker processes. After-hooks run in the order they were
    registered, and a hook that throws stops the later ones (measured with a two-line probe): a
    worker that writes while the directory is being removed gives `ENOTEMPTY`, the workers are then
-   never killed, and the test process does not exit. Every test that starts worker processes ends
-   them before it removes their directory, in one teardown in which the removal is the last step
-   and a failed step cannot leave a worker alive.
-2. **The agent directory is refused unless it is absolute** (R5): the two files were found by two
-   rules, so a directory given as `~/…` gave the settings of one place and no threshold, silently.
+   never killed, and the test process does not exit (four such workers were alive 16 minutes
+   later; thirteen directories of that test were left in the temporary directory by the writer's
+   runs and the coordinator's). Every test that starts worker processes ends them and waits for
+   their exit before it removes their directory, in one teardown in which the removal is the last
+   step and a failed step cannot leave a worker alive.
+2. **Both files are found in the agent directory as Pi resolves it** (R5). The port passes Pi's
+   own resolution of that directory (`getAgentDir()` of the SDK, made absolute), as the compaction
+   extension finds the same files, and the reading refuses a directory that is not absolute.
+   Before, the two files were found by two rules: a directory given as `~/…` gave the settings of
+   one place and looked for the defaults file in another, silently.
 3. **A settings file that cannot be locked** (R4) is a fault of 5.4 and is named in the fault
    lists of the extension's README and documentation; a test holds the lock and expects the failed
    reading with the file's path.
@@ -473,8 +480,10 @@ correction 1. Corrections, each with its source:
 
 Recorded and not changed, with the reason:
 
-- R2 (the extension is loaded without a host agent directory, untested): a worker without that
-  directory cannot resolve any model but the scripted one, so the case exists in tests only.
+- R2 (the extension is loaded without a host agent directory, untested): the governing extension
+  always passes that directory, and a worker without it refuses every model but the scripted one
+  of the tests (`MODEL_UNAVAILABLE: no approved credential store`), so the case exists in tests
+  only.
 - R3a (a throwing port at a gate reviewer's launch) and R3b (a launch that restores a checkpoint):
   the port is called in the one function all launches go through, and its throw takes the path
   that function's other faults before a worker exists already take at each of its three callers.
