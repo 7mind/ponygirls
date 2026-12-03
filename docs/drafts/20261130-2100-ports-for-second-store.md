@@ -3151,13 +3151,14 @@ by marks in the server's log: a JUnit run listener, added to the test sources fo
 part of the tree, sends one statement before and after each case. A unit is a transaction with the two statements
 the pool sends at its checkout. The base was traced twice before any line changed: 228 cases, 10 162 units, 226
 cases identical and 2 with the same statements in another order (below). Base against the slice, in every run,
-before and after each merge of the integration branch: 2 or 3 cases have the same statements in another order
-(below); every other case but four, 221 or 222, is identical in units, sessions and order; **4 cases have 7 units
-added, each `BEGIN; SELECT pg_advisory_xact_lock; SELECT * FROM ponygirls_account_users; ROLLBACK` directly
-before the transaction that was there, which follows unchanged**; nothing else; 26 cases only in the slice at
-`363a3cb7f` (22 at the first delivery, 24 after the first round's repair), and one more with the follow-up's
-case of 14.2. The grants' sweep is one transaction of two `DELETE … WHERE expires_at_value<=$1` in every case,
-as at the base. The evidence's index names the traced commits. The 7: in
+before and after each merge of the integration branch: none, 2 or 3 cases have the same statements in another
+order (below); every other case but four, 224, 222 or 221, is identical in units, sessions and order; **4 cases
+have 7 units added, each `BEGIN; SELECT pg_advisory_xact_lock; SELECT * FROM ponygirls_account_users; ROLLBACK`
+directly before the transaction that was there, which follows unchanged**; nothing else; 26 cases only in the
+slice at `363a3cb7f` (22 at the first delivery, 24 after the first round's repair) and 27 with the follow-up's
+case of 14.2, in whose run no case was in another order. The grants' sweep is one transaction of two
+`DELETE … WHERE expires_at_value<=$1` in every case, as at the base. The evidence's index names the traced
+commits. The 7: in
 `AccountsContract`, "password replacement invalidates sessions, not API tokens …" (2), "a session or an issued
 token is judged against the directory presented with it …" (1) and G3+'s "an issued token's credential is judged
 by its owner, its id and its digest …" (1); in `AccountHttpContract`, "password-hash files are read again in every
@@ -3177,17 +3178,17 @@ artifact (four statements), the lock, the artifact and the fingerprints with a m
 (three). This last is read from the code: no traced case has a content request as the first moved read to meet
 a changed directory.
 
-**The cases with the same statements in another order** are three cases of the base, two or three of them in a
-run, as the artifacts' random ids fall. `compare-cases.py` now prints, under a case that only one of its two
+**The cases with the same statements in another order** are three cases of the base: none, two or three of them
+in a run, as the artifacts' random ids fall. `compare-cases.py` now prints, under a case that only one of its two
 weakest comparisons holds, the units that are not at their place, with their lines in the two traces and what
 each begins with, and lists those cases at its end, so that a comparison says by itself what follows
 (`followup-1/trace/`).
 
 | Case | What is in another order | Where |
 |---|---|---|
-| `IndexingPreferenceSearchPostgresSuite`, "producer opt-out hides retained and new search content …" | one or both of: the artifacts inside one step of start-up's `reproject` (the transaction that begins with the page of `artifacts`); two units of the indexing worker that accept the vectors of two jobs, each in the other's place, since a pass of the worker claims the job whose source has the lowest id | the base against itself (both); every run against the slice |
-| `SearchPostgresSuite`, "start-up's reprojection changes no result and may be repeated …" | the artifacts inside four steps of `reproject` | the base against itself; six of the eight runs against the slice |
-| `SearchPostgresSuite`, "lexical/semantic/hybrid apply all exact metadata filters before counts and bounded selection" | not `reproject`: the unit in which the case itself publishes every due job (`publish` of `SearchContract`: one unit of the worker's index that claims, accepts and publishes until no job is due). Its two jobs change places | four of the eight runs against the slice, the one at `363a3cb7f` among them; not the base against itself |
+| `IndexingPreferenceSearchPostgresSuite`, "producer opt-out hides retained and new search content …" | one or both of: the artifacts inside one step of start-up's `reproject` (the transaction that begins with the page of `artifacts`); two units of the indexing worker that accept the vectors of two jobs, each in the other's place, since a pass of the worker claims the job whose source has the lowest id | the base against itself (both); eight of the nine runs against the slice |
+| `SearchPostgresSuite`, "start-up's reprojection changes no result and may be repeated …" | the artifacts inside four steps of `reproject` | the base against itself; six of the nine |
+| `SearchPostgresSuite`, "lexical/semantic/hybrid apply all exact metadata filters before counts and bounded selection" | not `reproject`: the unit in which the case itself publishes every due job (`publish` of `SearchContract`: one unit of the worker's index that claims, accepts and publishes until no job is due). Its two jobs change places | four of the nine, the one at `363a3cb7f` among them; not the base against itself |
 
 The third was read in the two traces at the lines the third review gave. In the base's (run 1) the unit is the
 transaction of lines 65631 to 65773, in that of `363a3cb7f` the one of lines 78833 to 78975. Its three claims
