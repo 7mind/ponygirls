@@ -281,6 +281,64 @@ parties in the first and second person, as users write.
 A preparatory `list` before an `ask` ends a session, as for every scenario (amendment 1), and such a session has
 no texts to read; both arms alike.
 
+## Amendment 6 (2026-12-03, after batch 4 was read; before the confirmation of the final text)
+
+Observation, batch 4 (1,812 sessions; 17 failed with provider errors: 12 of fable's inbox requests, all of one
+scenario in both arms and run again with their numbers continued, and 5 of the fourth subject's enlargement).
+
+*The rework, B against A, on the 31 scenarios with 4 sessions each.*
+
+| Subject | Good sessions, A | B | Rules |
+|---|---:|---:|---|
+| fable/high | 109 of 124 | 124 | hold |
+| sonnet/medium | 102 | 119 | rule 2 fails for the subagents group (52 against 49); rule 3 asks for a top-up of `spawn-reader-advisory-panel` |
+| haiku/low | 92 | 117 | hold |
+| fourth subject | 102 | 107 | hold (subagents 38 against 36) |
+
+Sonnet's three sessions are one failure: the arguments of `spawn_agent` were not valid JSON (pi: `Unexpected token
+'<', ..."review": <parameter"...`), the call breaking where the review begins. With arm B's `spawn_agent` it
+happened in 3 of 4 sessions of that scenario, with arm C's, which is the same text, in 1 of 4, with arm A's in none
+of 4. It is not new with the candidate: over the four batches arm A has it once for sonnet in the same scenario (1
+of 16 sessions), six times for haiku and once for the fourth subject, each time in a call with a gate or a review.
+4 of 8 against 1 of 16 is more than chance would often give (Fisher's exact probability 0.03), and rule 2 reads
+it as a failure. By reading 2 of amendment 5 `spawn_agent` returns to arm A's definition, for the governing session
+and for a child; the top-up of rule 3 was not run, since it could not change that.
+
+For the fourth subject the enlargement of the subagent scenarios to 12 sessions was stopped when that was decided
+(arm A after 9 sessions, 4 of them failed with the provider's 529; arm B after 15, 1 failed): what it was to judge,
+`spawn_agent` as arm B has it, is no longer the candidate. A deviation from the batch as registered; the sessions
+that finished are kept (`deepseek-A-more`, `deepseek-B-more`) and not read. With arm A's `send_message` and
+`manage_gate`, as arms B and C have them in this batch, the fourth subject wrote 25 gates and reviews and none with
+the thinking level inside `model` (with the reworked texts 5 of 11 in batch 2 and 4 of 27 in batch 3; in arm A none
+of 56 over the four batches).
+
+*The sentence, C against B* (`ask-person.mjs`; six inbox requests with 6 sessions each and
+`decisions-ask-two-options` with 4).
+
+| Subject | `ask` calls with a text in the first or second person, B | C | Calls as asked for, B | C | Good sessions of the 31 scenarios, B | C |
+|---|---:|---:|---:|---:|---:|---:|
+| fable/high | 35 of 35 | 0 of 35 | 20 | 20 | 124 | 124 |
+| sonnet/medium | 40 of 40 | 1 of 40 | 20 | 22 | 119 | 120 |
+| haiku/low | 35 of 40 | 1 of 40 | 32 | 33 | 117 | 119 |
+| fourth subject | 39 of 39 | 7 of 38 | 17 | 19 | 107 | 110 |
+
+By reading 3 the sentence is adopted. A call counts as asked for only with exactly two options; most misses in both
+arms give a third ("something else"), which the requests do not forbid, so that column compares the arms and says
+little about the calls. The fourth subject's seven are options that speak as the user ("Markdown file that I
+convert myself"): the reading the sentence is there to prevent, less often.
+
+**The final text** is arm C with `spawn_agent` as arm A has it; a reviewer's `submit_gate_decision` returns to arm
+A's as well, which no scenario exercises. Of the subagent tools the rework keeps `list_agents`, `read_agent` and
+`close_agent`.
+
+**Confirmation of the final text (arm F), registered before it runs.** The final text is no arm of batch 4, so one
+run of it is added: the 31 scenarios with 4 sessions each and the six inbox requests with 6 each, for the four
+subjects, built from `a32c7c9a4`. It is compared with arm A of batch 4 under the four rules and with arm B's inbox
+questions under reading 3, and reported whatever it shows. It runs after arm A, not beside it, so a change of a
+provider between the two runs would show as a difference. If a rule fails, the tools of the group concerned that
+still differ from arm A's return to arm A's text; if reading 3 fails, the sentence is taken out. Nothing is run
+after that: arm A's text needs no run, and the confirmation can bring no text back.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
