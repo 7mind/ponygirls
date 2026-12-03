@@ -222,6 +222,65 @@ the group was chosen after the batch was seen; the batch's own reading (rule 2 f
 group counts against arm B, the registered fallback applies to the tools concerned, `spawn_agent` and
 `send_message`: their descriptions return to arm A's.
 
+## Amendment 5 (2026-12-03, after the top-up was read; before batch 4, the last)
+
+Observation. The top-up ran as registered: 244 sessions per arm for the fourth subject, four of arm A failed in
+batch 3 as said. By amendment 4's reading nothing counts against arm B: the subagents group has 117 good sessions
+of 156 in arm A and 106 in arm B (11 fewer; the margin is 16); rules 1 and 4 as read on the batch are -1 and +1;
+the three scenarios of rule 3 end at 5 and 5, 12 and 10, and 11 and 10 of 12. Read by tool, the difference is in
+one place. In the six scenarios that go through `send_message` and `manage_gate` arm A has 61 good sessions of 72
+and arm B 51; in the seven others of the group 56 and 55 of 84. In arm B the subject put a reviewer's thinking level
+inside `model` in 4 of the 27 gates and reviews it wrote, all four through these two tools, and in none of the 44 it
+wrote in arm A over the three batches (Fisher's exact probability 0.02); it is the defect of batch 2, now with arm
+A's own declaration of the gate. What differs there between the arms in batch 3 is the tool's description, which
+arm B shortened, a description on the `gate` object, descriptions on four arguments of `manage_gate`, and `enum`
+for a union of constants. Which of these does it was not looked for.
+
+Change. The amended reading passes, and the candidate is changed all the same, because a known defect of two tools
+for one subject is not worth 170 tokens:
+
+- `send_message` and `manage_gate` return to arm A's definition, for the governing session and for a child.
+- `wait_agent` returns too: its rework was 34 tokens larger than arm A's and no reading favours it.
+- `spawn_agent` keeps its shorter description and says what `model`, `gate` and `review` are for in arm A's own
+  sentences; those three arguments and `message` are declared as arm A declares them.
+
+Since batch 3 the base moved: main gained a guideline of `spawn_agent` from another pilot
+(`scripts/subagent-brief-pilot`). Batch 4 therefore compares main as it is now with the branch merged into it:
+arm A is built from main at `ae090e53c`, arm B from `43d457f71`.
+
+**The third person in inbox questions (arm C).** The user asked that an assistant write neither I nor you for
+itself or the user in what it puts into the decision inbox. In the experimenter's saved sessions since 2026-11-20,
+540 of 559 `ask` calls by Claude models hold a text in the first or second person (context 82% and 79%, options
+57% and 30%, recommendation 34% and 54%, question 37% and 36%). An option is a possible answer of the user, so "I
+prepare the patch" as an option reads as the user speaking. Arm C is arm B with one sentence more in the
+description of `decisions`, after its first: `The user reads it in an inbox, apart from this conversation, so write
+question, context, options and recommendation in the third person: "the assistant" and "the user", never I, we or
+you.` Arm C is built from the commit that adds it.
+
+**Batch 4.** Arms A, B and C; the 31 registered scenarios, 4 sessions each, for the four subjects; for the fourth
+subject the 13 subagent scenarios with 12 sessions each. Beside them, in arms B and C, six requests for an inbox
+question (`ASK_SCENARIOS`, 6 sessions each), written by the experimenter with the candidate known; each names both
+parties in the first and second person, as users write.
+
+**Readings and decisions**, registered before any run.
+
+1. *The rework* (B against A). The four rules as registered, per subject. For the fourth subject the subagents
+   group is read with the margin of amendment 4 (one tenth of an arm's graded sessions, rounded up), and its refused
+   calls in the subagent scenarios are at most 2 more in arm B. Its results per tool are reported and not judged.
+2. *If that fails for the fourth subject*, `spawn_agent` returns to arm A's definition as well, and no further batch
+   is run for it: arm A's text is the measured baseline. If a rule fails for another subject or in another group,
+   the tool concerned returns to arm A's definition in the same way.
+3. *The sentence* (C against B; `ask-person.mjs`, scripted cases in `grade.test.mjs`). It is adopted if, for every
+   subject, over the six requests and `decisions-ask-two-options`: the `ask` calls with a text in the first or
+   second person are in arm C at most half of arm B's, or at most 2; the calls that are as asked for are in arm C at
+   most 3 fewer than in arm B; and over the 31 registered scenarios arm C has at most 3 good sessions fewer than
+   arm B, and in the decisions group at most 2 fewer. Otherwise arm B's text of `decisions` stays.
+4. The final text is arm C's if the sentence is adopted, else arm B's; the rules are then reported for it against
+   arm A. No batch follows this one.
+
+A preparatory `list` before an `ask` ends a session, as for every scenario (amendment 1), and such a session has
+no texts to read; both arms alike.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the

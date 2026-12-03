@@ -5,7 +5,8 @@
 //   ARM             A or B (recorded; the directories decide what is loaded)
 //   EXTENSIONS_DIR  the arm's ponygirls-pi-extensions package, SEARCH_HUB_DIR its pi-search-hub package (frozen copies)
 //   PROVIDER        the provider's name in Pi; PROVIDER_LABEL (default: the name) is what the results record
-// DRY=1 builds every request and stops it before it is sent. ONLY=id,id runs those scenarios only. FIRST_REP=n numbers
+// DRY=1 builds every request and stops it before it is sent. ONLY=id,id runs those scenarios only. SCENARIO_SET=ask
+// runs the inbox questions of batch 4. FIRST_REP=n numbers
 // the repetitions from n (a top-up beside a batch).
 // Bounds are execution controls: 6 concurrent sessions; four provider requests and 300 s per session.
 import { createHash } from 'node:crypto';
@@ -13,7 +14,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { SCENARIOS } from './scenarios.mjs';
+import { ASK_SCENARIOS, SCENARIOS as REGISTERED } from './scenarios.mjs';
 
 const [label, arm, extensionsArgument, searchHubArgument, outputArgument, repsArgument, PROVIDER, MODEL, thinking] = process.argv.slice(2);
 if ([label, arm, extensionsArgument, searchHubArgument, outputArgument, repsArgument, PROVIDER, MODEL, thinking].includes(undefined) || process.env.PI_SDK_ROOT === undefined || process.env.PROVIDER_EXTENSION === undefined) {
@@ -22,6 +23,9 @@ if ([label, arm, extensionsArgument, searchHubArgument, outputArgument, repsArgu
 if (arm !== 'A' && arm !== 'B') throw new Error('ARM is A or B');
 const reps = Number(repsArgument); if (!Number.isSafeInteger(reps) || reps < 1) throw new Error('REPS must be a positive integer');
 const DRY = process.env.DRY === '1';
+// SCENARIO_SET=ask: the inbox questions of batch 4 instead of the registered scenarios.
+if (![undefined, 'ask'].includes(process.env.SCENARIO_SET)) throw new Error('SCENARIO_SET is ask or unset');
+const SCENARIOS = process.env.SCENARIO_SET === 'ask' ? ASK_SCENARIOS : REGISTERED;
 const providerLabel = process.env.PROVIDER_LABEL === undefined ? PROVIDER : process.env.PROVIDER_LABEL;
 const MAX_CONCURRENCY = 6, SESSION_DEADLINE_MS = 300000, MODEL_WAIT_MS = 30000, MAX_REQUESTS = 4;
 // CONCURRENCY lowers the number of sessions at a time for a provider that limits the rate of requests.
